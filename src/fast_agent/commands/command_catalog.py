@@ -922,7 +922,8 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
         summary="Show wake sources and manage MCP event subscriptions",
         usage=(
             "/events [select|list [server]|subscribe <server> <event> [key=value ...] "
-            "[--no-wake] [--once] [--every <duration>]|poll <id>|unsubscribe <id>|unsubscribe all]"
+            "[--no-wake] [--once] [--every <duration>] [--poll|--push]|poll <id>|"
+            "unsubscribe <id>|unsubscribe all]"
         ),
         actions=(
             CommandActionSpec(
@@ -937,15 +938,15 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
             ),
             CommandActionSpec(
                 action="subscribe",
-                help="poll a server for an event type",
+                help="subscribe to an event type, by push when the server offers it",
                 usage=(
                     "/events subscribe <server> <event> [key=value ...] "
-                    "[--no-wake] [--once] [--every <duration>]"
+                    "[--no-wake] [--once] [--every <duration>] [--poll|--push]"
                 ),
             ),
             CommandActionSpec(
                 action="poll",
-                help="poll a subscription now, from its cursor",
+                help="poll a subscription now, or reopen its stream",
                 usage="/events poll <id>",
             ),
             CommandActionSpec(
