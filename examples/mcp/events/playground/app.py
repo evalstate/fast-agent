@@ -1,9 +1,9 @@
 """Standalone Streamable HTTP MCP Events (SEP-3415) playground server.
 
-Provides a poll-based SEP-3415 MCP server with isolated per-room endpoints at
-``/r/<room_id>/mcp`` (plus a ``/mcp`` public fallback) alongside a browser
-control plane for triggering events, testing truncated gaps, subscription
-revocations, ``maxAgeMs``, ``maxEvents``, and ``--resume``.
+Provides a SEP-3415 MCP server with poll and push delivery and isolated
+per-room endpoints at ``/r/<room_id>/mcp`` (plus a ``/mcp`` public fallback)
+alongside a browser control plane for triggering events, testing truncated
+gaps, subscription revocations, ``maxAgeMs``, ``maxEvents``, and ``--resume``.
 
 Run locally:
     uv run examples/mcp/events/playground/app.py --port 8765
@@ -33,8 +33,11 @@ from mcp.server.extension import Extension, MethodBinding
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import MCPError
+from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
 from mcp_types import (
     INVALID_PARAMS,
+    ErrorData,
+    Notification,
     PaginatedRequestParams,
     PaginatedResult,
     RequestParams,
@@ -111,6 +114,34 @@ class PollEventsResult(Result):
     result_type: Literal["complete"] = Field(default="complete", alias="resultType")
 
 
+class StreamEventsRequestParams(RequestParams):
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    cursor: str | None = None
+    max_age_ms: int | None = Field(default=None, alias="maxAgeMs")
+    heartbeat_ms: int | None = Field(default=None, alias="heartbeatMs")
+
+
+class StreamEventsResult(Result):
+    result_type: Literal["complete"] = Field(default="complete", alias="resultType")
+
+
+class EventStreamActive(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    cursor: str | None = None
+    truncated: bool = False
+    heartbeat_ms: int = Field(alias="heartbeatMs")
+
+
+class EventStreamHeartbeat(BaseModel):
+    cursor: str | None = None
+
+
+class EventStreamTerminated(BaseModel):
+    error: ErrorData
+
+
 # ---------------------------------------------------------------------------
 # Per-room in-memory playground state
 # ---------------------------------------------------------------------------
@@ -118,6 +149,8 @@ class PollEventsResult(Result):
 MAX_STREAM_HISTORY = 500
 MAX_POLL_LOG = 200
 MAX_RECENT_EVENTS = 100
+DEFAULT_HEARTBEAT_MS = 15_000
+MAX_HEARTBEAT_MS = 30_000
 ROOM_TTL_SECONDS = 4 * 3600
 MAX_ROOMS = 500
 PUBLIC_ROOM_ID = "public"
@@ -177,6 +210,7 @@ class StoredEvent:
             name=self.name,
             timestamp=self.timestamp.isoformat(),
             data=self.data,
+            cursor=str(self.stream_seq),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -198,18 +232,23 @@ class PlaygroundState:
     streams: dict[tuple[str, str], list[StoredEvent]] = field(default_factory=dict)
     stream_totals: dict[tuple[str, str], int] = field(default_factory=dict)
     pending_gaps: set[tuple[str, str]] = field(default_factory=set)
+    gap_epochs: dict[tuple[str, str], int] = field(default_factory=dict)
     forbidden_keys: set[tuple[str, str]] = field(default_factory=set)
     poll_log: list[dict[str, Any]] = field(default_factory=list)
     recent_events: list[dict[str, Any]] = field(default_factory=list)
     last_polled: dict[tuple[str, str], float] = field(default_factory=dict)
+    open_streams: dict[int, dict[str, Any]] = field(default_factory=dict)
+    push_stream_count: int = 0
     event_seq: int = 0
     last_touched: float = field(default_factory=time.monotonic)
     subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
+    # Set and replaced on every state change, so waiting push streams in this room wake up.
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
 
     def touch(self) -> None:
         self.last_touched = time.monotonic()
 
-    def notify(self, payload: dict[str, Any]) -> None:
+    def notify_browser(self, payload: dict[str, Any]) -> None:
         for queue in list(self.subscribers):
             if queue.full():
                 with contextlib.suppress(asyncio.QueueEmpty):
@@ -217,14 +256,49 @@ class PlaygroundState:
             with contextlib.suppress(asyncio.QueueFull):
                 queue.put_nowait(payload)
 
+    def wake_streams(self) -> None:
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    def notify(self, payload: dict[str, Any]) -> None:
+        self.notify_browser(payload)
+        self.wake_streams()
+
+    def has_active_poller(self, key: tuple[str, str]) -> bool:
+        window = max((self.poll_interval_ms * 4) / 1000.0, 20.0)
+        ts = self.last_polled.get(key)
+        return ts is not None and ts >= time.monotonic() - window
+
+    def has_open_push_stream(self, key: tuple[str, str]) -> bool:
+        target = f"{key[0]}:{key[1]}"
+        return any(info.get("key") == target for info in self.open_streams.values())
+
+    def arm_gap(self, key: tuple[str, str]) -> None:
+        self.touch()
+        self.gap_epochs[key] = self.gap_epochs.get(key, 0) + 1
+        # Arm poll-side one-shot marker when a poller is active or no push stream is open,
+        # so concurrent push and poll subscribers each observe the gap without stealing it.
+        if self.has_active_poller(key) or not self.has_open_push_stream(key):
+            self.pending_gaps.add(key)
+        self.notify({"kind": "fault", "reason": "gap_armed", "name": key[0]})
+
     def active_streams(self) -> list[str]:
         window = max((self.poll_interval_ms * 4) / 1000.0, 20.0)
         cutoff = time.monotonic() - window
-        return [
-            f"{k[0]}:{k[1]}"
-            for k, ts in sorted(self.last_polled.items(), key=lambda item: item[1], reverse=True)
-            if ts >= cutoff
-        ]
+        active: list[str] = []
+        seen: set[str] = set()
+        for info in self.open_streams.values():
+            key_str = str(info.get("key", ""))
+            if key_str and key_str not in seen:
+                seen.add(key_str)
+                active.append(key_str)
+        for k, ts in sorted(self.last_polled.items(), key=lambda item: item[1], reverse=True):
+            if ts >= cutoff:
+                key_str = f"{k[0]}:{k[1]}"
+                if key_str not in seen:
+                    seen.add(key_str)
+                    active.append(key_str)
+        return active
 
     def emit(self, event_name: str, filter_key: str, data: dict[str, Any]) -> StoredEvent:
         self.touch()
@@ -360,7 +434,7 @@ async def list_events(ctx: Any, params: PaginatedRequestParams) -> ListEventsRes
                 description=(
                     "Fires when a job transitions between stages (queued, running, done, failed)."
                 ),
-                delivery=["poll"],
+                delivery=["poll", "push"],
                 input_schema={
                     "type": "object",
                     "properties": {
@@ -380,7 +454,7 @@ async def list_events(ctx: Any, params: PaginatedRequestParams) -> ListEventsRes
             EventDescriptor(
                 name="system.heartbeat",
                 description="Server heartbeat with no required arguments.",
-                delivery=["poll"],
+                delivery=["poll", "push"],
                 input_schema={"type": "object", "properties": {}},
                 payload_schema={
                     "type": "object",
@@ -407,7 +481,7 @@ async def poll_events(ctx: Any, params: PollEventsRequestParams) -> PollEventsRe
     key = _resolve_stream_key(params.name, params.arguments)
 
     if key in state.forbidden_keys:
-        state.notify({"kind": "fault", "reason": "forbidden", "name": params.name})
+        state.notify_browser({"kind": "fault", "reason": "forbidden", "name": params.name})
         raise MCPError(EVENTS_FORBIDDEN, "Subscription revoked by server")
 
     state.last_polled[key] = time.monotonic()
@@ -475,7 +549,7 @@ async def poll_events(ctx: Any, params: PollEventsRequestParams) -> PollEventsRe
     if len(state.poll_log) > MAX_POLL_LOG:
         del state.poll_log[:-MAX_POLL_LOG]
 
-    state.notify(
+    state.notify_browser(
         {
             "kind": "fault" if truncated else "poll",
             "name": params.name,
@@ -488,6 +562,130 @@ async def poll_events(ctx: Any, params: PollEventsRequestParams) -> PollEventsRe
     return result
 
 
+def _events_after(
+    state: PlaygroundState, key: tuple[str, str], position: int
+) -> tuple[list[StoredEvent], int, bool]:
+    """Return the events after ``position``, the position they follow, and whether any were lost."""
+    history = state.streams.get(key, [])
+    total = state.stream_totals.get(key, 0)
+    evicted_through = total - len(history)
+    if position < evicted_through or position > total:
+        return list(history), evicted_through, True
+    return [ev for ev in history if ev.stream_seq > position], position, False
+
+
+async def stream_events(ctx: Any, params: StreamEventsRequestParams) -> StreamEventsResult:
+    state = get_state()
+    state.touch()
+    key = _resolve_stream_key(params.name, params.arguments)
+    if key in state.forbidden_keys:
+        state.notify_browser({"kind": "fault", "reason": "forbidden", "name": params.name})
+        raise MCPError(EVENTS_FORBIDDEN, "Subscription revoked by server")
+
+    heartbeat_ms = max(1_000, min(params.heartbeat_ms or DEFAULT_HEARTBEAT_MS, MAX_HEARTBEAT_MS))
+    meta = {SUBSCRIPTION_ID_META_KEY: ctx.request_id}
+
+    async def send(kind: str, frame: BaseModel) -> None:
+        notification = Notification[dict[str, Any], str](
+            method=f"notifications/events/{kind}",
+            params=frame.model_dump(by_alias=True, exclude_none=True) | {"_meta": meta},
+        )
+        await ctx.session.send_notification(notification, related_request_id=ctx.request_id)
+
+    # Take the wake-up event and gap epoch before reading, so an emit or gap during send is not missed.
+    changed = state.changed
+    seen_gap_epoch = state.gap_epochs.get(key, 0)
+    if params.cursor is None:
+        events, position, truncated = [], state.stream_totals.get(key, 0), False
+    else:
+        try:
+            cursor_seq = int(params.cursor)
+        except ValueError as exc:
+            raise MCPError(INVALID_PARAMS, f"Invalid cursor: {params.cursor!r}") from exc
+        if cursor_seq < 0:
+            raise MCPError(INVALID_PARAMS, f"Invalid cursor: {params.cursor!r}")
+        events, position, truncated = _events_after(state, key, cursor_seq)
+    if params.max_age_ms is not None and params.max_age_ms >= 0:
+        cutoff = datetime.now(UTC) - timedelta(milliseconds=params.max_age_ms)
+        recent = [ev for ev in events if ev.timestamp >= cutoff]
+        truncated = truncated or len(recent) < len(events)
+        events = recent
+
+    state.push_stream_count += 1
+    stream_id = state.push_stream_count
+    info: dict[str, Any] = {
+        "stream": stream_id,
+        "key": f"{key[0]}:{key[1]}",
+        "name": params.name,
+        "arguments": dict(params.arguments),
+        "opened_at": datetime.now(UTC).isoformat(),
+        "cursor": str(position),
+        "delivered": 0,
+    }
+    state.open_streams[stream_id] = info
+    state.notify_browser({"kind": "state"})
+    try:
+        await send(
+            "active",
+            EventStreamActive(cursor=str(position), truncated=truncated, heartbeat_ms=heartbeat_ms),
+        )
+        # The stream runs until the client closes it or the subscription is revoked.
+        while True:
+            delivered_now = 0
+            for ev in events:
+                await send("event", ev.to_occurrence())
+                position = ev.stream_seq
+                info["delivered"] += 1
+                delivered_now += 1
+            info["cursor"] = str(position)
+            if delivered_now:
+                state.touch()
+                state.notify_browser(
+                    {
+                        "kind": "poll",
+                        "name": params.name,
+                        "filter_key": key[1],
+                        "returned": delivered_now,
+                        "truncated": truncated,
+                    }
+                )
+
+            try:
+                async with asyncio.timeout(heartbeat_ms / 1000):
+                    await changed.wait()
+            except TimeoutError:
+                state.touch()
+                await send("heartbeat", EventStreamHeartbeat(cursor=str(position)))
+
+            if key in state.forbidden_keys:
+                state.notify_browser({"kind": "fault", "reason": "forbidden", "name": params.name})
+                error = ErrorData(code=EVENTS_FORBIDDEN, message="Subscription revoked by server")
+                await send("terminated", EventStreamTerminated(error=error))
+                return StreamEventsResult()
+            changed = state.changed
+            events, position, truncated = _events_after(state, key, position)
+            current_gap_epoch = state.gap_epochs.get(key, 0)
+            if current_gap_epoch > seen_gap_epoch:
+                seen_gap_epoch = current_gap_epoch
+                truncated = True
+            if truncated:
+                state.notify_browser(
+                    {
+                        "kind": "fault",
+                        "name": params.name,
+                        "filter_key": key[1],
+                        "truncated": True,
+                    }
+                )
+                active = EventStreamActive(
+                    cursor=str(position), truncated=True, heartbeat_ms=heartbeat_ms
+                )
+                await send("active", active)
+    finally:
+        state.open_streams.pop(stream_id, None)
+        state.notify_browser({"kind": "state"})
+
+
 class PlaygroundEventsExtension(Extension):
     identifier = EVENTS_EXTENSION
 
@@ -495,6 +693,7 @@ class PlaygroundEventsExtension(Extension):
         return [
             MethodBinding("events/list", PaginatedRequestParams, list_events),
             MethodBinding("events/poll", PollEventsRequestParams, poll_events),
+            MethodBinding("events/stream", StreamEventsRequestParams, stream_events),
         ]
 
 
@@ -613,8 +812,7 @@ async def http_gap(request: Request) -> JSONResponse:
         str(body.get("event_name") or "job.status_changed"),
         str(body.get("filter_key") or body.get("job_id") or "*"),
     )
-    state.pending_gaps.add(key)
-    state.notify({"kind": "fault", "reason": "gap_armed", "name": key[0]})
+    state.arm_gap(key)
     return JSONResponse({"gap_armed": list(key)})
 
 
@@ -680,6 +878,7 @@ async def http_stats(request: Request) -> JSONResponse:
             "active_streams": state.active_streams(),
             "pending_gaps": [f"{k[0]}:{k[1]}" for k in sorted(state.pending_gaps)],
             "forbidden": [f"{k[0]}:{k[1]}" for k in sorted(state.forbidden_keys)],
+            "open_streams": list(state.open_streams.values()),
             "event_count": state.event_seq,
             "poll_count": len(state.poll_log),
             "recent_events": state.recent_events[-15:],
@@ -2286,6 +2485,7 @@ DASHBOARD_HTML = """<!doctype html>
           recent_events: data.recent_events,
         }, null, 2);
         document.getElementById('polls-raw').textContent = JSON.stringify({
+          open_streams: data.open_streams,
           poll_count: data.poll_count,
           recent_polls: data.recent_polls,
         }, null, 2);
