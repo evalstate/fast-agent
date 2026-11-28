@@ -12,13 +12,11 @@ import fnmatch
 import time
 from abc import ABC
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
-    Final,
     Literal,
     TypeVar,
     cast,
@@ -39,6 +37,7 @@ from mcp_types import (
 from pydantic import BaseModel
 
 from fast_agent.agents.agent_types import AgentConfig, AgentType
+from fast_agent.agents.mcp_ptc_coordinator import McpPtcCoordinator
 from fast_agent.agents.mcp_shell_controller import (
     McpShellController,
 )
@@ -62,19 +61,14 @@ from fast_agent.agents.mcp_tool_presentation import (
 from fast_agent.agents.subagent_directive import resolve_subagent_directive
 from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.agents.tool_call_planning import PlannedToolCall, plan_tool_calls
-from fast_agent.commands.model_capabilities import resolve_resolved_model
 from fast_agent.constants import (
-    DEFAULT_PTC_OUTPUT_BYTE_LIMIT,
     HUMAN_INPUT_TOOL_NAME,
-    OPENAI_COMPACTION_TRIGGER,
     should_parallelize_tool_calls,
 )
 from fast_agent.core.exceptions import AgentConfigError, PromptExitError
 from fast_agent.core.logging.logger import get_logger
-from fast_agent.history.turns import is_user_prompt
 from fast_agent.interfaces import FastAgentLLMProtocol
 from fast_agent.llm.provider_types import Provider
-from fast_agent.llm.resolved_model import ResolvedModelSpec
 from fast_agent.mcp.common import (
     create_namespaced_name,
     get_resource_name,
@@ -101,29 +95,19 @@ from fast_agent.mcp.tool_result_metadata import (
     ToolResultDisplayMetadata,
     tool_result_display_metadata,
 )
-from fast_agent.mcp.tool_result_spool import spool_tool_result, store_tool_result
+from fast_agent.mcp.tool_result_spool import spool_tool_result
 from fast_agent.mcp.tool_result_truncation import (
     bound_tool_result_for_llm,
     page_read_text_file_result,
 )
-from fast_agent.ptc import PTC_TOOL_NAME, ProgrammaticToolRuntime
+from fast_agent.ptc import ProgrammaticToolRuntime  # noqa: TC001 - runtime type hints
 from fast_agent.ptc.catalog import (
-    AGENTS_SOURCE,
-    CARD_SOURCE,
-    TOOL_SOURCES_FINGERPRINT_META,
-    TOOL_SOURCES_TAG,
     PtcBindings,
-    PtcNameLedger,
     ToolRoute,
     unavailable_tool_message,
 )
-from fast_agent.ptc.context_blocks import recent_ptc_messages, seen_tool_signatures
-from fast_agent.ptc.search import SEARCH_FUNCTION_NAME, ToolSearchResult
-from fast_agent.ptc.vocabulary import (
-    PtcFunctionNames,
-    is_builtin_function_metadata,
-    is_builtin_tool,
-)
+from fast_agent.ptc.store import SandboxStore  # noqa: TC001 - runtime type hints
+from fast_agent.ptc.vocabulary import is_builtin_function_metadata
 from fast_agent.skills import SKILLS_DEFAULT, SkillManifest
 from fast_agent.skills.registry import SkillRegistry
 from fast_agent.tools.codex_web_search import CodexWebSearchAdapter
@@ -141,11 +125,6 @@ from fast_agent.tools.file_read_access import (
     SKILL_READER_FILE_READS,
     TOOL_FILE_READS,
     FileReadAccess,
-    SandboxFileReads,
-)
-from fast_agent.tools.filesystem_tool_definitions import (
-    READ_TEXT_FILE_TOOL_NAME,
-    WRITE_TEXT_FILE_TOOL_NAME,
 )
 from fast_agent.tools.image_gen import (
     ImageGenRuntime,
@@ -153,7 +132,7 @@ from fast_agent.tools.image_gen import (
     resolve_image_gen_model,
 )
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
-from fast_agent.tools.tool_surface import ToolSurface
+from fast_agent.tools.tool_surface import ToolSurface  # noqa: TC001 - runtime type hints
 from fast_agent.types import (
     PromptMessageExtended,
     RequestParams,
@@ -182,44 +161,6 @@ class _ManagedMcpSetup:
     provider_managed_servers: list[str]
 
 
-_INACTIVE_TOOL_SOURCES: Final = "inactive"
-"""Roster fingerprint of the notice retracting ``search_tools`` after search went inactive."""
-_TOOL_SOURCES_RETRACTION = (
-    f"<{TOOL_SOURCES_TAG}>All available functions are now listed directly in "
-    f"`{PTC_TOOL_NAME}`; `{SEARCH_FUNCTION_NAME}` is no longer available.</{TOOL_SOURCES_TAG}>"
-)
-
-
-def _last_tool_sources_fingerprint(messages: list[PromptMessageExtended]) -> str | None:
-    """The fingerprint of the latest source roster in ``messages`` since the last checkpoint."""
-    for message in recent_ptc_messages(messages):
-        for block in reversed(message.content):
-            if isinstance(block, TextContent) and block.meta:
-                fingerprint = block.meta.get(TOOL_SOURCES_FINGERPRINT_META)
-                if isinstance(fingerprint, str):
-                    return fingerprint
-    return None
-
-
-@dataclass(frozen=True, slots=True)
-class _PtcSelection:
-    enabled: bool
-    explicit: bool
-    """Chosen by CLI, model query or config rather than the model database default."""
-
-
-@dataclass(frozen=True, slots=True)
-class _PtcDecision:
-    """Whether a session uses PTC; decided when its model is attached or environment bound."""
-
-    enabled: bool
-    function_names: PtcFunctionNames
-
-    @property
-    def canonical(self) -> bool:
-        return self.enabled and self.function_names == "canonical"
-
-
 if TYPE_CHECKING:
     from a2a.types import AgentCard, AgentSkill
     from fastmcp.tools import FunctionTool
@@ -230,7 +171,6 @@ if TYPE_CHECKING:
     from fast_agent.context import Context
     from fast_agent.mcp.app_integrations import AppServerConfig
     from fast_agent.mcp.events_subscriptions import EventSubscription, SubscriptionOrigin
-    from fast_agent.ptc.store import SandboxStore
     from fast_agent.tools.execution_environment import (
         EnvironmentTemporaryArtifacts,
         ShellEnvironment,
@@ -274,9 +214,6 @@ class McpAgent(ABC, ToolAgent):
         shell_environment: "ShellEnvironment | None" = None,
         **kwargs,
     ) -> None:
-        # Decided at session start (LLM attachment or environment binding), then fixed.
-        self._ptc_decision: _PtcDecision | None = None
-        self._restored_ptc: bool | None = None
         super().__init__(
             config=config,
             context=context,
@@ -337,6 +274,26 @@ class McpAgent(ABC, ToolAgent):
             ),
             shell_environment=shell_environment,
         )
+        self._codex_web_search = CodexWebSearchAdapter(self)
+        self._ptc = McpPtcCoordinator(
+            name=self._name,
+            config=self.config,
+            context=context,
+            logger=self.logger,
+            execution_tools=self._execution_tools,
+            displace_local_tool=self._displace_local_tool,
+            call_tool_route=self._call_tool_route,
+            call_unrouted_tool=self._call_unrouted_tool,
+            llm_provider=lambda: self._llm,
+            environment_supported=lambda: self._ptc_environment_supported(),
+            on_canonical_changed=lambda llm, canonical: self._shell.configure_for_llm(
+                llm, canonical_ptc=canonical
+            ),
+            working_directory_provider=lambda: self._shell.effective_working_directory(),
+            display_provider=lambda: self.display,
+            tool_handler_lookup=self.tool_handler_for,
+            runtime_provider=lambda: self._programmatic_tool_runtime(),
+        )
         self._update_skill_data(manifests)
         self.skill_registry = self._resolve_skill_registry(context)
         if self._shell.needs_initial_activation(skills_configured=bool(self._skill_manifests)):
@@ -346,15 +303,7 @@ class McpAgent(ABC, ToolAgent):
                 llm=self._llm,
             )
         self._shell.allow_shell_notice = True
-        self._codex_web_search = CodexWebSearchAdapter(self)
         self._image_gen_runtime: ImageGenRuntime | None = None
-        self._ptc_runtime: ProgrammaticToolRuntime | None = None
-        # Model-facing names whose tool dispatch must not resolve by name: aliases, and
-        # an MCP tool's plain name while a local tool of the same name is present.
-        self._ptc_tool_aliases: dict[str, ToolRoute] = {}
-        self._ptc_names = PtcNameLedger()
-        # Installed user functions moved aside to make room for a harness built-in.
-        self._ptc_displaced_functions: dict[str, FunctionTool] = {}
 
         # Instantiate human input tool once if enabled in config
         self._human_input_tool = self._initial_human_input_tool()
@@ -458,8 +407,7 @@ class McpAgent(ABC, ToolAgent):
         """Clean up the agent and its MCP aggregator."""
         await self._close_transient_artifact_store()
         await self._shell.close()
-        if self._ptc_runtime is not None:
-            await self._ptc_runtime.close()
+        await self._ptc.close()
         await self._aggregator.__aexit__(exc_type, exc_val, exc_tb)
 
     async def initialize(self) -> None:
@@ -484,8 +432,7 @@ class McpAgent(ABC, ToolAgent):
         await self._run_lifecycle_hook("on_shutdown")
         await self._close_transient_artifact_store()
         await self._shell.close()
-        if self._ptc_runtime is not None:
-            await self._ptc_runtime.close()
+        await self._ptc.close()
         await self._aggregator.close()
         await self._finalize_shutdown(run_hook=False)
 
@@ -703,10 +650,7 @@ class McpAgent(ABC, ToolAgent):
             directive.subagent_instruction if self.config.subagent_child else directive.instruction
         )
         # Subagent installation can process an already-rendered instruction again.
-        ptc_runtime = self._programmatic_tool_runtime()
-        if ptc_runtime is not None and ptc_runtime.batching_instruction not in instruction:
-            instruction = "\n\n".join(filter(None, (instruction, ptc_runtime.batching_instruction)))
-        return instruction
+        return self._ptc.with_batching_instruction(instruction)
 
     def _clone_config(self) -> AgentConfig:
         config = super()._clone_config()
@@ -752,32 +696,23 @@ class McpAgent(ABC, ToolAgent):
     @property
     def file_read_access(self) -> FileReadAccess:
         """How the model reads files: sandbox ``open()`` under canonical PTC, else the tool."""
-        return self._sandbox_file_reads() or TOOL_FILE_READS
+        return (
+            self._ptc.sandbox_file_reads(shell_runtime_enabled=self._shell.shell_runtime_enabled)
+            or TOOL_FILE_READS
+        )
 
     @property
     def skill_read_access(self) -> FileReadAccess:
         """How the model loads skills; ``read_skill`` is the fallback without a file reader."""
-        if (sandbox := self._sandbox_file_reads()) is not None:
+        if (
+            sandbox := self._ptc.sandbox_file_reads(
+                shell_runtime_enabled=self._shell.shell_runtime_enabled
+            )
+        ) is not None:
             return sandbox
         return (
             TOOL_FILE_READS if self.has_filesystem_read_text_file_tool else SKILL_READER_FILE_READS
         )
-
-    def _sandbox_file_reads(self) -> SandboxFileReads | None:
-        """Sandbox ``open()`` access when it replaces ``read_text_file``.
-
-        Canonical PTC with the local shell gives sandbox code host file access, unless
-        ``ptc.direct_tools`` keeps ``read_text_file`` as a direct tool.
-        """
-        if not self._shell.shell_runtime_enabled or not self._ptc.canonical:
-            return None
-        assert self._context is not None and self._context.config is not None
-        if any(
-            fnmatch.fnmatchcase(READ_TEXT_FILE_TOOL_NAME, pattern)
-            for pattern in self._context.config.ptc.direct_tools
-        ):
-            return None
-        return SandboxFileReads(code_tool=PTC_TOOL_NAME)
 
     @property
     def initialized(self) -> bool:
@@ -854,7 +789,7 @@ class McpAgent(ABC, ToolAgent):
     ) -> None:
         super()._validate_llm_attachment(llm, for_new_session=for_new_session)
         self._resolve_image_gen_for_llm(llm)
-        self._decide_ptc(llm, for_new_session=for_new_session)
+        self._ptc.decide(llm, for_new_session=for_new_session)
         if self._provider_managed_mcp_state.has_servers():
             if (
                 self._provider_managed_mcp_state.has_connectors()
@@ -876,8 +811,7 @@ class McpAgent(ABC, ToolAgent):
         if self._provider_managed_mcp_state.has_servers():
             llm.set_provider_managed_mcp_state(self._provider_managed_mcp_state)
 
-        self._ptc_decision = self._decide_ptc(llm)
-        self._shell.configure_for_llm(llm, canonical_ptc=self._ptc.canonical)
+        self._ptc.on_llm_attached(llm)
         self._configure_image_gen_runtime(llm)
 
     def _current_llm_supports_vision(self) -> bool:
@@ -944,16 +878,6 @@ class McpAgent(ABC, ToolAgent):
         llm: FastAgentLLMProtocol | None = None,
     ) -> int:
         return self._shell.model_tool_output_byte_limit(llm or self._llm)
-
-    def _ptc_output_byte_limit(self) -> int:
-        ptc_config = (
-            self._context.config.ptc
-            if self._context is not None and self._context.config is not None
-            else None
-        )
-        if ptc_config is not None:
-            return ptc_config.output_byte_limit
-        return DEFAULT_PTC_OUTPUT_BYTE_LIMIT
 
     def _current_shell_session_id(self) -> str | None:
         return self._shell.current_shell_session_id()
@@ -1148,7 +1072,7 @@ class McpAgent(ABC, ToolAgent):
             f"External runtime injected: {type(runtime).__name__}",
             runtime_type=type(runtime).__name__,
         )
-        self._environment_bound()
+        self._ptc.environment_bound()
 
     def set_filesystem_runtime(self, runtime: FilesystemRuntime) -> None:
         """
@@ -1162,7 +1086,7 @@ class McpAgent(ABC, ToolAgent):
             runtime: Runtime instance with tools property and read_text_file/write_text_file methods
         """
         self._shell.set_filesystem_runtime(runtime)
-        self._environment_bound()
+        self._ptc.environment_bound()
 
     async def call_tool(
         self,
@@ -1185,7 +1109,7 @@ class McpAgent(ABC, ToolAgent):
         """
         ptc_runtime = self._programmatic_tool_runtime()
         if ptc_runtime is not None and name == ptc_runtime.tool_name:
-            return await self._call_ptc_tool(
+            return await self._ptc.call_tool(
                 ptc_runtime, arguments or {}, tool_use_id, request_params=request_params
             )
         return await self._dispatch_tool_call(
@@ -1200,10 +1124,10 @@ class McpAgent(ABC, ToolAgent):
         *,
         request_params: RequestParams | None = None,
     ) -> CallToolResult:
-        if self._programmatic_tool_runtime() is not None and name in self._ptc_tool_aliases:
+        if (route := self._ptc.alias_route(name)) is not None:
             return await self._call_tool_route(
                 name,
-                self._ptc_tool_aliases[name],
+                route,
                 arguments,
                 tool_use_id,
                 request_params=request_params,
@@ -1218,8 +1142,7 @@ class McpAgent(ABC, ToolAgent):
         route: ToolRoute,
         arguments: dict[str, Any] | None,
         tool_use_id: str | None,
-        *,
-        request_params: RequestParams | None,
+        request_params: RequestParams | None = None,
     ) -> CallToolResult:
         """Call exactly the tool ``route`` names; never a tool of the other origin."""
         if route.origin == "builtin":
@@ -1231,7 +1154,7 @@ class McpAgent(ABC, ToolAgent):
         elif route.origin == "local":
             with self._codex_web_search.turn(request_params):
                 self._codex_web_search.sync()
-                tool = self._ptc_local_function(route.name)
+                tool = self._ptc.local_function(route.name)
                 if tool is not None:
                     denial = await self._codex_web_search.permission_error(
                         tool.name, arguments, tool_use_id
@@ -1257,17 +1180,6 @@ class McpAgent(ABC, ToolAgent):
             is_error=True,
         )
 
-    def _ptc_local_function(self, name: str) -> FunctionTool | None:
-        displaced = self._ptc_displaced_functions.get(name)
-        if displaced is not None and self._execution_tools.get(displaced.name) is displaced:
-            return displaced
-        tool = self._execution_tools.get(name)
-        if tool is None or is_builtin_function_metadata(tool.meta):
-            return None
-        if any(tool is moved for moved in self._ptc_displaced_functions.values()):
-            return None
-        return tool
-
     def _mcp_tool_listed(self, route: ToolRoute) -> bool:
         """Whether the agent's MCP tools still list ``route``'s exact destination."""
         tool = self._aggregator.tool_catalog().namespaced_tool(route.name)
@@ -1282,8 +1194,7 @@ class McpAgent(ABC, ToolAgent):
         name: str,
         arguments: dict[str, Any] | None,
         tool_use_id: str | None,
-        *,
-        request_params: RequestParams | None,
+        request_params: RequestParams | None = None,
     ) -> CallToolResult:
         """Call ``name`` as a local tool, or else through the MCP router."""
         with self._codex_web_search.turn(request_params):
@@ -1310,99 +1221,6 @@ class McpAgent(ABC, ToolAgent):
             request_tool_handler=request_tool_handler,
         )
 
-    def _ptc_selection(
-        self, llm: FastAgentLLMProtocol | None, *, for_new_session: bool = False
-    ) -> _PtcSelection:
-        """Resolve the PTC policy and whether a user setting, not a model default, chose it."""
-        assert self._context is not None and self._context.config is not None
-        if self._restored_ptc is not None and not for_new_session:
-            # Not explicit: an environment that cannot serve it falls back to direct tools.
-            return _PtcSelection(self._restored_ptc, explicit=False)
-        if self._context.ptc_enabled is not None:
-            return _PtcSelection(self._context.ptc_enabled, explicit=True)
-        configured = self._context.config.ptc.enabled
-        resolved = self._ptc_resolved_model(llm)
-        if resolved is None:
-            return _PtcSelection(bool(configured), explicit=configured is not None)
-        return _PtcSelection(
-            resolved.resolve_ptc_enabled(configured),
-            explicit=configured is not None or resolved.model_config.ptc is not None,
-        )
-
-    def _ptc_model_reference(self) -> str | None:
-        from fast_agent.core.model_resolution import (
-            get_context_cli_model_override,
-            resolve_model_spec,
-        )
-
-        assert self._context is not None
-        return resolve_model_spec(
-            self._context,
-            model=self.config.model,
-            cli_model=get_context_cli_model_override(self._context),
-        ).model
-
-    def _ptc_resolved_model(self, llm: FastAgentLLMProtocol | None) -> ResolvedModelSpec | None:
-        from fast_agent.llm.model_factory import ModelFactory
-
-        resolved = resolve_resolved_model(llm) if llm is not None else None
-        if isinstance(resolved, ResolvedModelSpec):
-            return resolved
-        # Initialization can build instructions/tools before an LLM is attached.
-        model = self._ptc_model_reference()
-        return ModelFactory.resolve_model_spec(model) if model else None
-
-    # ptc-vocab-v0: remove the temporary naming selection after matched rollout.
-    def _ptc_function_names(self, llm: FastAgentLLMProtocol | None = None) -> PtcFunctionNames:
-        from fast_agent.llm.model_factory import resolve_model_query_overrides
-
-        assert self._context is not None and self._context.config is not None
-        active_llm = llm or self._llm
-        resolved = resolve_resolved_model(active_llm) if active_llm is not None else None
-        if isinstance(resolved, ResolvedModelSpec):
-            override = resolved.model_config.ptc_names
-        else:
-            model = self._ptc_model_reference()
-            override = resolve_model_query_overrides(model).ptc_names if model else None
-        return override or self._context.config.ptc.function_names
-
-    def _decide_ptc(
-        self, llm: FastAgentLLMProtocol | None, *, for_new_session: bool = False
-    ) -> _PtcDecision:
-        """Decide PTC for ``llm`` here; raises if explicitly selected but unservable."""
-        if not self._context or not self._context.config:
-            return _PtcDecision(enabled=False, function_names="canonical")
-        selection = self._ptc_selection(llm, for_new_session=for_new_session)
-        decision = _PtcDecision(selection.enabled, self._ptc_function_names(llm))
-        if not selection.enabled or self._ptc_environment_supported():
-            return decision
-        if not selection.explicit:
-            # A model default must not break environments PTC cannot serve yet.
-            return replace(decision, enabled=False)
-        raise AgentConfigError(
-            "PTC currently supports local POSIX execution only",
-            "Use --no-ptc, ptc=off or ptc.enabled: false for ACP-owned, remote, Docker or "
-            "custom environments until filesystem adapters are available. "
-            "Host-local file access was not enabled.",
-        )
-
-    @property
-    def _ptc(self) -> _PtcDecision:
-        """The session's PTC decision; before an LLM is attached, from the configured model."""
-        if self._ptc_decision is None:
-            self._ptc_decision = self._decide_ptc(self._llm)
-            if self._llm is not None:
-                self._shell.configure_for_llm(self._llm, canonical_ptc=self._ptc_decision.canonical)
-        return self._ptc_decision
-
-    def _environment_bound(self) -> None:
-        """A session start bound another execution environment: decide PTC again."""
-        # If this raises, later use decides (and raises) again rather than keep the old one.
-        self._ptc_decision = None
-        self._ptc_decision = self._decide_ptc(self._llm)
-        if self._llm is not None:
-            self._shell.configure_for_llm(self._llm, canonical_ptc=self._ptc_decision.canonical)
-
     @property
     def ptc_enabled(self) -> bool:
         """Whether this session uses programmatic tool calling."""
@@ -1410,17 +1228,12 @@ class McpAgent(ABC, ToolAgent):
 
     def restore_ptc(self, enabled: bool) -> None:
         """Resume a session's PTC setting; falls back to direct tools where it cannot be served."""
-        self._restored_ptc = enabled
-        self._environment_bound()
+        self._ptc.restore(enabled)
 
     async def clear_session_ptc(self, *, refresh_instruction: bool) -> None:
         """Drop the previous session's override when starting a new conversation."""
-        if self._restored_ptc is None:
+        if not self._ptc.clear_session_override():
             return
-        self._restored_ptc = None
-        # A new model may be about to attach. Defer deciding until attachment or
-        # first use so the previous model's policy cannot reject the transition.
-        self._ptc_decision = None
         if refresh_instruction:
             from fast_agent.core.instruction_utils import apply_instruction_context
 
@@ -1428,31 +1241,20 @@ class McpAgent(ABC, ToolAgent):
 
     def _programmatic_tool_runtime(self) -> ProgrammaticToolRuntime | None:
         """Return the PTC runtime when programmatic tool calling is enabled."""
-        if not self._ptc.enabled:
-            return None
-        assert self._context is not None and self._context.config is not None
-        if self._ptc_runtime is None:
-            self._ptc_runtime = ProgrammaticToolRuntime(
-                self._context.config.ptc, ledger=self._ptc_names
-            )
-        self._ptc_runtime.function_names = self._ptc.function_names
-        self._ptc_runtime.search_enabled = self._ptc_search_setting()
-        self._ptc_runtime.search_forced = self._context.ptc_search_forced
-        return self._ptc_runtime
+        return self._ptc.ensure_runtime()
+
+    @property
+    def _ptc_runtime(self) -> ProgrammaticToolRuntime | None:
+        return self._ptc.current_runtime
+
+    @_ptc_runtime.setter
+    def _ptc_runtime(self, runtime: ProgrammaticToolRuntime | None) -> None:
+        self._ptc.current_runtime = runtime
 
     @property
     def ptc_mention_names(self) -> frozenset[str] | None:
         """Names ``^tool:`` mentions resolve, from the latest catalogue (see ``ToolMentionNamesProvider``)."""
-        runtime = self._programmatic_tool_runtime()
-        if runtime is None or not runtime.catalog.functions:
-            return None
-        return runtime.catalog.mention_names
-
-    def _ptc_search_setting(self) -> bool:
-        assert self._context is not None and self._context.config is not None
-        if self._context.ptc_search is not None:
-            return self._context.ptc_search
-        return self._context.config.ptc.search
+        return self._ptc.mention_names
 
     @property
     def ptc_search_enabled(self) -> bool:
@@ -1461,8 +1263,7 @@ class McpAgent(ABC, ToolAgent):
         Server instructions then omit per-server tool lists, so the system prompt neither
         lists deferred functions nor changes when servers' tools change.
         """
-        runtime = self._programmatic_tool_runtime()
-        return runtime is not None and runtime.vocabulary == 1 and runtime.search_enabled
+        return self._ptc.search_enabled
 
     def _ptc_environment_supported(self) -> bool:
         """Do not route another environment's paths into the local PTC pass-through."""
@@ -1471,223 +1272,37 @@ class McpAgent(ABC, ToolAgent):
     @property
     def ptc_bindings(self) -> PtcBindings:
         """Saved Python and listed names mapped to their original destinations."""
-        return self._ptc_names.snapshot()
+        return self._ptc.bindings
 
     async def restore_ptc_bindings(self, bindings: PtcBindings) -> frozenset[str]:
         """Apply the saved assignments and return unresolved Python names."""
-        self._ptc_names.restore(bindings)
-        runtime = self._programmatic_tool_runtime()
-        if runtime is None or runtime.vocabulary != 1:
-            return frozenset()
-        # Reconcile what is already connected. Normal discovery can resolve more later.
-        await self._list_tools(discover_mcp=False)
-        return runtime.catalog.retired
+        return await self._ptc.restore_bindings(
+            bindings,
+            reconcile_tools=lambda: self._list_tools(discover_mcp=False),
+        )
 
     @property
     def ptc_store(self) -> SandboxStore | None:
         """Values PTC code kept with ``store()``; sessions save and restore them."""
-        runtime = self._programmatic_tool_runtime()
-        return runtime.store if runtime is not None else None
+        return self._ptc.store
 
-    def _ptc_working_directory(self) -> str:
-        """Resolve local sandbox paths against the agent's effective working directory."""
-        return self._shell.effective_working_directory()
+    def _resolve_namespaced_mcp_tool_name(self, name: str) -> str | None:
+        tool = self._aggregator.tool_catalog().resolve_tool(name)
+        return tool.namespaced_tool_name if tool is not None else None
 
     def _model_call_blocked(self, name: str) -> bool:
         """Check the final MCP destination without restricting trusted host calls."""
-        if self._handles_tool_locally(name) or (
-            self._programmatic_tool_runtime() is not None and name in self._ptc_tool_aliases
-        ):
+        if self._handles_tool_locally(name) or self._ptc.has_alias(name):
             return False
         tool = self._aggregator.tool_catalog().resolve_tool(name)
         return tool is not None and not self._tool_matches_filter(tool.namespaced_tool_name)
 
     def _unavailable_tool_hint(self, name: str) -> str | None:
-        runtime = self._programmatic_tool_runtime()
-        hint = runtime.unavailable_tool_hint(name) if runtime is not None else None
-        if (
-            hint is not None
-            or self._handles_tool_locally(name)
-            or (runtime is not None and name in self._ptc_tool_aliases)
-        ):
-            return hint
-        # The MCP router also accepts unprefixed aliases. They must not bypass PTC.
-        tool = self._aggregator.tool_catalog().resolve_tool(name)
-        return (
-            runtime.unavailable_tool_hint(tool.namespaced_tool_name)
-            if runtime is not None and tool is not None
-            else None
+        return self._ptc.unavailable_tool_hint(
+            name,
+            handles_locally=self._handles_tool_locally(name),
+            resolve_namespaced_mcp_name=self._resolve_namespaced_mcp_tool_name,
         )
-
-    async def _call_ptc_tool(
-        self,
-        runtime: ProgrammaticToolRuntime,
-        arguments: dict[str, Any],
-        tool_use_id: str | None,
-        *,
-        request_params: RequestParams | None,
-    ) -> CallToolResult:
-        """Run the code tool, reporting it to ACP as the parent of its nested calls."""
-        # Local import: the fast_agent.acp package is only needed on this path.
-        from fast_agent.acp.tool_call_context import acp_tool_call_context
-
-        tool_handler = self.tool_handler_for(request_params)
-        acp_call_id: str | None = None
-        if tool_handler is not None:
-            with suppress(Exception):
-                acp_call_id = await tool_handler.on_tool_start(
-                    runtime.tool_name, "local", arguments, tool_use_id
-                )
-
-        # Use the same snapshot for dispatch and display, even if the tool roster refreshes.
-        catalog = runtime.catalog
-        transcript = self.display.ptc_tool_display(self._name)
-
-        async def dispatch(
-            nested_name: str, nested_arguments: dict[str, Any], call_id: str
-        ) -> CallToolResult:
-            route = catalog.routes.get(nested_name)
-            tool = catalog.tools.get(nested_name)
-            with acp_tool_call_context(parent_tool_call_id=acp_call_id):
-                if (
-                    transcript is not None
-                    and route is not None
-                    and route.origin != "builtin"
-                    and tool is not None
-                    and (tool.meta or {}).get("variant") not in ("code", "shell", "shell_process")
-                ):
-                    try:
-                        transcript.start(route, tool, nested_arguments, call_id)
-                    except Exception:
-                        self.logger.debug("Could not preview PTC arguments", exc_info=True)
-                    else:
-                        started = time.perf_counter()
-                        result: CallToolResult | None = None
-                        cancelled = False
-                        try:
-                            result = await self._call_tool_route(
-                                nested_name,
-                                route,
-                                nested_arguments,
-                                call_id,
-                                request_params=request_params,
-                            )
-                            return result
-                        except asyncio.CancelledError:
-                            cancelled = True
-                            raise
-                        finally:
-                            timing_ms = (time.perf_counter() - started) * 1000
-                            with suppress(Exception):
-                                if (
-                                    transcript.finish(
-                                        call_id,
-                                        result=result,
-                                        cancelled=cancelled,
-                                        timing_ms=timing_ms,
-                                    )
-                                    and result is not None
-                                ):
-                                    self.display.show_tool_result(
-                                        result,
-                                        name=self._name,
-                                        tool_name=nested_name,
-                                        tool_call_id=call_id,
-                                        timing_ms=timing_ms,
-                                        source_label="PTC",
-                                    )
-                if transcript is not None:
-                    transcript.seal()
-                return await self._call_ptc_nested_tool(
-                    nested_name,
-                    nested_arguments,
-                    call_id,
-                    route=route,
-                    request_params=request_params,
-                )
-
-        def on_search(
-            call_id: str, search_arguments: dict[str, Any], result: ToolSearchResult
-        ) -> None:
-            if transcript is not None:
-                transcript.seal()
-            self.display.show_tool_search(
-                search_arguments, result, name=self._name, tool_call_id=call_id
-            )
-
-        try:
-            result = await runtime.execute(
-                arguments,
-                dispatch,
-                catalog=catalog,
-                parent_call_id=tool_use_id,
-                cwd=self._ptc_working_directory(),
-                on_search=on_search,
-            )
-        finally:
-            if transcript is not None:
-                with suppress(Exception):
-                    transcript.close()
-        if tool_handler is not None and acp_call_id is not None:
-            error = None
-            if result.is_error:
-                error = "\n".join(
-                    block.text for block in result.content if isinstance(block, TextContent)
-                )
-            with suppress(Exception):
-                await tool_handler.on_tool_complete(
-                    acp_call_id,
-                    not result.is_error,
-                    None if result.is_error else list(result.content),
-                    error,
-                )
-        return result
-
-    async def _call_ptc_nested_tool(
-        self,
-        name: str,
-        arguments: dict[str, Any],
-        call_id: str,
-        *,
-        route: ToolRoute | None,
-        request_params: RequestParams | None,
-    ) -> CallToolResult:
-        """Run a tool called from PTC sandbox code through the normal dispatch path.
-
-        ``route`` is the tool's origin in the run's catalogue; legacy profile calls have none.
-        """
-        is_subagent = self._is_builtin_subagent_tool(self._tool_display_metadata(name))
-        if is_subagent:
-            self._show_subagent_message(arguments)
-        else:
-            self.display.show_tool_call(
-                name,
-                arguments,
-                name=self._name,
-                tool_call_id=call_id,
-                source_label="PTC",
-            )
-        started = time.perf_counter()
-        if route is None:
-            result = await self._call_unrouted_tool(
-                name, arguments, call_id, request_params=request_params
-            )
-        else:
-            result = await self._call_tool_route(
-                name, route, arguments, call_id, request_params=request_params
-            )
-        if is_subagent:
-            await self._show_subagent_result(result)
-        else:
-            self.display.show_tool_result(
-                result,
-                name=self._name,
-                tool_name=name,
-                timing_ms=round((time.perf_counter() - started) * 1000, 2),
-                tool_call_id=call_id,
-                source_label="PTC",
-            )
-        return result
 
     async def _call_local_tool(
         self,
@@ -2190,9 +1805,8 @@ class McpAgent(ABC, ToolAgent):
 
         Mirrors the dispatch order in ``call_tool`` and ``_call_local_tool``.
         """
-        ptc_runtime = self._programmatic_tool_runtime()
         return (
-            (ptc_runtime is not None and name == ptc_runtime.tool_name)
+            self._ptc.owns_tool(name)
             or self._is_external_runtime_tool(name)
             or self._shell.is_filesystem_runtime_tool(name)
             or (self._skill_reader is not None and name == READ_SKILL_TOOL_NAME)
@@ -2411,7 +2025,7 @@ class McpAgent(ABC, ToolAgent):
     ) -> tuple[CallToolResult, ToolResultDisplayMetadata]:
         if not call.is_local_shell:
             byte_limit = (
-                self._ptc_output_byte_limit()
+                self._ptc.output_byte_limit()
                 if self._is_ptc_tool_call(call)
                 else self._model_tool_output_byte_limit()
             )
@@ -2433,12 +2047,7 @@ class McpAgent(ABC, ToolAgent):
         return result, tool_result_display_metadata(result)
 
     def _is_ptc_tool_call(self, call: PlannedMcpToolCall) -> bool:
-        ptc_runtime = self._programmatic_tool_runtime()
-        return (
-            ptc_runtime is not None
-            and call.namespaced_tool is None
-            and call.tool_name == ptc_runtime.tool_name
-        )
+        return call.namespaced_tool is None and self._ptc.owns_tool(call.tool_name)
 
     def _is_runtime_read_text_file_call(self, call: PlannedMcpToolCall) -> bool:
         return (
@@ -2463,22 +2072,7 @@ class McpAgent(ABC, ToolAgent):
                 )
                 return None
 
-        ptc_runtime = self._programmatic_tool_runtime()
-        if ptc_runtime is None:
-            return None
-        try:
-            return store_tool_result(
-                ptc_runtime.store,
-                result,
-                tool_name=call.display_tool_name,
-                ptc_tool_name=ptc_runtime.tool_name,
-            )
-        except Exception as exc:
-            self.logger.warning(
-                "Failed to retain full tool result in PTC store",
-                data={"tool_name": call.display_tool_name, "error": str(exc)},
-            )
-            return None
+        return self._ptc.retain_tool_result(result, display_tool_name=call.display_tool_name)
 
     @staticmethod
     def _store_planned_tool_result(
@@ -2616,9 +2210,8 @@ class McpAgent(ABC, ToolAgent):
         is_filesystem_runtime_tool: bool,
         route_to_namespaced_candidate: bool,
     ) -> dict[str, Any] | None:
-        ptc_runtime = self._programmatic_tool_runtime()
-        if ptc_runtime is not None and tool_name == ptc_runtime.tool_name:
-            return ptc_runtime.tool_meta()
+        if (ptc_metadata := self._ptc.tool_metadata(tool_name)) is not None:
+            return ptc_metadata
         if (shell_metadata := self._shell.shell_tool_metadata(tool_name, tool_args)) is not None:
             return shell_metadata
         if is_external_runtime_tool and self._external_runtime is not None:
@@ -2661,9 +2254,8 @@ class McpAgent(ABC, ToolAgent):
         lookup_name = tool_name.strip()
         if not lookup_name:
             return None
-        ptc_runtime = self._programmatic_tool_runtime()
-        if ptc_runtime is not None and lookup_name == ptc_runtime.tool_name:
-            return ptc_runtime.tool_meta()
+        if (ptc_metadata := self._ptc.tool_metadata(lookup_name)) is not None:
+            return ptc_metadata
         if (shell_metadata := self._shell.shell_tool_metadata(lookup_name, {})) is not None:
             return shell_metadata
 
@@ -2796,62 +2388,20 @@ class McpAgent(ABC, ToolAgent):
                     tools = (await self.list_tools()).tools
                 # Only point the model at search when this request exposes the sandbox.
                 if any(tool.name == ptc_runtime.tool_name for tool in tools):
-                    messages = self._with_tool_sources_notice(ptc_runtime, messages, request_params)
+                    messages = self._ptc.with_tool_sources_notice(
+                        ptc_runtime,
+                        messages,
+                        request_params,
+                        history=self.message_history,
+                    )
             return await super()._generate_tool_turn_impl(
                 messages, request_params, tools, refresh_tools=refresh_tools
             )
 
-    def _with_tool_sources_notice(
-        self,
-        runtime: ProgrammaticToolRuntime,
-        messages: list[PromptMessageExtended],
-        request_params: RequestParams | None,
-    ) -> list[PromptMessageExtended]:
-        """Append the searchable source roster to a user prompt when it changed.
-
-        The roster travels in the conversation rather than in the ``exec_sandbox`` description
-        or system prompt, so connecting a server does not rewrite cached context. The last
-        roster sent is read back from history since the last compaction checkpoint: after
-        ``/clear``, a resume or compaction it is sent again. When search goes inactive, a
-        one-line notice retracts an announced roster.
-        """
-        if not messages:
-            return messages
-        last = messages[-1]
-        if not is_user_prompt(last) or OPENAI_COMPACTION_TRIGGER in (last.channels or {}):
-            return messages
-        use_history = (
-            request_params.use_history
-            if request_params is not None and "use_history" in request_params.model_fields_set
-            else self.config.use_history
-        )
-        context = [*self.message_history, *messages] if use_history else messages
-        announced = _last_tool_sources_fingerprint(context)
-        catalog = runtime.catalog
-        if catalog.search_active:
-            fingerprint, text = catalog.roster.fingerprint, catalog.roster.render()
-        elif announced in {None, _INACTIVE_TOOL_SOURCES}:
-            return messages
-        else:
-            fingerprint, text = _INACTIVE_TOOL_SOURCES, _TOOL_SOURCES_RETRACTION
-        if announced == fingerprint:
-            return messages
-        notice = TextContent(
-            type="text", text=text, meta={TOOL_SOURCES_FINGERPRINT_META: fingerprint}
-        )
-        return [*messages[:-1], last.model_copy(update={"content": [*last.content, notice]})]
-
     def clear(self, *, clear_prompts: bool = False) -> None:
         super().clear(clear_prompts=clear_prompts)
-        self._reset_ptc_conversation()
+        self._ptc.reset_conversation()
         self._codex_web_search.history_loaded(None)
-
-    def _reset_ptc_conversation(self) -> None:
-        if self._ptc_runtime is not None:
-            self._ptc_runtime.reset_conversation()
-        else:
-            self._ptc_names.clear()
-        self._ptc_tool_aliases.clear()
 
     def load_message_history(
         self, messages: list[PromptMessageExtended] | None, *, clear_state: bool = False
@@ -2859,7 +2409,7 @@ class McpAgent(ABC, ToolAgent):
         if clear_state:
             # Reset provider/agent state without overwriting persisted search identity.
             super().clear(clear_prompts=True)
-            self._reset_ptc_conversation()
+            self._ptc.reset_conversation()
         super().load_message_history(messages)
         self._codex_web_search.history_loaded(messages)
 
@@ -2886,170 +2436,44 @@ class McpAgent(ABC, ToolAgent):
             for tool in mcp_tools
         ]
         local_tools = await self._additional_runtime_tools()
-        # ptc-vocab-v0: preserve parent merging/order for the profile comparison arm.
-        routes: dict[str, ToolRoute] = {}
-        if ptc_runtime is not None and ptc_runtime.vocabulary == 1:
-            merged_tools, routes = self._merge_ptc_tools(
-                list(zip(mcp_tools, mcp_routes, strict=True)), local_tools
-            )
-        else:
-            # Preserve direct-mode precedence and names.
+        if ptc_runtime is None:
             merged_tools = list(mcp_tools)
             self._append_unique_tools(
                 merged_tools, {tool.name for tool in merged_tools}, local_tools
             )
+            return ListToolsResult(tools=merged_tools)
 
-        if ptc_runtime is not None:
-            model_params = self._shell.resolve_shell_model_params(self._llm)
-            filesystem_tools = self._shell.filesystem_tool_names()
-            merged_tools = ptc_runtime.model_tools(
-                merged_tools,
-                sources=self._ptc_function_sources(routes),
-                unavailable_sources=self._ptc_unavailable_sources(mcp_tools),
-                events_sources=self.events_capable_servers(),
-                routes=routes,
-                file_read=self._shell.shell_runtime_enabled
-                or READ_TEXT_FILE_TOOL_NAME in filesystem_tools,
-                file_write=self._shell.shell_runtime_enabled
-                or WRITE_TEXT_FILE_TOOL_NAME in filesystem_tools,
-                tool_format=ptc_runtime.resolve_tool_format(
-                    model_params.ptc_tool_format if model_params is not None else None
-                ),
-                output_guidance=ptc_runtime.resolve_output_guidance(
-                    model_params.ptc_output_guidance if model_params is not None else None
-                ),
-                result_byte_limit=self._ptc_output_byte_limit(),
-            )
-        return ListToolsResult(tools=merged_tools)
+        tools = self._ptc.build_model_tools(
+            ptc_runtime,
+            mcp_tools=mcp_tools,
+            mcp_routes=mcp_routes,
+            local_tools=local_tools,
+            aggregator=self._aggregator,
+            card_tool_names=self.card_tool_names,
+            agent_tool_names=self.agent_backed_tools.keys(),
+            events_sources=self.events_capable_servers(),
+            model_params=self._shell.resolve_shell_model_params(self._llm),
+            shell_runtime_enabled=self._shell.shell_runtime_enabled,
+            filesystem_tools=self._shell.filesystem_tool_names(),
+            has_read_text_file_tool=self.has_filesystem_read_text_file_tool,
+        )
+        return ListToolsResult(tools=tools)
 
     async def tool_surface(self) -> ToolSurface:
         """Describe every tool the model can reach, including those only callable from PTC code."""
         model_tools = (await self.list_tools()).tools
-        ptc_runtime = self._programmatic_tool_runtime()
-        if ptc_runtime is None:
-            return ToolSurface.direct(model_tools)
-        seen = (
-            seen_tool_signatures(self.message_history)
-            if ptc_runtime.catalog.search_active
-            else frozenset()
-        )
-        return ptc_runtime.surface(model_tools, seen_signatures=seen)
+        return self._ptc.tool_surface(model_tools, history=self.message_history)
+
+    def _displace_local_tool(self, original_name: str, displaced: FunctionTool) -> None:
+        card_tool = original_name in self._card_tool_names
+        self.remove_tool(original_name)
+        self.add_tool(displaced)
+        if card_tool:
+            self._card_tool_names.add(displaced.name)
 
     def reserve_ptc_builtin_name(self, name: str) -> bool:
         """Move an installed user function aside before installing a canonical PTC built-in."""
-        if not self._ptc.canonical:
-            return False
-        tool = self._execution_tools[name]
-        alias = f"{name}_tool"
-        suffix = 2
-        while alias in self._execution_tools or alias in self._ptc_names.listed:
-            alias = f"{name}_tool_{suffix}"
-            suffix += 1
-        card_tool = name in self._card_tool_names
-        self.remove_tool(name)
-        displaced = tool.model_copy(update={"name": alias})
-        self._ptc_displaced_functions[name] = displaced
-        self.add_tool(displaced)
-        if card_tool:
-            self._card_tool_names.add(alias)
-        self.logger.warning(f"PTC tool '{name}' conflicts with a built-in; exposed as '{alias}'")
-        return True
-
-    def _merge_ptc_tools(
-        self, mcp_tools: list[tuple[Tool, ToolRoute]], local_tools: list[Tool]
-    ) -> tuple[list[Tool], dict[str, ToolRoute]]:
-        """Keep built-in routes intact; give colliding external tools explicit aliases.
-
-        Aliases are stable for the conversation: a tool keeps its alias across refreshes, and
-        an alias once assigned is never reused for another tool. When a local and an MCP tool
-        share a name, the one that held it first keeps it; the other stays aliased even after
-        the first holder leaves. Also returns each external tool's route by listed name.
-        """
-        # Only local tools are built-ins; the aggregator strips remote ownership claims.
-        builtins = [tool for tool in local_tools if is_builtin_tool(tool)]
-        original_names = {
-            moved.name: name
-            for name, moved in self._ptc_displaced_functions.items()
-            if self._execution_tools.get(moved.name) is moved
-        }
-        others = mcp_tools + [
-            (tool, ToolRoute("local", original_names.get(tool.name, tool.name)))
-            for tool in local_tools
-            if not is_builtin_tool(tool)
-        ]
-        reserved = {tool.name for tool in builtins} | {PTC_TOOL_NAME}
-        if self.has_filesystem_read_text_file_tool:
-            reserved.add(READ_TEXT_FILE_TOOL_NAME)
-        listed = self._ptc_names.listed
-        previous_alias = {route: name for name, route in listed.items() if route.name != name}
-        occupied = reserved | listed.keys() | {tool.name for tool, _ in others}
-        local_names = {tool.name for tool in local_tools}
-        aliases: dict[str, ToolRoute] = {}
-        routes = {tool.name: ToolRoute("builtin", tool.name) for tool in builtins}
-        for name, route in routes.items():
-            listed.setdefault(name, route)
-        merged = list(builtins)
-
-        # The MCP tool wins a simultaneous first listing; thereafter the saved owner wins.
-        for tool, target in sorted(
-            others, key=lambda item: (item[0].name, item[1].origin == "local")
-        ):
-            alias = previous_alias.get(target)
-            if alias is None and (tool.name in reserved or listed.get(tool.name, target) != target):
-                alias = f"{target.name}_tool"
-                suffix = 2
-                while alias in occupied:
-                    alias = f"{target.name}_tool_{suffix}"
-                    suffix += 1
-                self.logger.warning(
-                    f"PTC tool '{tool.name}' conflicts with a reserved or existing name; "
-                    f"exposed as '{alias}'"
-                )
-            if alias is not None:
-                occupied.add(alias)
-                aliases[alias] = target
-                tool = tool.model_copy(
-                    update={
-                        "name": alias,
-                        "description": f"Tool `{tool.name}`.\n\n{tool.description or ''}",
-                    }
-                )
-            elif target.origin == "mcp" and tool.name in local_names:
-                aliases[tool.name] = target
-            listed[tool.name] = target
-            routes[tool.name] = target
-            merged.append(tool)
-        self._ptc_tool_aliases = aliases
-        return merged, routes
-
-    def _ptc_function_sources(self, routes: Mapping[str, ToolRoute]) -> dict[str, str]:
-        """Source groups by listed name: MCP servers' display names, card and agent tools."""
-        local = {name: CARD_SOURCE for name in self.card_tool_names}
-        local.update({name: AGENTS_SOURCE for name in self.agent_backed_tools})
-        sources = dict(local)
-        for name, route in routes.items():
-            if route.destination is not None:
-                sources[name] = self._aggregator.server_display_name(route.destination.server_name)
-            elif route.origin == "local" and route.name in local:
-                sources[name] = local[route.name]
-            else:
-                sources.pop(name, None)
-        return sources
-
-    def _ptc_unavailable_sources(self, mcp_tools: list[Tool]) -> dict[str, str]:
-        """Attached servers that contribute no functions, e.g. not connected yet.
-
-        A server whose tools the agent's tool filter excludes is not listed: it is not
-        missing, just not a source for this agent.
-        """
-        loaded = {get_server_name(tool.name) for tool in mcp_tools if is_namespaced_name(tool.name)}
-        catalog = self._aggregator.tool_catalog()
-        unavailable: dict[str, str] = {}
-        for server_name in self._aggregator.server_names:
-            name = self._aggregator.server_display_name(server_name)
-            if name not in loaded and not catalog.server_tool_names(server_name):
-                unavailable[name] = "no functions loaded"
-        return unavailable
+        return self._ptc.reserve_builtin_name(name)
 
     @staticmethod
     def _append_unique_tools(
@@ -3094,9 +2518,11 @@ class McpAgent(ABC, ToolAgent):
 
     def _filesystem_runtime_tools(self) -> list[Tool]:
         # Sandbox open() replaces read_text_file; decided live, like the guidance naming it.
-        return self._shell.filesystem_runtime_tools(
-            sandbox_reads=self._sandbox_file_reads() is not None
+        sandbox_reads = (
+            self._ptc.sandbox_file_reads(shell_runtime_enabled=self._shell.shell_runtime_enabled)
+            is not None
         )
+        return self._shell.filesystem_runtime_tools(sandbox_reads=sandbox_reads)
 
     def _skill_reader_fallback_tool(self) -> Tool | None:
         if (
