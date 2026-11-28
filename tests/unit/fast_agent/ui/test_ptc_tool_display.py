@@ -43,7 +43,12 @@ async def test_quick_call_separates_arguments_and_results(monkeypatch: pytest.Mo
         transcript.start(
             _ROUTE,
             _tool(),
-            {"api_key": "a secret", "repo": "a/b", "cursor": "opaque cursor"},
+            {
+                "api_key": "a secret",
+                "repo": "a/b",
+                "cursor": "opaque cursor",
+                "pageToken": "α",
+            },
             "call_abcde:ptc-1",
         )
         transcript.finish("call_abcde:ptc-1", result=result, timing_ms=28)
@@ -52,7 +57,9 @@ async def test_quick_call_separates_arguments_and_results(monkeypatch: pytest.Mo
     assert "test · lookup · ✓ 28ms · 1 item returned" in header
     assert request.startswith("   in:  repo=a/b")
     assert "api_key=<redacted>" in request
-    assert "cursor=<set>" in request
+    assert "cursor=<13 chars>" in request
+    assert "pageToken=<1 char>" in request
+    assert "α" not in output.get()
     assert "a secret" not in output.get()
     assert "opaque cursor" not in output.get()
     assert response == "   out: a"
@@ -283,8 +290,8 @@ async def test_serial_read_deltas_keep_cursor_opaque_and_failures_self_contained
                 (_ROUTE, filters, empty),
                 (other, filters, empty),
                 (_ROUTE, {**filters, "cursor": "opaque-first"}, empty),
-                (_ROUTE, {**filters, "cursor": "opaque-next"}, empty),
-                (_ROUTE, {**filters, "cursor": "opaque-next"}, empty),
+                (_ROUTE, {**filters, "cursor": "opaque-other"}, empty),
+                (_ROUTE, {**filters, "cursor": "opaque-other"}, empty),
                 (_ROUTE, {**filters, "cursor": "opaque-bad"}, failed),
                 (_ROUTE, filters, empty),
             ]
@@ -297,10 +304,10 @@ async def test_serial_read_deltas_keep_cursor_opaque_and_failures_self_contained
     assert inputs == [
         "in:  repo=owner/a · limit=2",
         "in:  repo=owner/a · limit=2",
-        "in:  Δ cursor set",
-        "in:  Δ cursor changed",
+        "in:  Δ cursor=<12 chars>",
+        "in:  Δ cursor=<12 chars> (changed)",
         "in:  same args",
-        "in:  repo=owner/a · limit=2 · cursor=<set>",
+        "in:  repo=owner/a · limit=2 · cursor=<10 chars>",
         "in:  repo=owner/a · limit=2",
     ]
     assert "   err: Invalid cursor" in lines

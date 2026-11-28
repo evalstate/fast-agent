@@ -55,9 +55,10 @@ count on the header. Arguments use an amber `in:` row, result previews a cyan
 Successful serial reads of the same resolved tool in one cell can use a short
 `in: Δ` row for changed arguments. The comparison is with the previous
 successful, non-overlapping call to that tool, even if other tools ran between
-them. `cursor changed` means the input value differs but still displays as
-`<set>`; it does not say where the cursor came from, whether it advanced, or
-whether more results are available. Failed and cancelled calls keep their own
+them. Opaque strings show their length, for example `cursor=<10 chars>`,
+without revealing the value. `Δ cursor=<10 chars> (changed)` means the input
+differs, even if its length stayed the same. It does not say where the cursor
+came from, whether it advanced, or whether more results are available. Failed and cancelled calls keep their own
 argument summary. An overlapping burst can show identical arguments once if
 the tool declares itself read-only. A call that hasn't
 finished after about 600 ms gets a `running…` line first; a slow batch shows

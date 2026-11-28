@@ -67,6 +67,7 @@ class _Argument:
     key: str
     value: str
     fingerprint: bytes
+    opaque: bool = False
 
 
 def _arguments(
@@ -84,15 +85,17 @@ def _arguments(
     summary = {}
     for key in keys:
         value = arguments[key]
-        if is_sensitive(key):
+        sensitive = is_sensitive(key)
+        opaque = not sensitive and isinstance(value, str) and _opaque_argument(key)
+        if sensitive:
             label = "<redacted>"
         elif isinstance(value, list):
             label = f"[{format_count(len(value), 'item')}]"
         elif isinstance(value, dict):
             label = f"{{{format_count(len(value), 'field')}}}"
         elif isinstance(value, str):
-            if _opaque_argument(key):
-                label = "<set>"
+            if opaque:
+                label = f"<{format_count(len(value), 'char')}>"
             else:
                 label = single_line_label(value) or '""'
                 if not label.startswith('"') and any(c.isspace() for c in label):
@@ -104,7 +107,7 @@ def _arguments(
         # Compare the original JSON values, not a clipped, redacted or count-only label.
         canonical = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
         summary[key] = _Argument(
-            single_line_label(key), text.plain, hashlib.sha256(canonical.encode()).digest()
+            single_line_label(key), text.plain, hashlib.sha256(canonical.encode()).digest(), opaque
         )
     return summary
 
@@ -349,12 +352,13 @@ class PtcToolDisplay:
                 old = previous.get(key)
                 if old is not None and old.fingerprint == arg.fingerprint:
                     unchanged = True
-                elif old is None and _opaque_argument(key) and arg.value == "<set>":
-                    changes.append(Text(f"{arg.key} set", "yellow"))
-                elif old is not None and old.value == arg.value:
+                elif old is not None and old.value == arg.value and not arg.opaque:
                     changes.append(Text(f"{arg.key} changed", "yellow"))
                 else:
-                    changes.append(Text.assemble((f"{arg.key}=", "dim"), (arg.value, "yellow")))
+                    change = Text.assemble((f"{arg.key}=", "dim"), (arg.value, "yellow"))
+                    if arg.opaque and old is not None and old.opaque:
+                        change.append(" (changed)", "dim")
+                    changes.append(change)
             for key, arg in previous.items():
                 if key not in args:
                     changes.append(Text(f"{arg.key} omitted", "yellow"))
