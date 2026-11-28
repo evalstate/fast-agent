@@ -21,12 +21,9 @@ from fast_agent.tools.events_tool import EVENTS_TOOL_NAME
 from fast_agent.tools.shell_process import process_result_metadata
 from fast_agent.ui import console
 from fast_agent.ui.display_suppression import display_tools_enabled
+from fast_agent.ui.events_tool_display import events_pending, preview_events_result
 from fast_agent.ui.tool_call_ids import format_tool_call_id
-from fast_agent.ui.tool_result_preview import (
-    preview_events_result,
-    preview_tool_result,
-    single_line_label,
-)
+from fast_agent.ui.tool_result_preview import preview_tool_result, single_line_label
 from fast_agent.utils.count_display import format_count
 
 if TYPE_CHECKING:
@@ -36,6 +33,7 @@ if TYPE_CHECKING:
 
     from fast_agent.config import ToolDisplaySettings
     from fast_agent.ptc.catalog import ToolRoute
+    from fast_agent.ui.events_tool_display import EventsActivity
     from fast_agent.ui.tool_result_preview import ToolResultPreview
 
 _SLOW_CALL_SECONDS = 0.6
@@ -131,6 +129,8 @@ class _Call:
     preview: ToolResultPreview | None = None
     serial_read: bool = False
     previous: dict[str, _Argument] | None = None
+    events_pending: str | None = None
+    events_activity: EventsActivity | None = None
 
 
 @dataclass(slots=True)
@@ -291,17 +291,22 @@ class PtcToolDisplay:
         self, route: ToolRoute, tool: Tool, arguments: Mapping[str, object], call_id: str
     ) -> None:
         self._shell_tail = None
+        is_events = route.origin == "builtin" and route.name == EVENTS_TOOL_NAME
+        pending = None
+        if is_events:
+            pending = events_pending(arguments if self._settings.arguments != "none" else {})
         preview = (
             _arguments(arguments, tool, self._is_sensitive)
-            if self._settings.arguments != "none"
+            if not is_events and self._settings.arguments != "none"
             else {}
         )
         read_only = (
-            tool.annotations is not None
+            not is_events
+            and tool.annotations is not None
             and tool.annotations.read_only_hint is True
             and tool.annotations.destructive_hint is not True
         )
-        call = _Call(call_id, preview)
+        call = _Call(call_id, preview, events_pending=pending)
         previous = self._previous.pop(route, None)
         if read_only and self._settings.arguments != "none":
             overlaps = [active for batch, active in self._active.values() if batch.route == route]
@@ -360,11 +365,10 @@ class PtcToolDisplay:
                             :160
                         ]
                         break
+            elif call.events_pending is not None:
+                call.events_activity = preview_events_result(result)
             else:
-                if batch.route.origin == "builtin" and batch.route.name == EVENTS_TOOL_NAME:
-                    call.preview = preview_events_result(result)
-                else:
-                    call.preview = preview_tool_result(result)
+                call.preview = preview_tool_result(result)
         if call.serial_read and call.status == "done":
             self._previous[batch.route] = call.arguments
         if not batch.pending:
@@ -461,6 +465,10 @@ class PtcToolDisplay:
         print_compact_ptc_rows(*rows)
 
     def _show_single(self, batch: _Batch, call: _Call, *, pending: bool = False) -> None:
+        if call.events_pending is not None:
+            self._show_events(batch, call, call.events_pending, pending=pending)
+            return
+
         header = self._header(batch, pending=pending, error=call.status == "failed")
         outcome = (
             self._correlation(batch, "running…")
@@ -480,7 +488,48 @@ class PtcToolDisplay:
             prefix = Text("   out: ", "cyan")
             if not call.preview.is_collection:
                 prefix.append(f"{call.preview.status} · ", "dim")
-            rows.extend(call.preview.body_rows(width, prefix=prefix))
+            if (detail := call.preview.body(width, prefix=prefix)) is not None:
+                rows.append(detail)
+        print_compact_ptc_rows(*rows)
+
+    def _show_events(self, batch: _Batch, call: _Call, request: str, *, pending: bool) -> None:
+        header = self._header(batch, pending=pending, error=call.status == "failed")
+        activity = call.events_activity
+        tail = Text(style="dim")
+        details: tuple[str, ...] = ()
+        style = ""
+        if pending:
+            summary = request
+        else:
+            if activity is not None:
+                summary, details = activity.summary, activity.details
+            elif call.status == "failed":
+                summary, style = "Failed", "red"
+                if call.error_detail:
+                    details = (call.error_detail,)
+            elif call.status == "cancelled":
+                summary, style = "Cancelled", "yellow"
+            else:
+                summary = "Done"
+            tail.append(self._format_elapsed(call.timing_ms / 1000))
+        if batch.announced and (short := format_tool_call_id(call.call_id)):
+            if tail:
+                tail.append(" · ")
+            tail.append(short)
+        width = compact_ptc_width()
+        header.append(" · ", "dim")
+        headline = Text(summary, style)
+        suffix = Text.assemble((" · ", "dim"), tail) if tail else Text()
+        headline.truncate(max(0, width - header.cell_len - suffix.cell_len), overflow="ellipsis")
+        header.append_text(headline)
+        header.append_text(suffix)
+        header.truncate(width, overflow="ellipsis")
+        rows = [header]
+        for index, detail in enumerate(details, 1):
+            branch = "╰─" if index == len(details) else "├─"
+            row = Text.assemble((f"   {branch} ", "dim magenta"), (detail, style))
+            row.truncate(width, overflow="ellipsis")
+            rows.append(row)
         print_compact_ptc_rows(*rows)
 
     def _request_row(self, call: _Call, *, show_delta: bool) -> Text | None:

@@ -24,7 +24,6 @@ _COLLECTIONS = {
     "results": "item",
 }
 _MAX_JSON_PREVIEW_CHARS = 64_000
-_MAX_EVENT_ROWS = 3
 
 
 def single_line_label(value: str) -> str:
@@ -38,23 +37,6 @@ class ToolResultPreview:
     labels: tuple[str, ...] = ()
     remaining: int = 0
     is_collection: bool = False
-    stack_labels: bool = False
-
-    def body_rows(self, width: int, *, prefix: Text) -> list[Text]:
-        if not self.stack_labels:
-            row = self.body(width, prefix=prefix)
-            return [row] if row is not None else []
-
-        details = [Text(label, "cyan") for label in self.labels]
-        if self.remaining:
-            details.append(Text(f"+{self.remaining:,} more", "dim"))
-        rows = []
-        for index, detail in enumerate(details):
-            lead = prefix if index == 0 else Text(" " * prefix.cell_len)
-            row = Text.assemble(lead, detail)
-            row.truncate(width, overflow="ellipsis")
-            rows.append(row)
-        return rows
 
     def body(self, width: int, *, prefix: Text | None = None) -> Text | None:
         if not self.labels:
@@ -134,65 +116,4 @@ def preview_tool_result(result: CallToolResult) -> ToolResultPreview | None:
         rendered_state = Text(state)
         rendered_state.truncate(24, overflow="ellipsis")
         return ToolResultPreview(f"state: {rendered_state.plain}", (title,))
-    return None
-
-
-def _event_target(record: Mapping[object, object]) -> str | None:
-    server, name = _label(record, "server"), _label(record, "name")
-    return f"{server}/{name}" if server and name else None
-
-
-def _string_list(value: object) -> str:
-    if not isinstance(value, list):
-        return ""
-    return ", ".join(
-        label for item in value if isinstance(item, str) and (label := single_line_label(item))
-    )
-
-
-def _event_descriptor_label(record: Mapping[object, object]) -> str | None:
-    target = _event_target(record)
-    if target is None:
-        return None
-    if delivery := _string_list(record.get("delivery")):
-        target += f" ({delivery})"
-    if required := _string_list(record.get("required_arguments")):
-        target += f" · requires {required}"
-    return target
-
-
-def _event_subscription_label(record: Mapping[object, object]) -> str | None:
-    target = _event_target(record)
-    subscription_id, status = _label(record, "id"), _label(record, "status")
-    if not (target and subscription_id and status):
-        return None
-    return f"{target} · {status} · id={subscription_id}"
-
-
-def preview_events_result(result: CallToolResult) -> ToolResultPreview | None:
-    """Summarize the harness events tool's structured success payload."""
-    data = result.structured_content
-    if result.is_error or data is None:
-        return None
-    for key, noun, labeler in (
-        ("events", "event", _event_descriptor_label),
-        ("subscriptions", "subscription", _event_subscription_label),
-    ):
-        if isinstance(rows := data.get(key), list):
-            labels = tuple(
-                label
-                for row in rows[:_MAX_EVENT_ROWS]
-                if isinstance(row, Mapping) and (label := labeler(row))
-            )
-            status = format_count(len(rows), noun)
-            if key == "subscriptions" and data.get("wake_paused") is True:
-                status += " · wake paused"
-            return ToolResultPreview(
-                status, labels, len(rows) - len(labels), is_collection=True, stack_labels=True
-            )
-
-    if data.get("unsubscribed") is True and (subscription_id := _label(data, "id")):
-        return ToolResultPreview("unsubscribed", (f"id={subscription_id}",))
-    if label := _event_subscription_label(data):
-        return ToolResultPreview("subscribed", (label,))
     return None

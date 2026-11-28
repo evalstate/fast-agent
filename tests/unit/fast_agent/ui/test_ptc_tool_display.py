@@ -11,6 +11,7 @@ from fast_agent.config import LoggerSettings, Settings, ToolDisplaySettings
 from fast_agent.mcp.common import McpDestination
 from fast_agent.mcp.tool_result_metadata import update_tool_result_display_metadata
 from fast_agent.ptc.catalog import ToolRoute
+from fast_agent.tools.events_tool import build_events_tool
 from fast_agent.tools.shell_process import ProcessResultMetadata, process_result
 from fast_agent.ui import console
 from fast_agent.ui.console_display import ConsoleDisplay
@@ -154,6 +155,91 @@ async def test_slow_call_announces_before_it_finishes(monkeypatch: pytest.Monkey
     (done,) = completed.get().splitlines()
     assert "▶" in done and "✓ 1.60s" in done
     assert "ptc-2" in running and "ptc-2" in done
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "width", "running_label", "done_label"),
+    [
+        (ToolDisplaySettings(), 96, "Subscribing to playground/system.heartbeat…", "Subscribed to"),
+        (ToolDisplaySettings(), 46, "Subscribing", "Subscribed"),
+        (ToolDisplaySettings(arguments="none"), 96, "Running…", "Subscribed to"),
+        (ToolDisplaySettings(results="none"), 96, "Subscribing to", "Done"),
+    ],
+)
+async def test_slow_events_activity_keeps_call_id_and_respects_visibility(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: ToolDisplaySettings,
+    width: int,
+    running_label: str,
+    done_label: str,
+) -> None:
+    terminal = Console(width=width)
+    monkeypatch.setattr(console, "console", terminal)
+    monkeypatch.setattr("fast_agent.ui.ptc_tool_display._SLOW_CALL_SECONDS", 0)
+    transcript = _display(settings).ptc_tool_display(None)
+    assert transcript is not None
+    tool = build_events_tool()
+    call_id = "call_parent:ptc-2"
+    result = CallToolResult(
+        content=[],
+        structured_content={
+            "id": "test-sub-id",
+            "name": "system.heartbeat",
+            "server": "playground",
+            "wake": True,
+            "status": "active",
+        },
+    )
+
+    with terminal.capture() as output:
+        transcript.start(
+            ToolRoute("builtin", tool.name),
+            tool,
+            {"action": "subscribe", "server": "playground", "name": "system.heartbeat"},
+            call_id,
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        transcript.finish(call_id, result=result, timing_ms=666)
+
+    running, done, *details = output.get().splitlines()
+    assert running_label in running and "◀" in running
+    assert done_label in done and "▶" in done and "666ms" in done
+    assert running.endswith("call_…:ptc-2") and done.endswith("call_…:ptc-2")
+    if settings.arguments == "none":
+        assert "system.heartbeat" not in running
+    if settings.results == "none":
+        assert not details
+        assert "system.heartbeat" not in done
+    else:
+        assert details == ["   ╰─ test-sub-id · wakes on arrival"]
+    assert all(cell_len(line) <= width for line in (running, done, *details))
+
+
+@pytest.mark.asyncio
+async def test_events_failure_prints_error_without_generic_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminal = Console(width=96)
+    monkeypatch.setattr(console, "console", terminal)
+    transcript = _display().ptc_tool_display(None)
+    assert transcript is not None
+    tool = build_events_tool()
+    with terminal.capture() as output:
+        call_id = "call_parent:ptc-1"
+        transcript.start(ToolRoute("builtin", tool.name), tool, {"action": "unsubscribe"}, call_id)
+        transcript.finish(
+            call_id,
+            result=CallToolResult(
+                is_error=True,
+                content=[TextContent(type="text", text="Subscription ID is required.")],
+            ),
+            timing_ms=3,
+        )
+    heading, detail = output.get().splitlines()
+    assert "events · Failed · 3ms" in heading
+    assert detail == "   ╰─ Subscription ID is required."
 
 
 @pytest.mark.asyncio

@@ -194,17 +194,18 @@ async def test_events_lifecycle_uses_compact_ptc_display(monkeypatch: pytest.Mon
             isinstance(block, TextContent) and block.text.endswith("[4, true, true]")
             for block in result.content
         ), result.content
-        assert "4 events" in output
+        assert "events · Found 4 events" in output
         assert "jobs/job.completed (poll) · requires job_id" in output
         assert "jobs/system.heartbeat (poll)" in output
         assert "jobs/alerts.push (webhook)" in output
         assert "+1 more" in output
         assert "another.event" not in output
-        assert "out: subscribed · jobs/system.heartbeat · active · id=" in output
-        assert "1 subscription" in output
-        assert "out: jobs/system.heartbeat · active · id=" in output
-        assert "in:  action=unsubscribe · id=" in output
-        assert "out: unsubscribed · id=" in output
+        assert "events · Subscribed to jobs/system.heartbeat" in output
+        assert "· wakes on arrival" in output
+        assert "events · 1 subscription" in output
+        assert "╰─ jobs/system.heartbeat · active · " in output
+        assert "events · Unsubscribed " in output
+        assert "   in:" not in output and "   out:" not in output
         assert "tool (PTC) events" not in output
     finally:
         await agent.shutdown()
