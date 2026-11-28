@@ -1,4 +1,4 @@
-"""Per-cell rendering for generic programmatic tool calls."""
+"""Per-cell rendering for compact programmatic tool calls."""
 
 from __future__ import annotations
 
@@ -13,7 +13,11 @@ from mcp_types import TextContent
 from rich.console import Group
 from rich.text import Text
 
-from fast_agent.mcp.tool_result_metadata import get_tool_result_media_preview
+from fast_agent.mcp.tool_result_metadata import (
+    get_tool_result_media_preview,
+    tool_result_display_metadata,
+)
+from fast_agent.tools.shell_process import process_result_metadata
 from fast_agent.ui import console
 from fast_agent.ui.display_suppression import display_tools_enabled
 from fast_agent.ui.tool_call_ids import format_tool_call_id
@@ -136,6 +140,20 @@ class _Batch:
     timer: asyncio.TimerHandle | None = None
 
 
+@dataclass(slots=True)
+class _ShellBatch:
+    pending: int = 0
+    fast_count: int = 0
+    fastest_ms: float = 0.0
+    slowest_ms: float = 0.0
+    timer: asyncio.TimerHandle | None = None
+
+    def record_success(self, timing_ms: float) -> None:
+        self.fastest_ms = min(self.fastest_ms, timing_ms) if self.fast_count else timing_ms
+        self.slowest_ms = max(self.slowest_ms, timing_ms)
+        self.fast_count += 1
+
+
 class PtcToolDisplay:
     def __init__(
         self,
@@ -143,22 +161,113 @@ class PtcToolDisplay:
         prefix: Callable[[bool, bool], Text],
         is_sensitive: Callable[[object], bool],
         format_elapsed: Callable[[float], str],
+        *,
+        show_bash: bool,
     ) -> None:
         self._settings = settings
         self._prefix = prefix
         self._is_sensitive = is_sensitive
         self._format_elapsed = format_elapsed
+        self._show_bash = show_bash
         self._tail: _Batch | None = None
         self._active: dict[str, tuple[_Batch, _Call]] = {}
         self._previous: dict[ToolRoute, dict[str, _Argument]] = {}
+        self._shell_tail: _ShellBatch | None = None
+        self._shell_active: dict[str, _ShellBatch] = {}
 
     def seal(self) -> None:
         """Do not fold across another tool's activity."""
         self._tail = None
+        self._shell_tail = None
+
+    def start_shell(self, call_id: str) -> bool:
+        """Defer a foreground shell header when compact aggregation is enabled."""
+        if not (self._show_bash and self._settings.aggregate_parallel):
+            return False
+        self._tail = None
+        batch = self._shell_tail
+        if batch is None:
+            batch = _ShellBatch()
+            batch.timer = asyncio.get_running_loop().call_later(
+                _SLOW_CALL_SECONDS, self._announce_running_shell, batch
+            )
+            self._shell_tail = batch
+        batch.pending += 1
+        self._shell_active[call_id] = batch
+        return True
+
+    def _announce_running_shell(self, batch: _ShellBatch) -> None:
+        self._show_shell_row(f"{batch.pending} still running…", pending=True)
+
+    def _show_shell_row(
+        self, detail: str, *, count: int = 1, pending: bool = False, error: bool = False
+    ) -> None:
+        header = self._prefix(pending, error)
+        header.append(f" bash ×{count}" if count > 1 else " bash")
+        print_compact_ptc_rows(self._format_line(header, {}, Text(detail, "dim")))
+
+    @staticmethod
+    def _is_fast_shell_success(result: CallToolResult, timing_ms: float) -> bool:
+        process = process_result_metadata(result)
+        display = tool_result_display_metadata(result)
+        return (
+            timing_ms < _SLOW_CALL_SECONDS * 1000
+            and not result.is_error
+            and process is not None
+            and process.get("process_status") == "completed"
+            and process.get("exit_code") == 0
+            and display.get("exit_code") == 0
+            and result.structured_content is None
+            and not get_tool_result_media_preview(result)
+            and all(isinstance(block, TextContent) for block in result.content)
+        )
+
+    def finish_shell(
+        self,
+        call_id: str,
+        *,
+        result: CallToolResult | None,
+        cancelled: bool,
+        timing_ms: float,
+        show_result: Callable[[CallToolResult, float], None],
+    ) -> None:
+        batch = self._shell_active.pop(call_id)
+        batch.pending -= 1
+        try:
+            if result is None:
+                self._show_interrupted_shell(call_id, cancelled=cancelled)
+            elif self._is_fast_shell_success(result, timing_ms):
+                batch.record_success(timing_ms)
+            else:
+                show_result(result, timing_ms)
+        finally:
+            if not batch.pending:
+                self._complete_shell_batch(batch)
+
+    def _show_interrupted_shell(self, call_id: str, *, cancelled: bool) -> None:
+        status = "cancelled" if cancelled else "failed"
+        if short_id := format_tool_call_id(call_id):
+            status += f" · id: {short_id}"
+        self._show_shell_row(status, error=not cancelled)
+
+    def _complete_shell_batch(self, batch: _ShellBatch) -> None:
+        if batch.timer is not None:
+            batch.timer.cancel()
+        if self._shell_tail is batch:
+            self._shell_tail = None
+        if batch.fast_count:
+            fastest = self._format_elapsed(batch.fastest_ms / 1000)
+            slowest = self._format_elapsed(batch.slowest_ms / 1000)
+            elapsed = f"{fastest}–{slowest}" if fastest != slowest else fastest
+            status = "exit code 0" if batch.fast_count == 1 else "all exited 0"
+            if batch.fast_count > 1:
+                elapsed += " each"
+            self._show_shell_row(f"{status} · {elapsed}", count=batch.fast_count)
 
     def start(
         self, route: ToolRoute, tool: Tool, arguments: Mapping[str, object], call_id: str
     ) -> None:
+        self._shell_tail = None
         preview = (
             _arguments(arguments, tool, self._is_sensitive)
             if self._settings.arguments != "none"
@@ -236,12 +345,18 @@ class PtcToolDisplay:
             if batch.timer is not None:
                 batch.timer.cancel()
             if self._tail is batch:
-                self.seal()
+                self._tail = None
             self._show_completed(batch)
         return show_media
 
     def close(self) -> None:
         """Settle any display entries left behind by an interrupted cell."""
+        for call_id, batch in self._shell_active.items():
+            self._show_interrupted_shell(call_id, cancelled=True)
+            batch.pending -= 1
+            if not batch.pending:
+                self._complete_shell_batch(batch)
+        self._shell_active.clear()
         for call_id in tuple(self._active):
             batch, _ = self._active[call_id]
             self.finish(

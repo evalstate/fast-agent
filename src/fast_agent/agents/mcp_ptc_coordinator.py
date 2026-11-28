@@ -54,10 +54,13 @@ from fast_agent.tools.filesystem_tool_definitions import (
     READ_TEXT_FILE_TOOL_NAME,
     WRITE_TEXT_FILE_TOOL_NAME,
 )
+from fast_agent.tools.tool_sources import SHELL_TOOL_SOURCE, tool_source
 from fast_agent.tools.tool_surface import ToolSurface
 from fast_agent.types import PromptMessageExtended, RequestParams
 from fast_agent.ui.console_display import ConsoleDisplay
+from fast_agent.ui.ptc_tool_display import PtcToolDisplay
 from fast_agent.ui.subagent_result_presentation import build_subagent_result_presentation
+from fast_agent.utils.tool_names import is_shell_command_tool_name
 
 ToolRouteExecutor: TypeAlias = Callable[
     [str, ToolRoute, dict[str, Any] | None, str | None, RequestParams | None],
@@ -827,14 +830,27 @@ class McpPtcCoordinator:
                                         timing_ms=timing_ms,
                                         source_label="PTC",
                                     )
+                shell_transcript = None
                 if transcript is not None:
-                    transcript.seal()
+                    if (
+                        tool is not None
+                        and (route is None or route.origin == "builtin")
+                        and tool_source(tool) == SHELL_TOOL_SOURCE
+                        and is_shell_command_tool_name(nested_name)
+                        and nested_arguments.get("background") is not True
+                        and nested_arguments.get("run_in_background") is not True
+                        and transcript.start_shell(call_id)
+                    ):
+                        shell_transcript = transcript
+                    else:
+                        transcript.seal()
                 return await self.call_nested_tool(
                     nested_name,
                     nested_arguments,
                     call_id,
                     route=route,
                     request_params=request_params,
+                    shell_transcript=shell_transcript,
                 )
 
         def on_search(
@@ -882,6 +898,7 @@ class McpPtcCoordinator:
         *,
         route: ToolRoute | None,
         request_params: RequestParams | None = None,
+        shell_transcript: PtcToolDisplay | None = None,
     ) -> CallToolResult:
         """Run a tool called from PTC sandbox code through the normal dispatch path.
 
@@ -891,7 +908,7 @@ class McpPtcCoordinator:
         is_subagent = self._is_builtin_subagent_tool(name)
         if is_subagent:
             self._show_subagent_message(display, arguments)
-        else:
+        elif shell_transcript is None:
             display.show_tool_call(
                 name,
                 arguments,
@@ -899,20 +916,43 @@ class McpPtcCoordinator:
                 tool_call_id=call_id,
                 source_label="PTC",
             )
-        started = time.perf_counter()
-        if route is None:
-            result = await self._call_unrouted_tool(name, arguments, call_id, request_params)
-        else:
-            result = await self._call_tool_route(name, route, arguments, call_id, request_params)
-        if is_subagent:
-            await self._show_subagent_result(display, result)
-        else:
+
+        def show_result(result: CallToolResult, timing_ms: float) -> None:
             display.show_tool_result(
                 result,
                 name=self._name,
                 tool_name=name,
-                timing_ms=round((time.perf_counter() - started) * 1000, 2),
+                timing_ms=timing_ms,
                 tool_call_id=call_id,
                 source_label="PTC",
             )
+
+        started = time.perf_counter()
+        result: CallToolResult | None = None
+        cancelled = False
+        try:
+            if route is None:
+                result = await self._call_unrouted_tool(name, arguments, call_id, request_params)
+            else:
+                result = await self._call_tool_route(
+                    name, route, arguments, call_id, request_params
+                )
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            if shell_transcript is not None:
+                with suppress(Exception):
+                    shell_transcript.finish_shell(
+                        call_id,
+                        result=result,
+                        cancelled=cancelled,
+                        timing_ms=(time.perf_counter() - started) * 1000,
+                        show_result=show_result,
+                    )
+
+        if is_subagent:
+            await self._show_subagent_result(display, result)
+        elif shell_transcript is None:
+            show_result(result, round((time.perf_counter() - started) * 1000, 2))
         return result

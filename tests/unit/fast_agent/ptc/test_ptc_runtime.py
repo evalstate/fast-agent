@@ -22,6 +22,8 @@ from mcp_types import (
     Tool,
 )
 from PIL import Image as PILImage
+from rich.console import Console
+from typer._click.utils import strip_ansi
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.mcp_agent import McpAgent
@@ -47,8 +49,11 @@ from fast_agent.ptc.values import MediaStore
 from fast_agent.tools.invocation_context import is_programmatic_tool_call, outer_tool_call_id
 from fast_agent.tools.local_shell_executor import LocalEnvironment
 from fast_agent.tools.shell_program_value import programmatic_shell_tool
+from fast_agent.ui import console
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from fast_agent.ptc.runtime import PtcToolFormat
 
 pytest.importorskip("pydantic_monty")
@@ -1468,6 +1473,52 @@ async def test_shell_from_code_returns_streams_and_exit_code_instead_of_raising(
 
         assert not result.is_error, _text(result)
         assert _text(result).endswith('Result:\n[3.0, "oops\\n", 4, true]')
+    finally:
+        await agent.shutdown()
+        await environment.close()
+
+
+@pytest.mark.asyncio
+async def test_ptc_shell_fanout_folds_fast_successes_but_keeps_inverse_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    terminal = Console(width=120, force_terminal=True, color_system="standard")
+    monkeypatch.setattr(console, "console", terminal)
+    # The renderer's timing behavior is tested separately; host scheduling can vary.
+    monkeypatch.setattr("fast_agent.ui.ptc_tool_display._SLOW_CALL_SECONDS", 60)
+    environment = LocalEnvironment(logger=get_logger(__name__), working_directory=tmp_path)
+    agent = McpAgent(
+        AgentConfig(name="ptc-shell", servers=[], shell=True),
+        shell_environment=environment,
+        context=Context(
+            config=Settings(
+                ptc=ProgrammaticToolCallingSettings(enabled=True),
+                shell_execution=ShellSettings(tool_profile="freeform_shell"),
+            )
+        ),
+    )
+    try:
+        await agent.list_tools()
+        runtime = agent._ptc.runtime()
+        assert runtime is not None and runtime.catalog.shell_function is not None
+        shell = runtime.catalog.shell_function.python_name
+        commands = ["printf a"] * 24 + ["printf b; exit 2"]
+        calls = ", ".join(f"{shell}(command={command!r})" for command in commands)
+        code = (
+            f"import asyncio\nresults = await asyncio.gather({calls})\n"
+            "[results[0]['stdout'], results[-1]['stdout'], results[-1]['exit_code']]"
+        )
+        with terminal.capture() as capture:
+            result = await agent.call_tool(PTC_TOOL_NAME, {"code": code}, "call_parent")
+        output = capture.get()
+        assert not result.is_error, _text(result)
+        assert _text(result).endswith('Result:\n["a", "b", 2]')
+        assert len((result.meta or {})[FAST_AGENT_PTC_CALLS]) == 25
+        assert strip_ansi(output).count("bash ×24 · all exited 0") == 1
+        assert "bash · id:" not in strip_ansi(output)
+        assert "exit code 0" not in strip_ansi(output)
+        assert "\x1b[1;7;31m exit code 2 " in output  # bold, inverse red
+        assert "ptc-25" in strip_ansi(output)
     finally:
         await agent.shutdown()
         await environment.close()

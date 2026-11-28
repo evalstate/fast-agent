@@ -64,8 +64,14 @@ the tool declares itself read-only. A call that hasn't
 finished after about 600 ms gets a `running…` line first; a slow batch shows
 how many calls are still running. The completion is printed separately rather
 than rewriting scrollback. In the live progress panel, concurrent MCP calls
-from the same sandbox cell share one row. Shell, file edit, and other built-in
-previews are unchanged.
+from the same sandbox cell share one row.
+
+In compact PTC output, overlapping foreground shell calls that complete with
+exit code 0 in under about 600 ms share one summary line. Calls still running
+at 600 ms get a running count. Non-zero exits keep their individual inverse
+exit-code badges, and slow calls and process handles still appear individually.
+This does not change direct shell calls or the results passed to the sandbox.
+Set `logger.tool_display.aggregate_parallel: false` to keep individual rows.
 
 Set `logger.tool_display.arguments` or `logger.tool_display.results` to `all`
 to opt into detailed arguments or results, or use `logger.tool_display.layout:

@@ -9,7 +9,9 @@ from rich.text import Text
 
 from fast_agent.config import LoggerSettings, Settings, ToolDisplaySettings
 from fast_agent.mcp.common import McpDestination
+from fast_agent.mcp.tool_result_metadata import update_tool_result_display_metadata
 from fast_agent.ptc.catalog import ToolRoute
+from fast_agent.tools.shell_process import process_result
 from fast_agent.ui import console
 from fast_agent.ui.console_display import ConsoleDisplay
 from fast_agent.ui.display_suppression import suppress_interactive_display
@@ -397,3 +399,150 @@ def test_full_detail_and_suppressed_transcripts_use_existing_path() -> None:
     assert _display(ToolDisplaySettings(results="all")).ptc_tool_display(None) is None
     with suppress_interactive_display():
         assert _display().ptc_tool_display(None) is None
+
+
+def _successful_shell_result() -> CallToolResult:
+    result = process_result(
+        "process exit code was 0",
+        is_error=False,
+        metadata={"process_status": "completed", "exit_code": 0},
+    )
+    update_tool_result_display_metadata(result, {"exit_code": 0})
+    return result
+
+
+@pytest.mark.asyncio
+async def test_ptc_shell_group_announces_pending_count_and_keeps_slow_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminal = Console(width=100)
+    monkeypatch.setattr(console, "console", terminal)
+    transcript = _display().ptc_tool_display(None)
+    assert transcript is not None
+    slow_threshold = "fast_agent.ui.ptc_tool_display._SLOW_CALL_SECONDS"
+
+    def show_result(_result: CallToolResult, _timing_ms: float) -> None:
+        terminal.print("normal result")
+
+    with terminal.capture() as output:
+        monkeypatch.setattr(slow_threshold, 0)
+        for call_id in ("fast-1", "fast-2", "slow"):
+            assert transcript.start_shell(call_id)
+        result = _successful_shell_result()
+        monkeypatch.setattr(slow_threshold, 0.6)
+        transcript.finish_shell(
+            "fast-1", result=result, cancelled=False, timing_ms=135, show_result=show_result
+        )
+        transcript.finish_shell(
+            "fast-2", result=result, cancelled=False, timing_ms=230, show_result=show_result
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        transcript.finish_shell(
+            "slow", result=result, cancelled=False, timing_ms=1200, show_result=show_result
+        )
+
+    running, slow_result, summary = output.get().splitlines()
+    assert "bash · 1 still running…" in running
+    assert slow_result == "normal result"
+    assert "bash ×2 · all exited 0 · 135ms–230ms each" in summary
+
+
+@pytest.mark.asyncio
+async def test_ptc_shell_does_not_fold_unknown_or_cancelled_outcomes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminal = Console(width=100)
+    monkeypatch.setattr(console, "console", terminal)
+    transcript = _display().ptc_tool_display(None)
+    assert transcript is not None
+    # An output line that looks like success is not authoritative.
+    unknown = CallToolResult(content=[TextContent(type="text", text="process exit code was 0")])
+
+    def show_result(result: CallToolResult, _timing_ms: float) -> None:
+        assert result is unknown
+        terminal.print("normal result")
+
+    with terminal.capture() as output:
+        assert transcript.start_shell("call_parent:ptc-1")
+        assert transcript.start_shell("call_parent:ptc-2")
+        transcript.finish_shell(
+            "call_parent:ptc-1",
+            result=unknown,
+            cancelled=False,
+            timing_ms=5,
+            show_result=show_result,
+        )
+        transcript.finish_shell(
+            "call_parent:ptc-2", result=None, cancelled=True, timing_ms=5, show_result=show_result
+        )
+
+    normal, cancelled = output.get().splitlines()
+    assert normal == "normal result"
+    assert "bash · cancelled" in cancelled and "ptc-2" in cancelled
+
+
+@pytest.mark.asyncio
+async def test_ptc_shell_does_not_fold_serial_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal = Console(width=100)
+    monkeypatch.setattr(console, "console", terminal)
+    transcript = _display().ptc_tool_display(None)
+    assert transcript is not None
+
+    def show_result(_result: CallToolResult, _timing_ms: float) -> None:
+        pytest.fail("fast shell success should not use the ordinary renderer")
+
+    with terminal.capture() as output:
+        for call_id in ("first", "second"):
+            assert transcript.start_shell(call_id)
+            transcript.finish_shell(
+                call_id,
+                result=_successful_shell_result(),
+                cancelled=False,
+                timing_ms=150,
+                show_result=show_result,
+            )
+
+    rows = output.get().splitlines()
+    assert len(rows) == 2
+    assert all("bash · exit code 0 · 150ms" in row for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_ptc_shell_close_preserves_finished_calls_and_cancels_timer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminal = Console(width=100)
+    monkeypatch.setattr(console, "console", terminal)
+    transcript = _display().ptc_tool_display(None)
+    assert transcript is not None
+    threshold = "fast_agent.ui.ptc_tool_display._SLOW_CALL_SECONDS"
+
+    def show_result(_result: CallToolResult, _timing_ms: float) -> None:
+        pytest.fail("fast shell success should not use the ordinary renderer")
+
+    with terminal.capture() as output:
+        monkeypatch.setattr(threshold, 0)
+        assert transcript.start_shell("call_parent:ptc-1")
+        assert transcript.start_shell("call_parent:ptc-2")
+        monkeypatch.setattr(threshold, 0.6)
+        transcript.finish_shell(
+            "call_parent:ptc-1",
+            result=_successful_shell_result(),
+            cancelled=False,
+            timing_ms=150,
+            show_result=show_result,
+        )
+        transcript.close()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    cancelled, summary = output.get().splitlines()
+    assert "bash · cancelled" in cancelled and "ptc-2" in cancelled
+    assert "bash · exit code 0 · 150ms" in summary
+
+
+def test_ptc_shell_respects_parallel_aggregation_preference() -> None:
+    transcript = _display(ToolDisplaySettings(aggregate_parallel=False)).ptc_tool_display(None)
+    assert transcript is not None
+    assert not transcript.start_shell("call_parent:ptc-1")

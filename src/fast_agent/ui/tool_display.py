@@ -832,6 +832,7 @@ class ToolDisplay:
             ),
             self._is_sensitive_tool_argument_key,
             self._display._format_elapsed,
+            show_bash=self._shell_show_bash("bash"),
         )
 
     def show_tool_search(
