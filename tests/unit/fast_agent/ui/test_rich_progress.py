@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from rich.cells import cell_len
-from rich.console import Console, RenderableType
+from rich.console import Console, ConsoleOptions, RenderableType, RenderResult
 from rich.live import Live
 from rich.spinner import Spinner
 from rich.text import Text
@@ -65,6 +65,47 @@ def _make_buffered_display() -> tuple[RichProgressDisplay, io.StringIO]:
     buffer = io.StringIO()
     console = Console(file=buffer, force_terminal=False)
     return RichProgressDisplay(console=console), buffer
+
+
+def test_transcript_print_keeps_cursor_reset_and_live_redraw_together() -> None:
+    buffer = io.StringIO()
+    terminal = Console(file=buffer, force_terminal=True, force_interactive=True, width=90)
+    display = RichProgressDisplay(console=terminal)
+    progress = display._progress
+    progress.live.auto_refresh = False
+
+    rendering = threading.Event()
+    attempting_refresh = threading.Event()
+    refreshed = threading.Event()
+
+    class Transcript:
+        def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+            rendering.set()
+            assert attempting_refresh.wait(2)
+            # Yield the terminal to the other thread briefly. Adding a row would
+            # otherwise change the height after Rich has queued its cursor reset.
+            refreshed.wait(0.1)
+            yield Text("durable PTC row")
+
+    def grow_live_frame() -> None:
+        if rendering.wait(2):
+            attempting_refresh.set()
+            progress.add_task("new progress row", target="extra target", details="")
+            refreshed.set()
+
+    display.start()
+    worker = threading.Thread(target=grow_live_frame)
+    try:
+        display.update(_make_event(target="original"))
+        worker.start()
+        display.print_transcript(terminal, Transcript())
+        worker.join(2)
+        assert refreshed.is_set()
+    finally:
+        display.stop()
+
+    captured = buffer.getvalue()
+    assert captured.index("durable PTC row") < captured.index("extra target")
 
 
 def _task_fields(display: RichProgressDisplay, task_name: str) -> dict[str, Any]:
@@ -421,6 +462,58 @@ class TestParallelToolProgress:
         assert len(display._taskmap) == 2
 
         display.stop()
+
+    def test_ptc_fanout_shares_one_live_row_until_children_finish(self) -> None:
+        terminal = Console(file=io.StringIO(), width=95, height=8)
+        display = RichProgressDisplay(console=terminal)
+
+        def event(ordinal: int, *, terminal: bool = False) -> ProgressEvent:
+            return _make_event(
+                action=ProgressAction.TOOL_PROGRESS if terminal else ProgressAction.CALLING_TOOL,
+                correlation_id=f"call_parent::ptc-{ordinal}",
+                server_name="hub",
+                tool_name="lookup",
+                details="lookup",
+                tool_terminal=terminal,
+            )
+
+        def rows() -> list[str]:
+            with terminal.capture() as output:
+                terminal.print(display._progress.get_renderable())
+            return [row for row in output.get().splitlines() if row.strip()]
+
+        for ordinal in range(13):
+            display.update(event(ordinal))
+        (summary,) = rows()
+        assert "PTC tools" in summary
+        assert "13 nested calls running" in summary
+        assert "ptc-" not in summary
+
+        # A different sandbox cell and a direct call must not join this one.
+        display.update(event(1).model_copy(update={"correlation_id": "another_cell::ptc-1"}))
+        display.update(event(2).model_copy(update={"correlation_id": "direct_call"}))
+        assert len(rows()) == 3
+
+        # Children can finish out of order without clearing the row for the remaining call.
+        for ordinal in reversed(range(1, 13)):
+            display.update(event(ordinal, terminal=True))
+        display.update(
+            event(0).model_copy(
+                update={
+                    "action": ProgressAction.TOOL_PROGRESS,
+                    "progress": 2.0,
+                    "total": 5.0,
+                    "details": "loading items",
+                }
+            )
+        )
+        remaining = rows()
+        assert len(remaining) == 3
+        assert any("2/5" in row and "loading items" in row for row in remaining)
+
+        display.update(event(0, terminal=True))
+        assert len(rows()) == 2
+        assert not any("loading items" in row for row in rows())
 
     def test_correlated_tool_details_keep_id_prefix_and_suffix(self) -> None:
         display = _make_display()

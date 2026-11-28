@@ -218,7 +218,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
 
     def _ensure_google_service_tier(
         self,
-        value: Literal["fast", "flex"] | None,
+        value: Literal["fast", "flex", "ultrafast"] | None,
         *,
         model: str | None,
         source: str,
@@ -265,7 +265,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         value = self.default_request_params.service_tier
         return value if value == "flex" else None
 
-    def set_service_tier(self, value: Literal["fast", "flex"] | None) -> None:
+    def set_service_tier(self, value: Literal["fast", "flex", "ultrafast"] | None) -> None:
         try:
             resolved = self._ensure_google_service_tier(
                 value,

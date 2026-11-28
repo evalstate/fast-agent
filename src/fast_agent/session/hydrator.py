@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from fast_agent.core.exceptions import AgentConfigError
+from fast_agent.interfaces import AgentBackedToolProvider
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.prompts.prompt_load import (
@@ -131,62 +132,6 @@ class _EventSubscriptionRestoreCapable(Protocol):
     ) -> object: ...
 
 
-@runtime_checkable
-class _EventResetCapable(Protocol):
-    async def reset_events(self) -> None: ...
-
-
-@runtime_checkable
-class _DeclaredEventCheckCapable(Protocol):
-    def is_declared_event(
-        self,
-        server_name: str,
-        name: str,
-        arguments: dict[str, Any] | None = None,
-    ) -> bool: ...
-
-
-@runtime_checkable
-class _AgentToolAttachCapable(Protocol):
-    def add_agent_tool(
-        self,
-        child: object,
-        *,
-        name: str | None = None,
-        description: str | None = None,
-    ) -> str: ...
-
-
-@runtime_checkable
-class _AgentToolProvider(Protocol):
-    @property
-    def agent_backed_tools(self) -> Mapping[str, object]: ...
-
-
-@runtime_checkable
-class _NamedAgent(Protocol):
-    @property
-    def name(self) -> str: ...
-
-
-@runtime_checkable
-class _ServerRegistryMap(Protocol):
-    @property
-    def registry(self) -> Mapping[str, object]: ...
-
-
-@runtime_checkable
-class _ServerRegistryContext(Protocol):
-    @property
-    def server_registry(self) -> _ServerRegistryMap | None: ...
-
-
-@runtime_checkable
-class _ContextProvider(Protocol):
-    @property
-    def context(self) -> _ServerRegistryContext | None: ...
-
-
 def _git_state_changes(persisted: "SessionGitSnapshot", captured: "GitMetadata") -> list[str]:
     changes: list[str] = []
     if persisted.repository_root != captured.repository_root:
@@ -240,9 +185,12 @@ class SessionHydrator:
             for name, agent in agents.items():
                 if name not in agent_snapshots and isinstance(agent, PtcSessionAgent):
                     await agent.clear_session_ptc(refresh_instruction=False)
-                if isinstance(agent, _EventResetCapable):
+                reset_events = getattr(agent, "reset_events", None)
+                if callable(reset_events):
                     try:
-                        await agent.reset_events()
+                        result = reset_events()
+                        if inspect.isawaitable(result):
+                            await result
                     except Exception as exc:
                         warnings.append(
                             SessionHydrationWarning(
@@ -774,15 +722,12 @@ class SessionHydrator:
         agent: AgentProtocol,
         server_name: str,
     ) -> bool | None:
-        if not isinstance(agent, _ContextProvider):
+        context = getattr(agent, "context", None)
+        server_registry = getattr(context, "server_registry", None)
+        registry = getattr(server_registry, "registry", None)
+        if not isinstance(registry, Mapping):
             return None
-        context = agent.context
-        if not isinstance(context, _ServerRegistryContext):
-            return None
-        registry = context.server_registry
-        if not isinstance(registry, _ServerRegistryMap):
-            return None
-        return server_name in registry.registry
+        return server_name in registry
 
     def _validated_persisted_http_server_config(
         self,
@@ -839,8 +784,9 @@ class SessionHydrator:
                 continue
             arguments = dict(entry.arguments)
             origin = entry.origin
-            if isinstance(agent, _DeclaredEventCheckCapable):
-                if agent.is_declared_event(entry.server, entry.name, arguments):
+            is_declared_event = getattr(agent, "is_declared_event", None)
+            if callable(is_declared_event):
+                if is_declared_event(entry.server, entry.name, arguments):
                     origin = "declared"
                 elif origin == "declared":
                     origin = "user"
@@ -889,7 +835,8 @@ class SessionHydrator:
         warnings: list[SessionHydrationWarning],
     ) -> None:
         tool_names = self._persisted_attached_agent_tools(agent_snapshot.attachment_refs)
-        if not tool_names or not isinstance(agent, _AgentToolAttachCapable):
+        add_agent_tool = getattr(agent, "add_agent_tool", None)
+        if not tool_names or not callable(add_agent_tool):
             return
 
         attached_tool_names = self._attached_agent_tool_names(agent)
@@ -913,7 +860,7 @@ class SessionHydrator:
                 continue
 
             try:
-                agent.add_agent_tool(child_agent)
+                add_agent_tool(child_agent)
             except Exception as exc:
                 warnings.append(
                     SessionHydrationWarning(
@@ -1099,15 +1046,16 @@ class SessionHydrator:
         return tool_names
 
     def _attached_agent_tool_names(self, agent: AgentProtocol) -> set[str]:
-        if not isinstance(agent, _AgentToolProvider):
+        if not isinstance(agent, AgentBackedToolProvider):
             return set()
 
         attached: set[str] = set()
         for tool_name, child_agent in agent.agent_backed_tools.items():
             if tool_name.startswith("agent__"):
                 attached.add(tool_name.split("__", 1)[1])
-            if isinstance(child_agent, _NamedAgent):
-                attached.add(child_agent.name)
+            child_name = getattr(child_agent, "name", None)
+            if isinstance(child_name, str):
+                attached.add(child_name)
         return attached
 
     def _load_snapshot(

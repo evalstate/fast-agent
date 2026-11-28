@@ -129,7 +129,7 @@ Useful query parameters:
 - `verbosity=low|medium|high`
 - `web_search=on|off`
 - `transport=sse|ws|auto`
-- `service_tier=fast|flex` where supported
+- `service_tier=fast|ultrafast|flex` where supported
 - `lite=on|off` (`codexresponses` only): opt in to Codex's internal Responses Lite
   contract for models that support it; the default is the standard contract
 - `compaction=native|client`: OpenAI provider-native compaction checkpoints (the default

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Generic, Literal, Protocol, TypeVar
+from typing import Final, Generic, Literal, Protocol, TypeVar
 
-SourceT = TypeVar("SourceT")
-StatusT = TypeVar("StatusT")
-OriginT = TypeVar("OriginT")
+LOCAL_REVISION: Final = "local"
+
+SourceT = TypeVar("SourceT", covariant=True)
+StatusT = TypeVar("StatusT", covariant=True)
+OriginT = TypeVar("OriginT", covariant=True)
 SourceUpdateStatus = Literal["up_to_date", "update_available"]
 
 
@@ -26,18 +28,41 @@ class ParsedInstalledSourceFields:
 
 
 class InstalledSourcePayloadFields(Protocol):
-    schema_version: int
-    installed_via: str
-    source_origin: Literal["remote", "local"]
-    repo_url: str
-    repo_ref: str | None
-    repo_path: str
-    source_url: str | None
-    installed_commit: str | None
-    installed_path_oid: str | None
-    installed_revision: str
-    installed_at: str
-    content_fingerprint: str
+    @property
+    def schema_version(self) -> int: ...
+
+    @property
+    def installed_via(self) -> str: ...
+
+    @property
+    def source_origin(self) -> str: ...
+
+    @property
+    def repo_url(self) -> str: ...
+
+    @property
+    def repo_ref(self) -> str | None: ...
+
+    @property
+    def repo_path(self) -> str: ...
+
+    @property
+    def source_url(self) -> str | None: ...
+
+    @property
+    def installed_commit(self) -> str | None: ...
+
+    @property
+    def installed_path_oid(self) -> str | None: ...
+
+    @property
+    def installed_revision(self) -> str: ...
+
+    @property
+    def installed_at(self) -> str: ...
+
+    @property
+    def content_fingerprint(self) -> str: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +91,7 @@ class SourceCopyResult(Generic[OriginT]):
     origin: OriginT
     commit: str | None
     path_oid: str | None
+    resolved_repo_path: str = ""
 
 
 @dataclass(frozen=True, slots=True)

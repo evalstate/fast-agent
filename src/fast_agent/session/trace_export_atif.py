@@ -1,15 +1,15 @@
 """ATIF v1.8 writer for persisted Fast-Agent sessions."""
 
-from __future__ import annotations
-
 import json
 import tempfile
 import uuid
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime
 from functools import cache
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypedDict
+from typing import Literal, TypedDict
 from urllib.parse import parse_qs, urlparse
 
 from mcp_types import AudioContent, CallToolResult, ContentBlock, ImageContent, TextContent
@@ -27,7 +27,6 @@ from fast_agent.constants import (
     FAST_AGENT_TOOL_MEDIA_MESSAGE,
     FAST_AGENT_TOOL_METADATA,
     FAST_AGENT_TOOL_TIMING,
-    FAST_AGENT_USAGE,
     REASONING,
 )
 from fast_agent.core.exceptions import AgentConfigError
@@ -49,7 +48,7 @@ from fast_agent.llm.usage_tracking import UsageReport, UsageSummary
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.prompt_serialization import load_messages
-from fast_agent.privacy.sanitizer import RedactionAccumulator
+from fast_agent.privacy.sanitizer import RedactionSummary, TraceSanitizer
 from fast_agent.ptc.vocabulary import PTC_VOCABULARY_META
 from fast_agent.session.atif_models import (
     AtifAgent,
@@ -69,17 +68,22 @@ from fast_agent.session.atif_models import (
     atif_image_media_type,
 )
 from fast_agent.session.snapshot import load_session_snapshot
-from fast_agent.session.trace_export_models import ExportResult
+from fast_agent.session.trace_export_common import (
+    TraceSanitization,
+    base64_data_url,
+    channel_text,
+    compact_dict,
+    int_field,
+    iso_timestamp_or_none,
+    last_json_channel_object,
+    message_usage_report,
+    object_mapping,
+    resolve_package_version,
+    text_block_strings,
+)
+from fast_agent.session.trace_export_models import ExportResult, ResolvedSessionExport
+from fast_agent.session.trajectory import TrajectoryRecord
 from fast_agent.tools.invocation_context import outer_tool_call_id
-
-if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
-    from datetime import datetime
-    from typing import Literal
-
-    from fast_agent.privacy.sanitizer import RedactionSummary, TraceSanitizer
-    from fast_agent.session.trace_export_models import ResolvedSessionExport
-    from fast_agent.session.trajectory import TrajectoryRecord
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,52 +126,11 @@ type _AuditHistoryItem = _AuditMessage | _ContextRewrite
 
 @cache
 def _package_version() -> str:
-    try:
-        return version("fast-agent-mcp")
-    except PackageNotFoundError:
-        return "unknown"
-
-
-def _channel_text(message: PromptMessageExtended, channel: str) -> str | None:
-    blocks = (message.channels or {}).get(channel, ())
-    texts = [block.text for block in blocks if isinstance(block, TextContent)]
-    return "\n".join(texts) or None
-
-
-def _json_channel_mapping(
-    message: PromptMessageExtended,
-    channel: str,
-) -> dict[str, object] | None:
-    for block in reversed((message.channels or {}).get(channel, ())):
-        if not isinstance(block, TextContent):
-            continue
-        try:
-            value = json.loads(block.text)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(value, dict):
-            return {str(key): item for key, item in value.items()}
-    return None
+    return resolve_package_version(version)
 
 
 def _usage_report(message: PromptMessageExtended) -> UsageReport | None:
-    values: list[object] = []
-    for block in (message.channels or {}).get(FAST_AGENT_USAGE, ()):
-        if not isinstance(block, TextContent):
-            continue
-        try:
-            values.append(json.loads(block.text))
-        except json.JSONDecodeError:
-            continue
-    if not values:
-        return None
-    value = values[-1]
-    if not isinstance(value, dict):
-        return None
-    try:
-        return UsageReport.model_validate(value)
-    except ValueError:
-        return None
+    return message_usage_report(message, require_last_payload_object=True)
 
 
 class ObservedAccounting(TypedDict):
@@ -214,9 +177,8 @@ def _usage(message: PromptMessageExtended) -> AtifMetrics | None:
         ),
         "cost_usd": _sum_known_optional_float(costs),
     }
-    metric_extra = {
-        key: value
-        for key, value in {
+    metric_extra = compact_dict(
+        {
             **{f"observed_{key}_lower_bound": value for key, value in observed.items()},
             "provider": turn.provider.value,
             "upstream_provider": turn.upstream_provider,
@@ -231,9 +193,8 @@ def _usage(message: PromptMessageExtended) -> AtifMetrics | None:
             "service_tier": turn.service_tier,
             "usage_provider_attempt_count": len(report.provider_attempts),
             "raw_usage": [attempt.raw_usage for attempt in report.provider_attempts],
-        }.items()
-        if value is not None
-    }
+        }
+    )
     return AtifMetrics(
         prompt_tokens=usage.prompt.total,
         completion_tokens=usage.completion.total,
@@ -277,7 +238,7 @@ def _atif_media_part(block: object) -> AtifContentPart | None:
             type="image",
             source=AtifImageSource(
                 media_type=image_type,
-                path=f"data:{image_type};base64,{block.data}",
+                path=base64_data_url(image_type, block.data),
             ),
         )
     if isinstance(block, AudioContent):
@@ -288,14 +249,14 @@ def _atif_media_part(block: object) -> AtifContentPart | None:
             type="audio",
             source=AtifAudioSource(
                 media_type=audio_type,
-                path=f"data:{audio_type};base64,{block.data}",
+                path=base64_data_url(audio_type, block.data),
             ),
         )
     return None
 
 
 def _atif_content(blocks: list[object]) -> AtifContent:
-    texts = [block.text for block in blocks if isinstance(block, TextContent)]
+    texts = text_block_strings(blocks)
     media = [part for block in blocks if (part := _atif_media_part(block)) is not None]
     if not media:
         return "\n".join(texts)
@@ -334,16 +295,16 @@ def _tool_result_extra(
     result: CallToolResult,
 ) -> dict[str, object]:
     extra: dict[str, object] = {"is_error": bool(result.is_error)}
-    timing = (_json_channel_mapping(message, FAST_AGENT_TOOL_TIMING) or {}).get(call_id)
-    if isinstance(timing, dict):
-        timing_mapping: dict[str, object] = {str(key): value for key, value in timing.items()}
+    timing = (last_json_channel_object(message, FAST_AGENT_TOOL_TIMING) or {}).get(call_id)
+    timing_mapping = object_mapping(timing)
+    if timing_mapping is not None:
         for key in ("timing_ms", "transport_channel"):
             value = timing_mapping.get(key)
             if value is not None:
                 extra[key] = value
     elif isinstance(timing, int | float) and not isinstance(timing, bool):
         extra["timing_ms"] = timing
-    metadata = (_json_channel_mapping(message, FAST_AGENT_TOOL_METADATA) or {}).get(call_id)
+    metadata = (last_json_channel_object(message, FAST_AGENT_TOOL_METADATA) or {}).get(call_id)
     if isinstance(metadata, dict):
         extra["tool_metadata"] = metadata
     vocabulary = (result.meta or {}).get(PTC_VOCABULARY_META)
@@ -359,39 +320,39 @@ def _tool_result_extra(
         if isinstance(label, str):
             extra["subagent_label"] = label
     process_metadata = (
-        _json_channel_mapping(message, FAST_AGENT_SHELL_PROCESS_METADATA) or {}
+        last_json_channel_object(message, FAST_AGENT_SHELL_PROCESS_METADATA) or {}
     ).get(call_id)
     if isinstance(process_metadata, dict):
         extra["process_metadata"] = process_metadata
-    fold_metadata = _json_channel_mapping(message, FAST_AGENT_PROCESS_POLL_FOLD)
+    fold_metadata = last_json_channel_object(message, FAST_AGENT_PROCESS_POLL_FOLD)
     if fold_metadata:
         extra["process_poll_fold"] = fold_metadata
     return extra
 
 
 def _step_timing_extra(message: PromptMessageExtended) -> dict[str, object]:
-    timing = _json_channel_mapping(message, FAST_AGENT_TIMING) or {}
+    timing = last_json_channel_object(message, FAST_AGENT_TIMING) or {}
     extra = {
         key: value
         for key in ("duration_ms", "ttft_ms", "time_to_response_ms")
         if (value := timing.get(key)) is not None
     }
-    retry = _json_channel_mapping(message, FAST_AGENT_RETRY)
+    retry = last_json_channel_object(message, FAST_AGENT_RETRY)
     if retry:
         extra["retry"] = retry
-    provider_error = _json_channel_mapping(message, FAST_AGENT_PROVIDER_ERROR)
+    provider_error = last_json_channel_object(message, FAST_AGENT_PROVIDER_ERROR)
     if provider_error:
         extra["provider_error"] = provider_error
     return extra
 
 
 def _llm_call_count(message: PromptMessageExtended) -> int:
-    retry = _json_channel_mapping(message, FAST_AGENT_RETRY)
-    retry_attempts = retry.get("provider_attempts") if retry else None
+    retry = last_json_channel_object(message, FAST_AGENT_RETRY)
+    retry_attempts = int_field(retry, "provider_attempts")
     usage = _usage_report(message)
     usage_attempts = len(usage.provider_attempts) if usage is not None else None
     return max(
-        retry_attempts if type(retry_attempts) is int and retry_attempts > 0 else 1,
+        retry_attempts if retry_attempts is not None and retry_attempts > 0 else 1,
         usage_attempts or 1,
     )
 
@@ -402,7 +363,7 @@ def _process_poll_folds(
     return [
         metadata
         for message in history
-        if (metadata := _json_channel_mapping(message, FAST_AGENT_PROCESS_POLL_FOLD))
+        if (metadata := last_json_channel_object(message, FAST_AGENT_PROCESS_POLL_FOLD))
     ]
 
 
@@ -600,7 +561,7 @@ def _resolve_call_step_ids(
 
 
 def _copied_role(message: PromptMessageExtended) -> object:
-    return (_json_channel_mapping(message, COPIED_CONTEXT) or {}).get("role")
+    return (last_json_channel_object(message, COPIED_CONTEXT) or {}).get("role")
 
 
 def _summary_call_trajectory(
@@ -664,7 +625,7 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
         *,
         copied_from_step_id: int | None = None,
     ) -> int | None:
-        timestamp_text = timestamp.isoformat().replace("+00:00", "Z") if timestamp else None
+        timestamp_text = iso_timestamp_or_none(timestamp)
         if message.tool_results:
             for call_id, result in message.tool_results.items():
                 _attach_tool_result(
@@ -697,7 +658,7 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
                 ),
                 message=_atif_content(list(message.content)),
                 reasoning_content=(
-                    _channel_text(message, REASONING)
+                    channel_text(message, REASONING)
                     if step_source == "agent" and not copied
                     else None
                 ),
@@ -763,9 +724,7 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
             }
             if retained_step_ids:
                 context_management["retained_step_ids"] = retained_step_ids
-            timestamp_text = (
-                item.timestamp.isoformat().replace("+00:00", "Z") if item.timestamp else None
-            )
+            timestamp_text = iso_timestamp_or_none(item.timestamp)
             context_boundary_count += 1
             context_step_ids = [
                 step_id for step_id in context_step_ids if step_id not in removed_step_ids
@@ -792,7 +751,7 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
             continue
 
         message = item.message
-        boundary = _json_channel_mapping(message, COMPACTION_BOUNDARY)
+        boundary = last_json_channel_object(message, COMPACTION_BOUNDARY)
         if boundary is None:
             step_id = append_message(message, item.timestamp)
             if step_id is not None:
@@ -848,7 +807,7 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
         steps.append(
             AtifStep(
                 step_id=boundary_step_id,
-                timestamp=timestamp.isoformat().replace("+00:00", "Z") if timestamp else None,
+                timestamp=iso_timestamp_or_none(timestamp),
                 source="system",
                 message="Context compaction performed",
                 observation=AtifObservation(
@@ -912,9 +871,7 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
     )
     folds = _process_poll_folds(source.history)
     folded_polls = sum(
-        value
-        for fold in folds
-        if (value := fold.get("polls_folded")) is not None and type(value) is int
+        value for fold in folds if (value := int_field(fold, "polls_folded")) is not None
     )
     total_prompt_tokens = _sum_optional_int(
         item.prompt_tokens if item is not None else None for item in metrics
@@ -935,9 +892,8 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
             else None
         ),
         total_steps=len(steps),
-        extra={
-            key: value
-            for key, value in {
+        extra=compact_dict(
+            {
                 "total_reasoning_tokens": (
                     total_reasoning_tokens if usage_calls_complete else None
                 ),
@@ -960,9 +916,8 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
                     if summary_boundaries
                     else {}
                 ),
-            }.items()
-            if value is not None
-        }
+            }
+        )
         or None,
     )
     trajectory = AtifTrajectory(
@@ -973,14 +928,12 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
             version=_package_version(),
             model_name=model_name,
             tool_definitions=source.tool_definitions,
-            extra={
-                key: value
-                for key, value in {
+            extra=compact_dict(
+                {
                     "target_agent": source.agent_name,
                     "provider": source.provider,
-                }.items()
-                if value is not None
-            },
+                }
+            ),
         ),
         steps=steps,
         final_metrics=total,
@@ -1054,8 +1007,7 @@ def _sum_known_optional_int(values: Iterable[int | None]) -> int | None:
 
 
 def _metric_extra_int(metrics: AtifMetrics, key: str) -> int | None:
-    value = (metrics.extra or {}).get(key)
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
+    return int_field(metrics.extra, key)
 
 
 def _usage_coverage_extra(steps: Iterable[AtifStep]) -> dict[str, int | float | bool]:
@@ -1189,11 +1141,7 @@ def build_atif_fanout_trajectory(
                 step_id=1,
                 source="user",
                 message=_atif_content(list(first_message.content)),
-                timestamp=(
-                    first_message.timestamp.isoformat().replace("+00:00", "Z")
-                    if first_message.timestamp is not None
-                    else None
-                ),
+                timestamp=iso_timestamp_or_none(first_message.timestamp),
             ),
             AtifStep(
                 step_id=2,
@@ -1327,9 +1275,8 @@ def _trajectory_record_to_atif(
     )
     child.trajectory_id = record.trajectory_id
     child.agent.name = record.agent_name
-    child.extra = {
-        key: value
-        for key, value in {
+    child.extra = compact_dict(
+        {
             "parent_agent_name": record.parent_agent_name,
             "parent_tool_call_id": record.parent_tool_call_id,
             "tool_name": record.tool_name,
@@ -1339,9 +1286,8 @@ def _trajectory_record_to_atif(
             "model": record.model_name,
             "provider": record.provider,
             "persistence": persistence,
-        }.items()
-        if value is not None
-    }
+        }
+    )
     if record.usage_summary is not None:
         child.final_metrics = _final_metrics_from_usage_summary(
             record.usage_summary,
@@ -1354,7 +1300,7 @@ def _trajectory_record_to_atif(
 def _trajectory_record_from_payload(
     payload: dict[object, object],
 ) -> TrajectoryRecord | None:
-    from fast_agent.session.trajectory import TrajectoryRecord, new_trajectory_id
+    from fast_agent.session.trajectory import new_trajectory_id
 
     raw_messages = payload.get("messages")
     if not isinstance(raw_messages, list) or not raw_messages:
@@ -1366,10 +1312,7 @@ def _trajectory_record_from_payload(
         return value if isinstance(value, str) else None
 
     def optional_dict(key: str) -> dict[str, object] | None:
-        value = payload.get(key)
-        if not isinstance(value, dict):
-            return None
-        return {str(name): item for name, item in value.items()}
+        return object_mapping(payload.get(key))
 
     use_history = payload.get("use_history")
     return TrajectoryRecord(
@@ -1444,17 +1387,16 @@ def _load_child_session_trajectory(
             history=history,
             message_timestamps=tuple(message.timestamp for message in history),
             parent_session_dir=child_dir,
-            extra={
-                key: value
-                for key, value in {
+            extra=compact_dict(
+                {
                     "parent_session_id": child_link.parent_session_id,
                     "parent_agent_name": child_link.parent_agent_name,
                     "parent_tool_call_id": child_link.parent_tool_call_id,
                     "tool_name": child_link.tool_name,
                     "resumable": snapshot.execution.resumable,
                     "status": snapshot.execution.status,
-                    "started_at": _atif_timestamp(snapshot.execution.started_at),
-                    "completed_at": _atif_timestamp(snapshot.execution.completed_at),
+                    "started_at": iso_timestamp_or_none(snapshot.execution.started_at),
+                    "completed_at": iso_timestamp_or_none(snapshot.execution.completed_at),
                     "model": active_agent.model_spec or active_agent.model,
                     "provider": active_agent.provider,
                     "usage_summary": (
@@ -1462,9 +1404,8 @@ def _load_child_session_trajectory(
                         if usage_summary is not None
                         else None
                     ),
-                }.items()
-                if value is not None
-            },
+                }
+            ),
             system_prompt=active_agent.resolved_prompt,
         )
     )
@@ -1475,10 +1416,6 @@ def _load_child_session_trajectory(
 def _child_parent_call_id(child: AtifTrajectory) -> str | None:
     value = (child.extra or {}).get("parent_tool_call_id")
     return value if isinstance(value, str) else None
-
-
-def _atif_timestamp(value: datetime | None) -> str | None:
-    return value.isoformat().replace("+00:00", "Z") if value is not None else None
 
 
 def _final_metrics_from_usage_summary(
@@ -1528,16 +1465,14 @@ def _final_metrics_from_usage_summary(
         total_completion_tokens=usage.completion.total if usage_complete else None,
         total_cached_tokens=usage.prompt.cache_read if usage_complete else None,
         total_steps=total_steps,
-        extra={
-            key: value
-            for key, value in {
+        extra=compact_dict(
+            {
                 "total_reasoning_tokens": (usage.completion.reasoning if usage_complete else None),
                 "total_tool_use_tokens": (usage.prompt.tool_use if usage_complete else None),
                 **coverage,
                 "accounting": _accounting(usage_complete, availability),
-            }.items()
-            if value is not None
-        },
+            }
+        ),
     )
 
 
@@ -1631,9 +1566,8 @@ def _include_subagent_metrics(
     for child in embedded:
         for key, observed in _trajectory_token_availability(child).items():
             availability[key] |= observed
-    root_metrics.extra = {
-        key: value
-        for key, value in {
+    root_metrics.extra = compact_dict(
+        {
             **(root_metrics.extra or {}),
             "accounting": _accounting(usage_complete, availability),
             "total_reasoning_tokens": total_reasoning_tokens,
@@ -1680,15 +1614,13 @@ def _include_subagent_metrics(
                 child_usage,
                 "observed_tool_use_prompt_tokens_lower_bound",
             ),
-        }.items()
-        if value is not None
-    }
+        }
+    )
     root.final_metrics = root_metrics
 
 
 def _final_metric_extra_int(metrics: AtifFinalMetrics, key: str) -> int | None:
-    value = (metrics.extra or {}).get(key)
-    return value if type(value) is int else None
+    return int_field(metrics.extra, key)
 
 
 def _trajectory_usage_coverage(
@@ -1779,41 +1711,43 @@ class AtifTraceWriter:
         )
 
 
-def _sanitize_text(
-    value: str,
-    sanitizer: TraceSanitizer,
-    redactions: RedactionAccumulator,
-) -> str:
-    sanitized = sanitizer.sanitize_text(value)
-    redactions.add(sanitized.spans)
-    return sanitized.text
-
-
-def _sanitize_value(
-    value: object,
-    sanitizer: TraceSanitizer,
-    redactions: RedactionAccumulator,
-) -> object:
-    if isinstance(value, str):
-        return _sanitize_text(value, sanitizer, redactions)
-    if isinstance(value, list):
-        return [_sanitize_value(item, sanitizer, redactions) for item in value]
-    if isinstance(value, dict):
-        return {key: _sanitize_value(item, sanitizer, redactions) for key, item in value.items()}
-    return value
-
-
 def _sanitize_content(
     content: AtifContent,
-    sanitizer: TraceSanitizer,
-    redactions: RedactionAccumulator,
+    sanitization: TraceSanitization,
 ) -> AtifContent:
     if isinstance(content, str):
-        return _sanitize_text(content, sanitizer, redactions)
+        return sanitization.text(content)
     for part in content:
         if part.type == "text" and part.text is not None:
-            part.text = _sanitize_text(part.text, sanitizer, redactions)
+            part.text = sanitization.text(part.text)
     return content
+
+
+def _sanitize_trajectory_in_place(
+    trajectory: AtifTrajectory,
+    sanitization: TraceSanitization,
+) -> None:
+    for step in trajectory.steps:
+        step.message = _sanitize_content(step.message, sanitization)
+        if step.reasoning_content is not None:
+            step.reasoning_content = sanitization.text(step.reasoning_content)
+        for call in step.tool_calls or []:
+            call.arguments = {
+                key: sanitization.value(value) for key, value in call.arguments.items()
+            }
+        for result in step.observation.results if step.observation else []:
+            if result.content is not None:
+                result.content = _sanitize_content(result.content, sanitization)
+            ptc_calls = (result.extra or {}).get("ptc_calls")
+            if result.extra is not None and isinstance(ptc_calls, list):
+                result.extra["ptc_calls"] = [
+                    {**call, "arguments": sanitization.value(call["arguments"])}
+                    if isinstance(call, dict) and "arguments" in call
+                    else call
+                    for call in ptc_calls
+                ]
+    for child in trajectory.subagent_trajectories or []:
+        _sanitize_trajectory_in_place(child, sanitization)
 
 
 def _sanitize_trajectory(
@@ -1822,34 +1756,9 @@ def _sanitize_trajectory(
 ) -> RedactionSummary | None:
     if sanitizer is None:
         return None
-    redactions = RedactionAccumulator(model=sanitizer.model_info)
-    for step in trajectory.steps:
-        step.message = _sanitize_content(step.message, sanitizer, redactions)
-        if step.reasoning_content is not None:
-            step.reasoning_content = _sanitize_text(step.reasoning_content, sanitizer, redactions)
-        for call in step.tool_calls or []:
-            call.arguments = {
-                key: _sanitize_value(value, sanitizer, redactions)
-                for key, value in call.arguments.items()
-            }
-        for result in step.observation.results if step.observation else []:
-            if result.content is not None:
-                result.content = _sanitize_content(result.content, sanitizer, redactions)
-            ptc_calls = (result.extra or {}).get("ptc_calls")
-            if result.extra is not None and isinstance(ptc_calls, list):
-                result.extra["ptc_calls"] = [
-                    {**call, "arguments": _sanitize_value(call["arguments"], sanitizer, redactions)}
-                    if isinstance(call, dict) and "arguments" in call
-                    else call
-                    for call in ptc_calls
-                ]
-    for child in trajectory.subagent_trajectories or []:
-        child_summary = _sanitize_trajectory(child, sanitizer)
-        if child_summary is not None:
-            for label, count in child_summary.by_label.items():
-                redactions.total += count
-                redactions.by_label[label] = redactions.by_label.get(label, 0) + count
-    return redactions.summary()
+    sanitization = TraceSanitization(sanitizer)
+    _sanitize_trajectory_in_place(trajectory, sanitization)
+    return sanitization.summary(include_elapsed=False)
 
 
 def write_atif_trajectory(trajectory: AtifTrajectory, output_path: Path) -> None:

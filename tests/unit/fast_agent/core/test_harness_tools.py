@@ -145,6 +145,10 @@ async def test_harness_tools_install_execute_and_disable() -> None:
     assert "/mcp" in commands_text
     assert "/skills" in commands_text
     assert "/status" in commands_text
+    _, tools_heading, after_tools_heading = commands_text.partition("- `/tools`")
+    assert tools_heading
+    tools_entry = after_tools_heading.partition("\n- ")[0]
+    assert "\n  - " not in tools_entry
     assert "AgentCard" in resource_text
 
     for command, expected in (
@@ -330,6 +334,27 @@ async def test_harness_command_discovery_drilldowns_are_available() -> None:
                 {"command": f"/commands {command_name} {action_name}"},
             )
             assert not action_detail.is_error, get_text(action_detail.content[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["add", "select", "browse", "explore"])
+async def test_harness_tools_discovery_hides_draft_actions(action: str) -> None:
+    agent = ToolAgent(AgentConfig("dev", harness_tools=True))
+    set_harness_tools(agent, True)
+
+    command = f"/commands tools {action}"
+    markdown = await agent.call_tool(SLASH_COMMAND_TOOL_NAME, {"command": command})
+    markdown_text = get_text(markdown.content[0])
+    assert markdown.is_error
+    assert markdown_text is not None
+    assert "Unknown command action" in markdown_text
+
+    structured = await agent.call_tool(SLASH_COMMAND_TOOL_NAME, {"command": f"{command} --json"})
+    structured_text = get_text(structured.content[0])
+    assert structured_text is not None
+    payload = json.loads(structured_text)
+    assert payload["kind"] == "error"
+    assert f"Unknown action '{action}'" in payload["error"]
 
 
 @pytest.mark.asyncio

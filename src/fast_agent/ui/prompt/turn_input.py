@@ -296,17 +296,6 @@ class TurnInputReader:
             selected_completion=self._selected_completion,
         )
 
-    def _state_signature(
-        self,
-    ) -> tuple[str, int, tuple[str, ...], tuple[TurnInputCompletion, ...], int]:
-        return (
-            self._buffer.text,
-            self._buffer.cursor_position,
-            self.queued_messages,
-            self._completions,
-            self._selected_completion,
-        )
-
     @property
     def held_keys(self) -> list[KeyPress]:
         from prompt_toolkit.key_binding import KeyPress
@@ -639,10 +628,10 @@ class TurnInputReader:
         except OSError:
             self._pause()
             return
-        before = self._state_signature()
+        before = self.snapshot()
         for key_press in key_presses:
             self._on_key(key_press)
-        if self._state_signature() != before:
+        if self.snapshot() != before:
             _notify_turn_input_listeners()
         if self._input.closed:
             self._pause()
@@ -654,10 +643,10 @@ class TurnInputReader:
 
     def flush(self) -> None:
         self._escape_timer = None
-        before = self._state_signature()
+        before = self.snapshot()
         for key_press in self._input.flush_keys():
             self._on_key(key_press)
-        if self._state_signature() != before:
+        if self.snapshot() != before:
             _notify_turn_input_listeners()
         if self._escape_pending:
             self._escape_pending = False

@@ -129,7 +129,7 @@ class ModelParameters(BaseModel):
     response_websocket_providers: tuple[Provider, ...] | None = None
     """Providers allowed to use websocket transport for this Responses model."""
 
-    response_service_tiers: tuple[Literal["fast", "flex"], ...] | None = None
+    response_service_tiers: tuple[Literal["fast", "flex", "ultrafast"], ...] | None = None
     """Supported service_tier values for Responses APIs, if explicitly defined."""
 
     google_service_tiers: tuple[Literal["flex"], ...] = ()
@@ -758,7 +758,7 @@ class ModelDatabase:
         text_verbosity_spec=TextVerbositySpec(default="low"),
         response_transports=("sse", "websocket"),
         response_websocket_providers=(Provider.RESPONSES, Provider.CODEX_RESPONSES),
-        response_service_tiers=("fast", "flex"),
+        response_service_tiers=("fast", "ultrafast", "flex"),
         codex_responses_lite=True,
         default_provider=Provider.RESPONSES,
         model_specific=GPT_53_PLUS_MODEL_SPECIFIC,
@@ -767,7 +767,10 @@ class ModelDatabase:
     )
 
     OPENAI_GPT_6_SOL_LUNA = OPENAI_GPT_6_ASTRA.model_copy(
-        update={"reasoning_effort_spec": OPENAI_GPT_6_SOL_LUNA_REASONING}
+        update={
+            "reasoning_effort_spec": OPENAI_GPT_6_SOL_LUNA_REASONING,
+            "response_service_tiers": ("fast", "flex"),
+        }
     )
 
     # Superseded by GPT-6.1 Sol, so it keeps PTC opt-in.
@@ -781,14 +784,14 @@ class ModelDatabase:
     # Keep sent tool results intact: 6.2 drops reasoning after prefix rewrites.
     OPENAI_GPT_62_ASTRA = OPENAI_GPT_6_ASTRA.model_copy(
         update={
-            "response_service_tiers": ("fast",),
+            "response_service_tiers": ("fast", "ultrafast"),
             "managed_process_poll_folding": False,
             "responses_turn_scoped_instructions": True,
         }
     )
     OPENAI_GPT_62_SOL = OPENAI_GPT_61_SOL.model_copy(
         update={
-            "response_service_tiers": ("fast",),
+            "response_service_tiers": ("fast", "ultrafast"),
             "managed_process_poll_folding": False,
             "responses_turn_scoped_instructions": True,
         }
@@ -1508,6 +1511,20 @@ class ModelDatabase:
         default_temperature=1.0,
     )
 
+    HF_PROVIDER_QWEN38_2_4T = ModelParameters(
+        ptc_enabled=True,
+        context_window=1_000_000,
+        max_output_tokens=131_072,
+        tokenizes=TEXT_ONLY,
+        json_mode="object",
+        structured_tool_policy="defer",
+        shell_tool_profile="grok_shell",
+        reasoning="reasoning_content",
+        reasoning_effort_spec=QWEN38_REASONING_EFFORT_SPEC,
+        default_provider=Provider.HUGGINGFACE,
+        default_temperature=1.0,
+    )
+
     # Groq-hosted Qwen3.6-27B. Groq's OpenAI-compatible API returns reasoning in
     # a separate `reasoning` delta field when `reasoning_format=parsed`, which
     # fast-agent extracts and streams via the "stream" reasoning mode. Capability
@@ -1764,6 +1781,7 @@ class ModelDatabase:
         "qwen/qwen3.6-35b-a3b": HF_PROVIDER_QWEN36,
         "qwen/qwen3.6-27b": GROQ_QWEN36_27B,
         "qwen/qwen3.8-27b": HF_PROVIDER_QWEN38,
+        "qwen/qwen3.8-2.4t-a95b": HF_PROVIDER_QWEN38_2_4T,
         "google/gemma-4-31b-it": HF_PROVIDER_GEMMA4_31B,
         "google/gemma-4-26b-a4b-it": HF_PROVIDER_GEMMA4_31B,
         "deepseek-ai/deepseek-v3.1": HF_PROVIDER_DEEPSEEK31,
@@ -1810,11 +1828,16 @@ class ModelDatabase:
         ("gpt-6.1-terra", None),
         ("gpt-6-luna", None),
     ):
-        _PROVIDER_MODEL_OVERRIDES[(Provider.CODEX_RESPONSES, _model)] = _with_default_effort(
+        _codex_params = _with_default_effort(
             _PROVIDER_MODEL_OVERRIDES[(Provider.CODEX_RESPONSES, _model)],
             "high",
             context_window=_window,
         )
+        # Live Codex catalog advertises Ultrafast only for GPT-6.2 Sol; other GPT-6
+        # models advertise Fast (priority) only on the ChatGPT Codex route.
+        if _model in {"gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol"}:
+            _codex_params = _codex_params.model_copy(update={"response_service_tiers": ("fast",)})
+        _PROVIDER_MODEL_OVERRIDES[(Provider.CODEX_RESPONSES, _model)] = _codex_params
     del _model, _window
     _PROVIDER_MODEL_OVERRIDES[(Provider.ZAI, "glm-5.2")] = GLM_5_2.model_copy(
         update={
@@ -1854,6 +1877,7 @@ class ModelDatabase:
             "deepseek-ai/DeepSeek-V4.1-Flash-1017"
         ),
         (Provider.HUGGINGFACE, "qwen/qwen3.8-27b"): "Qwen/Qwen3.8-27B",
+        (Provider.HUGGINGFACE, "qwen/qwen3.8-2.4t-a95b"): "Qwen/Qwen3.8-2.4T-A95B",
         (Provider.HUGGINGFACE, "thinkingmachines/inkling-2-mini"): (
             "thinkingmachines/Inkling-2-Mini"
         ),
@@ -2211,9 +2235,11 @@ class ModelDatabase:
         return params.response_websocket_providers if params else None
 
     @classmethod
-    def get_response_service_tiers(cls, model: str) -> tuple[Literal["fast", "flex"], ...] | None:
+    def get_response_service_tiers(
+        cls, model: str, provider: Provider | None = None
+    ) -> tuple[Literal["fast", "flex", "ultrafast"], ...] | None:
         """Get supported Responses service tiers for a model, if explicitly defined."""
-        params = cls.get_model_params(model)
+        params = cls.get_model_params(model, provider=provider)
         return params.response_service_tiers if params else None
 
     @classmethod
@@ -2232,10 +2258,11 @@ class ModelDatabase:
     def supports_response_service_tier(
         cls,
         model: str,
-        service_tier: Literal["fast", "flex"],
+        service_tier: Literal["fast", "flex", "ultrafast"],
+        provider: Provider | None = None,
     ) -> bool | None:
         """Return service-tier support for a model, or None when unconstrained."""
-        service_tiers = cls.get_response_service_tiers(model)
+        service_tiers = cls.get_response_service_tiers(model, provider=provider)
         if service_tiers is None:
             return None
         return service_tier in service_tiers

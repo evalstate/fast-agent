@@ -1,13 +1,11 @@
-"""Codex rollout-style session trace export writer."""
-
-from __future__ import annotations
+"""Codex JSONL trace writer for persisted sessions."""
 
 import json
-import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from importlib.metadata import PackageNotFoundError, version
-from typing import TYPE_CHECKING, Protocol, cast
+from datetime import datetime
+from pathlib import Path
+from typing import cast
 from urllib.parse import parse_qsl, urlencode
 
 from mcp_types import (
@@ -25,13 +23,12 @@ from mcp_types import (
 from fast_agent.constants import (
     ANTHROPIC_SERVER_TOOLS_CHANNEL,
     FAST_AGENT_TIMING,
-    FAST_AGENT_USAGE,
     OPENAI_ASSISTANT_MESSAGE_ITEMS,
     REASONING,
 )
 from fast_agent.history.turns import is_user_prompt
 from fast_agent.llm.model_database import ModelDatabase
-from fast_agent.llm.usage_tracking import TurnUsage, UsageAccumulator, UsageReport, UsageSummary
+from fast_agent.llm.usage_tracking import TurnUsage, UsageAccumulator, UsageSummary
 from fast_agent.mcp.helpers.content_helpers import (
     canonicalize_tool_result_content_for_llm,
     get_image_data,
@@ -41,17 +38,35 @@ from fast_agent.mcp.helpers.content_helpers import (
     is_text_content,
 )
 from fast_agent.mcp.mime_utils import is_image_mime_type, is_text_mime_type
-from fast_agent.privacy.sanitizer import RedactionAccumulator, RedactionSummary, TraceSanitizer
+from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.privacy.sanitizer import RedactionSummary, TraceSanitizer
+from fast_agent.session.snapshot import SessionAgentSnapshot
+from fast_agent.session.trace_export_common import (
+    TextSanitizer,
+    TraceSanitization,
+    TraceSanitizationPlan,
+    base64_data_url,
+    channel_texts,
+    content_filename,
+    content_mime_type,
+    elapsed_ms,
+    first_json_channel_object,
+    image_data_url,
+    json_arguments,
+    json_channel_payloads,
+    message_usage_report,
+    milliseconds_field,
+    normalize_utc,
+    object_mapping,
+    resolve_package_version,
+    sanitize_text_with,
+    string_field,
+    string_list_field,
+    text_block_strings,
+    unix_timestamp_or_none,
+    utc_timestamp_millis,
+)
 from fast_agent.session.trace_export_models import ExportResult, ResolvedSessionExport
-from fast_agent.utils.count_display import format_count
-
-if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
-    from pathlib import Path
-
-    from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-    from fast_agent.privacy.sanitizer import SanitizedText
-    from fast_agent.session.snapshot import SessionAgentSnapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,24 +76,6 @@ class _WebSearchFields:
     queries: list[str]
     url: str | None
     pattern: str | None
-
-
-def _normalize_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
-
-
-def _utc_timestamp(value: datetime) -> str:
-    value = _normalize_utc(value)
-    return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-
-
-def _timestamp_or_none(value: datetime | None) -> int | None:
-    if value is None:
-        return None
-    value = _normalize_utc(value)
-    return int(value.timestamp())
 
 
 def _record(
@@ -92,149 +89,19 @@ def _record(
         "payload": payload,
     }
     if timestamp is not None:
-        record["timestamp"] = _utc_timestamp(timestamp)
+        record["timestamp"] = utc_timestamp_millis(timestamp)
     return record
 
 
-def _package_version() -> str:
-    try:
-        return version("fast-agent-mcp")
-    except PackageNotFoundError:
-        return "unknown"
-
-
-def _json_arguments(arguments: object) -> str:
-    if arguments is None:
-        arguments = {}
-    return json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
-
-
-class _TraceSanitization:
-    def __init__(
-        self,
-        sanitizer: TraceSanitizer,
-        *,
-        total_texts: int = 0,
-        total_characters: int = 0,
-        progress_callback: Callable[[str], None] | None = None,
-    ) -> None:
-        self._sanitizer = sanitizer
-        self._redactions = RedactionAccumulator(model=sanitizer.model_info)
-        self._cache: dict[str, SanitizedText] = {}
-        self._started = time.perf_counter()
-        self._total_texts = total_texts
-        self._total_characters = total_characters
-        self._processed_texts = 0
-        self._processed_characters = 0
-        self._last_progress_percent = -1
-        self._progress_callback = progress_callback
-        if total_texts > 0:
-            self._emit_progress(
-                "Privacy filter: sanitizing "
-                f"{format_count(total_texts, 'text value')}, "
-                f"{format_count(total_characters, 'character')} total..."
-            )
-
-    def text(self, value: str) -> str:
-        sanitized = self._cache.get(value)
-        if sanitized is None:
-            sanitized = self._sanitizer.sanitize_text(value)
-            self._cache[value] = sanitized
-            self._processed_texts += 1
-            self._processed_characters += len(value)
-            self._emit_overall_progress()
-        self._redactions.add(sanitized.spans)
-        return sanitized.text
-
-    def summary(self) -> RedactionSummary:
-        self._redactions.elapsed = timedelta(seconds=time.perf_counter() - self._started)
-        return self._redactions.summary()
-
-    def _emit_overall_progress(self) -> None:
-        if self._progress_callback is None or self._total_texts <= 0:
-            return
-        percent = min(100, round((self._processed_texts / self._total_texts) * 100))
-        if (
-            self._processed_texts not in (1, self._total_texts)
-            and percent < self._last_progress_percent + 5
-        ):
-            return
-        self._last_progress_percent = percent
-        self._emit_progress(
-            "Privacy filter: overall "
-            f"{self._processed_texts:,} of {format_count(self._total_texts, 'text value')} "
-            f"({percent}%, "
-            f"{self._processed_characters:,} of "
-            f"{format_count(self._total_characters, 'character')})..."
-        )
-
-    def _emit_progress(self, message: str) -> None:
-        if self._progress_callback is not None:
-            self._progress_callback(message)
-
-
-class _TraceSanitizationPlan:
-    def __init__(self) -> None:
-        self._seen: set[str] = set()
-        self.unique_text_count = 0
-        self.total_characters = 0
-
-    def text(self, value: str) -> str:
-        if value not in self._seen:
-            self._seen.add(value)
-            self.unique_text_count += 1
-            self.total_characters += len(value)
-        return value
-
-
-class _TextSanitization(Protocol):
-    def text(self, value: str) -> str: ...
-
-
-def _sanitize_text(sanitization: _TextSanitization | None, text: str) -> str:
-    if sanitization is None or not text:
-        return text
-    return sanitization.text(text)
-
-
-def _data_url(image: ImageContent) -> str:
-    return f"data:{image.mime_type};base64,{image.data}"
-
-
-def _message_texts(blocks: Iterable[ContentBlock]) -> list[str]:
-    return [block.text for block in blocks if isinstance(block, TextContent)]
-
-
 def _user_images(blocks: Iterable[ContentBlock]) -> list[str]:
-    return [_data_url(block) for block in blocks if isinstance(block, ImageContent)]
-
-
-def _content_mime_type(block: ContentBlock) -> str | None:
-    if isinstance(block, (AudioContent, ImageContent, ResourceLink)):
-        return block.mime_type
-    if isinstance(block, EmbeddedResource):
-        return block.resource.mime_type
-    return None
-
-
-def _content_filename(block: ContentBlock) -> str | None:
-    if isinstance(block, ResourceLink):
-        uri = block.uri
-    elif isinstance(block, EmbeddedResource):
-        uri = block.resource.uri
-    else:
-        return None
-
-    uri_str = str(uri)
-    filename = uri_str.rsplit("/", 1)[-1] if "/" in uri_str else uri_str
-    return filename or None
+    return [image_data_url(block) for block in blocks if isinstance(block, ImageContent)]
 
 
 def _embedded_text_item(
     block: EmbeddedResource,
     *,
     output_text: bool,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> dict[str, object] | None:
     resource = block.resource
     if not isinstance(resource, TextResourceContents):
@@ -244,31 +111,31 @@ def _embedded_text_item(
     if not is_text_mime_type(mime_type):
         return None
 
-    filename = _content_filename(block) or "resource"
+    filename = content_filename(block) or "resource"
     item_type = "output_text" if output_text else "input_text"
     text = (
         f'<fastagent:file title="{filename}" mimetype="{mime_type}">\n'
         f"{resource.text}\n"
         "</fastagent:file>"
     )
-    return {"type": item_type, "text": _sanitize_text(sanitization, text)}
+    return {"type": item_type, "text": sanitize_text_with(sanitization, text)}
 
 
 def _text_item(
     text: str,
     *,
     output_text: bool,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> dict[str, object]:
     return {
         "type": "output_text" if output_text else "input_text",
-        "text": _sanitize_text(sanitization, text),
+        "text": sanitize_text_with(sanitization, text),
     }
 
 
 def _resource_link_summary(block: ResourceLink, mime_type: str | None) -> str:
     resource_uri = str(block.uri)
-    filename = block.name or _content_filename(block) or resource_uri
+    filename = block.name or content_filename(block) or resource_uri
     if mime_type:
         return f"Attached resource: {filename} ({mime_type}) — {resource_uri}"
     return f"Attached resource: {filename} — {resource_uri}"
@@ -285,7 +152,7 @@ def _file_summary(filename: str | None, mime_type: str | None) -> str | None:
 
 
 def _attachment_summary_text(block: ContentBlock) -> str | None:
-    mime_type = _content_mime_type(block)
+    mime_type = content_mime_type(block)
 
     if isinstance(block, ResourceLink):
         return _resource_link_summary(block, mime_type)
@@ -293,12 +160,12 @@ def _attachment_summary_text(block: ContentBlock) -> str | None:
     if isinstance(block, AudioContent):
         return f"Attached audio ({mime_type})" if mime_type else "Attached audio"
 
-    return _file_summary(_content_filename(block), mime_type)
+    return _file_summary(content_filename(block), mime_type)
 
 
 def _file_data_item(block: ContentBlock, data: str) -> dict[str, object]:
     item: dict[str, object] = {"type": "input_file", "file_data": data}
-    filename = _content_filename(block)
+    filename = content_filename(block)
     if filename is not None:
         item["filename"] = filename
     return item
@@ -317,11 +184,11 @@ def _tool_attachment_item(block: ContentBlock) -> dict[str, object] | None:
     if isinstance(block, AudioContent):
         return {"type": "input_file", "file_data": block.data}
 
-    mime_type = _content_mime_type(block)
+    mime_type = content_mime_type(block)
     data = get_image_data(block)
     if data is not None:
         if mime_type and is_image_mime_type(mime_type):
-            return {"type": "input_image", "image_url": f"data:{mime_type};base64,{data}"}
+            return {"type": "input_image", "image_url": base64_data_url(mime_type, data)}
         return _file_data_item(block, data)
 
     if is_resource_content(block):
@@ -337,7 +204,7 @@ def _message_attachment_item(
     block: ContentBlock,
     *,
     output_text: bool,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> dict[str, object] | None:
     attachment = _tool_attachment_item(block)
     if attachment is None:
@@ -353,7 +220,7 @@ def _message_attachment_item(
 
 def _message_content_items(
     message: PromptMessageExtended,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
     output_text = message.role != "user"
@@ -383,39 +250,32 @@ def _message_content_items(
     return items
 
 
-def _reasoning_texts(message: PromptMessageExtended) -> list[str]:
-    channels = message.channels
-    if channels is None:
-        return []
-    blocks = channels.get(REASONING)
-    if blocks is None:
-        return []
-    return _message_texts(blocks)
-
-
 def _reasoning_item(
     message: PromptMessageExtended,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> dict[str, object] | None:
-    texts = _reasoning_texts(message)
+    texts = channel_texts(message, REASONING)
     if not texts:
         return None
     return {
         "type": "reasoning",
         "summary": [
-            {"type": "summary_text", "text": _sanitize_text(sanitization, text)} for text in texts
+            {"type": "summary_text", "text": sanitize_text_with(sanitization, text)}
+            for text in texts
         ],
     }
 
 
 def _developer_message_item(
     system_prompt: str,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> dict[str, object]:
     return {
         "type": "message",
         "role": "developer",
-        "content": [{"type": "input_text", "text": _sanitize_text(sanitization, system_prompt)}],
+        "content": [
+            {"type": "input_text", "text": sanitize_text_with(sanitization, system_prompt)}
+        ],
     }
 
 
@@ -423,17 +283,17 @@ def _content_item_from_mapping(
     item: dict[str, object],
     *,
     output_text: bool,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> dict[str, object] | None:
-    item_type = _string_field(item, "type")
+    item_type = string_field(item, "type")
     if item_type in {"input_text", "output_text"}:
-        text = _string_field(item, "text")
+        text = string_field(item, "text")
         if text is None:
             return None
         normalized_type = "output_text" if output_text else "input_text"
         content_item: dict[str, object] = {
             "type": normalized_type,
-            "text": _sanitize_text(sanitization, text),
+            "text": sanitize_text_with(sanitization, text),
         }
         annotations = item.get("annotations")
         if isinstance(annotations, list):
@@ -441,11 +301,11 @@ def _content_item_from_mapping(
         return content_item
 
     if item_type == "input_image":
-        image_url = _string_field(item, "image_url")
+        image_url = string_field(item, "image_url")
         if image_url is None:
             return None
-        content_item: dict[str, object] = {"type": "input_image", "image_url": image_url}
-        detail = _string_field(item, "detail")
+        content_item = {"type": "input_image", "image_url": image_url}
+        detail = string_field(item, "detail")
         if detail is not None:
             content_item["detail"] = detail
         return content_item
@@ -455,7 +315,7 @@ def _content_item_from_mapping(
 
 def _raw_assistant_message_items(
     message: PromptMessageExtended,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> list[dict[str, object]]:
     """Return provider-captured assistant message items in Codex-compatible shape.
 
@@ -465,11 +325,11 @@ def _raw_assistant_message_items(
     """
 
     items: list[dict[str, object]] = []
-    for payload in _json_channel_payloads(message, OPENAI_ASSISTANT_MESSAGE_ITEMS):
+    for payload in json_channel_payloads(message, OPENAI_ASSISTANT_MESSAGE_ITEMS):
         if payload.get("type") != "message":
             continue
 
-        role = _string_field(payload, "role") or "assistant"
+        role = string_field(payload, "role") or "assistant"
         if role != "assistant":
             continue
 
@@ -478,7 +338,7 @@ def _raw_assistant_message_items(
         if isinstance(content, list):
             for raw_content_item in content:
                 content_item = _content_item_from_mapping(
-                    _object_mapping(raw_content_item) or {},
+                    object_mapping(raw_content_item) or {},
                     output_text=True,
                     sanitization=sanitization,
                 )
@@ -493,7 +353,7 @@ def _raw_assistant_message_items(
             "role": "assistant",
             "content": content_items,
         }
-        phase = _string_field(payload, "phase")
+        phase = string_field(payload, "phase")
         if phase is not None:
             item["phase"] = phase
         items.append(item)
@@ -502,39 +362,30 @@ def _raw_assistant_message_items(
 
 
 def _server_tool_input(payload: dict[str, object]) -> dict[str, object] | None:
-    input_payload = _object_mapping(payload.get("input"))
+    input_payload = object_mapping(payload.get("input"))
     if input_payload is not None:
         return input_payload
     return payload
 
 
-def _string_list_field(mapping: dict[str, object] | None, key: str) -> list[str]:
-    if mapping is None:
-        return []
-    value = mapping.get(key)
-    if not isinstance(value, list):
-        return []
-    return [item for item in value if isinstance(item, str) and item]
-
-
 def _web_search_fields(
     payload: dict[str, object],
-    sanitization: _TextSanitization | None,
+    sanitization: TextSanitizer | None,
 ) -> _WebSearchFields:
     tool_input = _server_tool_input(payload)
-    query = _string_field(tool_input, "query") or _string_field(payload, "query")
-    pattern = _string_field(tool_input, "pattern") or _string_field(payload, "pattern")
+    query = string_field(tool_input, "query") or string_field(payload, "query")
+    pattern = string_field(tool_input, "pattern") or string_field(payload, "pattern")
     return _WebSearchFields(
-        action=_string_field(payload, "action"),
-        query=_sanitize_text(sanitization, query) if query is not None else None,
+        action=string_field(payload, "action"),
+        query=sanitize_text_with(sanitization, query) if query is not None else None,
         queries=[
-            _sanitize_text(sanitization, item)
+            sanitize_text_with(sanitization, item)
             for item in (
-                _string_list_field(tool_input, "queries") or _string_list_field(payload, "queries")
+                string_list_field(tool_input, "queries") or string_list_field(payload, "queries")
             )
         ],
-        url=_string_field(tool_input, "url") or _string_field(payload, "url"),
-        pattern=_sanitize_text(sanitization, pattern) if pattern is not None else None,
+        url=string_field(tool_input, "url") or string_field(payload, "url"),
+        pattern=sanitize_text_with(sanitization, pattern) if pattern is not None else None,
     )
 
 
@@ -575,7 +426,7 @@ def _search_action(fields: _WebSearchFields) -> dict[str, object] | None:
 
 def _web_search_action(
     payload: dict[str, object],
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> dict[str, object] | None:
     fields = _web_search_fields(payload, sanitization)
     return _open_page_action(fields) or _find_in_page_action(fields) or _search_action(fields)
@@ -583,23 +434,23 @@ def _web_search_action(
 
 def _server_tool_response_items(
     message: PromptMessageExtended,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
 
-    for payload in _json_channel_payloads(message, ANTHROPIC_SERVER_TOOLS_CHANNEL):
+    for payload in json_channel_payloads(message, ANTHROPIC_SERVER_TOOLS_CHANNEL):
         if payload.get("type") != "server_tool_use":
             continue
 
-        tool_name = _string_field(payload, "name")
+        tool_name = string_field(payload, "name")
         if tool_name not in {"web_search", "web_fetch", "web_search_call"}:
             continue
 
         item: dict[str, object] = {"type": "web_search_call"}
-        item_id = _string_field(payload, "id")
+        item_id = string_field(payload, "id")
         if item_id is not None:
             item["id"] = item_id
-        status = _string_field(payload, "status")
+        status = string_field(payload, "status")
         if status is not None:
             item["status"] = status
         action = _web_search_action(payload, sanitization=sanitization)
@@ -612,7 +463,7 @@ def _server_tool_response_items(
 
 def _assistant_message_item(
     message: PromptMessageExtended,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> dict[str, object] | None:
     content = _message_content_items(message, sanitization=sanitization)
     if not content:
@@ -632,7 +483,7 @@ def _assistant_message_item(
 
 def _user_message_item(
     message: PromptMessageExtended,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> dict[str, object] | None:
     content = _message_content_items(message, sanitization=sanitization)
     if not content:
@@ -646,7 +497,7 @@ def _user_message_item(
 
 def _function_call_items(
     message: PromptMessageExtended,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> list[dict[str, object]]:
     if message.tool_calls is None:
         return []
@@ -660,12 +511,12 @@ def _function_call_items(
 def _function_call_item(
     call_id: str,
     call: CallToolRequest,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> dict[str, object]:
     return {
         "type": "function_call",
         "name": call.params.name,
-        "arguments": _sanitize_text(sanitization, _json_arguments(call.params.arguments)),
+        "arguments": sanitize_text_with(sanitization, json_arguments(call.params.arguments)),
         "call_id": call_id,
     }
 
@@ -673,18 +524,18 @@ def _function_call_item(
 def _flush_tool_text_parts(
     items: list[dict[str, object]],
     text_parts: list[str],
-    sanitization: _TextSanitization | None,
+    sanitization: TextSanitizer | None,
 ) -> None:
     if not text_parts:
         return
-    text = _sanitize_text(sanitization, "\n".join(text_parts))
+    text = sanitize_text_with(sanitization, "\n".join(text_parts))
     items.append({"type": "input_text", "text": text})
     text_parts.clear()
 
 
 def _tool_result_block_item(
     block: ContentBlock,
-    sanitization: _TextSanitization | None,
+    sanitization: TextSanitizer | None,
 ) -> dict[str, object] | None:
     if isinstance(block, EmbeddedResource):
         text_item = _embedded_text_item(
@@ -709,7 +560,7 @@ def _collapse_tool_result_items(items: list[dict[str, object]]) -> object:
 
 def _tool_result_output(
     result: CallToolResult,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> object:
     items: list[dict[str, object]] = []
     text_parts: list[str] = []
@@ -733,83 +584,8 @@ def _tool_result_status(result: CallToolResult) -> str:
     return "error" if result.is_error else "success"
 
 
-def _object_mapping(value: object) -> dict[str, object] | None:
-    if not isinstance(value, dict):
-        return None
-    return {key: item for key, item in value.items() if isinstance(key, str)}
-
-
-def _string_field(mapping: dict[str, object] | None, key: str) -> str | None:
-    if mapping is None:
-        return None
-    value = mapping.get(key)
-    return value if isinstance(value, str) and value else None
-
-
-def _float_field(mapping: dict[str, object] | None, key: str) -> float | None:
-    if mapping is None:
-        return None
-    value = mapping.get(key)
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int | float):
-        return float(value)
-    return None
-
-
-def _milliseconds_field(mapping: dict[str, object] | None, key: str) -> int | None:
-    value = _float_field(mapping, key)
-    if value is None:
-        return None
-    return max(0, round(value))
-
-
-def _json_channel_payloads(
-    message: PromptMessageExtended,
-    channel_name: str,
-) -> list[dict[str, object]]:
-    channels = message.channels
-    if channels is None:
-        return []
-
-    blocks = channels.get(channel_name)
-    if blocks is None:
-        return []
-
-    payloads: list[dict[str, object]] = []
-    for text in _message_texts(blocks):
-        try:
-            payload = json.loads(text)
-        except json.JSONDecodeError:
-            continue
-        parsed = _object_mapping(payload)
-        if parsed is not None:
-            payloads.append(parsed)
-    return payloads
-
-
-def _message_usage_payload(message: PromptMessageExtended) -> dict[str, object] | None:
-    payloads = _json_channel_payloads(message, FAST_AGENT_USAGE)
-    return payloads[-1] if payloads else None
-
-
-def _message_timing_payload(message: PromptMessageExtended) -> dict[str, object] | None:
-    payloads = _json_channel_payloads(message, FAST_AGENT_TIMING)
-    return payloads[0] if payloads else None
-
-
-def _usage_report(message: PromptMessageExtended) -> UsageReport | None:
-    payload = _message_usage_payload(message)
-    if payload is None:
-        return None
-    try:
-        return UsageReport.model_validate(payload)
-    except ValueError:
-        return None
-
-
 def _turn_usage(message: PromptMessageExtended) -> TurnUsage | None:
-    report = _usage_report(message)
+    report = message_usage_report(message)
     return report.final_attempt if report is not None else None
 
 
@@ -823,7 +599,7 @@ class _TraceMeta:
 
 def _service_tier_model_spec(
     model_spec: str | None,
-    agent_snapshot: "SessionAgentSnapshot",
+    agent_snapshot: SessionAgentSnapshot,
 ) -> str | None:
     if model_spec is None:
         return None
@@ -841,7 +617,7 @@ def _service_tier_model_spec(
     return f"{base_model_spec}?{encoded_query}"
 
 
-def _full_model_spec(agent_snapshot: "SessionAgentSnapshot") -> str | None:
+def _full_model_spec(agent_snapshot: SessionAgentSnapshot) -> str | None:
     model_spec = agent_snapshot.model_spec
     if model_spec is not None:
         stripped = model_spec.strip()
@@ -925,7 +701,7 @@ def _token_count_payload(
     model_context_window: int | None,
     usage_accumulator: UsageAccumulator,
 ) -> dict[str, object] | None:
-    report = _usage_report(message)
+    report = message_usage_report(message)
     if report is None:
         return None
     for attempt in report.provider_attempts:
@@ -954,7 +730,7 @@ def _token_count_payload(
 
 def _function_call_output_items(
     message: PromptMessageExtended,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> list[dict[str, object]]:
     if message.tool_results is None:
         return []
@@ -980,15 +756,15 @@ def _session_cwd(resolved: ResolvedSessionExport) -> str:
 def _session_meta_payload(
     resolved: ResolvedSessionExport,
     meta: _TraceMeta,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> dict[str, object]:
     agent_snapshot = resolved.snapshot.continuation.agents[resolved.agent_name]
     payload: dict[str, object] = {
         "id": resolved.session_id,
-        "timestamp": _utc_timestamp(resolved.snapshot.created_at),
+        "timestamp": utc_timestamp_millis(resolved.snapshot.created_at),
         "cwd": _session_cwd(resolved),
         "originator": "fast-agent",
-        "cli_version": _package_version(),
+        "cli_version": resolve_package_version(),
         "source": "cli",
     }
     if meta.provider is not None:
@@ -1002,7 +778,7 @@ def _session_meta_payload(
         )
     if agent_snapshot.resolved_prompt:
         payload["base_instructions"] = {
-            "text": _sanitize_text(sanitization, agent_snapshot.resolved_prompt)
+            "text": sanitize_text_with(sanitization, agent_snapshot.resolved_prompt)
         }
     return payload
 
@@ -1021,7 +797,7 @@ def _turn_context_payload(
         "summary": "auto",
     }
     if turn_timestamp is not None:
-        payload["current_date"] = _normalize_utc(turn_timestamp).date().isoformat()
+        payload["current_date"] = normalize_utc(turn_timestamp).date().isoformat()
     if meta.model is not None:
         payload["model"] = meta.model
     if meta.model_spec is not None:
@@ -1040,7 +816,7 @@ def _turn_started_payload(
         "turn_id": turn_id,
         "collaboration_mode_kind": "default",
     }
-    started_at_timestamp = _timestamp_or_none(started_at)
+    started_at_timestamp = unix_timestamp_or_none(started_at)
     if started_at_timestamp is not None:
         payload["started_at"] = started_at_timestamp
     if model_context_window is not None:
@@ -1050,11 +826,11 @@ def _turn_started_payload(
 
 def _user_event_payload(
     message: PromptMessageExtended,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
         "type": "user_message",
-        "message": _sanitize_text(sanitization, "\n".join(_message_texts(message.content))),
+        "message": sanitize_text_with(sanitization, "\n".join(text_block_strings(message.content))),
         "local_images": [],
         "text_elements": [],
     }
@@ -1071,16 +847,18 @@ def _turn_complete_payload(
     completed_at: datetime | None = None,
     duration_ms: int | None = None,
     time_to_first_token_ms: int | None = None,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
         "type": "task_complete",
         "turn_id": turn_id,
         "last_agent_message": (
-            None if last_agent_message is None else _sanitize_text(sanitization, last_agent_message)
+            None
+            if last_agent_message is None
+            else sanitize_text_with(sanitization, last_agent_message)
         ),
     }
-    completed_at_timestamp = _timestamp_or_none(completed_at)
+    completed_at_timestamp = unix_timestamp_or_none(completed_at)
     if completed_at_timestamp is not None:
         payload["completed_at"] = completed_at_timestamp
     if duration_ms is not None:
@@ -1092,7 +870,7 @@ def _turn_complete_payload(
 
 def _response_items(
     message: PromptMessageExtended,
-    sanitization: _TextSanitization | None = None,
+    sanitization: TextSanitizer | None = None,
 ) -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
 
@@ -1121,17 +899,8 @@ def _response_items(
     return items
 
 
-def _elapsed_ms(started_at: datetime | None, completed_at: datetime | None) -> int | None:
-    if started_at is None or completed_at is None:
-        return None
-    elapsed_ms = (_normalize_utc(completed_at) - _normalize_utc(started_at)).total_seconds() * 1000
-    if elapsed_ms <= 0:
-        return None
-    return round(elapsed_ms)
-
-
 def _message_time_to_first_token_ms(message: PromptMessageExtended) -> int | None:
-    timing_payload = _message_timing_payload(message)
+    timing_payload = first_json_channel_object(message, FAST_AGENT_TIMING)
     for key in (
         "ttft_ms",
         "time_to_first_token_ms",
@@ -1139,7 +908,7 @@ def _message_time_to_first_token_ms(message: PromptMessageExtended) -> int | Non
         "first_token_latency_ms",
         "time_to_response_ms",
     ):
-        value = _milliseconds_field(timing_payload, key)
+        value = milliseconds_field(timing_payload, key)
         if value is not None:
             return value
     return None
@@ -1162,8 +931,8 @@ class _TurnState:
         if message_timestamp is not None:
             self.completed_at = message_timestamp
 
-        timing_payload = _message_timing_payload(message)
-        duration_ms = _milliseconds_field(timing_payload, "duration_ms")
+        timing_payload = first_json_channel_object(message, FAST_AGENT_TIMING)
+        duration_ms = milliseconds_field(timing_payload, "duration_ms")
         if duration_ms is not None:
             self.llm_duration_ms += duration_ms
 
@@ -1171,16 +940,16 @@ class _TurnState:
             self.time_to_first_token_ms = _message_time_to_first_token_ms(message)
 
     def duration_ms(self) -> int | None:
-        duration_ms = _elapsed_ms(self.started_at, self.completed_at)
-        if duration_ms is not None:
-            return duration_ms
+        turn_duration_ms = elapsed_ms(self.started_at, self.completed_at)
+        if turn_duration_ms is not None:
+            return turn_duration_ms
         return self.llm_duration_ms if self.llm_duration_ms > 0 else None
 
 
 def _initial_session_records(
     resolved: ResolvedSessionExport,
     meta: _TraceMeta,
-    sanitization: _TextSanitization | None,
+    sanitization: TextSanitizer | None,
 ) -> list[dict[str, object]]:
     records = [
         _record(
@@ -1208,7 +977,7 @@ def _start_turn_records(
     meta: _TraceMeta,
     turn: _TurnState,
     user_message: PromptMessageExtended | None,
-    sanitization: _TextSanitization | None,
+    sanitization: TextSanitizer | None,
 ) -> list[dict[str, object]]:
     records = [
         _record(
@@ -1245,7 +1014,7 @@ def _start_turn_records(
 
 def _finish_turn_record(
     turn: _TurnState,
-    sanitization: _TextSanitization | None,
+    sanitization: TextSanitizer | None,
 ) -> dict[str, object]:
     completed_at = turn.completed_at
     return _record(
@@ -1270,7 +1039,7 @@ def _observe_turn_message(
     if message.role != "assistant":
         return
     turn.observe_assistant_message(message, message_timestamp)
-    texts = _message_texts(message.content)
+    texts = text_block_strings(message.content)
     if texts:
         turn.last_agent_message = texts[-1]
 
@@ -1279,7 +1048,7 @@ def _message_records(
     message: PromptMessageExtended,
     message_timestamp: datetime | None,
     meta: _TraceMeta,
-    sanitization: _TextSanitization | None,
+    sanitization: TextSanitizer | None,
     usage_accumulator: UsageAccumulator,
 ) -> list[dict[str, object]]:
     records = [
@@ -1386,9 +1155,9 @@ class CodexTraceWriter:
     def write(self, resolved: ResolvedSessionExport, output_path: Path) -> ExportResult:
         sanitization = None
         if self._sanitizer is not None:
-            plan = _TraceSanitizationPlan()
+            plan = TraceSanitizationPlan()
             self._records(resolved, sanitization=plan)
-            sanitization = _TraceSanitization(
+            sanitization = TraceSanitization(
                 self._sanitizer,
                 total_texts=plan.unique_text_count,
                 total_characters=plan.total_characters,
@@ -1416,7 +1185,7 @@ class CodexTraceWriter:
         self,
         resolved: ResolvedSessionExport,
         *,
-        sanitization: _TextSanitization | None = None,
+        sanitization: TextSanitizer | None = None,
     ) -> list[dict[str, object]]:
         meta = _trace_meta(resolved)
         turn_timestamps = _turn_timestamps(resolved)

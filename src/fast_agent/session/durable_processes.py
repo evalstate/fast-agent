@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from fast_agent.interfaces import ShellRuntimeProvider
 from fast_agent.tools.durable_processes import (
     DurableProcessRecordError,
     DurableProcessSnapshot,
@@ -14,12 +15,6 @@ _ACTIVE_STATES = frozenset({"created", "starting", "running", "stopping"})
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-
-
-@runtime_checkable
-class _ShellRuntimeProvider(Protocol):
-    @property
-    def shell_runtime(self) -> object | None: ...
 
 
 @runtime_checkable
@@ -51,7 +46,7 @@ async def resume_durable_processes(
 
     runtimes: dict[str, _DurableProcessRuntime] = {}
     for agent_name, agent in agents.items():
-        if not isinstance(agent, _ShellRuntimeProvider):
+        if not isinstance(agent, ShellRuntimeProvider):
             continue
         runtime = agent.shell_runtime
         if isinstance(runtime, _DurableProcessRuntime):

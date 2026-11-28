@@ -105,16 +105,16 @@ class ModelSelectionCatalog:
         ),
         Provider.GOOGLE: (
             CatalogModelEntry(
+                alias="carbon",
+                display_label="Gemini 4 Carbon",
+                model="google.gemini-4-carbon",
+                description="Most capable Gemini 4 reasoning for demanding coding and science.",
+            ),
+            CatalogModelEntry(
                 alias="neon",
                 display_label="Gemini 4 Neon",
                 model="google.gemini-4-neon",
                 description="Frontier intelligence with fast end-to-end coding and agentic work.",
-            ),
-            CatalogModelEntry(
-                alias="argon",
-                display_label="Gemini 4 Argon",
-                model="google.gemini-4-argon",
-                description="Efficient frontier reasoning for complex coding and agents.",
             ),
             CatalogModelEntry(
                 alias="hydrogen",
@@ -124,10 +124,10 @@ class ModelSelectionCatalog:
                 description="Fast Gemini 4 model for everyday coding and agentic workflows.",
             ),
             CatalogModelEntry(
-                alias="carbon",
-                display_label="Gemini 4 Carbon",
-                model="google.gemini-4-carbon",
-                description="Most capable Gemini 4 reasoning for demanding coding and science.",
+                alias="argon",
+                display_label="Gemini 4 Argon",
+                model="google.gemini-4-argon",
+                description="Efficient frontier reasoning for complex coding and agents.",
             ),
             CatalogModelEntry(
                 alias="gemini38flash",
@@ -211,11 +211,11 @@ class ModelSelectionCatalog:
         Provider.HUGGINGFACE: (
             _builtin_entry(
                 "hy4",
-                display_label="Hy4 (tencent)",
+                display_label="Hy4 (together)",
             ),
             _builtin_entry(
                 "hy4-flash",
-                display_label="Hy4 Flash (tencent)",
+                display_label="Hy4 Flash (deepinfra)",
                 fast=True,
             ),
             _builtin_entry(
@@ -252,40 +252,26 @@ class ModelSelectionCatalog:
                 "GLM 5.3 (together)",
                 display_label="GLM 5.3 (together)",
             ),
-            _builtin_entry(
-                "GLM 5.3 (novita)",
-                display_label="GLM 5.3 (novita)",
-            ),
-            _builtin_entry(
-                "GLM 5.3 (zai-org)",
-                display_label="GLM 5.3 (zai-org)",
-            ),
+            # _builtin_entry("GLM 5.3 (novita)", display_label="GLM 5.3 (novita)"),
+            # _builtin_entry("GLM 5.3 (zai-org)", display_label="GLM 5.3 (zai-org)"),
             _builtin_entry(
                 "GLM 5.3 Flash (together)",
                 display_label="GLM 5.3 Flash (together)",
                 fast=True,
             ),
-            _builtin_entry(
-                "GLM 5.3 Flash (novita)",
-                display_label="GLM 5.3 Flash (novita)",
-                fast=True,
-            ),
-            _builtin_entry(
-                "GLM 5.3 Flash (zai-org)",
-                display_label="GLM 5.3 Flash (zai-org)",
-                fast=True,
-            ),
+            # _builtin_entry("GLM 5.3 Flash (novita)", display_label="GLM 5.3 Flash (novita)", fast=True),
+            # _builtin_entry("GLM 5.3 Flash (zai-org)", display_label="GLM 5.3 Flash (zai-org)", fast=True),
             _builtin_entry(
                 "deepseek-hf",
-                display_label="DeepSeek V4.1 Flash (novita)",
+                display_label="DeepSeek V4.1 Flash (fireworks-ai)",
                 description="1017 checkpoint",
             ),
-            _builtin_entry(
-                "DeepSeek V4.1 Flash (novita)",
-                display_label="DeepSeek V4.1 Flash 0910 (novita)",
-                description="original 10 September checkpoint",
-                current=False,
-            ),
+            # _builtin_entry(
+            #     "DeepSeek V4.1 Flash (novita)",
+            #     display_label="DeepSeek V4.1 Flash 0910 (novita)",
+            #     description="original 10 September checkpoint",
+            #     current=False,
+            # ),
             _builtin_entry(
                 "kimi26",
                 display_label="Kimi 2.6",
@@ -295,6 +281,15 @@ class ModelSelectionCatalog:
                 "kimi26instant",
                 display_label="Kimi 2.6 (instant)",
                 description="instant mode",
+                fast=True,
+            ),
+            _builtin_entry(
+                "qwen38",
+                display_label="Qwen 3.8 2.4T-A95B (fireworks-ai)",
+            ),
+            _builtin_entry(
+                "qwen38-27b",
+                display_label="Qwen 3.8 27B (deepinfra)",
                 fast=True,
             ),
             _builtin_entry(
@@ -313,19 +308,9 @@ class ModelSelectionCatalog:
                 "qwen36instruct",
                 display_label="Qwen 3.6 35B-A3B (instruct)",
             ),
-            _builtin_entry(
-                "kimi25",
-                display_label="Kimi 2.5",
-                fast=True,
-                current=False,
-            ),
-            _builtin_entry(
-                "kimi25instant",
-                display_label="Kimi 2.5 (instant)",
-                fast=True,
-                current=False,
-            ),
-            _builtin_entry("glm5", current=False),
+            # _builtin_entry("kimi25", display_label="Kimi 2.5", fast=True, current=False),
+            # _builtin_entry("kimi25instant", display_label="Kimi 2.5 (instant)", fast=True, current=False),
+            # _builtin_entry("glm5", current=False),
             _builtin_entry("gpt-oss", fast=True),
             _builtin_entry("gpt-oss-20b"),
             #            CatalogModelEntry(alias="deepseek31", model="hf.deepseek-ai/DeepSeek-V3.1"),

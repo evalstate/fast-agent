@@ -42,6 +42,10 @@ with no argument lists subscriptions with their status and the number of events
 delivered. The id shown there is derived from the server, event name and
 arguments, so subscribing twice to the same thing gives one subscription.
 
+Inside herdr-core, `/events` also shows which children can resume the session
+when they report or exit, the elapsed wait from the toolbar, and any running
+services. This is a read-only status section, separate from MCP subscriptions.
+
 `fast-agent` runs one poll loop per subscription. It follows the server's
 `nextPollMs` with a floor of one second, polls again at once while the server
 reports `hasMore`, and drops events whose `eventId` it has already seen. A

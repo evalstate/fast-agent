@@ -1,10 +1,10 @@
-import os
 from typing import Any
 
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
 from fast_agent.config import TENCENT_EVAL_DEFAULT_MODEL as DEFAULT_TENCENT_EVAL_MODEL
 from fast_agent.llm.provider.openai.llm_openai_compatible import OpenAICompatibleLLM
+from fast_agent.llm.provider.openai.provider_profiles import OpenAIProviderProfile
 from fast_agent.llm.provider_types import Provider
 from fast_agent.types import RequestParams
 
@@ -14,30 +14,21 @@ TENCENT_EVAL_BASE_URL = "https://eval.hunyuan.tencent.com/openapi/v2/data"
 class TencentEvalLLM(OpenAICompatibleLLM):
     """Native Tencent Eval Chat Completions provider."""
 
-    config_section: str | None = "tencent_eval"
-
-    def __init__(self, **kwargs: Any) -> None:
-        explicit_reasoning_effort = "reasoning_effort" in kwargs
-        kwargs.pop("provider", None)
-        super().__init__(provider=Provider.TENCENT_EVAL, **kwargs)
-        if not explicit_reasoning_effort:
-            self.set_reasoning_effort(None)
+    provider_profile = OpenAIProviderProfile(
+        provider=Provider.TENCENT_EVAL,
+        config_section="tencent_eval",
+        default_model=DEFAULT_TENCENT_EVAL_MODEL,
+        default_base_url=TENCENT_EVAL_BASE_URL,
+        base_url_env="TENCENT_EVAL_BASE_URL",
+        base_url_env_ignore_empty=True,
+        inherit_openai_reasoning_config=False,
+    )
 
     def _initialize_default_params(self, kwargs: dict[str, Any]) -> RequestParams:
-        default_params = self._initialize_default_params_with_model_fallback(
-            kwargs, DEFAULT_TENCENT_EVAL_MODEL
-        )
+        default_params = super()._initialize_default_params(kwargs)
         explicit_max_tokens = kwargs.get("maxTokens", kwargs.get("max_tokens"))
         default_params.max_tokens = explicit_max_tokens if explicit_max_tokens is not None else None
         return default_params
-
-    def _provider_base_url(self) -> str:
-        base_url = None
-        if self.context.config and self.context.config.tencent_eval:
-            base_url = self.context.config.tencent_eval.base_url
-        if base_url:
-            return base_url
-        return os.getenv("TENCENT_EVAL_BASE_URL") or TENCENT_EVAL_BASE_URL
 
     def _preserves_raw_reasoning_history(self, model: str) -> bool:
         return model.casefold() == "hy4-flash-dev"

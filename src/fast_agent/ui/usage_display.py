@@ -5,24 +5,24 @@ Consolidates the usage display logic that was duplicated between fastagent.py an
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING
 
 from rich.table import Table
 from rich.text import Text
 
+from fast_agent.interfaces import LlmCapableProtocol
 from fast_agent.llm.model_display_name import resolve_llm_display_name
 from fast_agent.ui.console import SurrogateSafeConsole
 from fast_agent.ui.context_usage_display import normalize_context_usage_percent
 from fast_agent.utils.count_display import format_compact_count
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from rich.console import Console
 
-    from fast_agent.interfaces import FastAgentLLMProtocol
-    from fast_agent.llm.usage_tracking import TurnUsage, UsageSummary
     from fast_agent.session.subagent_runs import HcChildUsageRollup
 
 
@@ -53,46 +53,27 @@ class _UsageDisplayData:
     has_any_cost: bool
 
 
-@runtime_checkable
-class _NamedAgent(Protocol):
-    name: str
+@dataclass(frozen=True, slots=True)
+class _AccumulatorSnapshot:
+    input_tokens: int | None
+    cache_read_tokens: int | None
+    output_tokens: int | None
+    provider_attempts: int
+    tool_calls: int
+    context_usage_percentage: float | None
+    cost_usd: float | None
+    models: frozenset[object]
 
 
-@runtime_checkable
-class _RegisteredAgentsProvider(Protocol):
-    def registered_agents(self) -> Mapping[str, object]: ...
+_MISSING = object()
 
 
-@runtime_checkable
-class _SingleAgentProvider(Protocol):
-    agent: object
+def _opt_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-@runtime_checkable
-class _UsageAccumulatorSource(Protocol):
-    @property
-    def context_usage_percentage(self) -> float | None: ...
-
-    @property
-    def summary(self) -> UsageSummary: ...
-
-    @property
-    def turns(self) -> Sequence[TurnUsage]: ...
-
-
-@runtime_checkable
-class _UsageReportAgent(Protocol):
-    @property
-    def usage_accumulator(self) -> _UsageAccumulatorSource | None: ...
-
-    @property
-    def llm(self) -> "FastAgentLLMProtocol | None": ...
-
-
-@runtime_checkable
-class _SubagentUsageReportAgent(Protocol):
-    @property
-    def subagent_usage_accumulator(self) -> _UsageAccumulatorSource: ...
+def _opt_float(value: object) -> float | None:
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
 
 
 def _format_context_percentage(context_percentage: float | None) -> str:
@@ -124,16 +105,48 @@ def _format_cost_usd(cost_usd: float | None) -> str:
     return f"${cost_usd:.2f}"
 
 
-def _accumulator_cost_usd(usage_accumulator: _UsageAccumulatorSource) -> float | None:
-    turns = usage_accumulator.turns
+def _accumulator_cost_usd(turns: Sequence[object]) -> float | None:
     if not turns:
         return None
     total = 0.0
     for turn in turns:
-        if turn.cost_usd is None:
+        cost = _opt_float(getattr(turn, "cost_usd", None))
+        if cost is None:
             return None
-        total += turn.cost_usd
+        total += cost
     return total
+
+
+def _snapshot_accumulator(usage_accumulator: object) -> _AccumulatorSnapshot | None:
+    if usage_accumulator is None:
+        return None
+    summary = getattr(usage_accumulator, "summary", None)
+    if summary is None:
+        return None
+    prompt = getattr(summary, "prompt", None)
+    completion = getattr(summary, "completion", None)
+    if prompt is None or completion is None:
+        return None
+
+    raw_turns = getattr(usage_accumulator, "turns", None)
+    turns = (
+        list(raw_turns)
+        if isinstance(raw_turns, Iterable) and not isinstance(raw_turns, str | bytes)
+        else []
+    )
+    models = frozenset(getattr(turn, "model", None) for turn in turns)
+    return _AccumulatorSnapshot(
+        input_tokens=_opt_int(getattr(prompt, "total", None)),
+        cache_read_tokens=_opt_int(getattr(prompt, "cache_read", None)),
+        output_tokens=_opt_int(getattr(completion, "total", None)),
+        provider_attempts=_opt_int(getattr(summary, "provider_attempts", None)) or 0,
+        tool_calls=_opt_int(getattr(summary, "tool_calls", None)) or 0,
+        context_usage_percentage=_opt_float(
+            getattr(usage_accumulator, "context_usage_percentage", None)
+        ),
+        cost_usd=_accumulator_cost_usd(turns),
+        models=models,
+    )
 
 
 def usage_rows_from_hc_rollups(
@@ -175,47 +188,42 @@ def _usage_row(
     agent_name: str,
     agent: object,
     *,
-    subtract: _UsageAccumulatorSource | None = None,
+    subtract: _AccumulatorSnapshot | None = None,
 ) -> _UsageDisplayRow | None:
-    if not isinstance(agent, _UsageReportAgent):
-        return None
-    usage_accumulator = agent.usage_accumulator
-    if usage_accumulator is None:
+    snapshot = _snapshot_accumulator(getattr(agent, "usage_accumulator", None))
+    if snapshot is None:
         return None
 
-    summary = usage_accumulator.summary
-    input_tokens = summary.prompt.total
-    output_tokens = summary.completion.total
-    cache_read_tokens = summary.prompt.cache_read
-    provider_attempts = summary.provider_attempts
-    tool_calls = summary.tool_calls
-    cost_usd = _accumulator_cost_usd(usage_accumulator)
+    input_tokens = snapshot.input_tokens
+    output_tokens = snapshot.output_tokens
+    cache_read_tokens = snapshot.cache_read_tokens
+    provider_attempts = snapshot.provider_attempts
+    tool_calls = snapshot.tool_calls
+    cost_usd = snapshot.cost_usd
     if provider_attempts <= 0 or input_tokens is None or output_tokens is None:
         return None
 
-    if subtract is not None and subtract.summary.provider_attempts > 0:
-        child = subtract.summary
-        if child.prompt.total is not None:
-            input_tokens -= child.prompt.total
-        if child.completion.total is not None:
-            output_tokens -= child.completion.total
-        if cache_read_tokens is not None and child.prompt.cache_read is not None:
-            cache_read_tokens -= child.prompt.cache_read
+    if subtract is not None and subtract.provider_attempts > 0:
+        if subtract.input_tokens is not None:
+            input_tokens -= subtract.input_tokens
+        if subtract.output_tokens is not None:
+            output_tokens -= subtract.output_tokens
+        if cache_read_tokens is not None and subtract.cache_read_tokens is not None:
+            cache_read_tokens -= subtract.cache_read_tokens
         else:
             cache_read_tokens = None
-        child_cost = _accumulator_cost_usd(subtract)
-        if cost_usd is not None and child_cost is not None:
-            cost_usd = max(0.0, cost_usd - child_cost)
+        if cost_usd is not None and subtract.cost_usd is not None:
+            cost_usd = max(0.0, cost_usd - subtract.cost_usd)
         else:
             cost_usd = None
-        provider_attempts -= child.provider_attempts
-        tool_calls -= child.tool_calls
+        provider_attempts -= subtract.provider_attempts
+        tool_calls -= subtract.tool_calls
 
     if provider_attempts <= 0:
         return None
 
     model = "unknown"
-    if agent.llm:
+    if isinstance(agent, LlmCapableProtocol) and agent.llm:
         model = resolve_llm_display_name(agent.llm, max_len=25) or "unknown"
 
     return UsageDisplayRow(
@@ -226,36 +234,34 @@ def _usage_row(
         output_tokens=output_tokens,
         provider_attempts=provider_attempts,
         tool_calls=tool_calls,
-        context_percentage=normalize_context_usage_percent(
-            usage_accumulator.context_usage_percentage
-        ),
+        context_percentage=normalize_context_usage_percent(snapshot.context_usage_percentage),
         cost_usd=cost_usd,
     )
 
 
 def _subagent_usage_row(
     agent_name: str,
-    usage_accumulator: _UsageAccumulatorSource,
+    snapshot: _AccumulatorSnapshot,
 ) -> UsageDisplayRow | None:
-    summary = usage_accumulator.summary
-    input_tokens = summary.prompt.total
-    output_tokens = summary.completion.total
-    if summary.provider_attempts <= 0 or input_tokens is None or output_tokens is None:
+    if (
+        snapshot.provider_attempts <= 0
+        or snapshot.input_tokens is None
+        or snapshot.output_tokens is None
+    ):
         return None
 
-    turns = usage_accumulator.turns
-    models = {turn.model for turn in turns}
-    model = next(iter(models)) if len(models) == 1 else "multiple"
+    single_model = next(iter(snapshot.models)) if len(snapshot.models) == 1 else None
+    model = single_model if isinstance(single_model, str) else "multiple"
     return UsageDisplayRow(
         name=f"{agent_name} › subagents",
         model=model,
-        input_tokens=input_tokens,
-        cache_read_tokens=summary.prompt.cache_read,
-        output_tokens=output_tokens,
-        provider_attempts=summary.provider_attempts,
-        tool_calls=summary.tool_calls,
+        input_tokens=snapshot.input_tokens,
+        cache_read_tokens=snapshot.cache_read_tokens,
+        output_tokens=snapshot.output_tokens,
+        provider_attempts=snapshot.provider_attempts,
+        tool_calls=snapshot.tool_calls,
         context_percentage=None,
-        cost_usd=_accumulator_cost_usd(usage_accumulator),
+        cost_usd=snapshot.cost_usd,
     )
 
 
@@ -311,11 +317,7 @@ def _collect_usage_display_data(
         if isinstance(agent, UsageDisplayRow):
             _append_row(agent)
             continue
-        subagent_usage = (
-            agent.subagent_usage_accumulator
-            if isinstance(agent, _SubagentUsageReportAgent)
-            else None
-        )
+        subagent_usage = _snapshot_accumulator(getattr(agent, "subagent_usage_accumulator", None))
         _append_row(_usage_row(agent_name, agent, subtract=subagent_usage))
         if subagent_usage is not None:
             _append_row(_subagent_usage_row(agent_name, subagent_usage))
@@ -507,13 +509,18 @@ def collect_agents_from_provider(prompt_provider: object) -> dict[str, object]:
     Returns:
         Dictionary of agent name -> agent object
     """
-    if isinstance(prompt_provider, _RegisteredAgentsProvider):
-        return dict(prompt_provider.registered_agents())
+    registered_agents = getattr(prompt_provider, "registered_agents", None)
+    if callable(registered_agents):
+        agents = registered_agents()
+        if isinstance(agents, Mapping):
+            return dict(agents)
+        if isinstance(agents, Iterable) and not isinstance(agents, str | bytes):
+            return dict(agents)
 
-    if isinstance(prompt_provider, _SingleAgentProvider):
-        # Single agent
-        agent = prompt_provider.agent
-        if isinstance(agent, _NamedAgent):
-            return {agent.name: agent}
+    agent = getattr(prompt_provider, "agent", _MISSING)
+    if agent is not _MISSING:
+        agent_name = getattr(agent, "name", None)
+        if isinstance(agent_name, str):
+            return {agent_name: agent}
 
     return {}

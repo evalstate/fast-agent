@@ -39,6 +39,54 @@ of the stdin interpreter. This includes direct interpreters such as
 TypeScript executed with `pnpm exec tsx -` (including `pnpm -C <dir> exec`).
 Highlighting is applied while the heredoc is still streaming.
 
+## Compact tool activity
+
+In the compact transcript, sandbox `search_tools()` shows the query first,
+with results indented below. Each shown source gets a row with its match
+count and top tool. Recognized JSON tool results can show a short preview,
+such as a returned item count and up to two names. Other results keep the
+ordinary summary. These previews only affect
+scrollback, not the tool data the model receives.
+
+Individual generic programmatic calls show the tool, timing and known result
+count on the header. Arguments use an amber `in:` row, result previews a cyan
+`out:` row, and error details a red `err:` row. Compact PTC activity uses at most
+96 columns; width clips a row without moving details into another row.
+Successful serial reads of the same resolved tool in one cell can use a short
+`in: Δ` row for changed arguments. The comparison is with the previous
+successful, non-overlapping call to that tool, even if other tools ran between
+them. Opaque strings show their length, for example `cursor=<10 chars>`,
+without revealing the value. `Δ cursor=<10 chars> (changed)` means the input
+differs, even if its length stayed the same. It does not say where the cursor
+came from, whether it advanced, or whether more results are available. Failed and cancelled calls keep their own
+argument summary. An overlapping burst can show identical arguments once if
+the tool declares itself read-only. A call that hasn't
+finished after about 600 ms gets a `running…` line first; a slow batch shows
+how many calls are still running. The completion is printed separately rather
+than rewriting scrollback. In the live progress panel, concurrent MCP calls
+from the same sandbox cell share one row.
+
+In compact PTC output, the built-in `events()` tool leads with the outcome
+(for example, `Subscribed to playground/system.heartbeat`) instead of separate
+`in:` and `out:` rows. Discovery and status show up to three entries in a tree,
+followed by a count of any remaining entries. If a call is slow, the initial
+activity line and its completion share the same call ID. Full detail and sandbox
+return values are unchanged.
+
+In compact PTC output, overlapping foreground shell calls that exit with
+code 0 and run for under about 600 ms share one summary line, such as
+`7× bash · exited 0`. Time waiting to launch does not count toward that limit.
+At 600 ms, a group with pending calls shows how many are still running out
+of the total so far. If exactly one call is pending, its ID links the running
+line to its individual result. Non-zero exits keep their individual inverse exit-code
+badges, and slow calls and process handles still appear individually.
+This does not change direct shell calls or the results passed to the sandbox.
+Set `logger.tool_display.aggregate_parallel: false` to keep individual rows.
+
+Set `logger.tool_display.arguments` or `logger.tool_display.results` to `all`
+to opt into detailed arguments or results, or use `logger.tool_display.layout:
+full` for the full tool cards.
+
 ## Terminal program status (OSC 7501)
 
 Interactive fast-agent sessions emit the

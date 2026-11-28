@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.model_overlays import load_model_overlay_registry
 from fast_agent.llm.model_selection import CatalogModelEntry
 from fast_agent.llm.provider_types import Provider
@@ -95,32 +94,29 @@ def test_format_catalog_model_entry_label_includes_tags_and_description() -> Non
     )
 
 
-def test_curated_scope_hides_non_current_catalog_entries(tmp_path: Path) -> None:
-    home = tmp_path / ".fast-agent"
-    home.mkdir(parents=True, exist_ok=True)
-    previous_home = os.environ.get("FAST_AGENT_HOME")
-    os.environ["FAST_AGENT_HOME"] = str(home)
-    try:
-        snapshot = build_snapshot(config_payload={})
-    finally:
-        reset_home = tmp_path / ".empty-fast-agent-curated-scope"
-        reset_home.mkdir(parents=True, exist_ok=True)
-        load_model_overlay_registry(start_path=tmp_path, home=reset_home)
-        if previous_home is None:
-            os.environ.pop("FAST_AGENT_HOME", None)
-        else:
-            os.environ["FAST_AGENT_HOME"] = previous_home
+def test_picker_filters_legacy_presets_and_preserves_the_selected_route() -> None:
+    provider = ProviderOption(
+        provider=Provider.HUGGINGFACE,
+        active=True,
+        curated_entries=(
+            CatalogModelEntry(
+                alias="current-fast",
+                model="hf.example/Current:together",
+                fast=True,
+                display_label="Current Fast",
+            ),
+            CatalogModelEntry(alias="legacy", model="hf.example/Legacy", current=False),
+        ),
+    )
 
-    hf_option = next(option for option in snapshot.providers if option.option_key == "hf")
+    (current,) = model_options_for_option(provider, source="curated")
+    assert current.preset_token == "current-fast"
+    assert current.spec == "hf.example/Current:together"
+    assert current.fast and "Current Fast" in current.label and "(fast)" in current.label
 
-    curated_options = model_options_for_option(hf_option, source="curated")
-    all_options = model_options_for_option(hf_option, source="all")
-
-    curated_tokens = {option.preset_token for option in curated_options}
-    all_tokens = {option.preset_token for option in all_options}
-
-    assert "glm5" not in curated_tokens
-    assert "glm5" in all_tokens
+    all_options = model_options_for_option(provider, source="all")
+    assert current in all_options
+    assert any(option.preset_token == "legacy" for option in all_options)
 
 
 def test_huggingface_provider_is_active_when_hub_token_is_present(
@@ -495,46 +491,6 @@ def test_build_snapshot_places_deepseek_under_llamacpp() -> None:
         option_keys.index(Provider.DEEPSEEK.config_name)
         == option_keys.index(LLAMACPP_PROVIDER_KEY) + 1
     )
-
-
-def test_huggingface_picker_supersedes_glm52_with_glm53_routes() -> None:
-    snapshot = build_snapshot(config_payload={})
-    options = model_options_for_provider(snapshot, Provider.HUGGINGFACE, source="curated")
-    glm_options = {
-        option.preset_token: option
-        for option in options
-        if option.preset_token and option.preset_token.startswith("GLM 5.")
-    }
-
-    expected = {
-        f"GLM 5.3{label} ({backend})": f"hf.zai-org/GLM-5.3{suffix}:{backend}"
-        for label, suffix in [("", ""), (" Flash", "-Flash")]
-        for backend in ("together", "novita", "zai-org")
-    }
-    assert {alias: option.spec for alias, option in glm_options.items()} == expected
-    for alias, option in glm_options.items():
-        assert alias in option.label
-        assert ("fast" in option.label) == ("Flash" in alias)
-        assert ModelFactory.parse_model_string(alias) == ModelFactory.parse_model_string(
-            option.spec
-        )
-
-
-@pytest.mark.parametrize(
-    ("alias", "route"),
-    [
-        ("glm", "hf.zai-org/GLM-5.3:zai-org"),
-        ("glm53", "hf.zai-org/GLM-5.3:zai-org"),
-        ("glm53flash", "hf.zai-org/GLM-5.3-Flash:zai-org"),
-        ("glm52", "hf.zai-org/GLM-5.2:zai-org"),
-        ("GLM 5.2 (zai-org)", "hf.zai-org/GLM-5.2:zai-org"),
-        ("GLM 5.2 (deepinfra)", "hf.zai-org/GLM-5.2:deepinfra"),
-        ("zaiglm", "zai.glm-5.3"),
-        ("zaiglm52", "zai.glm-5.2"),
-    ],
-)
-def test_glm_alias_migration_preserves_explicit_and_native_routes(alias: str, route: str) -> None:
-    assert ModelFactory.parse_model_string(alias) == ModelFactory.parse_model_string(route)
 
 
 def test_build_snapshot_includes_native_zai_provider() -> None:

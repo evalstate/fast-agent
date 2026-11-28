@@ -465,7 +465,7 @@ def _execute_commands_command(arguments: str) -> str:
             model_facing=True,
         )
     if request.command_name is None:
-        return render_commands_index_markdown(command_names=_COMMAND_NAMES)
+        return render_commands_index_markdown(command_names=_COMMAND_NAMES, model_facing=True)
     if request.command_name not in _COMMAND_NAMES:
         available = ", ".join(f"`/{name}`" for name in _COMMAND_NAMES)
         raise AgentConfigError(

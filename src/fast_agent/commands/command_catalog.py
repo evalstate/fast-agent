@@ -54,7 +54,7 @@ class CommandSpec:
     summary: str
     usage: str
     actions: tuple[CommandActionSpec, ...]
-    default_action: str
+    default_action: str = ""
     examples: tuple[str, ...] = ()
 
 
@@ -766,7 +766,7 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
             CommandActionSpec(
                 action="fast",
                 help="Inspect or set service tier",
-                usage="/model fast [on|off|flex|status]",
+                usage="/model fast [on|ultrafast|off|flex|status]",
                 examples=("/model fast on",),
             ),
             CommandActionSpec(
@@ -847,6 +847,158 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
             ),
         ),
         default_action="run",
+    ),
+    CommandSpec(
+        command="compact",
+        summary="Compact history into a checkpoint summary",
+        usage="/compact [preview|prompt|<instructions>]",
+        actions=(
+            CommandActionSpec(
+                action="preview",
+                help="show what compaction would keep (no model call)",
+            ),
+            CommandActionSpec(
+                action="prompt",
+                help="show the active compaction prompt",
+            ),
+        ),
+        examples=(
+            "/compact",
+            "/compact preview",
+            "/compact focus on the DB migration",
+        ),
+    ),
+    CommandSpec(
+        command="warm",
+        summary="Keep the prompt cache warm while the prompt is idle",
+        usage="/warm [minutes|off|status|ping]",
+        actions=(
+            CommandActionSpec(
+                action="off",
+                help="stop warming at the idle prompt",
+            ),
+            CommandActionSpec(
+                action="status",
+                help="show settings and recent keep-warm requests",
+            ),
+            CommandActionSpec(
+                action="ping",
+                help="send one keep-warm request now and refresh the cache window",
+            ),
+        ),
+        examples=("/warm", "/warm 60", "/warm ping", "/warm status", "/warm off"),
+    ),
+    CommandSpec(
+        command="process",
+        summary="Show, attach, or terminate managed shell processes",
+        usage="/process [--history|attach <process-id>|terminate <process-id>]",
+        actions=(
+            CommandActionSpec(
+                action="history",
+                aliases=("--history",),
+                help="show retained finished processes",
+                usage="/process --history",
+            ),
+            CommandActionSpec(
+                action="attach",
+                help="adopt durable process management and observation",
+                usage="/process attach <process-id>",
+            ),
+            CommandActionSpec(
+                action="terminate",
+                help="terminate a managed or discoverable durable process",
+                usage="/process terminate <process-id>",
+            ),
+        ),
+        examples=(
+            "/process",
+            "/process --history",
+            "/process attach process-k7m2q",
+            "/process terminate process-k7m2q",
+        ),
+    ),
+    CommandSpec(
+        command="events",
+        summary="Show wake sources and manage MCP event subscriptions",
+        usage=(
+            "/events [select|list [server]|subscribe <server> <event> [key=value ...] "
+            "[--no-wake] [--once] [--every <duration>]|poll <id>|unsubscribe <id>|unsubscribe all]"
+        ),
+        actions=(
+            CommandActionSpec(
+                action="select",
+                help="interactively browse and manage event subscriptions",
+                usage="/events select",
+            ),
+            CommandActionSpec(
+                action="list",
+                help="show the event types attached servers offer",
+                usage="/events list [server]",
+            ),
+            CommandActionSpec(
+                action="subscribe",
+                help="poll a server for an event type",
+                usage=(
+                    "/events subscribe <server> <event> [key=value ...] "
+                    "[--no-wake] [--once] [--every <duration>]"
+                ),
+            ),
+            CommandActionSpec(
+                action="poll",
+                help="poll a subscription now, from its cursor",
+                usage="/events poll <id>",
+            ),
+            CommandActionSpec(
+                action="unsubscribe",
+                help="stop a subscription",
+                usage="/events unsubscribe <id>|all",
+            ),
+        ),
+        examples=(
+            "/events",
+            "/events select",
+            "/events list",
+            "/events subscribe jobs job.status_changed job_id=abc123",
+            "/events subscribe jobs job.status_changed job_id=abc123 --no-wake",
+            "/events unsubscribe 3f9a1c2b7d10",
+        ),
+    ),
+    CommandSpec(
+        command="tools",
+        summary="List callable tools or show one tool's JSON schemas",
+        usage="/tools [--all|ptc|<tool-name>|add <function>...|select]",
+        actions=(
+            CommandActionSpec(
+                action="add",
+                help="add ^tool: mentions for PTC functions to the input draft",
+                usage="/tools add <function> [<function>...]",
+            ),
+            CommandActionSpec(
+                action="select",
+                aliases=("browse", "explore"),
+                help="pick PTC functions interactively and add their ^tool: mentions",
+                usage="/tools select",
+            ),
+        ),
+        examples=(
+            "/tools",
+            "/tools --all",
+            "/tools <tool-name>",
+            "/tools add <function>",
+            "/tools select",
+        ),
+    ),
+    CommandSpec(
+        command="prompt",
+        summary="Load or select prompt templates",
+        usage="/prompt [load|<number|name>]",
+        actions=(
+            CommandActionSpec(
+                action="load",
+                help="load prompt template by file",
+            ),
+        ),
+        examples=("/prompts", "/prompt load prompt.md"),
     ),
 )
 
@@ -962,17 +1114,18 @@ def suggest_command_name(command_name: str, *, limit: int = 3) -> tuple[str, ...
     """Suggest similar top-level command names."""
 
     normalized = normalize_action_token(command_name)
-    candidates = [spec.command for spec in COMMAND_SPECS] + [
-        "commands",
-        "mcp",
-        "model",
-        "session",
-        "tools",
-        "prompts",
-        "usage",
-        "system",
-        "markdown",
-    ]
+    candidates = unique_preserve_order(
+        [
+            *(spec.command for spec in COMMAND_SPECS),
+            "commands",
+            "mcp",
+            "session",
+            "prompts",
+            "usage",
+            "system",
+            "markdown",
+        ]
+    )
     matches = difflib.get_close_matches(normalized, candidates, n=limit, cutoff=0.5)
     return tuple(matches)
 

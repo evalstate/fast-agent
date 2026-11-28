@@ -151,7 +151,7 @@ async def test_retention_longer_than_the_window_needs_no_requests() -> None:
         await asyncio.sleep(0.01)
 
     assert agent.requests == 0
-    assert any("no further requests" in line for line in lines)
+    assert any("no further requests before auto-warming ends at" in line for line in lines)
     assert (format_status_summary(warmer.status()) or "").startswith("cache until ")
 
 

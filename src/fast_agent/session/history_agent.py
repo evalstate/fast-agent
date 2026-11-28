@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING
+
+from fast_agent.interfaces import AgentBackedToolProvider
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -14,17 +17,6 @@ if TYPE_CHECKING:
     from fast_agent.ptc.catalog import PtcBindings
     from fast_agent.ptc.store import SandboxStore
     from fast_agent.types import PromptMessageExtended
-
-
-@runtime_checkable
-class _AttachedMcpServerProvider(Protocol):
-    def list_attached_mcp_servers(self) -> list[str]: ...
-
-
-@runtime_checkable
-class _AgentBackedToolProvider(Protocol):
-    @property
-    def agent_backed_tools(self) -> Mapping[str, "LlmAgentProtocol"]: ...
 
 
 @dataclass
@@ -79,12 +71,15 @@ class HistoryAgent:
         return self.agent.ptc_enabled if isinstance(self.agent, PtcSettingProvider) else None
 
     def list_attached_mcp_servers(self) -> list[str]:
-        if isinstance(self.agent, _AttachedMcpServerProvider):
-            return self.agent.list_attached_mcp_servers()
+        list_servers = getattr(self.agent, "list_attached_mcp_servers", None)
+        if callable(list_servers):
+            servers = list_servers()
+            if isinstance(servers, Sequence) and not isinstance(servers, (str, bytes)):
+                return [server for server in servers if isinstance(server, str)]
         return []
 
     @property
     def agent_backed_tools(self) -> Mapping[str, LlmAgentProtocol]:
-        if isinstance(self.agent, _AgentBackedToolProvider):
+        if isinstance(self.agent, AgentBackedToolProvider):
             return self.agent.agent_backed_tools
         return {}

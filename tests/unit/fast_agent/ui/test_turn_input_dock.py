@@ -912,22 +912,22 @@ def test_turn_input_reader_ctrl_t_toggles_multiline_mid_turn(pipe: PipeInput) ->
     assert reader.take_messages() == ["c\nd"]
 
 
-def test_dock_placeholder_hints_switch_for_multiline() -> None:
-    normal = TurnInputSnapshot(
-        prompt_prefix="❯",
-        draft_text="",
-        cursor_position=0,
-        queued_messages=(),
-        multiline=False,
-    )
-    multiline = TurnInputSnapshot(
-        prompt_prefix="❯",
-        draft_text="",
-        cursor_position=0,
-        queued_messages=(),
-        multiline=True,
-    )
-    normal_lines, _ = _render_dock(normal, width=140)
-    multiline_lines, _ = _render_dock(multiline, width=140)
-    assert "Esc interrupt, Alt+⏎ newline, Ctrl+T multiline" in normal_lines[1]
-    assert "Esc interrupt, Alt+⏎ submit, Ctrl+T multiline" in multiline_lines[1]
+def test_ctrl_t_redraws_dock_hint_without_editing_the_draft(pipe: PipeInput) -> None:
+    reader = TurnInputReader(input=pipe)
+    hints: list[str] = []
+
+    def redraw() -> None:
+        lines, _ = _render_dock(reader.snapshot(), width=140)
+        hints.append(lines[1])
+
+    unsubscribe = add_turn_input_listener(redraw)
+    try:
+        for _ in range(2):
+            pipe.send_text("\x14")
+            reader._readable()
+    finally:
+        unsubscribe()
+
+    assert len(hints) == 2
+    assert "Alt+⏎ submit" in hints[0]
+    assert "Alt+⏎ newline" in hints[1]

@@ -154,7 +154,7 @@ def render_status_bar_help_lines() -> list[str]:
         "  │  │  └─ fuller and green → yellow → red mean higher; dim inactive; blue auto",
         "  │  ├─ ∞<model>  plan (OAuth login/monthly token plan)",
         "  │  ├─ ▼<model>  overlay",
-        "  │  ├─ »  service tier: dim standard, blue flex, red fast",
+        "  │  ├─ »  service tier: dim standard, blue flex, red fast, yellow/red ultrafast",
         "  │  ├─ ⊕  web search: green enabled, dim disabled",
         "  │  └─ ⇣  web fetch: green enabled, dim disabled",
         "  ├─ Context",

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, cast
 
 from anthropic.types.beta import BetaCompactionBlock
 
@@ -11,17 +11,13 @@ from fast_agent.config import (
     AnthropicWebFetchSettings,
     AnthropicWebSearchSettings,
 )
+from fast_agent.interfaces import ModelDumpable
 from fast_agent.utils.collections import unique_preserve_order
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from anthropic.types.beta import BetaToolParam
-
-
-@runtime_checkable
-class _SupportsModelDump(Protocol):
-    def model_dump(self, *args: Any, **kwargs: Any) -> Any: ...
 
 
 @dataclass(frozen=True)
@@ -194,7 +190,7 @@ def serialize_anthropic_block_payload(block: object) -> dict[str, Any] | None:
 
 
 def _raw_anthropic_block_payload(block: object) -> dict[str, Any] | None:
-    if isinstance(block, _SupportsModelDump):
+    if isinstance(block, ModelDumpable):
         try:
             dumped = block.model_dump(mode="json", exclude_none=False)
         except TypeError:

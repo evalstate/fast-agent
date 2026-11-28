@@ -328,6 +328,7 @@ def usage_from_openai_chat(
     provider: Provider,
     model: str,
     upstream_provider: str | None = None,
+    cost_usd: float | None = None,
 ) -> TurnUsage:
     """Translate OpenAI Chat Completions subset semantics."""
 
@@ -363,6 +364,7 @@ def usage_from_openai_chat(
             total=usage.completion_tokens,
             reasoning=reasoning,
         ),
+        cost_usd=cost_usd,
         raw_usage=snapshot_json_value(usage),
     )
 

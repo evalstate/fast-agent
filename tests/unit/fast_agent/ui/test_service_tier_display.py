@@ -5,6 +5,8 @@ from fast_agent.ui.prompt.status_bar.service_tier import (
     SERVICE_TIER_FAST_COLOR,
     SERVICE_TIER_FLEX_COLOR,
     SERVICE_TIER_GLYPH,
+    SERVICE_TIER_ULTRAFAST_COLOR,
+    SERVICE_TIER_ULTRAFAST_FOREGROUND,
     cycle_service_tier,
     render_service_tier_indicator,
 )
@@ -40,13 +42,23 @@ def test_render_service_tier_indicator_blue_for_flex_tier() -> None:
     assert indicator == f"<style bg='{SERVICE_TIER_FLEX_COLOR}'>{SERVICE_TIER_GLYPH}</style>"
 
 
+def test_render_service_tier_indicator_yellow_bg_red_fg_for_ultrafast_tier() -> None:
+    indicator = render_service_tier_indicator(supported=True, service_tier="ultrafast")
+
+    assert (
+        indicator
+        == f"<style fg='{SERVICE_TIER_ULTRAFAST_FOREGROUND}' bg='{SERVICE_TIER_ULTRAFAST_COLOR}'>{SERVICE_TIER_GLYPH}</style>"
+    )
+
+
 def test_service_tier_flex_color_matches_auto_reasoning() -> None:
     assert SERVICE_TIER_FLEX_COLOR == AUTO_COLOR
 
 
 def test_cycle_service_tier_rotates_through_all_states() -> None:
     assert cycle_service_tier(None) == "fast"
-    assert cycle_service_tier("fast") == "flex"
+    assert cycle_service_tier("fast") == "ultrafast"
+    assert cycle_service_tier("ultrafast") == "flex"
     assert cycle_service_tier("flex") is None
 
 

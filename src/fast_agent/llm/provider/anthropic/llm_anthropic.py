@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, cast
 
 from anthropic import (
     APIError,
@@ -71,7 +71,7 @@ from fast_agent.constants import (
 from fast_agent.core.exceptions import ProviderKeyError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
-from fast_agent.interfaces import ModelT
+from fast_agent.interfaces import ModelDumpable, ModelT
 from fast_agent.llm.compaction_support import (
     in_request_compaction_trigger,
     provider_checkpoint_marker,
@@ -183,11 +183,6 @@ ANTHROPIC_IMAGE_REENCODE_MIN_BYTES: Final = 200_000
 ANTHROPIC_MAX_IMAGE_BYTES: Final = 3_750_000
 ANTHROPIC_MAX_REQUEST_BYTES: Final = 28 * 1024 * 1024
 ANTHROPIC_LOW_WATER_REQUEST_BYTES: Final = 16 * 1024 * 1024
-
-
-@runtime_checkable
-class _ModelDumpable(Protocol):
-    def model_dump(self, *args: Any, **kwargs: Any) -> Any: ...
 
 
 @dataclass(slots=True)
@@ -348,7 +343,7 @@ def _stream_capture_filename(turn: int) -> Path | None:
 
 def _serialize_for_trace(value: Any) -> Any:
     """Serialize request payloads safely for stream tracing."""
-    if isinstance(value, _ModelDumpable):
+    if isinstance(value, ModelDumpable):
         try:
             serialized = value.model_dump(warnings="none")
         except TypeError:
@@ -2664,7 +2659,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         stop_details = response.stop_details
         if stop_details is None:
             return []
-        if isinstance(stop_details, _ModelDumpable):
+        if isinstance(stop_details, ModelDumpable):
             stop_payload = stop_details.model_dump(mode="json", exclude_none=True)
         else:
             stop_payload = stop_details

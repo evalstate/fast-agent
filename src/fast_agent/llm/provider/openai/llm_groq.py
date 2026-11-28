@@ -1,6 +1,7 @@
 from typing import Any
 
 from fast_agent.llm.provider.openai.llm_openai_compatible import OpenAICompatibleLLM
+from fast_agent.llm.provider.openai.provider_profiles import OpenAIProviderProfile
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import ReasoningEffortSetting
 from fast_agent.types import RequestParams
@@ -29,9 +30,12 @@ def _normalize_groq_reasoning_setting(
 
 
 class GroqLLM(OpenAICompatibleLLM):
-    def __init__(self, **kwargs) -> None:
-        kwargs.pop("provider", None)
-        super().__init__(provider=Provider.GROQ, **kwargs)
+    provider_profile = OpenAIProviderProfile(
+        provider=Provider.GROQ,
+        default_model=DEFAULT_GROQ_MODEL,
+        default_base_url=GROQ_BASE_URL,
+        parallel_tool_calls=False,
+    )
 
     def set_reasoning_effort(self, setting: ReasoningEffortSetting | None) -> None:
         if setting is not None:
@@ -70,15 +74,6 @@ class GroqLLM(OpenAICompatibleLLM):
             arguments["extra_body"] = extra_body
         return arguments
 
-    def _initialize_default_params(self, kwargs: dict) -> RequestParams:
-        """Initialize Groq default parameters"""
-        base_params = self._initialize_default_params_with_model_fallback(
-            kwargs, DEFAULT_GROQ_MODEL
-        )
-        base_params.parallel_tool_calls = False
-
-        return base_params
-
     def _supports_structured_prompt(self) -> bool:
         llm_model = (
             self.default_request_params.model if self.default_request_params else DEFAULT_GROQ_MODEL
@@ -87,10 +82,3 @@ class GroqLLM(OpenAICompatibleLLM):
             return False
         json_mode = self._get_model_json_mode(llm_model)
         return json_mode == "object"
-
-    def _provider_base_url(self) -> str:
-        base_url = None
-        if self.context.config and self.context.config.groq:
-            base_url = self.context.config.groq.base_url
-
-        return base_url if base_url else GROQ_BASE_URL

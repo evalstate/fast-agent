@@ -440,8 +440,8 @@ class CodexResponsesLLM(ResponsesLLM):
         args = super()._build_response_args(input_items, request_params, tools)
         model = args["model"]
         routing_hint = f"model={model}"
-        if args.get("service_tier") == "priority":
-            routing_hint = f"{routing_hint};tier=priority"
+        if isinstance(service_tier := args.get("service_tier"), str) and service_tier:
+            routing_hint = f"{routing_hint};tier={service_tier}"
         generated_headers = {CODEX_ROUTING_HINT_HEADER: routing_hint}
         if isinstance(cache_key := args.get("prompt_cache_key"), str):
             generated_headers.update(dict.fromkeys(CODEX_SESSION_HEADERS, cache_key))

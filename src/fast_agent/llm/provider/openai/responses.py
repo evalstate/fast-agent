@@ -58,6 +58,10 @@ from fast_agent.llm.provider.openai._stream_capture import (
 from fast_agent.llm.provider.openai._stream_capture import (
     stream_capture_filename as _stream_capture_filename,
 )
+from fast_agent.llm.provider.openai.provider_profiles import (
+    ResponsesProviderProfile,
+    resolve_profile_base_url,
+)
 from fast_agent.llm.provider.openai.responses_cache import (
     ASTRA_MODEL,
     prepare_cached_input,
@@ -140,7 +144,7 @@ OPENAI_TOOL_SEARCH_TOOL = {"type": "tool_search", "execution": "server"}
 
 ResponsesTransport = Literal["sse", "websocket", "auto"]
 ResponsesActiveTransport = Literal["sse", "websocket"]
-ResponsesServiceTier = Literal["fast", "flex"]
+ResponsesServiceTier = Literal["fast", "flex", "ultrafast"]
 ResponsesWsTurnOutcome = Literal["fresh", "reused", "reconnected"]
 
 RESPONSES_TRANSPORT_SSE: ResponsesActiveTransport = "sse"
@@ -296,6 +300,13 @@ class ResponsesLLM(
     """LLM implementation for OpenAI's Responses models."""
 
     config_section: str | None = None
+    provider_profile: ClassVar[ResponsesProviderProfile | None] = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        profile = cls.__dict__.get("provider_profile")
+        if profile is not None and profile.config_section is not None:
+            cls.config_section = profile.config_section
 
     NATIVE_COMPACTION_VENDOR: ClassVar[str] = "OpenAI"
     NATIVE_COMPACTION_REQUEST: ClassVar[str] = (
@@ -320,7 +331,7 @@ class ResponsesLLM(
         self,
         turn_usage: TurnUsage | None = None,
         *,
-        requested_service_tier: Literal["fast", "flex"] | None = None,
+        requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
         usage: TurnUsage | None = None,
     ) -> None:
         turn_usage = usage if usage is not None else turn_usage
@@ -332,11 +343,17 @@ class ResponsesLLM(
             requested_service_tier=requested_service_tier,
         )
 
-    def __init__(self, provider: Provider = Provider.RESPONSES, **kwargs) -> None:
+    def __init__(self, provider: Provider | None = None, **kwargs) -> None:
+        profile = self.provider_profile
+        resolved_provider = (
+            provider
+            if provider is not None
+            else (profile.provider if profile is not None else Provider.RESPONSES)
+        )
         long_context_requested = kwargs.pop("long_context", False)
         web_search_override = kwargs.pop("web_search", None)
         kwargs.pop("provider", None)
-        super().__init__(provider=provider, **kwargs)
+        super().__init__(provider=resolved_provider, **kwargs)
         self.logger = get_logger(f"{__name__}.{self.name}" if self.name else __name__)
         settings = self._get_provider_config()
 
@@ -555,6 +572,8 @@ class ResponsesLLM(
             return "fast"
         if normalized == "flex":
             return "flex"
+        if normalized == "ultrafast":
+            return "ultrafast"
 
         self.logger.warning(f"Invalid service tier setting: {raw_value}")
         return None
@@ -567,7 +586,9 @@ class ResponsesLLM(
             self._get_model_response_service_tiers(model_name) if model_name else None
         )
         if self.provider == Provider.CODEX_RESPONSES:
-            return ("fast",) if configured_tiers and "fast" in configured_tiers else ()
+            if not configured_tiers:
+                return ()
+            return tuple(tier for tier in configured_tiers if tier in ("fast", "ultrafast"))
         if configured_tiers is not None:
             return configured_tiers
         return ("fast", "flex")
@@ -623,9 +644,12 @@ class ResponsesLLM(
     def _map_service_tier_to_wire_value(service_tier: ResponsesServiceTier) -> str:
         if service_tier == "fast":
             return "priority"
-        return "flex"
+        return service_tier
 
     def _default_transport_setting(self) -> ResponsesTransport:
+        profile = self.provider_profile
+        if profile is not None and profile.default_transport is not None:
+            return profile.default_transport
         if self.provider in {Provider.RESPONSES, Provider.CODEX_RESPONSES}:
             return RESPONSES_TRANSPORT_AUTO
         return RESPONSES_TRANSPORT_SSE
@@ -863,9 +887,14 @@ class ResponsesLLM(
         return DEFAULT_REASONING_EFFORT
 
     def _initialize_default_params(self, kwargs: dict[str, Any]) -> RequestParams:
-        return self._initialize_default_params_with_model_fallback(kwargs, DEFAULT_RESPONSES_MODEL)
+        profile = self.provider_profile
+        default_model = profile.default_model if profile is not None else DEFAULT_RESPONSES_MODEL
+        return self._initialize_default_params_with_model_fallback(kwargs, default_model)
 
     def _provider_config_fallback_sections(self) -> tuple[str, ...]:
+        profile = self.provider_profile
+        if profile is not None:
+            return profile.config_fallback_sections
         return ("openai",)
 
     def _openai_settings(self):
@@ -874,6 +903,9 @@ class ResponsesLLM(
     @property
     def web_search_supported(self) -> bool:
         """Responses-family models currently expose the web_search server tool."""
+        profile = self.provider_profile
+        if profile is not None:
+            return profile.web_search_supported
         return True
 
     @property
@@ -904,6 +936,9 @@ class ResponsesLLM(
     @property
     def service_tier_supported(self) -> bool:
         """Responses-family models expose service tier selection."""
+        profile = self.provider_profile
+        if profile is not None and profile.service_tier_supported is not None:
+            return profile.service_tier_supported
         return bool(self.available_service_tiers)
 
     @property
@@ -926,6 +961,13 @@ class ResponsesLLM(
         self.default_request_params.service_tier = parsed_value
 
     def _provider_base_url(self) -> str | None:
+        profile = self.provider_profile
+        if profile is not None:
+            return resolve_profile_base_url(
+                self._get_provider_config(),
+                default_base_url=profile.default_base_url,
+                base_url_env=profile.base_url_env,
+            )
         settings = self._openai_settings()
         return settings.base_url if settings else None
 
@@ -936,7 +978,7 @@ class ResponsesLLM(
 
     def _provider_default_headers(self) -> dict[str, str] | None:
         settings = self._openai_settings()
-        return settings.default_headers if settings else None
+        return getattr(settings, "default_headers", None) if settings else None
 
     async def _prepare_responses_client(
         self, model: str, transport: ResponsesActiveTransport

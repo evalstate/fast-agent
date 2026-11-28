@@ -60,7 +60,8 @@ from fast_agent.ptc.search import (
     SEARCH_FUNCTION_NAME,
     SEARCH_STUBS,
     CellSearchState,
-    search_tools,
+    ToolSearchResult,
+    run_tool_search,
 )
 from fast_agent.ptc.store import STORE_STUBS, SandboxStore
 from fast_agent.ptc.stubs import PtcFunction, build_functions, render_stubs, tool_ptc_options
@@ -124,8 +125,8 @@ _CARRIED_RESULT_META = (FAST_AGENT_SUBAGENT_RESULT_METADATA,)
 
 ToolDispatcher = Callable[[str, dict[str, Any], str], Awaitable[CallToolResult]]
 """Dispatch a nested call: (tool name, arguments, nested call id) -> result."""
-SearchObserver = Callable[[str, dict[str, Any], str], None]
-"""Observe a ``search_tools`` call: (call id, arguments, result text)."""
+SearchObserver = Callable[[str, dict[str, Any], ToolSearchResult], None]
+"""Observe a ``search_tools`` call: (call id, arguments, result)."""
 
 # Sandbox errors from trying to do I/O directly instead of through tool functions.
 _DIRECT_IO_ERROR = re.compile(
@@ -1120,7 +1121,9 @@ def _search_function(
         record["function"] = SEARCH_FUNCTION_NAME
         stats.calls.append(record)
         try:
-            text = search_tools(catalog, **kwargs, byte_limit=byte_limit, cell_state=cell_state)
+            result = run_tool_search(
+                catalog, **kwargs, byte_limit=byte_limit, cell_state=cell_state
+            )
         except Exception:
             record.update(status="raised", is_error=True)
             stats.failed.append(SEARCH_FUNCTION_NAME)
@@ -1130,8 +1133,8 @@ def _search_function(
         if on_search is not None:
             # Displaying the search must never fail the sandbox code that made it.
             with suppress(Exception):
-                on_search(call_id, dict(kwargs), text)
-        return text
+                on_search(call_id, dict(kwargs), result)
+        return result.text
 
     return call
 

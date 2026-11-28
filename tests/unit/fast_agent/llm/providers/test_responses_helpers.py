@@ -2434,31 +2434,34 @@ def test_build_response_args_maps_service_tier_values(
 
 
 @pytest.mark.parametrize(
-    ("service_tier", "expected_hint"),
+    ("model_name", "service_tier", "expected_wire", "expected_hint"),
     [
-        (None, "model=gpt-5.3-codex"),
-        ("fast", "model=gpt-5.3-codex;tier=priority"),
+        ("gpt-5.3-codex", None, None, "model=gpt-5.3-codex"),
+        ("gpt-5.3-codex", "fast", "priority", "model=gpt-5.3-codex;tier=priority"),
+        ("gpt-6.2-sol", "ultrafast", "ultrafast", "model=gpt-6.2-sol;tier=ultrafast"),
     ],
 )
 def test_codexresponses_request_adds_routing_hint(
-    service_tier: Literal["fast"] | None,
+    model_name: str,
+    service_tier: Literal["fast", "ultrafast"] | None,
+    expected_wire: str | None,
     expected_hint: str,
 ) -> None:
     llm = _build_responses_family_llm(
         Provider.CODEX_RESPONSES,
-        model_name="gpt-5.3-codex",
+        model_name=model_name,
     )
-    params = RequestParams(model="gpt-5.3-codex")
+    params = RequestParams(model=model_name)
     if service_tier is not None:
         params.service_tier = service_tier
 
     args = llm._build_response_args([], params, None)
 
     assert args["extra_headers"][CODEX_ROUTING_HINT_HEADER] == expected_hint
-    if service_tier is None:
+    if expected_wire is None:
         assert "service_tier" not in args
     else:
-        assert args["service_tier"] == "priority"
+        assert args["service_tier"] == expected_wire
 
 
 def test_codexresponses_routing_hint_overrides_configured_header_case_insensitively() -> None:

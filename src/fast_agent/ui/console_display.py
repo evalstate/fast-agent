@@ -72,6 +72,8 @@ if TYPE_CHECKING:
     from fast_agent.command_actions import MarkdownTextStyle
     from fast_agent.mcp.app_integrations import AppServerConfig
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+    from fast_agent.ptc.search import ToolSearchResult
+    from fast_agent.ui.ptc_tool_display import PtcToolDisplay
     from fast_agent.ui.terminal_images import ImageRenderItem
 
 logger = get_logger(__name__)
@@ -1047,6 +1049,22 @@ class ConsoleDisplay:
         console.console.print()
         console.console.print(line, markup=self._markup)
         console.console.print()
+
+    def ptc_tool_display(self, name: str | None) -> "PtcToolDisplay | None":
+        return self._tool_display.ptc_tool_display(name) if display_tools_enabled() else None
+
+    def show_tool_search(
+        self,
+        arguments: dict[str, Any],
+        result: "ToolSearchResult",
+        *,
+        name: str | None = None,
+        tool_call_id: str | None = None,
+    ) -> None:
+        if display_tools_enabled():
+            self._tool_display.show_tool_search(
+                arguments, result, name=name, tool_call_id=tool_call_id
+            )
 
     def show_tool_result(
         self,

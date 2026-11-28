@@ -1553,7 +1553,7 @@ async def test_terminal_durable_launch_result_does_not_claim_process_is_running(
         durable_process_root=root,
     )
 
-    result = runtime._durable_launch_result(completed)
+    result = runtime._durable_bridge.launch_result(completed)
 
     metadata = process_result_metadata(result)
     assert metadata is not None

@@ -53,7 +53,7 @@ class ResponsesOutputMixin:
             usage: TurnUsage,
             /,
             *,
-            requested_service_tier: Literal["fast", "flex"] | None = None,
+            requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
         ) -> None: ...
 
         def _normalize_tool_ids(self, tool_use_id: str | None) -> tuple[str, str]: ...
@@ -251,7 +251,7 @@ class ResponsesOutputMixin:
         usage: ResponseUsage,
         model_name: str,
         *,
-        requested_service_tier: Literal["fast", "flex"] | None = None,
+        requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
         service_tier: str | None = None,
     ) -> None:
         try:

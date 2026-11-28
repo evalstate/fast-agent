@@ -230,3 +230,38 @@ async def test_input_startup_renders_queued_resume_preview_after_help_banner(
 
     assert "last assistant response" in printed
     assert prompt_input._startup_notices == []
+
+
+def test_input_startup_config_and_mapping_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import MappingProxyType, SimpleNamespace
+
+    agent_with_none_cfg = SimpleNamespace(
+        config=None,
+        context=SimpleNamespace(config=SimpleNamespace(commands={"extra": object()})),
+    )
+    assert input_startup.agent_config(agent_with_none_cfg) is None
+
+    assert input_startup.show_chat_enabled(SimpleNamespace()) is True
+    assert input_startup.show_chat_enabled(SimpleNamespace(show_chat=None)) is False
+    assert input_startup.show_chat_enabled(SimpleNamespace(show_chat=False)) is False
+
+    printed: list[str] = []
+    monkeypatch.setattr(input_startup, "rich_print", lambda value: printed.append(str(value)))
+
+    home_cfg = SimpleNamespace(
+        _fast_agent_home="/tmp/fa-home",
+        _fast_agent_home_source="env",
+        model_references=MappingProxyType(
+            {"system": MappingProxyType({"fast": "haiku", "plan": "sonnet"})}
+        ),
+    )
+    agent = SimpleNamespace(config=None, context=SimpleNamespace(config=home_cfg))
+    provider = SimpleNamespace(
+        registered_agents=lambda: {"main": agent},
+        registered_agent_names=lambda: ["main"],
+        plugin_commands=None,
+    )
+    input_startup.show_fast_agent_home_summary(cast("AgentApp", provider))
+    assert len(printed) == 1
+    assert "2 modelrefs" in printed[0]
+    assert "0 extensions" in printed[0]

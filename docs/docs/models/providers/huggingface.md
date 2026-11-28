@@ -40,6 +40,13 @@ See [Moonshot](moonshot.md) for the native route and model details.
 
 Curated aliases such as `kimi`, `deepseek-hf`, `glm`, and `qwen35` include provider choices and request defaults. Capabilities and supported parameters vary by backing provider; see the route-specific notes below.
 
+## Inference cost
+
+When Hugging Face Router reports a USD cost for a completion, fast-agent saves it
+with the inference usage. The session summary and ATIF export include a total
+only when every recorded inference has a known cost. The `usage-tracker` plugin
+prefers reported costs and can estimate missing costs using its pricing catalog.
+
 ## Hugging Face routing update — 15 November 2026
 
 Most catalog routes now pass through OpenRouter, even with an explicit backend

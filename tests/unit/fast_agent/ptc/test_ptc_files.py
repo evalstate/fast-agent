@@ -44,7 +44,7 @@ async def _agent(tmp_path: Path) -> AsyncGenerator[tuple[McpAgent, str]]:
     )
     try:
         await agent.list_tools()
-        runtime = agent._programmatic_tool_runtime()
+        runtime = agent._ptc.runtime()
         assert runtime is not None
         shell = next(
             name
@@ -335,7 +335,7 @@ async def test_a_relative_agent_directory_resolves_for_the_sandbox(tmp_path, mon
     )
     try:
         await agent.list_tools()
-        runtime = agent._programmatic_tool_runtime()
+        runtime = agent._ptc.runtime()
         assert runtime is not None
         shell = next(
             name

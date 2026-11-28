@@ -4,6 +4,7 @@ from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
 from fast_agent.llm.provider.openai.llm_openai_compatible import OpenAICompatibleLLM
+from fast_agent.llm.provider.openai.provider_profiles import OpenAIProviderProfile
 from fast_agent.llm.provider_types import Provider
 from fast_agent.types import RequestParams
 
@@ -15,23 +16,12 @@ FORCED_REASONING_MODELS = frozenset({"glm-5.3", "glm-5.3-flash"})
 class ZaiLLM(OpenAICompatibleLLM):
     """Native Z.ai Chat Completions provider."""
 
-    def __init__(self, **kwargs: Any) -> None:
-        explicit_reasoning_effort = "reasoning_effort" in kwargs
-        kwargs.pop("provider", None)
-        super().__init__(provider=Provider.ZAI, **kwargs)
-        if not explicit_reasoning_effort:
-            # Z.ai uses the OpenAI-compatible transport, but its reasoning default
-            # comes from model metadata rather than the OpenAI provider config.
-            self.set_reasoning_effort(None)
-
-    def _initialize_default_params(self, kwargs: dict[str, Any]) -> RequestParams:
-        return self._initialize_default_params_with_model_fallback(kwargs, DEFAULT_ZAI_MODEL)
-
-    def _provider_base_url(self) -> str:
-        base_url = None
-        if self.context.config and self.context.config.zai:
-            base_url = self.context.config.zai.base_url
-        return base_url if base_url else ZAI_BASE_URL
+    provider_profile = OpenAIProviderProfile(
+        provider=Provider.ZAI,
+        default_model=DEFAULT_ZAI_MODEL,
+        default_base_url=ZAI_BASE_URL,
+        inherit_openai_reasoning_config=False,
+    )
 
     def _resolve_reasoning_effort(self) -> str | None:
         setting = self.reasoning_effort

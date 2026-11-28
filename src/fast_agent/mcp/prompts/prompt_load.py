@@ -37,6 +37,7 @@ logger = get_logger("prompt_load")
 _RESPONSES_USAGE_PROVIDERS = frozenset(
     {Provider.RESPONSES, Provider.CODEX_RESPONSES, Provider.OPENRESPONSES}
 )
+_REHYDRATABLE_USAGE_PROVIDERS = _RESPONSES_USAGE_PROVIDERS | {Provider.HUGGINGFACE}
 
 
 def cast_message_role(role: str) -> MessageRole:
@@ -351,12 +352,12 @@ def _legacy_responses_usage_report(payload: dict[str, Any]) -> UsageReport | Non
     return UsageReport(provider_attempts=[attempt])
 
 
-def _rehydrate_responses_usage(
+def _rehydrate_usage(
     agent: AgentProtocol,
     messages: list[PromptMessageExtended],
 ) -> str | None:
     llm = agent.llm
-    if llm is None or llm.provider not in _RESPONSES_USAGE_PROVIDERS:
+    if llm is None or llm.provider not in _REHYDRATABLE_USAGE_PROVIDERS:
         return None
 
     payloads = _extract_usage_payloads(messages)
@@ -385,6 +386,13 @@ def _rehydrate_responses_usage(
 
     history_model = reports[-1].final_attempt.model
     current_model = llm.model_name
+    if (
+        current_provider is Provider.HUGGINGFACE
+        and current_model
+        and current_model != history_model
+    ):
+        # HF records the wire suffix separately as upstream_provider.
+        current_model = current_model.rpartition(":")[0] or current_model
     if (
         not switched_responses_provider
         and isinstance(history_model, str)
@@ -431,4 +439,4 @@ def rehydrate_usage_from_history(
 ) -> str | None:
     """Rebuild usage state from saved history without mutating transcript state."""
     messages = _history_messages(history)
-    return _rehydrate_responses_usage(agent, messages)
+    return _rehydrate_usage(agent, messages)
