@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from mcp.shared.exceptions import MCPError
 
+from fast_agent.commands.command_catalog import command_usage_lines
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.events_subscriptions import format_poll_interval, parse_poll_interval_ms
@@ -25,10 +26,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-EVENTS_USAGE = (
-    "Usage: /events [select|list [server]|subscribe <server> <event> [key=value ...] "
-    "[--no-wake] [--once] [--every <duration>]|poll <id>|unsubscribe <id>|unsubscribe all]"
-)
+EVENTS_USAGE = command_usage_lines("events")[0]
 WAKE_FLAG = "--wake"
 NO_WAKE_FLAG = "--no-wake"
 ONCE_FLAG = "--once"
