@@ -1483,6 +1483,10 @@ class OpenAILLM(
         del arguments
         return model_name, None
 
+    def _reported_chat_cost_usd(self, usage: CompletionUsage) -> float | None:
+        """Read a provider's USD cost extension when the endpoint defines one."""
+        return None
+
     def _track_openai_response_usage(
         self,
         response: Any,
@@ -1501,6 +1505,7 @@ class OpenAILLM(
                 provider=self.provider,
                 model=model_name,
                 upstream_provider=upstream_provider,
+                cost_usd=self._reported_chat_cost_usd(usage),
             )
             self._finalize_turn_usage(turn_usage)
         except Exception as e:
