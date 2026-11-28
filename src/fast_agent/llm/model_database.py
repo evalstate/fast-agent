@@ -1511,6 +1511,19 @@ class ModelDatabase:
         default_temperature=1.0,
     )
 
+    HF_PROVIDER_QWEN38_2_4T = ModelParameters(
+        context_window=1_000_000,
+        max_output_tokens=131_072,
+        tokenizes=TEXT_ONLY,
+        json_mode="object",
+        structured_tool_policy="defer",
+        shell_tool_profile="grok_shell",
+        reasoning="reasoning_content",
+        reasoning_effort_spec=QWEN38_REASONING_EFFORT_SPEC,
+        default_provider=Provider.HUGGINGFACE,
+        default_temperature=1.0,
+    )
+
     # Groq-hosted Qwen3.6-27B. Groq's OpenAI-compatible API returns reasoning in
     # a separate `reasoning` delta field when `reasoning_format=parsed`, which
     # fast-agent extracts and streams via the "stream" reasoning mode. Capability
@@ -1767,6 +1780,7 @@ class ModelDatabase:
         "qwen/qwen3.6-35b-a3b": HF_PROVIDER_QWEN36,
         "qwen/qwen3.6-27b": GROQ_QWEN36_27B,
         "qwen/qwen3.8-27b": HF_PROVIDER_QWEN38,
+        "qwen/qwen3.8-2.4t-a95b": HF_PROVIDER_QWEN38_2_4T,
         "google/gemma-4-31b-it": HF_PROVIDER_GEMMA4_31B,
         "google/gemma-4-26b-a4b-it": HF_PROVIDER_GEMMA4_31B,
         "deepseek-ai/deepseek-v3.1": HF_PROVIDER_DEEPSEEK31,
@@ -1862,6 +1876,7 @@ class ModelDatabase:
             "deepseek-ai/DeepSeek-V4.1-Flash-1017"
         ),
         (Provider.HUGGINGFACE, "qwen/qwen3.8-27b"): "Qwen/Qwen3.8-27B",
+        (Provider.HUGGINGFACE, "qwen/qwen3.8-2.4t-a95b"): "Qwen/Qwen3.8-2.4T-A95B",
         (Provider.HUGGINGFACE, "thinkingmachines/inkling-2-mini"): (
             "thinkingmachines/Inkling-2-Mini"
         ),

@@ -232,6 +232,7 @@ _KIMI_K3 = "moonshotai/kimi-k3"
 _GEMMA_4 = "google/gemma-4-31b-it"
 _MUSE_GLIMMER = "meta-models/muse-glimmer-30b"
 _QWEN_38 = "qwen/qwen3.8-27b"
+_QWEN_38_2_4T = "qwen/qwen3.8-2.4t-a95b"
 _INKLING_2_MINI = "thinkingmachines/inkling-2-mini"
 _INKLING_2_SMALL = "thinkingmachines/inkling-2-small"
 _BEAM_1 = "reflection/beam-1.0-501b-a23b"
@@ -374,6 +375,10 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
             model=_DEEPSEEK_V41_FLASH_1017,
             backends=frozenset({"novita"}),
             profile=_DEEPSEEK_NOVITA_PROFILE,
+        ),
+        RouterProfileRule(
+            model=_DEEPSEEK_V41_FLASH_1017,
+            profile=HuggingFaceRouteProfile(reasoning=_DEEPSEEK_REASONING),
         ),
         RouterProfileRule(
             model=_DEEPSEEK_V4_FLASH,
@@ -541,9 +546,12 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
                 "qwen/qwen3.6-35b-a3b",
             )
         ),
-        RouterProfileRule(
-            model=_QWEN_38,
-            profile=HuggingFaceRouteProfile(reasoning=_QWEN_38_REASONING),
+        *(
+            RouterProfileRule(
+                model=model,
+                profile=HuggingFaceRouteProfile(reasoning=_QWEN_38_REASONING),
+            )
+            for model in (_QWEN_38, _QWEN_38_2_4T)
         ),
         RouterProfileRule(
             model=_GEMMA_4,
@@ -563,7 +571,7 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
             )
             for model, backends in (
                 ("tencent/hy4", frozenset({"tencent", "together", None})),
-                ("tencent/hy4-flash", frozenset({"tencent", None})),
+                ("tencent/hy4-flash", frozenset({"tencent", "deepinfra", "fireworks-ai", None})),
             )
         ),
     )

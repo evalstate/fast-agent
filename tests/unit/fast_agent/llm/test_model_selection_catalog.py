@@ -361,8 +361,8 @@ def test_catalog_lists_legacy_aliases_when_configured() -> None:
     non_current_aliases = ModelSelectionCatalog.list_non_current_aliases(Provider.HUGGINGFACE)
 
     assert "kimi26" in current_aliases
-    assert "glm5" in non_current_aliases
-    assert "glm5" not in current_aliases
+    assert "Kimi K3 (together)" in non_current_aliases
+    assert "Kimi K3 (together)" not in current_aliases
 
 
 def test_list_all_models_for_provider() -> None:

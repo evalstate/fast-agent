@@ -461,6 +461,12 @@ def test_qwen38_applies_reasoning_effort_route_contract(
     assert request["reasoning_effort"] == reasoning_effort
 
 
+def test_qwen38_2_4t_applies_reasoning_effort_route_contract() -> None:
+    request = _factory_request("qwen/qwen3.8-2.4t-a95b?reasoning=xhigh")
+    assert request["model"] == "Qwen/Qwen3.8-2.4T-A95B"
+    assert request["reasoning_effort"] == "xhigh"
+
+
 def test_qwen38_disables_thinking_through_chat_template_contract() -> None:
     request = _factory_request("qwen/qwen3.8-27b?reasoning=off")
 
@@ -1027,7 +1033,9 @@ def test_deepseek_f1017_novita_request_contract(query: str, effort: str) -> None
 
 
 def test_deepseek_f1017_novita_explicit_output_override() -> None:
-    request = _factory_request("deepseek-hf?max_tokens=128&reasoning=off")
+    request = _factory_request(
+        "hf.deepseek-ai/DeepSeek-V4.1-Flash-1017:novita?max_tokens=128&reasoning=off"
+    )
 
     assert request["model"] == "deepseek-ai/DeepSeek-V4.1-Flash-1017:novita"
     assert request["max_tokens"] == 128
@@ -1092,8 +1100,8 @@ def _structured_phase_request(
 @pytest.mark.parametrize(
     ("model", "deferred", "max_tokens"),
     (
-        ("deepseek-hf", True, None),
-        ("deepseek-hf?structured_tools=always", False, None),
+        ("deepseek-hf", True, 393_216),
+        ("deepseek-hf?structured_tools=always", False, 393_216),
         ("deepseek41-hf", True, None),
         ("deepseek-v41-hf", True, None),
         ("deepseek41-hf?structured_tools=always", False, None),
@@ -1182,7 +1190,7 @@ def test_structured_with_tool_request_model_override_keeps_provider_policy(
         # Novita rejects (GLM 5, MiniMax M2.5) or ignores (Kimi K2.6) json_schema.
         ("glm5", "json_object"),
         ("minimax2.5", "json_object"),
-        ("kimi26", "json_object"),
+        ("hf.moonshotai/Kimi-K2.6:novita", "json_object"),
         ("hf.zai-org/GLM-5:together", "json_schema"),
         ("hf.moonshotai/Kimi-K2.6:together", "json_schema"),
         ("kimi25", "json_schema"),

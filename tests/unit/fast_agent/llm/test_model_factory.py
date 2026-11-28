@@ -314,7 +314,7 @@ def test_alias_sampling_defaults_allow_user_query_overrides() -> None:
     config = ModelFactory.parse_model_string("qwen35?temperature=0.9&top_p=0.7")
 
     assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "Qwen/Qwen3.5-397B-A17B:novita"
+    assert config.model_name == "Qwen/Qwen3.5-397B-A17B:deepinfra"
     assert config.temperature == 0.9
     assert config.top_p == 0.7
     assert config.top_k == 20
@@ -326,9 +326,9 @@ def test_parse_model_spec_returns_typed_intermediate_representation() -> None:
 
     assert isinstance(parsed, ParsedModelSpec)
     assert parsed.raw_input == "qwen35?temperature=0.9&top_p=0.7"
-    assert parsed.expanded_input == "hf.Qwen/Qwen3.5-397B-A17B:novita"
+    assert parsed.expanded_input == "hf.Qwen/Qwen3.5-397B-A17B:deepinfra"
     assert parsed.provider == Provider.HUGGINGFACE
-    assert parsed.model_name == "Qwen/Qwen3.5-397B-A17B:novita"
+    assert parsed.model_name == "Qwen/Qwen3.5-397B-A17B:deepinfra"
     assert parsed.reasoning_effort == ReasoningEffortSetting(kind="toggle", value=True)
     assert parsed.query_overrides.temperature == 0.9
     assert parsed.query_overrides.top_p == 0.7
@@ -429,7 +429,7 @@ def test_kimi26_alias_sets_thinking_sampling_defaults() -> None:
     config = ModelFactory.parse_model_string("kimi26")
 
     assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "moonshotai/Kimi-K2.6:novita"
+    assert config.model_name == "moonshotai/Kimi-K2.6:deepinfra"
     assert config.temperature == 1.0
     assert config.top_p == 0.95
     assert config.reasoning_effort == ReasoningEffortSetting(kind="toggle", value=True)
@@ -439,7 +439,7 @@ def test_kimi26instant_alias_sets_instant_sampling_defaults() -> None:
     config = ModelFactory.parse_model_string("kimi26instant")
 
     assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "moonshotai/Kimi-K2.6:novita"
+    assert config.model_name == "moonshotai/Kimi-K2.6:deepinfra"
     assert config.temperature == 0.6
     assert config.top_p == 0.95
     assert config.reasoning_effort == ReasoningEffortSetting(kind="toggle", value=False)
@@ -1076,7 +1076,7 @@ def test_inkling_aliases_pin_backend_without_sampling_defaults(alias: str, model
 def test_builtin_glm_alias_uses_glm_53_default() -> None:
     config = ModelFactory.parse_model_string("glm")
     assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "zai-org/GLM-5.3:zai-org"
+    assert config.model_name == "zai-org/GLM-5.3:together"
 
 
 def test_zaiglm_alias_uses_native_zai_provider() -> None:
@@ -1150,11 +1150,11 @@ def test_legacy_native_deepseek_models_are_rejected(legacy_model: str):
         ModelFactory.parse_model_string(legacy_model)
 
 
-def test_deepseek_hf_alias_resolves_to_novita_1017() -> None:
+def test_deepseek_hf_alias_resolves_to_fireworks_1017() -> None:
     resolved = ModelFactory.resolve_model_spec("deepseek-hf")
 
     assert resolved.provider == Provider.HUGGINGFACE
-    assert resolved.wire_model_name == "deepseek-ai/DeepSeek-V4.1-Flash-1017:novita"
+    assert resolved.wire_model_name == "deepseek-ai/DeepSeek-V4.1-Flash-1017:fireworks-ai"
     assert resolved.max_output_tokens == 393_216
     assert resolved.context_window == 1_048_576
     assert resolved.resolve_ptc_enabled() is False
