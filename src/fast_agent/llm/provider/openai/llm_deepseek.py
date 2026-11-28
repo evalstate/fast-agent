@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final
 
 from fast_agent.constants import REASONING
 from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.llm.provider.openai.deepseek_images import prepare_deepseek_images
+from fast_agent.llm.provider.openai.provider_profiles import ResponsesProviderProfile
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
 from fast_agent.llm.provider.openai.web_tools import (
     ResolvedOpenAIWebSearch,
@@ -19,8 +20,6 @@ if TYPE_CHECKING:
     from mcp import Tool
     from mcp.types import ContentBlock
 
-    from fast_agent.config import DeepSeekSettings
-    from fast_agent.llm.provider.openai.responses import ResponsesTransport
     from fast_agent.types import RequestParams
 
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
@@ -38,11 +37,18 @@ SUPPORTED_DEEPSEEK_MODELS: Final = (
 class DeepSeekResponsesLLM(ResponsesLLM):
     """LLM implementation for DeepSeek's stateless Responses API."""
 
-    config_section: str | None = "deepseek"
+    provider_profile = ResponsesProviderProfile(
+        provider=Provider.DEEPSEEK,
+        config_section="deepseek",
+        default_model=DEFAULT_DEEPSEEK_MODEL,
+        default_base_url=DEEPSEEK_BASE_URL,
+        config_fallback_sections=(),
+        default_transport="sse",
+        service_tier_supported=False,
+    )
 
     def __init__(self, provider: Provider = Provider.DEEPSEEK, **kwargs: Any) -> None:
         provider = kwargs.pop("provider", provider)
-        self.config_section = "deepseek"
         super().__init__(provider=provider, **kwargs)
 
         model = self.default_request_params.model
@@ -53,37 +59,11 @@ class DeepSeekResponsesLLM(ResponsesLLM):
             )
 
     def _initialize_default_params(self, kwargs: dict[str, Any]) -> RequestParams:
-        params = self._initialize_default_params_with_model_fallback(
-            kwargs,
-            DEFAULT_DEEPSEEK_MODEL,
-        )
+        params = super()._initialize_default_params(kwargs)
         # Let the provider choose its output allowance rather than reserving the
         # model's maximum output capacity against every request's context.
         params.max_tokens = None
         return params
-
-    def _provider_config_fallback_sections(self) -> tuple[str, ...]:
-        return ()
-
-    def _default_transport_setting(self) -> ResponsesTransport:
-        return "sse"
-
-    @property
-    def service_tier_supported(self) -> bool:
-        return False
-
-    def _deepseek_settings(self) -> DeepSeekSettings | None:
-        return cast("DeepSeekSettings | None", self._get_provider_config())
-
-    def _provider_base_url(self) -> str:
-        settings = self._deepseek_settings()
-        if settings is not None and settings.base_url:
-            return settings.base_url
-        return DEEPSEEK_BASE_URL
-
-    def _provider_default_headers(self) -> dict[str, str] | None:
-        settings = self._deepseek_settings()
-        return settings.default_headers if settings is not None else None
 
     def _build_web_search_tool(
         self,

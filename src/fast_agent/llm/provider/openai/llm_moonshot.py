@@ -11,6 +11,7 @@ from fast_agent.llm.provider.openai.llm_openai_compatible import OpenAICompatibl
 from fast_agent.llm.provider.openai.multipart_converter_openai import (
     OPENAI_CHAT_VIDEO_MIME_TYPES,
 )
+from fast_agent.llm.provider.openai.provider_profiles import OpenAIProviderProfile
 from fast_agent.llm.provider_types import Provider
 from fast_agent.types import RequestParams
 
@@ -42,21 +43,12 @@ MOONSHOT_FIXED_SAMPLING_FIELDS = (
 class MoonshotLLM(OpenAICompatibleLLM):
     """Native Moonshot Chat Completions provider."""
 
-    def __init__(self, **kwargs: Any) -> None:
-        explicit_reasoning_effort = "reasoning_effort" in kwargs
-        kwargs.pop("provider", None)
-        super().__init__(provider=Provider.MOONSHOT, **kwargs)
-        if not explicit_reasoning_effort:
-            self.set_reasoning_effort(None)
-
-    def _initialize_default_params(self, kwargs: dict[str, Any]) -> RequestParams:
-        return self._initialize_default_params_with_model_fallback(kwargs, DEFAULT_MOONSHOT_MODEL)
-
-    def _provider_base_url(self) -> str:
-        base_url = None
-        if self.context.config and self.context.config.moonshot:
-            base_url = self.context.config.moonshot.base_url
-        return base_url if base_url else MOONSHOT_BASE_URL
+    provider_profile = OpenAIProviderProfile(
+        provider=Provider.MOONSHOT,
+        default_model=DEFAULT_MOONSHOT_MODEL,
+        default_base_url=MOONSHOT_BASE_URL,
+        inherit_openai_reasoning_config=False,
+    )
 
     def _preserves_raw_reasoning_history(self, model: str) -> bool:
         # K3 requires complete reasoning_content to be replayed verbatim.
