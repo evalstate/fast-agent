@@ -29,7 +29,7 @@ from fast_agent.utils.reasoning_chunk_join import (  # noqa: F401
 
 if TYPE_CHECKING:
     from openai.types.responses import (
-        ResponseReasoningDeltaStreamingEvent,  # ty: ignore[import-not-found]
+        ResponseReasoningDeltaStreamingEvent,  # ty: ignore[missing-module-member]
     )
 else:
     try:  # OpenAI SDK versions may not include reasoning delta events yet.
