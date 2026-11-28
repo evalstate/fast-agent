@@ -26,10 +26,7 @@ from fast_agent.constants import (
 from fast_agent.event_progress import ProgressAction
 from fast_agent.ptc.vocabulary import PTC_SHELL_FUNCTION
 from fast_agent.tools.apply_patch_tool import APPLY_PATCH_INPUT_FIELD as FREEFORM_TOOL_INPUT_FIELD
-from fast_agent.tools.durable_processes import (
-    DurableProcessSnapshot,
-    DurableProcessStore,
-)
+from fast_agent.tools.durable_processes import DurableProcessSnapshot
 from fast_agent.tools.execution_environment import (
     EnvironmentFilesystem,
     ShellEnvironment,
@@ -357,22 +354,6 @@ class ShellRuntime:
             )
             self._retained_output_directory.chmod(0o700)
             self._retained_output_via_process = runtime_kind != "local"
-
-    @property
-    def _output_display_lines(self) -> int | None:
-        return self._display_controller.output_display_lines
-
-    @property
-    def _show_bash_output(self) -> bool:
-        return self._display_controller.show_bash_output
-
-    @property
-    def _durable_process_store(self) -> DurableProcessStore | None:
-        return self._durable_bridge.store
-
-    @property
-    def _session_id_provider(self) -> Callable[[], str | None] | None:
-        return self._durable_bridge.session_id_provider
 
     @property
     def tool(self) -> Tool | None:
@@ -1026,10 +1007,6 @@ class ShellRuntime:
     async def _emit_watchdog_progress(self, elapsed: float) -> None:
         await self._display_controller.emit_watchdog_progress(elapsed)
 
-    @staticmethod
-    def _truncation_notice_style(output_state: ShellOutputBuffer) -> str:
-        return ShellDisplayController.truncation_notice_style(output_state)
-
     def _print_timeout_notice(
         self,
         display_state: ShellDisplayState,
@@ -1040,9 +1017,6 @@ class ShellRuntime:
             display_state,
             timeout_seconds=timeout_seconds,
         )
-
-    def _durable_launch_result(self, snapshot: DurableProcessSnapshot) -> CallToolResult:
-        return self._durable_bridge.launch_result(snapshot)
 
     def _build_output_buffer(
         self,

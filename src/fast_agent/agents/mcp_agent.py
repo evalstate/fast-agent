@@ -100,7 +100,6 @@ from fast_agent.mcp.tool_result_truncation import (
     bound_tool_result_for_llm,
     page_read_text_file_result,
 )
-from fast_agent.ptc import ProgrammaticToolRuntime  # noqa: TC001 - runtime type hints
 from fast_agent.ptc.catalog import (
     PtcBindings,
     ToolRoute,
@@ -292,7 +291,6 @@ class McpAgent(ABC, ToolAgent):
             working_directory_provider=lambda: self._shell.effective_working_directory(),
             display_provider=lambda: self.display,
             tool_handler_lookup=self.tool_handler_for,
-            runtime_provider=lambda: self._programmatic_tool_runtime(),
         )
         self._update_skill_data(manifests)
         self.skill_registry = self._resolve_skill_registry(context)
@@ -399,7 +397,7 @@ class McpAgent(ABC, ToolAgent):
 
     async def __aenter__(self):
         """Initialize the agent and its MCP aggregator."""
-        self._programmatic_tool_runtime()
+        self._ptc.runtime()
         await self._aggregator.__aenter__()
         return self
 
@@ -1107,7 +1105,7 @@ class McpAgent(ABC, ToolAgent):
         Returns:
             Result of the tool call
         """
-        ptc_runtime = self._programmatic_tool_runtime()
+        ptc_runtime = self._ptc.runtime()
         if ptc_runtime is not None and name == ptc_runtime.tool_name:
             return await self._ptc.call_tool(
                 ptc_runtime, arguments or {}, tool_use_id, request_params=request_params
@@ -1238,18 +1236,6 @@ class McpAgent(ABC, ToolAgent):
             from fast_agent.core.instruction_utils import apply_instruction_context
 
             await apply_instruction_context([self], self.instruction_context)
-
-    def _programmatic_tool_runtime(self) -> ProgrammaticToolRuntime | None:
-        """Return the PTC runtime when programmatic tool calling is enabled."""
-        return self._ptc.ensure_runtime()
-
-    @property
-    def _ptc_runtime(self) -> ProgrammaticToolRuntime | None:
-        return self._ptc.current_runtime
-
-    @_ptc_runtime.setter
-    def _ptc_runtime(self, runtime: ProgrammaticToolRuntime | None) -> None:
-        self._ptc.current_runtime = runtime
 
     @property
     def ptc_mention_names(self) -> frozenset[str] | None:
@@ -2380,7 +2366,7 @@ class McpAgent(ABC, ToolAgent):
         refresh_tools: bool = False,
     ) -> PromptMessageExtended:
         with self._codex_web_search.turn(request_params):
-            ptc_runtime = self._programmatic_tool_runtime()
+            ptc_runtime = self._ptc.runtime()
             refresh_tools = refresh_tools or tools is None
             if ptc_runtime is not None:
                 if tools is None:
@@ -2419,7 +2405,7 @@ class McpAgent(ABC, ToolAgent):
 
     async def _list_tools(self, *, discover_mcp: bool) -> ListToolsResult:
         self._codex_web_search.sync()
-        ptc_runtime = self._programmatic_tool_runtime()
+        ptc_runtime = self._ptc.runtime()
         mcp_tools = (
             await self._get_filtered_mcp_tools()
             if discover_mcp or self._aggregator.initialized

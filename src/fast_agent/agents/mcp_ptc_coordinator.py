@@ -129,7 +129,6 @@ class McpPtcCoordinator:
         working_directory_provider: Callable[[], str] | None = None,
         display_provider: Callable[[], ConsoleDisplay] | None = None,
         tool_handler_lookup: ToolHandlerLookup | None = None,
-        runtime_provider: Callable[[], ProgrammaticToolRuntime | None] | None = None,
     ) -> None:
         self._name = name
         self._config = config
@@ -157,9 +156,6 @@ class McpPtcCoordinator:
             display_provider if display_provider is not None else self.default_display
         )
         self._tool_handler_lookup = tool_handler_lookup
-        self._runtime_provider: Callable[[], ProgrammaticToolRuntime | None] = (
-            runtime_provider if runtime_provider is not None else self.ensure_runtime
-        )
         self._fallback_display: ConsoleDisplay | None = None
 
         # Decided at session start (LLM attachment or environment binding), then fixed.
@@ -321,11 +317,7 @@ class McpPtcCoordinator:
     def current_runtime(self) -> ProgrammaticToolRuntime | None:
         return self._runtime
 
-    @current_runtime.setter
-    def current_runtime(self, runtime: ProgrammaticToolRuntime | None) -> None:
-        self._runtime = runtime
-
-    def ensure_runtime(self) -> ProgrammaticToolRuntime | None:
+    def runtime(self) -> ProgrammaticToolRuntime | None:
         """Create or sync the owned PTC runtime when programmatic tool calling is enabled."""
         if not self.enabled:
             return None
@@ -336,10 +328,6 @@ class McpPtcCoordinator:
         self._runtime.search_enabled = self._search_setting()
         self._runtime.search_forced = self._context.ptc_search_forced
         return self._runtime
-
-    def runtime(self) -> ProgrammaticToolRuntime | None:
-        """Return the active PTC runtime through the configured runtime seam."""
-        return self._runtime_provider()
 
     async def close(self) -> None:
         if self._runtime is not None:

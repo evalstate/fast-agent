@@ -5,7 +5,7 @@ import inspect
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, cast, get_type_hints
+from typing import Any, get_type_hints
 
 import pytest
 from fastmcp.tools import FunctionTool
@@ -26,7 +26,7 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.interfaces import FastAgentLLMProtocol
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.mcp.common import McpDestination
-from fast_agent.ptc import PTC_TOOL_NAME, ProgrammaticToolRuntime
+from fast_agent.ptc import PTC_TOOL_NAME
 from fast_agent.ptc.catalog import PtcBindings, ToolRoute
 from fast_agent.types import RequestParams
 
@@ -106,7 +106,6 @@ def test_runtime_type_hints_resolve_across_module_and_mcp_agent_ptc_surface() ->
                 get_type_hints(member.fset)
 
     mcp_agent_ptc_methods = (
-        McpAgent._programmatic_tool_runtime,
         McpAgent.restore_ptc,
         McpAgent.clear_session_ptc,
         McpAgent.restore_ptc_bindings,
@@ -119,7 +118,6 @@ def test_runtime_type_hints_resolve_across_module_and_mcp_agent_ptc_surface() ->
 
     mcp_agent_ptc_properties = (
         McpAgent.ptc_enabled,
-        McpAgent._ptc_runtime,
         McpAgent.ptc_mention_names,
         McpAgent.ptc_search_enabled,
         McpAgent.ptc_bindings,
@@ -326,25 +324,23 @@ async def test_aliases_displaced_functions_and_reset_lifecycle() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_agent_ptc_seams_delegate_and_support_substitution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_mcp_agent_ptc_facade_delegates_to_coordinator(tmp_path: Path) -> None:
     def echo_local(text: str) -> str:
         return text
 
     agent = McpAgent(
-        config=AgentConfig(name="ptc-seam-check", servers=[], shell=False, cwd=tmp_path),
+        config=AgentConfig(name="ptc-facade-check", servers=[], shell=False, cwd=tmp_path),
         tools=[echo_local],
         context=Context(config=Settings(ptc=ProgrammaticToolCallingSettings(enabled=True))),
     )
     try:
         assert agent.ptc_enabled is True
         assert agent._ptc_environment_supported() is True
-        assert agent._ptc_runtime is None
+        assert agent._ptc.current_runtime is None
 
-        runtime = agent._programmatic_tool_runtime()
+        runtime = agent._ptc.runtime()
         assert runtime is not None
-        assert agent._ptc_runtime is runtime
+        assert agent._ptc.current_runtime is runtime
         assert agent.ptc_store is runtime.store
         assert agent.ptc_search_enabled is True
 
@@ -352,49 +348,17 @@ async def test_mcp_agent_ptc_seams_delegate_and_support_substitution(
         assert PTC_TOOL_NAME in listed_with_ptc
         assert agent.ptc_bindings == agent._ptc.bindings
 
-        # Assigning `agent._ptc_runtime` updates the coordinator-owned runtime.
-        replacement = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(enabled=True))
-        agent._ptc_runtime = replacement
-        assert agent._ptc_runtime is replacement
-        assert agent._ptc.current_runtime is replacement
-        assert agent._programmatic_tool_runtime() is replacement
-        await replacement.close()
-        agent._ptc_runtime = runtime
-
-        # Patching `_programmatic_tool_runtime` to return None suppresses PTC across surfaces.
-        monkeypatch.setattr(agent, "_programmatic_tool_runtime", cast("Any", lambda: None))
+        agent.restore_ptc(False)
+        assert agent.ptc_enabled is False
         listed_without_ptc = {tool.name for tool in (await agent.list_tools()).tools}
         assert PTC_TOOL_NAME not in listed_without_ptc
         assert "echo_local" in listed_without_ptc
         assert agent.ptc_search_enabled is False
         assert agent.ptc_store is None
         assert runtime.batching_instruction not in agent.process_rendered_instruction("Base prompt")
-        monkeypatch.undo()
 
-        agent.restore_ptc(False)
-        assert agent.ptc_enabled is False
         await agent.clear_session_ptc(refresh_instruction=False)
         assert agent.ptc_enabled is True
-    finally:
-        await agent.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_mcp_agent_subclass_programmatic_tool_runtime_override_is_respected(
-    tmp_path: Path,
-) -> None:
-    class _DirectOnlyMcpAgent(McpAgent):
-        def _programmatic_tool_runtime(self) -> ProgrammaticToolRuntime | None:
-            return None
-
-    agent = _DirectOnlyMcpAgent(
-        config=AgentConfig(name="subclass-ptc-seam", servers=[], shell=False, cwd=tmp_path),
-        context=Context(config=Settings(ptc=ProgrammaticToolCallingSettings(enabled=True))),
-    )
-    try:
-        tools = {tool.name for tool in (await agent.list_tools()).tools}
-        assert PTC_TOOL_NAME not in tools
-        assert agent.ptc_search_enabled is False
     finally:
         await agent.shutdown()
 

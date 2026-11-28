@@ -169,8 +169,8 @@ async def test_mcp_agent_boundary_overrides_reach_shell_runtime(tmp_path: Path) 
         agent.enable_shell(tmp_path, access_mode="direct")
         shell_runtime = agent.shell_runtime
         assert shell_runtime is not None
-        assert shell_runtime._session_id_provider is not None
-        assert shell_runtime._session_id_provider() == "overridden-session"
+        assert shell_runtime._durable_bridge.session_id_provider is not None
+        assert shell_runtime._durable_bridge.session_id_provider() == "overridden-session"
         assert shell_runtime.output_byte_limit == DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT
 
         await agent.attach_llm(ModelFactory.create_factory("gpt-5.2"))
@@ -203,8 +203,8 @@ async def test_mcp_agent_subclass_boundary_overrides_reach_shell_runtime(tmp_pat
     try:
         shell_runtime = agent.shell_runtime
         assert shell_runtime is not None
-        assert shell_runtime._session_id_provider is not None
-        assert shell_runtime._session_id_provider() == "subclass-session"
+        assert shell_runtime._durable_bridge.session_id_provider is not None
+        assert shell_runtime._durable_bridge.session_id_provider() == "subclass-session"
         assert shell_runtime.output_byte_limit == DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT
 
         await agent.attach_llm(ModelFactory.create_factory("gpt-5.2"))

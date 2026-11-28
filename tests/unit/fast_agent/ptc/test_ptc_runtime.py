@@ -712,14 +712,14 @@ async def test_agent_context_exit_closes_ptc_resources(raise_in_context) -> None
                 await agent.list_tools()
                 result = await agent.call_tool(PTC_TOOL_NAME, {"code": "42"}, "call-1")
                 assert not result.is_error, _text(result)
-                runtime = agent._ptc_runtime
+                runtime = agent._ptc.current_runtime
                 assert runtime is not None
                 assert runtime._pool is not None
                 if raise_in_context:
                     raise ValueError("context failed")
         except ValueError as exc:
             assert raise_in_context and str(exc) == "context failed"
-        runtime = agent._ptc_runtime
+        runtime = agent._ptc.current_runtime
         assert runtime is not None
         assert runtime._pool is None
     finally:
@@ -1448,7 +1448,7 @@ async def test_shell_from_code_returns_streams_and_exit_code_instead_of_raising(
     )
     try:
         model_tools = {tool.name for tool in (await agent.list_tools()).tools}
-        runtime = agent._programmatic_tool_runtime()
+        runtime = agent._ptc.runtime()
         assert runtime is not None
         shell = next(name for name, f in runtime.functions.items() if f.tool_name == "shell")
         # PTC is not optional: shell and process are reachable only through code.
@@ -1515,7 +1515,7 @@ async def test_failed_nested_calls_raise_short_messages_not_display_text(
     )
     try:
         await agent.list_tools()
-        runtime = agent._programmatic_tool_runtime()
+        runtime = agent._ptc.runtime()
         assert runtime is not None
         shell = next(name for name, f in runtime.functions.items() if f.tool_name == "shell")
         code = (

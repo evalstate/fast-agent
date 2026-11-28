@@ -103,7 +103,7 @@ async def test_mcp_agent_exposes_events_tool_and_annotates_ptc_roster(
         # Without cached events capabilities, events tool is NOT exposed.
         assert agent.events_capable_servers() == frozenset()
         await agent.list_tools()
-        ptc = agent._programmatic_tool_runtime()
+        ptc = agent._ptc.runtime()
         assert ptc is not None
         assert EVENTS_TOOL_NAME not in ptc.catalog.functions
         assert "supports events" not in ptc.catalog.roster.render()
