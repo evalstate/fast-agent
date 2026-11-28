@@ -426,7 +426,7 @@ async def test_ptc_shell_group_announces_pending_count_and_keeps_slow_result(
 
     with terminal.capture() as output:
         monkeypatch.setattr(slow_threshold, 0)
-        for call_id in ("fast-1", "fast-2", "slow"):
+        for call_id in ("fast-1", "fast-2", "call_parent:ptc-3"):
             assert transcript.start_shell(call_id)
         result = _successful_shell_result()
         monkeypatch.setattr(slow_threshold, 0.6)
@@ -439,13 +439,44 @@ async def test_ptc_shell_group_announces_pending_count_and_keeps_slow_result(
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         transcript.finish_shell(
-            "slow", result=result, cancelled=False, timing_ms=1200, show_result=show_result
+            "call_parent:ptc-3",
+            result=result,
+            cancelled=False,
+            timing_ms=1200,
+            show_result=show_result,
         )
 
     running, slow_result, summary = output.get().splitlines()
-    assert "bash · 1 still running…" in running
+    assert "bash · 1/3 running… · id: call_…:ptc-3" in running
     assert slow_result == "normal result"
-    assert "bash ×2 · all exited 0 · 135ms–230ms each" in summary
+    assert "2× bash · exited 0 · 135ms–230ms each" in summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_ids", "status"),
+    [
+        (("call_parent:ptc-1",), "running… · id: call_…:ptc-1"),
+        (("call_parent:ptc-1", "call_parent:ptc-2"), "2/2 running…"),
+    ],
+)
+async def test_ptc_shell_running_row_identifies_only_a_lone_pending_call(
+    monkeypatch: pytest.MonkeyPatch, call_ids: tuple[str, ...], status: str
+) -> None:
+    terminal = Console(width=52)
+    monkeypatch.setattr(console, "console", terminal)
+    monkeypatch.setattr("fast_agent.ui.ptc_tool_display._SLOW_CALL_SECONDS", 0)
+    transcript = _display().ptc_tool_display(None)
+    assert transcript is not None
+    with terminal.capture() as output:
+        for call_id in call_ids:
+            assert transcript.start_shell(call_id)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    transcript.close()
+
+    (running,) = output.get().splitlines()
+    assert running.endswith(f"bash · {status}")
 
 
 @pytest.mark.asyncio

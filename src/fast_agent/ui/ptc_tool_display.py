@@ -142,6 +142,7 @@ class _Batch:
 
 @dataclass(slots=True)
 class _ShellBatch:
+    total: int = 0
     pending: int = 0
     fast_count: int = 0
     fastest_ms: float = 0.0
@@ -192,18 +193,26 @@ class PtcToolDisplay:
                 _SLOW_CALL_SECONDS, self._announce_running_shell, batch
             )
             self._shell_tail = batch
+        batch.total += 1
         batch.pending += 1
         self._shell_active[call_id] = batch
         return True
 
     def _announce_running_shell(self, batch: _ShellBatch) -> None:
-        self._show_shell_row(f"{batch.pending} still running…", pending=True)
+        detail = f"{batch.pending}/{batch.total} running…" if batch.total > 1 else "running…"
+        if batch.pending == 1:
+            call_id = next(
+                call_id for call_id, active in self._shell_active.items() if active is batch
+            )
+            if short_id := format_tool_call_id(call_id):
+                detail += f" · id: {short_id}"
+        self._show_shell_row(detail, pending=True)
 
     def _show_shell_row(
         self, detail: str, *, count: int = 1, pending: bool = False, error: bool = False
     ) -> None:
         header = self._prefix(pending, error)
-        header.append(f" bash ×{count}" if count > 1 else " bash")
+        header.append(f" {count}× bash" if count > 1 else " bash")
         print_compact_ptc_rows(self._format_line(header, {}, Text(detail, "dim")))
 
     @staticmethod
@@ -259,7 +268,7 @@ class PtcToolDisplay:
             fastest = self._format_elapsed(batch.fastest_ms / 1000)
             slowest = self._format_elapsed(batch.slowest_ms / 1000)
             elapsed = f"{fastest}–{slowest}" if fastest != slowest else fastest
-            status = "exit code 0" if batch.fast_count == 1 else "all exited 0"
+            status = "exit code 0" if batch.fast_count == 1 else "exited 0"
             if batch.fast_count > 1:
                 elapsed += " each"
             self._show_shell_row(f"{status} · {elapsed}", count=batch.fast_count)

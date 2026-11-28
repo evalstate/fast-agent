@@ -1514,7 +1514,7 @@ async def test_ptc_shell_fanout_folds_fast_successes_but_keeps_inverse_exit(
         assert not result.is_error, _text(result)
         assert _text(result).endswith('Result:\n["a", "b", 2]')
         assert len((result.meta or {})[FAST_AGENT_PTC_CALLS]) == 25
-        assert strip_ansi(output).count("bash ×24 · all exited 0") == 1
+        assert strip_ansi(output).count("24× bash · exited 0") == 1
         assert "bash · id:" not in strip_ansi(output)
         assert "exit code 0" not in strip_ansi(output)
         assert "\x1b[1;7;31m exit code 2 " in output  # bold, inverse red
