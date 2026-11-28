@@ -1666,21 +1666,26 @@ def test_catalogued_command_completion_descriptions_use_catalog_actions() -> Non
         "skills",
         "packs",
         "plugins",
+        "events",
         "agent",
         "subagents",
         "card",
     ):
         spec = get_command_spec(command_name)
         assert spec is not None
-        expected_examples: list[str] = [f"/{command_name}"]
-        expected_examples.extend(spec.examples)
+        description = completer.commands[command_name]
+        assert description is not None
+        prefix = f"{spec.summary} ("
+        assert description.startswith(prefix)
+        examples = description.removeprefix(prefix).removesuffix(")").split(", ")
+        assert examples[0] == f"/{command_name}"
+        assert len(examples) == len(set(examples))
+        assert set(spec.examples).issubset(examples)
         if not spec.examples:
-            expected_examples.extend(
-                f"/{command_name} {action}" for action in command_action_names(command_name)
+            assert all(
+                f"/{command_name} {action}" in examples
+                for action in command_action_names(command_name)
             )
-        assert completer.commands[command_name] == (
-            f"{spec.summary} ({', '.join(expected_examples)})"
-        )
 
 
 def test_get_completions_for_subagents_actions() -> None:

@@ -1,8 +1,9 @@
-"""Shared /events command handler for MCP Events (SEP-3415) subscriptions."""
+"""Show session wake sources and manage MCP Events (SEP-3415) subscriptions."""
 
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
@@ -11,6 +12,12 @@ from mcp.shared.exceptions import MCPError
 from fast_agent.commands.command_catalog import command_usage_lines
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.integrations.hc_children import (
+    format_hc_elapsed,
+    hc_terminal_id,
+    hc_waiting_since,
+    refresh_hc_attachments,
+)
 from fast_agent.mcp.events_subscriptions import format_poll_interval, parse_poll_interval_ms
 from fast_agent.utils.commandline import split_commandline
 from fast_agent.utils.markdown import escape_markdown_table_cell, markdown_code_span
@@ -143,15 +150,7 @@ async def handle_events(
 ) -> CommandOutcome:
     outcome = CommandOutcome()
     agent = ctx.agent_provider._agent(agent_name)
-    if not isinstance(agent, _EventsAgent):
-        outcome.add_message(
-            "MCP events are not available for this agent.",
-            channel="warning",
-            right_info="events",
-            agent_name=agent_name,
-        )
-        return outcome
-    aggregator = agent.aggregator
+    aggregator = agent.aggregator if isinstance(agent, _EventsAgent) else None
 
     try:
         tokens = split_commandline(argument or "", syntax="posix")
@@ -161,10 +160,26 @@ async def handle_events(
 
     action = strip_casefold(tokens[0]) if tokens else "status"
     rest = tokens[1:]
+    if action == "status" and not rest:
+        sections = []
+        if aggregator is not None:
+            sections.append(_render_status(aggregator))
+        if herdr_status := await _render_herdr_status():
+            sections.append(herdr_status)
+        if sections:
+            _add_markdown(outcome, "\n\n".join(sections), "events")
+            return outcome
+    if aggregator is None:
+        outcome.add_message(
+            "MCP events are not available for this agent.",
+            channel="warning",
+            right_info="events",
+            agent_name=agent_name,
+        )
+        return outcome
+
     try:
-        if action == "status" and not rest:
-            _add_markdown(outcome, _render_status(aggregator), "events")
-        elif action == "select" and not rest:
+        if action == "select" and not rest:
             if await _handle_select(ctx, outcome, aggregator):
                 await _persist_session_events(
                     ctx,
@@ -296,6 +311,32 @@ async def _handle_select(
     if result.message:
         _add_markdown(outcome, result.message, "events select")
     return mutated
+
+
+async def _render_herdr_status() -> str | None:
+    if hc_terminal_id() is None:
+        return None
+    attachments = await refresh_hc_attachments(reuse_recent=True)
+    if not (attachments.resuming or attachments.services):
+        return None
+
+    sections = ["### herdr-core children"]
+    if attachments.resuming:
+        names = ", ".join(markdown_code_span(child.label) for child in attachments.resuming)
+        waiting_since = hc_waiting_since()
+        elapsed = (
+            format_hc_elapsed(time.monotonic() - waiting_since)
+            if waiting_since is not None
+            else None
+        )
+        duration = f" · {elapsed} elapsed" if elapsed else ""
+        sections.append(
+            f"Waiting on {names}{duration}. This session resumes when a child reports or exits."
+        )
+    if attachments.services:
+        noun = "service" if attachments.services == 1 else "services"
+        sections.append(f"{attachments.services} {noun} running (not counted as wake sources).")
+    return "\n\n".join(sections)
 
 
 def _render_status(aggregator: _EventsAggregator) -> str:

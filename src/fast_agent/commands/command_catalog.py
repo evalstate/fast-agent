@@ -919,7 +919,7 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
     ),
     CommandSpec(
         command="events",
-        summary="Subscribe to MCP server events",
+        summary="Show wake sources and manage MCP event subscriptions",
         usage=(
             "/events [select|list [server]|subscribe <server> <event> [key=value ...] "
             "[--no-wake] [--once] [--every <duration>]|poll <id>|unsubscribe <id>|unsubscribe all]"

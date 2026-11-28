@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -12,6 +13,8 @@ from fast_agent.commands.context import (
     StaticAgentProvider,
 )
 from fast_agent.commands.handlers.events import handle_events, parse_event_arguments
+from fast_agent.integrations import hc_children
+from fast_agent.integrations.hc_children import HcAttachments, HcChild
 from fast_agent.mcp.events_extension import (
     EventDescriptor,
     EventOccurrence,
@@ -23,6 +26,11 @@ from fast_agent.ui.prompt.parser import parse_special_input
 
 if TYPE_CHECKING:
     from fast_agent.commands.results import CommandMessage, CommandOutcome
+
+
+@pytest.fixture(autouse=True)
+def _outside_herdr(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HC_TERMINAL_SOCKET", raising=False)
 
 
 class _Aggregator:
@@ -175,6 +183,7 @@ async def test_events_subscribe_status_and_unsubscribe() -> None:
 
     empty = _text(await handle_events(context, agent_name="main"))
     assert "No event subscriptions" in empty
+    assert "herdr-core" not in empty
 
     key = subscription_key("jobs", "job.status_changed", {"job_id": "abc"})
     subscribed = _text(
@@ -323,11 +332,39 @@ async def test_events_subscribe_with_once_and_every_and_status_column() -> None:
 
 
 @pytest.mark.asyncio
-async def test_events_requires_an_mcp_agent() -> None:
+async def test_events_status_without_herdr_or_mcp() -> None:
     outcome = await handle_events(_context(object()), agent_name="main")
 
     assert outcome.messages[0].channel == "warning"
     assert "not available for this agent" in _text(outcome)
+
+
+@pytest.mark.asyncio
+async def test_events_status_shows_herdr_children_and_existing_wait_duration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HC_TERMINAL_ID", "t1")
+    monkeypatch.setenv("HC_TERMINAL_SOCKET", "/unused")
+    monkeypatch.setattr(hc_children, "_read_at", float("-inf"))
+    monkeypatch.setattr(hc_children, "_current", HcAttachments())
+    monkeypatch.setattr(hc_children, "_waiting_since", time.monotonic() - 980)
+    monkeypatch.setattr(
+        hc_children,
+        "read_hc_attachments",
+        lambda: HcAttachments(resuming=(HcChild("t2", "worker"), HcChild("t3")), services=1),
+    )
+
+    status = _text(await handle_events(_context(_Agent()), agent_name="main"))
+    assert "No event subscriptions" in status
+    assert "herdr-core children" in status
+    assert "Waiting on `worker (t2)`, `t3` · 16m elapsed" in status
+    assert "resumes when a child reports or exits" in status
+    assert "1 service running (not counted as wake sources)" in status
+
+    # Child status is independent of access to MCP subscriptions.
+    status = _text(await handle_events(_context(object()), agent_name="main", argument="status"))
+    assert "herdr-core children" in status
+    assert "worker (t2)" in status
 
 
 @pytest.mark.asyncio

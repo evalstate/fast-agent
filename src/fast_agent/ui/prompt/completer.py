@@ -208,7 +208,7 @@ def _catalog_command_description(command_name: str) -> str:
     examples.extend(spec.examples)
     if not spec.examples:
         examples.extend(f"/{spec.command} {action.action}" for action in spec.actions)
-    return f"{spec.summary} ({', '.join(examples)})"
+    return f"{spec.summary} ({', '.join(dict.fromkeys(examples))})"
 
 
 class AgentCompleter(Completer):
@@ -274,7 +274,7 @@ class AgentCompleter(Completer):
             "markdown": "Show last assistant message without markdown formatting",
             "environment": "List configured execution environments",
             "process": "Show, attach, or terminate shell processes",
-            "events": "Subscribe to MCP server events",
+            "events": _catalog_command_description("events"),
             "resume": "Resume the last session or specified session id",
             "session": "Manage sessions (/session list|new|resume|title|fork|delete|pin|unpin|export)",
             "card": _catalog_command_description("card"),
