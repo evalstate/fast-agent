@@ -105,16 +105,16 @@ class ModelSelectionCatalog:
         ),
         Provider.GOOGLE: (
             CatalogModelEntry(
+                alias="carbon",
+                display_label="Gemini 4 Carbon",
+                model="google.gemini-4-carbon",
+                description="Most capable Gemini 4 reasoning for demanding coding and science.",
+            ),
+            CatalogModelEntry(
                 alias="neon",
                 display_label="Gemini 4 Neon",
                 model="google.gemini-4-neon",
                 description="Frontier intelligence with fast end-to-end coding and agentic work.",
-            ),
-            CatalogModelEntry(
-                alias="argon",
-                display_label="Gemini 4 Argon",
-                model="google.gemini-4-argon",
-                description="Efficient frontier reasoning for complex coding and agents.",
             ),
             CatalogModelEntry(
                 alias="hydrogen",
@@ -124,10 +124,10 @@ class ModelSelectionCatalog:
                 description="Fast Gemini 4 model for everyday coding and agentic workflows.",
             ),
             CatalogModelEntry(
-                alias="carbon",
-                display_label="Gemini 4 Carbon",
-                model="google.gemini-4-carbon",
-                description="Most capable Gemini 4 reasoning for demanding coding and science.",
+                alias="argon",
+                display_label="Gemini 4 Argon",
+                model="google.gemini-4-argon",
+                description="Efficient frontier reasoning for complex coding and agents.",
             ),
             CatalogModelEntry(
                 alias="gemini38flash",
