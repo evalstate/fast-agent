@@ -268,6 +268,35 @@ async def helpers(tmp_path: Path) -> AsyncIterator[ProgrammaticToolRuntime]:
             "show({'stdout': '', 'exit_code': 0, 'status': 'completed', 'process_id': None})",
             "exit_code=0 status=completed\n--- stdout\n",
         ),
+        (
+            (
+                "show([{'stdout': 'a\\nb\\nc\\n', 'exit_code': 0, 'status': 'completed'}, "
+                "RuntimeError('boom')], n=1)"
+            ),
+            (
+                "=== [0] ===\nexit_code=0 status=completed\n--- stdout\n"
+                "a\n[... 1 of 3 lines omitted; print the stream or use show(r, pattern=...) to see them ...]\nc\n"
+                "=== [1] ===\nRuntimeError: boom"
+            ),
+        ),
+        (
+            (
+                "show({'first': {'stdout': 'ok\\nERR one\\n', 'exit_code': 0, 'status': 'completed'}, "
+                "'second': {'stdout': 'ERR two\\n', 'exit_code': 1, 'status': 'failed'}}, pattern='err')"
+            ),
+            (
+                "=== first ===\nexit_code=0 status=completed\n--- stdout\n2: ERR one\n"
+                "=== second ===\nexit_code=1 status=failed\n--- stdout\n1: ERR two"
+            ),
+        ),
+        (
+            "show((({'stdout': 'hi', 'exit_code': 0, 'status': 'completed'}),))",
+            "=== [0] ===\nexit_code=0 status=completed\n--- stdout\nhi",
+        ),
+        (
+            "show([])",
+            "",
+        ),
     ],
 )
 async def test_helpers_in_monty(
@@ -352,6 +381,10 @@ async def test_described_calls_run(tmp_path: Path, profile: ShellToolProfile) ->
                 "code": f"r = await {function.python_name}(command='seq 1 500; echo boom >&2; exit 3')\n"
                 "print(show(r, n=3))\n"
                 f"print(show(r, pattern='^25$'))\n"
+                f"cmds = ['echo alpha', 'echo beta']\n"
+                f"rs = await asyncio.gather(*[{function.python_name}(command=c) for c in cmds])\n"
+                "print(show(rs))\n"
+                "print(show(dict(zip(cmds, rs))))\n"
                 f"if r['status'] == 'running':\n    print(show(await {process}{wait}))"
             },
             dispatch,
@@ -362,6 +395,8 @@ async def test_described_calls_run(tmp_path: Path, profile: ShellToolProfile) ->
         assert "--- stderr\nboom" in text
         assert "498\n499\n500" in text
         assert "25: 25" in text
+        assert "=== [0] ===" in text
+        assert "=== echo beta ===" in text
     finally:
         await runtime.close()
         await shell.close()

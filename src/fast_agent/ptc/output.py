@@ -63,7 +63,7 @@ SLICE_FILE_NOTE = (
 SHOW_HELPER = SandboxHelper(
     names=frozenset({"show"}),
     stubs="""\
-def show(r: dict[str, Any], n: int = 40, pattern: str | None = None) -> str: ...
+def show(r: dict[str, Any] | list[Any] | tuple[Any, ...], n: int = 40, pattern: str | None = None) -> str: ...
 """,
     prelude="""\
 import re
@@ -98,7 +98,9 @@ def _view(text: str, n: int) -> str:
     return "\\n".join(lines[:k] + [marker] + lines[len(lines) - n:])
 
 
-def show(r: dict[str, Any], n: int = 40, pattern: str | None = None) -> str:
+def _show_one(r: Any, n: int, pattern: str | None) -> str:
+    if not isinstance(r, dict):
+        return type(r).__name__ + ": " + str(r) if isinstance(r, BaseException) else str(r)
     fields = []
     for key in ["exit_code", "status", "process_id"]:
         value = r.get(key)
@@ -113,6 +115,20 @@ def show(r: dict[str, Any], n: int = 40, pattern: str | None = None) -> str:
     stdout = r.get("stdout") or ""
     result.extend(["--- stdout", _grep(stdout, pattern) if pattern is not None else _view(stdout, n)])
     return "\\n".join(result)
+
+
+def show(r: dict[str, Any] | list[Any] | tuple[Any, ...], n: int = 40, pattern: str | None = None) -> str:
+    if isinstance(r, (list, tuple)):
+        parts = []
+        for i, item in enumerate(r):
+            parts.append("=== [" + str(i) + "] ===\\n" + _show_one(item, n, pattern))
+        return "\\n".join(parts)
+    if isinstance(r, dict) and r and all([isinstance(v, (dict, BaseException)) for v in r.values()]):
+        parts = []
+        for label, item in r.items():
+            parts.append("=== " + str(label) + " ===\\n" + _show_one(item, n, pattern))
+        return "\\n".join(parts)
+    return _show_one(r, n, pattern)
 """,
 )
 
@@ -125,17 +141,18 @@ _PRINT_NOTE = (
     "- Shell: `r = {call}` " + _RESULT_SHAPE + ". Print only what you need, not `r` (a dict "
     "prints as one escaped line): `r['exit_code']`, the end of build and test logs "
     "(`r['stdout'][-3000:]`), or lines you pick out. `show(r)` prints exit_code, status and both "
-    "streams (long ones as their first 10 and last 40 lines), or `show(r, pattern='error|fail')` "
-    "for numbered matches. You see at most about {limit} of printed output; a longer print loses "
-    "its middle.{running}{stored}{retained}\n"
+    "streams (full up to `2*n` lines, default `n=40`), `show(r, pattern='error|fail')` prints "
+    "numbered matches, and `show(rs)` / `show({{label: r}})` formats a batch. You see at most about "
+    "{limit} of printed output; a longer print loses its middle.{running}{stored}{retained}\n"
 )
 _PRINT_RUNNING = " If `status` is 'running', wait with `{wait}`, then print the end of its output."
 _HELPERS_NOTE = (
     "- Shell: `r = {call}` " + _RESULT_SHAPE + ". Print `show(r)`, not `r` (a dict prints as "
     "one escaped line): it gives exit_code and status, then stderr and stdout, each in full up "
-    "to 80 lines, otherwise the first 10 and last 40 lines around an omitted-lines marker; "
-    "`show(r, pattern='error|fail')` gives numbered matching lines instead. You see at most about "
-    "{limit} of printed output; a longer print loses its middle.{running}{stored}{retained}\n"
+    "to `2*n` lines (default `n=40`, otherwise first `n//4` and last `n` lines around an "
+    "omitted-lines marker); pass `n=200` for more lines, `pattern='error|fail'` for numbered "
+    "matches, or a list/`{{label: r}}` dict for a batch. You see at most about {limit} of printed "
+    "output; a longer print loses its middle.{running}{stored}{retained}\n"
 )
 _HELPERS_RUNNING = " If `status` is 'running', `print(show({wait}))` waits for it."
 _STORE_NOTE = ' To use `r` in a later run, `await store("r", r)`.'
