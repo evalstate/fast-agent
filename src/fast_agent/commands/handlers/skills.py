@@ -8,7 +8,7 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, cast
 
 from rich.text import Text
 
@@ -39,6 +39,7 @@ from fast_agent.commands.handlers.shared import (
 )
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.core.instruction_refresh import rebuild_agent_instruction
+from fast_agent.interfaces import ShellRuntimeInfoProvider, ShellRuntimeProvider
 from fast_agent.marketplace.formatting import (
     format_installed_revision_display,
     format_source_provenance,
@@ -88,7 +89,6 @@ if TYPE_CHECKING:
     from fast_agent.config import Settings
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.skills.sources import SkillCatalogEntry, SkillInstallSource
-    from fast_agent.tools.execution_environment import ShellRuntimeInfo
 
 
 REMOTE_ENVIRONMENT_SKILLS_WARNING = (
@@ -119,22 +119,11 @@ class _SkillCatalogPage:
         return self.page + 1 if self.result_end < self.total else None
 
 
-@runtime_checkable
-class _ShellRuntimeProvider(Protocol):
-    @property
-    def shell_runtime(self) -> object | None: ...
-
-
-@runtime_checkable
-class _ShellRuntimeInfoProvider(Protocol):
-    def runtime_info(self) -> "ShellRuntimeInfo": ...
-
-
 def _uses_remote_shell_environment(agent: object) -> bool:
-    if not isinstance(agent, _ShellRuntimeProvider):
+    if not isinstance(agent, ShellRuntimeProvider):
         return False
     shell_runtime = agent.shell_runtime
-    if not isinstance(shell_runtime, _ShellRuntimeInfoProvider):
+    if not isinstance(shell_runtime, ShellRuntimeInfoProvider):
         return False
     return shell_runtime.runtime_info().kind != "local"
 

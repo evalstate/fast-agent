@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from fast_agent.llm.model_info import ModelInfo
     from fast_agent.llm.resolved_model import ResolvedModelSpec
     from fast_agent.mcp.provider_management import ProviderManagedMCPState
+    from fast_agent.tools.execution_environment import ShellRuntimeInfo
 
 __all__ = [
     "ACPAwareProtocol",
@@ -57,8 +58,11 @@ __all__ = [
     "LlmAgentProtocol",
     "LlmCapableProtocol",
     "MessageHistoryAgentProtocol",
+    "ModelDumpable",
     "ModelFactoryFunctionProtocol",
     "ModelT",
+    "ShellRuntimeInfoProvider",
+    "ShellRuntimeProvider",
     "StreamingAgentProtocol",
     "ToolRunnerHookCapable",
     "TurnCancellationStateCapable",
@@ -442,6 +446,28 @@ class AgentProtocol(LlmAgentProtocol, Protocol):
     def context(self) -> "Context | None": ...
 
     def set_instruction(self, instruction: str) -> None: ...
+
+
+@runtime_checkable
+class ModelDumpable(Protocol):
+    """Protocol for Pydantic-style objects exposing ``model_dump``."""
+
+    def model_dump(self, *args: Any, **kwargs: Any) -> Any: ...
+
+
+@runtime_checkable
+class ShellRuntimeInfoProvider(Protocol):
+    """Protocol for shell runtimes exposing environment metadata."""
+
+    def runtime_info(self) -> "ShellRuntimeInfo": ...
+
+
+@runtime_checkable
+class ShellRuntimeProvider(Protocol):
+    """Optional capability for agents exposing a shell runtime."""
+
+    @property
+    def shell_runtime(self) -> object | None: ...
 
 
 @runtime_checkable

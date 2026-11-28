@@ -2,15 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, cast
+
+from fast_agent.interfaces import ModelDumpable
 
 if TYPE_CHECKING:
     from fast_agent.config import OpenAIWebSearchSettings
-
-
-@runtime_checkable
-class _SupportsModelDump(Protocol):
-    def model_dump(self, *args: Any, **kwargs: Any) -> Any: ...
 
 
 @dataclass(frozen=True)
@@ -131,7 +128,7 @@ def build_xai_web_search_tool(
 def _as_payload(value: object) -> dict[str, Any]:
     if isinstance(value, Mapping):
         return {str(key): item for key, item in value.items()}
-    if isinstance(value, _SupportsModelDump):
+    if isinstance(value, ModelDumpable):
         try:
             payload = value.model_dump(mode="json", exclude_none=False)
         except TypeError:
