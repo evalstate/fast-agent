@@ -49,6 +49,7 @@ from fast_agent.ptc.vocabulary import (
     is_builtin_function_metadata,
     is_builtin_tool,
 )
+from fast_agent.tools.events_tool import EVENTS_TOOL_NAME
 from fast_agent.tools.file_read_access import SandboxFileReads
 from fast_agent.tools.filesystem_tool_definitions import (
     READ_TEXT_FILE_TOOL_NAME,
@@ -786,7 +787,7 @@ class McpPtcCoordinator:
                 if (
                     transcript is not None
                     and route is not None
-                    and route.origin != "builtin"
+                    and (route.origin != "builtin" or route.name == EVENTS_TOOL_NAME)
                     and tool is not None
                     and (tool.meta or {}).get("variant") not in ("code", "shell", "shell_process")
                 ):

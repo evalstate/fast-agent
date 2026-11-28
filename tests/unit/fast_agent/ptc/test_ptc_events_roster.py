@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import pytest
-from mcp_types import ServerCapabilities, Tool
+from mcp_types import ServerCapabilities, TextContent, Tool
+from rich.console import Console
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.config import ProgrammaticToolCallingSettings, Settings
 from fast_agent.context import Context
 from fast_agent.mcp.common import get_resource_name, get_server_name
-from fast_agent.mcp.events_extension import EVENTS_EXTENSION
+from fast_agent.mcp.events_extension import (
+    EVENTS_EXTENSION,
+    EventDescriptor,
+    ListEventsResult,
+    PollEventsResult,
+)
 from fast_agent.mcp.mcp_aggregator import MCPAggregator, NamespacedTool
+from fast_agent.ptc import PTC_TOOL_NAME
 from fast_agent.ptc.catalog import build_roster
 from fast_agent.ptc.vocabulary import PTC_BUILTIN_ORDER
 from fast_agent.tools.events_tool import EVENTS_TOOL_NAME
+from fast_agent.ui import console
 
 pytest.importorskip("pydantic_monty")
 
@@ -129,5 +137,74 @@ async def test_mcp_agent_exposes_events_tool_and_annotates_ptc_roster(
         res = await agent.call_tool(EVENTS_TOOL_NAME, {"action": "status"})
         assert not res.is_error
         assert res.structured_content == {"subscriptions": [], "wake_paused": False}
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_events_lifecycle_uses_compact_ptc_display(monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal = Console(width=96)
+    monkeypatch.setattr(console, "console", terminal)
+
+    async def list_events(server_name: str, cursor: str | None = None) -> ListEventsResult:
+        return ListEventsResult(
+            events=[
+                EventDescriptor(
+                    name="job.completed",
+                    delivery=["poll"],
+                    input_schema={"type": "object", "required": ["job_id"]},
+                ),
+                EventDescriptor(name="system.heartbeat", delivery=["poll"]),
+                EventDescriptor(name="alerts.push", delivery=["webhook"]),
+                EventDescriptor(name="another.event", delivery=["poll"]),
+            ]
+        )
+
+    async def poll_events(
+        server_name: str, name: str, arguments: dict[str, object] | None = None
+    ) -> PollEventsResult:
+        return PollEventsResult(events=[], cursor="start", next_poll_ms=60_000)
+
+    agent = McpAgent(
+        AgentConfig(name="ev-agent", servers=["jobs"]),
+        connection_persistence=False,
+        context=Context(config=Settings(), ptc_enabled=True),
+    )
+    try:
+        agent._aggregator.initialized = True
+        agent._aggregator._capabilities_cache["jobs"] = _events_capabilities()
+        monkeypatch.setattr(agent._aggregator, "list_events", list_events)
+        monkeypatch.setattr(agent._aggregator, "poll_events", poll_events)
+        await agent.list_tools()
+
+        code = (
+            "listed = await events(action='list')\n"
+            "sub = await events(action='subscribe', server='jobs', name='system.heartbeat')\n"
+            "status = await events(action='status')\n"
+            "removed = await events(action='unsubscribe', id=sub['id'])\n"
+            "[len(listed['events']), status['subscriptions'][0]['id'] == sub['id'],"
+            " removed['unsubscribed']]"
+        )
+        with terminal.capture() as capture:
+            result = await agent.call_tool(PTC_TOOL_NAME, {"code": code}, "call_parent")
+        output = capture.get()
+
+        assert not result.is_error, result.content
+        assert any(
+            isinstance(block, TextContent) and block.text.endswith("[4, true, true]")
+            for block in result.content
+        ), result.content
+        assert "4 events" in output
+        assert "jobs/job.completed (poll) · requires job_id" in output
+        assert "jobs/system.heartbeat (poll)" in output
+        assert "jobs/alerts.push (webhook)" in output
+        assert "+1 more" in output
+        assert "another.event" not in output
+        assert "out: subscribed · jobs/system.heartbeat · active · id=" in output
+        assert "1 subscription" in output
+        assert "out: jobs/system.heartbeat · active · id=" in output
+        assert "in:  action=unsubscribe · id=" in output
+        assert "out: unsubscribed · id=" in output
+        assert "tool (PTC) events" not in output
     finally:
         await agent.shutdown()

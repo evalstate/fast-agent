@@ -66,6 +66,12 @@ how many calls are still running. The completion is printed separately rather
 than rewriting scrollback. In the live progress panel, concurrent MCP calls
 from the same sandbox cell share one row.
 
+In compact PTC output, the built-in `events()` tool shows event names,
+delivery modes and required arguments for discovery; subscription IDs and
+states for status and changes. Lists show up to three entries followed by
+a count of any remaining entries. Full detail and sandbox return values are
+unchanged.
+
 In compact PTC output, overlapping foreground shell calls that exit with
 code 0 and run for under about 600 ms share one summary line, such as
 `7× bash · exited 0`. Time waiting to launch does not count toward that limit.

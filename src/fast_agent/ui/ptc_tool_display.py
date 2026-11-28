@@ -17,11 +17,16 @@ from fast_agent.mcp.tool_result_metadata import (
     get_tool_result_media_preview,
     tool_result_display_metadata,
 )
+from fast_agent.tools.events_tool import EVENTS_TOOL_NAME
 from fast_agent.tools.shell_process import process_result_metadata
 from fast_agent.ui import console
 from fast_agent.ui.display_suppression import display_tools_enabled
 from fast_agent.ui.tool_call_ids import format_tool_call_id
-from fast_agent.ui.tool_result_preview import preview_tool_result, single_line_label
+from fast_agent.ui.tool_result_preview import (
+    preview_events_result,
+    preview_tool_result,
+    single_line_label,
+)
 from fast_agent.utils.count_display import format_count
 
 if TYPE_CHECKING:
@@ -356,7 +361,10 @@ class PtcToolDisplay:
                         ]
                         break
             else:
-                call.preview = preview_tool_result(result)
+                if batch.route.origin == "builtin" and batch.route.name == EVENTS_TOOL_NAME:
+                    call.preview = preview_events_result(result)
+                else:
+                    call.preview = preview_tool_result(result)
         if call.serial_read and call.status == "done":
             self._previous[batch.route] = call.arguments
         if not batch.pending:
@@ -472,8 +480,7 @@ class PtcToolDisplay:
             prefix = Text("   out: ", "cyan")
             if not call.preview.is_collection:
                 prefix.append(f"{call.preview.status} · ", "dim")
-            if (detail := call.preview.body(width, prefix=prefix)) is not None:
-                rows.append(detail)
+            rows.extend(call.preview.body_rows(width, prefix=prefix))
         print_compact_ptc_rows(*rows)
 
     def _request_row(self, call: _Call, *, show_delta: bool) -> Text | None:
