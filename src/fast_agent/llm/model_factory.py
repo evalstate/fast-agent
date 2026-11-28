@@ -92,7 +92,7 @@ _WEBSOCKET_TRANSPORT_PROVIDERS = (
     Provider.RESPONSES,
     Provider.XAI,
 )
-_FLEX_SERVICE_TIER_MODEL_CHECK_PROVIDERS = (
+_RESPONSES_SERVICE_TIER_MODEL_CHECK_PROVIDERS = (
     Provider.RESPONSES,
     Provider.OPENRESPONSES,
 )
@@ -1010,7 +1010,11 @@ def _validate_service_tier_constraints(
     if service_tier is None:
         return
 
-    if provider not in _FLEX_SERVICE_TIER_MODEL_CHECK_PROVIDERS:
+    if provider not in _RESPONSES_SERVICE_TIER_MODEL_CHECK_PROVIDERS:
+        if service_tier == "ultrafast":
+            raise ModelConfigError(
+                f"Provider '{provider.config_name}' does not support service_tier=ultrafast."
+            )
         return
 
     supports_tier = ModelDatabase.supports_response_service_tier(

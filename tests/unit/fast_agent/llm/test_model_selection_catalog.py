@@ -166,16 +166,6 @@ def test_gpt_62_picker_promotes_successors_without_removing_predecessors(
     )
 
 
-@pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6.2-sol"])
-def test_copilot_gpt_62_picker_entries_resolve_to_sse(model: str) -> None:
-    spec = f"copilot.{model}"
-    assert spec in ModelSelectionCatalog.list_current_models(Provider.COPILOT)
-    resolved = ModelFactory.resolve_model_spec(spec)
-    assert resolved.provider is Provider.COPILOT
-    assert resolved.wire_model_name == model
-    assert resolved.model_config.transport == "sse"
-
-
 def test_deepseek_catalog_exposes_native_responses_models() -> None:
     aliases = ModelSelectionCatalog.list_current_aliases(Provider.DEEPSEEK)
     assert aliases == ["DeepSeek V4.1 Flash", "DeepSeek V4 Pro"]

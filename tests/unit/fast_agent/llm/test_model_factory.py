@@ -607,6 +607,8 @@ def test_gpt6_ultrafast_service_tier_query(provider: Provider, model_name: str) 
         (Provider.CODEX_RESPONSES, "gpt-6.2-astra"),
         (Provider.CODEX_RESPONSES, "gpt-6-astra"),
         (Provider.CODEX_RESPONSES, "gpt-6.1-sol"),
+        (Provider.XAI, "grok-4.7"),
+        (Provider.ANTHROPIC, "claude-sonnet-4-5"),
     ],
 )
 def test_unsupported_ultrafast_service_tier_query_rejected(
