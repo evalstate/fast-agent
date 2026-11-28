@@ -13,14 +13,13 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from fast_agent.interfaces import AgentBackedToolProvider
 from fast_agent.llm.usage_tracking import UsageAccumulator
 from fast_agent.ptc.catalog import PtcBindings  # noqa: TC001 - Pydantic validates the snapshot field
 
 if TYPE_CHECKING:
-    from fast_agent.config import MCPServerSettings
     from fast_agent.interfaces import AgentProtocol, FastAgentLLMProtocol
     from fast_agent.llm.request_params import RequestParams
-    from fast_agent.mcp.events_subscriptions import EventSubscription
     from fast_agent.ptc.store import SandboxStore
     from fast_agent.session.identity import SessionSaveIdentity
     from fast_agent.session.session_manager import Session, SessionInfo
@@ -318,12 +317,6 @@ class SessionSnapshot(BaseModel):
 
 
 @runtime_checkable
-class _ShellStateProvider(Protocol):
-    @property
-    def shell_runtime_enabled(self) -> bool: ...
-
-
-@runtime_checkable
 class PtcSettingProvider(Protocol):
     """An agent whose programmatic tool calling setting is saved with its session."""
 
@@ -357,39 +350,6 @@ class PtcStoreProvider(Protocol):
 
     @property
     def ptc_store(self) -> SandboxStore | None: ...
-
-
-@runtime_checkable
-class _AttachedMcpServerProvider(Protocol):
-    def list_attached_mcp_servers(self) -> list[str]: ...
-
-
-@runtime_checkable
-class _AttachedMcpServerConfigProvider(Protocol):
-    def list_attached_mcp_server_configs(self) -> Mapping[str, "MCPServerSettings"]: ...
-
-
-@runtime_checkable
-class _ActiveEventSubscriptionProvider(Protocol):
-    def list_active_event_subscriptions(self) -> Sequence["EventSubscription"]: ...
-
-
-@runtime_checkable
-class _AgentBackedToolRefProvider(Protocol):
-    @property
-    def agent_backed_tools(self) -> Mapping[str, object]: ...
-
-
-@runtime_checkable
-class _NamedAgentProvider(Protocol):
-    @property
-    def name(self) -> str: ...
-
-
-@runtime_checkable
-class _SelectedModelNameProvider(Protocol):
-    @property
-    def selected_model_name(self) -> str: ...
 
 
 def load_session_snapshot(payload: object) -> SessionSnapshot:
@@ -1087,12 +1047,12 @@ def _capture_agent_snapshot(
         request_settings=request_settings,
         existing_snapshot=existing_snapshot,
     )
+    existing_shell_enabled = (
+        existing_snapshot.shell_enabled if existing_snapshot is not None else None
+    )
+    shell_runtime_enabled = getattr(agent, "shell_runtime_enabled", existing_shell_enabled)
     return SessionAgentSnapshot(
-        shell_enabled=(
-            agent.shell_runtime_enabled
-            if isinstance(agent, _ShellStateProvider)
-            else (existing_snapshot.shell_enabled if existing_snapshot is not None else None)
-        ),
+        shell_enabled=(shell_runtime_enabled if isinstance(shell_runtime_enabled, bool) else None),
         history_file=_capture_history_file(
             session=session,
             agent_name=agent.name,
@@ -1157,8 +1117,9 @@ def _capture_model_spec(
     base_model_spec: str | None = None
     if llm is not None:
         resolved_model = llm.resolved_model
-        if isinstance(resolved_model, _SelectedModelNameProvider):
-            selected_model_name = resolved_model.selected_model_name.strip()
+        selected_model = getattr(resolved_model, "selected_model_name", None)
+        if isinstance(selected_model, str):
+            selected_model_name = selected_model.strip()
             if selected_model_name:
                 base_model_spec = selected_model_name
         if base_model_spec is None and llm.model_name is not None:
@@ -1276,22 +1237,22 @@ def _capture_card_provenance(agent: "AgentProtocol") -> list[SessionCardProvenan
 
 def _capture_attachment_refs(agent: "AgentProtocol") -> list[SessionAttachmentRef]:
     refs: list[SessionAttachmentRef] = []
-    if isinstance(agent, _AttachedMcpServerProvider):
-        refs.extend(
-            SessionAttachmentRef(ref=f"mcp_server:{server_name}")
-            for server_name in sorted(agent.list_attached_mcp_servers())
-        )
-    if isinstance(agent, _AgentBackedToolRefProvider):
-        refs.extend(
-            SessionAttachmentRef(ref=f"agent_tool:{child.name}")
-            for child in sorted(
-                (
-                    child_agent
-                    for child_agent in agent.agent_backed_tools.values()
-                    if isinstance(child_agent, _NamedAgentProvider)
-                ),
-                key=lambda child: child.name,
+    list_servers = getattr(agent, "list_attached_mcp_servers", None)
+    if callable(list_servers):
+        servers = list_servers()
+        if isinstance(servers, Sequence) and not isinstance(servers, (str, bytes)):
+            refs.extend(
+                SessionAttachmentRef(ref=f"mcp_server:{server_name}")
+                for server_name in sorted(server for server in servers if isinstance(server, str))
             )
+    if isinstance(agent, AgentBackedToolProvider):
+        child_names = sorted(
+            child_name
+            for child_agent in agent.agent_backed_tools.values()
+            if isinstance(child_name := getattr(child_agent, "name", None), str)
+        )
+        refs.extend(
+            SessionAttachmentRef(ref=f"agent_tool:{child_name}") for child_name in child_names
         )
     return refs
 
@@ -1324,11 +1285,17 @@ def _has_non_ambient_headers(url: str, headers: Mapping[str, str] | None) -> boo
 
 
 def _capture_http_mcp_servers(agent: "AgentProtocol") -> list[SessionHttpMcpServerSnapshot]:
-    if not isinstance(agent, _AttachedMcpServerConfigProvider):
+    list_configs = getattr(agent, "list_attached_mcp_server_configs", None)
+    if not callable(list_configs):
+        return []
+    configs = list_configs()
+    if not isinstance(configs, Mapping):
         return []
 
     snapshots: list[SessionHttpMcpServerSnapshot] = []
-    for server_name, config in sorted(agent.list_attached_mcp_server_configs().items()):
+    for server_name, config in sorted(configs.items()):
+        if not isinstance(server_name, str):
+            continue
         if config.management != "client":
             continue
         if config.transport not in ("http", "sse"):
@@ -1353,11 +1320,15 @@ def _capture_http_mcp_servers(agent: "AgentProtocol") -> list[SessionHttpMcpServ
 def _capture_event_subscriptions(
     agent: "AgentProtocol",
 ) -> list[SessionEventSubscriptionSnapshot]:
-    if not isinstance(agent, _ActiveEventSubscriptionProvider):
+    list_subscriptions = getattr(agent, "list_active_event_subscriptions", None)
+    if not callable(list_subscriptions):
+        return []
+    subscriptions = list_subscriptions()
+    if not isinstance(subscriptions, Sequence) or isinstance(subscriptions, (str, bytes)):
         return []
 
     snapshots: list[SessionEventSubscriptionSnapshot] = []
-    for subscription in agent.list_active_event_subscriptions():
+    for subscription in subscriptions:
         snapshots.append(
             SessionEventSubscriptionSnapshot(
                 server=subscription.server_name,
