@@ -3,7 +3,7 @@
 import os
 import re
 import warnings
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -109,8 +109,8 @@ def _validate_mutually_exclusive_domain_filters(
         raise ValueError(error_message)
 
 
-class AnthropicUserLocationSettings(BaseModel):
-    """Approximate user location for Anthropic web search tool requests."""
+class _ApproximateUserLocationSettings(BaseModel):
+    """Shared approximate user location fields for web search tool requests."""
 
     type: Literal["approximate"] = "approximate"
     city: str | None = None
@@ -119,26 +119,18 @@ class AnthropicUserLocationSettings(BaseModel):
     timezone: str | None = None
 
 
-class AnthropicWebSearchSettings(BaseModel):
-    """Anthropic built-in web_search server tool settings."""
+class _AnthropicWebToolSettingsBase(BaseModel):
+    """Shared fields and validators for Anthropic built-in web server tools."""
 
     enabled: bool = False
     max_uses: int | None = None
     allowed_domains: list[str] | None = None
     blocked_domains: list[str] | None = None
-    user_location: AnthropicUserLocationSettings | None = None
 
     @field_validator("max_uses", mode="before")
     @classmethod
     def _reject_bool_max_uses(cls, value: Any) -> Any:
         return _reject_bool_integer_field(value, field_name="max_uses")
-
-    @field_validator("max_uses")
-    @classmethod
-    def _validate_max_uses(cls, value: int | None) -> int | None:
-        if value is not None and value <= 0:
-            raise ValueError("max_uses must be greater than zero when provided.")
-        return value
 
     @field_validator("allowed_domains", "blocked_domains")
     @classmethod
@@ -146,7 +138,7 @@ class AnthropicWebSearchSettings(BaseModel):
         return _validate_domain_list(value)
 
     @model_validator(mode="after")
-    def _validate_domain_xor(self) -> "AnthropicWebSearchSettings":
+    def _validate_domain_xor(self) -> Self:
         _validate_mutually_exclusive_domain_filters(
             self.allowed_domains,
             self.blocked_domains,
@@ -155,20 +147,50 @@ class AnthropicWebSearchSettings(BaseModel):
         return self
 
 
-class AnthropicWebFetchSettings(BaseModel):
+class _ProviderSettingsBase(BaseModel):
+    """Shared base for LLM provider configuration models."""
+
+    default_model: str | None = Field(
+        default=None,
+        description="Default model when the provider is selected without an explicit model",
+    )
+
+    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
+
+
+class _APIProviderSettingsBase(_ProviderSettingsBase):
+    """Shared base for HTTP API-key LLM provider configuration models."""
+
+    api_key: str | None = Field(default=None, description="Provider API key")
+    base_url: str | None = Field(default=None, description="Override API endpoint")
+    default_headers: dict[str, str] | None = Field(
+        default=None,
+        description="Custom headers for all API requests",
+    )
+
+
+class AnthropicUserLocationSettings(_ApproximateUserLocationSettings):
+    """Approximate user location for Anthropic web search tool requests."""
+
+
+class AnthropicWebSearchSettings(_AnthropicWebToolSettingsBase):
+    """Anthropic built-in web_search server tool settings."""
+
+    user_location: AnthropicUserLocationSettings | None = None
+
+    @field_validator("max_uses")
+    @classmethod
+    def _validate_max_uses(cls, value: int | None) -> int | None:
+        if value is not None and value <= 0:
+            raise ValueError("max_uses must be greater than zero when provided.")
+        return value
+
+
+class AnthropicWebFetchSettings(_AnthropicWebToolSettingsBase):
     """Anthropic built-in web_fetch server tool settings."""
 
-    enabled: bool = False
-    max_uses: int | None = None
-    allowed_domains: list[str] | None = None
-    blocked_domains: list[str] | None = None
     citations_enabled: bool = False
     max_content_tokens: int | None = None
-
-    @field_validator("max_uses", mode="before")
-    @classmethod
-    def _reject_bool_max_uses(cls, value: Any) -> Any:
-        return _reject_bool_integer_field(value, field_name="max_uses")
 
     @field_validator("max_content_tokens", mode="before")
     @classmethod
@@ -181,20 +203,6 @@ class AnthropicWebFetchSettings(BaseModel):
         if value is not None and value <= 0:
             raise ValueError("Tool limits must be greater than zero when provided.")
         return value
-
-    @field_validator("allowed_domains", "blocked_domains")
-    @classmethod
-    def _validate_domains(cls, value: list[str] | None) -> list[str] | None:
-        return _validate_domain_list(value)
-
-    @model_validator(mode="after")
-    def _validate_domain_xor(self) -> "AnthropicWebFetchSettings":
-        _validate_mutually_exclusive_domain_filters(
-            self.allowed_domains,
-            self.blocked_domains,
-            error_message="allowed_domains and blocked_domains are mutually exclusive.",
-        )
-        return self
 
 
 class AnthropicVertexSettings(BaseModel):
@@ -270,18 +278,9 @@ class CopilotSettings(BaseModel):
         return value.rstrip("/")
 
 
-class AnthropicSettings(BaseModel):
+class AnthropicSettings(_APIProviderSettingsBase):
     """Settings for using Anthropic models in the fast-agent application."""
 
-    api_key: str | None = Field(default=None, description="Anthropic API key")
-    base_url: str | None = Field(default=None, description="Override API endpoint")
-    default_model: str | None = Field(
-        default=None,
-        description="Default model when Anthropic provider is selected without an explicit model",
-    )
-    default_headers: dict[str, str] | None = Field(
-        default=None, description="Custom headers to pass with every request"
-    )
     cache_mode: Literal["off", "prompt", "auto"] = Field(
         default="auto",
         description=(
@@ -322,8 +321,6 @@ class AnthropicSettings(BaseModel):
     web_search: AnthropicWebSearchSettings = Field(default_factory=AnthropicWebSearchSettings)
     web_fetch: AnthropicWebFetchSettings = Field(default_factory=AnthropicWebFetchSettings)
 
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
-
     @field_validator("task_budget", mode="before")
     @classmethod
     def _coerce_task_budget(cls, value: Any) -> int | None | Any:
@@ -337,14 +334,8 @@ class AnthropicSettings(BaseModel):
         return value
 
 
-class OpenAIUserLocationSettings(BaseModel):
+class OpenAIUserLocationSettings(_ApproximateUserLocationSettings):
     """Approximate user location for OpenAI web search tool requests."""
-
-    type: Literal["approximate"] = "approximate"
-    city: str | None = None
-    country: str | None = None
-    region: str | None = None
-    timezone: str | None = None
 
 
 class OpenAIWebSearchSettings(BaseModel):
@@ -408,13 +399,9 @@ class XAIWebSearchSettings(OpenAIWebSearchSettings):
         return self
 
 
-class ResponsesProviderSettingsBase(BaseModel):
+class ResponsesProviderSettingsBase(_ProviderSettingsBase):
     """Shared settings for Responses-family providers."""
 
-    default_model: str | None = Field(
-        default=None,
-        description="Default model when the provider is selected without an explicit model",
-    )
     text_verbosity: TextVerbosityLevel = Field(
         default="medium",
         description="Text verbosity level: low, medium, high",
@@ -441,8 +428,6 @@ class ResponsesProviderSettingsBase(BaseModel):
         ),
     )
 
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
-
 
 class OpenAISettings(ResponsesProviderSettingsBase):
     """Settings for using OpenAI models in the fast-agent application."""
@@ -463,17 +448,9 @@ class OpenAISettings(ResponsesProviderSettingsBase):
     )
 
 
-class OpenResponsesSettings(BaseModel):
+class OpenResponsesSettings(_APIProviderSettingsBase):
     """Settings for using Open Responses models in the fast-agent application."""
 
-    api_key: str | None = Field(default=None, description="Open Responses API key")
-    base_url: str | None = Field(default=None, description="Open Responses endpoint URL")
-    default_model: str | None = Field(
-        default=None,
-        description=(
-            "Default model when Open Responses provider is selected without an explicit model"
-        ),
-    )
     reasoning: ReasoningEffortSetting | str | int | bool | None = Field(
         default=None,
         description="Unified reasoning setting (effort level or budget)",
@@ -481,10 +458,6 @@ class OpenResponsesSettings(BaseModel):
     reasoning_effort: Literal["minimal", "low", "medium", "high"] = Field(
         default="medium",
         description="Default reasoning effort: minimal, low, medium, high",
-    )
-    default_headers: dict[str, str] | None = Field(
-        default=None,
-        description="Custom headers for all API requests",
     )
     transport: Literal["sse", "websocket", "auto"] = Field(
         default="sse",
@@ -495,8 +468,6 @@ class OpenResponsesSettings(BaseModel):
         description="Responses service tier: fast (priority), ultrafast, or flex.",
     )
     web_search: OpenAIWebSearchSettings = Field(default_factory=OpenAIWebSearchSettings)
-
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
 
 class CodexResponsesSettings(ResponsesProviderSettingsBase):
@@ -510,92 +481,41 @@ class CodexResponsesSettings(ResponsesProviderSettingsBase):
     )
 
 
-class DeepSeekSettings(BaseModel):
+class DeepSeekSettings(_APIProviderSettingsBase):
     """Settings for using DeepSeek's Responses API."""
 
-    api_key: str | None = Field(default=None, description="DeepSeek API key")
-    base_url: str | None = Field(default=None, description="Override API endpoint")
-    default_model: str | None = Field(
-        default=None,
-        description="Default model when DeepSeek provider is selected without an explicit model",
-    )
-    default_headers: dict[str, str] | None = Field(
-        default=None,
-        description="Custom headers for all API requests",
-    )
     reasoning: ReasoningEffortSetting | str | int | bool | None = Field(
         default=None,
         description="DeepSeek reasoning effort: none, low, high, or max",
     )
     web_search: OpenAIWebSearchSettings = Field(default_factory=OpenAIWebSearchSettings)
 
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
-
-class ZaiSettings(BaseModel):
+class ZaiSettings(_APIProviderSettingsBase):
     """Settings for using Z.ai models in the fast-agent application."""
 
-    api_key: str | None = Field(default=None, description="Z.ai API key")
-    base_url: str | None = Field(default=None, description="Override API endpoint")
-    default_model: str | None = Field(
-        default=None,
-        description="Default model when Z.ai provider is selected without an explicit model",
-    )
-    default_headers: dict[str, str] | None = Field(
-        default=None,
-        description="Custom headers for all API requests",
-    )
 
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
-
-
-class MoonshotSettings(BaseModel):
+class MoonshotSettings(_APIProviderSettingsBase):
     """Settings for using Moonshot models in the fast-agent application."""
 
-    api_key: str | None = Field(default=None, description="Moonshot API key")
-    base_url: str | None = Field(default=None, description="Override API endpoint")
     default_model: str | None = Field(
         default=MOONSHOT_DEFAULT_MODEL,
         description="Default model when Moonshot provider is selected without an explicit model",
     )
-    default_headers: dict[str, str] | None = Field(
-        default=None,
-        description="Custom headers for all API requests",
-    )
-
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
 
-class TencentEvalSettings(BaseModel):
+class TencentEvalSettings(_APIProviderSettingsBase):
     """Settings for using Tencent Eval models in the fast-agent application."""
 
-    api_key: str | None = Field(default=None, description="Tencent Eval API key")
-    base_url: str | None = Field(default=None, description="Override API endpoint")
     default_model: str | None = Field(
         default=TENCENT_EVAL_DEFAULT_MODEL,
         description="Default model when Tencent Eval provider is selected without an explicit model",
     )
-    default_headers: dict[str, str] | None = Field(
-        default=None,
-        description="Custom headers for all API requests",
-    )
-
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
 
-class GoogleSettings(BaseModel):
+class GoogleSettings(_APIProviderSettingsBase):
     """Settings for using Google models in the fast-agent application."""
 
-    api_key: str | None = Field(default=None, description="Google API key")
-    base_url: str | None = Field(default=None, description="Override API endpoint")
-    default_model: str | None = Field(
-        default=None,
-        description="Default model when Google provider is selected without an explicit model",
-    )
-    default_headers: dict[str, str] | None = Field(
-        default=None,
-        description="Custom headers for all API requests",
-    )
     service_tier: Literal["flex"] | None = Field(
         default=None,
         description="Gemini service tier: flex or unset for standard.",
@@ -605,24 +525,13 @@ class GoogleSettings(BaseModel):
         description="Responses transport mode override: sse, websocket, or auto fallback.",
     )
 
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
-
-class XAISettings(BaseModel):
+class XAISettings(_APIProviderSettingsBase):
     """Settings for using xAI Grok models via the Responses API."""
 
-    api_key: str | None = Field(default=None, description="xAI API key")
     base_url: str | None = Field(
         default="https://api.x.ai/v1",
         description="xAI API endpoint (default: https://api.x.ai/v1)",
-    )
-    default_model: str | None = Field(
-        default=None,
-        description="Default model when xAI provider is selected without an explicit model",
-    )
-    default_headers: dict[str, str] | None = Field(
-        default=None,
-        description="Custom headers for all API requests",
     )
     web_search: XAIWebSearchSettings = Field(default_factory=XAIWebSearchSettings)
     x_search: bool = Field(default=False, description="Enable xAI X Search remote tool.")
@@ -656,8 +565,6 @@ class XAISettings(BaseModel):
         description="Lifetime for xAI image files and public URLs (1 hour to 30 days).",
     )
 
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
-
 
 class MetaAIWebSearchSettings(OpenAIWebSearchSettings):
     """MetaAI Responses web_search (search grounding) settings."""
@@ -665,28 +572,17 @@ class MetaAIWebSearchSettings(OpenAIWebSearchSettings):
     tool_type: Literal["web_search"] = "web_search"  # ty: ignore[incompatible-mutable-override] -- provider restricts accepted config values; settings are not mutated after validation
 
 
-class MetaAISettings(BaseModel):
+class MetaAISettings(_APIProviderSettingsBase):
     """Settings for using MetaAI Muse models via the Responses API."""
 
-    api_key: str | None = Field(default=None, description="MetaAI API key")
     base_url: str | None = Field(
         default="https://api.meta.ai/v1",
         description="MetaAI API endpoint (default: https://api.meta.ai/v1)",
     )
-    default_model: str | None = Field(
-        default=None,
-        description="Default model when MetaAI provider is selected without an explicit model",
-    )
-    default_headers: dict[str, str] | None = Field(
-        default=None,
-        description="Custom headers for all API requests",
-    )
     web_search: MetaAIWebSearchSettings = Field(default_factory=MetaAIWebSearchSettings)
 
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
-
-class GenericSettings(BaseModel):
+class GenericSettings(_APIProviderSettingsBase):
     """Settings for using generic OpenAI-compatible models (e.g., Ollama)."""
 
     api_key: str | None = Field(default=None, description="API key (default: 'ollama' for Ollama)")
@@ -694,44 +590,20 @@ class GenericSettings(BaseModel):
         default=None,
         description="API endpoint (default: http://localhost:11434/v1 for Ollama)",
     )
-    default_model: str | None = Field(
-        default=None,
-        description="Default model when generic provider is selected without an explicit model",
-    )
-    default_headers: dict[str, str] | None = Field(
-        default=None,
-        description="Custom headers for all API requests",
-    )
-
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
 
-class OpenRouterSettings(BaseModel):
+class OpenRouterSettings(_APIProviderSettingsBase):
     """Settings for using OpenRouter models via its OpenAI-compatible API."""
 
-    api_key: str | None = Field(default=None, description="OpenRouter API key")
     base_url: str | None = Field(
         default=None,
         description="Override API endpoint (default: https://openrouter.ai/api/v1)",
     )
-    default_model: str | None = Field(
-        default=None,
-        description=(
-            "Default model when OpenRouter provider is selected without an explicit model"
-        ),
-    )
-    default_headers: dict[str, str] | None = Field(
-        default=None,
-        description="Custom headers for all API requests",
-    )
-
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
 
-class AzureSettings(BaseModel):
+class AzureSettings(_APIProviderSettingsBase):
     """Settings for using Azure OpenAI Service in the fast-agent application."""
 
-    api_key: str | None = Field(default=None, description="Azure OpenAI API key")
     resource_name: str | None = Field(
         default=None,
         description="Azure resource name (do not use with base_url)",
@@ -745,41 +617,18 @@ class AzureSettings(BaseModel):
         default=None,
         description="Full endpoint URL (do not use with resource_name)",
     )
-    default_model: str | None = Field(
-        default=None,
-        description=(
-            "Default deployment/model when Azure provider is selected without an explicit model"
-        ),
-    )
-    default_headers: dict[str, str] | None = Field(
-        default=None,
-        description="Custom headers for all API requests",
-    )
-
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
 
-class GroqSettings(BaseModel):
+class GroqSettings(_APIProviderSettingsBase):
     """Settings for using Groq models in the fast-agent application."""
 
-    api_key: str | None = Field(default=None, description="Groq API key")
     base_url: str | None = Field(
         default="https://api.groq.com/openai/v1",
         description="Groq API endpoint",
     )
-    default_model: str | None = Field(
-        default=None,
-        description="Default model when Groq provider is selected without an explicit model",
-    )
-    default_headers: dict[str, str] | None = Field(
-        default=None,
-        description="Custom headers for all API requests",
-    )
-
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
 
-class TensorZeroSettings(BaseModel):
+class TensorZeroSettings(_APIProviderSettingsBase):
     """Settings for using TensorZero LLM gateway."""
 
     base_url: str | None = Field(
@@ -793,25 +642,15 @@ class TensorZeroSettings(BaseModel):
         ),
     )
     api_key: str | None = Field(default=None, description="TensorZero API key (if required)")
-    default_headers: dict[str, str] | None = Field(
-        default=None,
-        description="Custom headers for all API requests",
-    )
-
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
 
-class BedrockSettings(BaseModel):
+class BedrockSettings(_ProviderSettingsBase):
     """Settings for using AWS Bedrock models in the fast-agent application."""
 
     region: str | None = Field(default=None, description="AWS region for Bedrock (e.g., us-east-1)")
     profile: str | None = Field(
         default=None,
         description="AWS profile for authentication (default: 'default')",
-    )
-    default_model: str | None = Field(
-        default=None,
-        description="Default model when Bedrock provider is selected without an explicit model",
     )
     reasoning: ReasoningEffortSetting | str | int | bool | None = Field(
         default=None,
@@ -822,10 +661,8 @@ class BedrockSettings(BaseModel):
         description="Default reasoning effort: minimal, low, medium, high, xhigh, max",
     )
 
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
-
-class HuggingFaceSettings(BaseModel):
+class HuggingFaceSettings(_APIProviderSettingsBase):
     """Settings for HuggingFace Inference Providers."""
 
     api_key: str | None = Field(default=None, description="HuggingFace token (HF_TOKEN)")
@@ -842,10 +679,6 @@ class HuggingFaceSettings(BaseModel):
     default_provider: str | None = Field(
         default=None,
         description="Default inference provider (e.g., groq, fireworks-ai, cerebras)",
-    )
-    default_headers: dict[str, str] | None = Field(
-        default=None,
-        description="Custom headers for all API requests",
     )
     max_request_bytes: int | None = Field(
         default_factory=_default_hf_max_request_bytes,
@@ -869,5 +702,3 @@ class HuggingFaceSettings(BaseModel):
             "is smaller. Null disables."
         ),
     )
-
-    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
