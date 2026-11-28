@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import re
 import shlex
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
@@ -69,15 +70,14 @@ from fast_agent.utils.text import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Iterable, Iterator, Sequence
-
-    from mcp_types import ListToolsResult
+    from collections.abc import Callable, Coroutine, Iterator
 
     from fast_agent.core.agent_app import AgentApp
-    from fast_agent.interfaces import FastAgentLLMProtocol
+    from fast_agent.interfaces import FastAgentLLMProtocol, LlmCapableProtocol
     from fast_agent.mcp.events_extension import EventDescriptor
     from fast_agent.mcp.events_subscriptions import EventSubscription
     from fast_agent.session.session_manager import SessionManager
+    from fast_agent.tools.tool_surface import ToolLister
     from fast_agent.types import PromptMessageExtended
 
 
@@ -134,24 +134,6 @@ class _ManagedCompletionEntry:
         return self.managed_meta if self.is_managed else self.local_meta
 
 
-@runtime_checkable
-class _ResourceServerCapabilities(Protocol):
-    @property
-    def resources(self) -> object | None: ...
-
-
-@runtime_checkable
-class _ConnectedServerStatus(Protocol):
-    @property
-    def is_connected(self) -> bool | None: ...
-
-
-@runtime_checkable
-class _ResourceServerStatus(_ConnectedServerStatus, Protocol):
-    @property
-    def server_capabilities(self) -> object | None: ...
-
-
 def _current_completion_token(raw_tokens: list[str], *, trailing_space: bool) -> str:
     if trailing_space or not raw_tokens:
         return ""
@@ -183,77 +165,6 @@ def _mcp_server_target_parts(server_config: Any) -> _McpServerTargetParts:
     )
 
 
-class CompleterHistoryAgent(Protocol):
-    @property
-    def message_history(self) -> list["PromptMessageExtended"]: ...
-
-
-class CompleterLlmAgent(Protocol):
-    @property
-    def llm(self) -> FastAgentLLMProtocol | None: ...
-
-
-class CompleterMcpServerRegistry(Protocol):
-    @property
-    def registry(self) -> dict[object, object]: ...
-
-
-class CompleterMcpContext(Protocol):
-    @property
-    def server_registry(self) -> CompleterMcpServerRegistry: ...
-
-
-class CompleterMcpAggregator(Protocol):
-    @property
-    def context(self) -> CompleterMcpContext: ...
-
-    def list_attached_servers(self) -> Iterable[str]: ...
-
-    def list_configured_detached_servers(self) -> Iterable[str]: ...
-
-    async def collect_server_status(self) -> object: ...
-
-    async def get_capabilities(self, server_name: object) -> object: ...
-
-
-class CompleterMcpAgent(Protocol):
-    @property
-    def aggregator(self) -> CompleterMcpAggregator: ...
-
-
-class CompleterResourceAgent(Protocol):
-    async def list_resources(self, *, namespace: str) -> object: ...
-
-
-class CompleterResourceAggregator(CompleterMcpAggregator, Protocol):
-    async def list_resource_templates(self, server_name: str) -> object: ...
-
-    async def complete_resource_argument(
-        self,
-        *,
-        server_name: str,
-        template_uri: str,
-        argument_name: str,
-        value: str,
-        context_args: dict[str, str] | None = None,
-    ) -> object: ...
-
-
-class CompleterResourceMcpAgent(Protocol):
-    @property
-    def aggregator(self) -> CompleterResourceAggregator: ...
-
-
-class CompleterResourceArgumentCompletion(Protocol):
-    @property
-    def values(self) -> object: ...
-
-
-@runtime_checkable
-class CompleterToolAgent(Protocol):
-    async def list_tools(self) -> "ListToolsResult": ...
-
-
 @runtime_checkable
 class _EventsCompleterManager(Protocol):
     def subscriptions(self) -> "Sequence[EventSubscription]": ...
@@ -271,12 +182,6 @@ class _EventsCompleterAggregator(Protocol):
     def events(self) -> _EventsCompleterManager: ...
 
     def events_capable_servers(self) -> "Iterable[str]": ...
-
-
-@runtime_checkable
-class _EventsCompleterAgent(Protocol):
-    @property
-    def aggregator(self) -> _EventsCompleterAggregator: ...
 
 
 _EVENTS_SUBCOMMANDS: dict[str, str] = {
@@ -658,28 +563,17 @@ class AgentCompleter(Completer):
         return normalized[: limit - 1] + "…"
 
     def _iter_user_turns(self) -> list[PromptMessageExtended]:
-        agent_obj = self._current_history_agent()
-        if agent_obj is None:
+        agent_obj = self._current_agent_object()
+        history = getattr(agent_obj, "message_history", None)
+        if not isinstance(history, Iterable) or isinstance(history, (str, bytes)):
             return []
-        return [turn.prompt for turn in collect_user_turns(list(agent_obj.message_history))]
+        return [turn.prompt for turn in collect_user_turns(list(history))]
 
-    def _current_history_agent(self) -> CompleterHistoryAgent | None:
-        if not self.agent_provider or not self.current_agent:
+    def _current_llm_agent(self) -> LlmCapableProtocol | None:
+        agent_obj = self._current_agent_object()
+        if agent_obj is None or getattr(agent_obj, "llm", None) is None:
             return None
-        try:
-            agent_obj = self.agent_provider._agent(self.current_agent)
-        except Exception:
-            return None
-        return cast("CompleterHistoryAgent", agent_obj)
-
-    def _current_llm_agent(self) -> CompleterLlmAgent | None:
-        if not self.agent_provider or not self.current_agent:
-            return None
-        try:
-            agent_obj = self.agent_provider._agent(self.current_agent)
-        except Exception:
-            return None
-        return cast("CompleterLlmAgent", agent_obj)
+        return cast("LlmCapableProtocol", agent_obj)
 
     def _current_agent_llm(self) -> FastAgentLLMProtocol | None:
         agent_obj = self._current_llm_agent()
@@ -1380,13 +1274,15 @@ class AgentCompleter(Completer):
             return _ConfiguredMcpServers(configured, attached, server_targets)
 
         try:
-            agent = cast("CompleterMcpAgent", lookup_agent(self.agent_provider, self.current_agent))
-            if agent is None:
+            agent = lookup_agent(self.agent_provider, self.current_agent)
+            aggregator = getattr(agent, "aggregator", None)
+            if aggregator is None:
                 return _ConfiguredMcpServers(configured, attached, server_targets)
-            aggregator = agent.aggregator
             attached.update(aggregator.list_attached_servers())
             configured.update(aggregator.list_configured_detached_servers())
-            registry_data = aggregator.context.server_registry.registry
+            context = getattr(aggregator, "context", None)
+            server_registry = getattr(context, "server_registry", None)
+            registry_data = getattr(server_registry, "registry", None)
         except Exception:
             return _ConfiguredMcpServers(configured, attached, server_targets)
 
@@ -1523,9 +1419,9 @@ class AgentCompleter(Completer):
 
     async def _list_tool_completion_entries(self) -> list[tuple[str, str]]:
         agent = self._current_agent_object()
-        if not isinstance(agent, CompleterToolAgent):
+        if not callable(getattr(agent, "list_tools", None)):
             return []
-        surface = await resolve_tool_surface(agent)
+        surface = await resolve_tool_surface(cast("ToolLister", agent))
         entries = [
             (surface_tool.tool.name, surface_tool.tool.description or "View complete JSON schema")
             for surface_tool in surface.tools
@@ -1547,16 +1443,16 @@ class AgentCompleter(Completer):
 
     @staticmethod
     def _resource_capability_enabled(capabilities: object | None) -> bool:
-        if not isinstance(capabilities, _ResourceServerCapabilities):
+        if capabilities is None:
             return False
-        return AgentCompleter._feature_enabled(capabilities.resources)
+        return AgentCompleter._feature_enabled(getattr(capabilities, "resources", None))
 
     @staticmethod
     def _resource_server_status_enabled(status: object) -> bool:
-        return (
-            isinstance(status, _ResourceServerStatus)
-            and status.is_connected is True
-            and AgentCompleter._resource_capability_enabled(status.server_capabilities)
+        return getattr(
+            status, "is_connected", None
+        ) is True and AgentCompleter._resource_capability_enabled(
+            getattr(status, "server_capabilities", None)
         )
 
     @staticmethod
@@ -1572,27 +1468,44 @@ class AgentCompleter(Completer):
 
     async def _resource_server_names_from_status_api(
         self,
-        aggregator: CompleterMcpAggregator,
+        aggregator: object,
     ) -> list[str] | None:
+        collect_status = getattr(aggregator, "collect_server_status", None)
+        if not callable(collect_status):
+            return None
         try:
-            status_map = await aggregator.collect_server_status()
+            status_result = collect_status()
+            status_map = (
+                await status_result if inspect.isawaitable(status_result) else status_result
+            )
         except Exception:
             return None
         return self._resource_server_names_from_status(status_map)
 
     async def _resource_server_names_from_capabilities_api(
         self,
-        aggregator: CompleterMcpAggregator,
+        aggregator: object,
     ) -> list[str]:
+        list_attached = getattr(aggregator, "list_attached_servers", None)
+        get_capabilities = getattr(aggregator, "get_capabilities", None)
+        if not callable(list_attached) or not callable(get_capabilities):
+            return []
+
         names: set[str] = set()
         try:
-            attached_servers = aggregator.list_attached_servers()
+            attached_servers = list_attached()
         except Exception:
             return []
+        if not isinstance(attached_servers, Sequence) or isinstance(attached_servers, (str, bytes)):
+            try:
+                attached_servers = list(attached_servers)
+            except TypeError:
+                return []
 
         for server_name in attached_servers:
             try:
-                capabilities = await aggregator.get_capabilities(server_name)
+                cap_result = get_capabilities(server_name)
+                capabilities = await cap_result if inspect.isawaitable(cap_result) else cap_result
             except Exception:
                 continue
             if self._resource_capability_enabled(capabilities):
@@ -1600,13 +1513,15 @@ class AgentCompleter(Completer):
         return sorted(names)
 
     async def _list_connected_resource_servers(self) -> list[str]:
-        agent = cast("CompleterMcpAgent | None", self._current_agent_object())
+        agent = self._current_agent_object()
         if agent is None:
             return []
 
         try:
-            aggregator = agent.aggregator
+            aggregator = getattr(agent, "aggregator", None)
         except Exception:
+            return []
+        if aggregator is None:
             return []
 
         names = await self._resource_server_names_from_status_api(aggregator)
@@ -1690,12 +1605,14 @@ class AgentCompleter(Completer):
             executor.shutdown(wait=False, cancel_futures=True)
 
     async def _list_server_resource_uris(self, server_name: str) -> list[str]:
-        agent = cast("CompleterResourceAgent | None", self._current_agent_object())
-        if agent is None:
+        agent = self._current_agent_object()
+        list_resources = getattr(agent, "list_resources", None)
+        if not callable(list_resources):
             return []
 
         try:
-            result = await agent.list_resources(namespace=server_name)
+            raw_result = list_resources(namespace=server_name)
+            result = await raw_result if inspect.isawaitable(raw_result) else raw_result
         except Exception:
             return []
 
@@ -1734,12 +1651,14 @@ class AgentCompleter(Completer):
         return sorted(choices, key=lambda choice: choice[0].lower())
 
     async def _list_server_resource_templates(self, server_name: str) -> list[ResourceTemplate]:
-        agent = cast("CompleterResourceMcpAgent | None", self._current_agent_object())
-        if agent is None:
+        aggregator = getattr(self._current_agent_object(), "aggregator", None)
+        list_templates = getattr(aggregator, "list_resource_templates", None)
+        if not callable(list_templates):
             return []
 
         try:
-            result = await agent.aggregator.list_resource_templates(server_name)
+            raw_result = list_templates(server_name)
+            result = await raw_result if inspect.isawaitable(raw_result) else raw_result
         except Exception:
             return []
 
@@ -1764,25 +1683,26 @@ class AgentCompleter(Completer):
         value: str,
         context_args: dict[str, str] | None = None,
     ) -> list[str]:
-        agent = cast("CompleterResourceMcpAgent | None", self._current_agent_object())
-        if agent is None:
+        aggregator = getattr(self._current_agent_object(), "aggregator", None)
+        complete_argument = getattr(aggregator, "complete_resource_argument", None)
+        if not callable(complete_argument):
             return []
 
         try:
-            completion = cast(
-                "CompleterResourceArgumentCompletion",
-                await agent.aggregator.complete_resource_argument(
-                    server_name=server_name,
-                    template_uri=template_uri,
-                    argument_name=argument_name,
-                    value=value,
-                    context_args=context_args,
-                ),
+            raw_completion = complete_argument(
+                server_name=server_name,
+                template_uri=template_uri,
+                argument_name=argument_name,
+                value=value,
+                context_args=context_args,
             )
-            values = completion.values
+            completion = (
+                await raw_completion if inspect.isawaitable(raw_completion) else raw_completion
+            )
+            values = getattr(completion, "values", None)
         except Exception:
             return []
-        if not isinstance(values, list):
+        if not isinstance(values, Sequence) or isinstance(values, (str, bytes)):
             return []
         return [str(item) for item in values]
 
@@ -2229,9 +2149,7 @@ class AgentCompleter(Completer):
         if self.agent_provider is None or not self.current_agent:
             return None
         agent = lookup_agent(self.agent_provider, self.current_agent)
-        if not isinstance(agent, _EventsCompleterAgent):
-            return None
-        aggregator = agent.aggregator
+        aggregator = getattr(agent, "aggregator", None)
         if not isinstance(aggregator, _EventsCompleterAggregator):
             return None
         return aggregator
