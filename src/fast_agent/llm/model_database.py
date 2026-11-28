@@ -1512,6 +1512,7 @@ class ModelDatabase:
     )
 
     HF_PROVIDER_QWEN38_2_4T = ModelParameters(
+        ptc_enabled=True,
         context_window=1_000_000,
         max_output_tokens=131_072,
         tokenizes=TEXT_ONLY,
