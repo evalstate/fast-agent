@@ -10,7 +10,6 @@ from fast_agent.commands.command_catalog import (
     COMMAND_SPECS,
     SKILLS_ADD_SELECTOR,
     CommandActionSpec,
-    get_command_action_spec,
     get_command_spec,
 )
 from fast_agent.commands.mcp_command_intents import MCP_TOP_LEVEL_ACTION_DESCRIPTIONS
@@ -691,10 +690,7 @@ def _find_action_detail(detail: CommandDetailEntry, action_name: str) -> ActionP
         if _action_payload_matches(action_map, normalized_action):
             return action_map
 
-    action_spec = get_command_action_spec(detail["name"], normalized_action)
-    if action_spec is None:
-        return None
-    return _action_payload_from_catalog(action_spec)
+    return None
 
 
 def _action_payload_matches(action: ActionPayload, normalized_action: str) -> bool:
@@ -858,7 +854,11 @@ def _render_action_list_item(action_map: ActionPayload) -> str | None:
     return f"- {label}{alias_text}"
 
 
-def render_commands_index_markdown(*, command_names: Collection[str] | None = None) -> str:
+def render_commands_index_markdown(
+    *,
+    command_names: Collection[str] | None = None,
+    model_facing: bool = False,
+) -> str:
     """Render markdown for /commands index."""
 
     allowed = _normalized_command_name_filter(command_names)
@@ -871,18 +871,8 @@ def render_commands_index_markdown(*, command_names: Collection[str] | None = No
         lines.append(
             f"- {markdown_code_span(f'/{name}')} — {escape_markdown_text(entry['summary'])}"
         )
-        actions = entry["actions"]
-        if not actions:
-            continue
-
-        action_names: list[str] = []
-        for action in actions:
-            if isinstance(action, str):
-                action_names.append(action)
-                continue
-            action_name = action.get("name")
-            if action_name:
-                action_names.append(action_name)
+        payload = _command_index_payload(entry, model_facing=model_facing)
+        action_names = [action["name"] for action in payload["actions"]]
         if action_names:
             lines.append(f"  - {', '.join(action_names)}")
 
