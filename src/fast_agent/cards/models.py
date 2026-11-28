@@ -13,6 +13,8 @@ from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.core.model_resolution import parse_model_reference_token
 from fast_agent.marketplace import provenance_io as marketplace_provenance_io
 from fast_agent.marketplace import source_models as marketplace_source_models
+from fast_agent.marketplace.provenance_io import normalize_repo_path
+from fast_agent.marketplace.source_models import LOCAL_REVISION as LOCAL_REVISION
 from fast_agent.marketplace.update_status import CommonMarketplaceUpdateStatus
 from fast_agent.utils.action_normalization import normalize_action_token
 from fast_agent.utils.text import strip_str_to_none
@@ -26,7 +28,6 @@ DEFAULT_CARD_REGISTRY_URL = "https://github.com/fast-agent-ai/card-packs/blob/ma
 CARD_PACK_SOURCE_FILENAME = ".card-pack-source.json"
 CARD_PACK_SOURCE_SCHEMA_VERSION = 1
 CARD_PACK_MANIFEST_FILENAME = "card-pack.yaml"
-LOCAL_REVISION = "local"
 
 CardPackSourceOrigin = Literal["remote", "local"]
 CardPackKind = Literal["card", "bundle"]
@@ -278,7 +279,3 @@ def validate_manifest_install_path(value: str) -> str:
     if not normalized:
         raise ValueError(f"Invalid install path: {value}")
     return normalized
-
-
-def normalize_repo_path(path: str) -> str | None:
-    return marketplace_provenance_io.normalize_relative_repo_path(path)

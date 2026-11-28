@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from fast_agent.marketplace import formatting as marketplace_formatting
 from fast_agent.marketplace import provenance_io as marketplace_provenance_io
+from fast_agent.marketplace.formatting import (
+    format_installed_at_display,
+    format_revision_short,
+)
 from fast_agent.skills.marketplace_parsing import normalize_repo_path
 from fast_agent.skills.models import (
     LOCAL_REVISION,
@@ -63,7 +67,7 @@ def write_installed_skill_source(skill_dir: Path, source: InstalledSkillSource) 
 
     marketplace_provenance_io.write_installed_source_file(
         get_skill_source_sidecar_path(skill_dir),
-        cast("Any", source),
+        source,
         extra_payload=extra_payload or None,
     )
 
@@ -88,14 +92,6 @@ def get_skill_provenance(skill_dir: Path) -> SkillProvenance:
         summary=_source_summary(source),
         source=source,
     )
-
-
-def format_revision_short(revision: str | None) -> str:
-    return marketplace_formatting.format_revision_short(revision)
-
-
-def format_installed_at_display(installed_at: str | None) -> str:
-    return marketplace_formatting.format_installed_at_display(installed_at)
 
 
 def format_skill_provenance_details(skill_dir: Path) -> tuple[str, str | None]:
@@ -189,53 +185,44 @@ def _parse_mcp_installed_skill_source_payload(payload: dict[str, Any]) -> Instal
     if source_origin != "mcp":
         raise ValueError("source_origin must be 'mcp'")
 
-    repo_url = payload.get("repo_url")
-    if not isinstance(repo_url, str) or not repo_url.strip():
-        raise ValueError("repo_url is required")
-
-    repo_path = payload.get("repo_path")
-    if not isinstance(repo_path, str) or not repo_path.strip():
-        raise ValueError("repo_path is required")
-
+    repo_url = marketplace_provenance_io.required_installed_source_string(payload, "repo_url")
+    repo_path = marketplace_provenance_io.required_installed_source_string(payload, "repo_path")
     source_url = payload.get("source_url")
     if source_url is not None and not isinstance(source_url, str):
         raise ValueError("source_url must be a string or null")
-
-    installed_revision = payload.get("installed_revision")
-    if not isinstance(installed_revision, str) or not installed_revision.strip():
-        raise ValueError("installed_revision is required")
-
-    installed_at = payload.get("installed_at")
-    if not isinstance(installed_at, str) or not installed_at.strip():
-        raise ValueError("installed_at is required")
+    installed_revision = marketplace_provenance_io.required_installed_source_string(
+        payload, "installed_revision"
+    )
+    installed_at = marketplace_provenance_io.required_installed_source_string(
+        payload, "installed_at"
+    )
 
     content_fingerprint = payload.get("content_fingerprint")
     if not isinstance(content_fingerprint, str) or not content_fingerprint.startswith("sha256:"):
         raise ValueError("content_fingerprint must be a sha256 fingerprint")
 
-    server_name = payload.get("mcp_server_name")
-    if server_name is not None and not isinstance(server_name, str):
-        raise ValueError("mcp_server_name must be a string or null")
-
-    server_version = payload.get("mcp_server_version")
-    if server_version is not None and not isinstance(server_version, str):
-        raise ValueError("mcp_server_version must be a string or null")
+    server_name = marketplace_provenance_io.optional_installed_source_string(
+        payload, "mcp_server_name"
+    )
+    server_version = marketplace_provenance_io.optional_installed_source_string(
+        payload, "mcp_server_version"
+    )
 
     return InstalledSkillSource(
         schema_version=SKILL_SOURCE_SCHEMA_VERSION,
         installed_via="mcp",
         source_origin="mcp",
-        repo_url=repo_url.strip(),
+        repo_url=repo_url,
         repo_ref=None,
-        repo_path=repo_path.strip(),
+        repo_path=repo_path,
         source_url=source_url.strip() if isinstance(source_url, str) else None,
         installed_commit=None,
         installed_path_oid=None,
-        installed_revision=installed_revision.strip(),
-        installed_at=installed_at.strip(),
+        installed_revision=installed_revision,
+        installed_at=installed_at,
         content_fingerprint=content_fingerprint,
-        mcp_server_name=server_name.strip() if isinstance(server_name, str) else None,
-        mcp_server_version=server_version.strip() if isinstance(server_version, str) else None,
+        mcp_server_name=server_name,
+        mcp_server_version=server_version,
         mcp_resources=_parse_mcp_resources(payload.get("mcp_resources")),
     )
 
@@ -312,3 +299,18 @@ def _parse_mcp_resources(value: object) -> tuple[McpSkillResource, ...] | None:
             raise ValueError("mcp_resources size must be a nonnegative integer")
         resources.append(McpSkillResource(uri=uri, digest=digest, size=size))
     return tuple(resources)
+
+
+__all__ = [
+    "build_installed_skill_source",
+    "build_mcp_installed_skill_source",
+    "compute_skill_content_fingerprint",
+    "format_installed_at_display",
+    "format_revision_short",
+    "format_skill_provenance_details",
+    "get_skill_provenance",
+    "get_skill_source_sidecar_path",
+    "parse_installed_skill_source_payload",
+    "read_installed_skill_source",
+    "write_installed_skill_source",
+]

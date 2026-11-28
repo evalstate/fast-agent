@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence  # noqa: TC003 - runtime type hints
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
-from urllib.parse import urlparse
+from typing import Literal
+from urllib.parse import (
+    ParseResult,
+    parse_qsl,
+    urlencode,
+    urlparse,
+    urlsplit,
+    urlunsplit,
+)
 
+from fast_agent.marketplace import source_urls as marketplace_source_urls
 from fast_agent.utils.collections import unique_preserve_order
 from fast_agent.utils.text import strip_casefold, strip_to_none
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-    from urllib.parse import ParseResult
-
 
 _DEFAULT_MARKETPLACE_PATHS = frozenset(
     {".claude-plugin", ".claude-plugin/marketplace.json", "marketplace.json"}
@@ -35,11 +39,31 @@ def _url_host(parsed: "ParseResult") -> str:
     return strip_casefold(parsed.netloc)
 
 
+def _redact_registry_url(url: str) -> str:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return "[REDACTED INVALID URL]"
+    if parsed.scheme not in {"http", "https"}:
+        return url
+    if "@" not in parsed.netloc and not parsed.query and not parsed.fragment:
+        return url
+    netloc = parsed.netloc
+    if "@" in netloc:
+        netloc = f"REDACTED@{netloc.rsplit('@', 1)[1]}"
+    query = urlencode([(key, "[REDACTED]") for key, _value in parse_qsl(parsed.query)])
+    fragment = "[REDACTED]" if parsed.fragment else ""
+    return urlunsplit((parsed.scheme, netloc, parsed.path, query, fragment))
+
+
 def format_marketplace_display_url(url: str) -> str:
     """Normalize a registry URL for concise display in UI lists."""
     normalized = strip_to_none(url)
     if normalized is None:
         return ""
+    normalized = _redact_registry_url(normalized)
+    if normalized == "[REDACTED INVALID URL]":
+        return normalized
 
     parsed = urlparse(normalized)
     host = _url_host(parsed)
@@ -249,3 +273,14 @@ def resolve_registry_urls(
             ),
         )
     ]
+
+
+def resolve_active_registry_url(
+    active_url: str | None,
+    configured_urls: Sequence[str] | None,
+    *,
+    default_url: str,
+) -> str:
+    """Return the normalized active marketplace URL, falling back to configured or default."""
+    url = active_url or (configured_urls[0] if configured_urls else None)
+    return marketplace_source_urls.normalize_marketplace_url(url or default_url)

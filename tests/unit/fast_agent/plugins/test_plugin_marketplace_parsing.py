@@ -191,3 +191,33 @@ def test_parse_plugin_marketplace_treats_local_source_url_as_repo_url() -> None:
     assert plugins[0].repo_url == "/tmp/card-packs"
     assert plugins[0].repo_path == "plugins/finder"
     assert plugins[0].source_url == "/tmp/card-packs"
+
+
+def test_parse_plugin_marketplace_ignores_non_git_url_when_source_path_uses_registry_repo() -> None:
+    plugins = parse_marketplace_plugins(
+        [{"name": "foo", "url": "docs/foo", "source": "plugins/foo"}],
+        source_url="https://github.com/acme/plugins/blob/main/marketplace.json",
+    )
+
+    assert len(plugins) == 1
+    assert plugins[0].repo_url == "https://github.com/acme/plugins"
+    assert plugins[0].repo_ref == "main"
+    assert plugins[0].repo_path == "plugins/foo"
+
+
+def test_parse_plugin_marketplace_prefers_github_tree_source_over_context_repo_and_path() -> None:
+    plugins = parse_marketplace_plugins(
+        [
+            {
+                "name": "two",
+                "path": "packs/one",
+                "source": "https://github.com/acme/other/tree/dev/packs/two",
+            }
+        ],
+        source_url="https://github.com/acme/packs/blob/main/marketplace.json",
+    )
+
+    assert len(plugins) == 1
+    assert plugins[0].repo_url == "https://github.com/acme/other"
+    assert plugins[0].repo_ref == "dev"
+    assert plugins[0].repo_path == "packs/two"

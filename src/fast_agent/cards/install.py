@@ -16,7 +16,6 @@ from ruamel.yaml.comments import CommentedMap
 
 from fast_agent.cards.models import (
     CARD_PACK_MANIFEST_FILENAME,
-    LOCAL_REVISION,
     CardPackInstallResult,
     CardPackManifest,
     CardPackRemovalResult,
@@ -255,82 +254,22 @@ def _copy_pack_from_marketplace_source(
     destination_dir: Path,
     pinned_revision: str | None,
 ) -> marketplace_source_models.SourceCopyResult[CardPackSourceOrigin]:
-    checkout_ref = marketplace_git_sources.pinned_checkout_ref(
-        pinned_revision,
-        local_revision=LOCAL_REVISION,
+    repo_subdir = pack.repo_subdir
+
+    def copy_source_dir(source_dir: Path, target_dir: Path) -> None:
+        validate_pack_source_dir(source_dir, repo_subdir)
+        shutil.copytree(source_dir, target_dir)
+
+    return marketplace_git_sources.copy_marketplace_source(
+        repo_url=pack.repo_url,
+        repo_ref=pack.repo_ref,
+        repo_subdir=repo_subdir,
+        destination_dir=destination_dir,
+        pinned_revision=pinned_revision,
+        label="Card pack",
+        copy_source_dir=copy_source_dir,
+        validate_committed_dir=lambda target_dir: validate_pack_source_dir(target_dir, repo_subdir),
     )
-    local_repo = marketplace_git_sources.resolve_local_repo(pack.repo_url)
-    if local_repo is not None:
-        requested_revision = checkout_ref or pack.repo_ref
-        if requested_revision:
-            commit = marketplace_git_sources.resolve_git_commit(local_repo, requested_revision)
-            if commit is None:
-                raise FileNotFoundError(f"Card pack source ref not found: {requested_revision}")
-            _copy_pack_source_from_git_commit(
-                repo_root=local_repo,
-                commit=commit,
-                repo_path=pack.repo_subdir,
-                destination_dir=destination_dir,
-            )
-        else:
-            source_dir = marketplace_git_sources.resolve_repo_subdir(
-                local_repo,
-                pack.repo_subdir,
-                label="Card pack",
-            )
-            validate_pack_source_dir(source_dir, pack.repo_subdir)
-            shutil.copytree(source_dir, destination_dir)
-            if marketplace_git_sources.is_git_source_dirty(local_repo, source_dir):
-                return marketplace_source_models.SourceCopyResult(
-                    origin="local",
-                    commit=None,
-                    path_oid=None,
-                )
-            commit = marketplace_git_sources.resolve_git_commit(local_repo, "HEAD")
-
-        path_oid = marketplace_git_sources.resolve_git_path_oid_if_commit(
-            local_repo,
-            commit,
-            pack.repo_subdir,
-            resolve_git_path_oid_fn=marketplace_git_sources.resolve_git_path_oid,
-        )
-        return marketplace_source_models.SourceCopyResult(
-            origin="local",
-            commit=commit,
-            path_oid=path_oid,
-        )
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_path = Path(tmp_dir)
-        marketplace_git_sources.clone_sparse_checkout(
-            repo_url=pack.repo_url,
-            repo_ref=pack.repo_ref,
-            repo_subdir=pack.repo_subdir,
-            destination_dir=tmp_path,
-            checkout_ref=checkout_ref,
-        )
-
-        source_dir = marketplace_git_sources.resolve_repo_subdir(
-            tmp_path,
-            pack.repo_subdir,
-            label="Card pack",
-        )
-        validate_pack_source_dir(source_dir, pack.repo_subdir)
-
-        shutil.copytree(source_dir, destination_dir)
-
-        commit = marketplace_git_sources.resolve_git_commit(tmp_path, "HEAD")
-        path_oid = marketplace_git_sources.resolve_git_path_oid_if_commit(
-            tmp_path,
-            commit,
-            pack.repo_subdir,
-            resolve_git_path_oid_fn=marketplace_git_sources.resolve_git_path_oid,
-        )
-        return marketplace_source_models.SourceCopyResult(
-            origin="remote",
-            commit=commit,
-            path_oid=path_oid,
-        )
 
 
 def validate_pack_source_dir(source_dir: Path, repo_path: str) -> None:
@@ -340,23 +279,6 @@ def validate_pack_source_dir(source_dir: Path, repo_path: str) -> None:
         raise FileNotFoundError(
             f"{CARD_PACK_MANIFEST_FILENAME} not found in repository path: {repo_path}"
         )
-
-
-def _copy_pack_source_from_git_commit(
-    *,
-    repo_root: Path,
-    commit: str,
-    repo_path: str,
-    destination_dir: Path,
-) -> None:
-    marketplace_git_sources.copy_git_path_from_commit(
-        repo_root=repo_root,
-        commit=commit,
-        repo_subdir=repo_path,
-        destination_dir=destination_dir,
-        missing_message=f"Card pack source path not found at revision {commit}: {repo_path}",
-    )
-    validate_pack_source_dir(destination_dir, repo_path)
 
 
 def build_install_copy_plan(

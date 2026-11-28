@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence  # noqa: TC003 - runtime type hints
 from pathlib import Path  # noqa: TC003 - runtime type hints
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import ValidationInfo, model_validator
 
 from fast_agent.cards.models import (
     CARD_PACK_MANIFEST_FILENAME,
@@ -24,17 +24,36 @@ from fast_agent.marketplace import fetch as marketplace_fetch
 from fast_agent.marketplace import provenance_io as marketplace_provenance_io
 from fast_agent.marketplace import registry_urls as marketplace_registry_urls
 from fast_agent.marketplace import source_urls as marketplace_source_urls
-from fast_agent.marketplace.models import MarketplaceEntryFieldsModel
+from fast_agent.marketplace.models import MarketplaceEntryFieldsModel, MarketplacePayloadBaseModel
+from fast_agent.marketplace.registry_urls import format_marketplace_display_url
 from fast_agent.marketplace.selection import (
     select_one_by_name_or_index,
     select_updates_by_name_or_index,
 )
 from fast_agent.paths import resolve_home_paths
 
-if TYPE_CHECKING:
-    from pydantic import ValidationInfo
-
 logger = get_logger(__name__)
+_ENTRY_REPO_PATH_KEYS = ("path", "repo_path", "directory", "dir", "location")
+_ENTRY_REPO_REF_KEYS = ("ref", "branch", "tag", "revision", "commit")
+
+
+def extract_marketplace_entries(payload: Any) -> list[dict[str, Any]]:
+    return marketplace_fetch.extract_dict_entries(
+        payload,
+        ("card_packs", "cards", "entries", "items", "marketplace", "plugins"),
+        allow_mapping_values=True,
+    )
+
+
+def card_pack_name_from_repo_path(repo_path: str) -> str:
+    return marketplace_provenance_io.repo_name_for_manifest_path(
+        repo_path,
+        CARD_PACK_MANIFEST_FILENAME,
+    )
+
+
+def candidate_marketplace_urls(url: str) -> list[str]:
+    return marketplace_source_urls.candidate_marketplace_urls(url)
 
 
 class MarketplaceEntryModel(MarketplaceEntryFieldsModel):
@@ -43,159 +62,60 @@ class MarketplaceEntryModel(MarketplaceEntryFieldsModel):
     def _normalize_entry(cls, data: Any, info: ValidationInfo) -> Any:
         if not isinstance(data, dict):
             return data
-
-        context = info.context or {}
-        default_repo_url = context.get("repo_url")
-        default_repo_ref = context.get("repo_ref")
-        default_source_url = context.get("source_url")
-
-        repo_url = marketplace_source_urls.first_nonempty_str(
+        return marketplace_source_urls.normalize_marketplace_entry_fields(
             data,
-            "repo",
-            "repository",
-            "git",
-            "repo_url",
-        )
-        repo_ref = marketplace_source_urls.first_nonempty_str(
-            data,
-            "ref",
-            "branch",
-            "tag",
-            "revision",
-            "commit",
-        )
-        repo_path = marketplace_source_urls.first_nonempty_str(
-            data,
-            "path",
-            "repo_path",
-            "directory",
-            "dir",
-            "location",
-        )
-        explicit_source_url = marketplace_source_urls.explicit_entry_source_url(
-            data,
-            "url",
-            "source_url",
-            default_source_url=default_source_url,
+            info.context,
+            repo_path_keys=_ENTRY_REPO_PATH_KEYS,
+            repo_ref_keys=_ENTRY_REPO_REF_KEYS,
+            prefer_url_ref_without_path=True,
+            preserve_non_git_source_url=True,
+            preserve_repo_path_with_source_url=True,
+            fallback_name=card_pack_name_from_repo_path,
         )
 
-        parsed = marketplace_source_urls.parse_github_url(repo_url) if repo_url else None
-        if parsed and not repo_path:
-            repo_url = parsed.repo_url
-            repo_ref = parsed.repo_ref
-            repo_path = parsed.repo_path
-        elif parsed:
-            repo_url = parsed.repo_url
-            repo_ref = repo_ref or parsed.repo_ref
 
-        source_parsed = (
-            marketplace_source_urls.parse_github_url(explicit_source_url)
-            if explicit_source_url
-            else None
-        )
-        if source_parsed and (not repo_url or not repo_path):
-            repo_url = source_parsed.repo_url
-            repo_ref = source_parsed.repo_ref
-            repo_path = source_parsed.repo_path
-        elif (
-            explicit_source_url
-            and marketplace_source_urls.is_git_source_url(explicit_source_url)
-            and (not repo_url or repo_url == default_repo_url)
-        ):
-            repo_url = explicit_source_url
-        elif explicit_source_url and repo_path and not repo_url:
-            repo_url = explicit_source_url
-
-        name = marketplace_source_urls.first_nonempty_str(data, "name", "id", "slug", "title")
-        description = marketplace_source_urls.first_nonempty_str(data, "description", "summary")
-        kind = marketplace_source_urls.first_nonempty_str(data, "kind", "type")
-        bundle_name = marketplace_source_urls.first_nonempty_str(data, "bundle_name")
-
-        repo_url = repo_url or default_repo_url
-        repo_ref = repo_ref or default_repo_ref
-        source_url = explicit_source_url or default_source_url
-
-        if not name and repo_path:
-            name = card_pack_name_from_repo_path(repo_path)
-
-        return {
-            "name": name,
-            "description": description,
-            "kind": kind,
-            "repo_url": repo_url,
-            "repo_ref": repo_ref,
-            "repo_path": repo_path,
-            "source_url": source_url,
-            "bundle_name": bundle_name,
-        }
-
-
-class MarketplacePayloadModel(BaseModel):
-    entries: list[MarketplaceEntryModel] = Field(default_factory=list)
-
-    model_config = ConfigDict(extra="ignore")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _normalize_payload(cls, data: Any, info: ValidationInfo) -> Any:
-        return marketplace_fetch.normalize_marketplace_payload(
-            data,
-            info,
-            extract_entries=extract_marketplace_entries,
-        )
+class MarketplacePayloadModel(MarketplacePayloadBaseModel[MarketplaceEntryModel]):
+    @staticmethod
+    def extract_entries(payload: Any) -> list[dict[str, Any]]:
+        return extract_marketplace_entries(payload)
 
 
 def get_manager_directory(settings: Settings | None = None, *, cwd: Path | None = None) -> Path:
     resolved = settings or get_settings()
-    home_paths = resolve_home_paths(resolved, cwd=cwd)
-    return home_paths.card_packs
+    return resolve_home_paths(resolved, cwd=cwd).card_packs
 
 
 def get_marketplace_url(settings: Settings | None = None) -> str:
-    resolved_settings = settings or get_settings()
-    cards_settings = resolved_settings.cards
-    url = cards_settings.marketplace_url
-    if not url and cards_settings.marketplace_urls:
-        url = cards_settings.marketplace_urls[0]
-    return marketplace_source_urls.normalize_marketplace_url(url or DEFAULT_CARD_REGISTRY_URL)
-
-
-def resolve_card_registries(settings: Settings | None = None) -> list[str]:
-    resolved_settings = settings or get_settings()
-    return marketplace_registry_urls.resolve_registry_urls(
-        resolved_settings.cards.marketplace_urls,
-        default_urls=DEFAULT_CARD_REGISTRIES,
-        active_url=resolved_settings.cards.marketplace_url,
+    cards_settings = (settings or get_settings()).cards
+    return marketplace_registry_urls.resolve_active_registry_url(
+        cards_settings.marketplace_url,
+        cards_settings.marketplace_urls,
+        default_url=DEFAULT_CARD_REGISTRY_URL,
     )
 
 
-def format_marketplace_display_url(url: str) -> str:
-    return marketplace_registry_urls.format_marketplace_display_url(url)
-
-
-def candidate_marketplace_urls(url: str) -> list[str]:
-    return marketplace_source_urls.candidate_marketplace_urls(url)
+def resolve_card_registries(settings: Settings | None = None) -> list[str]:
+    cards_settings = (settings or get_settings()).cards
+    return marketplace_registry_urls.resolve_registry_urls(
+        cards_settings.marketplace_urls,
+        default_urls=DEFAULT_CARD_REGISTRIES,
+        active_url=cards_settings.marketplace_url,
+    )
 
 
 def select_card_pack_by_name_or_index(
     entries: Iterable[MarketplaceCardPack], selector: str
 ) -> MarketplaceCardPack | None:
-    def names(entry: MarketplaceCardPack) -> list[str]:
-        return [entry.name]
-
-    return select_one_by_name_or_index(entries, selector, names=names)
+    return select_one_by_name_or_index(entries, selector, names=lambda entry: (entry.name,))
 
 
 def select_installed_card_pack_by_name_or_index(
     entries: Iterable[LocalCardPack], selector: str
 ) -> LocalCardPack | None:
-    def names(entry: LocalCardPack) -> list[str]:
-        return [entry.name, entry.pack_dir.name]
-
     return select_one_by_name_or_index(
         entries,
         selector,
-        names=names,
+        names=lambda entry: (entry.name, entry.pack_dir.name),
     )
 
 
@@ -213,7 +133,7 @@ def select_card_pack_updates(
 async def fetch_marketplace_card_packs_with_source(
     url: str,
     *,
-    candidate_urls: Callable[[str], Sequence[str]] = candidate_marketplace_urls,
+    candidate_urls: Callable[[str], Sequence[str]] | None = None,
     parse_payload: Callable[[Any, str | None], list[MarketplaceCardPack]] | None = None,
 ) -> tuple[list[MarketplaceCardPack], str]:
     payload_parser = parse_payload or (
@@ -221,10 +141,8 @@ async def fetch_marketplace_card_packs_with_source(
     )
     return await marketplace_fetch.fetch_marketplace_entries_with_source(
         url,
-        candidate_urls=candidate_urls,
-        normalize_url=marketplace_source_urls.normalize_marketplace_url,
-        load_local_payload=marketplace_fetch.load_local_marketplace_payload,
         parse_payload=payload_parser,
+        candidate_urls=candidate_urls or candidate_marketplace_urls,
     )
 
 
@@ -234,24 +152,14 @@ def parse_marketplace_payload(
     source_url: str | None = None,
     entry_converter: Callable[[MarketplaceEntryModel], MarketplaceCardPack | None] | None = None,
 ) -> list[MarketplaceCardPack]:
-    source_context = marketplace_fetch.marketplace_source_context(source_url)
-
-    try:
-        model = MarketplacePayloadModel.model_validate(
-            payload,
-            context=source_context.as_validation_context(),
-        )
-    except ValidationError as exc:
-        logger.warning("Failed to parse card marketplace payload", data={"error": str(exc)})
-        return []
-
-    converter = entry_converter or card_pack_from_entry_model
-    entries: list[MarketplaceCardPack] = []
-    for entry in model.entries:
-        parsed_entry = converter(entry)
-        if parsed_entry is not None:
-            entries.append(parsed_entry)
-    return entries
+    return marketplace_fetch.parse_marketplace_entries(
+        payload,
+        payload_model=MarketplacePayloadModel,
+        source_url=source_url,
+        convert_entry=entry_converter or card_pack_from_entry_model,
+        warning_logger=logger,
+        warning_message="Failed to parse card marketplace payload",
+    )
 
 
 def card_pack_from_entry_model(model: MarketplaceEntryModel) -> MarketplaceCardPack | None:
@@ -262,12 +170,10 @@ def card_pack_from_entry_model(model: MarketplaceEntryModel) -> MarketplaceCardP
     if not repo_path:
         return None
 
-    kind = normalize_card_pack_kind(model.kind) or "card"
-
     return MarketplaceCardPack(
         name=model.name or card_pack_name_from_repo_path(repo_path),
         description=model.description,
-        kind=kind,
+        kind=normalize_card_pack_kind(model.kind) or "card",
         repo_url=model.repo_url,
         repo_ref=model.repo_ref,
         repo_path=repo_path,
@@ -276,16 +182,20 @@ def card_pack_from_entry_model(model: MarketplaceEntryModel) -> MarketplaceCardP
     )
 
 
-def card_pack_name_from_repo_path(repo_path: str) -> str:
-    return marketplace_provenance_io.repo_name_for_manifest_path(
-        repo_path,
-        CARD_PACK_MANIFEST_FILENAME,
-    )
-
-
-def extract_marketplace_entries(payload: Any) -> list[dict[str, Any]]:
-    return marketplace_fetch.extract_dict_entries(
-        payload,
-        ("card_packs", "cards", "entries", "items", "marketplace", "plugins"),
-        allow_mapping_values=True,
-    )
+__all__ = [
+    "MarketplaceEntryModel",
+    "MarketplacePayloadModel",
+    "candidate_marketplace_urls",
+    "card_pack_from_entry_model",
+    "card_pack_name_from_repo_path",
+    "extract_marketplace_entries",
+    "fetch_marketplace_card_packs_with_source",
+    "format_marketplace_display_url",
+    "get_manager_directory",
+    "get_marketplace_url",
+    "parse_marketplace_payload",
+    "resolve_card_registries",
+    "select_card_pack_by_name_or_index",
+    "select_card_pack_updates",
+    "select_installed_card_pack_by_name_or_index",
+]

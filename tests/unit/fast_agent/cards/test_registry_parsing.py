@@ -277,3 +277,59 @@ def test_select_card_pack_by_name_or_index() -> None:
     assert manager.select_card_pack_by_name_or_index(entries, "1") == entries[0]
     assert manager.select_card_pack_by_name_or_index(entries, "beta") == entries[1]
     assert manager.select_card_pack_by_name_or_index(entries, "missing") is None
+
+
+def test_parse_marketplace_payload_preserves_explicit_repo_path_and_url_ref_precedence() -> None:
+    registry_url = "https://github.com/acme/packs/blob/main/marketplace.json"
+    packs = manager._parse_marketplace_payload(
+        {
+            "card_packs": [
+                {
+                    "name": "non-git-doc-url",
+                    "repo": "https://github.com/acme/packs",
+                    "path": "packs/foo",
+                    "source_url": "docs/foo",
+                },
+                {
+                    "name": "tree-source-url",
+                    "repo": "https://github.com/acme/packs",
+                    "path": "packs/bar",
+                    "source_url": "https://github.com/acme/packs/tree/dev/other",
+                },
+                {
+                    "name": "url-ref-wins",
+                    "repo": "https://github.com/acme/packs/tree/urlref/packs/baz",
+                    "ref": "explicitref",
+                },
+            ]
+        },
+        source_url=registry_url,
+    )
+
+    assert [(p.name, p.repo_url, p.repo_ref, p.repo_path) for p in packs] == [
+        ("non-git-doc-url", "https://github.com/acme/packs", "main", "packs/foo"),
+        ("tree-source-url", "https://github.com/acme/packs", "main", "packs/bar"),
+        ("url-ref-wins", "https://github.com/acme/packs", "urlref", "packs/baz"),
+    ]
+
+
+def test_parse_marketplace_payload_preserves_branch_and_repo_tree_ref_over_registry_ref() -> None:
+    registry_url = "https://github.com/acme/packs/blob/main/marketplace.json"
+    packs = manager._parse_marketplace_payload(
+        {
+            "card_packs": [
+                {"name": "explicit-branch", "path": "packs/one", "branch": "stable"},
+                {
+                    "name": "repo-tree-with-path",
+                    "repo": "https://github.com/acme/packs/tree/dev/packs/one",
+                    "path": "packs/override",
+                },
+            ]
+        },
+        source_url=registry_url,
+    )
+
+    assert [(p.name, p.repo_ref, p.repo_path) for p in packs] == [
+        ("explicit-branch", "stable", "packs/one"),
+        ("repo-tree-with-path", "dev", "packs/override"),
+    ]

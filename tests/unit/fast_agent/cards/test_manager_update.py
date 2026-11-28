@@ -391,3 +391,30 @@ def test_publish_remote_clone_failure_can_retain_temp_checkout(tmp_path) -> None
     assert publish_result.retained_temp_dir is not None
     assert publish_result.retained_temp_dir.exists()
     assert publish_result.retained_temp_dir.parent == temp_root
+
+
+def test_card_pack_pinned_local_ref_ignores_dirty_worktree_during_update_check(tmp_path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _write_pack(repo, body="v1")
+    commit = _commit_all(repo, "initial")
+    branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+
+    pinned_home = resolve_home_paths(override=tmp_path / ".fast-agent-pinned", cwd=tmp_path)
+    pinned_pack = replace(_pack(repo), repo_ref=branch)
+    manager._install_marketplace_card_pack_sync(pinned_pack, pinned_home, False, False, None)
+
+    unpinned_home = resolve_home_paths(override=tmp_path / ".fast-agent-unpinned", cwd=tmp_path)
+    manager._install_marketplace_card_pack_sync(_pack(repo), unpinned_home, False, False, None)
+
+    (repo / "packs" / "alpha" / "card-pack.yaml").unlink()
+
+    pinned_updates = manager.check_card_pack_updates(home_paths=pinned_home)
+    assert len(pinned_updates) == 1
+    assert pinned_updates[0].status == "up_to_date"
+    assert pinned_updates[0].current_revision == commit
+    assert pinned_updates[0].available_revision == commit
+
+    unpinned_updates = manager.check_card_pack_updates(home_paths=unpinned_home)
+    assert len(unpinned_updates) == 1
+    assert unpinned_updates[0].status == "source_path_missing"

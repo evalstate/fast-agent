@@ -23,8 +23,11 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.marketplace import formatting as marketplace_formatting
 from fast_agent.marketplace import git_sources as marketplace_git_sources
 from fast_agent.marketplace import provenance_io as marketplace_provenance_io
+from fast_agent.marketplace.formatting import (
+    format_installed_at_display,
+    format_revision_short,
+)
 from fast_agent.paths import HomePaths  # noqa: TC001 - runtime type hints
-from fast_agent.utils.text import strip_str_to_none
 
 logger = get_logger(__name__)
 
@@ -86,9 +89,7 @@ def parse_installed_card_pack_source(payload: dict[str, Any]) -> InstalledCardPa
         normalize_repo_path=normalize_repo_path,
     )
 
-    name_value = strip_str_to_none(payload.get("name"))
-    if name_value is None:
-        raise ValueError("name is required")
+    name_value = marketplace_provenance_io.required_installed_source_string(payload, "name")
 
     kind_raw = payload.get("kind")
     kind = normalize_card_pack_kind(kind_raw)
@@ -206,9 +207,15 @@ def collect_installed_file_owners(destination_root: Path) -> dict[str, set[str]]
     return owners
 
 
-def format_revision_short(revision: str | None) -> str:
-    return marketplace_formatting.format_revision_short(revision)
-
-
-def format_installed_at_display(installed_at: str | None) -> str:
-    return marketplace_formatting.format_installed_at_display(installed_at)
+__all__ = [
+    "build_installed_card_pack_source",
+    "collect_installed_file_owners",
+    "compute_card_pack_content_fingerprint",
+    "format_installed_at_display",
+    "format_revision_short",
+    "get_card_pack_source_sidecar_path",
+    "parse_installed_card_pack_source",
+    "read_installed_card_pack_source",
+    "refresh_published_sidecar",
+    "write_installed_card_pack_source",
+]
