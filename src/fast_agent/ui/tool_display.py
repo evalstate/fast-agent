@@ -37,6 +37,7 @@ from fast_agent.ui.apply_patch_preview import (
 from fast_agent.ui.edit_file_preview import build_edit_file_preview, format_edit_file_preview
 from fast_agent.ui.message_primitives import MESSAGE_CONFIGS, MessageType
 from fast_agent.ui.message_styles import build_code_rule, format_code_tool_pill_label
+from fast_agent.ui.ptc_tool_display import PtcToolDisplay, compact_ptc_width, print_compact_ptc_rows
 from fast_agent.ui.shell_output_truncation import (
     format_shell_output_line_count,
     truncate_shell_output_lines,
@@ -48,6 +49,7 @@ from fast_agent.ui.syntax_highlighting import (
     syntax_language_for_path,
 )
 from fast_agent.ui.tool_call_ids import format_tool_call_id
+from fast_agent.ui.tool_result_preview import preview_tool_result, single_line_label
 from fast_agent.utils.count_display import format_count
 from fast_agent.utils.numeric import positive_int_or_none
 from fast_agent.utils.path_display import fit_path_for_display
@@ -68,6 +70,7 @@ if TYPE_CHECKING:
     from rich.console import RenderableType
 
     from fast_agent.mcp.app_integrations import AppServerConfig
+    from fast_agent.ptc.search import ToolSearchResult
     from fast_agent.ui.console_display import ConsoleDisplay
 
 
@@ -812,6 +815,111 @@ class ToolDisplay:
                 show_hook_indicator=request.show_hook_indicator,
             )
 
+    def ptc_tool_display(self, name: str | None) -> PtcToolDisplay | None:
+        settings = self._display.tool_display_settings
+        if (
+            not self._display.show_tools_enabled
+            or self._display.tool_display_layout != "compact"
+            or "all" in (settings.arguments, settings.results)
+        ):
+            return None
+        return PtcToolDisplay(
+            settings,
+            lambda pending, error: self._compact_event_prefix(
+                message_type=MessageType.TOOL_CALL if pending else MessageType.TOOL_RESULT,
+                name=name,
+                is_error=error,
+            ),
+            self._is_sensitive_tool_argument_key,
+            self._display._format_elapsed,
+        )
+
+    def show_tool_search(
+        self,
+        arguments: dict[str, Any],
+        result: "ToolSearchResult",
+        *,
+        name: str | None,
+        tool_call_id: str | None,
+    ) -> None:
+        if not self._display.show_tools_enabled:
+            return
+
+        settings = self._display.tool_display_settings
+        if settings.layout == "full" or "all" in (settings.arguments, settings.results):
+            from mcp_types import CallToolResult, TextContent
+
+            from fast_agent.ptc.search import SEARCH_FUNCTION_NAME
+
+            self.show_tool_call(
+                SEARCH_FUNCTION_NAME,
+                arguments,
+                name=name,
+                tool_call_id=tool_call_id,
+                source_label="PTC",
+            )
+            self.show_tool_result(
+                CallToolResult(content=[TextContent(type="text", text=result.text)]),
+                name=name,
+                tool_name=SEARCH_FUNCTION_NAME,
+                tool_call_id=tool_call_id,
+                source_label="PTC",
+            )
+            return
+
+        width = compact_ptc_width()
+        header = self._compact_event_line(
+            message_type=MessageType.TOOL_RESULT, name=name, identity="tool search", annotations=[]
+        )
+        if settings.arguments != "none":
+            query = strip_str_to_none(arguments.get("query"))
+            server = strip_str_to_none(arguments.get("server"))
+            query_label = Text(f"“{single_line_label(query)}”", "yellow") if query else Text()
+            scope_label = Text(f"@{single_line_label(server)}", "dim") if server else Text()
+            if query_label and scope_label:
+                scope_label.truncate(width // 3, overflow="ellipsis")
+                query_label.truncate(
+                    max(0, width - header.cell_len - scope_label.cell_len - 4),
+                    overflow="ellipsis",
+                )
+            detail = Text("  ").join(label for label in (query_label, scope_label) if label)
+            header.append("  ")
+            header.append_text(detail or Text("browse sources", "dim"))
+
+        outcomes: list[Text] = []
+        if settings.results != "none":
+            repeated = f" · {result.already_shown} already shown" if result.already_shown else ""
+            summary = Text(result.status + repeated, "dim")
+            sources = result.sources
+            if not sources:
+                if result.top_match:
+                    summary.append(f" → {result.top_match}", "cyan")
+                outcomes.append(summary)
+            else:
+                show_total = len(sources) > 1 or sources[0].status != result.status
+                if show_total:
+                    outcomes.append(summary)
+                for source in sources[:4]:
+                    top_match = source.top_match.removeprefix(f"{source.source}__")
+                    row = Text.assemble(
+                        single_line_label(source.source),
+                        (f" · {source.status}", "dim"),
+                        (f" → {top_match}", "cyan"),
+                    )
+                    if not show_total:
+                        row.append(repeated, "dim")
+                    outcomes.append(row)
+                if len(sources) > 4:
+                    outcomes.append(Text(format_count(len(sources) - 4, "more source"), "dim"))
+
+        rows = [header]
+        for index, outcome in enumerate(outcomes):
+            branch = "╰─" if index == len(outcomes) - 1 else "├─"
+            rows.append(Text.assemble((f"   {branch} ", "dim magenta"), outcome))
+        for row in rows:
+            row.truncate(width, overflow="ellipsis")
+        print_compact_ptc_rows(*rows)
+
     def _compact_result_body_visible(
         self,
         *,
@@ -872,7 +980,17 @@ class ToolDisplay:
                 console.console.print(post_content, markup=self._markup)
             return
 
-        annotations = [status, *(bottom_metadata or [])]
+        preview = (
+            preview_tool_result(result)
+            if result_policy == "auto"
+            and not show_structured_content
+            and not is_app_integration_tool
+            and post_content is None
+            and self._is_generic_tool(tool_name)
+            and normalize_tool_name(tool_name) != "exec_sandbox"
+            else None
+        )
+        annotations = [preview.status if preview else status, *(bottom_metadata or [])]
         if short_id := format_tool_call_id(tool_call_id):
             annotations.append(f"id: {short_id}")
         if tool_name and normalize_tool_name(tool_name) == "exec_sandbox":
@@ -902,6 +1020,8 @@ class ToolDisplay:
         console.console.print(line, markup=self._markup)
 
         show_body = self._compact_result_body_visible(result=result, tool_name=tool_name)
+        if preview is not None and (body := preview.body(console.console.size.width)) is not None:
+            console.console.print(body)
         if show_body:
             self._display._display_content(
                 display_content,

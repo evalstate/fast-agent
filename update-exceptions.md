@@ -50,6 +50,19 @@ When upgrading any dependency listed below:
 
 ---
 
+## `rich`
+
+- **Live transcript writes (`src/fast_agent/ui/progress/display.py`)**
+  - `print_transcript()` holds `Live._lock` across `Console.print()`. The Live
+    render hook otherwise releases its lock after capturing the cursor reset,
+    before render/write, so a concurrent refresh can change the active frame height.
+  - Check on upgrade: verify the lock is still reentrant and shared by refresh,
+    or migrate to a public atomic print operation.
+  - Tests: `tests/unit/fast_agent/ui/test_rich_progress.py` and
+    `tests/unit/fast_agent/ui/test_ptc_tool_display.py`.
+
+---
+
 ## `textual-image`
 
 - **Private `_terminal` probe & cell-size helpers (`src/fast_agent/ui/terminal_images/probe.py`, `renderer.py`, `sixel.py`, `halfcell.py`, `src/fast_agent/cli/checks/terminal.py`)**

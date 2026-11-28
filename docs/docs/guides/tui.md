@@ -39,6 +39,37 @@ of the stdin interpreter. This includes direct interpreters such as
 TypeScript executed with `pnpm exec tsx -` (including `pnpm -C <dir> exec`).
 Highlighting is applied while the heredoc is still streaming.
 
+## Compact tool activity
+
+In the compact transcript, sandbox `search_tools()` shows the query first,
+with results indented below. Each shown source gets a row with its match
+count and top tool. Recognized JSON tool results can show a short preview,
+such as a returned item count and up to two names. Other results keep the
+ordinary summary. These previews only affect
+scrollback, not the tool data the model receives.
+
+Individual generic programmatic calls show the tool, timing and known result
+count on the header. Arguments use an amber `in:` row, result previews a cyan
+`out:` row, and error details a red `err:` row. Compact PTC activity uses at most
+96 columns; width clips a row without moving details into another row.
+Successful serial reads of the same resolved tool in one cell can use a short
+`in: Δ` row for changed arguments. The comparison is with the previous
+successful, non-overlapping call to that tool, even if other tools ran between
+them. `cursor changed` means the input value differs but still displays as
+`<set>`; it does not say where the cursor came from, whether it advanced, or
+whether more results are available. Failed and cancelled calls keep their own
+argument summary. An overlapping burst can show identical arguments once if
+the tool declares itself read-only. A call that hasn't
+finished after about 600 ms gets a `running…` line first; a slow batch shows
+how many calls are still running. The completion is printed separately rather
+than rewriting scrollback. In the live progress panel, concurrent MCP calls
+from the same sandbox cell share one row. Shell, file edit, and other built-in
+previews are unchanged.
+
+Set `logger.tool_display.arguments` or `logger.tool_display.results` to `all`
+to opt into detailed arguments or results, or use `logger.tool_display.layout:
+full` for the full tool cards.
+
 ## Terminal program status (OSC 7501)
 
 Interactive fast-agent sessions emit the

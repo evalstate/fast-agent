@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
@@ -316,6 +317,30 @@ def _is_excluded(function: PtcFunction, excluded: frozenset[str]) -> bool:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ToolSearchSourceResult:
+    source: str
+    returned: int
+    total: int
+    top_match: str
+
+    @property
+    def status(self) -> str:
+        total = _count(self.total, "match", "matches")
+        return total if self.returned == self.total else f"{self.returned} of {total}"
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSearchResult:
+    """Model-facing search text and the equivalent compact display information."""
+
+    text: str
+    status: str
+    top_match: str | None = None
+    already_shown: int = 0
+    sources: tuple[ToolSearchSourceResult, ...] = ()
+
+
 def search_tools(
     catalog: PtcCatalog,
     *,
@@ -327,7 +352,31 @@ def search_tools(
     byte_limit: int | None = None,
     cell_state: CellSearchState | None = None,
 ) -> str:
-    """Run a ``search_tools`` call from sandbox code against ``catalog``.
+    """Return the callable definitions as text."""
+    return run_tool_search(
+        catalog,
+        query=query,
+        server=server,
+        limit=limit,
+        exclude=exclude,
+        offset=offset,
+        byte_limit=byte_limit,
+        cell_state=cell_state,
+    ).text
+
+
+def run_tool_search(
+    catalog: PtcCatalog,
+    *,
+    query: str | None = None,
+    server: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+    exclude: list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
+    offset: int = 0,
+    byte_limit: int | None = None,
+    cell_state: CellSearchState | None = None,
+) -> ToolSearchResult:
+    """Search the catalog, returning model-facing text and display information.
 
     ``byte_limit`` is how much of an ``exec_sandbox`` result the model sees; the text returned
     fits inside it with room for the result's framing. When ``cell_state`` is provided, sibling
@@ -377,12 +426,18 @@ def search_tools(
         remaining_cell=remaining_cell if cell_budget_active else None,
         newly_shown_full=newly_shown_full,
     )
-    page = _result_page(result, offset, budget)
+    page = _result_page(result.text, offset, budget)
     if cell_state is not None:
         if offset == 0:
             cell_state.seen_full.update(newly_shown_full)
         cell_state.bytes_used += _size(page)
-    return page
+    if offset:
+        return ToolSearchResult(
+            page, f"result page · offset {offset}" if page else "no more results"
+        )
+    if page != result.text:
+        return ToolSearchResult(page, "partial results")
+    return result
 
 
 def _result_page(result: str, offset: int, budget: int) -> str:
@@ -411,16 +466,19 @@ def _search_result(
     seen_full: set[str] | None = None,
     remaining_cell: int | None = None,
     newly_shown_full: list[str] | None = None,
-) -> str:
+) -> ToolSearchResult:
     source = None
     if server is not None and server.strip():
         source = _resolve_source(catalog, server)
         if source is None:
-            return _unknown_source(catalog, server)
+            return ToolSearchResult(_unknown_source(catalog, server), "unknown server")
         entry = catalog.roster.find(source)
         if entry is not None and entry.functions == 0:
             note = f" ({entry.note})" if entry.note else ""
-            return f"# search_tools: source `{source}` has no searchable functions{note}."
+            return ToolSearchResult(
+                f"# search_tools: source `{source}` has no searchable functions{note}.",
+                "no searchable functions",
+            )
     if query is None or not query.strip():
         if source is None:
             return _list_sources(catalog)
@@ -457,11 +515,16 @@ def _search_result(
     )
     if not matches:
         if retired is not None:
-            return f"# search_tools: {unavailable_tool_message(retired)}"
+            return ToolSearchResult(
+                f"# search_tools: {unavailable_tool_message(retired)}", "tool unavailable"
+            )
         base = _no_matches(
             catalog, query, source, excluded_hits=len(all_matches) if excluded else 0
         )
-        return f"{other_hint}\n{base}" if other_hint else base
+        return ToolSearchResult(
+            f"{other_hint}\n{base}" if other_hint else base,
+            "no remaining matches" if excluded and all_matches else "no matches",
+        )
     notes = [
         *([f"# Note: {unavailable_tool_message(retired)}"] if retired is not None else []),
         *([other_hint] if other_hint is not None else []),
@@ -568,18 +631,19 @@ def _source_lines(catalog: PtcCatalog) -> str:
     return "\n".join(lines)
 
 
-def _list_sources(catalog: PtcCatalog) -> str:
-    total = sum(entry.functions for entry in catalog.roster.entries)
-    return (
-        f"# search_tools: {_count(total, 'searchable function')}\n"
+def _list_sources(catalog: PtcCatalog) -> ToolSearchResult:
+    total = _count(sum(entry.functions for entry in catalog.roster.entries), "searchable function")
+    return ToolSearchResult(
+        f"# search_tools: {total}\n"
         + _source_lines(catalog)
-        + '\nSearch with `await search_tools(query="operation object")` (omit `server` unless the target source is certain).'
+        + '\nSearch with `await search_tools(query="operation object")` (omit `server` unless the target source is certain).',
+        total,
     )
 
 
 def _list_source(
     functions: list[PtcFunction], source: str, budget: int, *, excluded: bool = False
-) -> str:
+) -> ToolSearchResult:
     suffix = " (after `exclude`)" if excluded else ""
     header = f"# search_tools: {_count(len(functions), 'function')} in `{source}`{suffix}"
     footer = "# Search by exact name for a function's full definition."
@@ -597,7 +661,7 @@ def _list_source(
     if skipped:
         lines.append(more.format(skipped))
     lines.append(footer)
-    return "\n".join(lines)
+    return ToolSearchResult("\n".join(lines), _count(len(functions), "function"))
 
 
 def _signature_line(function: PtcFunction, room: int) -> str | None:
@@ -636,7 +700,7 @@ def _render_matches(
     seen_full: set[str] | None = None,
     remaining_cell: int | None = None,
     newly_shown_full: list[str] | None = None,
-) -> str:
+) -> ToolSearchResult:
     """Render full stubs, then compact signatures, within ``budget``; never part of a stub."""
     shown = matches[:limit]
     already_shown = (
@@ -685,6 +749,7 @@ def _render_matches(
     compact: list[str] = []
     compacting = remaining_cell is not None and remaining_cell <= 0
     demoted_by_cell_budget = compacting
+    available_names = set(already_shown)
     skipped = 0
     for index, match in enumerate(to_render):
         document = match.document
@@ -705,9 +770,11 @@ def _render_matches(
                 skipped += 1
             else:
                 compact.append(line)
+                available_names.add(document.function.python_name)
                 room -= _size(line) + 1
             continue
         lines.append(block)
+        available_names.add(document.function.python_name)
         if newly_shown_full is not None:
             newly_shown_full.append(document.function.python_name)
         block_size = _size(block) + 1
@@ -721,8 +788,29 @@ def _render_matches(
     omitted = len(matches) - len(shown) + skipped
     if omitted:
         lines.append(_omitted_line(omitted, raise_limit=not skipped and limit < MAX_LIMIT))
-    lines[header_line] = f"# search_tools: showing {len(matches) - omitted} of {total}{scope}"
-    return "\n".join(lines)
+    returned = len(matches) - omitted
+    lines[header_line] = f"# search_tools: showing {returned} of {total}{scope}"
+    totals = Counter(match.document.source for match in matches)
+    first_by_source: dict[str, str] = {}
+    returned_by_source: Counter[str] = Counter()
+    for match in shown:
+        document = match.document
+        name = document.function.python_name
+        if name in available_names:
+            first_by_source.setdefault(document.source, name)
+            returned_by_source[document.source] += 1
+    sources = tuple(
+        ToolSearchSourceResult(source, returned_by_source[source], totals[source], top_match)
+        for source, top_match in first_by_source.items()
+    )
+    status = f"{returned} of {total}" if omitted else total
+    return ToolSearchResult(
+        "\n".join(lines),
+        status,
+        sources[0].top_match if sources else None,
+        len(already_shown),
+        sources,
+    )
 
 
 def _top_block(document: SearchDocument, block: str, room: int) -> str:

@@ -17,6 +17,8 @@ from fast_agent.ptc.search import (
     _CELL_SEARCH_BYTE_BUDGET,
     SEARCH_FUNCTION_NAME,
     CellSearchState,
+    ToolSearchResult,
+    run_tool_search,
     search_tools,
     stem,
     tokenize,
@@ -254,13 +256,13 @@ async def test_deferred_functions_are_callable_and_type_checked() -> None:
 async def test_search_tools_runs_in_sandbox_and_is_recorded() -> None:
     runtime = _runtime()
     runtime.model_tools([*GITHUB, *HF])
-    seen: list[tuple[str, dict[str, Any]]] = []
+    seen: list[tuple[str, dict[str, Any], ToolSearchResult]] = []
     try:
         result = await runtime.execute(
             {"code": 'print(await search_tools(query="repository issues", limit=2))'},
             _ok,
             parent_call_id="call-1",
-            on_search=lambda call_id, arguments, text: seen.append((call_id, arguments)),
+            on_search=lambda call_id, arguments, search: seen.append((call_id, arguments, search)),
         )
     finally:
         await runtime.close()
@@ -273,7 +275,43 @@ async def test_search_tools_runs_in_sandbox_and_is_recorded() -> None:
         ("search_tools", "search_tools", "completed", False)
     ]
     assert calls[0]["arguments"] == {"query": "repository issues", "limit": 2}
-    assert seen == [(calls[0]["id"], {"query": "repository issues", "limit": 2})]
+    ((call_id, arguments, search),) = seen
+    assert call_id == calls[0]["id"]
+    assert arguments == calls[0]["arguments"]
+    assert search.text.strip() in text
+    assert search.top_match == "github__list_issues"
+    assert search.status.startswith("2 of ")
+
+
+def test_search_summary_distinguishes_repeated_and_empty_searches() -> None:
+    runtime = _runtime()
+    runtime.model_tools([*GITHUB, *HF])
+    state = CellSearchState()
+    query = "github__list_issues"
+    first = run_tool_search(runtime.catalog, query=query, limit=1, cell_state=state)
+    again = run_tool_search(runtime.catalog, query=query, limit=1, cell_state=state)
+    assert first.top_match == again.top_match == query
+    assert first.already_shown == 0
+    assert again.already_shown == 1
+    assert f"Already shown in this run: {query}" in again.text
+    assert run_tool_search(runtime.catalog, query="squidward").status == "no matches"
+    assert run_tool_search(runtime.catalog, server="unconnected").status == "unknown server"
+
+
+def test_search_breakdown_only_counts_matches_available_to_the_model() -> None:
+    runtime = _runtime()
+    runtime.model_tools(
+        [*GITHUB, *HF, _tool("hf__list_repositories", "List repositories on the Hub.")]
+    )
+    result = run_tool_search(runtime.catalog, query="repository", limit=20)
+    assert {source.source for source in result.sources} == {"github", "hf"}
+    for source in result.sources:
+        assert 0 < source.returned <= source.total
+        assert f"async def {source.top_match}(" in result.text
+    first = run_tool_search(runtime.catalog, query="repository", limit=1)
+    (source,) = first.sources
+    assert source.returned == 1
+    assert source.top_match == first.top_match
 
 
 @pytest.mark.asyncio
@@ -789,3 +827,42 @@ def test_server_scoping_hints_when_other_source_has_stronger_match() -> None:
     strong_scoped = search_tools(catalog, query="list pull requests", server="github")
     assert "other sources" not in strong_scoped
     assert _result_names(strong_scoped)[0] == "github__list_pull_requests"
+
+
+@pytest.mark.asyncio
+async def test_generic_ptc_call_uses_labeled_renderer_and_keeps_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rich.console import Console
+
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.mcp_agent import McpAgent
+    from fast_agent.context import Context
+    from fast_agent.tools.function_tool_loader import build_default_function_tool
+    from fast_agent.ui import console
+
+    def lookup(repo: str) -> str:
+        return f"looked up {repo}"
+
+    terminal = Console(width=120)
+    monkeypatch.setattr(console, "console", terminal)
+    agent = McpAgent(
+        AgentConfig(name="ptc", servers=[], model="passthrough"),
+        context=Context(config=Settings(), ptc_enabled=True),
+        tools=[build_default_function_tool(lookup)],
+    )
+    try:
+        await agent.list_tools()
+        with terminal.capture() as capture:
+            result = await agent.call_tool(
+                "exec_sandbox", {"code": "await lookup(repo='owner/widget')"}, "call_example"
+            )
+    finally:
+        await agent.shutdown()
+
+    assert not result.is_error, _text(result)
+    assert "looked up owner/widget" in _text(result)
+    lines = capture.get().splitlines()
+    index = next(i for i, row in enumerate(lines) if "lookup" in row)
+    assert "✓" in lines[index]
+    assert lines[index + 1] == "   in:  repo=owner/widget"

@@ -7,6 +7,7 @@ from mcp_types import (
     CallToolResult,
     TextContent,
 )
+from rich.cells import cell_len
 from rich.console import Console, Group
 from rich.syntax import Syntax
 from typer._click.utils import strip_ansi
@@ -14,6 +15,7 @@ from typer._click.utils import strip_ansi
 from fast_agent.config import LoggerSettings, Settings, ShellSettings, ToolDisplaySettings
 from fast_agent.constants import FAST_AGENT_SHELL_PROCESS_METADATA
 from fast_agent.mcp.tool_result_metadata import update_tool_result_display_metadata
+from fast_agent.ptc.search import ToolSearchResult, ToolSearchSourceResult
 from fast_agent.types import PromptMessageExtended
 from fast_agent.ui import console
 from fast_agent.ui.console_display import ConsoleDisplay
@@ -79,6 +81,190 @@ def test_compact_mcp_call_shows_arguments_and_hides_successful_result() -> None:
     ) in rendered
     assert "datasets/example" in rendered
     assert "large result body" not in rendered
+
+
+def test_compact_search_always_places_the_query_above_its_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminal = Console(width=95)
+    monkeypatch.setattr(console, "console", terminal)
+    with terminal.capture() as capture:
+        _display().show_tool_search(
+            {"query": "list models", "server": "huggingface", "limit": 1},
+            ToolSearchResult(
+                "async def hf_models_list(author: str): ...",
+                "1 of 3 matches",
+                "huggingface__hf_models_list",
+                sources=(
+                    ToolSearchSourceResult("huggingface", 1, 3, "huggingface__hf_models_list"),
+                ),
+            ),
+            tool_call_id="call_abcdef0123456789:ptc-1",
+        )
+
+    assert capture.get().splitlines() == [
+        "▎▶ tool search  “list models”  @huggingface",
+        "   ╰─ huggingface · 1 of 3 matches → hf_models_list",
+    ]
+
+
+def test_compact_search_long_query_does_not_change_single_source_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminal = Console(width=160)
+    monkeypatch.setattr(console, "console", terminal)
+    with terminal.capture() as capture:
+        _display().show_tool_search(
+            {"query": "Hugging Face hub API HTTP request " * 5},
+            ToolSearchResult(
+                "not rendered",
+                "5 of 50 matches",
+                "huggingface_co__hf_docs_search",
+                already_shown=1,
+                sources=(
+                    ToolSearchSourceResult(
+                        "huggingface_co", 5, 50, "huggingface_co__hf_docs_search"
+                    ),
+                ),
+            ),
+        )
+
+    query, outcome = capture.get().splitlines()
+    assert query.startswith("▎▶ tool search  “Hugging Face hub API HTTP request")
+    assert query.endswith("…") and cell_len(query) <= 96
+    assert outcome == "   ╰─ huggingface_co · 5 of 50 matches → hf_docs_search · 1 already shown"
+
+
+def test_compact_search_fits_a_narrow_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal = Console(width=42)
+    monkeypatch.setattr(console, "console", terminal)
+    with terminal.capture() as capture:
+        _display().show_tool_search(
+            {"query": "検索についての長い入力\n" * 6},
+            ToolSearchResult("not rendered", "no matches"),
+        )
+
+    query_row, result_row = capture.get().splitlines()
+    assert "検索" in query_row
+    assert "…" in query_row
+    assert cell_len(query_row) <= terminal.width
+    assert result_row == "   ╰─ no matches"
+
+
+def test_compact_search_groups_returned_matches_by_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminal = Console(width=170)
+    monkeypatch.setattr(console, "console", terminal)
+    with terminal.capture() as capture:
+        _display().show_tool_search(
+            {"query": "list repository files " * 6},
+            ToolSearchResult(
+                "not rendered",
+                "4 of 7 matches",
+                "github__list_files",
+                1,
+                (
+                    ToolSearchSourceResult("github", 3, 5, "github__list_files"),
+                    ToolSearchSourceResult("huggingface", 1, 2, "huggingface__hf_repo_list_files"),
+                ),
+            ),
+        )
+
+    query, summary, github, hf = capture.get().splitlines()
+    assert "list repository files" in query and "…" in query
+    assert summary == "   ├─ 4 of 7 matches · 1 already shown"
+    assert github == "   ├─ github · 3 of 5 matches → list_files"
+    assert hf == "   ╰─ huggingface · 1 of 2 matches → hf_repo_list_files"
+    assert max(map(cell_len, (query, summary, github, hf))) <= 96
+
+
+@pytest.mark.parametrize(
+    ("settings", "visible", "hidden"),
+    [
+        (ToolDisplaySettings(arguments="none"), "1 match", "look it up"),
+        (ToolDisplaySettings(results="none"), "look it up", "1 match"),
+        (ToolDisplaySettings(results="all"), "async def lookup(", "· 1 match"),
+        (ToolDisplaySettings(layout="full"), "async def lookup(", "· 1 match"),
+    ],
+)
+def test_search_display_respects_detail_settings(
+    settings: ToolDisplaySettings, visible: str, hidden: str
+) -> None:
+    with console.console.capture() as capture:
+        _display(tool_display=settings).show_tool_search(
+            {"query": "look it up"},
+            ToolSearchResult("async def lookup(): ...", "1 match", "lookup"),
+        )
+
+    assert visible in capture.get()
+    assert hidden not in capture.get()
+
+
+def test_compact_result_previews_recognized_collection(monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal = Console(width=100)
+    monkeypatch.setattr(console, "console", terminal)
+    result = CallToolResult(
+        content=[TextContent(type="text", text="verbose fallback")],
+        structured_content={
+            "result": {
+                "models": [
+                    {"id": "org/atlas-small", "description": "not part of the preview"},
+                    {"id": "org/atlas-base"},
+                    {"id": "org/atlas-large"},
+                ],
+                "total": 10,
+            }
+        },
+    )
+    with terminal.capture() as capture:
+        _display().show_tool_result(result, tool_name="hf_models_list", timing_ms=182)
+
+    header, preview = capture.get().splitlines()
+    assert "3 models returned" in header
+    assert "182ms" in header
+    assert preview == "  org/atlas-small · org/atlas-base · +1 more"
+    assert (
+        result.structured_content is not None and result.structured_content["result"]["total"] == 10
+    )
+    assert isinstance(result.content[0], TextContent)
+    assert result.content[0].text == "verbose fallback"
+
+
+@pytest.mark.parametrize(
+    ("settings", "visible", "hidden"),
+    [
+        (ToolDisplaySettings(), "state: open", '"priority"'),
+        (ToolDisplaySettings(results="none"), "text (", "Billing question"),
+        (ToolDisplaySettings(results="all"), '"priority"', "state: open"),
+    ],
+)
+def test_compact_result_previews_json_records_only_in_auto(
+    settings: ToolDisplaySettings, visible: str, hidden: str
+) -> None:
+    result = CallToolResult(
+        content=[
+            TextContent(
+                type="text", text='{"title": "Billing question", "state": "open", "priority": 2}'
+            )
+        ]
+    )
+    with console.console.capture() as capture:
+        _display(tool_display=settings).show_tool_result(result, tool_name="ticket")
+
+    assert visible in capture.get()
+    assert hidden not in capture.get()
+
+
+def test_unknown_json_shape_keeps_generic_result_summary() -> None:
+    result = CallToolResult(
+        content=[TextContent(type="text", text='{"values": [1, 2, 3], "cost": 100}')]
+    )
+    with console.console.capture() as capture:
+        _display().show_tool_result(result, tool_name="metrics")
+
+    assert "text (" in capture.get()
+    assert '"values"' not in capture.get()
 
 
 def test_compact_generic_arguments_use_six_unwrapped_rows_with_truncation() -> None:

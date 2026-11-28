@@ -118,7 +118,7 @@ from fast_agent.ptc.catalog import (
     unavailable_tool_message,
 )
 from fast_agent.ptc.context_blocks import recent_ptc_messages, seen_tool_signatures
-from fast_agent.ptc.search import SEARCH_FUNCTION_NAME
+from fast_agent.ptc.search import SEARCH_FUNCTION_NAME, ToolSearchResult
 from fast_agent.ptc.vocabulary import (
     PtcFunctionNames,
     is_builtin_function_metadata,
@@ -1539,45 +1539,95 @@ class McpAgent(ABC, ToolAgent):
                     runtime.tool_name, "local", arguments, tool_use_id
                 )
 
-        # Nested calls route by the catalogue this run uses, whatever refreshes meanwhile.
+        # Use the same snapshot for dispatch and display, even if the tool roster refreshes.
         catalog = runtime.catalog
+        transcript = self.display.ptc_tool_display(self._name)
 
         async def dispatch(
             nested_name: str, nested_arguments: dict[str, Any], call_id: str
         ) -> CallToolResult:
+            route = catalog.routes.get(nested_name)
+            tool = catalog.tools.get(nested_name)
             with acp_tool_call_context(parent_tool_call_id=acp_call_id):
+                if (
+                    transcript is not None
+                    and route is not None
+                    and route.origin != "builtin"
+                    and tool is not None
+                    and (tool.meta or {}).get("variant") not in ("code", "shell", "shell_process")
+                ):
+                    try:
+                        transcript.start(route, tool, nested_arguments, call_id)
+                    except Exception:
+                        self.logger.debug("Could not preview PTC arguments", exc_info=True)
+                    else:
+                        started = time.perf_counter()
+                        result: CallToolResult | None = None
+                        cancelled = False
+                        try:
+                            result = await self._call_tool_route(
+                                nested_name,
+                                route,
+                                nested_arguments,
+                                call_id,
+                                request_params=request_params,
+                            )
+                            return result
+                        except asyncio.CancelledError:
+                            cancelled = True
+                            raise
+                        finally:
+                            timing_ms = (time.perf_counter() - started) * 1000
+                            with suppress(Exception):
+                                if (
+                                    transcript.finish(
+                                        call_id,
+                                        result=result,
+                                        cancelled=cancelled,
+                                        timing_ms=timing_ms,
+                                    )
+                                    and result is not None
+                                ):
+                                    self.display.show_tool_result(
+                                        result,
+                                        name=self._name,
+                                        tool_name=nested_name,
+                                        tool_call_id=call_id,
+                                        timing_ms=timing_ms,
+                                        source_label="PTC",
+                                    )
+                if transcript is not None:
+                    transcript.seal()
                 return await self._call_ptc_nested_tool(
                     nested_name,
                     nested_arguments,
                     call_id,
-                    route=catalog.routes[nested_name] if catalog.routes else None,
+                    route=route,
                     request_params=request_params,
                 )
 
-        def on_search(call_id: str, search_arguments: dict[str, Any], text: str) -> None:
-            self.display.show_tool_call(
-                SEARCH_FUNCTION_NAME,
-                search_arguments,
-                name=self._name,
-                tool_call_id=call_id,
-                source_label="PTC",
-            )
-            self.display.show_tool_result(
-                CallToolResult(content=[TextContent(type="text", text=text)]),
-                name=self._name,
-                tool_name=SEARCH_FUNCTION_NAME,
-                tool_call_id=call_id,
-                source_label="PTC",
+        def on_search(
+            call_id: str, search_arguments: dict[str, Any], result: ToolSearchResult
+        ) -> None:
+            if transcript is not None:
+                transcript.seal()
+            self.display.show_tool_search(
+                search_arguments, result, name=self._name, tool_call_id=call_id
             )
 
-        result = await runtime.execute(
-            arguments,
-            dispatch,
-            catalog=catalog,
-            parent_call_id=tool_use_id,
-            cwd=self._ptc_working_directory(),
-            on_search=on_search,
-        )
+        try:
+            result = await runtime.execute(
+                arguments,
+                dispatch,
+                catalog=catalog,
+                parent_call_id=tool_use_id,
+                cwd=self._ptc_working_directory(),
+                on_search=on_search,
+            )
+        finally:
+            if transcript is not None:
+                with suppress(Exception):
+                    transcript.close()
         if tool_handler is not None and acp_call_id is not None:
             error = None
             if result.is_error:

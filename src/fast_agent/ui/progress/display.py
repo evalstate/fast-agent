@@ -6,6 +6,7 @@ import os
 import time
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
+from copy import copy
 from itertools import groupby
 from pathlib import Path
 from threading import RLock, Timer
@@ -22,6 +23,7 @@ from rich.table import Column
 from rich.text import Text
 
 from fast_agent.event_progress import ProgressAction, ProgressEvent
+from fast_agent.tools.invocation_context import outer_tool_call_id
 from fast_agent.tools.tool_sources import ACP_TERMINAL_TOOL_SOURCE
 from fast_agent.ui.agent_identity import is_default_agent_name
 from fast_agent.ui.console import console as default_console
@@ -41,6 +43,7 @@ from fast_agent.ui.prompt.turn_input import (
 )
 from fast_agent.ui.prompt.turn_input_dock import render_turn_input_dock
 from fast_agent.ui.tool_call_ids import format_tool_call_id
+from fast_agent.utils.count_display import format_count
 from fast_agent.utils.text import collapse_whitespace
 from fast_agent.utils.time import format_process_elapsed
 from fast_agent.utils.tool_names import (
@@ -183,6 +186,37 @@ class _ResizeAwareLiveRender(LiveRender):
         self._rendered_width = console.size.width
 
 
+def _fold_ptc_progress_rows(tasks: Iterable[Task]) -> Iterable[Task]:
+    """Keep child lifecycles separate, but draw at most one live row per sandbox call."""
+    groups: dict[tuple[str, str], list[Task]] = {}
+    rows: list[Task | list[Task]] = []
+    for task in tasks:
+        key = task.fields.get("ptc_progress_group")
+        if key is None:
+            rows.append(task)
+            continue
+        if key not in groups:
+            groups[key] = []
+            rows.append(groups[key])
+        groups[key].append(task)
+
+    for row in rows:
+        if isinstance(row, Task):
+            yield row
+        elif len(row) == 1:
+            # Preserve server-reported progress when there is only one child.
+            yield row[0]
+        else:
+            aggregate = copy(row[0])
+            aggregate.description = "[magenta]▎[dim]◀[/dim] PTC tools".ljust(28)
+            aggregate.finished_time = None
+            aggregate.fields = {
+                "target": row[0].fields["target"],
+                "details": f"{format_count(len(row), 'nested call')} running",
+            }
+            yield aggregate
+
+
 class _MonitoringProgress(Progress):
     """Render subagents as a compact table while retaining normal progress rows."""
 
@@ -227,7 +261,7 @@ class _MonitoringProgress(Progress):
             )
         if generic:
             for _, tasks in groupby(
-                generic,
+                _fold_ptc_progress_rows(generic),
                 key=lambda task: bool(task.fields.get("is_process_poll")),
             ):
                 yield _TrimRightPadding(self.make_tasks_table(tasks))
@@ -576,6 +610,17 @@ class RichProgressDisplay:
             if getattr(self._progress.live, "_nested", False):
                 return
             self._progress.refresh()
+
+    def print_transcript(self, output: Console, renderable: RenderableType) -> None:
+        """Print above live progress without racing its cursor reset and redraw."""
+        if output is not self.console:
+            output.print(renderable)
+            return
+        # Rich captures the cursor reset in its render hook, then releases the Live
+        # lock before Console renders and writes. Keep the refresh thread from
+        # changing the frame's height in that gap.
+        with self._lock, self._progress.live._lock:
+            output.print(renderable)
 
     def start(self) -> None:
         """start"""
@@ -986,6 +1031,19 @@ class RichProgressDisplay:
             return f"{task_name}::{event.correlation_id}"
         return task_name
 
+    def _ptc_progress_group(self, event: ProgressEvent) -> tuple[str, str] | None:
+        call_id = event.correlation_id
+        if (
+            not call_id
+            or not event.server_name
+            or event.action not in {ProgressAction.CALLING_TOOL, ProgressAction.TOOL_PROGRESS}
+            or self._is_internal_shell_tool(event.tool_name, event.server_name)
+            or self._is_process_poll_event(event)
+        ):
+            return None
+        parent = outer_tool_call_id(call_id)
+        return (event.agent_name or "default", parent) if parent != call_id else None
+
     def _task_id_for_event(self, event: ProgressEvent, task_name: str) -> TaskID:
         if task_name in self._taskmap:
             return self._taskmap[task_name]
@@ -997,6 +1055,7 @@ class RichProgressDisplay:
             target=event.target or task_name,
             details=event.details or "",
             task_name=task_name,
+            ptc_progress_group=self._ptc_progress_group(event),
         )
         self._taskmap[task_name] = task_id
         return task_id
