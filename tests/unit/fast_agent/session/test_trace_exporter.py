@@ -2898,3 +2898,196 @@ def test_atif_records_why_a_model_call_failed_as_codes() -> None:
         "status": 413,
     }
     assert "entity too large" not in json.dumps(step.extra["provider_error"])
+
+
+def test_trace_export_modules_resolve_runtime_type_hints() -> None:
+    import inspect
+    from typing import get_type_hints
+
+    from fast_agent.session import (
+        trace_export_atif,
+        trace_export_codex,
+        trace_export_common,
+        trace_export_models,
+        trace_exporter,
+    )
+
+    for module in (
+        trace_export_common,
+        trace_export_models,
+        trace_exporter,
+        trace_export_atif,
+        trace_export_codex,
+    ):
+        for _, member in inspect.getmembers(module):
+            if getattr(member, "__module__", None) != module.__name__:
+                continue
+            if inspect.isclass(member) or inspect.isfunction(member):
+                get_type_hints(member)
+                if inspect.isclass(member):
+                    for _, method in inspect.getmembers(member, predicate=inspect.isfunction):
+                        get_type_hints(method)
+
+
+def test_atif_sanitization_caches_repeated_texts_while_counting_all_occurrences(
+    tmp_path: Path,
+) -> None:
+    calls = 0
+    base = _FakePrivacySanitizer()
+
+    class _CountingSanitizer:
+        @property
+        def model_info(self) -> PrivacyFilterModelInfo:
+            return base.model_info
+
+        def sanitize_text(self, text: str) -> SanitizedText:
+            nonlocal calls
+            calls += 1
+            return base.sanitize_text(text)
+
+    manager = _build_manager(tmp_path)
+    session_id = "2604201303-x5MNlH"
+    session_dir = manager.base_dir / session_id
+    session_dir.mkdir(parents=True)
+    repeated = [
+        PromptMessageExtended(
+            role="user",
+            content=[TextContent(type="text", text="hello Alice")],
+        ),
+        PromptMessageExtended(
+            role="assistant",
+            content=[TextContent(type="text", text="hello Alice")],
+            stop_reason=LlmStopReason.END_TURN,
+        ),
+    ]
+    save_json(repeated, str(session_dir / "history_dev.json"))
+    _write_session_snapshot(
+        session_dir,
+        session_id=session_id,
+        active_agent="dev",
+        agents={"dev": SessionAgentSnapshot(history_file="history_dev.json")},
+    )
+
+    result = SessionTraceExporter(
+        session_manager=manager,
+        privacy_sanitizer=_CountingSanitizer(),
+    ).export(
+        ExportRequest(
+            target=session_dir,
+            agent_name="dev",
+            output_path=tmp_path / "atif-private.json",
+            format="atif",
+            privacy_filter=True,
+        )
+    )
+
+    assert calls == 1
+    assert result.redaction is not None
+    assert result.redaction.total == 2
+    assert result.redaction.by_label == {"private_person": 2}
+    assert result.redaction.elapsed is None
+
+
+def test_trace_export_models_cold_import_and_type_hints_in_fresh_interpreter() -> None:
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from typing import get_type_hints; "
+                "from fast_agent.session import ExportRequest, ResolvedSessionExport; "
+                "assert 'target' in get_type_hints(ExportRequest); "
+                "assert 'history' in get_type_hints(ResolvedSessionExport)"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("trailing_json", ["null", "[]"])
+def test_trailing_non_object_usage_payload_preserves_atif_vs_codex_selection(
+    tmp_path: Path,
+    trailing_json: str,
+) -> None:
+    usage_payload = {
+        "schema": "fast-agent.usage/v2",
+        "provider_attempts": [
+            {
+                "provider": "codexresponses",
+                "usage_schema": "openai-responses",
+                "model": "gpt-5.3-codex",
+                "prompt": {"total": 25, "cache_read": 4, "cache_write": 0},
+                "completion": {"total": 5, "reasoning": 1},
+                "raw_usage": {},
+            }
+        ],
+    }
+    messages = [
+        PromptMessageExtended(
+            role="user",
+            content=[TextContent(type="text", text="hello")],
+        ),
+        PromptMessageExtended(
+            role="assistant",
+            content=[TextContent(type="text", text="done")],
+            channels={
+                FAST_AGENT_USAGE: [
+                    TextContent(type="text", text=json.dumps(usage_payload)),
+                    TextContent(type="text", text=trailing_json),
+                ]
+            },
+            stop_reason=LlmStopReason.END_TURN,
+        ),
+    ]
+
+    trajectory = build_atif_trajectory(
+        AtifRunSource(
+            session_id="2604201303-x5MNlH",
+            agent_name="dev",
+            model_name="gpt-5.3-codex",
+            provider="codexresponses",
+            history=messages,
+            message_timestamps=(None, None),
+        )
+    )
+    assert trajectory.steps[1].metrics is None
+    assert trajectory.final_metrics is not None
+    assert trajectory.final_metrics.total_prompt_tokens is None
+    assert trajectory.final_metrics.extra is not None
+    assert trajectory.final_metrics.extra["llm_usage_observed_call_count"] == 0
+    assert trajectory.final_metrics.extra["llm_usage_calls_complete"] is False
+
+    manager = _build_manager(tmp_path)
+    session_id = "2604201303-x5MNlH"
+    session_dir = manager.base_dir / session_id
+    session_dir.mkdir(parents=True)
+    save_json(messages, str(session_dir / "history_dev.json"))
+    _write_session_snapshot(
+        session_dir,
+        session_id=session_id,
+        active_agent="dev",
+        agents={"dev": SessionAgentSnapshot(history_file="history_dev.json")},
+    )
+    codex_path = tmp_path / "trace.jsonl"
+    SessionTraceExporter(session_manager=manager).export(
+        ExportRequest(
+            target=session_dir,
+            agent_name="dev",
+            output_path=codex_path,
+            format="codex",
+        )
+    )
+    records = [json.loads(line) for line in codex_path.read_text(encoding="utf-8").splitlines()]
+    token_events = [
+        record["payload"]
+        for record in records
+        if record["type"] == "event_msg" and record["payload"].get("type") == "token_count"
+    ]
+    assert len(token_events) == 1
+    assert token_events[0]["info"]["last_token_usage"]["input_tokens"] == 25
