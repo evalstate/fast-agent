@@ -1577,9 +1577,9 @@ class OpenAISettings(ResponsesProviderSettingsBase):
 
     api_key: str | None = Field(default=None, description="OpenAI API key")
     base_url: str | None = Field(default=None, description="Override API endpoint")
-    service_tier: Literal["fast", "flex"] | None = Field(
+    service_tier: Literal["fast", "flex", "ultrafast"] | None = Field(
         default=None,
-        description="Responses service tier: fast (priority) or flex.",
+        description="Responses service tier: fast (priority), ultrafast, or flex.",
     )
     reasoning: ReasoningEffortSetting | str | int | bool | None = Field(
         default=None,
@@ -1618,9 +1618,9 @@ class OpenResponsesSettings(BaseModel):
         default="sse",
         description="Responses transport mode: sse (default), websocket, or auto fallback.",
     )
-    service_tier: Literal["fast", "flex"] | None = Field(
+    service_tier: Literal["fast", "flex", "ultrafast"] | None = Field(
         default=None,
-        description="Responses service tier: fast (priority) or flex.",
+        description="Responses service tier: fast (priority), ultrafast, or flex.",
     )
     web_search: OpenAIWebSearchSettings = Field(default_factory=OpenAIWebSearchSettings)
 
@@ -1632,9 +1632,9 @@ class CodexResponsesSettings(ResponsesProviderSettingsBase):
 
     api_key: str | None = Field(default=None, description="Codex Responses API key")
     base_url: str | None = Field(default=None, description="Override API endpoint")
-    service_tier: Literal["fast"] | None = Field(
+    service_tier: Literal["fast", "ultrafast"] | None = Field(
         default=None,
-        description="Codex Responses service tier: fast (priority) or unset (standard).",
+        description="Codex Responses service tier: fast (priority), ultrafast, or unset (standard).",
     )
 
 

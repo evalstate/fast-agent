@@ -124,7 +124,7 @@ class SessionRequestSettingsSnapshot(BaseModel):
     streaming_timeout: float | None = None
     streaming_timeout_configured: bool | None = None
     """False keeps reasoning-dependent defaults; None preserves legacy snapshot values."""
-    service_tier: Literal["fast", "flex"] | None = None
+    service_tier: Literal["fast", "flex", "ultrafast"] | None = None
 
 
 class SessionCardProvenanceRef(BaseModel):

@@ -121,7 +121,7 @@ class ResolvedModelSpec:
         return model_params.response_websocket_providers if model_params is not None else None
 
     @property
-    def response_service_tiers(self) -> tuple[Literal["fast", "flex"], ...] | None:
+    def response_service_tiers(self) -> tuple[Literal["fast", "flex", "ultrafast"], ...] | None:
         model_params = self.model_params
         return model_params.response_service_tiers if model_params is not None else None
 

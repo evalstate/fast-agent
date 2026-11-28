@@ -486,7 +486,7 @@ class SlashCommandHandler:
         if llm is None:
             return (
                 "status | reasoning <value> | task_budget <off|20k+ when supported> | "
-                "verbosity <value> | fast <on|off|status|flex when supported> | "
+                "verbosity <value> | fast <on|ultrafast|off|status|flex when supported> | "
                 "web_search <on|off|default> | x_search <on|off|default> | "
                 "web_fetch <on|off|default> | switch [<model>] | doctor | "
                 "references [list|set|unset] | catalog <provider> [--all]"

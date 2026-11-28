@@ -69,7 +69,7 @@ def test_gpt_6_astra_matches_codex_catalog_capabilities() -> None:
         Provider.RESPONSES,
         Provider.CODEX_RESPONSES,
     )
-    assert params.response_service_tiers == ("fast", "flex")
+    assert params.response_service_tiers == ("fast", "ultrafast", "flex")
     assert params.reasoning_effort_spec == ModelDatabase.OPENAI_GPT_6_ASTRA_REASONING
     assert params.reasoning_effort_spec.default == ReasoningEffortSetting(
         kind="effort",
@@ -109,13 +109,13 @@ def test_gpt_6_sol_luna_match_astra_contract_with_none_effort(model: str) -> Non
         "context_window",
         "max_output_tokens",
         "codex_responses_lite",
-        "response_service_tiers",
         "shell_edit_tool",
         "shell_tool_name",
         "text_verbosity_spec",
         "tokenizes",
     }
     assert params.model_dump(include=shared) == astra.model_dump(include=shared)
+    assert params.response_service_tiers == ("fast", "flex")
     assert params.shell_tool_profile == "freeform_shell"
     assert astra.shell_tool_profile == "freeform_shell"
     assert params.fast is (model in {"gpt-6-luna", "gpt-6.1-terra"})
@@ -150,8 +150,14 @@ def test_gpt_62_inherits_tools_with_conservative_cache_and_tier_policy(
     assert previous.responses_turn_scoped_instructions is False
     assert params.managed_process_poll_folding is False
     assert previous.managed_process_poll_folding is True
-    assert params.response_service_tiers == ("fast",)
-    assert previous.response_service_tiers == ("fast", "flex")
+    if provider == Provider.CODEX_RESPONSES:
+        assert params.response_service_tiers == (
+            ("fast", "ultrafast") if model == "gpt-6.2-sol" else ("fast",)
+        )
+        assert previous.response_service_tiers == ("fast",)
+    else:
+        assert params.response_service_tiers == ("fast", "ultrafast")
+        assert previous.response_service_tiers == ("fast", "ultrafast", "flex")
     assert params.max_output_tokens == 128_000
     assert params.ptc_enabled is True
 
@@ -172,7 +178,6 @@ def test_gpt_61_sol_uses_sol_layout_without_none_effort() -> None:
         "json_mode",
         "codex_responses_lite",
         "response_transports",
-        "response_service_tiers",
         "shell_tool_name",
         "shell_tool_profile",
         "shell_edit_tool",
@@ -181,6 +186,7 @@ def test_gpt_61_sol_uses_sol_layout_without_none_effort() -> None:
         "managed_process_poll_folding",
     }
     assert params.model_dump(include=layout) == sol.model_dump(include=layout)
+    assert params.response_service_tiers == ("fast", "ultrafast", "flex")
     assert params.fast is False
     for provider, window in ((Provider.RESPONSES, 1_050_000), (Provider.CODEX_RESPONSES, 872_000)):
         routed = ModelDatabase.get_model_params("gpt-6.1-sol", provider=provider)

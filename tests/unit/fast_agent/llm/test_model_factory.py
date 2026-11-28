@@ -577,6 +577,47 @@ def test_responses_gpt6_flex_service_tier_query(model_name: str) -> None:
     assert config.service_tier == "flex"
 
 
+@pytest.mark.parametrize(
+    ("provider", "model_name"),
+    [
+        (Provider.RESPONSES, "gpt-6.2-sol"),
+        (Provider.RESPONSES, "gpt-6.2-astra"),
+        (Provider.RESPONSES, "gpt-6-astra"),
+        (Provider.RESPONSES, "gpt-6.1-sol"),
+        (Provider.CODEX_RESPONSES, "gpt-6.2-sol"),
+    ],
+)
+def test_gpt6_ultrafast_service_tier_query(provider: Provider, model_name: str) -> None:
+    config = ModelFactory.parse_model_string(
+        f"{provider.config_name}.{model_name}?service_tier=ultrafast"
+    )
+
+    assert config.provider == provider
+    assert config.model_name == model_name
+    assert config.service_tier == "ultrafast"
+
+
+@pytest.mark.parametrize(
+    ("provider", "model_name"),
+    [
+        (Provider.RESPONSES, "gpt-6-luna"),
+        (Provider.RESPONSES, "custom-gpt-deployment"),
+        (Provider.OPENRESPONSES, "custom-gpt-deployment"),
+        (Provider.CODEX_RESPONSES, "gpt-6-luna"),
+        (Provider.CODEX_RESPONSES, "gpt-6.2-astra"),
+        (Provider.CODEX_RESPONSES, "gpt-6-astra"),
+        (Provider.CODEX_RESPONSES, "gpt-6.1-sol"),
+    ],
+)
+def test_unsupported_ultrafast_service_tier_query_rejected(
+    provider: Provider, model_name: str
+) -> None:
+    with pytest.raises(ModelConfigError, match="does not support service_tier=ultrafast"):
+        ModelFactory.parse_model_string(
+            f"{provider.config_name}.{model_name}?service_tier=ultrafast"
+        )
+
+
 def test_codexresponses_flex_service_tier_query_rejected() -> None:
     with pytest.raises(ModelConfigError, match="does not support service_tier=flex"):
         ModelFactory.parse_model_string("codexresponses.gpt-5.4?service_tier=flex")

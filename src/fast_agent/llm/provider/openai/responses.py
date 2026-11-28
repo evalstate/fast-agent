@@ -140,7 +140,7 @@ OPENAI_TOOL_SEARCH_TOOL = {"type": "tool_search", "execution": "server"}
 
 ResponsesTransport = Literal["sse", "websocket", "auto"]
 ResponsesActiveTransport = Literal["sse", "websocket"]
-ResponsesServiceTier = Literal["fast", "flex"]
+ResponsesServiceTier = Literal["fast", "flex", "ultrafast"]
 ResponsesWsTurnOutcome = Literal["fresh", "reused", "reconnected"]
 
 RESPONSES_TRANSPORT_SSE: ResponsesActiveTransport = "sse"
@@ -320,7 +320,7 @@ class ResponsesLLM(
         self,
         turn_usage: TurnUsage | None = None,
         *,
-        requested_service_tier: Literal["fast", "flex"] | None = None,
+        requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
         usage: TurnUsage | None = None,
     ) -> None:
         turn_usage = usage if usage is not None else turn_usage
@@ -555,6 +555,8 @@ class ResponsesLLM(
             return "fast"
         if normalized == "flex":
             return "flex"
+        if normalized == "ultrafast":
+            return "ultrafast"
 
         self.logger.warning(f"Invalid service tier setting: {raw_value}")
         return None
@@ -567,7 +569,9 @@ class ResponsesLLM(
             self._get_model_response_service_tiers(model_name) if model_name else None
         )
         if self.provider == Provider.CODEX_RESPONSES:
-            return ("fast",) if configured_tiers and "fast" in configured_tiers else ()
+            if not configured_tiers:
+                return ()
+            return tuple(tier for tier in configured_tiers if tier in ("fast", "ultrafast"))
         if configured_tiers is not None:
             return configured_tiers
         return ("fast", "flex")
@@ -623,7 +627,7 @@ class ResponsesLLM(
     def _map_service_tier_to_wire_value(service_tier: ResponsesServiceTier) -> str:
         if service_tier == "fast":
             return "priority"
-        return "flex"
+        return service_tier
 
     def _default_transport_setting(self) -> ResponsesTransport:
         if self.provider in {Provider.RESPONSES, Provider.CODEX_RESPONSES}:

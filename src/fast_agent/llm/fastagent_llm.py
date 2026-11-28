@@ -505,7 +505,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
     def _get_model_response_service_tiers(
         self,
         model_name: str | None,
-    ) -> tuple[Literal["fast", "flex"], ...] | None:
+    ) -> tuple[Literal["fast", "flex", "ultrafast"], ...] | None:
         params = self._get_model_params(model_name)
         return params.response_service_tiers if params is not None else None
 
@@ -642,16 +642,16 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         return False
 
     @property
-    def available_service_tiers(self) -> tuple[Literal["fast", "flex"], ...]:
+    def available_service_tiers(self) -> tuple[Literal["fast", "flex", "ultrafast"], ...]:
         """Ordered provider-side service tier options available to this LLM instance."""
         return ()
 
     @property
-    def service_tier(self) -> Literal["fast", "flex"] | None:
+    def service_tier(self) -> Literal["fast", "flex", "ultrafast"] | None:
         """Current provider-side service tier selection for this LLM instance."""
         return None
 
-    def set_service_tier(self, value: Literal["fast", "flex"] | None) -> None:
+    def set_service_tier(self, value: Literal["fast", "flex", "ultrafast"] | None) -> None:
         if value is not None and not self.service_tier_supported:
             raise ValueError("Current model does not support service tier configuration.")
 
@@ -1645,7 +1645,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         self,
         turn_usage: "TurnUsage",
         *,
-        requested_service_tier: Literal["fast", "flex"] | None = None,
+        requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
     ) -> None:
         """Set tool call count on TurnUsage and add to accumulator."""
         reasoning_effort = self.reasoning_effort

@@ -766,7 +766,7 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
             CommandActionSpec(
                 action="fast",
                 help="Inspect or set service tier",
-                usage="/model fast [on|off|flex|status]",
+                usage="/model fast [on|ultrafast|off|flex|status]",
                 examples=("/model fast on",),
             ),
             CommandActionSpec(

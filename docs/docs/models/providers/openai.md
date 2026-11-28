@@ -38,7 +38,7 @@ Encrypted reasoning blocks are used to maintain model intelligence between tool 
 | Provider-managed remote MCP | Yes | No | No |
 | OpenAI hosted connectors | Yes | No | No |
 | WebSocket transport | Yes, with SSE fallback | Yes, with SSE fallback where supported | No |
-| `service_tier` | `fast` / `flex` where the model supports it | `fast` only; no `flex` | No |
+| `service_tier` | `fast` / `ultrafast` / `flex` where the model supports it | `fast` / `ultrafast` where advertised; no `flex` | No |
 | Configurable output limit | `max_tokens` | No | `max_tokens` |
 
 ## Model availability
@@ -62,8 +62,10 @@ existing freeform shell/PTC contract. `none` is unsupported. Codex's advertised
 The default context budget is 272,000 tokens, except Codex Sol uses 500,000.
 `?long_context=true` enables 1,050,000 on Responses or 872,000 on Codex.
 Output capacity remains 128,000; Codex does not accept explicit output limits.
-Standard and `service_tier=fast` are available; Flex is not advertised for these
-models in the current pricing docs and is not enabled. Copilot did not list
+Standard, `service_tier=fast`, and `service_tier=ultrafast` are available on
+Responses (on Codex, `ultrafast` is currently advertised for `gpt-6.2-sol`);
+Flex is not advertised for these models in the current pricing docs and is not
+enabled. Copilot did not list
 either GPT-6.2 model in the catalogue checked on 2026-11-17.
 
 [Published Standard pricing](https://developers.openai.com/api/docs/pricing) per

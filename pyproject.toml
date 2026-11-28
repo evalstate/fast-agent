@@ -25,7 +25,7 @@ dependencies = [
     "typer==0.29.1",
     # SDK 2.x changes sampling/auth/Vertex contracts; see docs/dependency-review-2026-11-17.md.
     "anthropic[vertex]==1.17.0",
-    "openai[aiohttp,realtime]==3.52.0",
+    "openai[aiohttp,realtime]==3.60.0",
     "prompt-toolkit==3.0.53",
     "aiohttp==3.14.5",
     "opentelemetry-exporter-otlp-proto-http==1.45.2",
