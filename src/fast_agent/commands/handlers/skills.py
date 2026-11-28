@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from fast_agent.commands.context import CommandContext
+    from fast_agent.config import Settings
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.skills.sources import SkillCatalogEntry, SkillInstallSource
     from fast_agent.tools.execution_environment import ShellRuntimeInfo
@@ -681,13 +682,33 @@ def _format_update_results(updates: Sequence[SkillUpdateInfo], *, title: str) ->
     return content
 
 
-def _get_agent_skill_override_sources(manifests: list[SkillManifest]) -> list[str]:
+def get_agent_skill_override_sources(manifests: Sequence[SkillManifest]) -> list[str]:
     sources: list[str] = []
     for manifest in manifests:
         path = Path(manifest.path)
         source_path = path.parent if path.is_file() else path
         sources.append(format_display_path(source_path))
     return unique_preserve_order(sources)
+
+
+def load_local_skills_by_directory(
+    settings: Settings,
+    *,
+    managed_directory_override: str | Path | None = None,
+) -> dict[Path, list[SkillManifest]]:
+    management_scope = resolve_skills_management_scope(
+        settings,
+        managed_directory_override=managed_directory_override,
+    )
+    discovered_directories = order_skill_directories_for_display(
+        management_scope.discovered_directories,
+        settings=settings,
+        managed_directory_override=managed_directory_override,
+    )
+    return {
+        directory: SkillRegistry.load_directory(directory) if directory.exists() else []
+        for directory in discovered_directories
+    }
 
 
 async def _refresh_agent_skills(
@@ -722,21 +743,10 @@ async def handle_list_skills(
 ) -> CommandOutcome:
     outcome = CommandOutcome()
 
-    settings = ctx.resolve_settings()
-    management_scope = resolve_skills_management_scope(
-        settings,
+    manifests_by_dir = load_local_skills_by_directory(
+        ctx.resolve_settings(),
         managed_directory_override=managed_directory_override,
     )
-    discovered_directories = order_skill_directories_for_display(
-        management_scope.discovered_directories,
-        settings=settings,
-        managed_directory_override=managed_directory_override,
-    )
-    manifests_by_dir: dict[Path, list[SkillManifest]] = {}
-    for directory in discovered_directories:
-        manifests_by_dir[directory] = (
-            SkillRegistry.load_directory(directory) if directory.exists() else []
-        )
 
     agent_obj = ctx.agent_provider._agent(agent_name)
     warn_for_remote_environment = _uses_remote_shell_environment(agent_obj)
@@ -751,7 +761,7 @@ async def handle_list_skills(
     config = agent_obj.config
     if config.skills is not SKILLS_DEFAULT:
         manifests = list(config.skill_manifests or [])
-        sources = _get_agent_skill_override_sources(manifests)
+        sources = get_agent_skill_override_sources(manifests)
         outcome.add_message(
             _format_agent_skills_override(manifests, source_paths=sources),
             right_info="skills",
