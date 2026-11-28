@@ -397,9 +397,10 @@ class CacheWarmer:
             due = max(now, last + interval)
             if due >= until:
                 self._state, self._next_ping_at = "off", None
+                window_label = "warming" if reason == "/warm" else "auto-warming"
                 self._report(
                     report,
-                    f"cache warm ({reason}): no further requests before the window ends at "
+                    f"cache warm ({reason}): no further requests before {window_label} ends at "
                     f"{_clock(until)}",
                 )
                 return
