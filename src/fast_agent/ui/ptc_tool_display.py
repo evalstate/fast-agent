@@ -148,6 +148,7 @@ class _ShellBatch:
     fastest_ms: float = 0.0
     slowest_ms: float = 0.0
     timer: asyncio.TimerHandle | None = None
+    announced_call_id: str | None = None
 
     def record_success(self, timing_ms: float) -> None:
         self.fastest_ms = min(self.fastest_ms, timing_ms) if self.fast_count else timing_ms
@@ -205,6 +206,7 @@ class PtcToolDisplay:
                 call_id for call_id, active in self._shell_active.items() if active is batch
             )
             if short_id := format_tool_call_id(call_id):
+                batch.announced_call_id = call_id
                 detail += f" · id: {short_id}"
         self._show_shell_row(detail, pending=True)
 
@@ -216,20 +218,24 @@ class PtcToolDisplay:
         print_compact_ptc_rows(self._format_line(header, {}, Text(detail, "dim")))
 
     @staticmethod
-    def _is_fast_shell_success(result: CallToolResult, timing_ms: float) -> bool:
+    def _fast_shell_success_ms(result: CallToolResult, timing_ms: float) -> float | None:
         process = process_result_metadata(result)
-        display = tool_result_display_metadata(result)
-        return (
-            timing_ms < _SLOW_CALL_SECONDS * 1000
-            and not result.is_error
-            and process is not None
-            and process.get("process_status") == "completed"
-            and process.get("exit_code") == 0
-            and display.get("exit_code") == 0
-            and result.structured_content is None
-            and not get_tool_result_media_preview(result)
-            and all(isinstance(block, TextContent) for block in result.content)
-        )
+        if (
+            result.is_error
+            or process is None
+            or process.get("process_status") != "completed"
+            or process.get("exit_code") != 0
+            or tool_result_display_metadata(result).get("exit_code") != 0
+            or result.structured_content is not None
+            or get_tool_result_media_preview(result)
+            or any(not isinstance(block, TextContent) for block in result.content)
+        ):
+            return None
+
+        # Dispatch time includes serialized setup before the process can start.
+        process_seconds = process.get("process_elapsed_seconds")
+        elapsed_ms = timing_ms if process_seconds is None else process_seconds * 1000
+        return elapsed_ms if elapsed_ms < _SLOW_CALL_SECONDS * 1000 else None
 
     def finish_shell(
         self,
@@ -245,8 +251,11 @@ class PtcToolDisplay:
         try:
             if result is None:
                 self._show_interrupted_shell(call_id, cancelled=cancelled)
-            elif self._is_fast_shell_success(result, timing_ms):
-                batch.record_success(timing_ms)
+            elif (
+                call_id != batch.announced_call_id
+                and (elapsed_ms := self._fast_shell_success_ms(result, timing_ms)) is not None
+            ):
+                batch.record_success(elapsed_ms)
             else:
                 show_result(result, timing_ms)
         finally:

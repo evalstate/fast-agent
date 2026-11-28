@@ -11,7 +11,7 @@ from fast_agent.config import LoggerSettings, Settings, ToolDisplaySettings
 from fast_agent.mcp.common import McpDestination
 from fast_agent.mcp.tool_result_metadata import update_tool_result_display_metadata
 from fast_agent.ptc.catalog import ToolRoute
-from fast_agent.tools.shell_process import process_result
+from fast_agent.tools.shell_process import ProcessResultMetadata, process_result
 from fast_agent.ui import console
 from fast_agent.ui.console_display import ConsoleDisplay
 from fast_agent.ui.display_suppression import suppress_interactive_display
@@ -401,19 +401,19 @@ def test_full_detail_and_suppressed_transcripts_use_existing_path() -> None:
         assert _display().ptc_tool_display(None) is None
 
 
-def _successful_shell_result() -> CallToolResult:
-    result = process_result(
-        "process exit code was 0",
-        is_error=False,
-        metadata={"process_status": "completed", "exit_code": 0},
-    )
+def _successful_shell_result(elapsed_seconds: float | None = None) -> CallToolResult:
+    metadata: ProcessResultMetadata = {"process_status": "completed", "exit_code": 0}
+    if elapsed_seconds is not None:
+        metadata["process_elapsed_seconds"] = elapsed_seconds
+    result = process_result("process exit code was 0", is_error=False, metadata=metadata)
     update_tool_result_display_metadata(result, {"exit_code": 0})
     return result
 
 
 @pytest.mark.asyncio
-async def test_ptc_shell_group_announces_pending_count_and_keeps_slow_result(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("process_elapsed_seconds", [0.12, 1.2])
+async def test_ptc_shell_group_announces_pending_count_and_keeps_identified_result(
+    monkeypatch: pytest.MonkeyPatch, process_elapsed_seconds: float
 ) -> None:
     terminal = Console(width=100)
     monkeypatch.setattr(console, "console", terminal)
@@ -440,7 +440,7 @@ async def test_ptc_shell_group_announces_pending_count_and_keeps_slow_result(
         await asyncio.sleep(0)
         transcript.finish_shell(
             "call_parent:ptc-3",
-            result=result,
+            result=_successful_shell_result(process_elapsed_seconds),
             cancelled=False,
             timing_ms=1200,
             show_result=show_result,
@@ -450,6 +450,35 @@ async def test_ptc_shell_group_announces_pending_count_and_keeps_slow_result(
     assert "bash · 1/3 running… · id: call_…:ptc-3" in running
     assert slow_result == "normal result"
     assert "2× bash · exited 0 · 135ms–230ms each" in summary
+
+
+@pytest.mark.asyncio
+async def test_ptc_shell_launch_queue_does_not_count_toward_fast_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminal = Console(width=100)
+    monkeypatch.setattr(console, "console", terminal)
+    transcript = _display().ptc_tool_display(None)
+    assert transcript is not None
+
+    def show_result(_result: CallToolResult, _timing_ms: float) -> None:
+        terminal.print("individual exit")
+
+    with terminal.capture() as output:
+        for call_id in ("queued-1", "queued-2", "slow"):
+            assert transcript.start_shell(call_id)
+        for call_id, process_seconds in (("queued-1", 0.025), ("queued-2", 0.080), ("slow", 1.2)):
+            transcript.finish_shell(
+                call_id,
+                result=_successful_shell_result(process_seconds),
+                cancelled=False,
+                timing_ms=4800,
+                show_result=show_result,
+            )
+
+    individual, summary = output.get().splitlines()
+    assert individual == "individual exit"
+    assert "2× bash · exited 0 · 25ms–80ms each" in summary
 
 
 @pytest.mark.asyncio

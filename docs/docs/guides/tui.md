@@ -66,12 +66,12 @@ how many calls are still running. The completion is printed separately rather
 than rewriting scrollback. In the live progress panel, concurrent MCP calls
 from the same sandbox cell share one row.
 
-In compact PTC output, overlapping foreground shell calls that complete with
-exit code 0 in under about 600 ms share one summary line, such as
-`7× bash · exited 0`. The count covers only the successes on that line. At
-600 ms, a group with pending calls shows how many are still running out of
-the total so far. If exactly one call is pending, its ID links the running
-line to its result. Non-zero exits keep their individual inverse exit-code
+In compact PTC output, overlapping foreground shell calls that exit with
+code 0 and run for under about 600 ms share one summary line, such as
+`7× bash · exited 0`. Time waiting to launch does not count toward that limit.
+At 600 ms, a group with pending calls shows how many are still running out
+of the total so far. If exactly one call is pending, its ID links the running
+line to its individual result. Non-zero exits keep their individual inverse exit-code
 badges, and slow calls and process handles still appear individually.
 This does not change direct shell calls or the results passed to the sandbox.
 Set `logger.tool_display.aggregate_parallel: false` to keep individual rows.
