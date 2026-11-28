@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
 
 from fast_agent.commands.context import CommandIO
 from fast_agent.commands.results import CommandChannel, CommandMessage
 from fast_agent.config import Settings, get_settings
+from fast_agent.context import Context
 from fast_agent.llm.model_reference_config import resolve_model_reference_start_path
 from fast_agent.ui.enhanced_prompt import get_argument_input, get_selection_input
 from fast_agent.ui.events_picker import run_events_picker_async
@@ -25,12 +26,8 @@ from fast_agent.ui.tool_picker import run_tool_picker_async
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from rich.console import RenderableType
-
-    from fast_agent.command_actions import MarkdownTextStyle
     from fast_agent.commands.context import AgentProvider
     from fast_agent.commands.handlers.events import EventsPickerResult
-    from fast_agent.config import Settings
     from fast_agent.llm.model_reference_diagnostics import ModelReferenceSetupItem
     from fast_agent.llm.usage_tracking import UsageAccumulator
     from fast_agent.mcp.events_extension import EventDescriptor
@@ -45,59 +42,6 @@ _CHANNEL_STYLES: dict[CommandChannel, str] = {
     "warning": "yellow",
     "info": "cyan",
 }
-
-
-@runtime_checkable
-class TuiStatusDisplay(Protocol):
-    @property
-    def markup_enabled(self) -> bool: ...
-
-    def show_status_message(self, content: Text) -> None: ...
-
-
-@runtime_checkable
-class TuiMarkdownDisplay(TuiStatusDisplay, Protocol):
-    def display_message(
-        self,
-        *,
-        content: str,
-        message_type: MessageType,
-        name: str,
-        right_info: str,
-        truncate_content: bool,
-        render_markdown: bool,
-        post_content: "RenderableType | None" = None,
-        markdown_styles: tuple["MarkdownTextStyle", ...] = (),
-    ) -> None: ...
-
-
-@runtime_checkable
-class TuiSystemDisplay(TuiStatusDisplay, Protocol):
-    def show_system_message(
-        self,
-        system_prompt: str,
-        *,
-        agent_name: str,
-        server_count: int = 0,
-    ) -> None: ...
-
-
-@runtime_checkable
-class TuiContextCarrier(Protocol):
-    @property
-    def config(self) -> "Settings | None": ...
-
-
-@runtime_checkable
-class TuiDisplayAgent(Protocol):
-    @property
-    def display(self) -> TuiStatusDisplay: ...
-
-
-@runtime_checkable
-class TuiContextAgent(Protocol):
-    @property
-    def context(self) -> TuiContextCarrier | None: ...
 
 
 @dataclass(slots=True)
@@ -120,7 +64,7 @@ class TuiCommandIO(CommandIO):
             return stripped
         return f"${stripped}"
 
-    def _resolve_display(self, agent_name: str | None):
+    def _resolve_display(self, agent_name: str | None) -> object:
         from fast_agent.ui.console_display import ConsoleDisplay
 
         target_agent = None
@@ -130,17 +74,23 @@ class TuiCommandIO(CommandIO):
             except Exception:
                 target_agent = None
 
-        if isinstance(target_agent, TuiDisplayAgent):
-            return target_agent.display
+        display = getattr(target_agent, "display", None)
+        if callable(getattr(display, "show_status_message", None)):
+            return display
 
-        config = None
-        if isinstance(target_agent, TuiContextAgent) and target_agent.context is not None:
-            config = target_agent.context.config
-
+        context = getattr(target_agent, "context", None)
+        config = (
+            context.config if isinstance(context, Context) else getattr(context, "config", None)
+        )
         if config is None:
             config = self.settings or get_settings()
-
         return ConsoleDisplay(config=config)
+
+    @staticmethod
+    def _show_status_message(display: object, content: Text) -> None:
+        show_status_message = getattr(display, "show_status_message", None)
+        if callable(show_status_message):
+            show_status_message(content)
 
     @staticmethod
     def _apply_channel_style(content: Text, channel: CommandChannel) -> None:
@@ -150,7 +100,7 @@ class TuiCommandIO(CommandIO):
 
     async def _emit_markdown_message(
         self,
-        display: TuiStatusDisplay,
+        display: object,
         message: CommandMessage,
     ) -> None:
         markdown_text = message.plain_text()
@@ -158,10 +108,11 @@ class TuiCommandIO(CommandIO):
         if message.title:
             title = Text(message.title, style="bold")
             self._apply_channel_style(title, message.channel)
-            display.show_status_message(title)
+            self._show_status_message(display, title)
 
-        if isinstance(display, TuiMarkdownDisplay):
-            display.display_message(
+        display_message = getattr(display, "display_message", None)
+        if callable(display_message):
+            display_message(
                 content=markdown_text,
                 message_type=MessageType.ASSISTANT,
                 name=message.agent_name or self.agent_name,
@@ -175,7 +126,7 @@ class TuiCommandIO(CommandIO):
 
         fallback = Text(markdown_text)
         self._apply_channel_style(fallback, message.channel)
-        display.show_status_message(fallback)
+        self._show_status_message(display, fallback)
 
     async def emit(self, message: CommandMessage) -> None:
         display = self._resolve_display(message.agent_name or self.agent_name)
@@ -188,7 +139,7 @@ class TuiCommandIO(CommandIO):
         if not isinstance(content, Text):
             if message.verbatim:
                 content = Text(str(content))
-            elif display.markup_enabled:
+            elif bool(getattr(display, "markup_enabled", False)):
                 content = Text.from_markup(str(content))
             else:
                 content = Text(str(content))
@@ -202,8 +153,9 @@ class TuiCommandIO(CommandIO):
 
         self._apply_channel_style(content, message.channel)
 
-        if message.post_content is not None and isinstance(display, TuiMarkdownDisplay):
-            display.display_message(
+        display_message = getattr(display, "display_message", None)
+        if message.post_content is not None and callable(display_message):
+            display_message(
                 content=content.plain,
                 message_type=MessageType.ASSISTANT,
                 name=message.agent_name or self.agent_name,
@@ -214,7 +166,7 @@ class TuiCommandIO(CommandIO):
             )
             return
 
-        display.show_status_message(content)
+        self._show_status_message(display, content)
 
     async def prompt_text(
         self,
@@ -493,8 +445,9 @@ class TuiCommandIO(CommandIO):
         server_count: int = 0,
     ) -> None:
         display = self._resolve_display(agent_name)
-        if isinstance(display, TuiSystemDisplay):
-            display.show_system_message(
+        show_system_message = getattr(display, "show_system_message", None)
+        if callable(show_system_message):
+            show_system_message(
                 system_prompt,
                 agent_name=agent_name,
                 server_count=server_count,

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, TypeVar, runtime_checkable
 
 from rich.markup import escape as escape_markup
 from rich.text import Text
 
-from fast_agent.agents.agent_types import AgentType
+from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.commands.protocols import HfDisplayInfoProvider
+from fast_agent.config import LoggerSettings, Settings
+from fast_agent.context import Context
+from fast_agent.interfaces import LlmCapableProtocol, ShellRuntimeProvider
 from fast_agent.ui.console import rich_print
 from fast_agent.ui.message_primitives import MessageType
 from fast_agent.ui.model_shortcuts import build_model_shortcut_hints
@@ -24,57 +28,17 @@ if TYPE_CHECKING:
 
     from fast_agent.core.agent_app import AgentApp
     from fast_agent.session.session_manager import SessionManager
+    from fast_agent.tools.durable_processes import DurableProcessSnapshot
+    from fast_agent.tools.shell_process import ManagedProcessSnapshot
+    from fast_agent.ui.prompt.input import ShellInputContext
+
+_T = TypeVar("_T")
+_MISSING = object()
 
 
-@runtime_checkable
-class ContextBackedStatusAgent(Protocol):
-    @property
-    def context(self) -> object | None: ...
-
-
-@runtime_checkable
-class LlmBackedStatusAgent(Protocol):
-    @property
-    def llm(self) -> object | None: ...
-
-
-@runtime_checkable
-class DurableProcessStartupStatus(Protocol):
-    @property
-    def state(self) -> str: ...
-
-
-@runtime_checkable
-class DurableProcessStartupSpec(Protocol):
-    @property
-    def process_id(self) -> str: ...
-
-    @property
-    def origin_session_id(self) -> str | None: ...
-
-
-@runtime_checkable
-class DurableProcessStartupSnapshot(Protocol):
-    @property
-    def status(self) -> DurableProcessStartupStatus: ...
-
-    @property
-    def spec(self) -> DurableProcessStartupSpec: ...
-
-    @property
-    def session_ids(self) -> tuple[str, ...]: ...
-
-
-@runtime_checkable
-class ManagedProcessStartupSnapshot(Protocol):
-    @property
-    def process_id(self) -> str: ...
-
-
-@runtime_checkable
-class ShellRuntimeStartupProvider(Protocol):
-    @property
-    def shell_runtime(self) -> object | None: ...
+def _opt_attr(obj: object, name: str, expected_type: type[_T]) -> _T | None:
+    value = getattr(obj, name, None)
+    return value if isinstance(value, expected_type) else None
 
 
 @runtime_checkable
@@ -83,92 +47,9 @@ class DurableProcessStartupRuntime(Protocol):
         self,
         *,
         active_only: bool = False,
-    ) -> tuple[DurableProcessStartupSnapshot, ...]: ...
+    ) -> tuple[DurableProcessSnapshot, ...]: ...
 
-    async def process_snapshots(self) -> tuple[ManagedProcessStartupSnapshot, ...]: ...
-
-
-@runtime_checkable
-class ConfigBackedContext(Protocol):
-    @property
-    def config(self) -> object | None: ...
-
-
-@runtime_checkable
-class ConfigBackedAgent(Protocol):
-    @property
-    def config(self) -> object | None: ...
-
-
-@runtime_checkable
-class LoggerBackedConfig(Protocol):
-    @property
-    def logger(self) -> object | None: ...
-
-
-@runtime_checkable
-class ModelSourceConfig(Protocol):
-    @property
-    def model_source(self) -> object | None: ...
-
-
-@runtime_checkable
-class FastAgentHomeConfig(Protocol):
-    @property
-    def _fast_agent_home(self) -> object | None: ...
-
-    @property
-    def _fast_agent_home_source(self) -> object | None: ...
-
-    @property
-    def model_references(self) -> object | None: ...
-
-
-@runtime_checkable
-class ToolHookConfig(Protocol):
-    @property
-    def tool_hooks(self) -> object | None: ...
-
-
-@runtime_checkable
-class LifecycleHookConfig(Protocol):
-    @property
-    def lifecycle_hooks(self) -> object | None: ...
-
-
-@runtime_checkable
-class CommandBackedConfig(Protocol):
-    @property
-    def commands(self) -> object | None: ...
-
-
-@runtime_checkable
-class PluginCommandProvider(Protocol):
-    @property
-    def plugin_commands(self) -> object | None: ...
-
-
-@runtime_checkable
-class ChatVisibilitySettings(Protocol):
-    @property
-    def show_chat(self) -> bool: ...
-
-
-@runtime_checkable
-class A2APromptStatusAgent(Protocol):
-    def prompt_status_line(self) -> str | None: ...
-
-
-@runtime_checkable
-class ImageGenStartupProvider(Protocol):
-    @property
-    def image_gen_model(self) -> str | None: ...
-
-
-class ShellInputContextLike(Protocol):
-    enabled: bool
-    access_modes: tuple[str, ...]
-    runtime: Any | None
+    async def process_snapshots(self) -> tuple[ManagedProcessSnapshot, ...]: ...
 
 
 @dataclass(slots=True)
@@ -220,48 +101,43 @@ def queue_startup_markdown_notice(
     )
 
 
-def count_configured_hooks(agent_provider: "AgentApp") -> int:
+def count_configured_hooks(agent_provider: AgentApp) -> int:
     total = 0
     for agent in agent_provider.registered_agents().values():
         config = agent_config(agent)
-        if isinstance(config, ToolHookConfig):
-            total += dict_size(config.tool_hooks)
-        if isinstance(config, LifecycleHookConfig):
-            total += dict_size(config.lifecycle_hooks)
+        if isinstance(config, AgentConfig):
+            total += dict_size(config.tool_hooks) + dict_size(config.lifecycle_hooks)
+        elif config is not None:
+            total += dict_size(_opt_attr(config, "tool_hooks", dict))
+            total += dict_size(_opt_attr(config, "lifecycle_hooks", dict))
     return total
 
 
-def count_configured_extensions(agent_provider: "AgentApp") -> int:
-    total = (
-        dict_size(agent_provider.plugin_commands)
-        if isinstance(agent_provider, PluginCommandProvider)
-        else 0
-    )
+def count_configured_extensions(agent_provider: AgentApp) -> int:
+    total = dict_size(_opt_attr(agent_provider, "plugin_commands", dict))
 
     for agent in agent_provider.registered_agents().values():
         config = agent_config(agent)
-        if isinstance(config, CommandBackedConfig):
+        if isinstance(config, AgentConfig):
             total += dict_size(config.commands)
+        elif config is not None:
+            total += dict_size(_opt_attr(config, "commands", dict))
 
     return total
 
 
 def agent_config(agent: object) -> object | None:
-    if isinstance(agent, ConfigBackedAgent):
-        return agent.config
-    if not isinstance(agent, ContextBackedStatusAgent):
-        return None
-    context = agent.context
-    if not isinstance(context, ConfigBackedContext):
-        return None
-    return context.config
+    config = getattr(agent, "config", _MISSING)
+    if config is not _MISSING:
+        return config
+    return status_agent_config(agent)
 
 
 def dict_size(value: object | None) -> int:
     return len(value) if isinstance(value, dict) else 0
 
 
-def show_fast_agent_home_summary(agent_provider: "AgentApp | None") -> None:
+def show_fast_agent_home_summary(agent_provider: AgentApp | None) -> None:
     if agent_provider is None:
         return
     try:
@@ -269,23 +145,26 @@ def show_fast_agent_home_summary(agent_provider: "AgentApp | None") -> None:
     except StopIteration:
         return
 
-    if not isinstance(first_agent, ContextBackedStatusAgent):
-        return
-    context = first_agent.context
-    if not isinstance(context, ConfigBackedContext):
-        return
-    config = context.config
-    if not isinstance(config, FastAgentHomeConfig):
-        return
+    config = status_agent_config(first_agent)
+    if isinstance(config, Settings):
+        home = config._fast_agent_home
+        model_refs: object | None = config.model_references
+        source: object | None = config._fast_agent_home_source
+    else:
+        home = getattr(config, "_fast_agent_home", None)
+        model_refs = getattr(config, "model_references", None)
+        source = getattr(config, "_fast_agent_home_source", None)
 
-    home = config._fast_agent_home
     if not home:
         return
 
-    model_refs = config.model_references
     model_ref_count = (
-        sum(len(namespace_refs) for namespace_refs in model_refs.values())
-        if isinstance(model_refs, dict)
+        sum(
+            len(namespace_refs)
+            for namespace_refs in model_refs.values()
+            if isinstance(namespace_refs, Mapping)
+        )
+        if isinstance(model_refs, Mapping)
         else 0
     )
     parts = [
@@ -294,7 +173,6 @@ def show_fast_agent_home_summary(agent_provider: "AgentApp | None") -> None:
         format_count(count_configured_extensions(agent_provider), "extension"),
         format_count(model_ref_count, "modelref"),
     ]
-    source = config._fast_agent_home_source
     source_suffix = f" [dim]via {escape_markup(str(source))}[/dim]" if source else ""
     rich_print(
         f"[dim]fast-agent home[/dim] [blue]{format_home_relative_path(str(home))}[/blue]"
@@ -338,7 +216,7 @@ def show_input_help_banner(
 def show_model_shortcut_hints(
     *,
     agent_name: str,
-    agent_provider: "AgentApp | None",
+    agent_provider: AgentApp | None,
 ) -> None:
     startup_llm = resolve_active_llm(agent_provider, agent_name)
     shortcut_hints = build_model_shortcut_hints(startup_llm)
@@ -353,15 +231,13 @@ def show_model_shortcut_hints(
 async def show_shell_startup(
     *,
     agent_name: str,
-    agent_provider: "AgentApp | None",
-    shell_context: ShellInputContextLike,
+    agent_provider: AgentApp | None,
+    shell_context: ShellInputContext,
     shell_agent: object | None,
     session_manager: SessionManager | None,
     is_human_input: bool,
     available_agents: Iterable[str],
-    display_all_agents_with_hierarchy: Callable[
-        [Iterable[str], "AgentApp | None"], Awaitable[None]
-    ],
+    display_all_agents_with_hierarchy: Callable[[Iterable[str], AgentApp | None], Awaitable[None]],
 ) -> None:
     if not shell_context.enabled:
         return
@@ -372,7 +248,7 @@ async def show_shell_startup(
         runtimes: list[DurableProcessStartupRuntime] = [shell_context.runtime]
         if agent_provider is not None:
             for agent in agent_provider.registered_agents().values():
-                if not isinstance(agent, ShellRuntimeStartupProvider):
+                if not isinstance(agent, ShellRuntimeProvider):
                     continue
                 runtime = agent.shell_runtime
                 if not isinstance(runtime, DurableProcessStartupRuntime):
@@ -438,7 +314,7 @@ async def show_shell_startup(
 async def show_streaming_status(
     *,
     agent_name: str,
-    agent_provider: "AgentApp | None",
+    agent_provider: AgentApp | None,
     shell_agent: object | None,
 ) -> None:
     if agent_provider is None:
@@ -454,7 +330,7 @@ async def show_streaming_status(
 
     config = status_agent_config(active_agent)
     logger_settings = logger_settings_for_config(config)
-    if not show_chat_enabled(logger_settings):
+    if logger_settings is None or not show_chat_enabled(logger_settings):
         return
 
     show_streaming_mode_notice(agent_provider, logger_settings)
@@ -468,7 +344,7 @@ async def show_streaming_status(
 def active_status_agent(
     *,
     agent_name: str,
-    agent_provider: "AgentApp",
+    agent_provider: AgentApp,
     shell_agent: object | None,
 ) -> object | None:
     if shell_agent is not None:
@@ -480,36 +356,35 @@ def active_status_agent(
 
 
 def status_agent_config(active_agent: object) -> object | None:
-    if not isinstance(active_agent, ContextBackedStatusAgent):
-        return None
-    context = active_agent.context
-    if not isinstance(context, ConfigBackedContext):
-        return None
-    return context.config
+    context = getattr(active_agent, "context", None)
+    if isinstance(context, Context):
+        return context.config
+    return getattr(context, "config", None)
 
 
 def logger_settings_for_config(config: object | None) -> object | None:
-    if not isinstance(config, LoggerBackedConfig):
-        return None
-    return config.logger
+    if isinstance(config, Settings):
+        return config.logger
+    return getattr(config, "logger", None)
 
 
 def show_chat_enabled(logger_settings: object | None) -> bool:
     if logger_settings is None:
         return False
-    if not isinstance(logger_settings, ChatVisibilitySettings):
-        return True
-    return logger_settings.show_chat
+    if isinstance(logger_settings, LoggerSettings):
+        return logger_settings.show_chat
+    show_chat = getattr(logger_settings, "show_chat", _MISSING)
+    return True if show_chat is _MISSING else bool(show_chat)
 
 
 def model_source_for_config(config: object | None) -> object | None:
-    if not isinstance(config, ModelSourceConfig):
-        return None
-    return config.model_source
+    if isinstance(config, Settings):
+        return config.model_source
+    return getattr(config, "model_source", None)
 
 
 def show_hf_display_info(active_agent: object) -> None:
-    if not isinstance(active_agent, LlmBackedStatusAgent):
+    if not isinstance(active_agent, LlmCapableProtocol):
         return
     llm = active_agent.llm
     if not isinstance(llm, HfDisplayInfoProvider):
@@ -525,7 +400,7 @@ def show_hf_display_info(active_agent: object) -> None:
     )
 
 
-def show_streaming_mode_notice(agent_provider: "AgentApp", logger_settings: object) -> None:
+def show_streaming_mode_notice(agent_provider: AgentApp, logger_settings: object) -> None:
     agent_types = agent_provider.registered_agent_types().values()
     has_parallel = any(agent_type == AgentType.PARALLEL for agent_type in agent_types)
     if has_parallel:
@@ -541,7 +416,7 @@ def render_startup_notices(
     notices: list[object],
     *,
     agent_name: str,
-    agent_provider: "AgentApp",
+    agent_provider: AgentApp,
 ) -> None:
     for notice in notices:
         if isinstance(notice, StartupNotice) and notice.render_markdown:
@@ -575,7 +450,7 @@ def render_startup_notices(
 def show_image_gen_startup(
     *,
     agent_name: str,
-    agent_provider: "AgentApp | None",
+    agent_provider: AgentApp | None,
 ) -> None:
     if agent_provider is None:
         return
@@ -583,9 +458,7 @@ def show_image_gen_startup(
         agent = agent_provider._agent(agent_name)
     except Exception:
         return
-    if not isinstance(agent, ImageGenStartupProvider):
-        return
-    model_spec = agent.image_gen_model
+    model_spec = _opt_attr(agent, "image_gen_model", str)
     if model_spec:
         rich_print(
             f"[dim]Image generation enabled ([/dim][cyan]{escape_markup(model_spec)}[/cyan][dim])[/dim]"
@@ -595,7 +468,7 @@ def show_image_gen_startup(
 def show_a2a_prompt_status(
     *,
     agent_name: str,
-    agent_provider: "AgentApp | None",
+    agent_provider: AgentApp | None,
 ) -> None:
     if agent_provider is None:
         return
@@ -603,10 +476,11 @@ def show_a2a_prompt_status(
         agent = agent_provider._agent(agent_name)
     except Exception:
         return
-    if not isinstance(agent, A2APromptStatusAgent):
+    prompt_status_line = getattr(agent, "prompt_status_line", None)
+    if not callable(prompt_status_line):
         return
-    status_line = agent.prompt_status_line()
-    if status_line:
+    status_line = prompt_status_line()
+    if isinstance(status_line, str) and status_line:
         rich_print(f"[dim]{escape_markup(status_line)}[/dim]")
 
 
