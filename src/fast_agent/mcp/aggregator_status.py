@@ -1,0 +1,449 @@
+"""Status, diagnostics, and server-instruction helpers for MCPAggregator."""
+
+from collections import Counter
+from collections.abc import Mapping
+from contextlib import suppress
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, Literal
+
+from mcp_types import ServerCapabilities
+from pydantic import BaseModel, ConfigDict, Field
+
+from fast_agent.config import MCPServerSettings
+from fast_agent.core.logging.logger import get_logger
+from fast_agent.mcp.app_integrations import AppServerConfig
+from fast_agent.mcp.events_extension import server_supports_mcp_events
+from fast_agent.mcp.mcp_connection_manager import ServerConnection
+from fast_agent.mcp.transport_tracking import TransportSnapshot
+from fast_agent.skills.mcp_registry import server_supports_mcp_skills
+
+if TYPE_CHECKING:
+    from fast_agent.mcp.mcp_aggregator import MCPAggregator
+
+logger = get_logger("fast_agent.mcp.mcp_aggregator")
+
+
+@dataclass
+class ServerStats:
+    call_counts: Counter = field(default_factory=Counter)
+    last_call_at: datetime | None = None
+    last_error_at: datetime | None = None
+    reconnect_count: int = 0
+
+    def record(self, operation_type: str, success: bool) -> None:
+        self.call_counts[operation_type] += 1
+        now = datetime.now(timezone.utc)
+        self.last_call_at = now
+        if not success:
+            self.last_error_at = now
+
+    def record_reconnect(self) -> None:
+        """Record a successful reconnection."""
+        self.reconnect_count += 1
+
+
+class ServerStatus(BaseModel):
+    server_name: str
+    protocol_mode: Literal["auto", "modern", "legacy"] = "auto"
+    implementation_name: str | None = None
+    implementation_version: str | None = None
+    protocol_version: str | None = None
+    protocol_era: str | None = None
+    supported_protocol_versions: tuple[str, ...] = ()
+    negotiation: str | None = None
+    server_capabilities: ServerCapabilities | None = None
+    client_capabilities: Mapping[str, Any] | None = None
+    client_info_name: str | None = None
+    client_info_version: str | None = None
+    transport: str | None = None
+    is_connected: bool | None = None
+    last_call_at: datetime | None = None
+    last_error_at: datetime | None = None
+    staleness_seconds: float | None = None
+    call_counts: dict[str, int] = Field(default_factory=dict)
+    error_message: str | None = None
+    instructions_available: bool | None = None
+    instructions_enabled: bool | None = None
+    instructions_included: bool | None = None
+    roots_configured: bool | None = None
+    roots_count: int | None = None
+    elicitation_mode: str | None = None
+    sampling_mode: str | None = None
+    spoofing_enabled: bool | None = None
+    session_id: str | None = None
+    subscription_state: str | None = None
+    transport_channels: TransportSnapshot | None = None
+    app_integration_config: AppServerConfig | None = None
+    mcp_skills_enabled: bool | None = None
+    mcp_events_enabled: bool | None = None
+    reconnect_count: int = 0
+    ping_interval_seconds: int | None = None
+    ping_max_missed: int | None = None
+    ping_ok_count: int | None = None
+    ping_fail_count: int | None = None
+    ping_consecutive_failures: int | None = None
+    ping_last_ok_at: datetime | None = None
+    ping_last_fail_at: datetime | None = None
+    ping_last_error: str | None = None
+    ping_activity_buckets: list[str] | None = None
+    ping_activity_bucket_seconds: int | None = None
+    ping_activity_bucket_count: int | None = None
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+
+async def notify_stdio_transport_activity(
+    aggregator: "MCPAggregator",
+    server_name: str,
+    operation_type: str,
+    success: bool,
+    *,
+    log: Any = None,
+) -> None:
+    """Notify transport metrics of activity for stdio servers to create activity timeline."""
+    active_logger = log if log is not None else logger
+    if not aggregator._persistent_connection_manager:
+        return
+
+    try:
+        server_conn = aggregator._persistent_connection_manager.running_servers.get(server_name)
+        if not server_conn:
+            return
+
+        server_config = server_conn.server_config
+        if server_config.transport != "stdio":
+            return
+
+        transport_metrics = server_conn.transport_metrics
+        if transport_metrics:
+            from fast_agent.mcp.transport_tracking import ChannelEvent
+
+            event = ChannelEvent(
+                channel="stdio",
+                event_type="message",
+                detail=f"{operation_type} ({'success' if success else 'error'})",
+            )
+            transport_metrics.record_event(event)
+    except Exception:
+        active_logger.debug(
+            f"Failed to notify stdio transport activity for {server_name}", exc_info=True
+        )
+
+
+async def get_server_instructions(
+    aggregator: "MCPAggregator",
+    *,
+    log: Any = None,
+) -> dict[str, tuple[str | None, list[str]]]:
+    """Get instructions from currently-connected servers along with their tool names."""
+    active_logger = log if log is not None else logger
+    instructions: dict[str, tuple[str | None, list[str]]] = {}
+
+    if not aggregator.connection_persistence:
+        return instructions
+
+    manager = aggregator._persistent_connection_manager
+    if manager is None:
+        return instructions
+
+    running_servers = manager.running_servers
+    for server_name in aggregator.server_names:
+        server_conn = running_servers.get(server_name)
+        if not server_conn:
+            continue
+
+        try:
+            if not server_conn.is_healthy():
+                continue
+        except Exception:
+            continue
+
+        tool_names = [
+            namespaced_tool.tool.name
+            for _, namespaced_tool in aggregator._namespaced_tool_map.items()
+            if namespaced_tool.server_name == server_name
+        ]
+
+        try:
+            instructions[aggregator.server_display_name(server_name)] = (
+                server_conn.server_instructions,
+                tool_names,
+            )
+        except Exception as e:
+            active_logger.debug(f"Failed to get instructions from server {server_name}: {e}")
+
+    return instructions
+
+
+async def collect_server_status(
+    aggregator: "MCPAggregator",
+    *,
+    log: Any = None,
+) -> dict[str, ServerStatus]:
+    """Return aggregated status information for each configured server."""
+    active_logger = log if log is not None else logger
+    if not aggregator.initialized:
+        await aggregator.load_servers()
+
+    now = datetime.now(timezone.utc)
+    status_map: dict[str, ServerStatus] = {}
+
+    for server_name in aggregator.server_names:
+        status = server_status_from_stats(aggregator, server_name, now)
+        server_cfg, server_conn = await collect_persistent_server_status(
+            aggregator,
+            server_name,
+            status,
+            log=active_logger,
+        )
+        if server_cfg is None:
+            server_cfg = server_config_for_status(aggregator, server_name)
+
+        apply_config_status(aggregator, status, server_cfg, server_conn)
+        if status.server_capabilities is None:
+            status.server_capabilities = await aggregator._capabilities_for_status(server_name)
+        status.mcp_skills_enabled = server_supports_mcp_skills(status.server_capabilities)
+        status.mcp_events_enabled = server_supports_mcp_events(status.server_capabilities)
+        status_map[server_name] = status
+
+    return status_map
+
+
+async def capabilities_for_status(
+    aggregator: "MCPAggregator",
+    server_name: str,
+) -> ServerCapabilities | None:
+    async with aggregator._capabilities_cache_lock:
+        cached = aggregator._capabilities_cache.get(server_name)
+    if cached is not None:
+        return cached
+
+    manager = aggregator._persistent_connection_manager
+    if aggregator.connection_persistence and manager is not None:
+        with suppress(Exception):
+            async with manager._lock:
+                server_conn = manager.running_servers.get(server_name)
+            return server_conn.server_capabilities if server_conn else None
+    return None
+
+
+def server_status_from_stats(
+    aggregator: "MCPAggregator",
+    server_name: str,
+    now: datetime,
+) -> ServerStatus:
+    stats = aggregator._server_stats.get(server_name)
+    last_call = stats.last_call_at if stats else None
+    return ServerStatus(
+        server_name=server_name,
+        last_call_at=last_call,
+        last_error_at=stats.last_error_at if stats else None,
+        staleness_seconds=(now - last_call).total_seconds() if last_call else None,
+        call_counts=dict(stats.call_counts) if stats else {},
+        reconnect_count=stats.reconnect_count if stats else 0,
+        app_integration_config=aggregator._app_integration_configs.get(server_name),
+    )
+
+
+async def collect_persistent_server_status(
+    aggregator: "MCPAggregator",
+    server_name: str,
+    status: ServerStatus,
+    *,
+    log: Any = None,
+) -> tuple[MCPServerSettings | None, ServerConnection | None]:
+    active_logger = log if log is not None else logger
+    manager = aggregator._persistent_connection_manager
+    if not aggregator.connection_persistence or manager is None:
+        return None, None
+
+    server_conn: ServerConnection | None = None
+    server_cfg: MCPServerSettings | None = None
+    try:
+        async with manager._lock:
+            server_conn = manager.running_servers.get(server_name)
+        if server_conn is None:
+            status.is_connected = False
+            return None, None
+
+        server_cfg = server_conn.server_config
+        apply_connection_status(status, server_conn, log=active_logger)
+    except Exception as exc:
+        active_logger.debug(
+            f"Failed to collect status for server '{server_name}'",
+            data={"error": str(exc)},
+        )
+    return server_cfg, server_conn
+
+
+def apply_connection_status(
+    status: ServerStatus,
+    server_conn: ServerConnection,
+    *,
+    log: Any = None,
+) -> None:
+    implementation = server_conn.server_implementation
+    if implementation is not None:
+        status.implementation_name = implementation.name
+        status.implementation_version = implementation.version
+    status.protocol_version = server_conn.protocol_version
+    status.protocol_era = server_conn.protocol_era
+    status.supported_protocol_versions = server_conn.supported_protocol_versions
+    status.negotiation = server_conn.negotiation
+
+    status.server_capabilities = server_conn.server_capabilities
+    status.mcp_skills_enabled = server_supports_mcp_skills(server_conn.server_capabilities)
+    status.mcp_events_enabled = server_supports_mcp_events(server_conn.server_capabilities)
+    client_info = server_conn._callback_runtime.client_info
+    status.client_info_name = client_info.name
+    status.client_info_version = client_info.version
+
+    if server_conn._initialized_event.is_set():
+        status.is_connected = server_conn.is_healthy()
+    else:
+        status.is_connected = False
+        status.error_message = status.error_message or "initializing..."
+
+    status.error_message = status.error_message or server_conn._error_message
+    status.instructions_available = server_conn.server_instructions_available
+    status.instructions_enabled = server_conn.server_instructions_enabled
+    status.instructions_included = bool(server_conn.server_instructions)
+    status.subscription_state = server_conn.subscription_state
+
+    apply_ping_status(status, server_conn)
+    apply_session_status(status, server_conn)
+    apply_transport_status(status, server_conn, log=log)
+
+
+def apply_ping_status(status: ServerStatus, server_conn: ServerConnection) -> None:
+    server_cfg = server_conn.server_config
+    status.ping_interval_seconds = server_cfg.ping_interval_seconds
+    status.ping_max_missed = server_cfg.max_missed_pings
+    status.ping_ok_count = server_conn._ping_ok_count
+    status.ping_fail_count = server_conn._ping_fail_count
+    status.ping_consecutive_failures = server_conn._ping_consecutive_failures
+    status.ping_last_ok_at = server_conn._ping_last_ok_at
+    status.ping_last_fail_at = server_conn._ping_last_fail_at
+    status.ping_last_error = server_conn._ping_last_error
+
+
+def apply_session_status(
+    status: ServerStatus,
+    server_conn: ServerConnection,
+) -> None:
+    status.elicitation_mode = server_conn._callback_runtime.effective_elicitation_mode
+    status.session_id = server_conn.session_id
+
+
+def apply_transport_status(
+    status: ServerStatus,
+    server_conn: ServerConnection,
+    *,
+    log: Any = None,
+) -> None:
+    transport_snapshot = transport_snapshot_for_status(server_conn, log=log)
+    status.transport_channels = transport_snapshot
+
+    bucket_seconds = (
+        transport_snapshot.activity_bucket_seconds
+        if transport_snapshot and transport_snapshot.activity_bucket_seconds
+        else 30
+    )
+    bucket_count = (
+        transport_snapshot.activity_bucket_count
+        if transport_snapshot and transport_snapshot.activity_bucket_count
+        else 20
+    )
+    status.ping_activity_buckets = server_conn.build_ping_activity_buckets(
+        bucket_seconds,
+        bucket_count,
+    )
+    status.ping_activity_bucket_seconds = bucket_seconds
+    status.ping_activity_bucket_count = bucket_count
+
+
+def transport_snapshot_for_status(
+    server_conn: ServerConnection,
+    *,
+    log: Any = None,
+) -> TransportSnapshot | None:
+    active_logger = log if log is not None else logger
+    metrics = server_conn.transport_metrics
+    if metrics is None:
+        return None
+    try:
+        return metrics.snapshot()
+    except Exception:
+        active_logger.debug(
+            f"Failed to snapshot transport metrics for server '{server_conn.server_name}'",
+            exc_info=True,
+        )
+        return None
+
+
+def server_config_for_status(
+    aggregator: "MCPAggregator",
+    server_name: str,
+) -> MCPServerSettings | None:
+    server_registry = aggregator.context.server_registry if aggregator.context else None
+    if server_registry is None:
+        return None
+    try:
+        return server_registry.get_server_config(server_name)
+    except Exception:
+        return None
+
+
+def apply_config_status(
+    aggregator: "MCPAggregator",
+    status: ServerStatus,
+    server_cfg: MCPServerSettings | None,
+    server_conn: ServerConnection | None,
+) -> None:
+    del server_conn
+    if server_cfg is None:
+        status.sampling_mode = status.sampling_mode or auto_sampling_mode(aggregator)
+        return
+
+    if status.instructions_enabled is None:
+        status.instructions_enabled = server_cfg.include_instructions
+    status.protocol_mode = server_cfg.protocol_mode
+    roots = server_cfg.roots
+    status.roots_configured = bool(roots)
+    status.roots_count = len(roots) if roots else 0
+    status.transport = server_cfg.transport or status.transport
+    elicitation = server_cfg.elicitation
+    if elicitation:
+        status.elicitation_mode = elicitation.mode
+    status.ping_interval_seconds = status.ping_interval_seconds or server_cfg.ping_interval_seconds
+    status.ping_max_missed = status.ping_max_missed or server_cfg.max_missed_pings
+    status.spoofing_enabled = server_cfg.implementation is not None
+    if status.implementation_name is None and server_cfg.implementation is not None:
+        status.implementation_name = server_cfg.implementation.name
+        status.implementation_version = server_cfg.implementation.version
+    apply_config_session_id(status, server_cfg)
+    status.sampling_mode = (
+        "configured" if server_cfg.sampling is not None else auto_sampling_mode(aggregator)
+    )
+
+
+def apply_config_session_id(
+    status: ServerStatus,
+    server_cfg: MCPServerSettings,
+) -> None:
+    if status.session_id is not None:
+        return
+    if server_cfg.transport == "stdio":
+        status.session_id = "local"
+
+
+def auto_sampling_mode(aggregator: "MCPAggregator") -> Literal["auto", "off"]:
+    auto_sampling = True
+    if (
+        aggregator.context
+        and aggregator.context.config is not None
+        and aggregator.context.config.mcp is not None
+    ):
+        auto_sampling = aggregator.context.config.mcp.client.auto_sampling
+    return "auto" if auto_sampling else "off"

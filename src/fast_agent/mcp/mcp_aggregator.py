@@ -1,10 +1,8 @@
 import sys
 from asyncio import Lock
-from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -22,22 +20,17 @@ from mcp.shared.dispatcher import ProgressFnT
 from mcp.shared.exceptions import MCPError
 from mcp_types import (
     CallToolResult,
-    CompleteResult,
     Completion,
     ListPromptsResult,
-    ListResourcesResult,
-    ListResourceTemplatesResult,
     ListToolsResult,
     Prompt,
-    Resource,
     ResourceTemplate,
-    ResourceTemplateReference,
     ServerCapabilities,
     TextContent,
     Tool,
 )
 from opentelemetry import trace
-from pydantic import AnyUrl, BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from fast_agent.config import MCPServerSettings
 from fast_agent.context_dependent import ContextDependent
@@ -46,15 +39,20 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.logging.progress_payloads import build_progress_payload
 from fast_agent.core.model_resolution import get_context_cli_model_override, resolve_model_spec
 from fast_agent.event_progress import ProgressAction
+from fast_agent.mcp import (
+    aggregator_app_integrations,
+    aggregator_prompts,
+    aggregator_resources,
+    aggregator_status,
+)
+from fast_agent.mcp.aggregator_prompts import _PromptNameResolution as _PromptNameResolution
+from fast_agent.mcp.aggregator_resources import canonical_resource_uri as canonical_resource_uri
+from fast_agent.mcp.aggregator_status import ServerStats as ServerStats
+from fast_agent.mcp.aggregator_status import ServerStatus as ServerStatus
 from fast_agent.mcp.app_integrations import (
-    AppResourceConfig,
     AppServerConfig,
     AppToolConfig,
-    expected_mime_type,
-    extract_app_tool_metadata,
-    integration_kind_for_mime_type,
     mark_tool_metadata,
-    supported_mime_types,
 )
 from fast_agent.mcp.auth.context import request_bearer_token
 from fast_agent.mcp.client_callback_runtime import (
@@ -90,7 +88,6 @@ from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.interfaces import ServerRegistryProtocol
 from fast_agent.mcp.mcp_connection_manager import MCPConnectionManager, ServerConnection
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-from fast_agent.mcp.prompt_metadata import with_prompt_metadata
 from fast_agent.mcp.skills_extension import (
     GetSkillResult,
     ListSkillsResult,
@@ -106,12 +103,9 @@ from fast_agent.mcp.tool_result_metadata import (
     set_url_elicitation_required_payload,
     url_elicitation_required_payload,
 )
-from fast_agent.mcp.transport_tracking import TransportSnapshot
 from fast_agent.skills.mcp_registry import (
     McpSkillRegistry,
     scan_mcp_skill_registry,
-    server_supports_directory_read,
-    server_supports_mcp_skills,
 )
 from fast_agent.tools.tool_sources import FAST_AGENT_TOOL_SOURCE_META
 from fast_agent.ui.tool_call_ids import format_tool_call_id
@@ -183,12 +177,6 @@ class _ServerOperationRecovery(Generic[R]):
 
 
 @dataclass(frozen=True, slots=True)
-class _PromptNameResolution:
-    server_name: str | None
-    local_name: str
-
-
-@dataclass(frozen=True, slots=True)
 class _AttachedRegistryScanClient:
     aggregator: "MCPAggregator"
     cache_mode: CacheMode = "use"
@@ -212,11 +200,6 @@ class _AttachedRegistryScanClient:
 
 METHOD_NOT_FOUND_ERROR_CODE = -32601
 METHOD_NOT_FOUND_MESSAGE = "method not found"
-
-
-def canonical_resource_uri(uri: str) -> str:
-    """The URI form sent in resources/read (scheme/host case, dot segments, backslashes)."""
-    return str(AnyUrl(uri))
 
 
 def _is_capability_probe_error(exc: Exception) -> bool:
@@ -386,75 +369,6 @@ def _without_runtime_ownership(meta: dict[str, Any] | None) -> dict[str, Any] | 
             key: value for key, value in fast_agent_meta.items() if key != "builtin"
         }
     return meta
-
-
-@dataclass
-class ServerStats:
-    call_counts: Counter = field(default_factory=Counter)
-    last_call_at: datetime | None = None
-    last_error_at: datetime | None = None
-    reconnect_count: int = 0
-
-    def record(self, operation_type: str, success: bool) -> None:
-        self.call_counts[operation_type] += 1
-        now = datetime.now(timezone.utc)
-        self.last_call_at = now
-        if not success:
-            self.last_error_at = now
-
-    def record_reconnect(self) -> None:
-        """Record a successful reconnection."""
-        self.reconnect_count += 1
-
-
-class ServerStatus(BaseModel):
-    server_name: str
-    protocol_mode: Literal["auto", "modern", "legacy"] = "auto"
-    implementation_name: str | None = None
-    implementation_version: str | None = None
-    protocol_version: str | None = None
-    protocol_era: str | None = None
-    supported_protocol_versions: tuple[str, ...] = ()
-    negotiation: str | None = None
-    server_capabilities: ServerCapabilities | None = None
-    client_capabilities: Mapping[str, Any] | None = None
-    client_info_name: str | None = None
-    client_info_version: str | None = None
-    transport: str | None = None
-    is_connected: bool | None = None
-    last_call_at: datetime | None = None
-    last_error_at: datetime | None = None
-    staleness_seconds: float | None = None
-    call_counts: dict[str, int] = Field(default_factory=dict)
-    error_message: str | None = None
-    instructions_available: bool | None = None
-    instructions_enabled: bool | None = None
-    instructions_included: bool | None = None
-    roots_configured: bool | None = None
-    roots_count: int | None = None
-    elicitation_mode: str | None = None
-    sampling_mode: str | None = None
-    spoofing_enabled: bool | None = None
-    session_id: str | None = None
-    subscription_state: str | None = None
-    transport_channels: TransportSnapshot | None = None
-    app_integration_config: AppServerConfig | None = None
-    mcp_skills_enabled: bool | None = None
-    mcp_events_enabled: bool | None = None
-    reconnect_count: int = 0
-    ping_interval_seconds: int | None = None
-    ping_max_missed: int | None = None
-    ping_ok_count: int | None = None
-    ping_fail_count: int | None = None
-    ping_consecutive_failures: int | None = None
-    ping_last_ok_at: datetime | None = None
-    ping_last_fail_at: datetime | None = None
-    ping_last_error: str | None = None
-    ping_activity_buckets: list[str] | None = None
-    ping_activity_bucket_seconds: int | None = None
-    ping_activity_bucket_count: int | None = None
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1604,90 +1518,11 @@ class MCPAggregator(ContextDependent):
         cache_mode: CacheMode = "use",
     ) -> tuple[str, AppServerConfig]:
         """Inspect a single server for supported interactive app resources."""
-        config = AppServerConfig(server_name=server_name)
-        tool_configs = self._app_tool_configs_for_server(
+        return await aggregator_app_integrations.evaluate_app_integrations_for_server(
+            self,
             server_name,
-            config,
-            self._staged_discovery_tools.get(server_name),
-        )
-
-        raw_resources_capability = await self.server_supports_feature(server_name, "resources")
-        supports_resources = bool(raw_resources_capability)
-        config.supports_resources = supports_resources
-        config.tools = tool_configs
-
-        if not supports_resources:
-            return server_name, config
-
-        await self._collect_app_resources(
-            server_name,
-            config,
-            tool_configs,
             cache_mode=cache_mode,
-            strict=cache_mode == "refresh",
-        )
-        self._link_app_tools_to_resources(config, tool_configs)
-        self._warn_if_app_resources_are_unexposed(server_name, config, tool_configs)
-        config.tools = tool_configs
-        return server_name, config
-
-    def _app_tool_configs_for_server(
-        self,
-        server_name: str,
-        config: AppServerConfig,
-        tools: list[NamespacedTool] | None = None,
-    ) -> list[AppToolConfig]:
-        tool_configs: list[AppToolConfig] = []
-        for namespaced_tool in (
-            tools if tools is not None else self._server_to_tool_map.get(server_name, [])
-        ):
-            tool_config = self._app_tool_config(namespaced_tool, config)
-            if tool_config is not None:
-                tool_configs.append(tool_config)
-        return tool_configs
-
-    @staticmethod
-    def _metadata_error_tool_config(
-        namespaced_tool: NamespacedTool,
-        warning: str,
-    ) -> AppToolConfig:
-        return AppToolConfig(
-            tool_name=namespaced_tool.tool.name,
-            namespaced_tool_name=namespaced_tool.namespaced_tool_name,
-            warning=warning,
-        )
-
-    def _app_tool_config(
-        self,
-        namespaced_tool: NamespacedTool,
-        config: AppServerConfig,
-    ) -> AppToolConfig | None:
-        tool_meta = namespaced_tool.tool.meta or {}
-        try:
-            app_metadata = extract_app_tool_metadata(
-                tool_meta,
-                namespaced_tool_name=namespaced_tool.namespaced_tool_name,
-            )
-        except ValueError as exc:
-            warning = str(exc)
-            config.warnings.append(warning)
-            logger.error(warning)
-            return self._metadata_error_tool_config(namespaced_tool, warning)
-
-        if app_metadata is None:
-            return None
-
-        for metadata_warning in app_metadata.warnings:
-            warning = f"Tool '{namespaced_tool.namespaced_tool_name}' {metadata_warning}"
-            config.warnings.append(warning)
-            logger.warning(warning)
-
-        return AppToolConfig(
-            tool_name=namespaced_tool.tool.name,
-            namespaced_tool_name=namespaced_tool.namespaced_tool_name,
-            resource_uri=app_metadata.resource_uri,
-            kind=app_metadata.kind,
-            visibility=app_metadata.visibility,
+            log=logger,
         )
 
     async def _collect_app_resources(
@@ -1699,254 +1534,15 @@ class MCPAggregator(ContextDependent):
         cache_mode: CacheMode = "use",
         strict: bool = False,
     ) -> None:
-        logger.info(
-            "Scanning MCP app resources",
-            data=build_progress_payload(
-                action=ProgressAction.READING_RESOURCE,
-                server_name=server_name,
-                agent_name=self.agent_name,
-                details="Apps",
-            ),
+        await aggregator_app_integrations.collect_app_resources(
+            self,
+            server_name,
+            config,
+            tool_configs,
+            cache_mode=cache_mode,
+            strict=strict,
+            log=logger,
         )
-        try:
-            if cache_mode == "use":
-                resources = await self._list_resources_from_server(
-                    server_name,
-                    check_support=False,
-                )
-            else:
-                resources = await self._list_resources_from_server(
-                    server_name,
-                    check_support=False,
-                    cache_mode=cache_mode,
-                )
-        except Exception as exc:
-            config.warnings.append(f"Failed to list resources: {exc}")
-            logger.error(
-                "MCP app resource scan failed",
-                data=build_progress_payload(
-                    action=ProgressAction.FATAL_ERROR,
-                    server_name=server_name,
-                    agent_name=self.agent_name,
-                    details="Apps",
-                    extra={"error_message": str(exc)},
-                ),
-            )
-            if strict:
-                raise
-            return
-        logger.info(
-            "MCP app resource scan complete",
-            data=build_progress_payload(
-                action=ProgressAction.RESOURCE_READ,
-                server_name=server_name,
-                agent_name=self.agent_name,
-                details="Apps",
-            ),
-        )
-
-        expected_mime_by_uri = {
-            str(tool.resource_uri): expected_mime_type(tool.kind)
-            for tool in tool_configs
-            if tool.resource_uri is not None and tool.kind is not None
-        }
-
-        for resource_entry in resources:
-            uri_str, app_resource = self._app_resource_candidate(resource_entry, config)
-            if app_resource is None:
-                continue
-
-            config.resources.append(app_resource)
-            if cache_mode == "use":
-                await self._read_app_resource(
-                    server_name,
-                    uri_str,
-                    app_resource,
-                    config,
-                    expected_mime_by_uri,
-                    strict=strict,
-                )
-            else:
-                await self._read_app_resource(
-                    server_name,
-                    uri_str,
-                    app_resource,
-                    config,
-                    expected_mime_by_uri,
-                    cache_mode=cache_mode,
-                    strict=strict,
-                )
-
-    @staticmethod
-    def _app_resource_candidate(
-        resource_entry: Resource,
-        config: AppServerConfig,
-    ) -> tuple[str, AppResourceConfig | None]:
-        uri = resource_entry.uri
-        if not uri:
-            return "", None
-
-        uri_str = str(uri)
-        if not uri_str.startswith("ui://"):
-            return uri_str, None
-
-        try:
-            uri_value = AnyUrl(uri_str)
-        except Exception as exc:
-            warning = f"Ignoring app resource candidate '{uri_str}': invalid URI ({exc})"
-            config.warnings.append(warning)
-            logger.debug(warning)
-            return uri_str, None
-
-        entry_meta = getattr(resource_entry, "meta", None)
-        return uri_str, AppResourceConfig(
-            uri=uri_value,
-            meta=dict(entry_meta) if isinstance(entry_meta, dict) else {},
-        )
-
-    async def _read_app_resource(
-        self,
-        server_name: str,
-        uri_str: str,
-        app_resource: AppResourceConfig,
-        config: AppServerConfig,
-        expected_mime_by_uri: dict[str, str],
-        *,
-        cache_mode: CacheMode = "use",
-        strict: bool = False,
-    ) -> None:
-        try:
-            if cache_mode == "use":
-                read_result = await self._get_resource_from_server(server_name, uri_str)
-            else:
-                read_result = await self._get_resource_from_server(
-                    server_name,
-                    uri_str,
-                    cache_mode=cache_mode,
-                )
-        except Exception as exc:
-            warning = f"Failed to read resource '{uri_str}': {exc}"
-            app_resource.warning = warning
-            config.warnings.append(warning)
-            if strict:
-                raise
-            return
-
-        self._apply_app_resource_contents(app_resource, read_result)
-        if not app_resource.is_valid:
-            self._warn_invalid_app_resource(
-                uri_str,
-                app_resource,
-                config,
-                expected_mime_by_uri,
-            )
-
-    @staticmethod
-    def _apply_app_resource_contents(
-        app_resource: AppResourceConfig,
-        read_result: ReadResourceResult,
-    ) -> None:
-        seen_mime_types: list[str] = []
-        for content in read_result.contents:
-            mime_type = content.mime_type
-            if mime_type:
-                seen_mime_types.append(mime_type)
-            if kind := integration_kind_for_mime_type(mime_type):
-                app_resource.mime_type = mime_type
-                app_resource.kind = kind
-
-            content_meta = getattr(content, "meta", None)
-            if isinstance(content_meta, dict):
-                app_resource.meta.update(content_meta)
-
-        if app_resource.mime_type is None and seen_mime_types:
-            app_resource.mime_type = seen_mime_types[0]
-
-    @staticmethod
-    def _warn_invalid_app_resource(
-        uri_str: str,
-        app_resource: AppResourceConfig,
-        config: AppServerConfig,
-        expected_mime_by_uri: dict[str, str],
-    ) -> None:
-        observed_type = app_resource.mime_type or "unknown MIME type"
-        expected_mime_type = expected_mime_by_uri.get(uri_str)
-        openai_mime_type, mcp_apps_mime_type = supported_mime_types()
-        expected_label = (
-            f"'{expected_mime_type}'"
-            if expected_mime_type
-            else f"'{openai_mime_type}' or '{mcp_apps_mime_type}'"
-        )
-        warning = f"served as '{observed_type}' instead of {expected_label}"
-        app_resource.warning = warning
-        config.warnings.append(f"{uri_str}: {warning}")
-
-    def _link_app_tools_to_resources(
-        self,
-        config: AppServerConfig,
-        tool_configs: list[AppToolConfig],
-    ) -> None:
-        resource_lookup = {str(resource.uri): resource for resource in config.resources}
-        for tool_config in tool_configs:
-            if tool_config.resource_uri is None:
-                continue
-
-            resource_match = resource_lookup.get(str(tool_config.resource_uri))
-            if not resource_match:
-                self._warn_missing_app_resource(tool_config, config)
-                continue
-
-            self._apply_app_tool_resource_match(tool_config, resource_match, config)
-
-    @staticmethod
-    def _warn_missing_app_resource(
-        tool_config: AppToolConfig,
-        config: AppServerConfig,
-    ) -> None:
-        resource_label = tool_config.kind.display_name if tool_config.kind else "App integration"
-        warning = (
-            f"Tool '{tool_config.namespaced_tool_name}' references missing "
-            f"{resource_label} resource '{tool_config.resource_uri}'"
-        )
-        tool_config.warning = warning
-        config.warnings.append(warning)
-        logger.error(warning)
-
-    @staticmethod
-    def _apply_app_tool_resource_match(
-        tool_config: AppToolConfig,
-        resource_match: AppResourceConfig,
-        config: AppServerConfig,
-    ) -> None:
-        if tool_config.kind is None:
-            return
-        required_mime_type = expected_mime_type(tool_config.kind)
-        if resource_match.kind is tool_config.kind:
-            tool_config.linked_resource_uri = resource_match.uri
-
-        if tool_config.is_valid:
-            return
-
-        warning = (
-            f"Tool '{tool_config.namespaced_tool_name}' references resource "
-            f"'{resource_match.uri}' served as '{resource_match.mime_type or 'unknown'}' "
-            f"instead of '{required_mime_type}'"
-        )
-        tool_config.warning = warning
-        config.warnings.append(warning)
-        logger.warning(warning)
-
-    @staticmethod
-    def _warn_if_app_resources_are_unexposed(
-        server_name: str,
-        config: AppServerConfig,
-        tool_configs: list[AppToolConfig],
-    ) -> None:
-        valid_tool_count = sum(1 for tool in tool_configs if tool.is_valid)
-        if config.enabled and valid_tool_count == 0:
-            warning = f"App resources detected on server '{server_name}' but no tools expose them"
-            config.warnings.append(warning)
-            logger.warning(warning)
 
     def _display_startup_state(self) -> None:
         """Record discovered interactive app integration state."""
@@ -2178,324 +1774,20 @@ class MCPAggregator(ContextDependent):
         self, server_name: str, operation_type: str, success: bool
     ) -> None:
         """Notify transport metrics of activity for stdio servers to create activity timeline."""
-        if not self._persistent_connection_manager:
-            return
-
-        try:
-            # Get the server connection and check if it's stdio transport
-            server_conn = self._persistent_connection_manager.running_servers.get(server_name)
-            if not server_conn:
-                return
-
-            server_config = server_conn.server_config
-            if server_config.transport != "stdio":
-                return
-
-            # Get transport metrics and emit synthetic message event
-            transport_metrics = server_conn.transport_metrics
-            if transport_metrics:
-                # Import here to avoid circular imports
-                from fast_agent.mcp.transport_tracking import ChannelEvent
-
-                # Create a synthetic message event to represent the MCP operation
-                event = ChannelEvent(
-                    channel="stdio",
-                    event_type="message",
-                    detail=f"{operation_type} ({'success' if success else 'error'})",
-                )
-                transport_metrics.record_event(event)
-        except Exception:
-            # Don't let transport tracking errors break normal operation
-            logger.debug(
-                f"Failed to notify stdio transport activity for {server_name}", exc_info=True
-            )
+        await aggregator_status.notify_stdio_transport_activity(
+            self, server_name, operation_type, success, log=logger
+        )
 
     async def get_server_instructions(self) -> dict[str, tuple[str | None, list[str]]]:
-        """
-        Get instructions from currently-connected servers along with their tool names.
-
-        Returns:
-            Dict mapping server name to tuple of (instructions, list of tool names).
-
-        Notes:
-            This method must not implicitly connect to servers. Connection is controlled
-            by `load_servers()` (and its `load_on_start` / `force_connect` behavior).
-            This ensures optional MCP servers don't get launched just because an agent
-            prompt contains the `{{serverInstructions}}` placeholder.
-        """
-        instructions: dict[str, tuple[str | None, list[str]]] = {}
-
-        if not self.connection_persistence:
-            return instructions
-
-        manager = self._persistent_connection_manager
-        if manager is None:
-            return instructions
-
-        # Only read from already-running server connections to avoid implicit connects.
-        running_servers = manager.running_servers
-        for server_name in self.server_names:
-            server_conn = running_servers.get(server_name)
-            if not server_conn:
-                continue
-
-            try:
-                if not server_conn.is_healthy():
-                    continue
-            except Exception:
-                continue
-
-            tool_names = [
-                namespaced_tool.tool.name
-                for _, namespaced_tool in self._namespaced_tool_map.items()
-                if namespaced_tool.server_name == server_name
-            ]
-
-            try:
-                instructions[self.server_display_name(server_name)] = (
-                    server_conn.server_instructions,
-                    tool_names,
-                )
-            except Exception as e:
-                logger.debug(f"Failed to get instructions from server {server_name}: {e}")
-
-        return instructions
+        """Get instructions from currently-connected servers along with their tool names."""
+        return await aggregator_status.get_server_instructions(self, log=logger)
 
     async def collect_server_status(self) -> dict[str, ServerStatus]:
         """Return aggregated status information for each configured server."""
-        if not self.initialized:
-            await self.load_servers()
-
-        now = datetime.now(timezone.utc)
-        status_map: dict[str, ServerStatus] = {}
-
-        for server_name in self.server_names:
-            status = self._server_status_from_stats(server_name, now)
-            server_cfg, server_conn = await self._collect_persistent_server_status(
-                server_name,
-                status,
-            )
-            if server_cfg is None:
-                server_cfg = self._server_config_for_status(server_name)
-
-            self._apply_config_status(status, server_cfg, server_conn)
-            if status.server_capabilities is None:
-                status.server_capabilities = await self._capabilities_for_status(server_name)
-            status.mcp_skills_enabled = server_supports_mcp_skills(status.server_capabilities)
-            status.mcp_events_enabled = server_supports_mcp_events(status.server_capabilities)
-            status_map[server_name] = status
-
-        return status_map
+        return await aggregator_status.collect_server_status(self, log=logger)
 
     async def _capabilities_for_status(self, server_name: str) -> ServerCapabilities | None:
-        async with self._capabilities_cache_lock:
-            cached = self._capabilities_cache.get(server_name)
-        if cached is not None:
-            return cached
-
-        manager = self._persistent_connection_manager
-        if self.connection_persistence and manager is not None:
-            with suppress(Exception):
-                async with manager._lock:
-                    server_conn = manager.running_servers.get(server_name)
-                return server_conn.server_capabilities if server_conn else None
-        return None
-
-    def _server_status_from_stats(self, server_name: str, now: datetime) -> ServerStatus:
-        stats = self._server_stats.get(server_name)
-        last_call = stats.last_call_at if stats else None
-        return ServerStatus(
-            server_name=server_name,
-            last_call_at=last_call,
-            last_error_at=stats.last_error_at if stats else None,
-            staleness_seconds=(now - last_call).total_seconds() if last_call else None,
-            call_counts=dict(stats.call_counts) if stats else {},
-            reconnect_count=stats.reconnect_count if stats else 0,
-            app_integration_config=self._app_integration_configs.get(server_name),
-        )
-
-    async def _collect_persistent_server_status(
-        self,
-        server_name: str,
-        status: ServerStatus,
-    ) -> tuple[MCPServerSettings | None, ServerConnection | None]:
-        manager = self._persistent_connection_manager
-        if not self.connection_persistence or manager is None:
-            return None, None
-
-        server_conn: ServerConnection | None = None
-        server_cfg: MCPServerSettings | None = None
-        try:
-            async with manager._lock:
-                server_conn = manager.running_servers.get(server_name)
-            if server_conn is None:
-                status.is_connected = False
-                return None, None
-
-            server_cfg = server_conn.server_config
-            self._apply_connection_status(status, server_conn)
-        except Exception as exc:
-            logger.debug(
-                f"Failed to collect status for server '{server_name}'",
-                data={"error": str(exc)},
-            )
-        return server_cfg, server_conn
-
-    def _apply_connection_status(
-        self,
-        status: ServerStatus,
-        server_conn: ServerConnection,
-    ) -> None:
-        implementation = server_conn.server_implementation
-        if implementation is not None:
-            status.implementation_name = implementation.name
-            status.implementation_version = implementation.version
-        status.protocol_version = server_conn.protocol_version
-        status.protocol_era = server_conn.protocol_era
-        status.supported_protocol_versions = server_conn.supported_protocol_versions
-        status.negotiation = server_conn.negotiation
-
-        status.server_capabilities = server_conn.server_capabilities
-        status.mcp_skills_enabled = server_supports_mcp_skills(server_conn.server_capabilities)
-        status.mcp_events_enabled = server_supports_mcp_events(server_conn.server_capabilities)
-        client_info = server_conn._callback_runtime.client_info
-        status.client_info_name = client_info.name
-        status.client_info_version = client_info.version
-
-        if server_conn._initialized_event.is_set():
-            status.is_connected = server_conn.is_healthy()
-        else:
-            status.is_connected = False
-            status.error_message = status.error_message or "initializing..."
-
-        status.error_message = status.error_message or server_conn._error_message
-        status.instructions_available = server_conn.server_instructions_available
-        status.instructions_enabled = server_conn.server_instructions_enabled
-        status.instructions_included = bool(server_conn.server_instructions)
-        status.subscription_state = server_conn.subscription_state
-
-        self._apply_ping_status(status, server_conn)
-        self._apply_session_status(status, server_conn)
-        self._apply_transport_status(status, server_conn)
-
-    @staticmethod
-    def _apply_ping_status(status: ServerStatus, server_conn: ServerConnection) -> None:
-        server_cfg = server_conn.server_config
-        status.ping_interval_seconds = server_cfg.ping_interval_seconds
-        status.ping_max_missed = server_cfg.max_missed_pings
-        status.ping_ok_count = server_conn._ping_ok_count
-        status.ping_fail_count = server_conn._ping_fail_count
-        status.ping_consecutive_failures = server_conn._ping_consecutive_failures
-        status.ping_last_ok_at = server_conn._ping_last_ok_at
-        status.ping_last_fail_at = server_conn._ping_last_fail_at
-        status.ping_last_error = server_conn._ping_last_error
-
-    def _apply_session_status(
-        self,
-        status: ServerStatus,
-        server_conn: ServerConnection,
-    ) -> None:
-        status.elicitation_mode = server_conn._callback_runtime.effective_elicitation_mode
-        status.session_id = server_conn.session_id
-
-    def _apply_transport_status(
-        self,
-        status: ServerStatus,
-        server_conn: ServerConnection,
-    ) -> None:
-        transport_snapshot = self._transport_snapshot_for_status(server_conn)
-        status.transport_channels = transport_snapshot
-
-        bucket_seconds = (
-            transport_snapshot.activity_bucket_seconds
-            if transport_snapshot and transport_snapshot.activity_bucket_seconds
-            else 30
-        )
-        bucket_count = (
-            transport_snapshot.activity_bucket_count
-            if transport_snapshot and transport_snapshot.activity_bucket_count
-            else 20
-        )
-        status.ping_activity_buckets = server_conn.build_ping_activity_buckets(
-            bucket_seconds,
-            bucket_count,
-        )
-        status.ping_activity_bucket_seconds = bucket_seconds
-        status.ping_activity_bucket_count = bucket_count
-
-    @staticmethod
-    def _transport_snapshot_for_status(
-        server_conn: ServerConnection,
-    ) -> TransportSnapshot | None:
-        metrics = server_conn.transport_metrics
-        if metrics is None:
-            return None
-        try:
-            return metrics.snapshot()
-        except Exception:
-            logger.debug(
-                f"Failed to snapshot transport metrics for server '{server_conn.server_name}'",
-                exc_info=True,
-            )
-            return None
-
-    def _server_config_for_status(self, server_name: str) -> MCPServerSettings | None:
-        server_registry = self.context.server_registry if self.context else None
-        if server_registry is None:
-            return None
-        try:
-            return server_registry.get_server_config(server_name)
-        except Exception:
-            return None
-
-    def _apply_config_status(
-        self,
-        status: ServerStatus,
-        server_cfg: MCPServerSettings | None,
-        server_conn: ServerConnection | None,
-    ) -> None:
-        if server_cfg is None:
-            status.sampling_mode = status.sampling_mode or self._auto_sampling_mode()
-            return
-
-        if status.instructions_enabled is None:
-            status.instructions_enabled = server_cfg.include_instructions
-        status.protocol_mode = server_cfg.protocol_mode
-        roots = server_cfg.roots
-        status.roots_configured = bool(roots)
-        status.roots_count = len(roots) if roots else 0
-        status.transport = server_cfg.transport or status.transport
-        elicitation = server_cfg.elicitation
-        if elicitation:
-            status.elicitation_mode = elicitation.mode
-        status.ping_interval_seconds = (
-            status.ping_interval_seconds or server_cfg.ping_interval_seconds
-        )
-        status.ping_max_missed = status.ping_max_missed or server_cfg.max_missed_pings
-        status.spoofing_enabled = server_cfg.implementation is not None
-        if status.implementation_name is None and server_cfg.implementation is not None:
-            status.implementation_name = server_cfg.implementation.name
-            status.implementation_version = server_cfg.implementation.version
-        self._apply_config_session_id(status, server_cfg)
-        status.sampling_mode = (
-            "configured" if server_cfg.sampling is not None else self._auto_sampling_mode()
-        )
-
-    def _apply_config_session_id(
-        self,
-        status: ServerStatus,
-        server_cfg: MCPServerSettings,
-    ) -> None:
-        if status.session_id is not None:
-            return
-        if server_cfg.transport == "stdio":
-            status.session_id = "local"
-
-    def _auto_sampling_mode(self) -> Literal["auto", "off"]:
-        auto_sampling = True
-        if self.context and self.context.config is not None and self.context.config.mcp is not None:
-            auto_sampling = self.context.config.mcp.client.auto_sampling
-        return "auto" if auto_sampling else "off"
+        return await aggregator_status.capabilities_for_status(self, server_name)
 
     async def get_app_integration_configs(self) -> dict[str, AppServerConfig]:
         """Expose discovered app integration configurations keyed by server."""
@@ -3337,40 +2629,13 @@ class MCPAggregator(ContextDependent):
         arguments: dict[str, str] | None = None,
         server_name: str | None = None,
     ) -> GetPromptResult:
-        """
-        Get a prompt from a server.
-
-        :param prompt_name: Name of the prompt, optionally namespaced with server name
-                           using the format 'server_name-prompt_name'
-        :param arguments: Optional dictionary of string arguments to pass to the prompt template
-                         for templating
-        :param server_name: Optional name of the server to get the prompt from. If not provided
-                          and prompt_name is not namespaced, will search all servers.
-        :return: GetPromptResult containing the prompt description and messages, with
-                 fast-agent display metadata in ``meta``
-        """
-        if not self.initialized:
-            await self.load_servers()
-
-        prompt = self._resolve_prompt_name(prompt_name, server_name)
-        if prompt.server_name:
-            return await self._get_prompt_from_specific_server(prompt, arguments)
-
-        # No specific server - use the cache to find servers that have this prompt
-        logger.debug(f"Searching for prompt '{prompt.local_name}' using cache")
-        cached_result = await self._search_cached_prompt_servers(prompt.local_name, arguments)
-        if cached_result is not None:
-            return cached_result
-
-        fallback_result = await self._search_all_prompt_servers(prompt.local_name, arguments)
-        if fallback_result is not None:
-            return fallback_result
-
-        # If we get here, we couldn't find the prompt on any server
-        logger.info(f"Prompt '{prompt.local_name}' not found on any server")
-        return GetPromptResult(
-            description=f"Prompt '{prompt.local_name}' not found on any server",
-            messages=[],
+        """Get a prompt from a server."""
+        return await aggregator_prompts.get_prompt(
+            self,
+            prompt_name,
+            arguments=arguments,
+            server_name=server_name,
+            log=logger,
         )
 
     def _resolve_prompt_name(
@@ -3378,334 +2643,18 @@ class MCPAggregator(ContextDependent):
         prompt_name: str,
         server_name: str | None,
     ) -> _PromptNameResolution:
-        if server_name:
-            return _PromptNameResolution(
-                server_name=self._resolve_server_key(server_name),
-                local_name=prompt_name,
-            )
-        if not is_namespaced_name(prompt_name):
-            return _PromptNameResolution(server_name=None, local_name=prompt_name)
-
-        potential_server, local_name = prompt_name.split(SEP, 1)
-        resolved_server = self._resolve_server_key(potential_server)
-        if resolved_server in self.server_names:
-            return _PromptNameResolution(server_name=resolved_server, local_name=local_name)
-
-        return _PromptNameResolution(server_name=None, local_name=prompt_name)
-
-    async def _get_prompt_from_specific_server(
-        self,
-        prompt: _PromptNameResolution,
-        arguments: dict[str, str] | None,
-    ) -> GetPromptResult:
-        server_name = prompt.server_name
-        if server_name is None:
-            raise ValueError("Expected resolved prompt server")
-
-        unavailable = await self._prompt_server_unavailable_result(server_name)
-        if unavailable is not None:
-            return unavailable
-
-        if await self._cached_prompt_missing(server_name, prompt.local_name):
-            logger.debug(
-                f"Prompt '{prompt.local_name}' not found in cache for server '{server_name}'"
-            )
-            return GetPromptResult(
-                description=f"Prompt '{prompt.local_name}' not found on server '{server_name}'",
-                messages=[],
-            )
-
-        result = await self._fetch_prompt_from_server(
-            server_name,
-            prompt.local_name,
-            arguments,
-            error_factory=lambda msg: GetPromptResult(description=msg, messages=[]),
-        )
-        if result and result.messages:
-            return self._prompt_result_with_metadata(
-                result, server_name, prompt.local_name, arguments
-            )
-        return result or GetPromptResult(
-            description=f"Prompt '{prompt.local_name}' not found on server '{server_name}'",
-            messages=[],
-        )
-
-    async def _prompt_server_unavailable_result(
-        self,
-        server_name: str,
-    ) -> GetPromptResult | None:
-        if not await self.validate_server(server_name):
-            logger.error(f"Error: Server '{server_name}' not found")
-            return GetPromptResult(
-                description=f"Error: Server '{server_name}' not found",
-                messages=[],
-            )
-
-        if await self.server_supports_feature(server_name, "prompts"):
-            return None
-
-        logger.debug(f"Server '{server_name}' does not support prompts")
-        return GetPromptResult(
-            description=f"Server '{server_name}' does not support prompts",
-            messages=[],
-        )
-
-    async def _cached_prompt_missing(self, server_name: str, prompt_name: str) -> bool:
-        if not prompt_name:
-            return False
-        async with self._prompt_cache_lock:
-            if server_name not in self._prompt_cache:
-                return False
-            prompt_names = {prompt.name for prompt in self._prompt_cache[server_name]}
-            return prompt_name not in prompt_names
-
-    async def _search_cached_prompt_servers(
-        self,
-        prompt_name: str,
-        arguments: dict[str, str] | None,
-    ) -> GetPromptResult | None:
-        potential_servers = await self._servers_with_cached_prompt(prompt_name)
-        if not potential_servers:
-            logger.debug(f"Prompt '{prompt_name}' not found in any server's cache")
-            return None
-
-        logger.debug(f"Found prompt '{prompt_name}' in cache for servers: {potential_servers}")
-        return await self._search_prompt_servers(
-            potential_servers,
-            prompt_name,
-            arguments,
-            update_cache_on_hit=False,
-        )
-
-    async def _servers_with_cached_prompt(self, prompt_name: str) -> list[str]:
-        potential_servers = []
-        async with self._prompt_cache_lock:
-            for s_name, prompt_list in self._prompt_cache.items():
-                if any(prompt.name == prompt_name for prompt in prompt_list):
-                    potential_servers.append(s_name)
-        return potential_servers
-
-    async def _search_all_prompt_servers(
-        self,
-        prompt_name: str,
-        arguments: dict[str, str] | None,
-    ) -> GetPromptResult | None:
-        supported_servers = []
-        for s_name in self.server_names:
-            if await self._server_supports_prompts(s_name):
-                supported_servers.append(s_name)
-            else:
-                logger.debug(
-                    f"Server '{s_name}' does not support prompts, skipping from fallback search"
-                )
-
-        return await self._search_prompt_servers(
-            supported_servers,
-            prompt_name,
-            arguments,
-            update_cache_on_hit=True,
-        )
-
-    async def _search_prompt_servers(
-        self,
-        server_names: list[str],
-        prompt_name: str,
-        arguments: dict[str, str] | None,
-        *,
-        update_cache_on_hit: bool,
-    ) -> GetPromptResult | None:
-        for s_name in server_names:
-            if not await self._server_supports_prompts(s_name):
-                logger.debug(f"Server '{s_name}' does not support prompts, skipping")
-                continue
-
-            result = await self._fetch_prompt_quietly(s_name, prompt_name, arguments)
-            if not result or not result.messages:
-                continue
-
-            logger.debug(f"Successfully retrieved prompt '{prompt_name}' from server '{s_name}'")
-            if update_cache_on_hit:
-                await self._cache_prompt_from_server(s_name, prompt_name)
-            return self._prompt_result_with_metadata(result, s_name, prompt_name, arguments)
-        return None
-
-    async def _fetch_prompt_quietly(
-        self,
-        server_name: str,
-        prompt_name: str,
-        arguments: dict[str, str] | None,
-    ) -> GetPromptResult | None:
-        try:
-            return await self._fetch_prompt_from_server(
-                server_name,
-                prompt_name,
-                arguments,
-                error_factory=lambda _: None,
-            )
-        except Exception as e:
-            logger.debug(f"Error retrieving prompt from server '{server_name}': {e}")
-            return None
-
-    async def _fetch_prompt_from_server(
-        self,
-        server_name: str,
-        prompt_name: str,
-        arguments: dict[str, str] | None,
-        *,
-        error_factory: Callable[[str], GetPromptResult | None],
-    ) -> GetPromptResult | None:
-        return await self._execute_on_server(
-            server_name=server_name,
-            operation_type="prompts/get",
-            operation_name=prompt_name or "default",
-            method_name="get_prompt",
-            method_args=self._prompt_method_args(prompt_name, arguments),
-            error_factory=error_factory,
-        )
-
-    @staticmethod
-    def _prompt_method_args(
-        prompt_name: str,
-        arguments: dict[str, str] | None,
-    ) -> dict[str, Any]:
-        method_args: dict[str, Any] = {"name": prompt_name} if prompt_name else {}
-        if arguments:
-            method_args["arguments"] = arguments
-        return method_args
-
-    def _prompt_result_with_metadata(
-        self,
-        result: GetPromptResult,
-        server_name: str,
-        prompt_name: str,
-        arguments: dict[str, str] | None,
-    ) -> GetPromptResult:
-        return with_prompt_metadata(
-            result,
-            namespaced_name=create_namespaced_name(
-                self.server_display_name(server_name),
-                prompt_name,
-            ),
-            arguments=arguments,
-        )
-
-    async def _cache_prompt_from_server(self, server_name: str, prompt_name: str) -> None:
-        with suppress(Exception):
-            prompt_list_result: ListPromptsResult | None = await self._execute_on_server(
-                server_name=server_name,
-                operation_type="prompts/list",
-                operation_name="",
-                method_name="list_prompts",
-                error_factory=lambda _: None,
-            )
-            if prompt_list_result is None:
-                return
-
-            matching_prompt = next(
-                (prompt for prompt in prompt_list_result.prompts if prompt.name == prompt_name),
-                None,
-            )
-            if matching_prompt is None:
-                return
-
-            async with self._prompt_cache_lock:
-                cached_prompts = self._prompt_cache.setdefault(server_name, [])
-                if all(prompt.name != prompt_name for prompt in cached_prompts):
-                    cached_prompts.append(matching_prompt)
+        return aggregator_prompts.resolve_prompt_name(self, prompt_name, server_name)
 
     async def list_prompts(
         self, server_name: str | None = None, agent_name: str | None = None
     ) -> Mapping[str, list[Prompt]]:
-        """
-        List available prompts from one or all servers.
-
-        :param server_name: Optional server name to list prompts from. If not provided,
-                           lists prompts from all servers.
-        :param agent_name: Optional agent name (ignored at this level, used by multi-agent apps)
-        :return: Dictionary mapping server names to lists of Prompt objects
-        """
-        if not self.initialized:
-            await self.load_servers()
-
-        if server_name:
-            return await self._list_prompts_for_server(server_name)
-
-        cached_results = await self._cached_prompts_for_all_servers()
-        if cached_results is not None:
-            return cached_results
-
-        results: dict[str, list[Prompt]] = {}
-        supported_servers: list[str] = []
-        for s_name in self.server_names:
-            if await self._server_supports_prompts(s_name):
-                supported_servers.append(s_name)
-            else:
-                logger.debug(f"Server '{s_name}' does not support prompts, skipping")
-                results[self.server_display_name(s_name)] = []
-
-        for s_name in supported_servers:
-            results[self.server_display_name(s_name)] = await self._fetch_and_cache_prompts(s_name)
-
-        logger.debug(f"Available prompts across servers: {results}")
-        return results
-
-    async def _list_prompts_for_server(self, server_name: str) -> dict[str, list[Prompt]]:
-        server_name = self._resolve_server_key(server_name)
-        if server_name not in self.server_names:
-            logger.error(f"Server '{server_name}' not found")
-            return {}
-
-        cached_prompts = await self._cached_prompts_for_server(server_name)
-        display_name = self.server_display_name(server_name)
-        if cached_prompts is not None:
-            return {display_name: cached_prompts}
-
-        if not await self._server_supports_prompts(server_name):
-            logger.debug(f"Server '{server_name}' does not support prompts")
-            return {display_name: []}
-
-        return {display_name: await self._fetch_and_cache_prompts(server_name)}
-
-    async def _cached_prompts_for_server(self, server_name: str) -> list[Prompt] | None:
-        async with self._prompt_cache_lock:
-            if server_name not in self._prompt_cache:
-                return None
-            logger.debug(f"Returning cached prompts for server '{server_name}'")
-            return self._prompt_cache[server_name]
-
-    async def _cached_prompts_for_all_servers(self) -> dict[str, list[Prompt]] | None:
-        async with self._prompt_cache_lock:
-            if not all(s_name in self._prompt_cache for s_name in self.server_names):
-                return None
-            logger.debug("Returning cached prompts for all servers")
-            return {
-                self.server_display_name(server_name): prompts
-                for server_name, prompts in self._prompt_cache.items()
-            }
-
-    async def _server_supports_prompts(self, server_name: str) -> bool:
-        capabilities = await self.get_capabilities(server_name)
-        return bool(capabilities and capabilities.prompts)
-
-    async def _fetch_and_cache_prompts(self, server_name: str) -> list[Prompt]:
-        try:
-            result: ListPromptsResult | None = await self._execute_on_server(
-                server_name=server_name,
-                operation_type="prompts/list",
-                operation_name="",
-                method_name="list_prompts",
-                error_factory=lambda _: None,
-            )
-            if result is None:
-                return []
-
-            prompts = result.prompts
-            async with self._prompt_cache_lock:
-                self._prompt_cache[server_name] = prompts
-            return prompts
-        except Exception as e:
-            logger.debug(f"Error fetching prompts from {server_name}: {e}")
-            return []
+        """List available prompts from one or all servers."""
+        return await aggregator_prompts.list_prompts(
+            self,
+            server_name=server_name,
+            agent_name=agent_name,
+            log=logger,
+        )
 
     async def _handle_tool_list_changed(self, server_name: str) -> None:
         """
@@ -3814,54 +2763,13 @@ class MCPAggregator(ContextDependent):
         *,
         cache_mode: CacheMode = "use",
     ) -> ReadResourceResult:
-        """
-        Get a resource directly from an MCP server by URI.
-        If server_name is None, will search all available servers.
-
-        Args:
-            resource_uri: URI of the resource to retrieve
-            server_name: Optional name of the MCP server to retrieve the resource from
-
-        Returns:
-            ReadResourceResult object containing the resource content
-
-        Raises:
-            ValueError: If the server doesn't exist or the resource couldn't be found
-        """
-        if not self.initialized:
-            await self.load_servers()
-
-        # If specific server requested, use only that server
-        if server_name is not None:
-            server_name = self._resolve_server_key(server_name)
-            if server_name not in self.server_names:
-                raise ValueError(f"Server '{server_name}' not found")
-
-            # Get the resource from the specified server
-            return await self._get_resource_from_server(
-                server_name,
-                resource_uri,
-                cache_mode=cache_mode,
-            )
-
-        # If no server specified, search all servers
-        if not self.server_names:
-            raise ValueError("No servers available to get resource from")
-
-        # Try each server in order - simply attempt to get the resource
-        for s_name in self.server_names:
-            try:
-                return await self._get_resource_from_server(
-                    s_name,
-                    resource_uri,
-                    cache_mode=cache_mode,
-                )
-            except Exception:
-                # Continue to next server if not found
-                continue
-
-        # If we reach here, we couldn't find the resource on any server
-        raise ValueError(f"Resource '{resource_uri}' not found on any server")
+        """Get a resource directly from an MCP server by URI."""
+        return await aggregator_resources.get_resource(
+            self,
+            resource_uri,
+            server_name=server_name,
+            cache_mode=cache_mode,
+        )
 
     async def _execute_resource_read(
         self,
@@ -3874,98 +2782,18 @@ class MCPAggregator(ContextDependent):
         extra_args: dict[str, Any] | None = None,
         cache_mode: CacheMode | None = None,
     ) -> Any:
-        """Shared implementation behind ``get_resource`` and ``read_directory``.
-
-        Both ``resources/read`` and ``resources/directory/read`` share the same
-        shape: verify the resources capability, emit a READING_RESOURCE progress
-        event, validate the URI, dispatch via ``_execute_on_server``, and treat a
-        ``None`` result as not-found. ``noun`` ("Resource"/"Directory") is woven
-        into the error messages.
-        """
-        # Check if server supports resources capability
-        if not await self.server_supports_feature(server_name, "resources"):
-            raise ValueError(f"Server '{server_name}' does not support resources")
-
-        logger.info(
-            "Requesting resource",
-            data=build_progress_payload(
-                action=ProgressAction.READING_RESOURCE,
-                server_name=server_name,
-                agent_name=self.agent_name,
-                details=uri,
-                extra={"resource_uri": uri},
-            ),
+        """Shared implementation behind ``get_resource`` and ``read_directory``."""
+        return await aggregator_resources.execute_resource_read(
+            self,
+            server_name,
+            uri=uri,
+            operation_type=operation_type,
+            method_name=method_name,
+            noun=noun,
+            extra_args=extra_args,
+            cache_mode=cache_mode,
+            log=logger,
         )
-
-        try:
-            uri_value = canonical_resource_uri(uri)
-        except Exception as e:
-            raise ValueError(f"Invalid {noun.lower()} URI: {uri}. Error: {e}") from e
-
-        method_args: dict[str, Any] = {"uri": uri_value}
-        if extra_args:
-            method_args.update(extra_args)
-        if cache_mode is not None and method_name == "read_resource":
-            method_args["cache_mode"] = cache_mode
-
-        try:
-            result = await self._execute_on_server(
-                server_name=server_name,
-                operation_type=operation_type,
-                operation_name=uri,
-                method_name=method_name,
-                method_args=method_args,
-                # Don't create ValueError, just return None on error so we can catch it.
-            )
-        except Exception as exc:
-            logger.error(
-                f"{noun} read failed",
-                data=build_progress_payload(
-                    action=ProgressAction.FATAL_ERROR,
-                    server_name=server_name,
-                    agent_name=self.agent_name,
-                    details=uri,
-                    extra={
-                        "resource_uri": uri,
-                        "error_message": str(exc),
-                    },
-                ),
-            )
-            raise
-
-        # If result is None, the resource was not found
-        if result is None:
-            error = ValueError(f"{noun} '{uri}' not found on server '{server_name}'")
-            logger.error(
-                f"{noun} read failed",
-                data=build_progress_payload(
-                    action=ProgressAction.FATAL_ERROR,
-                    server_name=server_name,
-                    agent_name=self.agent_name,
-                    details=uri,
-                    extra={
-                        "resource_uri": uri,
-                        "error_message": str(error),
-                    },
-                ),
-            )
-            raise error
-
-        logger.info(
-            f"{noun} read complete",
-            data=build_progress_payload(
-                action=ProgressAction.RESOURCE_READ,
-                server_name=server_name,
-                agent_name=self.agent_name,
-                details=uri,
-                extra={
-                    "resource_uri": uri,
-                    "success": True,
-                },
-            ),
-        )
-
-        return result
 
     async def _get_resource_from_server(
         self,
@@ -3975,13 +2803,11 @@ class MCPAggregator(ContextDependent):
         cache_mode: CacheMode = "use",
     ) -> ReadResourceResult:
         """Internal helper method to get a resource from a specific server."""
-        return await self._execute_resource_read(
+        return await aggregator_resources.get_resource_from_server(
+            self,
             server_name,
-            uri=resource_uri,
-            operation_type="resources/read",
-            method_name="read_resource",
-            noun="Resource",
-            cache_mode=cache_mode if cache_mode != "use" else None,
+            resource_uri,
+            cache_mode=cache_mode,
         )
 
     async def read_directory(
@@ -3991,26 +2817,13 @@ class MCPAggregator(ContextDependent):
         server_name: str | None = None,
         cursor: str | None = None,
     ) -> ReadResourceDirectoryResult:
-        """List the direct children of a directory resource via SEP-2640.
-
-        Routes ``resources/directory/read`` only to servers that declared
-        ``directoryRead: true`` and the resources capability.
-
-        ``server_name`` is required: a walk is scoped to the one server hosting
-        the skill. Unlike ``get_resource`` we don't fan out, since a same-named
-        directory URI on another server would read off the wrong server.
-        """
-        if not self.initialized:
-            await self.load_servers()
-
-        if server_name is None:
-            raise ValueError("read_directory requires an explicit server_name")
-        server_name = self._resolve_server_key(server_name)
-        if server_name not in self.server_names:
-            raise ValueError(f"Server '{server_name}' not found")
-        if not server_supports_directory_read(await self.get_capabilities(server_name)):
-            raise ValueError(f"Server '{server_name}' does not support directoryRead")
-        return await self._read_directory_from_server(server_name, uri, cursor=cursor)
+        """List the direct children of a directory resource via SEP-2640."""
+        return await aggregator_resources.read_directory(
+            self,
+            uri,
+            server_name=server_name,
+            cursor=cursor,
+        )
 
     async def list_skills(
         self,
@@ -4018,17 +2831,7 @@ class MCPAggregator(ContextDependent):
         cursor: str | None = None,
     ) -> ListSkillsResult:
         """List skills from one server via the SEP-2640 extension."""
-        if not self.initialized:
-            await self.load_servers()
-
-        server_name = self._resolve_server_key(server_name)
-        if server_name not in self.server_names:
-            raise ValueError(f"Server '{server_name}' not found")
-        if not server_supports_mcp_skills(await self.get_capabilities(server_name)):
-            raise ValueError(f"Server '{server_name}' does not support the skills extension")
-        if not await self.server_supports_feature(server_name, "resources"):
-            raise ValueError(f"Server '{server_name}' does not support resources")
-        return await self._list_skills_from_server(server_name, cursor=cursor)
+        return await aggregator_resources.list_skills(self, server_name, cursor=cursor)
 
     async def _list_skills_from_server(
         self,
@@ -4037,38 +2840,15 @@ class MCPAggregator(ContextDependent):
         cursor: str | None = None,
     ) -> ListSkillsResult:
         """Internal helper to call ``skills/list`` on a server."""
-        method_args = {"cursor": cursor} if cursor is not None else None
-        return await self._execute_on_server(
-            server_name=server_name,
-            operation_type="skills/list",
-            operation_name="",
-            method_name="list_skills",
-            method_args=method_args,
-        )
+        return await aggregator_resources.list_skills_from_server(self, server_name, cursor=cursor)
 
     async def get_skill(self, uri: str, server_name: str) -> GetSkillResult:
         """Get one skill entry from a specific server via SEP-2640."""
-        if not self.initialized:
-            await self.load_servers()
-
-        server_name = self._resolve_server_key(server_name)
-        if server_name not in self.server_names:
-            raise ValueError(f"Server '{server_name}' not found")
-        if not server_supports_mcp_skills(await self.get_capabilities(server_name)):
-            raise ValueError(f"Server '{server_name}' does not support the skills extension")
-        if not await self.server_supports_feature(server_name, "resources"):
-            raise ValueError(f"Server '{server_name}' does not support resources")
-        return await self._get_skill_from_server(server_name, uri)
+        return await aggregator_resources.get_skill(self, uri, server_name)
 
     async def _get_skill_from_server(self, server_name: str, uri: str) -> GetSkillResult:
         """Internal helper to call ``skills/get`` on a server."""
-        return await self._execute_on_server(
-            server_name=server_name,
-            operation_type="skills/get",
-            operation_name=uri,
-            method_name="get_skill",
-            method_args={"uri": uri},
-        )
+        return await aggregator_resources.get_skill_from_server(self, server_name, uri)
 
     def _event_notification_owner(self) -> str:
         return f"aggregator:{id(self)}"
@@ -4308,13 +3088,11 @@ class MCPAggregator(ContextDependent):
         self, server_name: str, uri: str, *, cursor: str | None = None
     ) -> ReadResourceDirectoryResult:
         """Internal helper to call ``resources/directory/read`` on a server."""
-        return await self._execute_resource_read(
+        return await aggregator_resources.read_directory_from_server(
+            self,
             server_name,
-            uri=uri,
-            operation_type="resources/directory/read",
-            method_name="read_directory",
-            noun="Directory",
-            extra_args={"cursor": cursor} if cursor is not None else None,
+            uri,
+            cursor=cursor,
         )
 
     async def _list_resources_from_server(
@@ -4324,131 +3102,35 @@ class MCPAggregator(ContextDependent):
         check_support: bool = True,
         cache_mode: CacheMode = "use",
     ) -> list[Any]:
-        """
-        Internal helper method to list resources from a specific server.
-
-        Args:
-            server_name: Name of the server whose resources to list
-            check_support: Whether to verify the server supports resources before listing
-
-        Returns:
-            A list of resources as returned by the MCP server
-        """
-        if check_support and not await self.server_supports_feature(server_name, "resources"):
-            return []
-
-        result: ListResourcesResult = await self._execute_on_server(
-            server_name=server_name,
-            operation_type="resources/list",
-            operation_name="",
-            method_name="list_resources",
-            method_args={"cache_mode": cache_mode} if cache_mode != "use" else {},
+        """Internal helper method to list resources from a specific server."""
+        return await aggregator_resources.list_resources_from_server(
+            self,
+            server_name,
+            check_support=check_support,
+            cache_mode=cache_mode,
         )
-
-        return result.resources
 
     async def _list_resource_templates_from_server(
         self, server_name: str, *, check_support: bool = True
     ) -> list[ResourceTemplate]:
         """Internal helper to list resource templates from a specific server."""
-        if check_support and not await self.server_supports_feature(server_name, "resources"):
-            return []
-
-        result: ListResourceTemplatesResult = await self._execute_on_server(
-            server_name=server_name,
-            operation_type="resources/templates/list",
-            operation_name="",
-            method_name="list_resource_templates",
-            method_args={},
-            error_factory=lambda _: ListResourceTemplatesResult(resource_templates=[]),
+        return await aggregator_resources.list_resource_templates_from_server(
+            self,
+            server_name,
+            check_support=check_support,
         )
-
-        return result.resource_templates
 
     async def list_resources(self, server_name: str | None = None) -> dict[str, list[str]]:
-        """
-        List available resources from one or all servers.
-
-        Args:
-            server_name: Optional server name to list resources from. If not provided,
-                        lists resources from all servers.
-
-        Returns:
-            Dictionary mapping server names to lists of resource URIs
-        """
-        if not self.initialized:
-            await self.load_servers()
-
-        results: dict[str, list[str]] = {}
-
-        # Get the list of servers to check
-        servers_to_check = (
-            [self._resolve_server_key(server_name)] if server_name else self.server_names
-        )
-
-        # For each server, try to list its resources
-        for s_name in servers_to_check:
-            if s_name not in self.server_names:
-                logger.error(f"Server '{s_name}' not found")
-                continue
-
-            # Initialize empty list for this server
-            display_name = self.server_display_name(s_name)
-            results[display_name] = []
-
-            # Check if server supports resources capability
-            if not await self.server_supports_feature(s_name, "resources"):
-                logger.debug(f"Server '{s_name}' does not support resources")
-                continue
-
-            try:
-                resources: list[Resource] = await self._list_resources_from_server(
-                    s_name, check_support=False
-                )
-                formatted_resources: list[str] = []
-                for resource in resources:
-                    uri = resource.uri
-                    if uri is not None:
-                        formatted_resources.append(str(uri))
-                results[display_name] = formatted_resources
-            except Exception as e:
-                logger.error(f"Error fetching resources from {s_name}: {e}")
-
-        return results
+        """List available resources from one or all servers."""
+        return await aggregator_resources.list_resources(self, server_name=server_name, log=logger)
 
     async def list_resource_templates(
         self, server_name: str | None = None
     ) -> dict[str, list[ResourceTemplate]]:
         """List available resource templates from one or all servers."""
-        if not self.initialized:
-            await self.load_servers()
-
-        results: dict[str, list[ResourceTemplate]] = {}
-        servers_to_check = (
-            [self._resolve_server_key(server_name)] if server_name else self.server_names
+        return await aggregator_resources.list_resource_templates(
+            self, server_name=server_name, log=logger
         )
-
-        for s_name in servers_to_check:
-            if s_name not in self.server_names:
-                logger.error(f"Server '{s_name}' not found")
-                continue
-
-            display_name = self.server_display_name(s_name)
-            results[display_name] = []
-
-            if not await self.server_supports_feature(s_name, "resources"):
-                logger.debug(f"Server '{s_name}' does not support resources")
-                continue
-
-            try:
-                templates = await self._list_resource_templates_from_server(
-                    s_name, check_support=False
-                )
-                results[display_name] = list(templates)
-            except Exception as e:
-                logger.error(f"Error fetching resource templates from {s_name}: {e}")
-
-        return results
 
     async def complete_resource_argument(
         self,
@@ -4459,27 +3141,14 @@ class MCPAggregator(ContextDependent):
         context_args: dict[str, str] | None = None,
     ) -> Completion:
         """Request MCP completion for resource template argument values."""
-        server_name = self._resolve_server_key(server_name)
-        if not await self.validate_server(server_name):
-            return Completion(values=[])
-
-        if not await self.server_supports_feature(server_name, "completions"):
-            return Completion(values=[])
-
-        result: CompleteResult = await self._execute_on_server(
-            server_name=server_name,
-            operation_type="completion/complete",
-            operation_name=template_uri,
-            method_name="complete",
-            method_args={
-                "ref": ResourceTemplateReference(type="ref/resource", uri=template_uri),
-                "argument": {"name": argument_name, "value": value},
-                "context_arguments": context_args,
-            },
-            error_factory=lambda _msg: CompleteResult(completion=Completion(values=[])),
+        return await aggregator_resources.complete_resource_argument(
+            self,
+            server_name,
+            template_uri,
+            argument_name,
+            value,
+            context_args=context_args,
         )
-
-        return result.completion
 
     async def list_mcp_tools(self, server_name: str | None = None) -> dict[str, list[Tool]]:
         """
