@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path  # noqa: TC003 - runtime type hints on _process_stream
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx2
@@ -13,32 +14,21 @@ from openai.types.responses import (
     ResponseFailedEvent,
     ResponseReasoningSummaryTextDeltaEvent,
     ResponseReasoningTextDeltaEvent,
-    ResponseTextDeltaEvent,
 )
 
 from fast_agent.core.logging.json_serializer import snapshot_json_value
-from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
-from fast_agent.llm.provider.openai._stream_capture import (
-    save_stream_chunk as _save_stream_chunk,
-)
 from fast_agent.llm.provider.openai.responses_events import (
     is_responses_failure_event,
     is_responses_reasoning_delta_event,
-    is_responses_terminal_event,
-    is_responses_text_delta_event,
 )
 from fast_agent.llm.provider.openai.streaming_utils import (
-    CompletedOutputItem,
-    fetch_and_finalize_stream_response,
-    record_completed_output_item,
+    ResponsesStreamingBaseMixin,
+    ResponsesStreamState,
 )
 from fast_agent.llm.provider.openai.tool_event_helpers import (
     ResponsesLifecycleEventInfo,
-    ToolStreamLifecycleEvent,
-    fallback_tool_spec,
     item_is_responses_tool,
-    item_type_is_responses_function_tool_call,
     responses_event_item_id,
     responses_item_tool_use_id,
     responses_item_type,
@@ -46,11 +36,8 @@ from fast_agent.llm.provider.openai.tool_event_helpers import (
     responses_tool_name,
     responses_tool_use_id,
     tool_event_payload,
-    tool_family_for_item_type,
-    tool_stream_log_record,
 )
-from fast_agent.llm.provider.openai.tool_notifications import OpenAIToolNotificationMixin
-from fast_agent.llm.provider.openai.tool_stream_state import OpenAIToolStreamState
+from fast_agent.llm.provider.openai.tool_stream_state import OpenAIToolStreamState  # noqa: TC001
 from fast_agent.llm.provider.streaming_timeouts import ToolInputRunawayError
 from fast_agent.llm.stream_types import StreamChunk
 from fast_agent.tool_activity_presentation import (
@@ -61,13 +48,12 @@ from fast_agent.tool_activity_presentation import (
 from fast_agent.utils.reasoning_chunk_join import (
     ReasoningTextAccumulator,
     join_reasoning_summary_parts,
-    normalize_reasoning_delta,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-_logger = get_logger(__name__)
+    from fast_agent.llm.tool_tracking import ToolKind
 
 _ARGUMENT_DELTA_EVENT_TYPES = {
     "response.function_call_arguments.delta",
@@ -88,9 +74,13 @@ _TOOL_KIND_BY_ACTIVITY_FAMILY: dict[ToolActivityFamily, _ResponsesToolKind] = {
 
 
 @dataclass(slots=True)
-class _IncompleteToolEntry:
-    tool_name: str
-    tool_use_id: str
+class _ResponsesStreamState(ResponsesStreamState):
+    reasoning_summary_parts: dict[tuple[int | str, int], ReasoningTextAccumulator] = field(
+        default_factory=dict
+    )
+    tool_input_limit: int | None = None
+    tool_input_deltas: dict[object, list[int]] = field(default_factory=dict)
+    safety_buffered: bool = False
 
 
 def _preview_json_like(value: Any) -> str | None:
@@ -151,36 +141,9 @@ def _responses_stream_failure(event: object) -> APIError:
     )
 
 
-class ResponsesStreamingMixin(OpenAIToolNotificationMixin):
+class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
     if TYPE_CHECKING:
-        from pathlib import Path
-
-        from fast_agent.core.logging.logger import Logger
-        from fast_agent.llm.tool_tracking import ToolKind
-
         verb: str | ProgressAction | None
-        logger: Logger
-        name: str
-
-        def _notify_stream_listeners(self, chunk: StreamChunk) -> None: ...
-
-        def _notify_tool_stream_listeners(
-            self, event_type: str, payload: dict[str, Any] | None = None
-        ) -> None: ...
-
-        def _update_streaming_progress(
-            self, content: str, model: str, estimated_tokens: int
-        ) -> int: ...
-
-        def _emit_stream_text_delta(
-            self,
-            *,
-            text: str,
-            model: str,
-            estimated_tokens: int,
-        ) -> int: ...
-
-        def chat_turn(self) -> int: ...
 
         def _get_model_params(self, model_name: str | None) -> Any: ...
 
@@ -189,10 +152,6 @@ class ResponsesStreamingMixin(OpenAIToolNotificationMixin):
         params = get_params(model) if callable(get_params) else None
         limit = getattr(params, "tool_input_stream_delta_limit", None)
         return limit if isinstance(limit, int) else None
-
-    def _is_provider_managed_function_call(self, name: str) -> bool:
-        del name
-        return False
 
     def _observe_response_headers(self, headers: Mapping[str, str]) -> None:
         """Response headers from HTTP, or relayed in WebSocket metadata events."""
@@ -236,56 +195,17 @@ class ResponsesStreamingMixin(OpenAIToolNotificationMixin):
         self._notify_stream_listeners(StreamChunk(text=_SAFETY_BUFFERING_NOTICE, is_reasoning=True))
         return True
 
-    def _tool_family_for_responses_item(
-        self,
-        *,
-        item_type: str | None,
-        tool_name: str,
-    ) -> ToolActivityFamily:
-        del tool_name
-        return tool_family_for_item_type(item_type)
-
     def _tool_kind_for_responses_item(
         self,
         *,
         item_type: str | None,
         tool_name: str,
-    ) -> "ToolKind":
+    ) -> ToolKind:
         family = self._tool_family_for_responses_item(
             item_type=item_type,
             tool_name=tool_name,
         )
         return _TOOL_KIND_BY_ACTIVITY_FAMILY.get(family, _DEFAULT_TOOL_KIND)
-
-    def _log_tool_stream_event(
-        self,
-        *,
-        model: str,
-        tool_name: str | None,
-        tool_use_id: str | None,
-        event_type: ToolStreamLifecycleEvent,
-    ) -> None:
-        message, data = tool_stream_log_record(
-            agent_name=self.name,
-            model=model,
-            tool_name=tool_name,
-            tool_use_id=tool_use_id,
-            event_type=event_type,
-        )
-        self.logger.info(message, data=data)
-
-    @staticmethod
-    def _mark_responses_tool_notified(
-        *,
-        notified_tool_indices: set[int],
-        notified_tool_use_ids: set[str] | None,
-        index: int | None,
-        tool_use_id: str | None,
-    ) -> None:
-        if index is not None and index >= 0:
-            notified_tool_indices.add(index)
-        if notified_tool_use_ids is not None and tool_use_id:
-            notified_tool_use_ids.add(tool_use_id)
 
     def _handle_responses_output_item_added(
         self,
@@ -306,11 +226,7 @@ class ResponsesStreamingMixin(OpenAIToolNotificationMixin):
         item_id = responses_event_item_id(event, item)
 
         tool_info = tool_state.register(
-            tool_use_id=responses_tool_use_id(
-                item,
-                index,
-                item_id,
-            ),
+            tool_use_id=responses_tool_use_id(item, index, item_id),
             name=tool_name,
             index=index,
             item_id=item_id,
@@ -346,19 +262,14 @@ class ResponsesStreamingMixin(OpenAIToolNotificationMixin):
         if index is None:
             payload["index"] = None
         payload["tool_display_name"] = display_name
-        self._notify_tool_stream_listeners("start", payload)
-        self._log_tool_stream_event(
-            model=model,
-            tool_name=tool_info.tool_name,
-            tool_use_id=tool_info.tool_use_id,
+        self._emit_tool_lifecycle_notification(
             event_type="start",
-        )
-        tool_info.start_notified = True
-        self._mark_responses_tool_notified(
+            payload=payload,
+            tool_info=tool_info,
+            model=model,
             notified_tool_indices=notified_tool_indices,
             notified_tool_use_ids=notified_tool_use_ids,
             index=index,
-            tool_use_id=tool_info.tool_use_id,
         )
         return True
 
@@ -478,19 +389,14 @@ class ResponsesStreamingMixin(OpenAIToolNotificationMixin):
         self._notify_tool_stream_listeners("status", payload)
 
         if event_info.lifecycle == "start" and not tool_info.start_notified:
-            self._notify_tool_stream_listeners("start", payload)
-            self._log_tool_stream_event(
-                model=model,
-                tool_name=tool_name,
-                tool_use_id=tool_use_id,
+            self._emit_tool_lifecycle_notification(
                 event_type="start",
-            )
-            tool_info.start_notified = True
-            self._mark_responses_tool_notified(
+                payload=payload,
+                tool_info=tool_info,
+                model=model,
                 notified_tool_indices=notified_tool_indices,
                 notified_tool_use_ids=notified_tool_use_ids,
                 index=index,
-                tool_use_id=tool_use_id,
             )
 
         if event_info.lifecycle != "stop":
@@ -505,21 +411,16 @@ class ResponsesStreamingMixin(OpenAIToolNotificationMixin):
             )
             return True
 
-        self._notify_tool_stream_listeners("stop", payload)
-        self._log_tool_stream_event(
-            model=model,
-            tool_name=tool_name,
-            tool_use_id=tool_use_id,
+        self._emit_tool_lifecycle_notification(
             event_type="stop",
-        )
-        tool_info.stop_notified = True
-        tool_state.close(index=index, tool_use_id=tool_use_id, item_id=event_item_id)
-        self._mark_responses_tool_notified(
+            payload=payload,
+            tool_info=tool_info,
+            model=model,
             notified_tool_indices=notified_tool_indices,
             notified_tool_use_ids=notified_tool_use_ids,
             index=index,
-            tool_use_id=tool_use_id,
         )
+        tool_state.close(index=index, tool_use_id=tool_use_id, item_id=event_item_id)
         return True
 
     def _handle_responses_output_item_done(
@@ -556,12 +457,6 @@ class ResponsesStreamingMixin(OpenAIToolNotificationMixin):
             )
             or tool_info
         )
-        if tool_info is None and tool_state.is_completed(
-            index=index,
-            tool_use_id=tool_use_id,
-            item_id=item_id,
-        ):
-            return True
         if tool_info is None:
             return True
 
@@ -607,19 +502,14 @@ class ResponsesStreamingMixin(OpenAIToolNotificationMixin):
         if was_already_completed and tool_info.stop_notified:
             return True
 
-        self._notify_tool_stream_listeners("stop", stop_payload)
-        self._log_tool_stream_event(
-            model=model,
-            tool_name=tool_name,
-            tool_use_id=tool_use_id,
+        self._emit_tool_lifecycle_notification(
             event_type="stop",
-        )
-        tool_info.stop_notified = True
-        self._mark_responses_tool_notified(
+            payload=stop_payload,
+            tool_info=tool_info,
+            model=model,
             notified_tool_indices=notified_tool_indices,
             notified_tool_use_ids=notified_tool_use_ids,
             index=index,
-            tool_use_id=tool_use_id,
         )
         return True
 
@@ -671,16 +561,11 @@ class ResponsesStreamingMixin(OpenAIToolNotificationMixin):
             part.append(delta)
 
         stream_delta = f"\n\n{delta.lstrip('\r\n')}" if starts_new_part else delta
-        normalized_delta = reasoning_segments.append(stream_delta)
-        if not normalized_delta:
-            return True, reasoning_chars
-
-        self._notify_stream_listeners(StreamChunk(text=normalized_delta, is_reasoning=True))
-        reasoning_chars += len(normalized_delta)
-        await self._emit_streaming_progress(
-            model=f"{model} (summary)",
-            new_total=reasoning_chars,
-            type=ProgressAction.THINKING,
+        reasoning_chars = await self._emit_reasoning_delta(
+            stream_delta,
+            progress_model=f"{model} (summary)",
+            reasoning_segments=reasoning_segments,
+            reasoning_chars=reasoning_chars,
         )
         return True, reasoning_chars
 
@@ -778,143 +663,99 @@ class ResponsesStreamingMixin(OpenAIToolNotificationMixin):
         )
         raise error
 
+    async def _handle_responses_stream_event(
+        self,
+        event: Any,
+        model: str,
+        state: _ResponsesStreamState,
+    ) -> None:
+        event_type = getattr(event, "type", None)
+        if state.tool_input_limit is not None and event_type in _ARGUMENT_DELTA_EVENT_TYPES:
+            self._check_tool_input_runaway(
+                event,
+                tool_state=state.tool_state,
+                counters=state.tool_input_deltas,
+                limit=state.tool_input_limit,
+            )
+        # Buffered streams repeat ``safety_buffering`` on every event; announce once.
+        if not state.safety_buffered:
+            state.safety_buffered = self._handle_safety_buffering_event(event, model=model)
+        if event_type == "codex.response.metadata":
+            # Codex relays HTTP response headers (e.g. turn state) over WebSockets.
+            headers = snapshot_json_value(getattr(event, "headers", None))
+            if isinstance(headers, dict):
+                self._observe_response_headers(
+                    {name: value for name, value in headers.items() if isinstance(value, str)}
+                )
+        state.record_stream_event(event, event_type)
+        if event_type == "response.compaction.compacting" or (
+            event_type == "response.output_item.added"
+            and responses_item_type(getattr(event, "item", None)) == "compaction"
+        ):
+            # Compaction emits no text deltas; surface it as COMPACTING progress.
+            await self._emit_streaming_progress(
+                model,
+                state.estimated_tokens,
+                type=(
+                    ProgressAction.COMPACTING_CHECKPOINT
+                    if self.verb == ProgressAction.COMPACTING_CHECKPOINT
+                    else ProgressAction.COMPACTING_IN_REQUEST
+                ),
+            )
+
+        handled, state.reasoning_chars = await self._handle_responses_reasoning_delta(
+            event=event,
+            event_type=event_type,
+            reasoning_segments=state.reasoning_segments,
+            reasoning_summary_parts=state.reasoning_summary_parts,
+            reasoning_chars=state.reasoning_chars,
+            model=model,
+        )
+        if handled:
+            return
+        if self._handle_stream_text_delta_event(event, event_type, model, state):
+            return
+        if self._handle_stream_terminal_event(event, event_type, state):
+            return
+        if is_responses_failure_event(event_type):
+            raise _responses_stream_failure(event)
+        self._handle_responses_tool_stream_event(
+            event=event,
+            event_type=event_type,
+            tool_state=state.tool_state,
+            notified_tool_indices=state.notified_tool_indices,
+            notified_tool_use_ids=state.notified_tool_use_ids,
+            model=model,
+        )
+
     async def _process_stream(
         self, stream: Any, model: str, capture_filename: Path | None
     ) -> tuple[Any, list[str]]:
-        estimated_tokens = 0
-        reasoning_chars = 0
-        reasoning_segments = ReasoningTextAccumulator(normalizer=normalize_reasoning_delta)
-        reasoning_summary_parts: dict[tuple[int | str, int], ReasoningTextAccumulator] = {}
-        tool_state = OpenAIToolStreamState()
-        notified_tool_indices: set[int] = set()
-        notified_tool_use_ids: set[str] = set()
-        final_response: Any | None = None
-        completed_output_items: list[CompletedOutputItem] = []
-        stream_event_index = 0
-        tool_input_limit = self._tool_input_stream_delta_limit(model)
-        tool_input_deltas: dict[object, list[int]] = {}
-        safety_buffered = False
-
-        async for event in stream:
-            _save_stream_chunk(capture_filename, event)
-            event_type = getattr(event, "type", None)
-            if tool_input_limit is not None and event_type in _ARGUMENT_DELTA_EVENT_TYPES:
-                self._check_tool_input_runaway(
-                    event,
-                    tool_state=tool_state,
-                    counters=tool_input_deltas,
-                    limit=tool_input_limit,
-                )
-            # Buffered streams repeat ``safety_buffering`` on every event; announce once.
-            if not safety_buffered:
-                safety_buffered = self._handle_safety_buffering_event(event, model=model)
-            if event_type == "codex.response.metadata":
-                # Codex relays HTTP response headers (e.g. turn state) over WebSockets.
-                headers = snapshot_json_value(getattr(event, "headers", None))
-                if isinstance(headers, dict):
-                    self._observe_response_headers(
-                        {name: value for name, value in headers.items() if isinstance(value, str)}
-                    )
-            if event_type == "response.output_item.done":
-                record_completed_output_item(
-                    completed_output_items,
-                    event,
-                    fallback_sequence=stream_event_index,
-                )
-            stream_event_index += 1
-            if event_type == "response.compaction.compacting" or (
-                event_type == "response.output_item.added"
-                and responses_item_type(getattr(event, "item", None)) == "compaction"
-            ):
-                # Compaction emits no text deltas; surface it as COMPACTING progress.
-                await self._emit_streaming_progress(
-                    model,
-                    estimated_tokens,
-                    type=(
-                        ProgressAction.COMPACTING_CHECKPOINT
-                        if self.verb == ProgressAction.COMPACTING_CHECKPOINT
-                        else ProgressAction.COMPACTING_IN_REQUEST
-                    ),
-                )
-
-            handled, reasoning_chars = await self._handle_responses_reasoning_delta(
-                event=event,
-                event_type=event_type,
-                reasoning_segments=reasoning_segments,
-                reasoning_summary_parts=reasoning_summary_parts,
-                reasoning_chars=reasoning_chars,
-                model=model,
-            )
-            if handled:
-                continue
-
-            if isinstance(event, ResponseTextDeltaEvent) or is_responses_text_delta_event(
-                event_type
-            ):
-                delta = getattr(event, "delta", None)
-                if delta:
-                    estimated_tokens = self._emit_stream_text_delta(
-                        text=delta,
-                        model=model,
-                        estimated_tokens=estimated_tokens,
-                    )
-                continue
-
-            if is_responses_terminal_event(event_type):
-                final_response = getattr(event, "response", None) or final_response
-                continue
-            if is_responses_failure_event(event_type):
-                raise _responses_stream_failure(event)
-            if self._handle_responses_tool_stream_event(
-                event=event,
-                event_type=event_type,
-                tool_state=tool_state,
-                notified_tool_indices=notified_tool_indices,
-                notified_tool_use_ids=notified_tool_use_ids,
-                model=model,
-            ):
-                continue
-
-        def emit_tool_fallback(
-            output_items: list[Any],
-            notified_indices: set[int],
-            *,
-            model: str,
-        ) -> None:
-            self._emit_tool_notification_fallback(
-                output_items,
-                notified_indices,
-                model=model,
-                notified_tool_use_ids=notified_tool_use_ids,
-            )
-
-        final_response = await fetch_and_finalize_stream_response(
+        state = _ResponsesStreamState(tool_input_limit=self._tool_input_stream_delta_limit(model))
+        await self._consume_responses_stream(
             stream=stream,
-            final_response=final_response,
+            capture_filename=capture_filename,
+            handle_event=lambda event: self._handle_responses_stream_event(event, model, state),
+        )
+        final_response = await self._finalize_responses_stream(
+            stream=stream,
+            state=state,
+            model=model,
             fetch_failure_message="Failed to fetch final Responses payload",
             use_exc_info_on_fetch_failure=True,
-            incomplete_entries=[
-                _IncompleteToolEntry(entry.tool_name, entry.tool_use_id)
-                for entry in tool_state.incomplete()
-            ],
-            model=model,
-            agent_name=self.name,
-            chat_turn=self.chat_turn,
-            logger=self.logger,
-            notified_tool_indices=notified_tool_indices,
-            emit_tool_fallback=emit_tool_fallback,
-            completed_output_items=completed_output_items,
         )
         self._emit_deferred_mcp_result_notifications(
             final_response=final_response,
-            tool_state=tool_state,
+            tool_state=state.tool_state,
             model=model,
         )
-        reasoning_parts = [part.text() for part in reasoning_summary_parts.values() if part.text()]
+        reasoning_parts = [
+            part.text() for part in state.reasoning_summary_parts.values() if part.text()
+        ]
         if reasoning_parts:
             summary_text = join_reasoning_summary_parts(reasoning_parts)
             return final_response, [summary_text] if summary_text else []
-        return final_response, reasoning_segments.parts()
+        return final_response, state.reasoning_segments.parts()
 
     def _emit_deferred_mcp_result_notifications(
         self,
@@ -956,79 +797,10 @@ class ResponsesStreamingMixin(OpenAIToolNotificationMixin):
                         "chunk": result_chunk,
                     },
                 )
-            self._notify_tool_stream_listeners("stop", stop_payload)
-            self._log_tool_stream_event(
-                model=model,
-                tool_name=tool_name,
-                tool_use_id=tool_use_id,
+            self._emit_tool_lifecycle_notification(
                 event_type="stop",
+                payload=stop_payload,
+                tool_info=tool_info,
+                model=model,
             )
             tool_info.awaiting_output_item_done = False
-            tool_info.stop_notified = True
-
-    def _emit_tool_notification_fallback(
-        self,
-        output_items: list[Any],
-        notified_indices: set[int],
-        *,
-        model: str,
-        notified_tool_use_ids: set[str] | None = None,
-    ) -> None:
-        """Emit start/stop notifications when streaming metadata was missing."""
-        if not output_items:
-            return
-
-        for index, item in enumerate(output_items):
-            if index in notified_indices:
-                continue
-            if not item_is_responses_tool(item):
-                continue
-
-            tool_name, tool_use_id, family = fallback_tool_spec(item, index)
-            if notified_tool_use_ids is not None and tool_use_id in notified_tool_use_ids:
-                continue
-            item_type = responses_item_type(item)
-            if item_type_is_responses_function_tool_call(
-                item_type
-            ) and self._is_provider_managed_function_call(tool_name):
-                family = self._tool_family_for_responses_item(
-                    item_type=item_type,
-                    tool_name=tool_name,
-                )
-            payload = tool_event_payload(
-                tool_name=tool_name,
-                tool_use_id=tool_use_id,
-                index=index,
-                family=family,
-                phase="call",
-            )
-            self._emit_fallback_tool_notification_event(
-                tool_name=tool_name,
-                tool_use_id=tool_use_id,
-                index=index,
-                model=model,
-                payload=payload,
-            )
-
-    async def _emit_streaming_progress(
-        self,
-        model: str,
-        new_total: int,
-        type: ProgressAction = ProgressAction.STREAMING,
-    ) -> None:
-        """Emit a streaming progress event.
-
-        Args:
-            model: The model being used.
-            new_total: The new total token count.
-        """
-        token_str = str(new_total).rjust(5)
-
-        data = {
-            "progress_action": type,
-            "model": model,
-            "agent_name": self.name,
-            "chat_turn": self.chat_turn(),
-            "details": token_str.strip(),
-        }
-        self.logger.info("Streaming progress", data=data)
