@@ -407,6 +407,22 @@ async def handle_mcp_attach(
         right_info="mcp",
         agent_name=agent_name,
     )
+    await _add_post_attach_hints(
+        outcome, ctx, agent_name=agent_name, server_name=server_name, result=result
+    )
+    for warning in result.warnings:
+        outcome.add_message(warning, channel="warning", right_info="mcp", agent_name=agent_name)
+    return outcome
+
+
+async def _add_post_attach_hints(
+    outcome: CommandOutcome,
+    ctx: "CommandContext",
+    *,
+    agent_name: str,
+    server_name: str,
+    result: MCPAttachResult,
+) -> None:
     await _add_tool_search_hint(outcome, ctx, agent_name=agent_name, result=result)
     if result.skills_total is not None and result.skills_total > 0:
         browse_command = _skills_browse_command(server_name)
@@ -424,9 +440,13 @@ async def handle_mcp_attach(
             right_info="mcp",
             agent_name=agent_name,
         )
-    for warning in result.warnings:
-        outcome.add_message(warning, channel="warning", right_info="mcp", agent_name=agent_name)
-    return outcome
+    if result.tasks_supported:
+        outcome.add_message(
+            "Tasks are available: inspect background tasks with `/tasks`.",
+            channel="info",
+            right_info="mcp",
+            agent_name=agent_name,
+        )
 
 
 async def _emit_connect_progress(
@@ -613,23 +633,9 @@ async def _add_connect_success_messages(
     counts = _mcp_attach_counts(result)
     summary = _format_refreshed_summary(counts) if reconnected else _format_added_summary(counts)
     outcome.add_message(summary, right_info="mcp", agent_name=agent_name)
-    await _add_tool_search_hint(outcome, ctx, agent_name=agent_name, result=result)
-    if result.skills_total is not None and result.skills_total > 0:
-        browse_command = _skills_browse_command(server_name)
-        outcome.add_message(
-            f"Browse this server's skills with `{browse_command}`.",
-            channel="info",
-            right_info="mcp",
-            agent_name=agent_name,
-        )
-    if result.events_supported:
-        events_command = _events_list_command(server_name)
-        outcome.add_message(
-            f"Events are available: inspect them with `{events_command}`.",
-            channel="info",
-            right_info="mcp",
-            agent_name=agent_name,
-        )
+    await _add_post_attach_hints(
+        outcome, ctx, agent_name=agent_name, server_name=server_name, result=result
+    )
     await _emit_connect_progress(on_progress, f"{action} MCP server '{server_name}'.")
 
 

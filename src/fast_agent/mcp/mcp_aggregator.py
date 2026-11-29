@@ -464,6 +464,7 @@ class MCPAttachResult:
     prompts_total: int | None = None
     skills_total: int | None = None
     events_supported: bool = False
+    tasks_supported: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1379,6 +1380,38 @@ class MCPAggregator(ContextDependent):
         )
         await self.refresh_subscription_state(server_name)
 
+    async def _stop_server_background_work(self, server_name: str) -> None:
+        if self._events is not None:
+            await self._events.unsubscribe_server(server_name)
+        if self._tasks is not None:
+            await self._tasks.stop_for_server(server_name)
+
+    async def _clear_attached_server_state(
+        self,
+        server_name: str,
+        *,
+        registry: ServerRegistryProtocol,
+    ) -> None:
+        async with self._tool_map_lock:
+            for namespaced in self._server_to_tool_map.pop(server_name, []):
+                self._namespaced_tool_map.pop(namespaced.namespaced_tool_name, None)
+        async with self._prompt_cache_lock:
+            self._prompt_cache.pop(server_name, None)
+        async with self._capabilities_cache_lock:
+            self._capabilities_cache.pop(server_name, None)
+        self._mcp_skill_registries.pop(server_name, None)
+        self._app_integration_configs.pop(server_name, None)
+        self._attachment_configs.pop(server_name, None)
+        registry.clear_server_capabilities(server_name)
+        registry.remove_runtime(
+            server_name,
+            owner=self._runtime_definition_owner,
+        )
+        self._attached_server_names = [
+            name for name in self._attached_server_names if name != server_name
+        ]
+        self.server_names = [name for name in self.server_names if name != server_name]
+
     async def _rollback_server_attachment(
         self,
         server_name: str,
@@ -1393,27 +1426,13 @@ class MCPAggregator(ContextDependent):
         if self._persistent_connection_manager is not None:
             with suppress(Exception):
                 await self._persistent_connection_manager.disconnect_server(server_name)
-        async with self._capabilities_cache_lock:
-            self._capabilities_cache.pop(server_name, None)
-        registry.clear_server_capabilities(server_name)
         if clear_existing:
-            if self._events is not None:
-                await self._events.unsubscribe_server(server_name)
-            async with self._tool_map_lock:
-                for namespaced in self._server_to_tool_map.pop(server_name, []):
-                    self._namespaced_tool_map.pop(namespaced.namespaced_tool_name, None)
-            async with self._prompt_cache_lock:
-                self._prompt_cache.pop(server_name, None)
-            self._mcp_skill_registries.pop(server_name, None)
-            self._app_integration_configs.pop(server_name, None)
-            self._attached_server_names = [
-                name for name in self._attached_server_names if name != server_name
-            ]
-            self.server_names = [name for name in self.server_names if name != server_name]
-            registry.remove_runtime(
-                server_name,
-                owner=self._runtime_definition_owner,
-            )
+            await self._stop_server_background_work(server_name)
+            await self._clear_attached_server_state(server_name, registry=registry)
+        else:
+            async with self._capabilities_cache_lock:
+                self._capabilities_cache.pop(server_name, None)
+            registry.clear_server_capabilities(server_name)
 
     def _log_server_initialized(self) -> None:
         logger.info(
@@ -1437,9 +1456,9 @@ class MCPAggregator(ContextDependent):
         tool_names = self._attached_tool_names(server_name)
         prompt_names = self._attached_prompt_names(server_name)
         skills_total = await self._mcp_skills_total(server_name)
-        events_supported = server_supports_mcp_events(
-            await self._capabilities_for_status(server_name)
-        )
+        capabilities = await self._capabilities_for_status(server_name)
+        events_supported = server_supports_mcp_events(capabilities)
+        tasks_supported = server_supports_tasks(capabilities)
         return MCPAttachResult(
             server_name=self.server_display_name(server_name),
             transport=resolved_config.transport,
@@ -1452,6 +1471,7 @@ class MCPAggregator(ContextDependent):
             prompts_total=len(prompt_names),
             skills_total=skills_total,
             events_supported=events_supported,
+            tasks_supported=tasks_supported,
         )
 
     async def _mcp_skills_total(self, server_name: str) -> int | None:
@@ -1465,10 +1485,8 @@ class MCPAggregator(ContextDependent):
         async with self._lifecycle_lock:
             async with self._attachment_locks.setdefault(server_name, Lock()):
                 result = await self._detach_server_locked(server_name)
-        if result.detached and self._events is not None:
-            await self._events.unsubscribe_server(server_name)
-        if result.detached and self._tasks is not None:
-            await self._tasks.stop_for_server(server_name)
+        if result.detached:
+            await self._stop_server_background_work(server_name)
         return result
 
     async def _detach_server_locked(self, server_name: str) -> MCPDetachResult:
@@ -1494,28 +1512,7 @@ class MCPAggregator(ContextDependent):
         if self.connection_persistence and self._persistent_connection_manager is not None:
             await self._persistent_connection_manager.disconnect_server(server_name)
 
-        async with self._tool_map_lock:
-            for namespaced_tool in self._server_to_tool_map.pop(server_name, []):
-                self._namespaced_tool_map.pop(namespaced_tool.namespaced_tool_name, None)
-
-        async with self._prompt_cache_lock:
-            self._prompt_cache.pop(server_name, None)
-
-        async with self._capabilities_cache_lock:
-            self._capabilities_cache.pop(server_name, None)
-
-        self._app_integration_configs.pop(server_name, None)
-        self._mcp_skill_registries.pop(server_name, None)
-        self._attachment_configs.pop(server_name, None)
-        registry.clear_server_capabilities(server_name)
-        registry.remove_runtime(
-            server_name,
-            owner=self._runtime_definition_owner,
-        )
-        self._attached_server_names = [
-            name for name in self._attached_server_names if name != server_name
-        ]
-        self.server_names = [name for name in self.server_names if name != server_name]
+        await self._clear_attached_server_state(server_name, registry=registry)
 
         return MCPDetachResult(
             server_name=display_name,

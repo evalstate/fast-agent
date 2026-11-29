@@ -1037,6 +1037,7 @@ async def test_handle_mcp_connect_emits_events_hint_when_supported() -> None:
                 prompts_added=result.prompts_added,
                 warnings=result.warnings,
                 events_supported=True,
+                tasks_supported=True,
             )
 
     manager = _EventsManager()
@@ -1051,3 +1052,4 @@ async def test_handle_mcp_connect_emits_events_hint_when_supported() -> None:
 
     message_text = "\n".join(str(msg.text) for msg in outcome.messages)
     assert "Events are available: inspect them with `/events list jobs`." in message_text
+    assert "Tasks are available: inspect background tasks with `/tasks`." in message_text

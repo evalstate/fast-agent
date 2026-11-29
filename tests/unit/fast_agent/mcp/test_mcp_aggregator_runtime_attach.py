@@ -1015,3 +1015,40 @@ async def test_list_mcp_skill_registries_scans_only_attached_servers() -> None:
 
     assert registries == []
     assert aggregator.capability_probes == ["attached"]
+
+
+@pytest.mark.asyncio
+async def test_rollback_server_attachment_stops_tracked_tasks_and_clears_attachment_config() -> (
+    None
+):
+    from fast_agent.mcp.tasks_extension import ModernCreateTaskResult
+
+    cfg = MCPServerSettings(name="jobs", transport="http", url="https://jobs.example/mcp")
+    context = _build_context({"jobs": cfg})
+    aggregator = MCPAggregator(
+        server_names=["jobs"],
+        connection_persistence=False,
+        context=context,
+    )
+    aggregator._attached_server_names = ["jobs"]
+    aggregator._attachment_configs["jobs"] = cfg
+    entry = aggregator.tasks.register_created(
+        server_name="jobs",
+        tool_name="run_job",
+        created=ModernCreateTaskResult(
+            resultType="task",
+            taskId="tsk_rollback_1",
+            status="working",
+            createdAt="2026-11-29T00:00:00Z",
+            lastUpdatedAt="2026-11-29T00:00:00Z",
+            ttlMs=60_000,
+        ),
+    )
+    aggregator.tasks.start_background_watcher(entry.handle)
+    assert entry.watcher_task is not None
+
+    await aggregator._rollback_server_attachment("jobs", clear_existing=True)
+
+    assert entry.watcher_task is None
+    assert "jobs" not in aggregator._attachment_configs
+    assert "jobs" not in aggregator._attached_server_names
