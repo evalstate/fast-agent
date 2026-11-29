@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MCP Tasks Playground (SEP-2663)</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #131b31;
+      --panel-alt: #18223d;
+      --border: #263356;
+      --text: #e6ecf8;
+      --muted: #93a4c7;
+      --accent: #60a5fa;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand img { width: 28px; height: 28px; }
+    .brand h1 { font-size: 1.1rem; margin: 0; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill strong { color: var(--text); }
+    main { max-width: 1180px; margin: 0 auto; padding: 20px 24px 48px; display: grid; gap: 18px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .card h2 { margin: 0 0 10px; font-size: 0.96rem; color: var(--text); }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.82rem;
+    }
+    .cmd-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: #0a0f1d;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 12px;
+      margin-bottom: 8px;
+      overflow-x: auto;
+    }
+    button {
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 11px;
+      font-size: 0.8rem;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    button:hover { border-color: var(--accent); background: #1e2c4f; }
+    button.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+    button.primary:hover { background: #1d4ed8; }
+    button.danger { border-color: #7f1d1d; color: #fca5a5; }
+    button.danger:hover { background: #450a0a; border-color: var(--err); }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    input[type="text"], input[type="number"] {
+      background: #0a0f1d;
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 6px 10px;
+      font-size: 0.82rem;
+    }
+    .task-list { display: grid; gap: 12px; }
+    .task-card {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px;
+      display: grid;
+      gap: 9px;
+    }
+    .task-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .badge {
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .badge-working { background: rgba(96, 165, 250, 0.18); color: #93c5fd; }
+    .badge-input_required { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+    .badge-completed { background: rgba(34, 197, 94, 0.18); color: #86efac; }
+    .badge-failed { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+    .badge-cancelled { background: rgba(167, 139, 250, 0.18); color: #d8b4fe; }
+    pre.log {
+      background: #0a0f1d;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin: 0;
+      max-height: 280px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .kv { font-size: 0.8rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 14px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <img src="/static/hf-logo.svg" alt="HF" />
+      <div>
+        <h1>MCP Tasks Playground <span class="muted">(SEP-2663 · 2026-07-28)</span></h1>
+      </div>
+    </div>
+    <div class="controls">
+      <span class="pill">Room: <strong id="room-label">__ROOM_ID__</strong></span>
+      <button onclick="window.location.href='/'">New Room</button>
+      <button class="danger" onclick="resetRoom()">Reset Room</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="grid-2">
+      <section class="card">
+        <h2>Connect an MCP Client</h2>
+        <p class="muted">Isolated per-room Streamable HTTP endpoint advertising <code>io.modelcontextprotocol/tasks</code>:</p>
+        <div class="cmd-box">
+          <code id="cmd-url"></code>
+          <button onclick="copyEl('cmd-url')">Copy</button>
+        </div>
+        <div class="cmd-box">
+          <code id="cmd-cli"></code>
+          <button onclick="copyEl('cmd-cli')">Copy</button>
+        </div>
+        <div class="cmd-box">
+          <code id="cmd-slash"></code>
+          <button onclick="copyEl('cmd-slash')">Copy</button>
+        </div>
+        <p class="muted" style="margin-top: 10px; font-size: 0.8rem;">
+          Note: <code>/mcp</code> is a shared unauthenticated synthetic demo endpoint. Room links and approval pages are unauthenticated demo controls for testing SEP-2663 clients — do not submit real secrets or credentials.
+        </p>
+      </section>
+
+      <section class="card">
+        <h2>Spawn Demo Task</h2>
+        <p class="muted">Create a live task directly in this room and drive state transitions below, or call <code>run_job</code>, <code>deploy_release</code>, or <code>open_manual_task</code> from your MCP client.</p>
+        <div class="controls" style="margin-bottom: 10px;">
+          <input id="spawn-title" type="text" value="Manual approval job" style="flex: 1; min-width: 160px;" />
+          <input id="spawn-ttl" type="number" placeholder="ttlMs (null)" style="width: 120px;" />
+        </div>
+        <div class="controls">
+          <button class="primary" onclick="spawnTask('manual')">Spawn Working Task</button>
+          <button onclick="spawnTask('input_form')">Spawn Form Input Task</button>
+          <button onclick="spawnTask('input_url')">Spawn URL Approval Task</button>
+        </div>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>Active &amp; Recent Tasks (<span id="task-count">0</span>)</h2>
+      <div id="tasks-container" class="task-list">
+        <p class="muted">No tasks in this room yet.</p>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Wire RPC Log</h2>
+      <pre id="rpc-log" class="log">Waiting for MCP requests...</pre>
+    </section>
+  </main>
+
+  <script>
+    const pathParts = window.location.pathname.split("/").filter(Boolean);
+    const roomId = (pathParts[0] === "r" && pathParts[1]) ? decodeURIComponent(pathParts[1]) : "public";
+    const apiPrefix = `/r/${encodeURIComponent(roomId)}/api`;
+    const mcpUrl = `${window.location.origin}/r/${encodeURIComponent(roomId)}/mcp`;
+
+    document.getElementById("room-label").textContent = roomId;
+    document.getElementById("cmd-url").textContent = mcpUrl;
+    document.getElementById("cmd-cli").textContent = `uvx fast-agent-mcp go --url ${mcpUrl}`;
+    document.getElementById("cmd-slash").textContent = `/mcp connect --protocol modern ${mcpUrl}`;
+
+    function copyEl(id) {
+      navigator.clipboard.writeText(document.getElementById(id).textContent);
+    }
+
+    function esc(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    async function spawnTask(kind) {
+      const title = document.getElementById("spawn-title").value.trim() || "Manual task";
+      const ttlVal = document.getElementById("spawn-ttl").value.trim();
+      const res = await fetch(`${apiPrefix}/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, ttlMs: ttlVal ? Number(ttlVal) : null }),
+      });
+      if (res.ok && (kind === "input_form" || kind === "input_url")) {
+        const created = await res.json();
+        await taskAction(created.taskId, kind);
+        return;
+      }
+      await refresh();
+    }
+
+    async function taskAction(taskId, action, extra = {}) {
+      await fetch(`${apiPrefix}/tasks/${encodeURIComponent(taskId)}/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, ...extra }),
+      });
+      await refresh();
+    }
+
+    async function resetRoom() {
+      await fetch(`${apiPrefix}/reset`, { method: "POST" });
+      await refresh();
+    }
+
+    function renderTasks(tasks) {
+      document.getElementById("task-count").textContent = String(tasks.length);
+      const container = document.getElementById("tasks-container");
+      if (!tasks.length) {
+        container.innerHTML = '<p class="muted">No tasks in this room yet.</p>';
+        return;
+      }
+      container.innerHTML = tasks.map((t) => {
+        const isTerminal = ["completed", "failed", "cancelled"].includes(t.status);
+        const inputKeys = Object.keys(t.inputRequests || {});
+        const inputsHtml = inputKeys.length
+          ? `<pre class="log">${esc(JSON.stringify(t.inputRequests, null, 2))}</pre>`
+          : "";
+        const resultHtml = t.result
+          ? `<pre class="log">${esc(JSON.stringify(t.result, null, 2))}</pre>`
+          : "";
+        const errorHtml = t.error
+          ? `<pre class="log">${esc(JSON.stringify(t.error, null, 2))}</pre>`
+          : "";
+        const actionsHtml = isTerminal
+          ? `<button class="danger" onclick="taskAction('${esc(t.taskId)}','purge')">Purge / Expire</button>`
+          : (t.manual
+            ? `
+              <button onclick="taskAction('${esc(t.taskId)}','progress',{message:'Progress tick @ ' + new Date().toLocaleTimeString()})">Update Status</button>
+              <button onclick="taskAction('${esc(t.taskId)}','input_form')">Request Form Input</button>
+              <button onclick="taskAction('${esc(t.taskId)}','input_url')">Request URL Approval</button>
+              <button class="primary" onclick="taskAction('${esc(t.taskId)}','complete')">Complete</button>
+              <button onclick="taskAction('${esc(t.taskId)}','tool_error')">Tool Error</button>
+              <button class="danger" onclick="taskAction('${esc(t.taskId)}','fail')">Fail JSON-RPC</button>
+              <button class="danger" onclick="taskAction('${esc(t.taskId)}','cancel')">Cancel</button>
+              <button class="danger" onclick="taskAction('${esc(t.taskId)}','purge')">Purge</button>
+            `
+            : `
+              <span class="pill">Automated worker</span>
+              <button class="danger" onclick="taskAction('${esc(t.taskId)}','cancel')">Cancel</button>
+              <button class="danger" onclick="taskAction('${esc(t.taskId)}','purge')">Purge</button>
+            `);
+        return `
+          <div class="task-card">
+            <div class="task-head">
+              <div>
+                <strong>${esc(t.title)}</strong>
+                <span class="muted"> · <code>${esc(t.taskId)}</code></span>
+              </div>
+              <span class="badge badge-${esc(t.status)}">${esc(t.status)}</span>
+            </div>
+            <div class="kv">
+              <span>Tool: <code>${esc(t.toolName)}</code></span>
+              <span>ttlMs: <code>${t.ttlMs === null ? "null" : esc(t.ttlMs)}</code></span>
+              <span>pollIntervalMs: <code>${esc(t.pollIntervalMs)}</code></span>
+              <span>Status: ${esc(t.statusMessage || "—")}</span>
+            </div>
+            ${inputsHtml}
+            ${resultHtml}
+            ${errorHtml}
+            <div class="controls">${actionsHtml}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function refresh() {
+      try {
+        const res = await fetch(`${apiPrefix}/state`);
+        const data = await res.json();
+        renderTasks(data.tasks || []);
+        const logEl = document.getElementById("rpc-log");
+        logEl.textContent = (data.rpcLog && data.rpcLog.length)
+          ? JSON.stringify(data.rpcLog.slice().reverse(), null, 2)
+          : "Waiting for MCP requests...";
+      } catch (err) {
+        document.getElementById("rpc-log").textContent = String(err);
+      }
+    }
+
+    function connectStream() {
+      if (typeof EventSource === "undefined") return;
+      const es = new EventSource(`${apiPrefix}/events`);
+      es.onmessage = () => refresh();
+    }
+
+    refresh();
+    setInterval(refresh, 5000);
+    window.addEventListener("load", () => setTimeout(connectStream, 150));
+  </script>
+</body>
+</html>
