@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from fast_agent.core.harness import AgentHarness, HarnessSession
     from fast_agent.core.harness_app import HarnessAppSession
     from fast_agent.session.session_manager import Session, SessionManager
+    from fast_agent.session.snapshot import SessionSnapshot
     from fast_agent.session.terminal_pointers import HcParentSessionTarget
     from fast_agent.tools.environment_registry import EnvironmentSelection
 
@@ -200,20 +201,25 @@ def resume_bootstrap_model(request: AgentRunRequest) -> str | None:
     if session is None:
         return None
 
-    continuation = session.load_snapshot().continuation
+    return snapshot_model_spec(session.load_snapshot())
+
+
+def snapshot_model_spec(snapshot: SessionSnapshot) -> str | None:
+    """Return a runnable model spec from a persisted session snapshot."""
+    continuation = snapshot.continuation
     snapshots = continuation.agents
     active_snapshot = snapshots.get(continuation.active_agent or "")
     candidates = [active_snapshot, *snapshots.values()]
-    for snapshot in candidates:
-        if snapshot is None:
+    for agent_snapshot in candidates:
+        if agent_snapshot is None:
             continue
-        model_spec = strip_to_none(snapshot.model_spec)
+        model_spec = strip_to_none(agent_snapshot.model_spec)
         if model_spec is not None:
             return model_spec
-        model = strip_to_none(snapshot.model)
+        model = strip_to_none(agent_snapshot.model)
         if model is None:
             continue
-        provider = strip_to_none(snapshot.provider)
+        provider = strip_to_none(agent_snapshot.provider)
         if provider is not None and not model.startswith(f"{provider}."):
             return f"{provider}.{model}"
         return model

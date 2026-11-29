@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import platform
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 
@@ -34,9 +34,6 @@ from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.tools.execution_environment import ShellRuntimeInfo
 from fast_agent.tools.file_read_access import SKILL_READER_FILE_READS, FileReadAccess
 from fast_agent.tools.local_shell_executor import LocalEnvironment
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 class StubAgent:
@@ -702,6 +699,53 @@ async def test_herdr_guidance_honors_runtime_no_shell_override() -> None:
     await apply_instruction_context([agent], {"herdrInstructions": "hc --skill"})
 
     assert "hc --skill" not in agent.instruction
+
+
+@pytest.mark.asyncio
+async def test_herdr_user_instructions_loaded_from_fast_agent_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("FAST_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("HC_TERMINAL_ID", "t7")
+    monkeypatch.setenv("HC_TERMINAL_SOCKET", "/run/hc.sock")
+    (tmp_path / "AGENTS.herdr.md").write_text("Prefer gpt-5.4 for reviews.\n", encoding="utf-8")
+    local = LocalEnvironment(logger=get_logger(__name__))
+
+    context: dict[str, str] = {}
+    refresh_execution_environment_context(context, local)
+    assert "hc --skill" in context["herdrInstructions"]
+    assert context["herdrInstructions"].endswith("\n\nPrefer gpt-5.4 for reviews.")
+
+    # Not loaded in non-local environments or outside hc.
+    refresh_execution_environment_context(context, _PromptEnvironment("sandbox"))
+    assert context["herdrInstructions"] == ""
+
+    monkeypatch.delenv("HC_TERMINAL_ID")
+    refresh_execution_environment_context(context, local)
+    assert context["herdrInstructions"] == ""
+
+
+@pytest.mark.asyncio
+async def test_herdr_user_instructions_falls_back_to_user_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("FAST_AGENT_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HC_TERMINAL_ID", "t7")
+    monkeypatch.setenv("HC_TERMINAL_SOCKET", "/run/hc.sock")
+    user_dir = tmp_path / ".fast-agent"
+    user_dir.mkdir()
+    (user_dir / "AGENTS.herdr.md").write_text("Use /tmp briefs.\n", encoding="utf-8")
+
+    context: dict[str, str] = {}
+    refresh_execution_environment_context(context, LocalEnvironment(logger=get_logger(__name__)))
+    assert context["herdrInstructions"].endswith("\n\nUse /tmp briefs.")
+
+    # Blank file leaves only built-in herdr guidance.
+    (user_dir / "AGENTS.herdr.md").write_text("   \n", encoding="utf-8")
+    refresh_execution_environment_context(context, LocalEnvironment(logger=get_logger(__name__)))
+    assert "Use /tmp briefs." not in context["herdrInstructions"]
+    assert "hc --skill" in context["herdrInstructions"]
 
 
 @pytest.mark.asyncio

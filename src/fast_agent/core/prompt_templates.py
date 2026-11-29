@@ -104,6 +104,30 @@ def _format_execution_environment(
     return text
 
 
+_HERDR_USER_INSTRUCTIONS_FILENAME = "AGENTS.herdr.md"
+
+
+def _resolve_herdr_user_instructions_path() -> Path:
+    fast_agent_home = strip_to_none(os.environ.get("FAST_AGENT_HOME"))
+    if fast_agent_home is not None:
+        return Path(fast_agent_home).expanduser() / _HERDR_USER_INSTRUCTIONS_FILENAME
+    return Path.home() / ".fast-agent" / _HERDR_USER_INSTRUCTIONS_FILENAME
+
+
+def _read_user_herdr_instructions() -> str | None:
+    path = _resolve_herdr_user_instructions_path()
+    try:
+        if not path.is_file():
+            return None
+        return strip_to_none(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning(
+            "Failed to read user herdr instructions",
+            data={"path": str(path), "error": str(exc)},
+        )
+        return None
+
+
 def refresh_execution_environment_context(
     context: MutableMapping[str, str],
     shell_environment: "ShellEnvironment | None",
@@ -123,7 +147,9 @@ def refresh_execution_environment_context(
         and os.environ.get("HC_TERMINAL_ID", "").strip()
         and os.environ.get("HC_TERMINAL_SOCKET", "").strip()
     ):
-        context["herdrInstructions"] = read_internal_resource("internal://fast-agent/herdr").strip()
+        base_herdr = read_internal_resource("internal://fast-agent/herdr").strip()
+        user_herdr = _read_user_herdr_instructions()
+        context["herdrInstructions"] = f"{base_herdr}\n\n{user_herdr}" if user_herdr else base_herdr
     resolved_name = info.environment_name or environment_name(shell_environment)
     environment_cwd = (
         shell_environment.cwd if isinstance(shell_environment, _EnvironmentCwdProvider) else None

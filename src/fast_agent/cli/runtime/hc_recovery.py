@@ -400,6 +400,8 @@ def resolve_hc_parent_session(request: AgentRunRequest) -> HcParentSessionTarget
     if not SessionLockStore(sessions_dir).is_owned(pointer.session_id):
         return None
 
+    from fast_agent.cli.runtime.harness_startup import snapshot_model_spec
+
     parent_agent = snapshot.continuation.active_agent or pointer.agent_name or "default"
     return HcParentSessionTarget(
         home_dir=pointer.home_dir,
@@ -410,4 +412,5 @@ def resolve_hc_parent_session(request: AgentRunRequest) -> HcParentSessionTarget
         hc_name=self_info.name,
         parent_terminal_id=self_info.parent,
         core_id=core_id,
+        parent_model=snapshot_model_spec(snapshot),
     )

@@ -183,6 +183,12 @@ def read_hc_self_info() -> HcSelfInfo | None:
     )
 
 
+def is_hc_child_terminal() -> bool:
+    """Return True when running inside an ``hc`` terminal spawned with a parent."""
+    info = read_hc_self_info()
+    return info is not None and info.parent is not None
+
+
 def read_hc_core_id() -> str | None:
     """Return the current herdr-core instance ID, or None if unavailable."""
     env = hc_environment()
