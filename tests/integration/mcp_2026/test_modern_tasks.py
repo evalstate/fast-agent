@@ -21,7 +21,7 @@ from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.config import MCPClientSettings, MCPServerSettings, MCPSettings, Settings
 from fast_agent.context import Context
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
-from fast_agent.mcp.tasks_manager import use_mcp_task_call_mode
+from fast_agent.mcp.tasks_manager import use_interactive_task_detach, use_mcp_task_call_mode
 from fast_agent.mcp_server_registry import ServerRegistry
 from fast_agent.session.hydrator import SessionHydrator
 from fast_agent.session.snapshot import SessionAgentSnapshot, _capture_mcp_tasks
@@ -191,16 +191,17 @@ async def test_slow_task_detaches_with_opaque_handle_and_wakes_background_wake(
         context=ctx,
     )
     async with agg:
-        detached = await agg.call_tool(
-            "playground__run_job",
-            {
-                "name": "slow-job",
-                "steps": 4,
-                "step_ms": 250,
-                "mode": "task",
-                "poll_interval_ms": 150,
-            },
-        )
+        with use_interactive_task_detach(agg):
+            detached = await agg.call_tool(
+                "playground__run_job",
+                {
+                    "name": "slow-job",
+                    "steps": 4,
+                    "step_ms": 250,
+                    "mode": "task",
+                    "poll_interval_ms": 150,
+                },
+            )
         assert detached.is_error is not True
         assert isinstance(detached.content[0], TextContent)
         payload = json.loads(detached.content[0].text)
@@ -279,10 +280,11 @@ async def test_foreground_and_detached_input_required_fulfillment(
         ctx.config.mcp.client.task_foreground_timeout_seconds = 0.2
         elicit_before = len(elicit_calls)
 
-        manual = await agg.call_tool(
-            "playground__open_manual_task",
-            {"title": "manual-approval", "poll_interval_ms": 150},
-        )
+        with use_interactive_task_detach(agg):
+            manual = await agg.call_tool(
+                "playground__open_manual_task",
+                {"title": "manual-approval", "poll_interval_ms": 150},
+            )
         assert manual.is_error is not True
         assert isinstance(manual.content[0], TextContent)
         handle = json.loads(manual.content[0].text)["task_id"]
@@ -351,33 +353,34 @@ async def test_ptc_wait_until_terminal_and_session_hydration_across_restart(
         tools_res = await agent1.list_tools()
         assert any(t.name == TASKS_TOOL_NAME for t in tools_res.tools)
 
-        # 2. In PTC wait_until_terminal mode, slow task does NOT detach even past 0.2s timeout!
-        with use_mcp_task_call_mode("wait_until_terminal"):
-            ptc_res = await agent1.call_tool(
+        with use_interactive_task_detach(agent1.aggregator):
+            # 2. In PTC wait_until_terminal mode, slow task does NOT detach even inside interactive detach!
+            with use_mcp_task_call_mode("wait_until_terminal"):
+                ptc_res = await agent1.call_tool(
+                    "playground__run_job",
+                    {
+                        "name": "ptc-job",
+                        "steps": 3,
+                        "step_ms": 150,
+                        "mode": "task",
+                        "poll_interval_ms": 100,
+                    },
+                )
+            assert ptc_res.is_error is not True
+            assert isinstance(ptc_res.content[0], TextContent)
+            assert "ptc-job" in ptc_res.content[0].text
+
+            # 3. Detach a slow task, snapshot it, and hydrate it into a brand-new McpAgent!
+            detached = await agent1.call_tool(
                 "playground__run_job",
                 {
-                    "name": "ptc-job",
-                    "steps": 3,
-                    "step_ms": 150,
+                    "name": "resume-job",
+                    "steps": 5,
+                    "step_ms": 250,
                     "mode": "task",
-                    "poll_interval_ms": 100,
+                    "poll_interval_ms": 150,
                 },
             )
-        assert ptc_res.is_error is not True
-        assert isinstance(ptc_res.content[0], TextContent)
-        assert "ptc-job" in ptc_res.content[0].text
-
-        # 3. Detach a slow task, snapshot it, and hydrate it into a brand-new McpAgent!
-        detached = await agent1.call_tool(
-            "playground__run_job",
-            {
-                "name": "resume-job",
-                "steps": 5,
-                "step_ms": 250,
-                "mode": "task",
-                "poll_interval_ms": 150,
-            },
-        )
         assert isinstance(detached.content[0], TextContent)
         handle = json.loads(detached.content[0].text)["task_id"]
         captured = _capture_mcp_tasks(cast("Any", agent1))
@@ -449,16 +452,17 @@ async def test_post_creation_tasks_get_auth_error_never_replays_tools_call(
 
         real_session.send_request = _counting_send  # type: ignore[method-assign]
         try:
-            detached = await agg.call_tool(
-                "playground__run_job",
-                {
-                    "name": "no-replay-job",
-                    "steps": 2,
-                    "step_ms": 150,
-                    "mode": "task",
-                    "poll_interval_ms": 100,
-                },
-            )
+            with use_interactive_task_detach(agg):
+                detached = await agg.call_tool(
+                    "playground__run_job",
+                    {
+                        "name": "no-replay-job",
+                        "steps": 2,
+                        "step_ms": 150,
+                        "mode": "task",
+                        "poll_interval_ms": 100,
+                    },
+                )
             # Server-side tools/call MUST have been submitted strictly ONCE!
             assert wire_tools_call_count == 1
             assert injected_get_error is True
