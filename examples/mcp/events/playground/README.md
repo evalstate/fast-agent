@@ -17,7 +17,15 @@ A standalone Streamable HTTP [MCP Events (SEP-3415)](https://github.com/modelcon
 - **Room-scoped MCP Streamable HTTP endpoint:** `/r/<room_id>/mcp`
 - **Public fallback MCP endpoint:** `/mcp`
 
-Each room keeps its own streams, poll logs, revocations, and `nextPollMs` setting, and expires after 4 hours of inactivity.
+Each room keeps its own streams, delivery/poll logs, revocations, `push_enabled` state, `heartbeatMs`, and `nextPollMs` setting, and expires after 4 hours of inactivity.
+
+## Push & Poll Controls
+
+- **3-Channel Signal Monitor (`Emit` / `Push` / `Poll`):** live oscilloscope traces for emitted events (blue), push deliveries, carrier, and heartbeats (cyan), and `events/poll` requests (emerald).
+- **Push delivery toggle (`POST /config` `push_enabled`):** toggles whether `push` is advertised in `events/list`. Disabling push closes open push streams and rejects `events/stream` with `-32026` (`EVENTS_UNSUPPORTED`); active push subscriptions terminate after refreshing `events/list`, while new subscriptions automatically select `events/poll` (or re-subscribe with `--poll`).
+- **`heartbeatMs` (`1000`–`30000`, default `5000`):** adjusts push stream heartbeat cadence (also configurable via the `HEARTBEAT_MS` env var).
+- **Drop push streams (`POST /drop-streams`):** closes open `events/stream` responses cleanly with their final result (without revoking) so `fast-agent` reconnects from its saved `cursor` and catches up retained events.
+- **Push subscribers roster & client labels:** displays active push streams with client identity, subscribed event/arguments, cursor, delivered count, and per-stream `Drop`. Append `?client=<label>` to `/r/<room_id>/mcp` (e.g. `/r/<room_id>/mcp?client=agent-a`) to label multiple connected terminals.
 
 ## Event Types
 
