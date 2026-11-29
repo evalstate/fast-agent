@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import socket
 import subprocess
 import sys
@@ -25,11 +27,14 @@ from mcp.shared.inbound import (
 )
 from mcp_types import (
     HEADER_MISMATCH,
+    INTERNAL_ERROR,
     INVALID_PARAMS,
     CallToolRequest,
     CallToolRequestParams,
+    CallToolResult,
     CreateMessageResult,
     ElicitResult,
+    Implementation,
     TextContent,
 )
 
@@ -776,3 +781,215 @@ async def test_multi_mrtr_validation_url_approval_and_room_isolation(
             with pytest.raises(MCPError) as exc_info:
                 await client_b.session.send_request(req, UpdateTaskResult)
             assert exc_info.value.code == INVALID_PARAMS
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_room_slugs_client_identity_config_toggle_and_sse_pulses(
+    playground_base_url: str,
+) -> None:
+    """Verify /new room slugs, client identity tracking, /api/config toggles, and SSE pulses."""
+    async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as http:
+        for path in ("/", "/new"):
+            resp = await http.get(f"{playground_base_url}{path}")
+            assert resp.status_code == 302
+            assert resp.headers.get("cache-control") == "no-store"
+            loc = resp.headers["location"]
+            assert loc.startswith("/r/")
+            slug = loc.removeprefix("/r/")
+            assert len(slug) >= 16
+            assert slug.count("-") == 2
+
+    room_id = "lab-upgrade-room"
+    room_mcp_url = f"{playground_base_url}/r/{room_id}/mcp?client=beta"
+    sse_events: list[dict[str, Any]] = []
+    sse_connected = asyncio.Event()
+    sse_stop = asyncio.Event()
+
+    async def _collect_sse() -> None:
+        async with (
+            httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=None)) as stream_http,
+            stream_http.stream("GET", f"{playground_base_url}/r/{room_id}/api/events") as resp,
+        ):
+            assert resp.status_code == 200
+            async for line in resp.aiter_lines():
+                if sse_stop.is_set():
+                    break
+                if line.startswith("data: "):
+                    payload = json.loads(line.removeprefix("data: "))
+                    sse_events.append(payload)
+                    if payload.get("kind") == "connected":
+                        sse_connected.set()
+
+    sse_task = asyncio.create_task(_collect_sse())
+    try:
+        await asyncio.wait_for(sse_connected.wait(), timeout=3.0)
+
+        async with (
+            httpx.AsyncClient(timeout=5.0) as http,
+            Client(
+                room_mcp_url,
+                mode=PROTOCOL_VERSION,
+                client_info=Implementation(name="fast-agent-test", version="0.10.99"),
+                extensions=[_TasksCapabilityExtension()],
+                elicitation_callback=_dummy_elicitation_callback,
+            ) as client,
+        ):
+            # 1. Client identity (?client=beta + clientInfo) recorded on tasks & RPC log
+            _, manual_task = await _call_tool_raw_task(
+                client, "open_manual_task", {"title": "identity-check"}
+            )
+            state_resp = await http.get(f"{playground_base_url}/r/{room_id}/api/state")
+            assert state_resp.status_code == 200
+            state = state_resp.json()
+            assert state["asyncTasksEnabled"] is True
+            assert state["pollIntervalMs"] == 1000
+            created = next(t for t in state["tasks"] if t["taskId"] == manual_task.task_id)
+            assert created["client"] == "beta (fast-agent-test 0.10.99)"
+            assert created["clientName"] == "fast-agent-test"
+            assert created["clientVersion"] == "0.10.99"
+            assert created["clientLabel"] == "beta"
+            assert any(
+                e.get("method") == "tools/call"
+                and e.get("taskId") == manual_task.task_id
+                and e.get("client") == "beta (fast-agent-test 0.10.99)"
+                for e in state["rpcLog"]
+            )
+
+            # 2. Trigger input_required + tasks/get poll + tasks/update to verify SSE pulses
+            form_resp = await http.post(
+                f"{playground_base_url}/r/{room_id}/api/tasks/{manual_task.task_id}/action",
+                json={"action": "input_form", "message": "Approve check"},
+            )
+            assert form_resp.status_code == 200
+
+            polled = await client.session.send_request(
+                GetTaskRequest(params=GetTaskRequestParams(task_id=manual_task.task_id)),
+                GET_TASK_RESULT_ADAPTER,
+            )
+            assert isinstance(polled, InputRequiredTaskResult)
+            req_key = next(iter(polled.input_requests.keys()))
+
+            await client.session.send_request(
+                UpdateTaskRequest(
+                    params=UpdateTaskRequestParams(
+                        task_id=manual_task.task_id,
+                        input_responses={
+                            req_key: ElicitResult(action="accept", content={"confirm": True})
+                        },
+                    )
+                ),
+                UpdateTaskResult,
+            )
+
+            # 3. POST /api/config: pollIntervalMs override updates live & newly created tasks
+            bad_cfg = await http.post(
+                f"{playground_base_url}/r/{room_id}/api/config",
+                json={"pollIntervalMs": 100},
+            )
+            assert bad_cfg.status_code == 400
+            bad_bool = await http.post(
+                f"{playground_base_url}/r/{room_id}/api/config",
+                json={"asyncTasksEnabled": "nope"},
+            )
+            assert bad_bool.status_code == 400
+            bad_combined = await http.post(
+                f"{playground_base_url}/r/{room_id}/api/config",
+                json={"asyncTasksEnabled": False, "pollIntervalMs": 100},
+            )
+            assert bad_combined.status_code == 400
+            unchanged_state = (
+                await http.get(f"{playground_base_url}/r/{room_id}/api/state")
+            ).json()
+            assert unchanged_state["asyncTasksEnabled"] is True
+
+            cfg_poll = await http.post(
+                f"{playground_base_url}/r/{room_id}/api/config",
+                json={"pollIntervalMs": 2500},
+            )
+            assert cfg_poll.status_code == 200
+            assert cfg_poll.json() == {"asyncTasksEnabled": True, "pollIntervalMs": 2500}
+
+            polled_after_cfg = await client.session.send_request(
+                GetTaskRequest(params=GetTaskRequestParams(task_id=manual_task.task_id)),
+                GET_TASK_RESULT_ADAPTER,
+            )
+            assert polled_after_cfg.poll_interval_ms == 2500
+
+            _, job_with_override = await _call_tool_raw_task(
+                client,
+                "run_job",
+                {"name": "cadence-test", "steps": 1, "step_ms": 20, "mode": "auto"},
+            )
+            assert job_with_override.poll_interval_ms == 2500
+
+            # 4. POST /api/config: asyncTasksEnabled=False -> run_job(auto) runs sync, task errors
+            cfg_off = await http.post(
+                f"{playground_base_url}/r/{room_id}/api/config",
+                json={"asyncTasksEnabled": False},
+            )
+            assert cfg_off.status_code == 200
+            assert cfg_off.json()["asyncTasksEnabled"] is False
+
+            sync_auto = await client.call_tool(
+                "run_job", {"name": "sync-fallback", "steps": 2, "step_ms": 10, "mode": "auto"}
+            )
+            assert isinstance(sync_auto, CallToolResult)
+            assert sync_auto.is_error is False
+            assert any(
+                isinstance(block, TextContent) and "completed immediately" in block.text
+                for block in sync_auto.content
+            )
+
+            with pytest.raises(MCPError) as disabled_exc:
+                await _call_tool_raw_task(
+                    client, "run_job", {"name": "forced-task", "mode": "task"}
+                )
+            assert disabled_exc.value.code == INTERNAL_ERROR
+
+            spawn_blocked = await http.post(
+                f"{playground_base_url}/r/{room_id}/api/tasks",
+                json={"title": "blocked-manual"},
+            )
+            assert spawn_blocked.status_code == 409
+
+            # Re-enable asyncTasksEnabled=True -> async task creation works again
+            cfg_on = await http.post(
+                f"{playground_base_url}/r/{room_id}/api/config",
+                json={"asyncTasksEnabled": True},
+            )
+            assert cfg_on.status_code == 200
+            assert cfg_on.json()["asyncTasksEnabled"] is True
+
+            _, restored_task = await _call_tool_raw_task(
+                client,
+                "run_job",
+                {"name": "restored-async", "steps": 1, "step_ms": 20, "mode": "auto"},
+            )
+            assert restored_task.result_type == "task"
+
+            # Verify pollCount incremented in /api/state
+            final_state = (await http.get(f"{playground_base_url}/r/{room_id}/api/state")).json()
+            assert final_state["pollCount"] >= 2
+
+        # Allow buffered SSE events to flush
+        await asyncio.sleep(0.15)
+        kinds = {ev.get("kind") for ev in sse_events}
+        assert "task_event" in kinds
+        assert "input_event" in kinds
+        assert "poll_event" in kinds
+        assert any(
+            ev.get("kind") == "task_event" and ev.get("event") == "created" for ev in sse_events
+        )
+        assert any(
+            ev.get("kind") == "input_event" and ev.get("event") == "requested" for ev in sse_events
+        )
+        assert any(
+            ev.get("kind") == "input_event" and ev.get("event") == "responded" for ev in sse_events
+        )
+        assert any(ev.get("kind") == "poll_event" and ev.get("fault") is False for ev in sse_events)
+    finally:
+        sse_stop.set()
+        sse_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await sse_task

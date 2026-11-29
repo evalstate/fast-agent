@@ -28,6 +28,43 @@ MAX_ROOMS = 500
 PUBLIC_ROOM_ID = "public"
 ROOM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 
+_ROOM_ADJECTIVES = (
+    "amber",
+    "cedar",
+    "cobalt",
+    "crisp",
+    "delta",
+    "glass",
+    "linen",
+    "lunar",
+    "matte",
+    "prism",
+    "quartz",
+    "signal",
+    "silver",
+    "slate",
+    "solar",
+    "vector",
+)
+_ROOM_NOUNS = (
+    "beacon",
+    "bridge",
+    "clock",
+    "dial",
+    "gate",
+    "latch",
+    "meter",
+    "node",
+    "pulse",
+    "relay",
+    "scope",
+    "switch",
+    "trace",
+    "valve",
+    "wave",
+    "wire",
+)
+
 
 class TaskLookupError(Exception):
     """Raised when a task cannot be found or has expired."""
@@ -91,6 +128,10 @@ class TaskRecord:
     answered_responses: dict[str, dict[str, Any]] = field(default_factory=dict)
     url_decisions: dict[str, Literal["approve", "decline"]] = field(default_factory=dict)
     next_request_seq: int = 0
+    client: str | None = None
+    client_name: str | None = None
+    client_version: str | None = None
+    client_label: str | None = None
     result: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
     cancel_requested: bool = False
@@ -166,6 +207,10 @@ class TaskRecord:
             "inputRequests": dict(self.input_requests),
             "answeredKeys": sorted(self.answered_responses.keys()),
             "urlDecisions": dict(self.url_decisions),
+            "client": self.client,
+            "clientName": self.client_name,
+            "clientVersion": self.client_version,
+            "clientLabel": self.client_label,
             "result": self.result,
             "error": self.error,
             "cancelRequested": self.cancel_requested,
@@ -182,9 +227,34 @@ class RoomState:
     url_approvals: dict[str, dict[str, Any]] = field(default_factory=dict)
     subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
     last_touched: float = field(default_factory=time.monotonic)
+    async_tasks_enabled: bool = True
+    poll_interval_override_ms: int | None = None
+    poll_count: int = 0
 
     def touch(self) -> None:
         self.last_touched = time.monotonic()
+
+    def effective_poll_interval_ms(self, default: int = 1000) -> int:
+        if self.poll_interval_override_ms is not None:
+            return self.poll_interval_override_ms
+        return default
+
+    def update_live_poll_intervals(self, poll_interval_ms: int) -> None:
+        for record in self.tasks.values():
+            if record.status not in TERMINAL_STATUSES:
+                record.poll_interval_ms = poll_interval_ms
+
+    def record_poll(self, task_id: str, *, status: str | None = None, fault: bool = False) -> None:
+        self.touch()
+        self.poll_count += 1
+        self.notify(
+            {
+                "kind": "poll_event",
+                "taskId": task_id,
+                "status": status,
+                "fault": fault,
+            }
+        )
 
     def has_live_activity(self) -> bool:
         if self.subscribers:
@@ -236,6 +306,10 @@ class RoomState:
         status_message: str | None = None,
         ttl_ms: int | None = None,
         poll_interval_ms: int | None = 1000,
+        client: str | None = None,
+        client_name: str | None = None,
+        client_version: str | None = None,
+        client_label: str | None = None,
     ) -> TaskRecord:
         self.touch()
         self.prune_expired()
@@ -265,9 +339,13 @@ class RoomState:
             status_message=status_message,
             ttl_ms=ttl_ms,
             poll_interval_ms=poll_interval_ms,
+            client=client,
+            client_name=client_name,
+            client_version=client_version,
+            client_label=client_label,
         )
         self.tasks[task_id] = record
-        self.notify({"kind": "task", "taskId": task_id, "status": record.status})
+        self.notify({"kind": "task_event", "event": "created", "taskId": task_id})
         return record
 
     def get_task(self, task_id: str) -> TaskRecord:
@@ -280,7 +358,7 @@ class RoomState:
             self.cleanup_url_approvals(task_id)
             if record.bg_task is not None and not record.bg_task.done():
                 record.bg_task.cancel()
-            self.notify({"kind": "task", "taskId": task_id, "status": "expired"})
+            self.notify({"kind": "state"})
             raise TaskExpiredError("Failed to retrieve task: Task has expired")
         return record
 
@@ -293,7 +371,7 @@ class RoomState:
         record.status = "working"
         record.status_message = message
         record.touch()
-        self.notify({"kind": "task", "taskId": record.task_id, "status": record.status})
+        self.notify({"kind": "task_event", "event": "progress", "taskId": record.task_id})
 
     def set_input_required(
         self,
@@ -319,7 +397,7 @@ class RoomState:
         record.status_message = status_message
         record.input_requests = dict(requests)
         record.touch()
-        self.notify({"kind": "task", "taskId": record.task_id, "status": record.status})
+        self.notify({"kind": "input_event", "event": "requested", "taskId": record.task_id})
 
     def apply_input_responses(
         self, task_id: str, responses: dict[str, dict[str, Any]]
@@ -361,7 +439,7 @@ class RoomState:
                 record.status = "working"
                 record.status_message = "Input received; resuming execution..."
                 record.wake()
-            self.notify({"kind": "task", "taskId": record.task_id, "status": record.status})
+            self.notify({"kind": "input_event", "event": "responded", "taskId": record.task_id})
         return record
 
     def record_url_decision(
@@ -391,7 +469,7 @@ class RoomState:
         record.url_decisions[req_key] = decision
         record.touch()
         record.wake()
-        self.notify({"kind": "task", "taskId": task_id, "status": record.status})
+        self.notify({"kind": "input_event", "event": "url_decision", "taskId": task_id})
         return (True, f"Decision recorded: {decision}.", record)
 
     def request_cancel(self, task_id: str) -> TaskRecord:
@@ -407,7 +485,7 @@ class RoomState:
         if record.bg_task is not None and not record.bg_task.done():
             record.bg_task.cancel()
         record.wake()
-        self.notify({"kind": "task", "taskId": record.task_id, "status": record.status})
+        self.notify({"kind": "task_event", "event": "cancelled", "taskId": record.task_id})
         return record
 
     def complete_task(
@@ -425,7 +503,7 @@ class RoomState:
         self.cleanup_url_approvals(record.task_id)
         record.result = dict(result)
         record.touch()
-        self.notify({"kind": "task", "taskId": record.task_id, "status": record.status})
+        self.notify({"kind": "task_event", "event": "completed", "taskId": record.task_id})
 
     def fail_task(
         self,
@@ -446,7 +524,7 @@ class RoomState:
         self.cleanup_url_approvals(record.task_id)
         record.error = err
         record.touch()
-        self.notify({"kind": "task", "taskId": record.task_id, "status": record.status})
+        self.notify({"kind": "task_event", "event": "failed", "taskId": record.task_id})
 
     def cancel_task(self, record: TaskRecord, *, reason: str = "Cancelled") -> None:
         if record.status in TERMINAL_STATUSES:
@@ -456,7 +534,7 @@ class RoomState:
         record.input_requests.clear()
         self.cleanup_url_approvals(record.task_id)
         record.touch()
-        self.notify({"kind": "task", "taskId": record.task_id, "status": record.status})
+        self.notify({"kind": "task_event", "event": "cancelled", "taskId": record.task_id})
 
     def purge_task(self, task_id: str) -> bool:
         record = self.tasks.pop(task_id, None)
@@ -465,7 +543,7 @@ class RoomState:
             return False
         if record.bg_task is not None and not record.bg_task.done():
             record.bg_task.cancel()
-        self.notify({"kind": "task", "taskId": task_id, "status": "purged"})
+        self.notify({"kind": "state"})
         return True
 
     def reset(self) -> list[asyncio.Task[None]]:
@@ -478,6 +556,7 @@ class RoomState:
         self.tasks.clear()
         self.rpc_log.clear()
         self.url_approvals.clear()
+        self.poll_count = 0
         self.notify({"kind": "state"})
         return cancelled_tasks
 
@@ -491,8 +570,16 @@ class RoomRegistry:
         }
 
     def new_room_id(self) -> str:
-        """Mint an unguessable high-entropy room token."""
-        return secrets.token_urlsafe(16)
+        """Mint a readable, high-entropy room slug (>= 19 chars, >= 32 bits entropy)."""
+        for _ in range(16):
+            candidate = (
+                f"{secrets.choice(_ROOM_ADJECTIVES)}-"
+                f"{secrets.choice(_ROOM_NOUNS)}-"
+                f"{secrets.token_hex(4)}"
+            )
+            if candidate not in self._rooms:
+                return candidate
+        return f"room-{secrets.token_hex(6)}"
 
     def validate_room_id(self, room_id: str) -> str | None:
         cleaned = room_id.strip()

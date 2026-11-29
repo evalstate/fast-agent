@@ -26,6 +26,7 @@ from mcp.shared.inbound import MCP_NAME_HEADER, decode_header_value
 from mcp_types import CallToolRequestParams, InputResponses, RequestParams, TextContent
 from pydantic import Field
 from starlette.applications import Starlette
+from starlette.requests import Request
 from starlette.responses import (
     FileResponse,
     HTMLResponse,
@@ -58,7 +59,6 @@ from rooms import (  # noqa: E402
 if TYPE_CHECKING:
     from mcp.server.context import ServerRequestContext
     from mcp.server.lowlevel.server import CallNext, HandlerResult
-    from starlette.requests import Request
     from starlette.types import ASGIApp, Receive, Scope, Send
 
 STATIC_DIR = _HERE / "static"
@@ -128,6 +128,37 @@ def _local_origin_from_request(request: Request) -> str:
 
 def _get_room() -> RoomState:
     return registry.get_or_create(current_room_id.get())
+
+
+def _extract_client_identity(ctx: ServerRequestContext[Any, Any]) -> dict[str, str | None]:
+    client_params = ctx.session.client_params
+    client_info = client_params.client_info if client_params is not None else None
+    client_name = client_info.name if client_info is not None else None
+    client_version = client_info.version if client_info is not None else None
+
+    http_req = ctx.request if isinstance(ctx.request, Request) else None
+    raw_label = http_req.query_params.get("client") if http_req is not None else None
+    label = raw_label.strip()[:48] if raw_label and raw_label.strip() else None
+    user_agent = http_req.headers.get("user-agent") if http_req is not None else None
+
+    name_ver = f"{client_name} {client_version or ''}".strip() if client_name else ""
+    if label and name_ver:
+        client_display = f"{label} ({name_ver})"
+    elif label:
+        client_display = label
+    elif name_ver:
+        client_display = name_ver
+    elif user_agent:
+        client_display = user_agent.split()[0][:40]
+    else:
+        client_display = "mcp-client"
+
+    return {
+        "client": client_display,
+        "client_name": client_name,
+        "client_version": client_version,
+        "client_label": label,
+    }
 
 
 def _client_has_tasks_extension(ctx: ServerRequestContext[Any, Any]) -> bool:
@@ -544,17 +575,37 @@ async def _drive_deploy_release(
 async def handle_tasks_get(
     ctx: ServerRequestContext[Any, Any], params: GetTaskRequestParams
 ) -> dict[str, Any]:
-    _require_mcp_name_header(ctx, params.task_id)
-    _require_client_tasks_extension(ctx)
     room = _get_room()
+    client_info = _extract_client_identity(ctx)
     try:
-        record = room.get_task(params.task_id)
-    except TaskLookupError as exc:
-        room.log_rpc("tasks/get", {"taskId": params.task_id, "error": str(exc)})
-        raise MCPError(INVALID_PARAMS, str(exc)) from exc
-    if record.status == "input_required":
-        _require_outstanding_input_capabilities(ctx, record.input_requests)
-    room.log_rpc("tasks/get", {"taskId": record.task_id, "status": record.status})
+        _require_mcp_name_header(ctx, params.task_id)
+        _require_client_tasks_extension(ctx)
+        try:
+            record = room.get_task(params.task_id)
+        except TaskLookupError as exc:
+            raise MCPError(INVALID_PARAMS, str(exc)) from exc
+        if record.status == "input_required":
+            _require_outstanding_input_capabilities(ctx, record.input_requests)
+    except MCPError as exc:
+        room.record_poll(params.task_id, status="error", fault=True)
+        room.log_rpc(
+            "tasks/get",
+            {
+                "taskId": params.task_id,
+                "error": exc.error.message,
+                "client": client_info["client"],
+            },
+        )
+        raise
+    room.record_poll(record.task_id, status=record.status, fault=False)
+    room.log_rpc(
+        "tasks/get",
+        {
+            "taskId": record.task_id,
+            "status": record.status,
+            "client": client_info["client"],
+        },
+    )
     return record.to_get_wire()
 
 
@@ -564,13 +615,17 @@ async def handle_tasks_update(
     _require_mcp_name_header(ctx, params.task_id)
     _require_client_tasks_extension(ctx)
     room = _get_room()
+    client_info = _extract_client_identity(ctx)
     dumped_responses: dict[str, dict[str, Any]] = {}
     for key, resp in params.input_responses.items():
         dumped_responses[key] = resp.model_dump(by_alias=True, exclude_none=True)
     try:
         record = room.apply_input_responses(params.task_id, dumped_responses)
     except (TaskLookupError, InvalidInputResponseError) as exc:
-        room.log_rpc("tasks/update", {"taskId": params.task_id, "error": str(exc)})
+        room.log_rpc(
+            "tasks/update",
+            {"taskId": params.task_id, "error": str(exc), "client": client_info["client"]},
+        )
         raise MCPError(INVALID_PARAMS, str(exc)) from exc
     room.log_rpc(
         "tasks/update",
@@ -579,6 +634,7 @@ async def handle_tasks_update(
             "keys": sorted(dumped_responses.keys()),
             "remaining": sorted(record.input_requests.keys()),
             "status": record.status,
+            "client": client_info["client"],
         },
     )
     return {"resultType": "complete"}
@@ -590,12 +646,23 @@ async def handle_tasks_cancel(
     _require_mcp_name_header(ctx, params.task_id)
     _require_client_tasks_extension(ctx)
     room = _get_room()
+    client_info = _extract_client_identity(ctx)
     try:
         record = room.request_cancel(params.task_id)
     except TaskLookupError as exc:
-        room.log_rpc("tasks/cancel", {"taskId": params.task_id, "error": str(exc)})
+        room.log_rpc(
+            "tasks/cancel",
+            {"taskId": params.task_id, "error": str(exc), "client": client_info["client"]},
+        )
         raise MCPError(INVALID_PARAMS, str(exc)) from exc
-    room.log_rpc("tasks/cancel", {"taskId": record.task_id, "status": record.status})
+    room.log_rpc(
+        "tasks/cancel",
+        {
+            "taskId": record.task_id,
+            "status": record.status,
+            "client": client_info["client"],
+        },
+    )
     return {"resultType": "complete"}
 
 
@@ -618,6 +685,7 @@ class TasksPlaygroundExtension(Extension):
         room = _get_room()
         args = dict(params.arguments or {})
         tool_name = params.name
+        client_info = _extract_client_identity(ctx)
 
         if tool_name == "run_job":
             name = _require_non_blank_str(args, "name", default="nightly-build")
@@ -637,17 +705,48 @@ class TasksPlaygroundExtension(Extension):
             step_ms = _require_positive_int(args, "step_ms", default=600, minimum=1, maximum=60_000)
             ttl_ms = _require_optional_ttl_ms(args, "ttl_ms")
             poll_interval_ms = _require_positive_int(
-                args, "poll_interval_ms", default=600, minimum=1, maximum=60_000
+                args,
+                "poll_interval_ms",
+                default=room.effective_poll_interval_ms(600),
+                minimum=1,
+                maximum=60_000,
             )
 
-            use_task = mode == "task" or (mode == "auto" and _client_has_tasks_extension(ctx))
             if mode == "task":
                 _require_client_tasks_extension(ctx)
+                if not room.async_tasks_enabled:
+                    msg = "Async task creation is disabled in this room"
+                    room.log_rpc(
+                        "tools/call",
+                        {"tool": tool_name, "error": msg, "client": client_info["client"]},
+                    )
+                    raise MCPError(INTERNAL_ERROR, msg)
+
+            use_task = mode == "task" or (
+                mode == "auto" and room.async_tasks_enabled and _client_has_tasks_extension(ctx)
+            )
 
             if not use_task:
-                room.log_rpc("tools/call", {"tool": tool_name, "resultType": "complete"})
                 if fail_mode == "rpc_error":
-                    raise MCPError(INTERNAL_ERROR, f"Simulated JSON-RPC failure during '{name}'")
+                    msg = f"Simulated JSON-RPC failure during '{name}'"
+                    room.log_rpc(
+                        "tools/call",
+                        {
+                            "tool": tool_name,
+                            "error": msg,
+                            "client": client_info["client"],
+                        },
+                    )
+                    raise MCPError(INTERNAL_ERROR, msg)
+                room.log_rpc(
+                    "tools/call",
+                    {
+                        "tool": tool_name,
+                        "resultType": "complete",
+                        "isError": fail_mode == "tool_error",
+                        "client": client_info["client"],
+                    },
+                )
                 if fail_mode == "tool_error":
                     return {
                         "content": [
@@ -680,6 +779,10 @@ class TasksPlaygroundExtension(Extension):
                     status_message=f"Queued job '{name}' ({steps} steps)...",
                     ttl_ms=ttl_ms,
                     poll_interval_ms=poll_interval_ms,
+                    client=client_info["client"],
+                    client_name=client_info["client_name"],
+                    client_version=client_info["client_version"],
+                    client_label=client_info["client_label"],
                 )
             except RoomCapacityError as exc:
                 raise MCPError(INTERNAL_ERROR, str(exc)) from exc
@@ -695,7 +798,12 @@ class TasksPlaygroundExtension(Extension):
             )
             room.log_rpc(
                 "tools/call",
-                {"tool": tool_name, "resultType": "task", "taskId": record.task_id},
+                {
+                    "tool": tool_name,
+                    "resultType": "task",
+                    "taskId": record.task_id,
+                    "client": client_info["client"],
+                },
             )
             return record.to_create_wire()
 
@@ -714,11 +822,22 @@ class TasksPlaygroundExtension(Extension):
                     f"Invalid approval_mode {approval_mode!r}; expected one of {sorted(_VALID_APPROVAL_MODES)}",
                 )
             poll_interval_ms = _require_positive_int(
-                args, "poll_interval_ms", default=600, minimum=1, maximum=60_000
+                args,
+                "poll_interval_ms",
+                default=room.effective_poll_interval_ms(600),
+                minimum=1,
+                maximum=60_000,
             )
 
             _require_client_tasks_extension(ctx)
             _require_deploy_client_capabilities(ctx, approval_mode)
+            if not room.async_tasks_enabled:
+                msg = "Async task creation is disabled in this room"
+                room.log_rpc(
+                    "tools/call",
+                    {"tool": tool_name, "error": msg, "client": client_info["client"]},
+                )
+                raise MCPError(INTERNAL_ERROR, msg)
 
             try:
                 record = room.create_task(
@@ -729,6 +848,10 @@ class TasksPlaygroundExtension(Extension):
                     status_message=f"Starting {approval_mode} deployment workflow...",
                     ttl_ms=None,
                     poll_interval_ms=poll_interval_ms,
+                    client=client_info["client"],
+                    client_name=client_info["client_name"],
+                    client_version=client_info["client_version"],
+                    client_label=client_info["client_label"],
                 )
             except RoomCapacityError as exc:
                 raise MCPError(INTERNAL_ERROR, str(exc)) from exc
@@ -744,7 +867,12 @@ class TasksPlaygroundExtension(Extension):
             )
             room.log_rpc(
                 "tools/call",
-                {"tool": tool_name, "resultType": "task", "taskId": record.task_id},
+                {
+                    "tool": tool_name,
+                    "resultType": "task",
+                    "taskId": record.task_id,
+                    "client": client_info["client"],
+                },
             )
             return record.to_create_wire()
 
@@ -752,10 +880,21 @@ class TasksPlaygroundExtension(Extension):
             title = _require_non_blank_str(args, "title", default="Interactive Demo Task")
             ttl_ms = _require_optional_ttl_ms(args, "ttl_ms")
             poll_interval_ms = _require_positive_int(
-                args, "poll_interval_ms", default=1000, minimum=1, maximum=60_000
+                args,
+                "poll_interval_ms",
+                default=room.effective_poll_interval_ms(1000),
+                minimum=1,
+                maximum=60_000,
             )
 
             _require_client_tasks_extension(ctx)
+            if not room.async_tasks_enabled:
+                msg = "Async task creation is disabled in this room"
+                room.log_rpc(
+                    "tools/call",
+                    {"tool": tool_name, "error": msg, "client": client_info["client"]},
+                )
+                raise MCPError(INTERNAL_ERROR, msg)
             try:
                 record = room.create_task(
                     tool_name=tool_name,
@@ -765,12 +904,21 @@ class TasksPlaygroundExtension(Extension):
                     status_message="Waiting for dashboard operator actions...",
                     ttl_ms=ttl_ms,
                     poll_interval_ms=poll_interval_ms,
+                    client=client_info["client"],
+                    client_name=client_info["client_name"],
+                    client_version=client_info["client_version"],
+                    client_label=client_info["client_label"],
                 )
             except RoomCapacityError as exc:
                 raise MCPError(INTERNAL_ERROR, str(exc)) from exc
             room.log_rpc(
                 "tools/call",
-                {"tool": tool_name, "resultType": "task", "taskId": record.task_id},
+                {
+                    "tool": tool_name,
+                    "resultType": "task",
+                    "taskId": record.task_id,
+                    "client": client_info["client"],
+                },
             )
             return record.to_create_wire()
 
@@ -902,7 +1050,11 @@ def _resolve_room_or_400(request: Request) -> RoomState | JSONResponse:
 
 
 async def root_redirect(request: Request) -> Response:
-    return RedirectResponse(url=f"/r/{registry.new_room_id()}", status_code=302)
+    return RedirectResponse(
+        url=f"/r/{registry.new_room_id()}",
+        status_code=302,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 async def room_dashboard(request: Request) -> Response:
@@ -944,6 +1096,67 @@ async def api_state(request: Request) -> JSONResponse:
                 eid: {**info, "url": f"{base_url}/r/{room.room_id}/approve/{eid}"}
                 for eid, info in room.url_approvals.items()
             },
+            "asyncTasksEnabled": room.async_tasks_enabled,
+            "pollIntervalMs": room.effective_poll_interval_ms(1000),
+            "pollCount": room.poll_count,
+        }
+    )
+
+
+async def api_config(request: Request) -> JSONResponse:
+    room = _resolve_room_or_400(request)
+    if isinstance(room, JSONResponse):
+        return room
+    try:
+        raw_body = await request.body()
+        body: Any = json.loads(raw_body) if raw_body else {}
+    except ValueError:
+        return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "JSON body must be an object"}, status_code=400)
+
+    next_async_enabled: bool | None = None
+    if "asyncTasksEnabled" in body or "async_tasks_enabled" in body:
+        raw_enabled = (
+            body["asyncTasksEnabled"]
+            if "asyncTasksEnabled" in body
+            else body["async_tasks_enabled"]
+        )
+        if not isinstance(raw_enabled, bool):
+            return JSONResponse({"error": "asyncTasksEnabled must be a boolean"}, status_code=400)
+        next_async_enabled = raw_enabled
+
+    has_poll_update = "pollIntervalMs" in body or "poll_interval_ms" in body
+    next_poll_override: int | None = None
+    if has_poll_update:
+        raw_poll = body["pollIntervalMs"] if "pollIntervalMs" in body else body["poll_interval_ms"]
+        if raw_poll is None:
+            next_poll_override = None
+        elif (
+            isinstance(raw_poll, bool)
+            or not isinstance(raw_poll, int)
+            or not (250 <= raw_poll <= 60_000)
+        ):
+            return JSONResponse(
+                {"error": "pollIntervalMs must be an integer between 250 and 60000, or null"},
+                status_code=400,
+            )
+        else:
+            next_poll_override = raw_poll
+
+    if next_async_enabled is not None:
+        room.async_tasks_enabled = next_async_enabled
+    if has_poll_update:
+        room.poll_interval_override_ms = next_poll_override
+        if next_poll_override is not None:
+            room.update_live_poll_intervals(next_poll_override)
+
+    room.touch()
+    room.notify({"kind": "state"})
+    return JSONResponse(
+        {
+            "asyncTasksEnabled": room.async_tasks_enabled,
+            "pollIntervalMs": room.effective_poll_interval_ms(1000),
         }
     )
 
@@ -980,6 +1193,10 @@ async def api_spawn_manual(request: Request) -> JSONResponse:
     room = _resolve_room_or_400(request)
     if isinstance(room, JSONResponse):
         return room
+    if not room.async_tasks_enabled:
+        return JSONResponse(
+            {"error": "Async task creation is disabled in this room"}, status_code=409
+        )
     body = await request.json() if await request.body() else {}
     title = str(body.get("title") or "Manual Playground Task").strip()
     if not title:
@@ -997,7 +1214,8 @@ async def api_spawn_manual(request: Request) -> JSONResponse:
             manual=True,
             status_message="Created from dashboard; ready for manual transitions",
             ttl_ms=ttl_raw,
-            poll_interval_ms=1000,
+            poll_interval_ms=room.effective_poll_interval_ms(1000),
+            client="dashboard",
         )
     except RoomCapacityError as exc:
         return JSONResponse({"error": str(exc)}, status_code=503)
@@ -1166,29 +1384,123 @@ async def approve_url_page(request: Request) -> Response:
     safe_room = html.escape(room.room_id)
     body = f"""<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Approve {service}</title>
-<style>
-  body {{ font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; display: grid; place-items: center; min-height: 100vh; margin: 0; }}
-  .card {{ background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 2rem; max-width: 460px; width: 90%; }}
-  h1 {{ margin-top: 0; font-size: 1.3rem; }}
-  code {{ background: #0f172a; padding: 2px 6px; border-radius: 4px; }}
-  .actions {{ display: flex; gap: 0.75rem; margin-top: 1.5rem; }}
-  button {{ flex: 1; padding: 0.7rem 1rem; border: 0; border-radius: 8px; font-weight: 600; cursor: pointer; }}
-  .approve {{ background: #16a34a; color: white; }}
-  .decline {{ background: #dc2626; color: white; }}
-</style></head>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Approve {service} &middot; MCP Tasks Test Lab</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {{
+      color-scheme: light;
+      --bg: #eceef2;
+      --surface: #ffffff;
+      --surface-subtle: #f5f6f9;
+      --border: #d4dae3;
+      --ink: #12161f;
+      --muted: #4c5667;
+      --accent: #1849d6;
+      --ok: #16794b;
+      --ok-hover: #12613c;
+      --warm: #c84323;
+      --warm-soft: #fdf1ee;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 1.5rem;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }}
+    .card {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.75rem;
+      max-width: 480px;
+      width: 100%;
+    }}
+    .eyebrow {{
+      margin: 0 0 0.4rem;
+      font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }}
+    h1 {{
+      margin: 0 0 0.75rem;
+      font-size: 1.35rem;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }}
+    p {{ margin: 0 0 0.75rem; font-size: 0.9375rem; color: var(--ink); }}
+    .meta {{
+      padding: 0.65rem 0.8rem;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 0.8125rem;
+      color: var(--muted);
+      margin-bottom: 0.9rem;
+    }}
+    code {{
+      font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.8125rem;
+      color: var(--ink);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }}
+    .notice {{ font-size: 0.8125rem; color: var(--muted); }}
+    .actions {{ display: flex; gap: 0.65rem; margin-top: 1.25rem; }}
+    button {{
+      flex: 1;
+      padding: 0.58rem 1rem;
+      border-radius: 6px;
+      font-family: inherit;
+      font-size: 0.875rem;
+      font-weight: 500;
+      cursor: pointer;
+    }}
+    .approve {{ background: var(--ok); border: 1px solid var(--ok); color: #ffffff; }}
+    .approve:hover {{ background: var(--ok-hover); border-color: var(--ok-hover); }}
+    .decline {{ background: var(--warm-soft); border: 1px solid #e6b4a8; color: var(--warm); }}
+    .decline:hover {{ background: #fae2dc; border-color: var(--warm); }}
+    .back-link {{
+      margin-top: 1.15rem;
+      padding-top: 0.85rem;
+      border-top: 1px solid var(--border);
+      font-size: 0.8125rem;
+    }}
+    .back-link a {{ color: var(--accent); text-decoration: none; font-weight: 500; }}
+    .back-link a:hover {{ text-decoration: underline; }}
+  </style>
+</head>
 <body>
   <div class="card">
-    <h1>Out-of-Band Task Approval (Demo)</h1>
+    <p class="eyebrow">MCP Tasks Test Lab &middot; Out-of-band URL Elicitation</p>
+    <h1>Approve task action</h1>
     <p>Authorize <strong>{service}</strong> in <code>{env}</code>?</p>
-    <p>Task ID: <code>{safe_task_id}</code> &middot; Room: <code>{safe_room}</code></p>
-    <p style="font-size: 0.85rem; color: #94a3b8;">Unauthenticated synthetic playground control.</p>
+    <div class="meta">
+      Task ID: <code>{safe_task_id}</code> &middot; Room: <code>{safe_room}</code>
+    </div>
+    <p class="notice">Synthetic demo notice: unauthenticated test control for SEP-2663 interoperability testing. Never submit real credentials or secrets.</p>
     <form method="post">
       <div class="actions">
         <button class="approve" type="submit" name="decision" value="approve">Approve</button>
         <button class="decline" type="submit" name="decision" value="decline">Decline</button>
       </div>
     </form>
+    <div class="back-link"><a href="/r/{safe_room}">&larr; Return to room dashboard</a></div>
   </div>
 </body></html>"""
     return HTMLResponse(body)
@@ -1218,17 +1530,60 @@ async def approve_url_post(request: Request) -> Response:
 
     safe_room = html.escape(room.room_id)
     safe_task_id = html.escape(record.task_id if record is not None else "")
+    badge_color = "#16794b" if decision == "approve" else "#c84323"
     return HTMLResponse(
         f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Decision Recorded</title>
-<style>body {{ font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; display: grid; place-items: center; min-height: 100vh; }}
-.card {{ background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 2rem; max-width: 440px; }}
-a {{ color: #38bdf8; }}</style></head>
-<body><div class="card">
-  <h2>Decision recorded: {html.escape(decision)}</h2>
-  <p>Task <code>{safe_task_id}</code> has been notified.</p>
-  <p><a href="/r/{safe_room}">Return to room dashboard</a></p>
-</div></body></html>"""
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Decision Recorded &middot; MCP Tasks Test Lab</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 1.5rem;
+      background: #eceef2;
+      color: #12161f;
+      font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.5;
+    }}
+    .card {{
+      background: #ffffff;
+      border: 1px solid #d4dae3;
+      border-radius: 10px;
+      padding: 1.75rem;
+      max-width: 460px;
+      width: 100%;
+    }}
+    h2 {{ margin: 0 0 0.6rem; font-size: 1.25rem; font-weight: 600; color: {badge_color}; }}
+    p {{ margin: 0 0 0.75rem; font-size: 0.9375rem; color: #4c5667; }}
+    code {{
+      font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.8125rem;
+      color: #12161f;
+      background: #f5f6f9;
+      border: 1px solid #d4dae3;
+      padding: 1px 5px;
+      border-radius: 4px;
+    }}
+    a {{ color: #1849d6; text-decoration: none; font-weight: 500; }}
+    a:hover {{ text-decoration: underline; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Decision recorded: {html.escape(decision)}</h2>
+    <p>Decision recorded. Task <code>{safe_task_id}</code> has been notified.</p>
+    <p><a href="/r/{safe_room}">&larr; Return to room dashboard</a></p>
+  </div>
+</body></html>"""
     )
 
 
@@ -1243,11 +1598,13 @@ async def lifespan(_app: Starlette) -> AsyncIterator[None]:
 
 routes = [
     Route("/", root_redirect, methods=["GET"]),
+    Route("/new", root_redirect, methods=["GET"]),
     Route("/health", health, methods=["GET"]),
     Route("/static/hf-logo.svg", hf_logo, methods=["GET"]),
     Route("/r/{room_id}", room_dashboard, methods=["GET"]),
     Route("/r/{room_id}/api/state", api_state, methods=["GET"]),
     Route("/r/{room_id}/api/events", api_events, methods=["GET"]),
+    Route("/r/{room_id}/api/config", api_config, methods=["POST"]),
     Route("/r/{room_id}/api/tasks", api_spawn_manual, methods=["POST"]),
     Route("/r/{room_id}/api/tasks/{task_id}/action", api_task_action, methods=["POST"]),
     Route("/r/{room_id}/api/reset", api_reset, methods=["POST"]),
