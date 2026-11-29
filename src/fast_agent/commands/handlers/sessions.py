@@ -680,6 +680,24 @@ async def handle_fork_session(
             "No session available to fork.", channel="warning", right_info="session"
         )
         return outcome
+
+    active_dropped = 0
+    for agent in ctx.agent_provider.registered_agents().values():
+        if not isinstance(agent, McpAgentProtocol):
+            continue
+        if not agent.aggregator.has_tracked_tasks():
+            continue
+        active_dropped += sum(
+            1 for entry in agent.aggregator.tasks.entries() if not entry.is_terminal
+        )
+        await agent.aggregator.tasks.reset()
+
     label = forked.info.metadata.get("title") or forked.info.name
     outcome.add_message(f"Forked session: {label}", channel="info", right_info="session")
+    if active_dropped > 0:
+        outcome.add_message(
+            f"Left {active_dropped} active MCP {'task' if active_dropped == 1 else 'tasks'} with source session.",
+            channel="info",
+            right_info="session",
+        )
     return outcome

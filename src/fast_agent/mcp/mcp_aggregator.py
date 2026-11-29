@@ -1094,7 +1094,20 @@ class MCPAggregator(ContextDependent):
                 existing_prompt_names,
             )
 
+        previous_identity = (
+            self.server_identity(server_name)
+            if already_attached and attach_options.force_reconnect
+            else None
+        )
         self._attachment_configs[server_name] = resolved_config
+        if (
+            already_attached
+            and attach_options.force_reconnect
+            and previous_identity is not None
+            and self.server_identity(server_name) != previous_identity
+            and self._tasks is not None
+        ):
+            await self._tasks.stop_for_server(server_name)
         server_registry.register_attachment(
             server_name,
             owner=self._attachment_owner,
@@ -3105,10 +3118,12 @@ class MCPAggregator(ContextDependent):
         from urllib.parse import urlsplit
 
         canonical = self._resolve_server_key(server_name)
-        registry = self.context.server_registry if self.context is not None else None
-        if registry is None:
-            return None
-        cfg = registry.registry.get(canonical)
+        cfg = self._attachment_configs.get(canonical)
+        if cfg is None:
+            registry = self.context.server_registry if self.context is not None else None
+            if registry is None:
+                return None
+            cfg = registry.registry.get(canonical)
         if cfg is None:
             return None
         payload: dict[str, Any]

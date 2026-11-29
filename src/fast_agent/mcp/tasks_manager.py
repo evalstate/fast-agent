@@ -78,6 +78,7 @@ DEFAULT_POLL_INTERVAL_MS: Final[int] = 1_000
 DEFAULT_FOREGROUND_TIMEOUT_SECONDS: Final[float] = 30.0
 MAX_BACKOFF_SECONDS: Final[float] = 30.0
 MAX_INBOX_ITEMS: Final[int] = 50
+MAX_TERMINAL_ENTRIES: Final[int] = 32
 _TASKS_PROTOCOL_VERSIONS: Final[frozenset[str]] = frozenset({"2026-07-28"})
 
 type TaskCallMode = Literal["detach_on_timeout", "wait_until_terminal"]
@@ -85,6 +86,20 @@ type TaskCallMode = Literal["detach_on_timeout", "wait_until_terminal"]
 mcp_task_call_mode: ContextVar[TaskCallMode] = ContextVar(
     "fast_agent_mcp_task_call_mode", default="detach_on_timeout"
 )
+
+_interactive_detach_aggregator: ContextVar[object | None] = ContextVar(
+    "fast_agent_interactive_task_detach_aggregator", default=None
+)
+
+
+@contextmanager
+def use_interactive_task_detach(aggregator: object | None) -> Generator[None]:
+    """Opt ``aggregator`` into detaching long-running MCP tasks during an interactive turn."""
+    token = _interactive_detach_aggregator.set(aggregator)
+    try:
+        yield
+    finally:
+        _interactive_detach_aggregator.reset(token)
 
 
 @contextmanager
@@ -1214,8 +1229,7 @@ class McpTaskManager(WakeSource):
                 await self._drain_pending_push(entry, interactive=True)
 
             if entry.is_terminal:
-                entry.consumed = True
-                self._drop_queued_for_handle(entry.handle)
+                self.acknowledge_terminal(entry.handle)
                 return entry
 
             remaining = deadline - time.monotonic()
@@ -1232,8 +1246,7 @@ class McpTaskManager(WakeSource):
                 return entry
 
             if entry.is_terminal:
-                entry.consumed = True
-                self._drop_queued_for_handle(entry.handle)
+                self.acknowledge_terminal(entry.handle)
                 return entry
 
             if entry.status == "input_required" and entry.unanswered_input_requests():
@@ -1278,13 +1291,40 @@ class McpTaskManager(WakeSource):
                 str(exc), remote_task_id=entry.remote_task_id, handle=entry.handle
             )
         if entry.is_terminal:
-            entry.consumed = True
-            self._drop_queued_for_handle(entry.handle)
             if entry.watcher_task is not None and not entry.watcher_task.done():
                 entry.watcher_task.cancel()
+            self.acknowledge_terminal(entry.handle)
         else:
             self.start_background_watcher(entry.handle)
         return entry
+
+    def _remove_entry(self, handle: str) -> None:
+        entry = self._entries.pop(handle, None)
+        if entry is not None:
+            self._by_remote.pop((entry.server_name, entry.remote_task_id), None)
+        self._notified_input_keys.pop(handle, None)
+        self._drop_queued_for_handle(handle)
+
+    def _prune_consumed_terminal_entries(self) -> None:
+        prunable = [
+            handle
+            for handle, entry in self._entries.items()
+            if entry.is_terminal and entry.consumed and self.pending_inbox_item(handle) is None
+        ]
+        excess = len(prunable) - MAX_TERMINAL_ENTRIES
+        for handle in prunable[: max(0, excess)]:
+            self._remove_entry(handle)
+
+    def acknowledge_terminal(self, handle: str) -> None:
+        """Mark a terminal task consumed and drop any undrained wake notice for it."""
+        entry = self._entries.get(handle)
+        if entry is None or not entry.is_terminal:
+            return
+        entry.consumed = True
+        self._drop_queued_for_handle(handle)
+        self._recompute_wake()
+        self._sync_notification_count()
+        self._prune_consumed_terminal_entries()
 
     def set_wake(self, handle: str, *, wake: bool) -> TaskEntry:
         entry = self.require_entry(handle)
@@ -1295,16 +1335,15 @@ class McpTaskManager(WakeSource):
     def clear_terminal(self) -> int:
         terminal_handles = [handle for handle, entry in self._entries.items() if entry.is_terminal]
         for handle in terminal_handles:
-            entry = self._entries.pop(handle)
-            self._by_remote.pop((entry.server_name, entry.remote_task_id), None)
-            self._notified_input_keys.pop(handle, None)
-            self._drop_queued_for_handle(handle)
+            self._remove_entry(handle)
         return len(terminal_handles)
 
     async def stop_for_server(self, server_name: str) -> int:
         """Stop watchers and expire active tasks belonging to a detached server."""
         canonical = self._requests.resolve_server_key(server_name)
+        display = self._display_server(canonical)
         matching = [entry for entry in self._entries.values() if entry.server_name == canonical]
+        watched_handles = {entry.handle for entry in matching if entry.watcher_task is not None}
         tasks = [
             entry.watcher_task
             for entry in matching
@@ -1316,9 +1355,20 @@ class McpTaskManager(WakeSource):
             await asyncio.gather(*tasks, return_exceptions=True)
         for entry in matching:
             entry.watcher_task = None
-            if not entry.is_terminal:
-                self._mark_expired(entry, "Server detached.")
-            self._drop_queued_for_handle(entry.handle)
+            if entry.is_terminal:
+                if entry.handle in watched_handles and not entry.consumed:
+                    existing = self.pending_inbox_item(entry.handle)
+                    if existing is None or existing.status == "input_required":
+                        self._deliver_terminal_update(entry)
+                continue
+            self._notified_input_keys.pop(entry.handle, None)
+            self._mark_expired(
+                entry,
+                f"Task '{entry.handle}' stopped because server '{display}' was detached.",
+            )
+            self._deliver_terminal_update(entry)
+        self._recompute_wake()
+        self._sync_notification_count()
         return len(matching)
 
     def persistable_entries(self) -> list[TaskEntry]:
@@ -1459,6 +1509,7 @@ class McpTaskManager(WakeSource):
             entry = self._entries.get(item.handle)
             if entry is not None and entry.is_terminal:
                 entry.consumed = True
+        self._prune_consumed_terminal_entries()
         return [build_task_prompt_message(items)]
 
     def active_wait_items(self) -> Sequence[BackgroundWaitItem]:
@@ -1553,7 +1604,7 @@ class TasksClientExtension(ClientExtension):
         *,
         entry: TaskEntry,
         task_manager: McpTaskManager | None,
-        effective_mode: TaskCallMode,
+        can_detach: bool,
         exc: Exception,
     ) -> NoReturn:
         safe_err = redact_task_id(
@@ -1573,7 +1624,7 @@ class TasksClientExtension(ClientExtension):
                 f"MCP task {entry.handle} expired or is no longer available on the server: {safe_err}",
             ) from exc
 
-        if task_manager is not None and effective_mode == "detach_on_timeout":
+        if task_manager is not None and can_detach:
             entry.last_poll_error = safe_err
             task_manager.start_background_watcher(entry.handle)
             raise McpTaskDetached(entry) from exc
@@ -1608,6 +1659,8 @@ class TasksClientExtension(ClientExtension):
             entry.error = error_data
             entry.consumed = True
             entry.state_seq += 1
+            if task_manager is not None:
+                task_manager._prune_consumed_terminal_entries()
             raise McpTaskExecutionError(entry.handle, error_data) from exc
 
         sanitized = sanitize_call_tool_result(validated)
@@ -1631,6 +1684,8 @@ class TasksClientExtension(ClientExtension):
         entry.error = None
         entry.consumed = True
         entry.state_seq += 1
+        if task_manager is not None:
+            task_manager._prune_consumed_terminal_entries()
         return redacted
 
     async def _resolve_task(
@@ -1639,12 +1694,9 @@ class TasksClientExtension(ClientExtension):
         ctx: ClaimContext,
     ) -> CallToolResult:
         aggregator = self._callbacks.aggregator
-        server_name = self._callbacks.server_name or "mcp"
+        raw_server_name = self._callbacks.server_name
+        server_name = raw_server_name or "mcp"
         task_manager = aggregator.tasks if aggregator is not None else None
-        requested_mode = mcp_task_call_mode.get()
-        effective_mode: TaskCallMode = (
-            requested_mode if task_manager is not None else "wait_until_terminal"
-        )
         foreground_budget = max(0.0, self._resolve_foreground_timeout())
 
         if task_manager is not None:
@@ -1674,13 +1726,22 @@ class TasksClientExtension(ClientExtension):
                 poll_interval_ms=created.poll_interval_ms,
             )
 
-        can_detach = effective_mode == "detach_on_timeout" and task_manager is not None
+        can_detach = (
+            task_manager is not None
+            and mcp_task_call_mode.get() == "detach_on_timeout"
+            and aggregator is not None
+            and _interactive_detach_aggregator.get() is aggregator
+            and raw_server_name is not None
+            and aggregator.holds_persistent_connection(raw_server_name)
+        )
         deadline = time.monotonic() + foreground_budget
 
         def _finish_if_terminal() -> CallToolResult | None:
             if not entry.is_terminal:
                 return None
             entry.consumed = True
+            if task_manager is not None:
+                task_manager._prune_consumed_terminal_entries()
             if entry.status == "completed" and entry.result is not None:
                 return entry.result
             if entry.status == "failed" and entry.error is not None:
@@ -1692,205 +1753,213 @@ class TasksClientExtension(ClientExtension):
                 entry.last_poll_error or f"MCP task {entry.handle} expired.",
             )
 
-        while True:
-            # Check if a push notification already delivered a CompletedTask or terminal state.
-            if entry.pending_push_state is not None:
-                pushed = entry.pending_push_state
-                entry.pending_push_state = None
-                if isinstance(pushed, CompletedTask) and not entry.is_terminal:
-                    return await self._validate_completed_foreground(
-                        entry=entry,
-                        detailed=pushed,
-                        ctx=ctx,
-                        task_manager=task_manager,
-                    )
+        detached = False
+        try:
+            while True:
+                # Check if a push notification already delivered a CompletedTask or terminal state.
+                if entry.pending_push_state is not None:
+                    pushed = entry.pending_push_state
+                    entry.pending_push_state = None
+                    if isinstance(pushed, CompletedTask) and not entry.is_terminal:
+                        return await self._validate_completed_foreground(
+                            entry=entry,
+                            detailed=pushed,
+                            ctx=ctx,
+                            task_manager=task_manager,
+                        )
 
-            terminal_result = _finish_if_terminal()
-            if terminal_result is not None:
-                return terminal_result
+                terminal_result = _finish_if_terminal()
+                if terminal_result is not None:
+                    return terminal_result
 
-            if can_detach:
-                assert task_manager is not None
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    task_manager.start_background_watcher(entry.handle)
-                    raise McpTaskDetached(entry)
-            else:
-                remaining = 0.0
-
-            seq_before = entry.state_seq
-            get_coro = ctx.session.send_request(
-                GetTaskRequest(params=GetTaskRequestParams(taskId=created.task_id)),
-                GET_TASK_RESULT_ADAPTER,
-            )
-            try:
                 if can_detach:
                     assert task_manager is not None
-                    finished, detailed = await _await_with_detach_budget(get_coro, remaining)
-                    if not finished:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
                         task_manager.start_background_watcher(entry.handle)
                         raise McpTaskDetached(entry)
-                    assert detailed is not None
                 else:
-                    detailed = await get_coro
-            except asyncio.CancelledError:
-                raise
-            except McpTaskDetached:
-                raise
-            except Exception as exc:
-                self._handle_post_create_error(
-                    entry=entry,
-                    task_manager=task_manager,
-                    effective_mode=effective_mode,
-                    exc=exc,
+                    remaining = 0.0
+
+                seq_before = entry.state_seq
+                get_coro = ctx.session.send_request(
+                    GetTaskRequest(params=GetTaskRequestParams(taskId=created.task_id)),
+                    GET_TASK_RESULT_ADAPTER,
                 )
-
-            if detailed.task_id != entry.remote_task_id:
-                self._handle_post_create_error(
-                    entry=entry,
-                    task_manager=task_manager,
-                    effective_mode=effective_mode,
-                    exc=RuntimeError("Server returned a mismatched taskId for tasks/get."),
-                )
-
-            # Re-check pushed terminal state before applying a potentially stale poll response.
-            if entry.pending_push_state is not None:
-                pushed = entry.pending_push_state
-                entry.pending_push_state = None
-                if isinstance(pushed, CompletedTask) and not entry.is_terminal:
-                    return await self._validate_completed_foreground(
-                        entry=entry,
-                        detailed=pushed,
-                        ctx=ctx,
-                        task_manager=task_manager,
-                    )
-
-            terminal_result = _finish_if_terminal()
-            if terminal_result is not None:
-                return terminal_result
-
-            if entry.state_seq == seq_before:
-                if isinstance(detailed, CompletedTask):
-                    return await self._validate_completed_foreground(
-                        entry=entry,
-                        detailed=detailed,
-                        ctx=ctx,
-                        task_manager=task_manager,
-                    )
-                if task_manager is not None:
-                    task_manager._apply_non_completed_state(entry, detailed)
-                else:
-                    entry.status = detailed.status
-                    entry.status_message = (
-                        redact_task_id(
-                            detailed.status_message,
-                            remote_task_id=entry.remote_task_id,
-                            handle=entry.handle,
-                        )
-                        if detailed.status_message is not None
-                        else None
-                    )
-                    if detailed.poll_interval_ms is not None:
-                        entry.poll_interval_ms = detailed.poll_interval_ms
-                    if isinstance(detailed, InputRequiredTask):
-                        entry.pending_input_requests = dict(detailed.input_requests)
-                    elif detailed.status != "input_required":
-                        entry.pending_input_requests = None
-                    if isinstance(detailed, FailedTask):
-                        entry.error = redact_error_data(
-                            detailed.error,
-                            remote_task_id=entry.remote_task_id,
-                            handle=entry.handle,
-                        )
-                    entry.state_seq += 1
-
-            terminal_result = _finish_if_terminal()
-            if terminal_result is not None:
-                return terminal_result
-
-            if entry.status == "input_required" and entry.unanswered_input_requests():
-                # Pause foreground detach deadline ONLY while fulfilling interactive input!
-                input_started = time.monotonic()
-                fulfilled = False
                 try:
-                    async with entry.input_lock:
-                        if entry.pending_push_state is not None:
-                            pushed = entry.pending_push_state
-                            entry.pending_push_state = None
-                            if isinstance(pushed, CompletedTask) and not entry.is_terminal:
-                                return await self._validate_completed_foreground(
-                                    entry=entry,
-                                    detailed=pushed,
-                                    ctx=ctx,
-                                    task_manager=task_manager,
-                                )
-                        if entry.is_terminal or entry.status != "input_required":
-                            continue
-                        unanswered = entry.unanswered_input_requests()
-                        if not unanswered:
-                            continue
-                        responses = await fulfill_input_requests_with_callbacks(
-                            ctx.session,
-                            unanswered,
-                        )
-                        # Process any queued CompletedTask push before sending tasks/update!
-                        if entry.pending_push_state is not None:
-                            pushed = entry.pending_push_state
-                            entry.pending_push_state = None
-                            if isinstance(pushed, CompletedTask) and not entry.is_terminal:
-                                return await self._validate_completed_foreground(
-                                    entry=entry,
-                                    detailed=pushed,
-                                    ctx=ctx,
-                                    task_manager=task_manager,
-                                )
-                        # Never send tasks/update or overwrite state if a terminal push arrived!
-                        if entry.is_terminal:
-                            continue
-                        await ctx.session.send_request(
-                            UpdateTaskRequest(
-                                params=UpdateTaskRequestParams(
-                                    taskId=created.task_id,
-                                    inputResponses=responses,
-                                )
-                            ),
-                            UpdateTaskResult,
-                        )
-                        entry.answered_input_keys.update(responses.keys())
-                        entry.pending_input_requests = None
-                        if not entry.is_terminal:
-                            entry.status = "working"
-                            entry.state_seq += 1
-                            entry.status_event.set()
-                        fulfilled = True
+                    if can_detach:
+                        assert task_manager is not None
+                        finished, detailed = await _await_with_detach_budget(get_coro, remaining)
+                        if not finished:
+                            task_manager.start_background_watcher(entry.handle)
+                            raise McpTaskDetached(entry)
+                        assert detailed is not None
+                    else:
+                        detailed = await get_coro
                 except asyncio.CancelledError:
+                    raise
+                except McpTaskDetached:
                     raise
                 except Exception as exc:
                     self._handle_post_create_error(
                         entry=entry,
                         task_manager=task_manager,
-                        effective_mode=effective_mode,
+                        can_detach=can_detach,
                         exc=exc,
                     )
-                finally:
-                    deadline += time.monotonic() - input_started
 
-                if fulfilled:
-                    continue
+                if detailed.task_id != entry.remote_task_id:
+                    self._handle_post_create_error(
+                        entry=entry,
+                        task_manager=task_manager,
+                        can_detach=can_detach,
+                        exc=RuntimeError("Server returned a mismatched taskId for tasks/get."),
+                    )
 
-            poll_delay = _clamp_poll_interval_seconds(entry.poll_interval_ms)
-            if can_detach:
-                assert task_manager is not None
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    task_manager.start_background_watcher(entry.handle)
-                    raise McpTaskDetached(entry)
-                step = min(remaining, poll_delay)
-            else:
-                step = poll_delay
+                # Re-check pushed terminal state before applying a potentially stale poll response.
+                if entry.pending_push_state is not None:
+                    pushed = entry.pending_push_state
+                    entry.pending_push_state = None
+                    if isinstance(pushed, CompletedTask) and not entry.is_terminal:
+                        return await self._validate_completed_foreground(
+                            entry=entry,
+                            detailed=pushed,
+                            ctx=ctx,
+                            task_manager=task_manager,
+                        )
 
-            entry.status_event.clear()
-            try:
-                await asyncio.wait_for(entry.status_event.wait(), timeout=step)
-            except TimeoutError:
-                pass
+                terminal_result = _finish_if_terminal()
+                if terminal_result is not None:
+                    return terminal_result
+
+                if entry.state_seq == seq_before:
+                    if isinstance(detailed, CompletedTask):
+                        return await self._validate_completed_foreground(
+                            entry=entry,
+                            detailed=detailed,
+                            ctx=ctx,
+                            task_manager=task_manager,
+                        )
+                    if task_manager is not None:
+                        task_manager._apply_non_completed_state(entry, detailed)
+                    else:
+                        entry.status = detailed.status
+                        entry.status_message = (
+                            redact_task_id(
+                                detailed.status_message,
+                                remote_task_id=entry.remote_task_id,
+                                handle=entry.handle,
+                            )
+                            if detailed.status_message is not None
+                            else None
+                        )
+                        if detailed.poll_interval_ms is not None:
+                            entry.poll_interval_ms = detailed.poll_interval_ms
+                        if isinstance(detailed, InputRequiredTask):
+                            entry.pending_input_requests = dict(detailed.input_requests)
+                        elif detailed.status != "input_required":
+                            entry.pending_input_requests = None
+                        if isinstance(detailed, FailedTask):
+                            entry.error = redact_error_data(
+                                detailed.error,
+                                remote_task_id=entry.remote_task_id,
+                                handle=entry.handle,
+                            )
+                        entry.state_seq += 1
+
+                terminal_result = _finish_if_terminal()
+                if terminal_result is not None:
+                    return terminal_result
+
+                if entry.status == "input_required" and entry.unanswered_input_requests():
+                    # Pause foreground detach deadline ONLY while fulfilling interactive input!
+                    input_started = time.monotonic()
+                    fulfilled = False
+                    try:
+                        async with entry.input_lock:
+                            if entry.pending_push_state is not None:
+                                pushed = entry.pending_push_state
+                                entry.pending_push_state = None
+                                if isinstance(pushed, CompletedTask) and not entry.is_terminal:
+                                    return await self._validate_completed_foreground(
+                                        entry=entry,
+                                        detailed=pushed,
+                                        ctx=ctx,
+                                        task_manager=task_manager,
+                                    )
+                            if entry.is_terminal or entry.status != "input_required":
+                                continue
+                            unanswered = entry.unanswered_input_requests()
+                            if not unanswered:
+                                continue
+                            responses = await fulfill_input_requests_with_callbacks(
+                                ctx.session,
+                                unanswered,
+                            )
+                            # Process any queued CompletedTask push before sending tasks/update!
+                            if entry.pending_push_state is not None:
+                                pushed = entry.pending_push_state
+                                entry.pending_push_state = None
+                                if isinstance(pushed, CompletedTask) and not entry.is_terminal:
+                                    return await self._validate_completed_foreground(
+                                        entry=entry,
+                                        detailed=pushed,
+                                        ctx=ctx,
+                                        task_manager=task_manager,
+                                    )
+                            # Never send tasks/update or overwrite state if a terminal push arrived!
+                            if entry.is_terminal:
+                                continue
+                            await ctx.session.send_request(
+                                UpdateTaskRequest(
+                                    params=UpdateTaskRequestParams(
+                                        taskId=created.task_id,
+                                        inputResponses=responses,
+                                    )
+                                ),
+                                UpdateTaskResult,
+                            )
+                            entry.answered_input_keys.update(responses.keys())
+                            entry.pending_input_requests = None
+                            if not entry.is_terminal:
+                                entry.status = "working"
+                                entry.state_seq += 1
+                                entry.status_event.set()
+                            fulfilled = True
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        self._handle_post_create_error(
+                            entry=entry,
+                            task_manager=task_manager,
+                            can_detach=can_detach,
+                            exc=exc,
+                        )
+                    finally:
+                        deadline += time.monotonic() - input_started
+
+                    if fulfilled:
+                        continue
+
+                poll_delay = _clamp_poll_interval_seconds(entry.poll_interval_ms)
+                if can_detach:
+                    assert task_manager is not None
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        task_manager.start_background_watcher(entry.handle)
+                        raise McpTaskDetached(entry)
+                    step = min(remaining, poll_delay)
+                else:
+                    step = poll_delay
+
+                entry.status_event.clear()
+                try:
+                    await asyncio.wait_for(entry.status_event.wait(), timeout=step)
+                except TimeoutError:
+                    pass
+        except McpTaskDetached:
+            detached = True
+            raise
+        finally:
+            if task_manager is not None and not detached and not entry.is_terminal:
+                task_manager._remove_entry(entry.handle)

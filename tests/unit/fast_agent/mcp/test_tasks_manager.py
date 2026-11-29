@@ -34,6 +34,7 @@ from fast_agent.mcp.tasks_extension import (
 )
 from fast_agent.mcp.tasks_manager import (
     MAX_POLL_INTERVAL_MS,
+    MAX_TERMINAL_ENTRIES,
     McpTaskDetached,
     McpTaskExecutionError,
     McpTaskManager,
@@ -41,6 +42,7 @@ from fast_agent.mcp.tasks_manager import (
     TasksClientExtension,
     _clamp_poll_interval_seconds,
     build_detached_tool_result,
+    use_interactive_task_detach,
     use_mcp_task_call_mode,
 )
 
@@ -609,15 +611,21 @@ async def test_post_create_poll_error_never_escapes_as_raw_mcp_error() -> None:
         def __init__(self, mgr: McpTaskManager) -> None:
             self.tasks = mgr
 
+        def holds_persistent_connection(self, server_name: str) -> bool:
+            del server_name
+            return True
+
     from typing import cast
 
+    fake_agg = _FakeAgg(manager)
     callbacks = MCPClientCallbackRuntime(
-        server_name="srv", server_config=None, aggregator=cast("Any", _FakeAgg(manager))
+        server_name="srv", server_config=None, aggregator=cast("Any", fake_agg)
     )
     ext = TasksClientExtension(callbacks)
     try:
-        with pytest.raises(McpTaskDetached) as exc_info:
-            await ext._resolve_task(_created("tsk_secret_auth"), cast("Any", _FakeClaimCtx()))
+        with use_interactive_task_detach(fake_agg):
+            with pytest.raises(McpTaskDetached) as exc_info:
+                await ext._resolve_task(_created("tsk_secret_auth"), cast("Any", _FakeClaimCtx()))
         detached_entry = exc_info.value.entry
         assert detached_entry.last_poll_error is not None
         assert "tsk_secret_auth" not in detached_entry.last_poll_error
@@ -680,7 +688,10 @@ async def test_set_wake_false_clears_wake_event_and_poll_interval_max_and_stop_f
         stopped = await manager.stop_for_server("srv")
         assert stopped == 2
         assert active.expired is True
-        assert active.last_poll_error == "Server detached."
+        assert (
+            active.last_poll_error
+            == f"Task '{active.handle}' stopped because server 'srv' was detached."
+        )
     finally:
         await manager.aclose()
 
@@ -1133,5 +1144,427 @@ async def test_tasks_server_snapshot_and_transport_notification_handler() -> Non
         assert snap_done.active_count == 0
         assert snap_done.completed_count == 1
         assert snap_done.queued_count == 1
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_interactive_detach_opt_in_aggregator_isolation_and_persistence_gate() -> None:
+    from typing import cast
+
+    from fast_agent.config import MCPClientSettings, MCPSettings, Settings
+    from fast_agent.context import Context
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    class _SlowThenCompleteSession:
+        def __init__(self, task_id: str) -> None:
+            self._task_id = task_id
+            self._calls = 0
+
+        async def send_request(self, request: Any, adapter: Any) -> Any:
+            del request, adapter
+            self._calls += 1
+            if self._calls == 1:
+                await asyncio.sleep(0.03)
+                return WorkingTaskResult(
+                    taskId=self._task_id,
+                    status="working",
+                    createdAt=now_iso,
+                    lastUpdatedAt=now_iso,
+                    ttlMs=60_000,
+                    pollIntervalMs=10,
+                )
+            return CompletedTaskResult(
+                taskId=self._task_id,
+                status="completed",
+                createdAt=now_iso,
+                lastUpdatedAt=now_iso,
+                ttlMs=60_000,
+                result=CallToolResult(
+                    content=[TextContent(type="text", text=f"done:{self._task_id}")]
+                ).model_dump(by_alias=True, exclude_none=True),
+            )
+
+        async def validate_tool_result(self, tool_name: str, result: CallToolResult) -> None:
+            del tool_name, result
+
+    class _FakeClaimCtx:
+        def __init__(self, task_id: str) -> None:
+            self.session = _SlowThenCompleteSession(task_id)
+            self.tool_name = "slow_job"
+
+    class _FakeAgg:
+        def __init__(self, mgr: McpTaskManager, *, persistent: bool = True) -> None:
+            self.tasks = mgr
+            self._persistent = persistent
+
+        def holds_persistent_connection(self, server_name: str) -> bool:
+            del server_name
+            return self._persistent
+
+    fast_timeout_ctx = Context(
+        config=Settings(
+            mcp=MCPSettings(client=MCPClientSettings(task_foreground_timeout_seconds=0.01))
+        )
+    )
+
+    parent_mgr = McpTaskManager(_FakeTaskRequests(), jitter=lambda: 0.0)
+    child_mgr = McpTaskManager(_FakeTaskRequests(), jitter=lambda: 0.0)
+    ephemeral_mgr = McpTaskManager(_FakeTaskRequests(), jitter=lambda: 0.0)
+
+    parent_agg = _FakeAgg(parent_mgr, persistent=True)
+    child_agg = _FakeAgg(child_mgr, persistent=True)
+    ephemeral_agg = _FakeAgg(ephemeral_mgr, persistent=False)
+
+    parent_ext = TasksClientExtension(
+        MCPClientCallbackRuntime(
+            server_name="srv",
+            server_config=None,
+            aggregator=cast("Any", parent_agg),
+            context=fast_timeout_ctx,
+        )
+    )
+    child_ext = TasksClientExtension(
+        MCPClientCallbackRuntime(
+            server_name="srv",
+            server_config=None,
+            aggregator=cast("Any", child_agg),
+            context=fast_timeout_ctx,
+        )
+    )
+    ephemeral_ext = TasksClientExtension(
+        MCPClientCallbackRuntime(
+            server_name="srv",
+            server_config=None,
+            aggregator=cast("Any", ephemeral_agg),
+            context=fast_timeout_ctx,
+        )
+    )
+
+    try:
+        # 1) H1: Outside use_interactive_task_detach, waits past foreground_timeout until terminal.
+        res_headless = await parent_ext._resolve_task(
+            _created("tsk_headless"), cast("Any", _FakeClaimCtx("tsk_headless"))
+        )
+        assert isinstance(res_headless.content[0], TextContent)
+        assert res_headless.content[0].text == "done:task-1"
+
+        # 2) H1 subagent isolation: Inside use_interactive_task_detach(parent_agg),
+        #    child_agg still waits until terminal without detaching.
+        with use_interactive_task_detach(parent_agg):
+            res_child = await child_ext._resolve_task(
+                _created("tsk_child"), cast("Any", _FakeClaimCtx("tsk_child"))
+            )
+            assert isinstance(res_child.content[0], TextContent)
+            assert res_child.content[0].text == "done:task-1"
+
+            # Parent itself detaches past foreground_timeout.
+            with pytest.raises(McpTaskDetached):
+                await parent_ext._resolve_task(
+                    _created("tsk_parent_detach"), cast("Any", _FakeClaimCtx("tsk_parent_detach"))
+                )
+
+        # 3) M4: Inside use_interactive_task_detach(ephemeral_agg), non-persistent server waits until terminal.
+        with use_interactive_task_detach(ephemeral_agg):
+            res_ephemeral = await ephemeral_ext._resolve_task(
+                _created("tsk_ephemeral"), cast("Any", _FakeClaimCtx("tsk_ephemeral"))
+            )
+            assert isinstance(res_ephemeral.content[0], TextContent)
+            assert res_ephemeral.content[0].text == "done:task-1"
+    finally:
+        await parent_mgr.aclose()
+        await child_mgr.aclose()
+        await ephemeral_mgr.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stop_for_server_preserves_completed_inbox_and_emits_expired_notice() -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    req = _FakeTaskRequests()
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        # 1) Already-terminal completed task with an undrained inbox item.
+        done_entry = manager.register_created(
+            server_name="srv", tool_name="done_job", created=_created("tsk_done_before_detach")
+        )
+        completed_state = CompletedTaskResult(
+            taskId="tsk_done_before_detach",
+            status="completed",
+            createdAt=now_iso,
+            lastUpdatedAt=now_iso,
+            ttlMs=60_000,
+            result=CallToolResult(
+                content=[TextContent(type="text", text="already finished")]
+            ).model_dump(by_alias=True, exclude_none=True),
+        )
+        await manager._apply_task_state(done_entry, completed_state, interactive=False)
+        manager._deliver_terminal_update(done_entry)
+
+        # 2) Active working task.
+        working_entry = manager.register_created(
+            server_name="srv", tool_name="work_job", created=_created("tsk_working_detach")
+        )
+
+        # 3) Active input_required task with a queued input_required inbox item.
+        input_entry = manager.register_created(
+            server_name="srv", tool_name="input_job", created=_created("tsk_input_detach")
+        )
+        input_state = InputRequiredTaskResult(
+            taskId="tsk_input_detach",
+            status="input_required",
+            createdAt=now_iso,
+            lastUpdatedAt=now_iso,
+            ttlMs=60_000,
+            inputRequests=InputRequests(
+                {
+                    "confirm": ElicitRequest(
+                        params=ElicitRequestFormParams(
+                            message="Proceed?",
+                            requested_schema={"type": "object", "properties": {}},
+                        )
+                    )
+                }
+            ),
+        )
+        await manager._apply_task_state(input_entry, input_state, interactive=False)
+        manager._deliver_input_required_update(input_entry, input_entry.unanswered_input_requests())
+        assert manager.pending_inbox_item(input_entry.handle) is not None
+
+        # 4) Watched task that received a synchronous 'cancelled' wire push right before detach
+        #    (entry.is_terminal == True, entry.consumed == False, stale input_required inbox item).
+        pushed_cancel_entry = manager.register_created(
+            server_name="srv", tool_name="cancel_race_job", created=_created("tsk_cancel_race")
+        )
+        pushed_cancel_input_state = InputRequiredTaskResult(
+            taskId="tsk_cancel_race",
+            status="input_required",
+            createdAt=now_iso,
+            lastUpdatedAt=now_iso,
+            ttlMs=60_000,
+            inputRequests=input_state.input_requests,
+        )
+        await manager._apply_task_state(
+            pushed_cancel_entry, pushed_cancel_input_state, interactive=False
+        )
+        manager._deliver_input_required_update(
+            pushed_cancel_entry, pushed_cancel_entry.unanswered_input_requests()
+        )
+        manager.start_background_watcher(pushed_cancel_entry.handle)
+        assert pushed_cancel_entry.watcher_task is not None
+        manager.handle_status_notification(
+            "srv",
+            TASK_STATUS_NOTIFICATION_ADAPTER.validate_python(
+                {
+                    "taskId": "tsk_cancel_race",
+                    "status": "cancelled",
+                    "createdAt": now_iso,
+                    "lastUpdatedAt": now_iso,
+                    "ttlMs": 60_000,
+                }
+            ),
+        )
+        assert pushed_cancel_entry.is_terminal is True
+        assert pushed_cancel_entry.consumed is False
+
+        stopped = await manager.stop_for_server("srv")
+        assert stopped == 4
+
+        # Completed inbox item survives stop_for_server.
+        done_item = manager.pending_inbox_item(done_entry.handle)
+        assert done_item is not None
+        assert done_item.status == "completed"
+        assert done_item.detail is not None
+        assert "already finished" in done_item.detail
+
+        # Working task gets an expired inbox notice.
+        work_item = manager.pending_inbox_item(working_entry.handle)
+        assert work_item is not None
+        assert work_item.status == "expired"
+        assert work_item.detail is not None
+        assert "stopped because server 'srv' was detached" in work_item.detail
+
+        # Input-required task drops stale input_required item and enqueues one expired item.
+        input_items = [item for item in manager._inbox if item.handle == input_entry.handle]
+        assert len(input_items) == 1
+        assert input_items[0].status == "expired"
+        assert input_items[0].requires_input is False
+        assert input_items[0].detail is not None
+        assert "stopped because server 'srv' was detached" in input_items[0].detail
+
+        # Watched task that transitioned to cancelled via push right before detach gets cancelled notice.
+        cancel_items = [
+            item for item in manager._inbox if item.handle == pushed_cancel_entry.handle
+        ]
+        assert len(cancel_items) == 1
+        assert cancel_items[0].status == "cancelled"
+        assert cancel_items[0].requires_input is False
+        assert manager.has_wake_ready() is True
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_acknowledge_terminal_clears_wake_and_ignores_working_task() -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    req = _FakeTaskRequests()
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        working = manager.register_created(
+            server_name="srv", tool_name="work_job", created=_created("tsk_ack_working")
+        )
+        manager.acknowledge_terminal(working.handle)
+        assert working.consumed is False
+
+        done = manager.register_created(
+            server_name="srv", tool_name="done_job", created=_created("tsk_ack_done")
+        )
+        await manager._apply_task_state(
+            done,
+            CompletedTaskResult(
+                taskId="tsk_ack_done",
+                status="completed",
+                createdAt=now_iso,
+                lastUpdatedAt=now_iso,
+                ttlMs=60_000,
+                result=CallToolResult(
+                    content=[TextContent(type="text", text="all done")]
+                ).model_dump(by_alias=True, exclude_none=True),
+            ),
+            interactive=False,
+        )
+        manager._deliver_terminal_update(done)
+        assert manager.has_wake_ready() is True
+        assert manager.pending_inbox_item(done.handle) is not None
+
+        manager.acknowledge_terminal(done.handle)
+        assert done.consumed is True
+        assert manager.pending_inbox_item(done.handle) is None
+        assert manager.has_wake_ready() is False
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_prune_consumed_terminal_entries_caps_retained_history_and_keeps_handles_monotonic() -> (
+    None
+):
+    now_iso = datetime.now(timezone.utc).isoformat()
+    req = _FakeTaskRequests()
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        active = manager.register_created(
+            server_name="srv", tool_name="active_job", created=_created("tsk_prune_active")
+        )
+        unconsumed = manager.register_created(
+            server_name="srv", tool_name="unconsumed_job", created=_created("tsk_prune_unconsumed")
+        )
+        await manager._apply_task_state(
+            unconsumed,
+            CompletedTaskResult(
+                taskId="tsk_prune_unconsumed",
+                status="completed",
+                createdAt=now_iso,
+                lastUpdatedAt=now_iso,
+                ttlMs=60_000,
+                result=CallToolResult(
+                    content=[TextContent(type="text", text="waiting in inbox")]
+                ).model_dump(by_alias=True, exclude_none=True),
+            ),
+            interactive=False,
+        )
+        manager._deliver_terminal_update(unconsumed)
+
+        consumed_handles: list[str] = []
+        total_consumed = MAX_TERMINAL_ENTRIES + 5
+        for idx in range(total_consumed):
+            tid = f"tsk_prune_done_{idx}"
+            entry = manager.register_created(
+                server_name="srv", tool_name="done_job", created=_created(tid)
+            )
+            await manager._apply_task_state(
+                entry,
+                CompletedTaskResult(
+                    taskId=tid,
+                    status="completed",
+                    createdAt=now_iso,
+                    lastUpdatedAt=now_iso,
+                    ttlMs=60_000,
+                    result=CallToolResult(
+                        content=[TextContent(type="text", text=f"done {idx}")]
+                    ).model_dump(by_alias=True, exclude_none=True),
+                ),
+                interactive=False,
+            )
+            manager.acknowledge_terminal(entry.handle)
+            consumed_handles.append(entry.handle)
+
+        # Active and unconsumed entries remain intact.
+        assert manager.get_entry(active.handle) is active
+        assert manager.get_entry(unconsumed.handle) is unconsumed
+
+        # Oldest 5 consumed terminal entries were pruned; newest MAX_TERMINAL_ENTRIES remain.
+        for pruned_handle in consumed_handles[:5]:
+            assert manager.get_entry(pruned_handle) is None
+        for kept_handle in consumed_handles[5:]:
+            assert manager.get_entry(kept_handle) is not None
+
+        # Handle numbers remain strictly monotonic (never reused).
+        assert manager.next_handle_num == 1 + 2 + total_consumed
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_undetached_non_persistent_poll_failure_removes_entry_before_start_configured() -> (
+    None
+):
+    from typing import cast
+
+    class _FailingPollSession:
+        async def send_request(self, request: Any, adapter: Any) -> Any:
+            del request, adapter
+            raise MCPError(-32001, "transient transport failure for tsk_ephemeral_fail")
+
+    class _FakeClaimCtx:
+        def __init__(self) -> None:
+            self.session = _FailingPollSession()
+            self.tool_name = "ephemeral_job"
+
+    class _NonPersistentAgg:
+        def __init__(self, mgr: McpTaskManager) -> None:
+            self.tasks = mgr
+
+        def holds_persistent_connection(self, server_name: str) -> bool:
+            del server_name
+            return False
+
+    req = _FakeTaskRequests()
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    agg = _NonPersistentAgg(manager)
+    ext = TasksClientExtension(
+        MCPClientCallbackRuntime(
+            server_name="srv",
+            server_config=None,
+            aggregator=cast("Any", agg),
+        )
+    )
+    try:
+        with use_interactive_task_detach(agg):
+            with pytest.raises(McpTaskPollError):
+                await ext._resolve_task(
+                    _created("tsk_ephemeral_fail"),
+                    cast("Any", _FakeClaimCtx()),
+                )
+
+        # Un-detached foreground failure must remove the working entry so nothing persists or watches it.
+        assert manager.entries() == []
+        assert manager.persistable_entries() == []
+
+        await manager.start_configured()
+        await asyncio.sleep(0.02)
+        assert all(entry.watcher_task is None for entry in manager.entries())
+        assert req.get_calls == []
+        assert manager.persistable_entries() == []
     finally:
         await manager.aclose()

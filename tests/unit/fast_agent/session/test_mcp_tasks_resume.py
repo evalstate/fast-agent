@@ -49,6 +49,12 @@ class _FakeResumeAggregator:
     def task_next_handle_num(self) -> int:
         return self._tasks.next_handle_num
 
+    def attached_server_configs(self) -> dict[str, Any]:
+        return {}
+
+    def list_active_event_subscriptions(self) -> list[Any]:
+        return []
+
     def server_identity(self, server_name: str) -> str | None:
         return self.identity_override.get(
             server_name, f"http:https://{server_name}.example.test/mcp"
@@ -492,3 +498,78 @@ async def test_resume_preserves_full_image_and_structured_content_without_repoll
         assert status_res.content[1].data == "iVBORw0KGgo="
     finally:
         await fresh_agg.tasks.aclose()
+
+
+@pytest.mark.asyncio
+async def test_handle_fork_session_clears_live_mcp_tasks_and_preserves_handle_high_water(
+    tmp_path: Any,
+) -> None:
+    from fast_agent.commands.context import (
+        CommandContext,
+        NonInteractiveCommandIOBase,
+        StaticAgentProvider,
+    )
+    from fast_agent.commands.handlers.sessions import handle_fork_session
+    from fast_agent.session.session_manager import SessionManager
+
+    manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+    )
+    source = manager.create_session(metadata={"title": "source"})
+
+    agg = _FakeResumeAggregator()
+    agg.tasks.register_created(
+        server_name="jobs",
+        tool_name="run_job",
+        created=ModernCreateTaskResult(
+            resultType="task",
+            taskId="tsk_parent_bearer_1",
+            status="working",
+            statusMessage="Running",
+            createdAt="2026-11-29T00:00:00Z",
+            lastUpdatedAt="2026-11-29T00:00:01Z",
+            ttlMs=600_000,
+            pollIntervalMs=5000,
+        ),
+    )
+    agent = _StubMcpAgent(agg, attached=["jobs"])
+
+    try:
+        await manager.save_current_session(agent, agent_registry={"main": agent}, checkpoint=True)
+
+        ctx = CommandContext(
+            agent_provider=StaticAgentProvider({"main": agent}),
+            current_agent_name="main",
+            io=NonInteractiveCommandIOBase(),
+            session_manager=manager,
+        )
+        outcome = await handle_fork_session(ctx, title="forked")
+
+        forked = manager.current_session
+        assert forked is not None
+        assert forked.info.name != source.info.name
+        assert any(
+            "Left 1 active MCP task with source session." in str(msg.text)
+            for msg in outcome.messages
+        )
+        assert agent.aggregator.has_tracked_tasks() is False
+        assert agent.aggregator.task_next_handle_num() >= 2
+
+        # Save a checkpoint on the newly forked session and verify the live agent does not
+        # write the parent session's bearer taskId back into the fork.
+        await manager.save_current_session(agent, agent_registry={"main": agent}, checkpoint=True)
+
+        source_snapshot = source.load_snapshot()
+        forked_snapshot = forked.load_snapshot()
+        assert len(source_snapshot.continuation.agents["main"].mcp_tasks) == 1
+        assert (
+            source_snapshot.continuation.agents["main"].mcp_tasks[0].remote_task_id
+            == "tsk_parent_bearer_1"
+        )
+        assert forked_snapshot.continuation.agents["main"].mcp_tasks == []
+        assert forked_snapshot.continuation.agents["main"].mcp_task_next_handle >= 2
+        assert agent.aggregator.task_next_handle_num() >= 2
+    finally:
+        await agg.tasks.aclose()

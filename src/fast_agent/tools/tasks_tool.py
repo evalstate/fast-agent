@@ -221,6 +221,8 @@ async def execute_tasks_tool(
         task_id = _require_task_id(payload)
         if action == "status":
             entry = await manager.refresh_task(task_id, interactive=True)
+            if entry.is_terminal:
+                manager.acknowledge_terminal(entry.handle)
             display_server = aggregator.server_display_name(entry.server_name)
             return _ok_result(
                 _serialize_entry(entry, server_display_name=display_server, include_result=True),

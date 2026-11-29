@@ -334,3 +334,78 @@ async def test_tasks_tool_preserves_image_content_and_surfaces_url_elicitation()
     assert secret_id not in in_status.content[0].text
     in_payload = json.loads(in_status.content[0].text)
     assert in_payload["input_required_keys"] == [f"prompt-{entry_in.handle}"]
+
+
+@pytest.mark.asyncio
+async def test_tasks_tool_status_acknowledges_terminal_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agg = _FakeTasksAggregator()
+    acknowledged: list[str] = []
+    original_ack = agg.tasks.acknowledge_terminal
+
+    def _record_ack(handle: str) -> None:
+        acknowledged.append(handle)
+        original_ack(handle)
+
+    monkeypatch.setattr(agg.tasks, "acknowledge_terminal", _record_ack)
+
+    entry = agg.tasks.register_created(
+        server_name="jobs",
+        tool_name="run_job",
+        created=ModernCreateTaskResult(
+            resultType="task",
+            taskId="tsk_ack_1",
+            status="working",
+            createdAt="2026-11-29T00:00:00Z",
+            lastUpdatedAt="2026-11-29T00:00:00Z",
+            ttlMs=60_000,
+        ),
+    )
+
+    try:
+        agg.next_get = WorkingTaskResult(
+            taskId="tsk_ack_1",
+            status="working",
+            createdAt="2026-11-29T00:00:00Z",
+            lastUpdatedAt="2026-11-29T00:00:01Z",
+            ttlMs=60_000,
+        )
+        working_res = await execute_tasks_tool(agg, {"action": "status", "task_id": entry.handle})
+        assert working_res.is_error is False
+        assert acknowledged == []
+
+        agg.next_get = CompletedTaskResult(
+            taskId="tsk_ack_1",
+            status="completed",
+            createdAt="2026-11-29T00:00:00Z",
+            lastUpdatedAt="2026-11-29T00:00:02Z",
+            ttlMs=60_000,
+            result=CallToolResult(content=[TextContent(type="text", text="Done")]).model_dump(
+                by_alias=True, exclude_none=True
+            ),
+        )
+        done_res = await execute_tasks_tool(agg, {"action": "status", "task_id": entry.handle})
+        assert done_res.is_error is False
+        assert acknowledged == [entry.handle]
+
+        expired_entry = agg.tasks.register_created(
+            server_name="jobs",
+            tool_name="run_job",
+            created=ModernCreateTaskResult(
+                resultType="task",
+                taskId="tsk_ack_expired",
+                status="working",
+                createdAt="2026-11-29T00:00:00Z",
+                lastUpdatedAt="2026-11-29T00:00:00Z",
+                ttlMs=60_000,
+            ),
+        )
+        agg.next_get = MCPError(INVALID_PARAMS, "Unknown taskId: tsk_ack_expired")
+        exp_res = await execute_tasks_tool(
+            agg, {"action": "status", "task_id": expired_entry.handle}
+        )
+        assert exp_res.is_error is False
+        assert acknowledged == [entry.handle, expired_entry.handle]
+    finally:
+        await agg.tasks.aclose()

@@ -52,6 +52,8 @@ from fast_agent.core.queued_input import queued_input_source
 from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.integrations.herdr_lifecycle import herdr_blocked
 from fast_agent.interfaces import AgentProtocol, BackgroundWakeCapable, TurnCancellationStateCapable
+from fast_agent.mcp.tasks_manager import use_interactive_task_detach
+from fast_agent.mcp.types import McpAgentProtocol
 from fast_agent.tools.execution_environment import ShellExecutionResult
 from fast_agent.types import PromptMessageExtended
 from fast_agent.types.llm_stop_reason import LlmStopReason
@@ -1355,12 +1357,18 @@ class InteractivePrompt:
                         agent_histories[agent_name].append_string(message)
                     return messages
 
+                target_agent: AgentProtocol | None = None
+                with suppress(Exception):
+                    target_agent = prompt_provider._agent(agent_name)
+                detach_agg = (
+                    target_agent.aggregator if isinstance(target_agent, McpAgentProtocol) else None
+                )
                 input_source = (
-                    queued_input_source(prompt_provider._agent(agent_name), take_messages)
-                    if input_reader is not None
+                    queued_input_source(target_agent, take_messages)
+                    if input_reader is not None and target_agent is not None
                     else nullcontext()
                 )
-                with input_source:
+                with input_source, use_interactive_task_detach(detach_agg):
                     result = await send_func(prompt_payload, agent_name)
             stop_reason = self._last_assistant_stop_reason(
                 prompt_provider=prompt_provider, agent_name=agent_name
