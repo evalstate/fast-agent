@@ -17,14 +17,22 @@ A standalone Streamable HTTP [MCP Events (SEP-3415)](https://github.com/modelcon
 - **Room-scoped MCP Streamable HTTP endpoint:** `/r/<room_id>/mcp`
 - **Public fallback MCP endpoint:** `/mcp`
 
-Each room keeps its own streams, poll logs, revocations, and `nextPollMs` setting, and expires after 4 hours of inactivity.
+Each room keeps its own streams, delivery/poll logs, revocations, `push_enabled` and `poll_enabled` states, `heartbeatMs`, and `nextPollMs` setting, and expires after 4 hours of inactivity.
+
+## Server Delivery Controls
+
+- **Hero 3-Channel Signal Monitor (`Emit` / `Push` / `Poll`):** full-width live oscilloscope traces with phosphor glow and live signal ticker for emitted events (blue), push stream opens/deliveries/heartbeats (cyan), and `events/poll` requests (emerald).
+- **Explicit Server Delivery Controls (`Push` & `Poll` lanes):** separate `Push delivery` (`events/stream`, `POST /config` `push_enabled`, `Stream heartbeat (heartbeatMs)`, `Drop push streams`) and `Poll delivery` (`events/poll`, `POST /config` `poll_enabled`, `Poll interval (nextPollMs)`) lanes control what the room advertises in `events/list` and enforces per request. Disabling either mode rejects requests on that transport with `-32026` (`EVENTS_UNSUPPORTED`), causing active subscriptions on that mode to terminate cleanly after refreshing `events/list`.
+- **Active Subscribers via MCP `clientInfo`:** displays both live `PUSH` streams (with per-stream `Drop`) and active `POLL` subscribers using the `clientInfo` name and version sent by the MCP client (`fast-agent-mcp <version>`, custom `implementation`, etc.).
+- **Rotating Room Activity (`Last 10`):** keeps the Room Activity inspector compact by rotating the latest 10 emitted events and latest 10 delivery/poll frames (coalescing consecutive idle empty polls from the same client/cursor).
+- **Client-side monitoring in `fast-agent`:** run `/mcp` in `fast-agent` to inspect live `POST (SSE)` and `POST (JSON)` channel activity timelines, open push stream status, and delivered/queued event counts alongside `/events`.
 
 ## Event Types
 
 | Event | Delivery | Arguments | Description |
 | --- | --- | --- | --- |
 | `job.status_changed` | `poll`, `push` | `{"job_id": "..."}` | Fires when a job moves between `queued`, `running`, `done`, `failed`. |
-| `system.heartbeat` | `poll`, `push` | `{}` | Server heartbeat with no required arguments. |
+| `system.pulse` | `poll`, `push` | `{}` | Server pulse event with no required arguments. |
 | `webhook.only_alert` | `webhook` | `{}` | Non-pollable event for testing client UI handling. |
 
 ## Tools

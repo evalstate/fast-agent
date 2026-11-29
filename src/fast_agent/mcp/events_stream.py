@@ -6,6 +6,7 @@ import asyncio
 import itertools
 from collections import deque
 from collections.abc import Mapping
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from mcp.client.extension import ClientExtension
@@ -18,6 +19,7 @@ from fast_agent.mcp.events_extension import (
     EVENT_STREAM_NOTIFICATIONS,
     EVENTS_EXTENSION,
     EventStreamFrame,
+    EventStreamHeartbeat,
     EventStreamTerminated,
 )
 
@@ -131,9 +133,11 @@ class EventStreamRouter(ClientExtension):
         *,
         open_timeout_seconds: float = STREAM_OPEN_TIMEOUT_SECONDS,
         max_frames: int = DEFAULT_MAX_STREAM_FRAMES,
+        on_notification: Callable[[str], None] | None = None,
     ) -> None:
         self._open_timeout_seconds = open_timeout_seconds
         self._max_frames = max_frames
+        self._on_notification = on_notification
         self._next_id = itertools.count(1)
         self._streams: dict[RequestId, EventStream] = {}
 
@@ -164,6 +168,9 @@ class EventStreamRouter(ClientExtension):
             logger.debug(f"Ignoring malformed {method} notification", exc_info=True)
             return True
         stream.push(frame)
+        if self._on_notification is not None and not isinstance(frame, EventStreamHeartbeat):
+            with suppress(Exception):
+                self._on_notification(method)
         return True
 
     async def open(self, send: Callable[[RequestId], Awaitable[object]]) -> EventStream:

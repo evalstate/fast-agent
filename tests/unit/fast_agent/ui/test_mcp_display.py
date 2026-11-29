@@ -6,6 +6,7 @@ from rich.console import Console
 from typer._click.utils import strip_ansi
 
 from fast_agent.mcp.app_integrations import AppServerConfig
+from fast_agent.mcp.events_subscriptions import EventServerSnapshot
 from fast_agent.mcp.mcp_aggregator import ServerStatus
 from fast_agent.mcp.transport_tracking import (
     ChannelSnapshot,
@@ -24,6 +25,7 @@ from fast_agent.ui.mcp_display import (
     _capability_token_style,
     _channel_arrow_style,
     _elicitation_capability_state,
+    _format_capability_shorthand,
     _get_health_state,
     _render_channel_summary,
     _sampling_capability_state,
@@ -658,3 +660,126 @@ async def test_render_mcp_status_reports_when_no_server_status_is_available() ->
     output = capture.get()
 
     assert "No MCP status available" in output
+
+
+def test_ev_capability_badge_highlights_only_when_subscriptions_active() -> None:
+    idle_status = ServerStatus(server_name="ev", mcp_events_enabled=True)
+    _, idle_secondary = _format_capability_shorthand(idle_status, template_expected=False)
+    assert dict(idle_secondary)["Ev"] == Colours.CAP_TOKEN_ENABLED
+
+    terminated_only = ServerStatus(
+        server_name="ev",
+        mcp_events_enabled=True,
+        mcp_events_subscriptions=EventServerSnapshot(terminated_count=1, delivered_count=2),
+    )
+    _, term_secondary = _format_capability_shorthand(terminated_only, template_expected=False)
+    assert dict(term_secondary)["Ev"] == Colours.CAP_TOKEN_ENABLED
+
+    active_status = ServerStatus(
+        server_name="ev",
+        mcp_events_enabled=True,
+        mcp_events_subscriptions=EventServerSnapshot(active_push_count=1, open_push_streams=1),
+    )
+    _, active_secondary = _format_capability_shorthand(active_status, template_expected=False)
+    assert dict(active_secondary)["Ev"] == Colours.CAP_TOKEN_HIGHLIGHTED
+    # resources/subscribe (Rs) stays disabled and independent of SEP-3415 events.
+    primary_caps, _ = _format_capability_shorthand(active_status, template_expected=False)
+    assert dict(primary_caps)["Rs"] == Colours.TOKEN_DISABLED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("snapshot", "expected_fragments"),
+    [
+        (
+            EventServerSnapshot(
+                active_push_count=1,
+                open_push_streams=1,
+                active_poll_count=2,
+                delivered_count=4,
+                queued_count=1,
+            ),
+            [
+                "mcp events: 3 active (1 push, 2 poll)",
+                "push stream: open",
+                "delivered: 4",
+                "queued: 1",
+            ],
+        ),
+        (
+            EventServerSnapshot(
+                active_push_count=1,
+                open_push_streams=0,
+                delivered_count=1,
+                queued_count=0,
+                last_error="The event stream went quiet",
+            ),
+            [
+                "mcp events: 1 active (1 push)",
+                "push stream: reconnecting",
+                "delivered: 1",
+                "queued: 0",
+                "mcp events error: The event stream went quiet",
+            ],
+        ),
+        (
+            EventServerSnapshot(
+                active_push_count=2,
+                open_push_streams=1,
+                completed_count=1,
+                terminated_count=1,
+                delivered_count=5,
+                queued_count=2,
+                last_error="Subscription revoked by server",
+            ),
+            [
+                "mcp events: 2 active (2 push)",
+                "push streams: 1/2 open (1 reconnecting)",
+                "completed: 1",
+                "terminated: 1",
+                "delivered: 5",
+                "queued: 2",
+                "mcp events error: Subscription revoked by server",
+            ],
+        ),
+    ],
+)
+async def test_render_mcp_status_displays_sep3415_subscriptions_distinct_from_listen(
+    snapshot: EventServerSnapshot,
+    expected_fragments: list[str],
+) -> None:
+    agent = _FakeAgent(
+        {
+            "events-server": ServerStatus(
+                server_name="events-server",
+                is_connected=True,
+                transport="http",
+                protocol_era="modern",
+                subscription_state="disabled",
+                mcp_events_enabled=True,
+                mcp_events_subscriptions=snapshot,
+                transport_channels=TransportSnapshot(
+                    activity_bucket_seconds=30,
+                    activity_bucket_count=4,
+                    post_sse=ChannelSnapshot(
+                        state="open",
+                        request_count=1,
+                        notification_count=2,
+                        activity_buckets=["request", "notification"],
+                    ),
+                ),
+            )
+        },
+        "",
+    )
+
+    buf = io.StringIO()
+    out_console = Console(file=buf, force_terminal=True, width=120, height=30)
+    await render_mcp_status(agent, indent="  ", output_console=out_console)
+    output = strip_ansi(buf.getvalue())
+
+    assert "Events are available: use `/events list" not in output
+    # Modern subscriptions/listen remains disabled while SEP-3415 mcp events are active.
+    assert "LISTEN (SSE)" in output and "unavailable (not advertised)" in output
+    for fragment in expected_fragments:
+        assert fragment in output

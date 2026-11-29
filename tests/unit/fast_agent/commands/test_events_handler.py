@@ -478,3 +478,50 @@ async def test_events_poll_reports_live_push_stream_accurately() -> None:
     )
     assert "already on a live push stream" in _text(poll_outcome)
     await agent.aggregator.events.aclose()
+
+
+@pytest.mark.asyncio
+async def test_events_status_marks_dropped_push_stream_as_reconnecting() -> None:
+    reconnect_gate = asyncio.Event()
+    opens = 0
+
+    class _DroppingAggregator(_Aggregator):
+        @staticmethod
+        async def _sleep(seconds: float) -> None:
+            del seconds
+            await reconnect_gate.wait()
+
+        async def open_event_stream(
+            self,
+            server_name: str,
+            name: str,
+            arguments: dict[str, Any] | None = None,
+            *,
+            cursor: str | None = None,
+            max_age_ms: int | None = None,
+        ) -> AsyncGenerator[EventStreamFrame]:
+            del server_name, name, arguments, cursor, max_age_ms
+            nonlocal opens
+            opens += 1
+
+            async def stream() -> AsyncGenerator[EventStreamFrame]:
+                yield EventStreamActive(cursor="s0")
+                if opens > 1:
+                    await asyncio.Event().wait()
+
+            return stream()
+
+    agent = _Agent()
+    agent.aggregator = _DroppingAggregator()
+    context = _context(agent)
+
+    await handle_events(context, agent_name="main", argument="subscribe jobs job.log_line --push")
+    while agent.aggregator.events.is_push_stream_open(
+        agent.aggregator.events.subscriptions()[0].key
+    ):
+        await asyncio.sleep(0)
+
+    status_text = _text(await handle_events(context, agent_name="main"))
+    assert "| active (reconnecting) |" in status_text
+    reconnect_gate.set()
+    await agent.aggregator.events.aclose()

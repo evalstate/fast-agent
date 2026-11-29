@@ -1526,3 +1526,148 @@ async def test_push_resume_passes_max_age_ms_on_initial_open_only() -> None:
     assert poller.stream_cursors == ["c0", "c1"]
     assert poller.stream_max_age_ms == [86_400_000, None]
     await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_push_subscribe_advances_cursor_immediately_and_preserves_inbox_across_mode_switch() -> (
+    None
+):
+    poller = _Poller(
+        [
+            # Replays PUSHED (must be deduped) plus a fresh POLLED event.
+            PollEventsResult(
+                events=[_occurrence("PUSHED"), _occurrence("POLLED")],
+                cursor="c2",
+            )
+        ],
+        delivery=["poll", "push"],
+        streams=[
+            _stream(EventStreamActive(cursor="c0"), _occurrence("PUSHED", "c1")),
+        ],
+    )
+    manager = _manager(poller, _Sleeps())
+
+    push_sub = await manager.subscribe("demo", EVENT, ARGS)
+    # Initial buffered active/event frames are processed before subscribe returns.
+    assert push_sub.delivery == "push"
+    assert push_sub.cursor == "c1"
+    # Unconsumed event keeps consumed_cursor at c0 until take() drains it.
+    assert push_sub.consumed_cursor == "c0"
+
+    snap_push = manager.server_snapshot("demo")
+    assert snap_push.active_push_count == 1
+    assert snap_push.open_push_streams == 1
+    assert snap_push.active_poll_count == 0
+    assert snap_push.delivered_count == 1
+    assert snap_push.queued_count == 1
+
+    # Switch to poll WITHOUT calling take(): preserves undrained inbox, delivered count, and dedup set.
+    switched = await manager.subscribe("demo", EVENT, ARGS, delivery="poll")
+    assert switched is push_sub
+    assert switched.delivery == "poll"
+    assert poller.cursors == ["c1"]
+    assert switched.cursor == "c2"
+    assert switched.consumed_cursor == "c0"
+    assert switched.delivered == 2
+
+    snap_poll = manager.server_snapshot("demo")
+    assert snap_poll.active_push_count == 0
+    assert snap_poll.open_push_streams == 0
+    assert snap_poll.active_poll_count == 1
+    assert snap_poll.delivered_count == 2
+    assert snap_poll.queued_count == 2
+
+    drained = manager.take()
+    assert [item.occurrence.event_id for item in drained if item.occurrence is not None] == [
+        "job-1:PUSHED",
+        "job-1:POLLED",
+    ]
+    assert switched.consumed_cursor == "c2"
+    await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_mode_switch_on_cursorless_server_preserves_undrained_events() -> None:
+    poller = _Poller(
+        [PollEventsResult(events=[_occurrence("SECOND")], cursor=None)],
+        delivery=["poll", "push"],
+        streams=[
+            _stream(EventStreamActive(cursor=None), _occurrence("FIRST", None)),
+        ],
+    )
+    manager = _manager(poller, _Sleeps())
+
+    sub = await manager.subscribe("demo", EVENT, ARGS)
+    assert sub.delivery == "push"
+    assert sub.cursor is None
+    assert manager.pending_count == 1
+
+    switched = await manager.subscribe("demo", EVENT, ARGS, delivery="poll")
+    assert switched is sub
+    assert switched.delivery == "poll"
+    assert switched.delivered == 2
+
+    drained = manager.take()
+    assert [item.occurrence.event_id for item in drained if item.occurrence is not None] == [
+        "job-1:FIRST",
+        "job-1:SECOND",
+    ]
+    await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_mode_switch_preserves_once_completion_that_arrives_in_flight() -> None:
+    poll_started = asyncio.Event()
+    release_poll = asyncio.Event()
+    push_event_gate = asyncio.Event()
+
+    async def gated_stream() -> AsyncGenerator[EventStreamFrame]:
+        yield EventStreamActive(cursor="c0")
+        await push_event_gate.wait()
+        yield _occurrence("DONE", "c1")
+
+    class _GatedPoller(_Poller):
+        async def poll_events(
+            self,
+            server_name: str,
+            name: str,
+            arguments: dict[str, Any] | None = None,
+            *,
+            cursor: str | None = None,
+            max_age_ms: int | None = None,
+            max_events: int | None = None,
+        ) -> PollEventsResult:
+            poll_started.set()
+            await release_poll.wait()
+            return await super().poll_events(
+                server_name,
+                name,
+                arguments,
+                cursor=cursor,
+                max_age_ms=max_age_ms,
+                max_events=max_events,
+            )
+
+    poller = _GatedPoller(
+        [PollEventsResult(cursor="c1")],
+        delivery=["poll", "push"],
+        streams=[gated_stream()],
+    )
+    manager = _manager(poller, _Sleeps())
+
+    sub = await manager.subscribe("demo", EVENT, ARGS, once=True)
+    switch_task = asyncio.create_task(
+        manager.subscribe("demo", EVENT, ARGS, once=True, delivery="poll")
+    )
+    await asyncio.wait_for(poll_started.wait(), timeout=2)
+    push_event_gate.set()
+    await _until(lambda: sub.status == "completed")
+    release_poll.set()
+
+    result = await switch_task
+    assert result is sub
+    assert result.status == "completed"
+    snap = manager.server_snapshot("demo")
+    assert snap.active_count == 0
+    assert snap.completed_count == 1
+    await manager.aclose()

@@ -78,6 +78,7 @@ from fast_agent.mcp.events_extension import (
 from fast_agent.mcp.events_stream import EventStream
 from fast_agent.mcp.events_subscriptions import (
     EventInboxItem,
+    EventServerSnapshot,
     EventSubscription,
     EventSubscriptionManager,
     SubscriptionDelivery,
@@ -2911,6 +2912,13 @@ class MCPAggregator(ContextDependent):
             else:
                 normalized.append(subscription)
         return normalized
+
+    def event_server_snapshot(self, server_name: str) -> EventServerSnapshot | None:
+        """Return SEP-3415 event subscription summary for ``server_name``, if any."""
+        if self._events is None:
+            return None
+        snapshot = self._events.server_snapshot(server_name)
+        return snapshot if snapshot.has_subscriptions else None
 
     def list_active_event_subscriptions(self) -> list[EventSubscription]:
         """Return persistable event subscriptions normalized to server display names."""

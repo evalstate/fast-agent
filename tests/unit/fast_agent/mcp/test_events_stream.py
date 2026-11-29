@@ -266,3 +266,43 @@ async def test_stream_overflow_preserves_accepted_prefix_then_raises_and_cancels
     with pytest.raises(EventStreamOverflowError):
         await anext(stream)
     await asyncio.wait_for(cancelled.wait(), timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_router_notifies_transport_hook_for_routed_non_heartbeat_frames() -> None:
+    observed: list[str] = []
+    router = EventStreamRouter(on_notification=observed.append)
+    server_closes = asyncio.Event()
+    ids: list[RequestId] = []
+    started = asyncio.Event()
+
+    async def send(request_id: RequestId) -> None:
+        ids.append(request_id)
+        started.set()
+        await server_closes.wait()
+
+    opening = asyncio.create_task(router.open(send))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    sid = ids[0]
+
+    _deliver(router, "active", _active(sid, "c0"))
+    stream = await opening
+    _deliver(router, "heartbeat", _heartbeat(sid, "c0"))
+    _deliver(router, "event", _event(sid, "ev-1", "c1"))
+    _deliver(router, "event", _event("unknown-sub", "ev-ignored", "c9"))
+    _deliver(
+        router,
+        "terminated",
+        EventStreamTerminated(
+            error=ErrorData(code=EVENTS_FORBIDDEN, message="Revoked"),
+            meta={SUBSCRIPTION_ID_META_KEY: sid},
+        ),
+    )
+    server_closes.set()
+    _ = [frame async for frame in stream]
+
+    assert observed == [
+        "notifications/events/active",
+        "notifications/events/event",
+        "notifications/events/terminated",
+    ]

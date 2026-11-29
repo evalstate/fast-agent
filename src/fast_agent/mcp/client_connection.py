@@ -152,7 +152,9 @@ class MCPClientConnection:
         protocol_mode: Literal["auto", "modern", "legacy"] = "auto",
     ) -> None:
         self.callbacks = callbacks
-        self._event_streams = EventStreamRouter()
+        self._event_streams = EventStreamRouter(
+            on_notification=callbacks.transport_notification_handler,
+        )
         client_type = _ForcedModernClient if protocol_mode == "modern" else _FastAgentMcpClient
         self.client: Client = client_type(
             transport,
