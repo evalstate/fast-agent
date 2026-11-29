@@ -48,6 +48,7 @@ class HcParentSessionTarget:
     hc_name: str | None = None
     parent_terminal_id: str | None = None
     core_id: str | None = None
+    parent_model: str | None = None
 
 
 def _is_safe_segment(value: str) -> bool:

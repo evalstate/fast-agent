@@ -469,6 +469,8 @@ FAST_AGENT_TEST_HC=1 uv run pytest tests/integration/ui/test_hc_queued_input.py 
 
 ### Starting fast-agent with `hc`
 
+See [Working with Herdr](herdr.md) for templates, the wake loop, cross-machine workflows, and built-in integrations.
+
 fast-agent does not take its first message as a positional argument
 (`hc run --bg fast-agent "task"` fails with an explanation). Either start it and
 send the task once it reports `idle`:

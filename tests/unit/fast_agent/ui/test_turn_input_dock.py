@@ -931,3 +931,67 @@ def test_ctrl_t_redraws_dock_hint_without_editing_the_draft(pipe: PipeInput) -> 
     assert len(hints) == 2
     assert "Alt+⏎ submit" in hints[0]
     assert "Alt+⏎ newline" in hints[1]
+
+
+def test_progress_display_paused_keep_dock_flashes_activity_cursor_above_dock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_agent.event_progress import ProgressAction, ProgressEvent
+    from fast_agent.ui.progress import display as progress_module
+    from fast_agent.ui.progress.display import RichProgressDisplay
+
+    snap = TurnInputSnapshot(
+        prompt_prefix="❯",
+        draft_text="",
+        cursor_position=0,
+        queued_messages=(),
+        multiline=False,
+    )
+    monkeypatch.setattr(progress_module, "active_turn_input_snapshot", lambda: snap)
+
+    clock = [0.0]
+    buf = StringIO()
+    test_console = Console(file=buf, width=80, height=24, force_terminal=False, color_system=None)
+    display = RichProgressDisplay(console=test_console)
+    monkeypatch.setattr(display._progress, "get_time", lambda: clock[0])
+
+    def render_lines() -> list[str]:
+        with test_console.capture() as cap:
+            test_console.print(display._progress.get_renderable())
+        return cap.get().splitlines()
+
+    display.start()
+    try:
+        display.update(
+            ProgressEvent(
+                action=ProgressAction.CALLING_TOOL,
+                target="agent",
+                details="shell",
+                agent_name="agent",
+            )
+        )
+        # While a task row is visible, no extra idle dot row is shown.
+        active_lines = render_lines()
+        assert not any(line.strip() == "●" for line in active_lines)
+
+        with display.paused(keep_dock=True):
+            clock[0] = 0.0
+            on_lines = render_lines()
+            assert on_lines[0].strip() == "●"
+            assert on_lines[1].startswith("─")
+
+            clock[0] = 0.5
+            off_lines = render_lines()
+            assert off_lines[0].strip() == ""
+            assert off_lines[1].startswith("─")
+            assert len(off_lines) == len(on_lines)
+
+            with display.paused():
+                paused_lines = render_lines()
+                assert not any("●" in line for line in paused_lines)
+                assert not any("Type to queue" in line for line in paused_lines)
+
+        resumed_lines = render_lines()
+        assert not any(line.strip() == "●" for line in resumed_lines)
+    finally:
+        display.stop()

@@ -19,6 +19,7 @@ from rich.markup import escape as escape_markup
 from rich.progress import Progress, ProgressColumn, Task, TaskID, TextColumn
 from rich.segment import Segment
 from rich.spinner import SPINNERS, Spinner
+from rich.style import Style
 from rich.table import Column
 from rich.text import Text
 
@@ -92,6 +93,11 @@ _BRAILLE_SINE = {
 
 _COMPACTING_FRAME_SECONDS = 0.18
 _PROCESS_POLL_BLINK_FRAME_SECONDS = 0.5
+# Match the streaming dot cursor (STREAM_CURSOR_*) so silent live phases
+# (e.g. dock-only shell execution) still signal activity at the same 1 Hz pulse.
+_IDLE_CURSOR_GLYPH = "●"
+_IDLE_CURSOR_HALF_CYCLE_SECONDS = 0.5
+_IDLE_CURSOR_STYLE = Style(color="bright_green", bold=True, dim=False)
 _COMPACTING_FRAMES = (
     "⣿⣿⣿",
     "⣶⣶⣶",
@@ -271,6 +277,8 @@ class _MonitoringProgress(Progress):
         # the final stopped frame never leaves transient UI in scrollback.
         dock_snapshot = active_turn_input_snapshot() if self.dock_active else None
         if dock_snapshot is not None:
+            if not subagents and not generic:
+                yield self._render_idle_activity_cursor()
             yield render_turn_input_dock(
                 dock_snapshot,
                 width=self.console.width,
@@ -278,6 +286,12 @@ class _MonitoringProgress(Progress):
             ).renderable
         elif (subagents or generic) and (queued := queued_input_count()):
             yield Text(f"⧗ {queued} queued", style="yellow")
+
+    def _render_idle_activity_cursor(self) -> Text:
+        visible = int(max(self.get_time(), 0.0) / _IDLE_CURSOR_HALF_CYCLE_SECONDS) % 2 == 0
+        if visible:
+            return Text(_IDLE_CURSOR_GLYPH, style=_IDLE_CURSOR_STYLE, no_wrap=True)
+        return Text(" ", no_wrap=True)
 
 
 def _ensure_spinners() -> None:

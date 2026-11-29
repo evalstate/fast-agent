@@ -257,6 +257,11 @@ def _cast_recorders() -> dict[Path, CastRecorder]:
         command="fast-agent local -m 'What is MCP in one sentence?'",
         notes="Live recording of llama server startup and fast-agent local auto-discovery.",
     )
+    recorders[(ASSETS / "herdr" / "herdr-wake-loop.cast").relative_to(ROOT)] = CastRecorder(
+        name="herdr-wake-loop",
+        command="asciinema rec docs/docs/assets/herdr/herdr-wake-loop.cast",
+        notes="Live recording of fast-agent launching an hc worker, idling on waiting status, and waking on report-back.",
+    )
     recorders.update(_a2a_recorders())
     return recorders
 

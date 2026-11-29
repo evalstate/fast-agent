@@ -980,17 +980,24 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
         # mirroring the notices shown for other model sources.
         return "session resumption"
 
+    from fast_agent.integrations.hc_children import is_hc_child_terminal
+
     settings = _load_request_settings(request)
-    can_prompt_for_model = _should_prompt_for_model_picker(
-        request,
-        stdin_is_tty=sys.stdin.isatty(),
-        stdout_is_tty=sys.stdout.isatty(),
+    hc_child = await asyncio.to_thread(is_hc_child_terminal)
+    can_prompt_for_model = (
+        False
+        if hc_child
+        else _should_prompt_for_model_picker(
+            request,
+            stdin_is_tty=sys.stdin.isatty(),
+            stdout_is_tty=sys.stdout.isatty(),
+        )
     )
     startup_model_defined_by_card = _explicit_agent_cards_define_startup_model(
         request,
         model_references=settings.model_references,
         system_default_requires_explicit=(
-            can_prompt_for_model
+            (can_prompt_for_model or hc_child)
             and _system_default_reference_is_missing(_settings_model_references(settings))
         ),
     )
@@ -1004,9 +1011,18 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
         model_references=settings.model_references,
     )
 
-    if not startup_model_defined_by_card and _should_prompt_for_unpinned_system_default(
-        settings, can_prompt=can_prompt_for_model
+    needs_unpinned_default = not startup_model_defined_by_card and (
+        _should_prompt_for_unpinned_system_default(settings, can_prompt=True)
+    )
+
+    if (
+        hc_child
+        and not startup_model_defined_by_card
+        and (needs_unpinned_default or resolved_model.source is None)
     ):
+        return await _resolve_hc_child_fallback_model(request, settings=settings)
+
+    if can_prompt_for_model and needs_unpinned_default:
         initial_selection = _resolve_model_picker_initial_selection(settings=settings)
         request.model = await _select_model_from_picker(
             request,
@@ -1040,6 +1056,31 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
         return "model picker"
 
     return None
+
+
+async def _resolve_hc_child_fallback_model(
+    request: AgentRunRequest,
+    *,
+    settings: Any,
+) -> str:
+    """Resolve a startup model for a headless ``hc`` child without opening a TUI picker."""
+    from fast_agent.cli.runtime.hc_recovery import resolve_hc_parent_session
+
+    hc_parent = await asyncio.to_thread(resolve_hc_parent_session, request)
+    if hc_parent is not None and hc_parent.parent_model:
+        request.model = hc_parent.parent_model
+        return "hc parent session"
+
+    last_used = _last_used_model_reference(_settings_model_references(settings))
+    if last_used is not None:
+        request.model = last_used
+        return "last used model"
+
+    raise AgentConfigError(
+        "No model configured for headless hc child startup.",
+        "Pass --model <provider.model> when launching fast-agent via hc run "
+        "(or configure default_model).",
+    )
 
 
 def _serve_permissions_enabled(request: AgentRunRequest) -> bool:

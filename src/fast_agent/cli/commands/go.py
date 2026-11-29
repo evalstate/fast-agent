@@ -199,6 +199,10 @@ def _resolve_request_update_notice(
         return None
     if request.quiet:
         return None
+    from fast_agent.integrations.hc_children import is_hc_child_terminal
+
+    if is_hc_child_terminal():
+        return None
     context_payload = ensure_context_object(ctx)
     no_update_check_value = context_payload.get("no_update_check")
     no_update_check = no_update_check_value if isinstance(no_update_check_value, bool) else False
@@ -225,6 +229,10 @@ def _maybe_offer_recommended_plugins(ctx: typer.Context, request: AgentRunReques
     if ensure_context_object(ctx).get("no_update_check") is True:
         return
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+    from fast_agent.integrations.hc_children import is_hc_child_terminal
+
+    if is_hc_child_terminal():
         return
 
     from functools import partial
