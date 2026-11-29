@@ -13,8 +13,9 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
@@ -69,6 +70,26 @@ if TYPE_CHECKING:
     from fast_agent.config import MCPServerSettings
 
 logger = get_logger(__name__)
+
+_interactive_oauth_allowed: ContextVar[bool] = ContextVar(
+    "fast_agent_interactive_oauth_allowed", default=True
+)
+
+
+def is_interactive_oauth_allowed() -> bool:
+    """Return whether interactive browser/paste OAuth prompts are allowed in this context."""
+    return _interactive_oauth_allowed.get()
+
+
+@contextmanager
+def suppress_interactive_oauth() -> Generator[None]:
+    """Suppress interactive OAuth redirects while still attaching/refreshing stored tokens."""
+    token = _interactive_oauth_allowed.set(False)
+    try:
+        yield
+    finally:
+        _interactive_oauth_allowed.reset(token)
+
 
 DEFAULT_CLIENT_METADATA_URL = "https://fast-agent.ai/oauth/client-v3.json"
 _OAUTH_TRACE_ENV = "FAST_AGENT_TRACE_MCP_OAUTH"
@@ -848,7 +869,9 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
             response = yield request
             _trace_oauth_http("protected MCP response", request, response)
 
-            if response.status_code == 401:
+            if not _interactive_oauth_allowed.get():
+                followup_flow = None
+            elif response.status_code == 401:
                 followup_flow = self._unauthorized_auth_flow(request, response)
             elif self._requires_scope_step_up(response):
                 followup_flow = self._scope_step_up_auth_flow(request, response)

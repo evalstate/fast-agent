@@ -169,11 +169,7 @@ if TYPE_CHECKING:
     from fast_agent.config import MCPServerSettings
     from fast_agent.context import Context
     from fast_agent.mcp.app_integrations import AppServerConfig
-    from fast_agent.mcp.events_subscriptions import (
-        EventSubscription,
-        SubscriptionDelivery,
-        SubscriptionOrigin,
-    )
+    from fast_agent.mcp.background_wake import BackgroundWake
     from fast_agent.tools.execution_environment import (
         EnvironmentTemporaryArtifacts,
         ShellEnvironment,
@@ -461,37 +457,18 @@ class McpAgent(ABC, ToolAgent):
             llm=self._llm,
         )
 
-    def take_event_messages(self) -> list[str]:
-        """Drain MCP events delivered since the last model call."""
-        return self._aggregator.take_event_messages()
-
-    def take_event_prompt_messages(self) -> list[PromptMessageExtended]:
-        """Drain MCP events delivered since the last model call as structured messages."""
-        return self._aggregator.take_event_prompt_messages()
+    @property
+    def background_wake(self) -> BackgroundWake:
+        """Unified background wake coordinator across MCP Events and MCP Tasks."""
+        return self._aggregator.background_wake
 
     async def start_configured_events(self) -> None:
-        """Start the MCP event subscriptions this agent's server settings declare."""
-        await self._aggregator.start_configured_events()
+        """Start configured background MCP event subscriptions (compat shim)."""
+        await self.background_wake.start_configured()
 
     async def wait_for_event_wake(self) -> None:
-        """Return once an MCP event from a subscription with ``wake`` set is waiting."""
-        await self._aggregator.start_configured_events()
-        await self._aggregator.events.wait_for_wake()
-
-    def event_wait_state(self) -> tuple[list[EventSubscription], bool]:
-        """Return ``(active_wake_subscriptions, wake_paused)`` for this agent."""
-        return (
-            self._aggregator.active_wake_subscriptions(),
-            self._aggregator.event_wake_paused,
-        )
-
-    def record_event_wake_turn(self) -> None:
-        """Record one consecutive event wake turn."""
-        self._aggregator.record_event_wake_turn()
-
-    def reset_event_wake_budget(self) -> None:
-        """Reset the consecutive event wake turn budget after a human-typed turn."""
-        self._aggregator.reset_event_wake_budget()
+        """Wait for a background MCP wake (compat shim)."""
+        await self.background_wake.wait_for_wake()
 
     async def reset_events(self) -> None:
         """Reset session-scoped event subscriptions, inbox, wake budget, and toolbar notices."""
@@ -578,44 +555,6 @@ class McpAgent(ABC, ToolAgent):
 
     def list_attached_mcp_server_configs(self) -> dict[str, MCPServerSettings]:
         return self._aggregator.attached_server_configs()
-
-    def list_active_event_subscriptions(self) -> list[EventSubscription]:
-        return self._aggregator.list_active_event_subscriptions()
-
-    def is_declared_event(
-        self,
-        server_name: str,
-        name: str,
-        arguments: dict[str, Any] | None = None,
-    ) -> bool:
-        return self._aggregator.is_declared_event(server_name, name, arguments)
-
-    async def restore_event_subscription(
-        self,
-        server_name: str,
-        name: str,
-        arguments: dict[str, Any] | None = None,
-        *,
-        wake: bool = False,
-        once: bool = False,
-        min_poll_ms: int | None = None,
-        origin: SubscriptionOrigin = "user",
-        cursor: str | None = None,
-        max_age_ms: int | None = None,
-        delivery: SubscriptionDelivery | None = None,
-    ) -> EventSubscription:
-        return await self._aggregator.restore_event_subscription(
-            server_name,
-            name,
-            arguments,
-            wake=wake,
-            once=once,
-            min_poll_ms=min_poll_ms,
-            origin=origin,
-            cursor=cursor,
-            max_age_ms=max_age_ms,
-            delivery=delivery,
-        )
 
     async def list_servers(self) -> list[str]:
         return unique_preserving_order(

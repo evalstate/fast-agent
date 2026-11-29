@@ -70,7 +70,8 @@ if TYPE_CHECKING:
 
     from mcp.client.session import ClientSession
     from mcp.shared.dispatcher import CallOptions, ProgressFnT
-    from mcp_types import RequestId
+    from mcp_types import ClientRequest, Request, RequestId
+    from pydantic import BaseModel, TypeAdapter
 
     from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
 
@@ -78,6 +79,7 @@ logger = get_logger(__name__)
 
 URL_ELICITATION_REQUIRED = -32042
 T = TypeVar("T")
+ResultT = TypeVar("ResultT", bound="BaseModel")
 
 
 def sdk_connect_mode(protocol_mode: Literal["auto", "modern", "legacy"]) -> str:
@@ -225,6 +227,22 @@ class MCPClientConnection:
             resource_subscriptions=resource_subscriptions,
         )
 
+    async def request(
+        self,
+        request: ClientRequest | Request[Any, Any],
+        result_type: type[ResultT] | TypeAdapter[ResultT],
+        *,
+        read_timeout_seconds: float | None = None,
+    ) -> ResultT:
+        """Send a typed MCP request through this connection's lifecycle error guard."""
+        return await self._request(
+            self.client.session.send_request(
+                request,
+                result_type,
+                request_read_timeout_seconds=read_timeout_seconds,
+            )
+        )
+
     async def ping(self, read_timeout_seconds: float | None = None) -> object:
         """Send a legacy health ping; modern runtimes never call this."""
         del read_timeout_seconds
@@ -353,9 +371,7 @@ class MCPClientConnection:
         request = ReadResourceDirectoryRequest(
             params=ReadResourceDirectoryRequestParams(uri=uri, cursor=cursor)
         )
-        return await self._request(
-            self.client.session.send_request(request, ReadResourceDirectoryResult)
-        )
+        return await self.request(request, ReadResourceDirectoryResult)
 
     async def list_events(self, *, cursor: str | None = None) -> ListEventsResult:
         """List event types published under the MCP Events extension.
@@ -364,7 +380,7 @@ class MCPClientConnection:
         annotations are invalid.
         """
         request = ListEventsRequest(params=ListEventsRequestParams(cursor=cursor))
-        result = await self._request(self.client.session.send_request(request, ListEventsResult))
+        result = await self.request(request, ListEventsResult)
         kept: list[EventDescriptor] = []
         for event in result.events:
             reason = find_invalid_x_mcp_header(event.input_schema)
@@ -396,7 +412,7 @@ class MCPClientConnection:
                 max_events=max_events,
             )
         )
-        return await self._request(self.client.session.send_request(request, PollEventsResult))
+        return await self.request(request, PollEventsResult)
 
     async def open_event_stream(
         self,

@@ -19,25 +19,12 @@ import shutil
 import subprocess
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING
 
 from fast_agent.utils.type_narrowing import is_str_object_dict
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
-
-
-class EventWaitSubscription(Protocol):
-    """Minimal subscription shape needed to render idle event-wait indicators."""
-
-    @property
-    def server_name(self) -> str: ...
-
-    @property
-    def name(self) -> str: ...
-
-    @property
-    def arguments(self) -> Mapping[str, Any]: ...
+    from collections.abc import Sequence
 
 
 _COMMAND_TIMEOUT_SECONDS = 2.0
@@ -88,16 +75,25 @@ class HcEnvironment:
 
 @dataclass(frozen=True, slots=True)
 class HcAttachments:
-    """Unfinished children and wake event subscriptions attached to this session."""
+    """Unfinished children and background MCP waits attached to this session."""
 
     resuming: tuple[HcChild, ...] = ()
     services: int = 0
     event_waits: tuple[str, ...] = ()
+    task_waits: tuple[str, ...] = ()
     event_wake_paused: bool = False
 
     @property
     def has_event_waits(self) -> bool:
         return bool(self.event_waits)
+
+    @property
+    def has_task_waits(self) -> bool:
+        return bool(self.task_waits)
+
+    @property
+    def has_background_waits(self) -> bool:
+        return bool(self.event_waits or self.task_waits)
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,28 +379,28 @@ def _count(count: int, noun: str, plural: str | None = None) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {plural or noun + 's'}"
 
 
-@runtime_checkable
-class _EventWaitAgent(Protocol):
-    def event_wait_state(self) -> tuple[Sequence[EventWaitSubscription], bool]: ...
+def active_background_waits(
+    agent: object,
+) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+    """Return ``(event_waits, task_waits, wake_paused)`` for an agent."""
+    from fast_agent.interfaces import BackgroundWakeCapable
 
-
-def _format_event_wait_label(subscription: EventWaitSubscription) -> str:
-    label = f"{subscription.server_name}/{subscription.name}"
-    if subscription.arguments:
-        args = ", ".join(f"{key}={value}" for key, value in sorted(subscription.arguments.items()))
-        return f"{label} ({args})"
-    return label
+    if not isinstance(agent, BackgroundWakeCapable):
+        return (), (), False
+    items, wake_paused = agent.background_wake.wait_state()
+    if not items:
+        return (), (), False
+    event_waits = tuple(item.label for item in items if item.kind == "event")
+    task_waits = tuple(item.label for item in items if item.kind == "task")
+    return event_waits, task_waits, bool(wake_paused)
 
 
 def active_event_waits(agent: object) -> tuple[tuple[str, ...], bool]:
-    """Return ``(event_wait_labels, wake_paused)`` for an agent."""
-    if not isinstance(agent, _EventWaitAgent):
+    """Return ``(event_wait_labels, wake_paused)`` for an agent's active wake event subscriptions."""
+    event_waits, _task_waits, wake_paused = active_background_waits(agent)
+    if not event_waits:
         return (), False
-    waits_seq, wake_paused = agent.event_wait_state()
-    waits = tuple(_format_event_wait_label(sub) for sub in waits_seq)
-    if not waits:
-        return (), False
-    return waits, bool(wake_paused)
+    return event_waits, wake_paused
 
 
 def format_turn_end_lines(
@@ -415,6 +411,7 @@ def format_turn_end_lines(
     lines: list[str] = []
     resuming = attachments.resuming
     event_waits = attachments.event_waits
+    task_waits = attachments.task_waits
     event_wake_paused = attachments.event_wake_paused
     services = (
         f" · {_count(attachments.services, 'service')} running" if attachments.services else ""
@@ -422,9 +419,14 @@ def format_turn_end_lines(
     if resuming:
         names = ", ".join(child.label for child in resuming)
         pronoun = "it reports or exits" if len(resuming) == 1 else "they report or exit"
-        events_suffix = ""
+        waits_parts: list[str] = []
         if event_waits:
-            events_suffix = f" · {_count(len(event_waits), 'event')}"
+            waits_parts.append(_count(len(event_waits), "event"))
+        if task_waits:
+            waits_parts.append(_count(len(task_waits), "task"))
+        events_suffix = ""
+        if waits_parts:
+            events_suffix = f" · {' · '.join(waits_parts)}"
             if event_wake_paused:
                 events_suffix += " (wake paused)"
         lines.append(f"⧗ hc · waiting on {names} · resumes when {pronoun}{services}{events_suffix}")
@@ -435,6 +437,10 @@ def format_turn_end_lines(
             target = event_waits[0] if len(event_waits) == 1 else _count(len(event_waits), "event")
             tail = "wake paused" if event_wake_paused else "resumes when an event arrives"
             lines.append(f"⧗ events · waiting on {target} · {tail}")
+        if task_waits:
+            target = task_waits[0] if len(task_waits) == 1 else _count(len(task_waits), "task")
+            tail = "wake paused" if event_wake_paused else "resumes when a task updates"
+            lines.append(f"⧗ tasks · waiting on {target} · {tail}")
     if background_processes > 0:
         pronoun = "it ends" if background_processes == 1 else "they end"
         lines.append(
@@ -451,18 +457,26 @@ def format_status_summary(
     """One short phrase for the terminal status message and the toolbar."""
     parts: list[str] = []
     event_waits = attachments.event_waits
+    task_waits = attachments.task_waits
     event_wake_paused = attachments.event_wake_paused
+    paused = " (wake paused)" if event_wake_paused else ""
     if attachments.resuming:
         names = ", ".join(child.name or child.address for child in attachments.resuming)
         parts.append(f"waiting on {len(attachments.resuming)}: {names}")
     if event_waits:
-        paused = " (wake paused)" if event_wake_paused else ""
         if attachments.resuming:
             parts.append(f"{_count(len(event_waits), 'event')}{paused}")
         elif len(event_waits) == 1:
             parts.append(f"waiting on {event_waits[0]}{paused}")
         else:
             parts.append(f"waiting on {_count(len(event_waits), 'event')}{paused}")
+    if task_waits:
+        if attachments.resuming or event_waits:
+            parts.append(f"{_count(len(task_waits), 'task')}{paused}")
+        elif len(task_waits) == 1:
+            parts.append(f"waiting on {task_waits[0]}{paused}")
+        else:
+            parts.append(f"waiting on {_count(len(task_waits), 'task')}{paused}")
     if attachments.services:
         parts.append(_count(attachments.services, "service"))
     if background_processes > 0:

@@ -16,8 +16,30 @@ from fast_agent.ui import interactive_prompt
 
 if TYPE_CHECKING:
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.mcp.background_wake import BackgroundWaitItem, BackgroundWake
 from fast_agent.ui.command_payloads import EventWakeCommand
 from fast_agent.ui.interactive_prompt import InteractivePrompt
+
+
+class _StaticWakeSource:
+    def __init__(self, pending: list[PromptMessageExtended]) -> None:
+        self._pending = pending
+
+    def has_wake_ready(self) -> bool:
+        return bool(self._pending)
+
+    async def wait_for_wake_ready(self) -> None:
+        return None
+
+    def take_wake_messages(self) -> list[PromptMessageExtended]:
+        messages, self._pending = self._pending, []
+        return messages
+
+    def active_wait_items(self) -> tuple[BackgroundWaitItem, ...]:
+        return ()
+
+    async def start_configured(self) -> None:
+        return None
 
 
 class _WakeAgent:
@@ -40,19 +62,12 @@ class _WakeAgent:
             ]
         )
         self.pending: list[PromptMessageExtended] = [self.pending_message]
+        self._wake = BackgroundWake()
+        self._wake.register_source(_StaticWakeSource(self.pending))
 
-    def take_event_prompt_messages(self) -> list[PromptMessageExtended]:
-        messages, self.pending = self.pending, []
-        return messages
-
-    async def wait_for_event_wake(self) -> None:
-        return None
-
-    def record_event_wake_turn(self) -> None:
-        return None
-
-    def reset_event_wake_budget(self) -> None:
-        return None
+    @property
+    def background_wake(self) -> BackgroundWake:
+        return self._wake
 
 
 class _WakeAgentApp:
@@ -116,5 +131,5 @@ async def test_event_wake_starts_a_turn_and_returns_the_typed_text(monkeypatch) 
     assert sent == [app.agent.pending_message]
     assert is_mcp_events_message(sent[0])
     assert result == "ok"
-    assert prompts[0]["wait_for_wake"] == app.agent.wait_for_event_wake
+    assert prompts[0]["wait_for_wake"] == app.agent.background_wake.wait_for_wake
     assert prompts[1]["pre_populate_buffer"] == "draft"
