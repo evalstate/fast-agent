@@ -117,10 +117,10 @@ When upgrading any dependency listed below:
 
 ## `mcp`
 
-- **Wire-order Events push stream routing and caller-minted `request_id` (`src/fast_agent/mcp/client_connection.py`, `src/fast_agent/mcp/events_stream.py`)**
+- **Wire-order Events/Tasks notification routing and caller-minted `request_id` (`src/fast_agent/mcp/client_connection.py`, `src/fast_agent/mcp/events_stream.py`, `src/fast_agent/mcp/tasks_manager.py`)**
   - `_FastAgentMcpClient._build_session()` chains `ClientSession._intercept_notification`
-    to route `notifications/events/*` synchronously on the dispatcher receive loop
-    in wire order.
+    to route `notifications/events/*` and `notifications/tasks` synchronously on the
+    dispatcher receive loop in wire order.
   - `MCPClientConnection._send_stream_request()` uses `ClientSession._stamp()` and
     `ClientSession._dispatcher.send_raw_request(..., opts)` with
     `CallOptions(request_id=...)` (omitting `timeout` so idle push streams are not

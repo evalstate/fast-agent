@@ -292,7 +292,7 @@ class A2ARemoteAgent(LlmDecorator):
         return (
             f"(a2a) - Context ID: {context}. "
             f"Tasks: {summary.finished} finished, {summary.pending} pending. "
-            "/tasks for info"
+            "/a2a tasks for info"
         )
 
     async def generate_impl(

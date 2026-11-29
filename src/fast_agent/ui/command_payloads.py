@@ -52,6 +52,12 @@ class EventsCommand(CommandBase):
 
 
 @dataclass(frozen=True, slots=True)
+class TasksCommand(CommandBase):
+    argument: str | None = None
+    kind: Literal["tasks"] = "tasks"
+
+
+@dataclass(frozen=True, slots=True)
 class A2ACommand(CommandBase):
     action: str
     argument: str | None
@@ -513,6 +519,7 @@ CommandPayload = (
     | EnvironmentCommand
     | ProcessCommand
     | EventsCommand
+    | TasksCommand
     | A2ACommand
     | CheckCommand
     | CommandsCommand

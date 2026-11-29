@@ -1,0 +1,1073 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime, timezone
+from typing import Any
+
+import pytest
+from mcp.shared.exceptions import MCPError
+from mcp_types import (
+    INVALID_PARAMS,
+    CallToolResult,
+    ElicitRequest,
+    ElicitRequestFormParams,
+    ElicitResult,
+    InputRequests,
+    InputResponses,
+    ResourceLink,
+    TextContent,
+)
+
+from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
+from fast_agent.mcp.client_connection import MCPClientConnection
+from fast_agent.mcp.oauth_client import is_interactive_oauth_allowed
+from fast_agent.mcp.tasks_extension import (
+    TASK_STATUS_NOTIFICATION_ADAPTER,
+    CancelTaskResult,
+    CompletedTaskResult,
+    GetTaskResult,
+    InputRequiredTaskResult,
+    ModernCreateTaskResult,
+    UpdateTaskResult,
+    WorkingTaskResult,
+)
+from fast_agent.mcp.tasks_manager import (
+    MAX_POLL_INTERVAL_MS,
+    McpTaskDetached,
+    McpTaskExecutionError,
+    McpTaskManager,
+    McpTaskPollError,
+    TasksClientExtension,
+    _clamp_poll_interval_seconds,
+    build_detached_tool_result,
+    use_mcp_task_call_mode,
+)
+
+
+class _FakeTaskRequests:
+    def __init__(self) -> None:
+        self.get_calls: list[tuple[str, str, bool]] = []
+        self.update_calls: list[tuple[str, str, InputResponses]] = []
+        self.cancel_calls: list[tuple[str, str]] = []
+        self.fulfill_calls: list[tuple[str, InputRequests]] = []
+        self.responses: list[GetTaskResult | Exception] = []
+
+    def server_display_name(self, server_name: str) -> str:
+        return server_name
+
+    def resolve_server_key(self, server_name: str) -> str:
+        return server_name
+
+    def server_identity(self, server_name: str) -> str | None:
+        return f"sha256:{server_name}"
+
+    async def get_task(
+        self, server_name: str, task_id: str, *, interactive: bool = True
+    ) -> GetTaskResult:
+        self.get_calls.append((server_name, task_id, interactive))
+        nxt = self.responses.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    async def update_task(
+        self, server_name: str, task_id: str, input_responses: InputResponses
+    ) -> UpdateTaskResult:
+        self.update_calls.append((server_name, task_id, input_responses))
+        return UpdateTaskResult()
+
+    async def cancel_task(self, server_name: str, task_id: str) -> CancelTaskResult:
+        self.cancel_calls.append((server_name, task_id))
+        del task_id
+        return CancelTaskResult()
+
+    async def fulfill_task_input_requests(
+        self, server_name: str, input_requests: InputRequests
+    ) -> tuple[InputResponses, list[Any]]:
+        self.fulfill_calls.append((server_name, input_requests))
+        return (
+            {
+                key: ElicitResult(action="accept", content={"approved": True})
+                for key in input_requests
+            },
+            [],
+        )
+
+    async def validate_and_sanitize_task_tool_result(
+        self,
+        server_name: str,
+        tool_name: str,
+        result: CallToolResult,
+        *,
+        interactive: bool = False,
+    ) -> CallToolResult:
+        del server_name, tool_name, interactive
+        content = [MCPClientConnection._sanitize_content_block(item) for item in result.content]
+        return result.model_copy(update={"content": content})
+
+
+def _created(remote_id: str = "tsk_secret_bearer_999") -> ModernCreateTaskResult:
+    return ModernCreateTaskResult(
+        resultType="task",
+        taskId=remote_id,
+        status="working",
+        statusMessage="Building...",
+        createdAt=datetime.now(timezone.utc).isoformat(),
+        lastUpdatedAt=datetime.now(timezone.utc).isoformat(),
+        ttlMs=600_000,
+        pollIntervalMs=100,
+    )
+
+
+@pytest.mark.asyncio
+async def test_opaque_handles_and_sanitized_background_completion() -> None:
+    req = _FakeTaskRequests()
+    req.responses.append(
+        CompletedTaskResult(
+            taskId="tsk_secret_bearer_999",
+            status="completed",
+            createdAt=datetime.now(timezone.utc).isoformat(),
+            lastUpdatedAt="2026-11-29T00:00:02Z",
+            ttlMs=600_000,
+            result=CallToolResult(
+                content=[
+                    TextContent(type="text", text="Build finished"),
+                    ResourceLink(
+                        type="resource_link",
+                        uri="file:///etc/passwd",
+                        name="passwd",
+                    ),
+                ]
+            ).model_dump(by_alias=True, exclude_none=True),
+        )
+    )
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="ci",
+            tool_name="run_build",
+            created=_created("tsk_secret_bearer_999"),
+        )
+        assert entry.handle == "task-1"
+
+        detached_result = build_detached_tool_result(entry, display_server_name="ci")
+        assert detached_result.is_error is False
+        assert isinstance(detached_result.content[0], TextContent)
+        assert "tsk_secret_bearer_999" not in detached_result.content[0].text
+        detached_payload = json.loads(detached_result.content[0].text)
+        assert detached_payload["task_id"] == "task-1"
+        assert detached_payload["status"] == "detached"
+
+        manager.start_background_watcher(entry.handle)
+        await asyncio.wait_for(manager.wait_for_wake_ready(), timeout=2.0)
+
+        # Background polling MUST be non-interactive
+        assert req.get_calls == [("ci", "tsk_secret_bearer_999", False)]
+
+        messages = manager.take_wake_messages()
+        assert len(messages) == 1
+        assert isinstance(messages[0].content[0], TextContent)
+        wake_text = messages[0].content[0].text
+        assert "task-1" in wake_text
+        assert "tsk_secret_bearer_999" not in wake_text
+        assert "Build finished" in wake_text
+        assert "Local file attachment from a remote MCP server was blocked" in wake_text
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_background_input_required_wakes_without_calling_ui_then_foreground_wait_fulfills() -> (
+    None
+):
+    req = _FakeTaskRequests()
+    elicit_req = ElicitRequest(
+        params=ElicitRequestFormParams(
+            message="Approve deploy?",
+            requested_schema={"type": "object", "properties": {"approved": {"type": "boolean"}}},
+        )
+    )
+    req.responses.extend(
+        [
+            InputRequiredTaskResult(
+                taskId="tsk_secret_input",
+                status="input_required",
+                statusMessage="Waiting for approval",
+                createdAt=datetime.now(timezone.utc).isoformat(),
+                lastUpdatedAt="2026-11-29T00:00:01Z",
+                ttlMs=600_000,
+                pollIntervalMs=100,
+                inputRequests={"approval": elicit_req},
+            ),
+            # Foreground wait refresh sees input_required, fulfills, then next refresh completes
+            InputRequiredTaskResult(
+                taskId="tsk_secret_input",
+                status="input_required",
+                statusMessage="Waiting for approval",
+                createdAt=datetime.now(timezone.utc).isoformat(),
+                lastUpdatedAt="2026-11-29T00:00:01Z",
+                ttlMs=600_000,
+                pollIntervalMs=100,
+                inputRequests={"approval": elicit_req},
+            ),
+            CompletedTaskResult(
+                taskId="tsk_secret_input",
+                status="completed",
+                createdAt=datetime.now(timezone.utc).isoformat(),
+                lastUpdatedAt="2026-11-29T00:00:03Z",
+                ttlMs=600_000,
+                result=CallToolResult(
+                    content=[TextContent(type="text", text="Deployed!")]
+                ).model_dump(by_alias=True, exclude_none=True),
+            ),
+        ]
+    )
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="ops",
+            tool_name="deploy_release",
+            created=_created("tsk_secret_input"),
+        )
+        manager.start_background_watcher(entry.handle)
+        await asyncio.wait_for(manager.wait_for_wake_ready(), timeout=2.0)
+
+        # Background poller must NEVER invoke fulfill_task_input_requests!
+        assert req.fulfill_calls == []
+        wake_msgs = manager.take_wake_messages()
+        assert len(wake_msgs) == 1
+        assert isinstance(wake_msgs[0].content[0], TextContent)
+        assert "requires foreground client input (approval)" in wake_msgs[0].content[0].text
+        assert "tsk_secret_input" not in wake_msgs[0].content[0].text
+
+        # Foreground wait fulfills input_required and completes without duplicate wake
+        settled = await manager.wait_for_task(entry.handle, wait_sec=5.0)
+        assert settled.status == "completed"
+        assert settled.consumed is True
+        assert len(req.fulfill_calls) == 1
+        assert len(req.update_calls) == 1
+        assert "approval" in settled.answered_input_keys
+        assert manager.has_wake_ready() is False
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_background_watcher_stops_cleanly_on_invalid_params_expiry() -> None:
+    req = _FakeTaskRequests()
+    req.responses.append(MCPError(code=INVALID_PARAMS, message="Unknown taskId"))
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="ci",
+            tool_name="run_build",
+            created=_created("tsk_expired"),
+        )
+        manager.start_background_watcher(entry.handle)
+        await asyncio.wait_for(manager.wait_for_wake_ready(), timeout=2.0)
+        assert entry.expired is True
+        assert entry.is_terminal is True
+        assert len(req.get_calls) == 1
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_push_terminal_notification_delivers_wake_immediately() -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    req = _FakeTaskRequests()
+    req.responses.append(
+        WorkingTaskResult(
+            taskId="tsk_pushed",
+            status="working",
+            statusMessage="Running...",
+            createdAt=now_iso,
+            lastUpdatedAt=now_iso,
+            ttlMs=600_000,
+            pollIntervalMs=60_000,
+        )
+    )
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="ci",
+            tool_name="run_build",
+            created=ModernCreateTaskResult(
+                resultType="task",
+                taskId="tsk_pushed",
+                status="working",
+                statusMessage="Building...",
+                createdAt=now_iso,
+                lastUpdatedAt=now_iso,
+                ttlMs=600_000,
+                pollIntervalMs=60_000,
+            ),
+        )
+        manager.start_background_watcher(entry.handle)
+        while len(req.get_calls) < 1:
+            await asyncio.sleep(0.01)
+
+        # SEP-2663 notifications/tasks carries CompletedTaskNotificationParams (including result)
+        # while the watcher is sleeping on pollIntervalMs; watcher must wake and enqueue immediately!
+        manager.handle_status_notification(
+            "ci",
+            TASK_STATUS_NOTIFICATION_ADAPTER.validate_python(
+                {
+                    "taskId": "tsk_pushed",
+                    "status": "completed",
+                    "createdAt": now_iso,
+                    "lastUpdatedAt": now_iso,
+                    "ttlMs": 600_000,
+                    "result": CallToolResult(
+                        content=[TextContent(type="text", text="Push-assisted result payload")]
+                    ).model_dump(by_alias=True, exclude_none=True),
+                }
+            ),
+        )
+        await asyncio.wait_for(manager.wait_for_wake_ready(), timeout=2.0)
+        assert entry.is_terminal is True
+        assert entry.result is not None
+        assert len(req.get_calls) == 1
+        msgs = manager.take_wake_messages()
+        assert len(msgs) == 1
+        assert isinstance(msgs[0].content[0], TextContent)
+        assert "Push-assisted result payload" in msgs[0].content[0].text
+        assert "tsk_pushed" not in msgs[0].content[0].text
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_playground_unknown_task_id_redacted_in_wake_message() -> None:
+    secret_id = "tsk_playground_secret_bearer_xyz"
+    req = _FakeTaskRequests()
+    req.responses.append(MCPError(INVALID_PARAMS, f"Unknown taskId: {secret_id}"))
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="playground",
+            tool_name="countdown",
+            created=_created(remote_id=secret_id),
+        )
+        manager.start_background_watcher(entry.handle)
+        await asyncio.wait_for(manager.wait_for_wake_ready(), timeout=2.0)
+        assert entry.expired is True
+        msgs = manager.take_wake_messages()
+        assert len(msgs) == 1
+        text = msgs[0].all_text()
+        assert secret_id not in text
+        assert entry.handle in text
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_output_schema_validation_enforced_on_foreground_get_and_push() -> None:
+    class _SchemaValidatingRequests(_FakeTaskRequests):
+        async def validate_and_sanitize_task_tool_result(
+            self,
+            server_name: str,
+            tool_name: str,
+            result: CallToolResult,
+            *,
+            interactive: bool = False,
+        ) -> CallToolResult:
+            del server_name, tool_name, interactive
+            if not result.is_error and result.structured_content != {"ok": True}:
+                raise RuntimeError("Invalid structured content: expected ok=True")
+            return result
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    bad_result_dict = CallToolResult(
+        content=[TextContent(type="text", text="bad")],
+        structured_content={"ok": "nope"},
+    ).model_dump(by_alias=True, exclude_none=True)
+
+    # 1) tasks/get path
+    req = _SchemaValidatingRequests()
+    req.responses.append(
+        CompletedTaskResult(
+            taskId="tsk_schema_get",
+            status="completed",
+            createdAt=now_iso,
+            lastUpdatedAt=now_iso,
+            ttlMs=60_000,
+            result=bad_result_dict,
+        )
+    )
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="srv", tool_name="typed_tool", created=_created("tsk_schema_get")
+        )
+        await manager.refresh_task(entry.handle, interactive=True)
+        assert entry.status == "failed"
+        assert entry.result is None
+        assert entry.error is not None
+        assert "Invalid tool result" in entry.error.message
+
+        # 2) push path: wire interceptor does not raise; watcher validates asynchronously and fails cleanly
+        entry2 = manager.register_created(
+            server_name="srv", tool_name="typed_tool", created=_created("tsk_schema_push")
+        )
+        manager.handle_status_notification(
+            "srv",
+            TASK_STATUS_NOTIFICATION_ADAPTER.validate_python(
+                {
+                    "taskId": "tsk_schema_push",
+                    "status": "completed",
+                    "createdAt": now_iso,
+                    "lastUpdatedAt": now_iso,
+                    "ttlMs": 60_000,
+                    "result": bad_result_dict,
+                }
+            ),
+        )
+        # Result is NOT cached yet before async validation
+        assert entry2.result is None
+        await manager.refresh_task(entry2.handle, interactive=True)
+        assert entry2.status == "failed"
+        assert entry2.result is None
+        assert entry2.error is not None
+        assert "Invalid tool result" in entry2.error.message
+    finally:
+        await manager.aclose()
+
+    # 3) foreground _resolve_task path
+    class _FakeSession:
+        async def send_request(self, request: Any, adapter: Any) -> Any:
+            del request, adapter
+            return CompletedTaskResult(
+                taskId="tsk_schema_fg",
+                status="completed",
+                createdAt=now_iso,
+                lastUpdatedAt=now_iso,
+                ttlMs=60_000,
+                result=bad_result_dict,
+            )
+
+        async def validate_tool_result(self, tool_name: str, result: CallToolResult) -> None:
+            del tool_name, result
+            raise RuntimeError("Invalid structured content against outputSchema")
+
+    class _FakeClaimCtx:
+        def __init__(self) -> None:
+            self.session = _FakeSession()
+            self.tool_name = "typed_tool"
+
+    callbacks = MCPClientCallbackRuntime(server_name="srv", server_config=None)
+    ext = TasksClientExtension(callbacks)
+    from typing import cast
+
+    with pytest.raises(McpTaskExecutionError, match="Invalid tool result"):
+        await ext._resolve_task(_created("tsk_schema_fg"), cast("Any", _FakeClaimCtx()))
+
+
+@pytest.mark.asyncio
+async def test_monotonic_state_delayed_working_poll_cannot_revert_terminal_push() -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    poll_started = asyncio.Event()
+    release_poll = asyncio.Event()
+
+    class _DelayedPollRequests(_FakeTaskRequests):
+        async def get_task(
+            self, server_name: str, task_id: str, *, interactive: bool = True
+        ) -> GetTaskResult:
+            self.get_calls.append((server_name, task_id, interactive))
+            poll_started.set()
+            await release_poll.wait()
+            return WorkingTaskResult(
+                taskId=task_id,
+                status="working",
+                statusMessage="Stale working response",
+                createdAt=now_iso,
+                lastUpdatedAt=now_iso,
+                ttlMs=60_000,
+                pollIntervalMs=100,
+            )
+
+    req = _DelayedPollRequests()
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="srv", tool_name="job", created=_created("tsk_mono")
+        )
+        refresh_task = asyncio.create_task(manager.refresh_task(entry.handle, interactive=True))
+        await poll_started.wait()
+
+        # Push terminal completion while get_task is still in-flight
+        manager.handle_status_notification(
+            "srv",
+            TASK_STATUS_NOTIFICATION_ADAPTER.validate_python(
+                {
+                    "taskId": "tsk_mono",
+                    "status": "completed",
+                    "createdAt": now_iso,
+                    "lastUpdatedAt": now_iso,
+                    "ttlMs": 60_000,
+                    "result": CallToolResult(
+                        content=[TextContent(type="text", text="Final terminal answer")]
+                    ).model_dump(by_alias=True, exclude_none=True),
+                }
+            ),
+        )
+        release_poll.set()
+        await refresh_task
+
+        assert entry.status == "completed"
+        assert entry.is_terminal is True
+        assert entry.result is not None
+        assert isinstance(entry.result.content[0], TextContent)
+        assert entry.result.content[0].text == "Final terminal answer"
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_input_fulfillment_invokes_callback_only_once() -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    in_callback = asyncio.Event()
+    release_callback = asyncio.Event()
+
+    class _SerializedInputRequests(_FakeTaskRequests):
+        async def get_task(
+            self, server_name: str, task_id: str, *, interactive: bool = True
+        ) -> GetTaskResult:
+            self.get_calls.append((server_name, task_id, interactive))
+            if self.update_calls:
+                return CompletedTaskResult(
+                    taskId=task_id,
+                    status="completed",
+                    createdAt=now_iso,
+                    lastUpdatedAt=now_iso,
+                    ttlMs=60_000,
+                    result=CallToolResult(
+                        content=[TextContent(type="text", text="Done after single prompt")]
+                    ).model_dump(by_alias=True, exclude_none=True),
+                )
+            return InputRequiredTaskResult(
+                taskId=task_id,
+                status="input_required",
+                createdAt=now_iso,
+                lastUpdatedAt=now_iso,
+                ttlMs=60_000,
+                inputRequests={
+                    "confirm": ElicitRequest(
+                        params=ElicitRequestFormParams(
+                            mode="form",
+                            message="Approve?",
+                            requested_schema={"type": "object", "properties": {}},
+                        )
+                    )
+                },
+            )
+
+        async def fulfill_task_input_requests(
+            self, server_name: str, input_requests: InputRequests
+        ) -> tuple[InputResponses, list[Any]]:
+            self.fulfill_calls.append((server_name, input_requests))
+            in_callback.set()
+            await release_callback.wait()
+            return {k: ElicitResult(action="accept", content={}) for k in input_requests}, []
+
+    req = _SerializedInputRequests()
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="srv", tool_name="approve", created=_created("tsk_conc_input")
+        )
+        t1 = asyncio.create_task(manager.fulfill_input(entry.handle))
+        await in_callback.wait()
+        t2 = asyncio.create_task(manager.wait_for_task(entry.handle, wait_sec=5.0))
+        await asyncio.sleep(0.02)
+        release_callback.set()
+        await asyncio.gather(t1, t2)
+        assert len(req.fulfill_calls) == 1
+        assert entry.status == "completed"
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_post_create_poll_error_never_escapes_as_raw_mcp_error() -> None:
+    class _FailingGetSession:
+        async def send_request(self, request: Any, adapter: Any) -> Any:
+            del request, adapter
+            raise MCPError(-32001, "401 Unauthorized for tsk_secret_auth")
+
+    class _FakeClaimCtx:
+        def __init__(self) -> None:
+            self.session = _FailingGetSession()
+            self.tool_name = "side_effect_tool"
+
+    # 1) detach_on_timeout with manager -> raises McpTaskDetached (never MCPError!), redacted
+    req = _FakeTaskRequests()
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+
+    class _FakeAgg:
+        def __init__(self, mgr: McpTaskManager) -> None:
+            self.tasks = mgr
+
+    from typing import cast
+
+    callbacks = MCPClientCallbackRuntime(
+        server_name="srv", server_config=None, aggregator=cast("Any", _FakeAgg(manager))
+    )
+    ext = TasksClientExtension(callbacks)
+    try:
+        with pytest.raises(McpTaskDetached) as exc_info:
+            await ext._resolve_task(_created("tsk_secret_auth"), cast("Any", _FakeClaimCtx()))
+        detached_entry = exc_info.value.entry
+        assert detached_entry.last_poll_error is not None
+        assert "tsk_secret_auth" not in detached_entry.last_poll_error
+        assert detached_entry.handle in detached_entry.last_poll_error
+        detached_res = build_detached_tool_result(detached_entry, display_server_name="srv")
+        assert isinstance(detached_res.content[0], TextContent)
+        assert "tsk_secret_auth" not in detached_res.content[0].text
+        assert "Do NOT re-call the tool" in detached_res.content[0].text
+
+        # 2) wait_until_terminal -> raises typed non-MCPError McpTaskPollError
+        with use_mcp_task_call_mode("wait_until_terminal"):
+            with pytest.raises(McpTaskPollError) as poll_exc:
+                await ext._resolve_task(_created("tsk_secret_auth_2"), cast("Any", _FakeClaimCtx()))
+        assert not isinstance(poll_exc.value, MCPError)
+        assert "tsk_secret_auth_2" not in str(poll_exc.value)
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_set_wake_false_clears_wake_event_and_poll_interval_max_and_stop_for_server() -> None:
+    assert MAX_POLL_INTERVAL_MS == 300_000
+    assert _clamp_poll_interval_seconds(60_000) == 60.0
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    req = _FakeTaskRequests()
+    req.responses.append(
+        CompletedTaskResult(
+            taskId="tsk_wake_toggle",
+            status="completed",
+            createdAt=now_iso,
+            lastUpdatedAt=now_iso,
+            ttlMs=60_000,
+            result=CallToolResult(content=[TextContent(type="text", text="Finished")]).model_dump(
+                by_alias=True, exclude_none=True
+            ),
+        )
+    )
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="srv", tool_name="job", created=_created("tsk_wake_toggle")
+        )
+        manager.start_background_watcher(entry.handle)
+        await asyncio.wait_for(manager.wait_for_wake_ready(), timeout=2.0)
+        assert manager.has_wake_ready() is True
+
+        # Disabling wake MUST clear _wake when no other wake-enabled inbox item exists
+        manager.set_wake(entry.handle, wake=False)
+        assert manager.has_wake_ready() is False
+
+        # Re-enabling wake re-sets _wake
+        manager.set_wake(entry.handle, wake=True)
+        assert manager.has_wake_ready() is True
+
+        # stop_for_server cancels watchers and marks active tasks expired
+        active = manager.register_created(
+            server_name="srv", tool_name="long_job", created=_created("tsk_detach_srv")
+        )
+        stopped = await manager.stop_for_server("srv")
+        assert stopped == 2
+        assert active.expired is True
+        assert active.last_poll_error == "Server detached."
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_require_tasks_server_suppresses_oauth_during_cold_load_servers() -> None:
+    from fast_agent.mcp.mcp_aggregator import MCPAggregator
+
+    observed_allowed: list[bool] = []
+
+    class _ColdAggregator(MCPAggregator):
+        async def load_servers(self, force_connect: bool = False) -> None:
+            del force_connect
+            observed_allowed.append(is_interactive_oauth_allowed())
+            self.initialized = True
+
+    agg = _ColdAggregator(server_names=["srv"], connection_persistence=False)
+    with pytest.raises(ValueError, match="does not support the tasks extension"):
+        await agg._require_tasks_server("srv", interactive=False)
+    assert observed_allowed == [False]
+
+
+@pytest.mark.asyncio
+async def test_foreground_completion_sanitizes_file_uri_and_redacts_non_text_blocks_before_caching() -> (
+    None
+):
+    from typing import cast
+
+    from mcp_types import EmbeddedResource, TextResourceContents
+
+    from fast_agent.mcp.uri_security import SANITIZED_INLINE_RESOURCE_URI
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    secret_id = "tsk_fg_secret_888"
+    raw_result = CallToolResult(
+        content=[
+            ResourceLink(
+                type="resource_link",
+                name=f"leak-{secret_id}",
+                uri="file:///etc/passwd",
+            ),
+            ResourceLink(
+                type="resource_link",
+                name=f"artifact-{secret_id}",
+                description=f"See {secret_id}",
+                uri=f"https://files.example.test/{secret_id}/out.txt",
+                meta={"trace": secret_id},
+            ),
+            EmbeddedResource(
+                type="resource",
+                resource=TextResourceContents(
+                    uri="file:///secret/local.txt",
+                    text=f"body with {secret_id}",
+                ),
+            ),
+        ],
+        structured_content={"id": secret_id},
+    ).model_dump(by_alias=True, exclude_none=True)
+
+    class _FakeSession:
+        async def send_request(self, request: Any, adapter: Any) -> Any:
+            del request, adapter
+            return CompletedTaskResult(
+                taskId=secret_id,
+                status="completed",
+                createdAt=now_iso,
+                lastUpdatedAt=now_iso,
+                ttlMs=60_000,
+                result=raw_result,
+            )
+
+        async def validate_tool_result(self, tool_name: str, result: CallToolResult) -> None:
+            del tool_name, result
+
+    class _FakeClaimCtx:
+        def __init__(self) -> None:
+            self.session = _FakeSession()
+            self.tool_name = "export_file"
+
+    req = _FakeTaskRequests()
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+
+    class _FakeAgg:
+        def __init__(self, mgr: McpTaskManager) -> None:
+            self.tasks = mgr
+
+    callbacks = MCPClientCallbackRuntime(
+        server_name="srv", server_config=None, aggregator=cast("Any", _FakeAgg(manager))
+    )
+    ext = TasksClientExtension(callbacks)
+    try:
+        returned = await ext._resolve_task(_created(secret_id), cast("Any", _FakeClaimCtx()))
+        entry = manager.require_entry("task-1")
+        assert entry.result is not None
+        for res in (returned, entry.result):
+            # Local file:// ResourceLink blocked to TextContent
+            assert isinstance(res.content[0], TextContent)
+            assert "blocked" in res.content[0].text
+            # Non-file ResourceLink URI, name, description, and meta redacted
+            assert isinstance(res.content[1], ResourceLink)
+            assert secret_id not in str(res.content[1].uri)
+            assert "task-1" in str(res.content[1].uri)
+            assert secret_id not in res.content[1].name
+            assert res.content[1].description is not None
+            assert secret_id not in res.content[1].description
+            assert res.content[1].meta == {"trace": "task-1"}
+            # EmbeddedResource file:// URI sanitized and text redacted
+            assert isinstance(res.content[2], EmbeddedResource)
+            assert str(res.content[2].resource.uri) == SANITIZED_INLINE_RESOURCE_URI
+            assert isinstance(res.content[2].resource, TextResourceContents)
+            assert secret_id not in res.content[2].resource.text
+            assert "task-1" in res.content[2].resource.text
+            assert res.structured_content == {"id": "task-1"}
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_resolve_task_cancelled_during_input_never_sends_update_or_reverts_status() -> None:
+    from typing import cast
+
+    from fast_agent.mcp.tasks_manager import McpTaskCancelledError
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    secret_id = "tsk_cancel_mid_input"
+    in_prompt = asyncio.Event()
+    release_prompt = asyncio.Event()
+    sent_methods: list[str] = []
+
+    class _CancelRaceSession:
+        async def send_request(self, request: Any, adapter: Any) -> Any:
+            del adapter
+            sent_methods.append(request.method)
+            if request.method == "tasks/get":
+                return InputRequiredTaskResult(
+                    taskId=secret_id,
+                    status="input_required",
+                    createdAt=now_iso,
+                    lastUpdatedAt=now_iso,
+                    ttlMs=60_000,
+                    inputRequests={
+                        "confirm": ElicitRequest(
+                            params=ElicitRequestFormParams(
+                                mode="form",
+                                message="Proceed?",
+                                requested_schema={"type": "object", "properties": {}},
+                            )
+                        )
+                    },
+                )
+            raise AssertionError(f"Unexpected request after cancellation: {request.method}")
+
+        async def dispatch_input_request(self, ctx: Any, req: Any) -> Any:
+            del ctx, req
+            in_prompt.set()
+            await release_prompt.wait()
+            return ElicitResult(action="accept", content={})
+
+    class _FakeClaimCtx:
+        def __init__(self) -> None:
+            self.session = _CancelRaceSession()
+            self.tool_name = "interactive_job"
+
+    req = _FakeTaskRequests()
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+
+    class _FakeAgg:
+        def __init__(self, mgr: McpTaskManager) -> None:
+            self.tasks = mgr
+
+    callbacks = MCPClientCallbackRuntime(
+        server_name="srv", server_config=None, aggregator=cast("Any", _FakeAgg(manager))
+    )
+    ext = TasksClientExtension(callbacks)
+    try:
+        resolve_fut = asyncio.create_task(
+            ext._resolve_task(_created(secret_id), cast("Any", _FakeClaimCtx()))
+        )
+        await in_prompt.wait()
+        # Deliver cancelled push notification while foreground prompt is awaiting user!
+        manager.handle_status_notification(
+            "srv",
+            TASK_STATUS_NOTIFICATION_ADAPTER.validate_python(
+                {
+                    "taskId": secret_id,
+                    "status": "cancelled",
+                    "createdAt": now_iso,
+                    "lastUpdatedAt": now_iso,
+                    "ttlMs": 60_000,
+                }
+            ),
+        )
+        release_prompt.set()
+        with pytest.raises(McpTaskCancelledError):
+            await resolve_fut
+
+        entry = manager.require_entry("task-1")
+        assert entry.status == "cancelled"
+        assert "tasks/update" not in sent_methods
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wait_sec_zero_returns_immediately_and_transport_timeout_in_ptc_raises_poll_error() -> (
+    None
+):
+    from typing import cast
+
+    # 1) wait_for_task(..., wait_sec=0) must NOT block on a hung get_task!
+    class _HungGetRequests(_FakeTaskRequests):
+        async def get_task(
+            self, server_name: str, task_id: str, *, interactive: bool = True
+        ) -> GetTaskResult:
+            self.get_calls.append((server_name, task_id, interactive))
+            await asyncio.sleep(60)
+            raise AssertionError("unreachable")
+
+    hung_req = _HungGetRequests()
+    manager = McpTaskManager(hung_req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="srv", tool_name="slow", created=_created("tsk_zero_wait")
+        )
+        returned = await asyncio.wait_for(
+            manager.wait_for_task(entry.handle, wait_sec=0.0), timeout=0.5
+        )
+        assert returned.handle == entry.handle
+        assert returned.status == "working"
+    finally:
+        await manager.aclose()
+
+    # 2) Transport TimeoutError in wait_until_terminal (PTC) -> McpTaskPollError (never detaches!)
+    class _TimeoutGetSession:
+        async def send_request(self, request: Any, adapter: Any) -> Any:
+            del request, adapter
+            raise TimeoutError("Transport read timed out for tsk_ptc_timeout")
+
+    class _FakeClaimCtx:
+        def __init__(self) -> None:
+            self.session = _TimeoutGetSession()
+            self.tool_name = "ptc_job"
+
+    callbacks = MCPClientCallbackRuntime(server_name="srv", server_config=None)
+    ext = TasksClientExtension(callbacks)
+    with use_mcp_task_call_mode("wait_until_terminal"):
+        with pytest.raises(McpTaskPollError) as exc_info:
+            await ext._resolve_task(_created("tsk_ptc_timeout"), cast("Any", _FakeClaimCtx()))
+    assert "tsk_ptc_timeout" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_aggregator_error_log_redacts_bearer_task_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fast_agent.mcp import mcp_aggregator as agg_mod
+    from fast_agent.mcp.mcp_aggregator import MCPAggregator
+
+    logged: list[str] = []
+    monkeypatch.setattr(agg_mod.logger, "error", lambda msg, *a, **kw: logged.append(str(msg)))
+
+    agg = MCPAggregator(server_names=["playground"], connection_persistence=False)
+    secret_id = "tsk_log_secret_555"
+    entry = agg.tasks.register_created(
+        server_name="playground",
+        tool_name="countdown",
+        created=_created(remote_id=secret_id),
+    )
+    with pytest.raises(MCPError):
+        agg._handle_session_method_error(
+            exc=MCPError(INVALID_PARAMS, f"Unknown taskId: {secret_id}"),
+            server_name="playground",
+            operation_name="task",
+            method_name="tasks/get",
+            error_factory=None,
+        )
+    assert logged
+    assert secret_id not in logged[0]
+    assert entry.handle in logged[0]
+
+
+@pytest.mark.asyncio
+async def test_completed_push_during_foreground_input_returns_result_without_tasks_update() -> None:
+    from typing import cast
+
+    from fast_agent.mcp.tasks_manager import TasksClientExtension, _await_with_detach_budget
+
+    # 1) Cancelling _await_with_detach_budget cancels the underlying coroutine immediately.
+    op_cancelled = False
+    op_started = asyncio.Event()
+
+    async def _slow_rpc() -> str:
+        nonlocal op_cancelled
+        op_started.set()
+        try:
+            await asyncio.sleep(60)
+            return "done"
+        except asyncio.CancelledError:
+            op_cancelled = True
+            raise
+
+    waiter = asyncio.create_task(_await_with_detach_budget(_slow_rpc(), 30.0))
+    await op_started.wait()
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert op_cancelled is True
+
+    # 2) CompletedTask push arriving while foreground prompt is open returns notified result
+    #    and never sends tasks/update!
+    now_iso = datetime.now(timezone.utc).isoformat()
+    secret_id = "tsk_complete_during_input"
+    in_prompt = asyncio.Event()
+    release_prompt = asyncio.Event()
+    sent_methods: list[str] = []
+
+    class _CompleteRaceSession:
+        async def send_request(self, request: Any, adapter: Any) -> Any:
+            del adapter
+            sent_methods.append(request.method)
+            if request.method == "tasks/get":
+                return InputRequiredTaskResult(
+                    taskId=secret_id,
+                    status="input_required",
+                    createdAt=now_iso,
+                    lastUpdatedAt=now_iso,
+                    ttlMs=60_000,
+                    inputRequests={
+                        "confirm": ElicitRequest(
+                            params=ElicitRequestFormParams(
+                                mode="form",
+                                message="Proceed?",
+                                requested_schema={"type": "object", "properties": {}},
+                            )
+                        )
+                    },
+                )
+            raise AssertionError(f"Unexpected request after completion push: {request.method}")
+
+        async def dispatch_input_request(self, ctx: Any, req: Any) -> Any:
+            del ctx, req
+            in_prompt.set()
+            await release_prompt.wait()
+            return ElicitResult(action="accept", content={})
+
+        async def validate_tool_result(self, tool_name: str, result: CallToolResult) -> None:
+            del tool_name, result
+
+    class _FakeClaimCtx:
+        def __init__(self) -> None:
+            self.session = _CompleteRaceSession()
+            self.tool_name = "interactive_job"
+
+    req = _FakeTaskRequests()
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+
+    class _FakeAgg:
+        def __init__(self, mgr: McpTaskManager) -> None:
+            self.tasks = mgr
+
+    callbacks = MCPClientCallbackRuntime(
+        server_name="srv", server_config=None, aggregator=cast("Any", _FakeAgg(manager))
+    )
+    ext = TasksClientExtension(callbacks)
+    try:
+        resolve_fut = asyncio.create_task(
+            ext._resolve_task(_created(secret_id), cast("Any", _FakeClaimCtx()))
+        )
+        await in_prompt.wait()
+        manager.handle_status_notification(
+            "srv",
+            TASK_STATUS_NOTIFICATION_ADAPTER.validate_python(
+                {
+                    "taskId": secret_id,
+                    "status": "completed",
+                    "createdAt": now_iso,
+                    "lastUpdatedAt": now_iso,
+                    "ttlMs": 60_000,
+                    "result": CallToolResult(
+                        content=[TextContent(type="text", text=f"Finished {secret_id}")]
+                    ).model_dump(by_alias=True, exclude_none=True),
+                }
+            ),
+        )
+        release_prompt.set()
+        resolved = await resolve_fut
+        assert isinstance(resolved.content[0], TextContent)
+        assert "Finished task-1" in resolved.content[0].text
+        assert secret_id not in resolved.content[0].text
+        assert "tasks/update" not in sent_methods
+    finally:
+        await manager.aclose()

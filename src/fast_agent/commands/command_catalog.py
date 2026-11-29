@@ -965,6 +965,60 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
         ),
     ),
     CommandSpec(
+        command="tasks",
+        summary="Inspect, wait on, answer input for, or cancel MCP background tasks",
+        usage=(
+            "/tasks [list|status <handle>|wait <handle> [seconds]|"
+            "input <handle>|cancel <handle>|wake <handle> [on|off]|clear]"
+        ),
+        actions=(
+            CommandActionSpec(
+                action="list",
+                help="list active and recent MCP tasks",
+                usage="/tasks list",
+            ),
+            CommandActionSpec(
+                action="status",
+                help="refresh and show detailed status/result for a task",
+                usage="/tasks status <handle>",
+            ),
+            CommandActionSpec(
+                action="wait",
+                help="wait in the foreground for a task, fulfilling input_required if needed",
+                usage="/tasks wait <handle> [seconds]",
+            ),
+            CommandActionSpec(
+                action="input",
+                help="fulfill outstanding input_required prompts for a task in the foreground",
+                usage="/tasks input <handle>",
+            ),
+            CommandActionSpec(
+                action="cancel",
+                help="cooperatively cancel an active MCP task",
+                usage="/tasks cancel <handle>",
+            ),
+            CommandActionSpec(
+                action="wake",
+                help="toggle automatic idle-prompt wakeups for a task",
+                usage="/tasks wake <handle> [on|off]",
+            ),
+            CommandActionSpec(
+                action="clear",
+                help="clear finished tasks from local history",
+                usage="/tasks clear",
+            ),
+        ),
+        examples=(
+            "/tasks",
+            "/tasks status task-1",
+            "/tasks wait task-1 30",
+            "/tasks input task-1",
+            "/tasks cancel task-1",
+            "/tasks wake task-1 off",
+            "/tasks clear",
+        ),
+    ),
+    CommandSpec(
         command="tools",
         summary="List callable tools or show one tool's JSON schemas",
         usage="/tools [--all|ptc|<tool-name>|add <function>...|select]",

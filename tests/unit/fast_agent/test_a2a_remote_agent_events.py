@@ -192,7 +192,7 @@ def test_a2a_remote_agent_formats_prompt_status_line() -> None:
 
     assert (
         agent.prompt_status_line()
-        == "(a2a) - Context ID: cont...7890. Tasks: 2 finished, 1 pending. /tasks for info"
+        == "(a2a) - Context ID: cont...7890. Tasks: 2 finished, 1 pending. /a2a tasks for info"
     )
 
 

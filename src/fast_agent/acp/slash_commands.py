@@ -57,6 +57,7 @@ from fast_agent.commands.command_catalog import command_action_names
 from fast_agent.commands.context import CommandContext, StaticAgentProvider
 from fast_agent.commands.handlers import display as display_handlers
 from fast_agent.commands.handlers import model as model_handlers
+from fast_agent.commands.handlers import tasks as tasks_handlers
 from fast_agent.commands.handlers.tools import TOOL_USAGE, tool_detail_argument
 from fast_agent.commands.protocols import ACPCommandAllowlistProvider
 from fast_agent.commands.renderers.command_markdown import render_command_outcome_markdown
@@ -402,6 +403,15 @@ class SlashCommandHandler:
                 description="List subagent runs or control the built-in tool",
                 handler=self._handle_subagents,
                 input_hint="[list|status|on|off|toggle|help]",
+            ),
+            _BuiltinSlashCommandSpec(
+                name="tasks",
+                description="Inspect, wait on, answer input for, or cancel MCP background tasks",
+                handler=self._handle_tasks,
+                input_hint=(
+                    "list | status <handle> | wait <handle> [seconds] | "
+                    "input <handle> | cancel <handle> | wake <handle> [on|off] | clear"
+                ),
             ),
             _BuiltinSlashCommandSpec(
                 name="mcp",
@@ -987,6 +997,14 @@ class SlashCommandHandler:
 
     async def _handle_subagents(self, arguments: str | None = None) -> str:
         return await subagents_slash_handlers.handle_subagents(self, arguments)
+
+    async def _handle_tasks(self, arguments: str | None = None) -> str:
+        outcome = await tasks_handlers.handle_tasks(
+            self._build_command_context(),
+            agent_name=self.current_agent_name,
+            argument=arguments,
+        )
+        return self._format_outcome_as_markdown(outcome, "/tasks")
 
     async def _handle_mcp(self, arguments: str | None = None) -> str:
         return await mcp_slash_handlers.handle_mcp(self, arguments)

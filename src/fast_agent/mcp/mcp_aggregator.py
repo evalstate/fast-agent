@@ -103,6 +103,15 @@ from fast_agent.mcp.skills_extension import (
     ListSkillsResult,
     ReadResourceDirectoryResult,
 )
+from fast_agent.mcp.tasks_extension import (
+    CancelTaskResult,
+    GetTaskResult,
+    InputRequests,
+    InputResponses,
+    UpdateTaskResult,
+    server_supports_tasks,
+)
+from fast_agent.mcp.tasks_manager import McpTaskManager
 from fast_agent.mcp.tool_execution_handler import NoOpToolExecutionHandler, ToolExecutionHandler
 from fast_agent.mcp.tool_permission_handler import (
     NoOpToolPermissionHandler,
@@ -126,6 +135,7 @@ from fast_agent.utils.text import strip_casefold
 if TYPE_CHECKING:
     from fast_agent.context import Context
     from fast_agent.mcp.oauth_client import OAuthEvent
+    from fast_agent.mcp.url_elicitation_required import URLElicitationDisplayItem
     from fast_agent.mcp_server_registry import ServerRegistry
 
 
@@ -178,6 +188,33 @@ class _EventsWakeSource:
 
     async def start_configured(self) -> None:
         await self._aggregator.start_configured_events()
+
+
+class _TasksWakeSource:
+    """WakeSource adapter exposing ``MCPAggregator.tasks`` to ``BackgroundWake``."""
+
+    def __init__(self, aggregator: "MCPAggregator") -> None:
+        self._aggregator = aggregator
+
+    def has_wake_ready(self) -> bool:
+        return self._aggregator._tasks is not None and self._aggregator._tasks.has_wake_ready()
+
+    async def wait_for_wake_ready(self) -> None:
+        await self._aggregator.tasks.wait_for_wake_ready()
+
+    def take_wake_messages(self) -> list[PromptMessageExtended]:
+        if self._aggregator._tasks is None:
+            return []
+        return self._aggregator._tasks.take_wake_messages()
+
+    def active_wait_items(self) -> tuple[BackgroundWaitItem, ...]:
+        if self._aggregator._tasks is None:
+            return ()
+        return tuple(self._aggregator._tasks.active_wait_items())
+
+    async def start_configured(self) -> None:
+        if self._aggregator._tasks is not None:
+            await self._aggregator._tasks.start_configured()
 
 
 def _display_tool_id(tool_id: str | None) -> str:
@@ -584,10 +621,12 @@ class MCPAggregator(ContextDependent):
         self._app_integration_configs: dict[str, AppServerConfig] = {}
         self._mcp_skill_registries: dict[str, McpSkillRegistry] = {}
         self._events: EventSubscriptionManager | None = None
+        self._tasks: McpTaskManager | None = None
         self._configured_events_started = False
         self._configured_events_lock = Lock()
         self._background_wake = BackgroundWake()
         self._background_wake.register_source(_EventsWakeSource(self))
+        self._background_wake.register_source(_TasksWakeSource(self))
 
         # Cache for capabilities discovered by on-demand clients.
         self._capabilities_cache: dict[str, ServerCapabilities] = {}
@@ -701,6 +740,8 @@ class MCPAggregator(ContextDependent):
             if self._events is not None:
                 await self._events.aclose()
                 clear_mcp_event_counts(owner=self._event_notification_owner())
+            if self._tasks is not None:
+                await self._tasks.aclose()
             try:
                 if (
                     self.connection_persistence
@@ -1426,6 +1467,8 @@ class MCPAggregator(ContextDependent):
                 result = await self._detach_server_locked(server_name)
         if result.detached and self._events is not None:
             await self._events.unsubscribe_server(server_name)
+        if result.detached and self._tasks is not None:
+            await self._tasks.stop_for_server(server_name)
         return result
 
     async def _detach_server_locked(self, server_name: str) -> MCPDetachResult:
@@ -1998,7 +2041,10 @@ class MCPAggregator(ContextDependent):
         method_name: str,
         error_factory: Callable[[str], R] | None,
     ) -> R:
-        error_msg = f"Failed to {method_name} '{operation_name}' on server '{server_name}': {exc}"
+        safe_exc = self._tasks.redact_all(str(exc)) if self._tasks is not None else str(exc)
+        error_msg = (
+            f"Failed to {method_name} '{operation_name}' on server '{server_name}': {safe_exc}"
+        )
         logger.error(error_msg)
         if error_factory is None:
             raise exc
@@ -3030,10 +3076,190 @@ class MCPAggregator(ContextDependent):
             delivery=delivery,
         )
 
+    @property
+    def tasks(self) -> McpTaskManager:
+        """Background MCP task manager for this aggregator's servers (SEP-2663)."""
+        if self._tasks is None:
+            self._tasks = McpTaskManager(
+                self,
+                owner=f"tasks:{id(self)}",
+            )
+        return self._tasks
+
+    def has_tracked_tasks(self) -> bool:
+        """Whether this aggregator has any tracked MCP tasks (active or recent)."""
+        return self._tasks is not None and self._tasks.has_entries()
+
+    def task_next_handle_num(self) -> int:
+        """Return the current high-water mark for local MCP task handles without creating a manager."""
+        return self._tasks.next_handle_num if self._tasks is not None else 1
+
+    def server_identity(self, server_name: str) -> str | None:
+        """Return an opaque SHA-256 fingerprint of ``server_name``'s effective attachment config."""
+        import hashlib
+        import json
+        from urllib.parse import urlsplit
+
+        canonical = self._resolve_server_key(server_name)
+        registry = self.context.server_registry if self.context is not None else None
+        if registry is None:
+            return None
+        cfg = registry.registry.get(canonical)
+        if cfg is None:
+            return None
+        payload: dict[str, Any]
+        if cfg.transport in ("http", "sse") and cfg.url:
+            parsed = urlsplit(cfg.url.strip())
+            payload = {
+                "transport": cfg.transport,
+                "scheme": parsed.scheme.lower(),
+                "host": (parsed.hostname or "").lower(),
+                "port": parsed.port,
+                "path": parsed.path or "/",
+                "query": parsed.query,
+            }
+        elif cfg.transport == "stdio" and cfg.command:
+            payload = {
+                "transport": "stdio",
+                "command": cfg.command,
+                "args": list(cfg.args or ()),
+            }
+        else:
+            return None
+        digest = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        return f"sha256:{digest[:24]}"
+
+    def tasks_capable_servers(self) -> frozenset[str]:
+        """Return attached server display names that declared MCP Tasks support (cached only)."""
+        capable: set[str] = set()
+        for server_name in self.server_names:
+            if server_supports_tasks(self.cached_capabilities(server_name)):
+                capable.add(self.server_display_name(server_name))
+        return frozenset(capable)
+
+    async def supports_tasks(self, server_name: str) -> bool:
+        """Whether a server declared the SEP-2663 Tasks extension."""
+        if not self.initialized:
+            await self.load_servers()
+
+        server_name = self._resolve_server_key(server_name)
+        if server_name not in self.server_names:
+            return False
+        return server_supports_tasks(await self.get_capabilities(server_name))
+
+    async def _require_server_capabilities(
+        self, server_name: str, *, interactive: bool = True
+    ) -> tuple[str, ServerCapabilities | None]:
+        oauth_guard = nullcontext() if interactive else suppress_interactive_oauth()
+        with oauth_guard:
+            if not self.initialized:
+                await self.load_servers()
+
+            server_name = self._resolve_server_key(server_name)
+            if server_name not in self.server_names:
+                raise ValueError(f"Server '{server_name}' not found")
+            capabilities = self.cached_capabilities(server_name)
+            if capabilities is None:
+                capabilities = await self.get_capabilities(server_name)
+        return server_name, capabilities
+
+    async def _require_tasks_server(self, server_name: str, *, interactive: bool = True) -> str:
+        server_name, capabilities = await self._require_server_capabilities(
+            server_name, interactive=interactive
+        )
+        if not server_supports_tasks(capabilities):
+            raise ValueError(f"Server '{server_name}' does not support the tasks extension")
+        return server_name
+
+    async def get_task(
+        self,
+        server_name: str,
+        task_id: str,
+        *,
+        interactive: bool = True,
+    ) -> GetTaskResult:
+        """Retrieve the current detailed state of one SEP-2663 task."""
+        server_name = await self._require_tasks_server(server_name, interactive=interactive)
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.get_task(task_id),
+            operation_type="tasks/get",
+            operation_name="task",
+            replay_safe=True,
+            interactive=interactive,
+        )
+
+    async def update_task(
+        self,
+        server_name: str,
+        task_id: str,
+        input_responses: InputResponses,
+    ) -> UpdateTaskResult:
+        """Deliver client responses to outstanding ``inputRequests`` on a SEP-2663 task."""
+        server_name = await self._require_tasks_server(server_name, interactive=True)
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.update_task(task_id, input_responses),
+            operation_type="tasks/update",
+            operation_name="task",
+            replay_safe=False,
+            interactive=True,
+        )
+
+    async def cancel_task(self, server_name: str, task_id: str) -> CancelTaskResult:
+        """Request cooperative cancellation of one SEP-2663 task."""
+        server_name = await self._require_tasks_server(server_name, interactive=True)
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.cancel_task(task_id),
+            operation_type="tasks/cancel",
+            operation_name="task",
+            replay_safe=False,
+            interactive=True,
+        )
+
+    async def fulfill_task_input_requests(
+        self,
+        server_name: str,
+        input_requests: InputRequests,
+    ) -> "tuple[InputResponses, list[URLElicitationDisplayItem]]":
+        """Fulfill SEP-2663 ``inputRequests`` strictly in the foreground with client callbacks."""
+        server_name = await self._require_tasks_server(server_name, interactive=True)
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.fulfill_input_requests(input_requests),
+            operation_type="tasks/input",
+            replay_safe=False,
+            interactive=True,
+        )
+
+    async def validate_and_sanitize_task_tool_result(
+        self,
+        server_name: str,
+        tool_name: str,
+        result: CallToolResult,
+        *,
+        interactive: bool = False,
+    ) -> CallToolResult:
+        """Validate non-error tool outputSchema and sanitize inline file:// URIs."""
+        server_name = await self._require_tasks_server(server_name, interactive=interactive)
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.validate_and_sanitize_tool_result(tool_name, result),
+            operation_type="tasks/validate",
+            operation_name=tool_name,
+            replay_safe=True,
+            interactive=interactive,
+        )
+
     async def reset_events(self) -> None:
-        """Reset session-scoped event subscriptions, inbox, wake budget, and toolbar notices."""
+        """Reset session-scoped event subscriptions, tracked tasks, wake budget, and toolbar notices."""
         if self._events is not None:
             await self._events.reset()
+        if self._tasks is not None:
+            await self._tasks.reset()
         self._background_wake.reset_wake_budget()
         clear_mcp_event_counts(owner=self._event_notification_owner())
 
@@ -3155,17 +3381,9 @@ class MCPAggregator(ContextDependent):
         )
 
     async def _require_events_server(self, server_name: str, *, interactive: bool = True) -> str:
-        oauth_guard = nullcontext() if interactive else suppress_interactive_oauth()
-        with oauth_guard:
-            if not self.initialized:
-                await self.load_servers()
-
-            server_name = self._resolve_server_key(server_name)
-            if server_name not in self.server_names:
-                raise ValueError(f"Server '{server_name}' not found")
-            capabilities = self.cached_capabilities(server_name)
-            if capabilities is None:
-                capabilities = await self.get_capabilities(server_name)
+        server_name, capabilities = await self._require_server_capabilities(
+            server_name, interactive=interactive
+        )
         if not server_supports_mcp_events(capabilities):
             raise ValueError(f"Server '{server_name}' does not support the events extension")
         return server_name

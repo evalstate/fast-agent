@@ -60,6 +60,12 @@ class _FakeEventsAggregatorProxy:
     def __init__(self, owner: _FakeEventsAgent) -> None:
         self._owner = owner
 
+    def has_tracked_tasks(self) -> bool:
+        return False
+
+    def task_next_handle_num(self) -> int:
+        return 1
+
     def list_active_event_subscriptions(self) -> list[EventSubscription]:
         return self._owner.list_active_event_subscriptions()
 
@@ -276,6 +282,12 @@ class _FakeEventsAgent:
         if server_config is None and server_name not in self._registered_names:
             raise ValueError(f"Server '{server_name}' not found in registry")
         self._attached_servers.append(server_name)
+
+    def has_tracked_tasks(self) -> bool:
+        return False
+
+    def task_next_handle_num(self) -> int:
+        return 1
 
     def list_active_event_subscriptions(self) -> list[EventSubscription]:
         return [sub for sub in self._subscriptions if sub.status == "active"]
@@ -640,6 +652,12 @@ class _CommandEventsAggregator:
     async def _sleep(seconds: float) -> None:
         del seconds
         await asyncio.Event().wait()
+
+    def has_tracked_tasks(self) -> bool:
+        return False
+
+    def task_next_handle_num(self) -> int:
+        return 1
 
     async def supports_events(self, server_name: str) -> bool:
         return server_name == "jobs"

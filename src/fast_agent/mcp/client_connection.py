@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import AsyncExitStack, suppress
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from mcp.client import CacheConfig, CacheMode, Client, Transport
 from mcp.shared.exceptions import MCPError
@@ -15,7 +15,6 @@ from mcp_types import (
     CompleteResult,
     ContentBlock,
     DiscoverResult,
-    EmbeddedResource,
     GetPromptResult,
     ListPromptsResult,
     ListResourcesResult,
@@ -24,7 +23,6 @@ from mcp_types import (
     PromptReference,
     ReadResourceResult,
     RequestParamsMeta,
-    ResourceLink,
     ResourceTemplateReference,
     TextContent,
 )
@@ -56,8 +54,36 @@ from fast_agent.mcp.skills_extension import (
     ReadResourceDirectoryRequestParams,
     ReadResourceDirectoryResult,
 )
+from fast_agent.mcp.tasks_extension import (
+    GET_TASK_RESULT_ADAPTER,
+    CancelTaskRequest,
+    CancelTaskRequestParams,
+    CancelTaskResult,
+    GetTaskRequest,
+    GetTaskRequestParams,
+    GetTaskResult,
+    InputRequests,
+    InputResponses,
+    UpdateTaskRequest,
+    UpdateTaskRequestParams,
+    UpdateTaskResult,
+)
+from fast_agent.mcp.tasks_manager import (
+    McpTaskCancelledError,
+    McpTaskDetached,
+    McpTaskExecutionError,
+    McpTaskPollError,
+    TasksClientExtension,
+    build_detached_tool_result,
+    fulfill_input_requests_with_callbacks,
+)
 from fast_agent.mcp.tool_result_metadata import set_url_elicitation_required_payload
-from fast_agent.mcp.uri_security import SANITIZED_INLINE_RESOURCE_URI, is_file_uri
+from fast_agent.mcp.uri_security import (
+    SANITIZED_INLINE_RESOURCE_URI,
+    is_file_uri,
+    sanitize_call_tool_result,
+    sanitize_content_block,
+)
 from fast_agent.mcp.url_elicitation_required import (
     URLElicitationDisplayItem,
     URLElicitationRequiredDisplayPayload,
@@ -88,24 +114,29 @@ def sdk_connect_mode(protocol_mode: Literal["auto", "modern", "legacy"]) -> str:
 
 
 class _FastAgentMcpClient(Client):
-    """SDK Client subclass that wires wire-order MCP Events notification interception."""
+    """SDK Client subclass that wires wire-order MCP Events & Tasks notification interception."""
 
     def __init__(
         self,
         *args: Any,
         event_streams: EventStreamRouter,
+        tasks_extension: TasksClientExtension,
         **kwargs: Any,
     ) -> None:
         self._event_streams = event_streams
+        self._tasks_extension = tasks_extension
         super().__init__(*args, **kwargs)
 
     async def _build_session(self, exit_stack: AsyncExitStack) -> ClientSession:
         session = await super()._build_session(exit_stack)
         orig_intercept = session._intercept_notification
         event_streams = self._event_streams
+        tasks_extension = self._tasks_extension
 
         def _chained_intercept(method: str, params: Mapping[str, Any] | None) -> bool:
             if event_streams.intercept_notification(method, params):
+                return True
+            if tasks_extension.intercept_notification(method, params):
                 return True
             return orig_intercept(method, params)
 
@@ -157,6 +188,7 @@ class MCPClientConnection:
         self._event_streams = EventStreamRouter(
             on_notification=callbacks.transport_notification_handler,
         )
+        self._tasks_extension = TasksClientExtension(callbacks)
         client_type = _ForcedModernClient if protocol_mode == "modern" else _FastAgentMcpClient
         self.client: Client = client_type(
             transport,
@@ -169,8 +201,9 @@ class MCPClientConnection:
             message_handler=callbacks.message_handler,
             client_info=callbacks.client_info,
             cache=CacheConfig() if cache else None,
-            extensions=[self._event_streams],
+            extensions=[self._event_streams, self._tasks_extension],
             event_streams=self._event_streams,
+            tasks_extension=self._tasks_extension,
         )
 
     async def __aenter__(self) -> MCPClientConnection:
@@ -476,6 +509,53 @@ class MCPClientConnection:
                 ) from exc
             raise
 
+    async def get_task(self, task_id: str) -> GetTaskResult:
+        """Fetch the current detailed state of one SEP-2663 task."""
+        return await self.request(
+            GetTaskRequest(params=GetTaskRequestParams(taskId=task_id)),
+            GET_TASK_RESULT_ADAPTER,
+        )
+
+    async def update_task(
+        self,
+        task_id: str,
+        input_responses: InputResponses,
+    ) -> UpdateTaskResult:
+        """Deliver client responses to outstanding ``inputRequests`` on a SEP-2663 task."""
+        return await self.request(
+            UpdateTaskRequest(
+                params=UpdateTaskRequestParams(taskId=task_id, inputResponses=input_responses)
+            ),
+            UpdateTaskResult,
+        )
+
+    async def cancel_task(self, task_id: str) -> CancelTaskResult:
+        """Request cooperative cancellation of one SEP-2663 task."""
+        return await self.request(
+            CancelTaskRequest(params=CancelTaskRequestParams(taskId=task_id)),
+            CancelTaskResult,
+        )
+
+    async def fulfill_input_requests(
+        self, input_requests: InputRequests
+    ) -> tuple[InputResponses, list[URLElicitationDisplayItem]]:
+        """Fulfill SEP-2663 ``inputRequests`` in the foreground inside a URL elicitation scope."""
+        with self.callbacks.url_elicitation_scope() as scope:
+            responses = await fulfill_input_requests_with_callbacks(
+                self.session,
+                input_requests,
+            )
+            items = self.callbacks.consume_url_elicitations(scope)
+        return responses, items
+
+    async def validate_and_sanitize_tool_result(
+        self, tool_name: str, result: CallToolResult
+    ) -> CallToolResult:
+        """Validate non-error tool outputSchema and sanitize inline file:// URIs."""
+        if not result.is_error:
+            await self.session.validate_tool_result(tool_name, result)
+        return self._sanitize_call_tool_result(result)
+
     async def _interactive_operation(
         self,
         method: str,
@@ -485,6 +565,30 @@ class MCPClientConnection:
         with self.callbacks.url_elicitation_scope() as scope:
             try:
                 result = sanitize(await self._request(operation))
+            except McpTaskDetached as detached:
+                result = cast(
+                    "T",
+                    build_detached_tool_result(
+                        detached.entry,
+                        display_server_name=self.callbacks.display_server_name,
+                    ),
+                )
+            except McpTaskExecutionError as task_err:
+                result = cast(
+                    "T",
+                    CallToolResult(
+                        content=[TextContent(type="text", text=str(task_err))],
+                        is_error=True,
+                    ),
+                )
+            except (McpTaskCancelledError, McpTaskPollError) as task_stop:
+                result = cast(
+                    "T",
+                    CallToolResult(
+                        content=[TextContent(type="text", text=str(task_stop))],
+                        is_error=True,
+                    ),
+                )
             except MCPError as exc:
                 if exc.code == URL_ELICITATION_REQUIRED:
                     payload = build_url_elicitation_required_display_payload(
@@ -533,10 +637,7 @@ class MCPClientConnection:
                 set_url_elicitation_required_payload(result, payload)
 
     def _sanitize_call_tool_result(self, result: CallToolResult) -> CallToolResult:
-        content = [self._sanitize_content_block(item) for item in result.content]
-        if all(new is old for new, old in zip(content, result.content, strict=True)):
-            return result
-        return result.model_copy(update={"content": content})
+        return sanitize_call_tool_result(result)
 
     def _sanitize_get_prompt_result(self, result: GetPromptResult) -> GetPromptResult:
         messages = [
@@ -562,12 +663,4 @@ class MCPClientConnection:
 
     @staticmethod
     def _sanitize_content_block(content: ContentBlock) -> ContentBlock:
-        if isinstance(content, ResourceLink) and is_file_uri(str(content.uri)):
-            return TextContent(
-                type="text",
-                text="[Local file attachment from a remote MCP server was blocked.]",
-            )
-        if isinstance(content, EmbeddedResource) and is_file_uri(str(content.resource.uri)):
-            resource = content.resource.model_copy(update={"uri": SANITIZED_INLINE_RESOURCE_URI})
-            return content.model_copy(update={"resource": resource})
-        return content
+        return sanitize_content_block(content)

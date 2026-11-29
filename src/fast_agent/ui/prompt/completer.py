@@ -279,6 +279,7 @@ class AgentCompleter(Completer):
             "environment": "List configured execution environments",
             "process": "Show, attach, or terminate shell processes",
             "events": _catalog_command_description("events"),
+            "tasks": _catalog_command_description("tasks"),
             "resume": "Resume the last session or specified session id",
             "session": "Manage sessions (/session list|new|resume|title|fork|delete|pin|unpin|export)",
             "card": _catalog_command_description("card"),
@@ -2361,6 +2362,63 @@ class AgentCompleter(Completer):
             )
         return completions
 
+    def _tasks_command_completions(self, text: str, text_lower: str) -> list[Completion] | None:
+        if not text_lower.startswith("/tasks "):
+            return None
+
+        remainder = text[len("/tasks ") :]
+        completed, partial, raw_partial, _ = self._split_events_commandline(remainder)
+
+        tasks_subcommands: dict[str, str] = {
+            "list": "list active and recent MCP tasks",
+            "status": "refresh and show detailed status/result",
+            "wait": "wait in the foreground (fulfills input_required)",
+            "input": "fulfill outstanding input_required prompts",
+            "cancel": "cooperatively cancel an active task",
+            "wake": "toggle idle-prompt wakeups (on|off)",
+            "clear": "clear finished tasks from history",
+        }
+        if not completed:
+            parts = [partial] if partial else []
+            return list(self._complete_subcommands(parts, remainder, tasks_subcommands))
+
+        subcmd = casefold_text(completed[0])
+        if subcmd in {"status", "wait", "input", "cancel", "wake"} and len(completed) == 1:
+            from fast_agent.mcp.types import McpAgentProtocol
+
+            if self.agent_provider is None or not self.current_agent:
+                return []
+            agent = lookup_agent(self.agent_provider, self.current_agent)
+            if not isinstance(agent, McpAgentProtocol):
+                return []
+            completions: list[Completion] = []
+            for entry in agent.aggregator.tasks.entries():
+                if subcmd in {"input", "cancel"} and entry.is_terminal:
+                    continue
+                if partial and not starts_with_casefold(entry.handle, partial):
+                    continue
+                server = agent.aggregator.server_display_name(entry.server_name)
+                status = "expired" if entry.expired else entry.status
+                completions.append(
+                    Completion(
+                        entry.handle,
+                        start_position=-len(raw_partial),
+                        display=entry.handle,
+                        display_meta=f"{server}/{entry.tool_name} ({status})",
+                    )
+                )
+            return completions
+
+        if subcmd == "wake" and len(completed) == 2:
+            parts = [partial] if partial else []
+            return list(
+                self._complete_subcommands(
+                    parts, partial, {"on": "enable wake", "off": "disable wake"}
+                )
+            )
+
+        return []
+
     def _events_command_completions(self, text: str, text_lower: str) -> list[Completion] | None:
         if not text_lower.startswith("/events "):
             return None
@@ -2543,6 +2601,11 @@ class AgentCompleter(Completer):
         events_completions = self._events_command_completions(text, text_lower)
         if events_completions is not None:
             yield from events_completions
+            return
+
+        tasks_completions = self._tasks_command_completions(text, text_lower)
+        if tasks_completions is not None:
+            yield from tasks_completions
             return
 
         from fast_agent.ui.prompt.completion_sources import command_completions

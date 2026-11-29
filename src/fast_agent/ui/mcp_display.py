@@ -319,6 +319,7 @@ def _format_capability_shorthand(
                 and status.mcp_events_subscriptions.active_count > 0
             ),
         ),
+        ("Tk", bool(status.mcp_tasks_enabled), False),
         ("Ui", _app_integration_capability_state(status), False),
         ("Ro", bool(status.roots_configured), False),
         ("El", _elicitation_capability_state(status.elicitation_mode), False),

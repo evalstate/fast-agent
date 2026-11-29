@@ -131,6 +131,11 @@ from fast_agent.tools.image_gen import (
     resolve_image_gen_model,
 )
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
+from fast_agent.tools.tasks_tool import (
+    TASKS_TOOL_NAME,
+    build_tasks_tool,
+    execute_tasks_tool,
+)
 from fast_agent.tools.tool_surface import ToolSurface  # noqa: TC001 - runtime type hints
 from fast_agent.types import (
     PromptMessageExtended,
@@ -1285,6 +1290,12 @@ class McpAgent(ABC, ToolAgent):
             ):
                 return await execute_events_tool(self._aggregator, arguments)
 
+        if name == TASKS_TOOL_NAME:
+            if self._tasks_runtime_tool() is not None and (
+                builtin_only or name not in self._execution_tools
+            ):
+                return await execute_tasks_tool(self._aggregator, arguments)
+
         if name == HUMAN_INPUT_TOOL_NAME:
             if builtin_only and self._human_input_runtime_tool() is None:
                 return None
@@ -1743,6 +1754,7 @@ class McpAgent(ABC, ToolAgent):
             or (self._skill_reader is not None and name == READ_SKILL_TOOL_NAME)
             or self._shell.owns_shell_tool(name)
             or (name == EVENTS_TOOL_NAME and self._events_runtime_tool() is not None)
+            or (name == TASKS_TOOL_NAME and self._tasks_runtime_tool() is not None)
             or name == HUMAN_INPUT_TOOL_NAME
             or name in self._execution_tools
         )
@@ -2429,6 +2441,9 @@ class McpAgent(ABC, ToolAgent):
         events_tool = self._events_runtime_tool()
         if events_tool is not None and all(tool.name != events_tool.name for tool in tools):
             tools.append(events_tool)
+        tasks_tool = self._tasks_runtime_tool()
+        if tasks_tool is not None and all(tool.name != tasks_tool.name for tool in tools):
+            tools.append(tasks_tool)
         human_tool = self._human_input_runtime_tool()
         # ToolAgent may already install its own human input tool under the same name.
         if human_tool is not None and all(tool.name != human_tool.name for tool in tools):
@@ -2472,6 +2487,15 @@ class McpAgent(ABC, ToolAgent):
         if not self.events_capable_servers():
             return None
         return build_events_tool()
+
+    def tasks_capable_servers(self) -> frozenset[str]:
+        """Return attached server display names that declared MCP Tasks support (cached only)."""
+        return self._aggregator.tasks_capable_servers()
+
+    def _tasks_runtime_tool(self) -> Tool | None:
+        if not self.tasks_capable_servers() and not self._aggregator.has_tracked_tasks():
+            return None
+        return build_tasks_tool()
 
     def _human_input_runtime_tool(self) -> Tool | None:
         if not self.config.human_input:

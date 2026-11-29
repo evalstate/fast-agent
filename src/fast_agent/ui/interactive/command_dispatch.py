@@ -36,6 +36,7 @@ from fast_agent.commands.handlers import session_export as session_export_handle
 from fast_agent.commands.handlers import sessions as sessions_handlers
 from fast_agent.commands.handlers import skills as skills_handlers
 from fast_agent.commands.handlers import subagents as subagents_handlers
+from fast_agent.commands.handlers import tasks as tasks_handlers
 from fast_agent.commands.handlers import tools as tools_handlers
 from fast_agent.commands.handlers import warm as warm_handlers
 from fast_agent.commands.results import CommandOutcome
@@ -105,6 +106,7 @@ from fast_agent.ui.command_payloads import (
     SkillsCommand,
     SubagentsCommand,
     SwitchAgentCommand,
+    TasksCommand,
     TitleSessionCommand,
     UnknownCommand,
     UnpinSessionCommand,
@@ -305,6 +307,12 @@ _COMMAND_OUTCOME_ROUTES: tuple[_CommandOutcomeRoute, ...] = (
         "display",
         "argument",
         events_handlers.handle_events,
+    ),
+    _CommandOutcomeRoute(
+        TasksCommand,
+        "display",
+        "argument",
+        tasks_handlers.handle_tasks,
     ),
     _CommandOutcomeRoute(
         CheckCommand,
@@ -752,7 +760,7 @@ def _print_a2a_help() -> None:
     for line in [
         "/a2a list",
         "/a2a status [agent]",
-        "/tasks [agent]",
+        "/a2a tasks [agent]",
         "/a2a card [agent]",
         "/a2a transport [agent]",
         "/a2a reset [agent]",
