@@ -56,6 +56,32 @@
       "embedded": [
         {
           "autoplay": true,
+          "cols": 100,
+          "fit": "width",
+          "idle_time_limit": 1.5,
+          "page": "docs/docs/guides/herdr.md",
+          "poster": "npt:0:09.8",
+          "reference": "../../assets/herdr/herdr-wake-loop.cast",
+          "rows": 28
+        }
+      ],
+      "height": 28,
+      "idle_time_limit": 1.5,
+      "line_count": 251,
+      "notes": "Live recording of fast-agent launching an hc worker, idling on waiting status, and waking on report-back.",
+      "path": "docs/docs/assets/herdr/herdr-wake-loop.cast",
+      "present": true,
+      "problems": [],
+      "record_command": "asciinema rec docs/docs/assets/herdr/herdr-wake-loop.cast",
+      "recorder": "herdr-wake-loop",
+      "timestamp": 1795957898,
+      "title": "fast-agent launching an hc child, waiting, and waking on its report",
+      "width": 100
+    },
+    {
+      "embedded": [
+        {
+          "autoplay": true,
           "cols": 96,
           "fit": "width",
           "idle_time_limit": 1.3,
