@@ -154,10 +154,26 @@ Ask your coordinator to keep the same reviewer terminal alive across fix → re-
 - For **parallel implementation**, ask for separate git worktrees (`git worktree add ...`) so builds, tests, and git state don't collide.
 - For **parallel work in one checkout**, ask the coordinator to write brief files with disjoint file allowlists and forbid workers from running `git commit`, `git checkout`, `git stash`, or `git reset`.
 
-### 4. Use remote machines naturally
+### 4. Share a `LEARNINGS.md` across parallel workers
+When running multiple workers and reviewers across sibling git worktrees, keep a shared `LEARNINGS.md` in the parent worktree directory (outside git, so no branch gets dirtied). Have every worker read it before starting and append toolchain quirks, test gotchas, or review findings as it discovers them:
+
+```markdown title="~/source/project-wt/LEARNINGS.md"
+# Shared Learnings
+
+## Build & environment (discovered by impl-a)
+- Pass `RUSTUP_TOOLCHAIN=1.98` to `cargo` and `make lint-rs`.
+- Set `CARGO_PROFILE_DEV_DEBUG=0` in worktrees to keep `target/` small; don't share `CARGO_TARGET_DIR` across concurrent builds.
+
+## Review findings (from rev-a)
+- Compare `dump_format.rs` against the last release tag, not just the changed struct layout.
+```
+
+That way later workers and reviewers inherit discoveries immediately instead of hitting the same build traps or repeating the same review comments.
+
+### 5. Use remote machines naturally
 Once another machine is added with `hc machine add`, your local coordinator can run commands there (`hc exec --on <machine>`), inspect open remote terminals (`hc read <machine>/<addr>`), or launch full remote workers (`hc run --on <machine> --bg ...`) when the remote box has repos, GPUs, or credentials you don't have locally.
 
-### 5. Mark servers and dashboards as services
+### 6. Mark servers and dashboards as services
 When you ask an agent to run a dev server, preview server, or dashboard in the background, having it use `--label role=service --outlive-parent --no-notify` keeps the server running across turns without triggering false "waiting on worker" badges or unnecessary cache warming. Remember to stop it with `hc kill <name> && hc rm <name>` when you're done.
 
 ---
