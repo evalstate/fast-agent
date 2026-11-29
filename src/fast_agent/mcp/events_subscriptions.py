@@ -218,6 +218,34 @@ class EventInboxItem:
     detail: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class EventServerSnapshot:
+    """Per-server summary of SEP-3415 event subscriptions and inbox state."""
+
+    active_push_count: int = 0
+    open_push_streams: int = 0
+    active_poll_count: int = 0
+    completed_count: int = 0
+    terminated_count: int = 0
+    delivered_count: int = 0
+    queued_count: int = 0
+    last_error: str | None = None
+
+    @property
+    def active_count(self) -> int:
+        return self.active_push_count + self.active_poll_count
+
+    @property
+    def reconnecting_push_count(self) -> int:
+        return max(0, self.active_push_count - self.open_push_streams)
+
+    @property
+    def has_subscriptions(self) -> bool:
+        return bool(
+            self.active_count or self.completed_count or self.terminated_count or self.queued_count
+        )
+
+
 def format_event_messages(items: list[EventInboxItem]) -> str:
     """Render inbox items as one user message for the model."""
     blocks: list[str] = [EVENT_MESSAGE_PREAMBLE]
@@ -541,7 +569,8 @@ class EventSubscriptionManager:
         cursor and queues any missed events or truncation gap notices.
         ``max_age_ms`` applies to a resumed poll or initial resumed stream.
         Subscribing again with the same arguments updates the flags and keeps
-        the mode, unless a ``model`` call targets a user/declared subscription.
+        the mode unless a different ``delivery`` mode is explicitly requested,
+        or a ``model`` call targets a user/declared subscription.
 
         Raises ``ValueError`` when the server does not offer the event type in
         that mode, when arguments/limits are invalid, or when a model call
@@ -567,12 +596,16 @@ class EventSubscriptionManager:
 
         async with self._subscribe_lock:
             existing = self._running.get(key)
+            switching_mode = False
+            request_cursor = cursor
             if existing is not None:
                 if origin == "model" and existing.subscription.origin != "model":
                     raise ValueError(
                         f"Cannot modify {existing.subscription.origin}-owned subscription '{key}'"
                     )
-                if cursor is None:
+                if cursor is None and (
+                    delivery is None or delivery == existing.subscription.delivery
+                ):
                     existing.subscription.wake = wake
                     existing.subscription.once = once
                     existing.subscription.min_poll_ms = min_poll_ms
@@ -580,6 +613,9 @@ class EventSubscriptionManager:
                         existing.subscription.origin = origin
                     self._refresh_wake_latch()
                     return existing.subscription
+                if cursor is None:
+                    switching_mode = True
+                    request_cursor = existing.subscription.cursor
 
             if origin == "model" and existing is None:
                 active_model = sum(
@@ -606,39 +642,97 @@ class EventSubscriptionManager:
                     f"Event '{name}' on server '{server_name}' does not support {delivery} "
                     f"delivery (offers {offered})"
                 )
-            subscription.delivery = delivery
 
-            state = _Running(subscription)
             if delivery == "push":
-                state.stream = await self._requests.open_event_stream(
+                opened_stream = await self._requests.open_event_stream(
                     server_name,
                     name,
                     subscription.arguments,
-                    cursor=cursor,
+                    cursor=request_cursor,
                     max_age_ms=max_age_ms if cursor is not None else None,
                 )
-                await self._replace(key, existing)
+                if (
+                    switching_mode
+                    and existing is not None
+                    and self._running.get(key) is not existing
+                ):
+                    if once and existing.subscription.status == "completed":
+                        await opened_stream.aclose()
+                        self._refresh_wake_latch()
+                        return existing.subscription
+                    existing = None
+                    switching_mode = False
+                state = await self._prepare_subscription_state(
+                    key,
+                    existing,
+                    subscription,
+                    delivery=delivery,
+                    switching_mode=switching_mode,
+                )
+                state.stream = opened_stream
                 self._running[key] = state
                 self._start(state, 0)
+                if state.task is not None:
+                    await asyncio.sleep(0)
                 self._refresh_wake_latch()
-                return subscription
+                return state.subscription
 
             result = await self._requests.poll_events(
                 server_name,
                 name,
                 subscription.arguments,
-                cursor=cursor,
+                cursor=request_cursor,
                 max_age_ms=max_age_ms if cursor is not None else None,
             )
-            await self._replace(key, existing)
+            if switching_mode and existing is not None and self._running.get(key) is not existing:
+                if once and existing.subscription.status == "completed":
+                    self._refresh_wake_latch()
+                    return existing.subscription
+                existing = None
+                switching_mode = False
+            state = await self._prepare_subscription_state(
+                key,
+                existing,
+                subscription,
+                delivery=delivery,
+                switching_mode=switching_mode,
+            )
             self._running[key] = state
             delivered_now = self._accept(state, result)
-            if subscription.once and delivered_now > 0:
+            if state.subscription.once and delivered_now > 0:
                 self._complete_once(state)
             else:
-                self._start(state, self._next_delay_ms(subscription, result))
+                self._start(state, self._next_delay_ms(state.subscription, result))
             self._refresh_wake_latch()
-            return subscription
+            return state.subscription
+
+    async def _prepare_subscription_state(
+        self,
+        key: str,
+        existing: _Running | None,
+        fresh: EventSubscription,
+        *,
+        delivery: SubscriptionDelivery,
+        switching_mode: bool,
+    ) -> _Running:
+        """Transition an in-place delivery mode switch or replace an existing subscription."""
+        if switching_mode and existing is not None:
+            await self._cancel(existing)
+            self._terminated.pop(key, None)
+            sub = existing.subscription
+            sub.wake = fresh.wake
+            sub.once = fresh.once
+            sub.min_poll_ms = fresh.min_poll_ms
+            sub.delivery = delivery
+            sub.last_error = None
+            if delivery == "push":
+                sub.poll_interval_ms = None
+            if sub.origin == "model" and fresh.origin != "model":
+                sub.origin = fresh.origin
+            return existing
+        fresh.delivery = delivery
+        await self._replace(key, existing)
+        return _Running(fresh)
 
     async def _replace(self, key: str, existing: _Running | None) -> None:
         """Drop what a new subscription for ``key`` replaces, once its request has succeeded."""
@@ -708,6 +802,57 @@ class EventSubscriptionManager:
     def can_push(self, server_name: str) -> bool:
         """Whether ``server_name`` has a persistent connection that can hold a push stream."""
         return self._requests.can_hold_event_stream(self.canonical_server_name(server_name))
+
+    def server_snapshot(self, server_name: str) -> EventServerSnapshot:
+        """Return a summary of SEP-3415 subscription and inbox state for ``server_name``."""
+        canonical = self.canonical_server_name(server_name)
+        active_push_count = 0
+        open_push_streams = 0
+        active_poll_count = 0
+        completed_count = 0
+        terminated_count = 0
+        delivered_count = 0
+        active_error: str | None = None
+        terminated_error: str | None = None
+
+        for state in self._running.values():
+            sub = state.subscription
+            if sub.server_name != canonical:
+                continue
+            delivered_count += sub.delivered
+            if sub.delivery == "push":
+                active_push_count += 1
+                if state.stream is not None:
+                    open_push_streams += 1
+            else:
+                active_poll_count += 1
+            if active_error is None and sub.last_error:
+                active_error = sub.last_error
+
+        for sub in self._terminated.values():
+            if sub.server_name != canonical:
+                continue
+            delivered_count += sub.delivered
+            if sub.status == "completed":
+                completed_count += 1
+            else:
+                terminated_count += 1
+            if terminated_error is None and sub.last_error:
+                terminated_error = sub.last_error
+
+        queued_count = sum(
+            1 for item in (*self._overflow.values(), *self._inbox) if item.server_name == canonical
+        )
+        return EventServerSnapshot(
+            active_push_count=active_push_count,
+            open_push_streams=open_push_streams,
+            active_poll_count=active_poll_count,
+            completed_count=completed_count,
+            terminated_count=terminated_count,
+            delivered_count=delivered_count,
+            queued_count=queued_count,
+            last_error=active_error or terminated_error,
+        )
 
     def poll_now(self, key: str) -> bool:
         """Poll a subscription at once, from the cursor it already holds.

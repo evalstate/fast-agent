@@ -67,7 +67,7 @@ than rewriting scrollback. In the live progress panel, concurrent MCP calls
 from the same sandbox cell share one row.
 
 In compact PTC output, the built-in `events()` tool leads with the outcome
-(for example, `Subscribed to playground/system.heartbeat`) instead of separate
+(for example, `Subscribed to playground/system.pulse`) instead of separate
 `in:` and `out:` rows. Discovery and status show up to three entries in a tree,
 followed by a count of any remaining entries. If a call is slow, the initial
 activity line and its completion share the same call ID. Full detail and sandbox

@@ -151,6 +151,7 @@ class EventStreamTerminated(BaseModel):
 MAX_STREAM_HISTORY = 500
 MAX_POLL_LOG = 200
 MAX_RECENT_EVENTS = 100
+ROOM_ACTIVITY_LIMIT = 10
 DEFAULT_HEARTBEAT_MS = 5_000
 MAX_HEARTBEAT_MS = 30_000
 ROOM_TTL_SECONDS = 4 * 3600
@@ -229,6 +230,7 @@ class StoredEvent:
 class PlaygroundState:
     room_id: str = PUBLIC_ROOM_ID
     push_enabled: bool = True
+    poll_enabled: bool = True
     poll_interval_ms: int = field(
         default_factory=lambda: max(250, int(os.environ.get("POLL_INTERVAL_MS", "2000")))
     )
@@ -246,9 +248,14 @@ class PlaygroundState:
     delivery_log: list[dict[str, Any]] = field(default_factory=list)
     recent_events: list[dict[str, Any]] = field(default_factory=list)
     last_polled: dict[tuple[str, str], float] = field(default_factory=dict)
+    active_pollers: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
     open_streams: dict[int, dict[str, Any]] = field(default_factory=dict)
     push_stream_count: int = 0
     push_delivered_count: int = 0
+    poll_count: int = 0
+    poll_delivered_count: int = 0
+    emitted_count: int = 0
+    delivery_seq: int = 0
     event_seq: int = 0
     last_touched: float = field(default_factory=time.monotonic)
     subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
@@ -284,9 +291,12 @@ class PlaygroundState:
                 info["pending_gap"] = True
         self.notify({"kind": "fault", "channel": "control", "reason": "gap_armed", "name": key[0]})
 
-    def active_streams(self) -> list[str]:
+    def _poll_active_cutoff(self) -> float:
         window = max((self.poll_interval_ms * 4) / 1000.0, 20.0)
-        cutoff = time.monotonic() - window
+        return time.monotonic() - window
+
+    def active_streams(self) -> list[str]:
+        cutoff = self._poll_active_cutoff()
         active: list[str] = []
         seen: set[str] = set()
         for info in self.open_streams.values():
@@ -302,10 +312,37 @@ class PlaygroundState:
                     active.append(key_str)
         return active
 
+    def active_polls(self) -> list[dict[str, Any]]:
+        cutoff = self._poll_active_cutoff()
+        now_mono = time.monotonic()
+        stale_keys = [
+            poller_key
+            for poller_key, info in self.active_pollers.items()
+            if float(info.get("last_polled_mono", 0.0)) < cutoff
+        ]
+        for poller_key in stale_keys:
+            self.active_pollers.pop(poller_key, None)
+
+        ordered = sorted(
+            self.active_pollers.values(),
+            key=lambda item: float(item.get("last_polled_mono", 0.0)),
+            reverse=True,
+        )
+        return [
+            {
+                **{k: v for k, v in info.items() if k != "last_polled_mono"},
+                "idle_seconds": round(
+                    max(0.0, now_mono - float(info.get("last_polled_mono", 0.0))), 1
+                ),
+            }
+            for info in ordered
+        ]
+
     def emit(self, event_name: str, filter_key: str, data: dict[str, Any]) -> StoredEvent:
         self.touch()
         key = (event_name, filter_key)
         self.event_seq += 1
+        self.emitted_count += 1
         stream_seq = self.stream_totals.get(key, 0) + 1
         self.stream_totals[key] = stream_seq
         record = StoredEvent(
@@ -324,10 +361,43 @@ class PlaygroundState:
         self.recent_events.append(record.to_dict())
         if len(self.recent_events) > MAX_RECENT_EVENTS:
             del self.recent_events[:-MAX_RECENT_EVENTS]
-        self.notify({"kind": "emit", "name": event_name, "filter_key": filter_key})
+        self.notify(
+            {
+                "kind": "emit",
+                "event_id": record.event_id,
+                "name": event_name,
+                "filter_key": filter_key,
+            }
+        )
         return record
 
     def record_delivery(self, entry: dict[str, Any]) -> None:
+        self.delivery_seq += 1
+        is_idle_poll = (
+            entry.get("mode") == "poll"
+            and entry.get("returned", 0) == 0
+            and not entry.get("truncated")
+            and not entry.get("has_more")
+            and not entry.get("error")
+        )
+        if is_idle_poll and self.delivery_log:
+            last = self.delivery_log[-1]
+            if (
+                last.get("mode") == "poll"
+                and last.get("returned", 0) == 0
+                and not last.get("truncated")
+                and not last.get("has_more")
+                and not last.get("error")
+                and last.get("client") == entry.get("client")
+                and last.get("name") == entry.get("name")
+                and last.get("arguments") == entry.get("arguments")
+                and last.get("cursor_out") == entry.get("cursor_out")
+            ):
+                last["at"] = entry.get("at")
+                last["cursor_in"] = entry.get("cursor_in")
+                last["polls"] = int(last.get("polls", 1)) + 1
+                return
+
         self.delivery_log.append(entry)
         if len(self.delivery_log) > MAX_POLL_LOG:
             del self.delivery_log[:-MAX_POLL_LOG]
@@ -341,7 +411,12 @@ class PlaygroundState:
         self.forbidden_keys.clear()
         self.poll_log.clear()
         self.delivery_log.clear()
+        self.active_pollers.clear()
         self.push_delivered_count = 0
+        self.poll_count = 0
+        self.poll_delivered_count = 0
+        self.emitted_count = 0
+        self.delivery_seq = 0
         self.recent_events.clear()
         self.last_polled.clear()
         self.notify({"kind": "state"})
@@ -425,8 +500,8 @@ def _resolve_stream_key(
         if not isinstance(job_id, str) or not job_id.strip():
             raise MCPError(INVALID_PARAMS, "job_id is required")
         return ("job.status_changed", job_id.strip())
-    if name == "system.heartbeat":
-        return ("system.heartbeat", "*")
+    if name == "system.pulse":
+        return ("system.pulse", "*")
     if name == "webhook.only_alert":
         raise MCPError(
             EVENTS_UNSUPPORTED,
@@ -444,21 +519,16 @@ def _resolve_stream_key(
 def _extract_client_identity(ctx: ServerRequestContext[Any, Any]) -> dict[str, str | None]:
     client_params = ctx.session.client_params
     client_info = client_params.client_info if client_params is not None else None
-    client_name = client_info.name if client_info is not None else None
-    client_version = client_info.version if client_info is not None else None
+    client_name = client_info.name.strip() if client_info and client_info.name else None
+    client_version = client_info.version.strip() if client_info and client_info.version else None
 
     http_req = ctx.request if isinstance(ctx.request, Request) else None
-    raw_label = http_req.query_params.get("client") if http_req is not None else None
-    label = raw_label.strip()[:48] if raw_label and raw_label.strip() else None
     user_agent = http_req.headers.get("user-agent") if http_req is not None else None
 
-    name_ver = f"{client_name} {client_version or ''}".strip() if client_name else ""
-    if label and name_ver:
-        client_display = f"{label} ({name_ver})"
-    elif label:
-        client_display = label
-    elif name_ver:
-        client_display = name_ver
+    if client_name:
+        client_display = (
+            f"{client_name} {client_version}".strip() if client_version else client_name
+        )
     elif user_agent:
         client_display = user_agent.split()[0][:40]
     else:
@@ -468,7 +538,6 @@ def _extract_client_identity(ctx: ServerRequestContext[Any, Any]) -> dict[str, s
         "client": client_display,
         "client_name": client_name,
         "client_version": client_version,
-        "client_label": label,
     }
 
 
@@ -478,7 +547,11 @@ async def list_events(
     del ctx, params
     state = get_state()
     state.touch()
-    modes = ["poll", "push"] if state.push_enabled else ["poll"]
+    modes: list[str] = []
+    if state.poll_enabled:
+        modes.append("poll")
+    if state.push_enabled:
+        modes.append("push")
     return ListEventsResult(
         events=[
             EventDescriptor(
@@ -504,8 +577,8 @@ async def list_events(
                 },
             ),
             EventDescriptor(
-                name="system.heartbeat",
-                description="Server heartbeat with no required arguments.",
+                name="system.pulse",
+                description="Server pulse event with no required arguments.",
                 delivery=modes,
                 input_schema={"type": "object", "properties": {}},
                 payload_schema={
@@ -529,18 +602,80 @@ async def list_events(
 async def poll_events(
     ctx: ServerRequestContext[Any, Any], params: PollEventsRequestParams
 ) -> PollEventsResult:
-    del ctx
     state = get_state()
     state.touch()
     key = _resolve_stream_key(params.name, params.arguments, "poll")
+    identity = _extract_client_identity(ctx)
+    client_display = identity["client"] or "mcp-client"
+
+    if not state.poll_enabled:
+        poller_key = (client_display, params.name, key[1])
+        state.active_pollers.pop(poller_key, None)
+        state.record_delivery(
+            {
+                "mode": "poll",
+                "at": datetime.now(UTC).isoformat(),
+                "name": params.name,
+                "arguments": dict(params.arguments),
+                "client": client_display,
+                "client_name": identity["client_name"],
+                "client_version": identity["client_version"],
+                "cursor_in": params.cursor,
+                "cursor_out": params.cursor,
+                "returned": 0,
+                "truncated": False,
+                "has_more": False,
+                "error": "-32026 Poll delivery disabled",
+            }
+        )
+        state.notify_browser(
+            {
+                "kind": "fault",
+                "channel": "poll",
+                "reason": "poll_disabled",
+                "name": params.name,
+                "client": client_display,
+            }
+        )
+        raise MCPError(
+            EVENTS_UNSUPPORTED,
+            "Poll delivery is disabled in this room",
+            {"feature": "deliveryMode", "value": "poll"},
+        )
 
     if key in state.forbidden_keys:
+        poller_key = (client_display, params.name, key[1])
+        state.active_pollers.pop(poller_key, None)
+        state.record_delivery(
+            {
+                "mode": "poll",
+                "at": datetime.now(UTC).isoformat(),
+                "name": params.name,
+                "arguments": dict(params.arguments),
+                "client": client_display,
+                "client_name": identity["client_name"],
+                "client_version": identity["client_version"],
+                "cursor_in": params.cursor,
+                "cursor_out": params.cursor,
+                "returned": 0,
+                "truncated": False,
+                "has_more": False,
+                "error": "-32024 Forbidden (subscription revoked)",
+            }
+        )
         state.notify_browser(
-            {"kind": "fault", "channel": "poll", "reason": "forbidden", "name": params.name}
+            {
+                "kind": "fault",
+                "channel": "poll",
+                "reason": "forbidden",
+                "name": params.name,
+                "client": client_display,
+            }
         )
         raise MCPError(EVENTS_FORBIDDEN, "Subscription revoked by server")
 
-    state.last_polled[key] = time.monotonic()
+    now_mono = time.monotonic()
+    state.last_polled[key] = now_mono
 
     history = state.streams.get(key, [])
     total = state.stream_totals.get(key, 0)
@@ -591,13 +726,45 @@ async def poll_events(
     )
 
     now_iso = datetime.now(UTC).isoformat()
+    returned_count = len(result.events)
+    state.poll_count += 1
+    state.poll_delivered_count += returned_count
+
+    poller_key = (client_display, params.name, key[1])
+    poller_info = state.active_pollers.get(poller_key)
+    if poller_info is None:
+        poller_info = {
+            "client": client_display,
+            "client_name": identity["client_name"],
+            "client_version": identity["client_version"],
+            "key": f"{key[0]}:{key[1]}",
+            "name": params.name,
+            "filter_key": key[1],
+            "arguments": dict(params.arguments),
+            "cursor": result.cursor,
+            "polls": 1,
+            "delivered": returned_count,
+            "last_polled_at": now_iso,
+            "last_polled_mono": now_mono,
+        }
+        state.active_pollers[poller_key] = poller_info
+    else:
+        poller_info["cursor"] = result.cursor
+        poller_info["polls"] = int(poller_info.get("polls", 0)) + 1
+        poller_info["delivered"] = int(poller_info.get("delivered", 0)) + returned_count
+        poller_info["last_polled_at"] = now_iso
+        poller_info["last_polled_mono"] = now_mono
+
     poll_entry = {
         "at": now_iso,
         "name": params.name,
         "arguments": dict(params.arguments),
+        "client": client_display,
+        "client_name": identity["client_name"],
+        "client_version": identity["client_version"],
         "cursor_in": params.cursor,
         "cursor_out": result.cursor,
-        "returned": len(result.events),
+        "returned": returned_count,
         "truncated": truncated,
         "has_more": has_more,
     }
@@ -610,10 +777,12 @@ async def poll_events(
         {
             "kind": "fault" if truncated else "poll",
             "channel": "poll",
+            "client": client_display,
             "name": params.name,
             "filter_key": key[1],
-            "returned": len(result.events),
+            "returned": returned_count,
             "truncated": truncated,
+            "cursor": result.cursor,
         }
     )
 
@@ -638,9 +807,32 @@ async def stream_events(
     state = get_state()
     state.touch()
     key = _resolve_stream_key(params.name, params.arguments, "push")
+    identity = _extract_client_identity(ctx)
+    client_display = identity["client"] or "mcp-client"
     if not state.push_enabled:
+        state.record_delivery(
+            {
+                "mode": "stream",
+                "at": datetime.now(UTC).isoformat(),
+                "name": params.name,
+                "arguments": dict(params.arguments),
+                "client": client_display,
+                "cursor_in": params.cursor,
+                "cursor_out": params.cursor,
+                "returned": 0,
+                "truncated": False,
+                "has_more": False,
+                "error": "-32026 Push delivery disabled",
+            }
+        )
         state.notify_browser(
-            {"kind": "fault", "channel": "push", "reason": "push_disabled", "name": params.name}
+            {
+                "kind": "fault",
+                "channel": "push",
+                "reason": "push_disabled",
+                "name": params.name,
+                "client": client_display,
+            }
         )
         raise MCPError(
             EVENTS_UNSUPPORTED,
@@ -648,8 +840,29 @@ async def stream_events(
             {"feature": "deliveryMode", "value": "push"},
         )
     if key in state.forbidden_keys:
+        state.record_delivery(
+            {
+                "mode": "stream",
+                "at": datetime.now(UTC).isoformat(),
+                "name": params.name,
+                "arguments": dict(params.arguments),
+                "client": client_display,
+                "cursor_in": params.cursor,
+                "cursor_out": params.cursor,
+                "returned": 0,
+                "truncated": False,
+                "has_more": False,
+                "error": "-32024 Forbidden (subscription revoked)",
+            }
+        )
         state.notify_browser(
-            {"kind": "fault", "channel": "push", "reason": "forbidden", "name": params.name}
+            {
+                "kind": "fault",
+                "channel": "push",
+                "reason": "forbidden",
+                "name": params.name,
+                "client": client_display,
+            }
         )
         raise MCPError(EVENTS_FORBIDDEN, "Subscription revoked by server")
 
@@ -693,8 +906,6 @@ async def stream_events(
             position = recent[0].stream_seq - 1 if recent else events[-1].stream_seq
         events = recent
 
-    identity = _extract_client_identity(ctx)
-    client_display = identity["client"] or "mcp-client"
     opened_at = datetime.now(UTC).isoformat()
 
     state.push_stream_count += 1
@@ -704,7 +915,6 @@ async def stream_events(
         "client": client_display,
         "client_name": identity["client_name"],
         "client_version": identity["client_version"],
-        "client_label": identity["client_label"],
         "key": f"{key[0]}:{key[1]}",
         "name": params.name,
         "arguments": dict(params.arguments),
@@ -731,7 +941,17 @@ async def stream_events(
             "note": "opened events/stream",
         }
     )
-    state.notify_browser({"kind": "state"})
+    state.notify_browser(
+        {
+            "kind": "stream_open",
+            "channel": "push",
+            "stream": stream_id,
+            "client": client_display,
+            "name": params.name,
+            "filter_key": key[1],
+            "cursor": str(position),
+        }
+    )
     close_note = "closed events/stream"
     try:
         await send(
@@ -777,6 +997,7 @@ async def stream_events(
                         "filter_key": key[1],
                         "returned": delivered_now,
                         "truncated": truncated,
+                        "cursor": str(position),
                     }
                 )
 
@@ -791,6 +1012,7 @@ async def stream_events(
                     {
                         "kind": "heartbeat",
                         "stream": stream_id,
+                        "client": client_display,
                         "name": params.name,
                         "cursor": str(position),
                     }
@@ -1060,6 +1282,15 @@ async def http_config(request: Request) -> JSONResponse:
                 if info["close_reason"] is None:
                     info["close_reason"] = "closed events/stream (push disabled)"
         updated = True
+    if "poll_enabled" in body:
+        raw_poll_enabled = body["poll_enabled"]
+        if not isinstance(raw_poll_enabled, bool):
+            return JSONResponse({"error": "poll_enabled must be a boolean"}, status_code=400)
+        state.poll_enabled = raw_poll_enabled
+        if not raw_poll_enabled:
+            state.active_pollers.clear()
+            state.last_polled.clear()
+        updated = True
     if updated:
         state.touch()
         state.notify({"kind": "state"})
@@ -1068,6 +1299,7 @@ async def http_config(request: Request) -> JSONResponse:
             "poll_interval_ms": state.poll_interval_ms,
             "heartbeat_ms": state.heartbeat_ms,
             "push_enabled": state.push_enabled,
+            "poll_enabled": state.poll_enabled,
         }
     )
 
@@ -1126,23 +1358,28 @@ async def http_stats(request: Request) -> JSONResponse:
     return JSONResponse(
         {
             "room_id": state.room_id,
+            "activity_limit": ROOM_ACTIVITY_LIMIT,
             "push_enabled": state.push_enabled,
+            "poll_enabled": state.poll_enabled,
             "poll_interval_ms": state.poll_interval_ms,
             "heartbeat_ms": state.heartbeat_ms,
             "push_delivered_count": state.push_delivered_count,
+            "poll_delivered_count": state.poll_delivered_count,
+            "delivery_count": state.delivery_seq,
             "streams": {f"{k[0]}:{k[1]}": len(v) for k, v in state.streams.items()},
             "active_streams": state.active_streams(),
+            "active_polls": state.active_polls(),
             "pending_gaps": [f"{k[0]}:{k[1]}" for k in sorted(state.pending_gaps)],
             "forbidden": [f"{k[0]}:{k[1]}" for k in sorted(state.forbidden_keys)],
             "open_streams": [
                 {k: v for k, v in info.items() if k not in ("pending_gap", "close_reason")}
                 for info in state.open_streams.values()
             ],
-            "event_count": state.event_seq,
-            "poll_count": len(state.poll_log),
-            "recent_events": state.recent_events[-15:],
-            "recent_polls": state.poll_log[-15:],
-            "recent_deliveries": state.delivery_log[-20:],
+            "event_count": state.emitted_count,
+            "poll_count": state.poll_count,
+            "recent_events": state.recent_events[-ROOM_ACTIVITY_LIMIT:],
+            "recent_polls": state.poll_log[-ROOM_ACTIVITY_LIMIT:],
+            "recent_deliveries": state.delivery_log[-ROOM_ACTIVITY_LIMIT:],
         }
     )
 
@@ -1318,9 +1555,9 @@ DASHBOARD_HTML = """<!doctype html>
     /* Opening workspace band */
     .opening {
       display: grid;
-      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
-      gap: 1.5rem;
-      align-items: stretch;
+      grid-template-columns: minmax(0, 0.84fr) minmax(0, 1.16fr);
+      gap: 1.35rem;
+      align-items: center;
     }
 
     .opening > * {
@@ -1334,8 +1571,8 @@ DASHBOARD_HTML = """<!doctype html>
     }
 
     h1 {
-      margin: 0 0 0.5rem;
-      font-size: clamp(1.75rem, 3vw, 2.35rem);
+      margin: 0 0 0.4rem;
+      font-size: clamp(1.7rem, 2.8vw, 2.25rem);
       font-weight: 600;
       line-height: 1.08;
       letter-spacing: -0.03em;
@@ -1343,7 +1580,7 @@ DASHBOARD_HTML = """<!doctype html>
     }
 
     .opening-lead {
-      margin: 0 0 1.1rem;
+      margin: 0;
       max-width: 54ch;
       color: var(--muted);
       font-size: var(--text-body);
@@ -1356,7 +1593,20 @@ DASHBOARD_HTML = """<!doctype html>
       padding: 0.85rem 1rem;
       display: flex;
       flex-direction: column;
-      gap: 0.65rem;
+      gap: 0.6rem;
+    }
+
+    .connect-tip {
+      margin: 0;
+      font-size: 0.78rem;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+
+    .connect-tip code {
+      font-family: var(--font-mono);
+      color: var(--ink);
+      font-weight: 500;
     }
 
     .connect-head {
@@ -1418,12 +1668,12 @@ DASHBOARD_HTML = """<!doctype html>
     .command-code {
       flex: 1;
       min-width: 0;
-      padding: 0.54rem 0.72rem;
+      padding: 0.52rem 0.7rem;
       background: var(--surface-subtle);
       border: 1px solid var(--border);
       border-radius: var(--radius-sm);
       font-family: var(--font-mono);
-      font-size: var(--text-sm);
+      font-size: 0.775rem;
       color: var(--ink);
       overflow-x: auto;
       white-space: nowrap;
@@ -1528,36 +1778,65 @@ DASHBOARD_HTML = """<!doctype html>
       font-weight: 500;
     }
 
-    /* Compact live hardware-styled oscilloscope monitor */
+    /* Hero hardware-styled 3-channel oscilloscope & delivery deck */
     .scope-unit {
       background: var(--surface);
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-strong);
       border-radius: var(--radius);
-      padding: 0.85rem;
+      padding: 1.05rem 1.15rem;
       display: flex;
       flex-direction: column;
-      justify-content: space-between;
-      gap: 0.75rem;
+      gap: 0.85rem;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
     }
 
     .scope-screen {
-      background: var(--scope-bg);
+      background: radial-gradient(circle at 50% 15%, #121a2b 0%, var(--scope-bg) 72%);
       border: 1px solid var(--scope-border);
       border-radius: var(--radius-sm);
-      padding: 0.55rem 0.65rem 0.45rem;
+      padding: 0.7rem 0.9rem 0.6rem;
       display: flex;
       flex-direction: column;
-      gap: 0.35rem;
+      gap: 0.45rem;
+      box-shadow: inset 0 1px 14px rgba(0, 0, 0, 0.45);
     }
 
     .scope-screen-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 0.5rem;
+      gap: 0.75rem;
+      flex-wrap: wrap;
       font-family: var(--font-mono);
       font-size: var(--text-sm);
       color: var(--scope-muted);
+    }
+
+    .scope-title-group {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .scope-title-label {
+      color: var(--scope-ink);
+      font-weight: 500;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      font-size: 0.75rem;
+      white-space: nowrap;
+    }
+
+    .scope-ticker {
+      color: var(--scope-muted);
+      font-size: 0.76rem;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      padding-left: 0.75rem;
+      border-left: 1px solid #233049;
     }
 
     .scope-leds {
@@ -1600,6 +1879,15 @@ DASHBOARD_HTML = """<!doctype html>
       box-shadow: 0 0 6px rgba(56, 189, 248, 0.65);
     }
 
+    .led-item.poller-on {
+      color: #a7f3d0;
+    }
+
+    .led-item.poller-on .led-dot {
+      background: var(--scope-poll);
+      box-shadow: 0 0 6px rgba(52, 211, 153, 0.65);
+    }
+
     .led-item.lit-push {
       color: var(--scope-ink);
     }
@@ -1639,8 +1927,12 @@ DASHBOARD_HTML = """<!doctype html>
 
     .scope-unit.push-disabled #trace-push {
       stroke: #475569;
-      stroke-dasharray: 3 3;
+      stroke-dasharray: 4 4;
       opacity: 0.55;
+    }
+
+    .scope-unit.push-disabled #glow-push {
+      opacity: 0;
     }
 
     .scope-unit.push-disabled #label-push {
@@ -1648,17 +1940,54 @@ DASHBOARD_HTML = """<!doctype html>
       opacity: 0.65;
     }
 
+    .scope-unit.poll-disabled #led-poll {
+      color: #5b687e;
+      opacity: 0.7;
+    }
+
+    .scope-unit.poll-disabled #led-poll .led-dot {
+      background: #334155;
+      box-shadow: none;
+    }
+
+    .scope-unit.poll-disabled #trace-poll {
+      stroke: #475569;
+      stroke-dasharray: 4 4;
+      opacity: 0.55;
+    }
+
+    .scope-unit.poll-disabled #glow-poll {
+      opacity: 0;
+    }
+
+    .scope-unit.poll-disabled #label-poll {
+      fill: #475569;
+      opacity: 0.65;
+    }
+
     .scope-canvas {
       width: 100%;
-      height: 118px;
+      height: 184px;
       display: block;
     }
 
+    .scope-readout-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.65rem 1.5rem;
+    }
+
     .scope-readout {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 0.5rem;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.65rem 2rem;
       font-variant-numeric: tabular-nums;
+    }
+
+    .scope-readout > div {
+      white-space: nowrap;
     }
 
     .readout-value.is-muted {
@@ -1690,11 +2019,35 @@ DASHBOARD_HTML = """<!doctype html>
       font-family: var(--font-mono);
       font-size: var(--text-sm);
       color: var(--muted);
-      padding-top: 0.55rem;
-      border-top: 1px solid var(--border);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+      max-width: 100%;
+    }
+
+    .scope-subscribers {
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+      padding-top: 0.75rem;
+      border-top: 1px solid var(--border);
+    }
+
+    .scope-subscribers-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+    }
+
+    .scope-subscribers-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--ink);
     }
 
     /* Sections */
@@ -2029,24 +2382,64 @@ DASHBOARD_HTML = """<!doctype html>
       color: var(--ink);
     }
 
-    /* Push delivery toggle & controls */
-    .push-bar {
+    /* Server delivery controls (Push & Poll lanes) */
+    .server-controls {
       display: flex;
-      flex-wrap: wrap;
-      align-items: flex-end;
-      justify-content: space-between;
-      gap: 0.75rem 1rem;
-      padding: 0.75rem 0.9rem;
+      flex-direction: column;
+      gap: 0.7rem;
+      padding: 0.8rem 0.95rem;
       border-radius: var(--radius-sm);
       background: var(--surface-subtle);
       border: 1px solid var(--border);
     }
 
-    .push-toggle-group {
+    .server-controls-head {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
+      justify-content: space-between;
+      gap: 0.45rem 1rem;
+    }
+
+    .server-controls-title {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.55rem;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .delivery-lanes {
+      display: grid;
+      grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.95fr);
+      gap: 0.75rem;
+    }
+
+    .delivery-lane {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
       gap: 0.65rem;
+      padding: 0.7rem 0.8rem;
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+
+    .delivery-lane-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .lane-method {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: var(--muted);
     }
 
     .push-switch {
@@ -2094,6 +2487,10 @@ DASHBOARD_HTML = """<!doctype html>
 
     .push-switch[aria-pressed="true"] .push-switch-track {
       background: #0284c7;
+    }
+
+    .push-switch.poll-switch[aria-pressed="true"] .push-switch-track {
+      background: #059669;
     }
 
     .push-switch[aria-pressed="true"] .push-switch-track::after {
@@ -2180,6 +2577,11 @@ DASHBOARD_HTML = """<!doctype html>
       flex: 0 0 auto;
     }
 
+    .live-dot.dot-poll {
+      background: var(--scope-poll);
+      box-shadow: 0 0 6px rgba(52, 211, 153, 0.8);
+    }
+
     .stream-tag {
       font-family: var(--font-mono);
       font-size: 0.75rem;
@@ -2246,10 +2648,20 @@ DASHBOARD_HTML = """<!doctype html>
       border-left: 1px solid var(--border);
     }
 
+    .col-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+
     .log-list {
       margin-top: 0.6rem;
       display: flex;
       flex-direction: column;
+      max-height: 440px;
+      overflow-y: auto;
     }
 
     .log-item {
@@ -2337,6 +2749,7 @@ DASHBOARD_HTML = """<!doctype html>
         grid-template-columns: 1fr;
         gap: 1.1rem;
       }
+      .delivery-lanes,
       .deck-grid,
       .inspector-grid,
       .fault-notes,
@@ -2419,92 +2832,170 @@ DASHBOARD_HTML = """<!doctype html>
         <p class="opening-lead">
           Trigger server events in your isolated room and watch fast-agent wake from idle, catch up after gaps, and handle revoked streams.
         </p>
-
-        <div class="connect-panel">
-          <div class="connect-head">
-            <div class="segmented" role="tablist" aria-label="Connection command format">
-              <button type="button" role="tab" aria-selected="true" data-cmd="uvx" onclick="setCmdMode('uvx')">uvx</button>
-              <button type="button" role="tab" aria-selected="false" data-cmd="go" onclick="setCmdMode('go')">fast-agent go</button>
-              <button type="button" role="tab" aria-selected="false" data-cmd="connect" onclick="setCmdMode('connect')">/mcp connect</button>
-              <button type="button" role="tab" aria-selected="false" data-cmd="url" onclick="setCmdMode('url')">URL</button>
-            </div>
-            <span class="toast" id="toast" role="status" aria-live="polite"></span>
-          </div>
-          <div class="command-row">
-            <code class="command-code" id="cmd-output"></code>
-            <button type="button" class="btn-primary" onclick="copyCurrentCommand()">Copy</button>
-          </div>
-        </div>
       </div>
 
-      <aside class="scope-unit" id="scope-unit" aria-label="Live signal monitor">
-        <div class="scope-screen">
-          <div class="scope-screen-head">
-            <span>Signal monitor</span>
-            <div class="scope-leds">
-              <span class="led-item" id="led-emit"><span class="led-dot"></span>Emit</span>
-              <span class="led-item" id="led-push"><span class="led-dot"></span><span id="led-push-label">Push</span></span>
-              <span class="led-item" id="led-poll"><span class="led-dot"></span>Poll</span>
-            </div>
+      <div class="connect-panel">
+        <div class="connect-head">
+          <div class="segmented" role="tablist" aria-label="Connection command format">
+            <button type="button" role="tab" aria-selected="true" data-cmd="uvx" onclick="setCmdMode('uvx')">uvx</button>
+            <button type="button" role="tab" aria-selected="false" data-cmd="go" onclick="setCmdMode('go')">fast-agent go</button>
+            <button type="button" role="tab" aria-selected="false" data-cmd="connect" onclick="setCmdMode('connect')">/mcp connect</button>
+            <button type="button" role="tab" aria-selected="false" data-cmd="url" onclick="setCmdMode('url')">URL</button>
           </div>
-          <svg class="scope-canvas" id="scope-svg" viewBox="0 0 420 118" role="img" aria-label="Live 3-channel waveform showing emitted events in blue, push deliveries and heartbeats in cyan, and client polls in green">
-            <!-- Subtle reticle grid -->
-            <line x1="38" y1="30" x2="420" y2="30" stroke="#1b263b" stroke-width="1" />
-            <line x1="38" y1="68" x2="420" y2="68" stroke="#1f2d45" stroke-width="1" />
-            <line x1="38" y1="102" x2="420" y2="102" stroke="#1b263b" stroke-width="1" />
-            <line x1="133" y1="0" x2="133" y2="118" stroke="#182235" stroke-width="1" />
-            <line x1="229" y1="0" x2="229" y2="118" stroke="#182235" stroke-width="1" />
-            <line x1="324" y1="0" x2="324" y2="118" stroke="#182235" stroke-width="1" />
-            <!-- Left-edge channel labels -->
-            <text id="label-emit" x="4" y="33" fill="#8c9bb3" font-family="IBM Plex Mono, monospace" font-size="9">EMIT</text>
-            <text id="label-push" x="4" y="71" fill="#8c9bb3" font-family="IBM Plex Mono, monospace" font-size="9">PUSH</text>
-            <text id="label-poll" x="4" y="105" fill="#8c9bb3" font-family="IBM Plex Mono, monospace" font-size="9">POLL</text>
-            <!-- Traces updated live -->
-            <polyline id="trace-emit" fill="none" stroke="#3b82f6" stroke-width="2" stroke-linejoin="round" points="38,30 420,30" />
-            <polyline id="trace-push" fill="none" stroke="#38bdf8" stroke-width="1.9" stroke-linejoin="round" points="38,68 420,68" />
-            <polyline id="trace-poll" fill="none" stroke="#34d399" stroke-width="1.8" stroke-linejoin="round" points="38,102 420,102" />
-          </svg>
+          <span class="toast" id="toast" role="status" aria-live="polite"></span>
         </div>
+        <div class="command-row">
+          <code class="command-code" id="cmd-output"></code>
+          <button type="button" class="btn-primary" onclick="copyCurrentCommand()">Copy</button>
+        </div>
+        <p class="connect-tip">
+          Monitor live HTTP/SSE channel activity in fast-agent with <code>/mcp</code>, and inspect or switch subscriptions with <code>/events</code>.
+        </p>
+      </div>
+    </section>
 
+    <section class="scope-unit" id="scope-unit" aria-label="Live signal monitor and delivery controls">
+      <div class="scope-screen">
+        <div class="scope-screen-head">
+          <div class="scope-title-group">
+            <span class="scope-title-label">Signal Monitor</span>
+            <span class="scope-ticker" id="scope-last-signal">IDLE · awaiting room traffic</span>
+          </div>
+          <div class="scope-leds">
+            <span class="led-item" id="led-emit"><span class="led-dot"></span>Emit</span>
+            <span class="led-item" id="led-push"><span class="led-dot"></span><span id="led-push-label">Push</span></span>
+            <span class="led-item" id="led-poll"><span class="led-dot"></span><span id="led-poll-label">Poll</span></span>
+          </div>
+        </div>
+        <svg class="scope-canvas" id="scope-svg" viewBox="0 0 1020 184" role="img" aria-label="Live 3-channel waveform showing emitted events in blue, push deliveries and heartbeats in cyan, and client polls in green">
+          <!-- Vertical graticule divisions -->
+          <line x1="72" y1="0" x2="72" y2="184" stroke="#1b263b" stroke-width="1" />
+          <line x1="208" y1="0" x2="208" y2="184" stroke="#162033" stroke-width="1" />
+          <line x1="344" y1="0" x2="344" y2="184" stroke="#162033" stroke-width="1" />
+          <line x1="480" y1="0" x2="480" y2="184" stroke="#162033" stroke-width="1" />
+          <line x1="616" y1="0" x2="616" y2="184" stroke="#162033" stroke-width="1" />
+          <line x1="752" y1="0" x2="752" y2="184" stroke="#162033" stroke-width="1" />
+          <line x1="888" y1="0" x2="888" y2="184" stroke="#162033" stroke-width="1" />
+          <!-- Channel baselines & separator rules -->
+          <line x1="72" y1="44" x2="1014" y2="44" stroke="#1d2940" stroke-width="1" />
+          <line x1="0" y1="62" x2="1020" y2="62" stroke="#131c2e" stroke-width="1" stroke-dasharray="2 4" />
+          <line x1="72" y1="104" x2="1014" y2="104" stroke="#1f2d45" stroke-width="1" />
+          <line x1="0" y1="124" x2="1020" y2="124" stroke="#131c2e" stroke-width="1" stroke-dasharray="2 4" />
+          <line x1="72" y1="160" x2="1014" y2="160" stroke="#1d2940" stroke-width="1" />
+          <!-- Left-edge channel labels -->
+          <text id="label-emit" x="6" y="47" fill="#93c5fd" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="500">CH1 EMIT</text>
+          <text id="label-push" x="6" y="107" fill="#7dd3fc" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="500">CH2 PUSH</text>
+          <text id="label-poll" x="6" y="163" fill="#6ee7b7" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="500">CH3 POLL</text>
+          <!-- Phosphor under-glow traces -->
+          <polyline id="glow-emit" fill="none" stroke="#3b82f6" stroke-width="6" stroke-opacity="0.18" stroke-linejoin="round" points="72,44 1014,44" />
+          <polyline id="glow-push" fill="none" stroke="#38bdf8" stroke-width="6" stroke-opacity="0.18" stroke-linejoin="round" points="72,104 1014,104" />
+          <polyline id="glow-poll" fill="none" stroke="#34d399" stroke-width="6" stroke-opacity="0.18" stroke-linejoin="round" points="72,160 1014,160" />
+          <!-- Primary waveform traces -->
+          <polyline id="trace-emit" fill="none" stroke="#3b82f6" stroke-width="2.2" stroke-linejoin="round" points="72,44 1014,44" />
+          <polyline id="trace-push" fill="none" stroke="#38bdf8" stroke-width="2.1" stroke-linejoin="round" points="72,104 1014,104" />
+          <polyline id="trace-poll" fill="none" stroke="#34d399" stroke-width="2.0" stroke-linejoin="round" points="72,160 1014,160" />
+        </svg>
+      </div>
+
+      <div class="scope-readout-row">
         <div class="scope-readout">
           <div>
             <span class="readout-label">Emitted</span>
             <span class="readout-value" id="metric-events">0</span>
           </div>
           <div>
-            <span class="readout-label">Push</span>
+            <span class="readout-label">Push streams</span>
             <span class="readout-value" id="metric-push">0 live</span>
           </div>
           <div>
-            <span class="readout-label">Polls</span>
+            <span class="readout-label">Poll requests</span>
             <span class="readout-value" id="metric-polls">0</span>
           </div>
           <div>
-            <span class="readout-label">nextPollMs</span>
-            <span class="readout-value" id="metric-interval">2000 ms</span>
+            <span class="readout-label">Cadence</span>
+            <span class="readout-value" id="metric-interval">heartbeat 5000ms · poll 2000ms</span>
           </div>
         </div>
+        <div class="scope-status-line" id="scope-status">Waiting for an MCP client to subscribe via push or poll</div>
+      </div>
 
-        <div class="scope-status-line" id="scope-status">Waiting for a client to subscribe or poll this room</div>
-      </aside>
+      <div class="server-controls" aria-label="Server delivery controls">
+        <div class="server-controls-head">
+          <div class="server-controls-title">
+            <span>Server delivery controls</span>
+            <span class="status-pill pill-on" id="delivery-modes-pill">events/list: poll + push</span>
+          </div>
+          <span class="section-note">Controls which delivery modes this room advertises in <code>events/list</code> and enforces on requests.</span>
+        </div>
+
+        <div class="delivery-lanes">
+          <div class="delivery-lane">
+            <div class="delivery-lane-head">
+              <button type="button" class="push-switch" id="push-toggle-btn" aria-pressed="true" onclick="togglePush()">
+                <span class="push-switch-track" aria-hidden="true"></span>
+                <span>Push delivery</span>
+              </button>
+              <code class="lane-method">events/stream</code>
+            </div>
+            <div class="fault-group" id="push-controls-group">
+              <div class="field field-compact">
+                <label for="heartbeat-ms" title="SEP-3415 notifications/events/heartbeat stream keepalive interval">Stream heartbeat (<code>heartbeatMs</code>)</label>
+                <input id="heartbeat-ms" type="number" value="5000" min="1000" max="30000" step="1000">
+              </div>
+              <button type="button" class="btn-secondary" id="heartbeat-apply-btn" onclick="setHeartbeatMs()">Apply</button>
+              <button type="button" class="btn-secondary" id="drop-streams-btn" onclick="dropPushStreams()">Drop push streams</button>
+            </div>
+          </div>
+
+          <div class="delivery-lane">
+            <div class="delivery-lane-head">
+              <button type="button" class="push-switch poll-switch" id="poll-toggle-btn" aria-pressed="true" onclick="togglePoll()">
+                <span class="push-switch-track" aria-hidden="true"></span>
+                <span>Poll delivery</span>
+              </button>
+              <code class="lane-method">events/poll</code>
+            </div>
+            <div class="fault-group" id="poll-controls-group">
+              <div class="field field-compact">
+                <label for="poll-ms" title="SEP-3415 PollEventsResult.nextPollMs interval returned to polling clients">Poll interval (<code>nextPollMs</code>)</label>
+                <input id="poll-ms" type="number" value="2000" min="250" max="300000" step="250">
+              </div>
+              <button type="button" class="btn-secondary" id="poll-apply-btn" onclick="setPollMs()">Apply</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="scope-subscribers" id="push-clients-section">
+        <div class="scope-subscribers-head">
+          <div class="scope-subscribers-title">
+            <span>Active subscribers</span>
+            <span class="status-pill pill-off" id="push-clients-badge">0 active</span>
+          </div>
+          <span class="section-note">Identified automatically via MCP <code>clientInfo</code> — run <code>/mcp</code> in fast-agent to watch client-side channel activity.</span>
+        </div>
+        <div class="roster-list" id="push-clients-list">
+          <p class="empty-state">No active subscribers yet. Connect fast-agent and subscribe to system.pulse or job.status_changed.</p>
+        </div>
+      </div>
     </section>
 
     <section class="section">
       <div class="section-head">
         <h2>Prompts to try in fast-agent</h2>
-        <p class="section-note">Trigger buttons activate as soon as fast-agent starts polling the matching stream.</p>
+        <p class="section-note">Trigger buttons activate automatically as soon as fast-agent subscribes via push or poll.</p>
       </div>
 
       <div class="prompt-list">
         <div class="prompt-row">
           <div>
-            <p class="prompt-title">Wake on heartbeat</p>
-            <textarea class="prompt-input" spellcheck="false" id="prompt-1" rows="1" aria-label="Wake on heartbeat prompt">Register for the heartbeat and tell me an interesting fact every time it triggers.</textarea>
-            <p class="prompt-step" id="hint-hb">Waiting for a system.heartbeat poll, or click Send heartbeat anytime. Edit the prompt to ask for one trigger (subscribe once) if you want it to stop after the first event.</p>
+            <p class="prompt-title">Wake on pulse</p>
+            <textarea class="prompt-input" spellcheck="false" id="prompt-1" rows="1" aria-label="Wake on pulse prompt">Register for system.pulse and tell me an interesting fact every time it triggers.</textarea>
+            <p class="prompt-step" id="hint-hb">Waiting for a system.pulse subscription, or click Send pulse anytime. Edit the prompt to ask for one trigger (subscribe once) if you want it to stop after the first event.</p>
           </div>
           <div class="prompt-actions">
             <button type="button" class="btn-secondary" onclick="copyPrompt('prompt-1')">Copy prompt</button>
-            <button type="button" class="btn-waiting" id="trigger-hb" onclick="emitHB()">Send heartbeat</button>
+            <button type="button" class="btn-waiting" id="trigger-hb" onclick="emitPulse()">Send pulse</button>
           </div>
         </div>
 
@@ -2512,7 +3003,7 @@ DASHBOARD_HTML = """<!doctype html>
           <div>
             <p class="prompt-title">Follow a job to completion</p>
             <textarea class="prompt-input" spellcheck="false" id="prompt-2" rows="2" aria-label="Follow a job prompt">Start job-1 for "nightly fine-tune", subscribe to job.status_changed for it, and summarize the run once it finishes.</textarea>
-            <p class="prompt-step" id="hint-job">Waiting for a job.status_changed poll, then emit running and done.</p>
+            <p class="prompt-step" id="hint-job">Waiting for a job.status_changed subscription, then emit running and done.</p>
           </div>
           <div class="prompt-actions">
             <button type="button" class="btn-secondary" onclick="copyPrompt('prompt-2')">Copy prompt</button>
@@ -2525,7 +3016,7 @@ DASHBOARD_HTML = """<!doctype html>
           <div>
             <p class="prompt-title">Test gaps and revocation</p>
             <textarea class="prompt-input" spellcheck="false" id="prompt-3" rows="2" aria-label="Recover from gap prompt">Watch job-1 and if the server reports truncated events, fetch full job details to catch up.</textarea>
-            <p class="prompt-step">Arm truncated gap sets truncated: true on the next poll; Revoke job returns -32024 Forbidden so fast-agent ends the subscription.</p>
+            <p class="prompt-step">Arm truncated gap sends truncated: true on the active push stream or next poll; Revoke job sends -32024 Forbidden so fast-agent ends the subscription.</p>
           </div>
           <div class="prompt-actions">
             <button type="button" class="btn-secondary" onclick="copyPrompt('prompt-3')">Copy prompt</button>
@@ -2537,12 +3028,12 @@ DASHBOARD_HTML = """<!doctype html>
         <div class="prompt-row">
           <div>
             <p class="prompt-title">Buffer events without waking</p>
-            <textarea class="prompt-input" spellcheck="false" id="prompt-4" rows="1" aria-label="Passive buffering prompt">Subscribe passively (wake=false) to system.heartbeat and hold updates until I ask.</textarea>
-            <p class="prompt-step">Send a few heartbeats to see them queue in the toolbar without waking the agent. Your next turn automatically includes all queued events (just send any message, like "Any updates?").</p>
+            <textarea class="prompt-input" spellcheck="false" id="prompt-4" rows="1" aria-label="Passive buffering prompt">Subscribe passively (wake=false) to system.pulse and hold updates until I ask.</textarea>
+            <p class="prompt-step">Send a few pulses to see them queue in the toolbar (and under <code>/mcp</code>) without waking the agent. Your next turn automatically includes all queued events.</p>
           </div>
           <div class="prompt-actions">
             <button type="button" class="btn-secondary" onclick="copyPrompt('prompt-4')">Copy prompt</button>
-            <button type="button" class="btn-waiting" id="trigger-hb-passive" onclick="emitHB()">Send heartbeat</button>
+            <button type="button" class="btn-waiting" id="trigger-hb-passive" onclick="emitPulse()">Send pulse</button>
           </div>
         </div>
       </div>
@@ -2550,12 +3041,16 @@ DASHBOARD_HTML = """<!doctype html>
       <div class="tui-group" aria-label="fast-agent commands">
         <div class="tui-group-head">
           <h3>fast-agent commands</h3>
-          <span class="section-note">Click any command to copy.</span>
+          <span class="section-note">Click any command to copy — use <code>/mcp</code> to watch the live activity stream.</span>
         </div>
         <div class="tui-grid">
+          <button type="button" class="tui-cmd" onclick="copyText('/mcp', 'Copied /mcp')">
+            <code>/mcp</code>
+            <span>Monitor the live HTTP/SSE channel activity stream, open push streams, and counters</span>
+          </button>
           <button type="button" class="tui-cmd" onclick="copyText('/events', 'Copied /events')">
             <code>/events</code>
-            <span>Inspect active, completed, and revoked subscriptions</span>
+            <span>Inspect active, reconnecting, completed, and revoked subscriptions</span>
           </button>
           <button type="button" class="tui-cmd" onclick="copyText('/events select', 'Copied /events select')">
             <code>/events select</code>
@@ -2567,7 +3062,7 @@ DASHBOARD_HTML = """<!doctype html>
           </button>
           <button type="button" class="tui-cmd" onclick="copyText('/events subscribe ', 'Copied /events subscribe')">
             <code>/events subscribe &lt;server&gt; ... --poll</code>
-            <span>Force --poll or --push on a listed server</span>
+            <span>Switch an active or new subscription to --poll or --push</span>
           </button>
           <button type="button" class="tui-cmd" onclick="copyText('/events poll ', 'Copied /events poll')">
             <code>/events poll &lt;id&gt;</code>
@@ -2577,6 +3072,10 @@ DASHBOARD_HTML = """<!doctype html>
             <code>/events unsubscribe all</code>
             <span>Stop all active push streams and polling loops</span>
           </button>
+          <button type="button" class="tui-cmd" onclick="copyText(getCommandText('connect'), 'Copied /mcp connect')">
+            <code>/mcp connect ...</code>
+            <span>Attach this isolated room inside an already-running fast-agent session</span>
+          </button>
         </div>
       </div>
     </section>
@@ -2584,18 +3083,18 @@ DASHBOARD_HTML = """<!doctype html>
     <section class="section">
       <div class="section-head">
         <h2>Event control deck</h2>
-        <p class="section-note">Custom payloads, poll interval, and fault injection for this room.</p>
+        <p class="section-note">Custom event payloads and fault injection for this room.</p>
       </div>
 
       <div class="deck-grid">
         <div class="deck-col">
-          <h3>System heartbeat <span class="mono-sub">system.heartbeat</span></h3>
+          <h3>System pulse <span class="mono-sub">system.pulse</span></h3>
           <div class="field">
             <label for="hb-note">Optional note</label>
             <input id="hb-note" type="text" value="manual pulse" placeholder="manual pulse">
           </div>
           <div class="action-row">
-            <button type="button" class="btn-primary" onclick="emitHB()">Send heartbeat</button>
+            <button type="button" class="btn-primary" onclick="emitPulse()">Send pulse</button>
           </div>
         </div>
 
@@ -2624,34 +3123,7 @@ DASHBOARD_HTML = """<!doctype html>
       </div>
 
       <div class="fault-bar">
-        <div class="push-bar">
-          <div class="push-toggle-group">
-            <button type="button" class="push-switch" id="push-toggle-btn" aria-pressed="true" onclick="togglePush()">
-              <span class="push-switch-track" aria-hidden="true"></span>
-              <span>Push delivery</span>
-            </button>
-            <span class="status-pill pill-on" id="push-status-pill">Push enabled (poll + push)</span>
-          </div>
-
-          <div class="fault-group" id="push-controls-group">
-            <div class="field field-compact">
-              <label for="heartbeat-ms">heartbeatMs</label>
-              <input id="heartbeat-ms" type="number" value="5000" min="1000" max="30000" step="1000">
-            </div>
-            <button type="button" class="btn-secondary" id="heartbeat-apply-btn" onclick="setHeartbeatMs()">Apply</button>
-            <button type="button" class="btn-secondary" id="drop-streams-btn" onclick="dropPushStreams()">Drop push streams</button>
-          </div>
-        </div>
-
         <div class="fault-controls">
-          <div class="fault-group">
-            <div class="field field-compact">
-              <label for="poll-ms">nextPollMs</label>
-              <input id="poll-ms" type="number" value="2000" min="250" max="300000" step="250">
-            </div>
-            <button type="button" class="btn-secondary" onclick="setPollMs()">Apply</button>
-          </div>
-
           <div class="fault-group">
             <button type="button" class="btn-secondary" onclick="armGap()">Arm truncated gap</button>
             <button type="button" class="btn-danger" onclick="armTerm()">Revoke job</button>
@@ -2661,7 +3133,7 @@ DASHBOARD_HTML = """<!doctype html>
         </div>
 
         <div class="fault-notes">
-          <p><strong>Push delivery toggle:</strong> disabling closes open push streams and rejects <code>events/stream</code> with <code>-32026</code>; active push subscriptions terminate after refreshing <code>events/list</code>, while new subscriptions automatically select <code>events/poll</code> (or re-subscribe with <code>--poll</code>).</p>
+          <p><strong>Delivery toggles (above):</strong> disabling push or poll removes that mode from <code>events/list</code> and rejects <code>events/stream</code> or <code>events/poll</code> with <code>-32026</code>; active subscriptions on that mode terminate after refreshing <code>events/list</code>, while new subscriptions automatically pick the remaining mode.</p>
           <p><strong>Drop push streams:</strong> closes open <code>events/stream</code> responses cleanly with their final result (without revoking) so fast-agent reconnects from its saved <code>cursor</code> and catches up retained events.</p>
           <p><strong>Arm truncated gap:</strong> marks the next delivery with <code>truncated: true</code>, simulating aged-out events so the agent knows to re-fetch state via <code>get_job_details</code>.</p>
           <p><strong>Revoke job:</strong> returns <code>-32024 Forbidden</code> (or terminates the push stream) so fast-agent ends the subscription cleanly.</p>
@@ -2669,19 +3141,9 @@ DASHBOARD_HTML = """<!doctype html>
       </div>
     </section>
 
-    <section class="section" id="push-clients-section">
-      <div class="section-head">
-        <h2>Push subscribers <span class="status-pill pill-off" id="push-clients-badge">0 connected</span></h2>
-        <p class="section-note">Append <code>?client=name</code> to the MCP URL to label multiple clients.</p>
-      </div>
-      <div class="roster-list" id="push-clients-list">
-        <p class="empty-state">No active push streams. Connect fast-agent and subscribe to system.heartbeat or job.status_changed.</p>
-      </div>
-    </section>
-
     <section class="section">
       <div class="section-head">
-        <h2>Room activity</h2>
+        <h2>Room activity <span class="status-pill pill-off" id="activity-window-badge">Last 10</span></h2>
         <div class="segmented" role="tablist" aria-label="Activity view mode">
           <button type="button" role="tab" aria-selected="true" data-view="formatted" onclick="setViewMode('formatted')">Formatted log</button>
           <button type="button" role="tab" aria-selected="false" data-view="raw" onclick="setViewMode('raw')">Raw JSON</button>
@@ -2690,13 +3152,19 @@ DASHBOARD_HTML = """<!doctype html>
 
       <div class="inspector-grid" id="view-formatted">
         <div class="inspector-col">
-          <h3>Recent events</h3>
+          <div class="col-head">
+            <h3>Recent events</h3>
+            <span class="mono-sub" id="events-window-note">0 emitted</span>
+          </div>
           <div class="log-list" id="events-list">
             <p class="empty-state">No events emitted in this room yet.</p>
           </div>
         </div>
         <div class="inspector-col">
-          <h3>Delivery &amp; poll log</h3>
+          <div class="col-head">
+            <h3>Delivery &amp; poll log</h3>
+            <span class="mono-sub" id="deliveries-window-note">0 deliveries</span>
+          </div>
           <div class="log-list" id="polls-list">
             <p class="empty-state">Waiting for push deliveries or events/poll calls.</p>
           </div>
@@ -2728,7 +3196,7 @@ DASHBOARD_HTML = """<!doctype html>
 
     <footer class="footer">
       <span>Isolated room <code id="footer-room"></code> expires after 4 hours of inactivity.</span>
-      <span>Manual TUI commands: <code>/events</code> and <code>/events select</code></span>
+      <span>fast-agent TUI commands: <code>/mcp</code> · <code>/events</code> · <code>/events select</code></span>
     </footer>
   </main>
 
@@ -2741,7 +3209,9 @@ DASHBOARD_HTML = """<!doctype html>
     let cmdMode = 'uvx';
     let activeJobId = null;
     let pushEnabled = true;
+    let pollEnabled = true;
     let openStreamsCount = 0;
+    let activePollsCount = 0;
 
     document.getElementById('header-room').textContent = 'room: ' + roomId;
     document.getElementById('footer-room').textContent = roomId;
@@ -2749,9 +3219,9 @@ DASHBOARD_HTML = """<!doctype html>
     // -----------------------------------------------------------------------
     // Live 3-channel oscilloscope waveform (scrolling SVG traces)
     // -----------------------------------------------------------------------
-    const SAMPLES = 84;
-    const X_START = 38;
-    const X_WIDTH = 420 - X_START;
+    const SAMPLES = 164;
+    const X_START = 72;
+    const X_WIDTH = 1014 - X_START;
     const emitBuf = new Array(SAMPLES).fill(0);
     const pushBuf = new Array(SAMPLES).fill(0);
     const pollBuf = new Array(SAMPLES).fill(0);
@@ -2762,6 +3232,11 @@ DASHBOARD_HTML = """<!doctype html>
 
     function pushCarrierBase() {
       return (pushEnabled && openStreamsCount > 0) ? 0.22 : 0;
+    }
+
+    function setTicker(text) {
+      const el = document.getElementById('scope-last-signal');
+      if (el) el.textContent = text;
     }
 
     function flashLed(kind, targetId) {
@@ -2797,19 +3272,34 @@ DASHBOARD_HTML = """<!doctype html>
     function pushPulse(msg) {
       const kind = typeof msg === 'string' ? msg : (msg && msg.kind);
       const base = pushCarrierBase();
+      const evName = (msg && msg.name) ? msg.name : 'event';
+      const client = (msg && msg.client) ? msg.client : 'mcp-client';
+
       if (kind === 'emit') {
         if (reducedMotion) {
           stepReducedMotion(1.0, base, 0);
         } else {
           enqueueSamples(emitQueue, [1, 1, 1, 1, 0]);
         }
+        const evId = (msg && msg.event_id) ? msg.event_id + ' · ' : '';
+        setTicker('EMIT · ' + evId + evName);
         flashLed('emit');
+      } else if (kind === 'stream_open') {
+        if (reducedMotion) {
+          stepReducedMotion(0, 0.72, 0);
+        } else {
+          enqueueSamples(pushQueue, [0.72, 0.52, 0.22]);
+        }
+        setTicker('PUSH OPEN · ' + client + ' -> ' + evName);
+        flashLed('push');
       } else if (kind === 'push') {
         if (reducedMotion) {
           stepReducedMotion(0, 1.0, 0);
         } else {
           enqueueSamples(pushQueue, [1.0, 1.0, 1.0, 0.7, base]);
         }
+        const n = (msg && msg.returned) || 1;
+        setTicker('PUSH · ' + evName + ' -> ' + client + ' (' + n + ' delivered)');
         flashLed('push');
       } else if (kind === 'heartbeat') {
         if (reducedMotion) {
@@ -2817,22 +3307,27 @@ DASHBOARD_HTML = """<!doctype html>
         } else {
           enqueueSamples(pushQueue, [0.55, 0.55, base]);
         }
+        const streamNo = (msg && msg.stream) ? 'stream #' + msg.stream : 'push stream';
+        setTicker('STREAM HEARTBEAT · ' + streamNo + ' (cursor ' + (msg.cursor ?? '0') + ')');
         flashLed('push');
       } else if (kind === 'stream_drop') {
         if (reducedMotion) {
-          stepReducedMotion(0, -0.35, 0);
+          stepReducedMotion(0, -0.38, 0);
         } else {
-          enqueueSamples(pushQueue, [-0.35, -0.35, 0]);
+          enqueueSamples(pushQueue, [-0.38, -0.38, 0]);
         }
+        setTicker('STREAM DROP · closed ' + (msg.dropped ?? 0) + ' push stream(s)');
         flashLed('fault', 'led-push');
       } else if (kind === 'fault') {
         const channel = msg && msg.channel;
+        const reason = (msg && msg.reason) ? msg.reason : (msg && msg.truncated ? 'truncated gap' : 'fault');
         if (channel === 'push' || (msg && msg.reason === 'push_disabled')) {
           if (reducedMotion) {
-            stepReducedMotion(0, -0.35, 0);
+            stepReducedMotion(0, -0.38, 0);
           } else {
-            enqueueSamples(pushQueue, [-0.35, -0.35, 0]);
+            enqueueSamples(pushQueue, [-0.38, -0.38, 0]);
           }
+          setTicker('PUSH FAULT · ' + evName + ' (' + reason + ')');
           flashLed('fault', 'led-push');
         } else if (channel === 'poll') {
           if (reducedMotion) {
@@ -2840,30 +3335,39 @@ DASHBOARD_HTML = """<!doctype html>
           } else {
             enqueueSamples(pollQueue, [-0.45, 0.85, -0.45, 0]);
           }
+          setTicker('POLL FAULT · ' + evName + ' <- ' + client + ' (' + reason + ')');
           flashLed('fault', 'led-poll');
         } else {
-          // Control-plane fault (gap armed / stream revoked): flash LED without fake trace notch.
+          setTicker('CONTROL · ' + evName + ' (' + reason + ')');
           flashLed('fault', 'led-emit');
         }
       } else if (kind === 'poll') {
-        const h = (msg && msg.returned > 0) ? 1.0 : 0.65;
+        const returned = (msg && msg.returned) || 0;
+        const h = returned > 0 ? 1.0 : 0.65;
         if (reducedMotion) {
           stepReducedMotion(0, base, h);
         } else {
           enqueueSamples(pollQueue, [h, h, 0]);
         }
+        setTicker(
+          'POLL · ' + evName + ' <- ' + client +
+          (returned > 0 ? ' (' + returned + ' delivered)' : ' (cursor ' + (msg.cursor ?? '0') + ')')
+        );
         flashLed('poll');
       }
     }
 
     function renderWaveforms() {
       const step = X_WIDTH / (SAMPLES - 1);
-      const emitPts = emitBuf.map((v, i) => (X_START + i * step).toFixed(1) + ',' + (30 - v * 20).toFixed(1)).join(' ');
-      const pushPts = pushBuf.map((v, i) => (X_START + i * step).toFixed(1) + ',' + (68 - v * 20).toFixed(1)).join(' ');
-      const pollPts = pollBuf.map((v, i) => (X_START + i * step).toFixed(1) + ',' + (102 - v * 18).toFixed(1)).join(' ');
+      const emitPts = emitBuf.map((v, i) => (X_START + i * step).toFixed(1) + ',' + (44 - v * 28).toFixed(1)).join(' ');
+      const pushPts = pushBuf.map((v, i) => (X_START + i * step).toFixed(1) + ',' + (104 - v * 28).toFixed(1)).join(' ');
+      const pollPts = pollBuf.map((v, i) => (X_START + i * step).toFixed(1) + ',' + (160 - v * 26).toFixed(1)).join(' ');
       document.getElementById('trace-emit').setAttribute('points', emitPts);
       document.getElementById('trace-push').setAttribute('points', pushPts);
       document.getElementById('trace-poll').setAttribute('points', pollPts);
+      document.getElementById('glow-emit').setAttribute('points', emitPts);
+      document.getElementById('glow-push').setAttribute('points', pushPts);
+      document.getElementById('glow-poll').setAttribute('points', pollPts);
     }
 
     if (!reducedMotion) {
@@ -2875,7 +3379,7 @@ DASHBOARD_HTML = """<!doctype html>
         pollBuf.shift();
         pollBuf.push(pollQueue.length ? pollQueue.shift() : 0);
         renderWaveforms();
-      }, 65);
+      }, 60);
     }
 
     // -----------------------------------------------------------------------
@@ -2975,14 +3479,14 @@ DASHBOARD_HTML = """<!doctype html>
       toast('Emitted ' + res.event_id + ' (' + stage + ')');
     }
 
-    async function emitHB() {
+    async function emitPulse() {
       const note = document.getElementById('hb-note').value;
       const res = await post('/emit', {
-        event_name: 'system.heartbeat',
+        event_name: 'system.pulse',
         filter_key: '*',
         data: { seq: Date.now(), note },
       });
-      toast('Emitted ' + res.event_id + ' (system.heartbeat)');
+      toast('Emitted ' + res.event_id + ' (system.pulse)');
     }
 
     async function armGap() {
@@ -3009,10 +3513,25 @@ DASHBOARD_HTML = """<!doctype html>
       toast('nextPollMs set to ' + res.poll_interval_ms + ' ms');
     }
 
+    function deliveryModesLabel(pushOn, pollOn) {
+      if (pushOn && pollOn) return 'poll + push';
+      if (pollOn) return 'poll only';
+      if (pushOn) return 'push only';
+      return 'none (-32026)';
+    }
+
     async function togglePush() {
       const next = !pushEnabled;
       const res = await post('/config', { push_enabled: next });
-      toast(res.push_enabled ? 'Push delivery enabled (poll + push)' : 'Push delivery disabled (poll only)');
+      const modes = deliveryModesLabel(res.push_enabled !== false, res.poll_enabled !== false);
+      toast((res.push_enabled ? 'Push delivery enabled' : 'Push delivery disabled') + ' (' + modes + ')');
+    }
+
+    async function togglePoll() {
+      const next = !pollEnabled;
+      const res = await post('/config', { poll_enabled: next });
+      const modes = deliveryModesLabel(res.push_enabled !== false, res.poll_enabled !== false);
+      toast((res.poll_enabled ? 'Poll delivery enabled' : 'Poll delivery disabled') + ' (' + modes + ')');
     }
 
     async function setHeartbeatMs() {
@@ -3054,24 +3573,38 @@ DASHBOARD_HTML = """<!doctype html>
 
     function syncPushControls(data) {
       pushEnabled = data.push_enabled !== false;
+      pollEnabled = data.poll_enabled !== false;
       const openStreams = data.open_streams || [];
+      const activePolls = data.active_polls || [];
       openStreamsCount = openStreams.length;
+      activePollsCount = activePolls.length;
 
       const scopeUnit = document.getElementById('scope-unit');
-      if (scopeUnit) scopeUnit.classList.toggle('push-disabled', !pushEnabled);
+      if (scopeUnit) {
+        scopeUnit.classList.toggle('push-disabled', !pushEnabled);
+        scopeUnit.classList.toggle('poll-disabled', !pollEnabled);
+      }
 
       const ledPush = document.getElementById('led-push');
       const ledPushLabel = document.getElementById('led-push-label');
       if (ledPush) ledPush.classList.toggle('carrier-on', pushEnabled && openStreamsCount > 0);
       if (ledPushLabel) ledPushLabel.textContent = pushEnabled ? 'Push' : 'Push off';
 
+      const ledPoll = document.getElementById('led-poll');
+      const ledPollLabel = document.getElementById('led-poll-label');
+      if (ledPoll) ledPoll.classList.toggle('poller-on', pollEnabled && activePollsCount > 0);
+      if (ledPollLabel) ledPollLabel.textContent = pollEnabled ? 'Poll' : 'Poll off';
+
       const toggleBtn = document.getElementById('push-toggle-btn');
       if (toggleBtn) toggleBtn.setAttribute('aria-pressed', pushEnabled ? 'true' : 'false');
 
-      const pill = document.getElementById('push-status-pill');
-      if (pill) {
-        pill.textContent = pushEnabled ? 'Push enabled (poll + push)' : 'Push disabled (poll only)';
-        pill.className = 'status-pill ' + (pushEnabled ? 'pill-on' : 'pill-off');
+      const pollToggleBtn = document.getElementById('poll-toggle-btn');
+      if (pollToggleBtn) pollToggleBtn.setAttribute('aria-pressed', pollEnabled ? 'true' : 'false');
+
+      const modesPill = document.getElementById('delivery-modes-pill');
+      if (modesPill) {
+        modesPill.textContent = 'events/list: ' + deliveryModesLabel(pushEnabled, pollEnabled);
+        modesPill.className = 'status-pill ' + ((pushEnabled || pollEnabled) ? 'pill-on' : 'pill-off');
       }
 
       const controlsGroup = document.getElementById('push-controls-group');
@@ -3089,10 +3622,18 @@ DASHBOARD_HTML = """<!doctype html>
       const dropBtn = document.getElementById('drop-streams-btn');
       if (dropBtn) dropBtn.disabled = !pushEnabled;
 
+      const pollControlsGroup = document.getElementById('poll-controls-group');
+      if (pollControlsGroup) pollControlsGroup.classList.toggle('is-disabled', !pollEnabled);
+
       const pollInput = document.getElementById('poll-ms');
-      if (pollInput && document.activeElement !== pollInput && data.poll_interval_ms !== undefined) {
-        pollInput.value = String(data.poll_interval_ms);
+      if (pollInput) {
+        pollInput.disabled = !pollEnabled;
+        if (document.activeElement !== pollInput && data.poll_interval_ms !== undefined) {
+          pollInput.value = String(data.poll_interval_ms);
+        }
       }
+      const pollBtn = document.getElementById('poll-apply-btn');
+      if (pollBtn) pollBtn.disabled = !pollEnabled;
 
       const metricPush = document.getElementById('metric-push');
       if (metricPush) {
@@ -3104,21 +3645,50 @@ DASHBOARD_HTML = """<!doctype html>
           metricPush.classList.remove('is-muted');
           const delivered = data.push_delivered_count || 0;
           metricPush.innerHTML = escapeHtml(openStreamsCount + ' live') +
-            (delivered > 0 ? '<span class="readout-sub">(' + escapeHtml(delivered) + ')</span>' : '');
+            (delivered > 0 ? '<span class="readout-sub">(' + escapeHtml(delivered) + ' ev)</span>' : '');
           metricPush.title = openStreamsCount + ' open push stream(s), ' + delivered + ' event(s) delivered via push';
         }
+      }
+
+      const metricPolls = document.getElementById('metric-polls');
+      if (metricPolls) {
+        if (!pollEnabled) {
+          metricPolls.textContent = 'OFF';
+          metricPolls.classList.add('is-muted');
+          metricPolls.title = 'Poll delivery is disabled in this room';
+        } else {
+          metricPolls.classList.remove('is-muted');
+          const polls = data.poll_count || 0;
+          const pollDelivered = data.poll_delivered_count || 0;
+          metricPolls.innerHTML = escapeHtml(String(polls)) +
+            (pollDelivered > 0 ? '<span class="readout-sub">(' + escapeHtml(pollDelivered) + ' ev)</span>' : '');
+          metricPolls.title = polls + ' poll request(s), ' + pollDelivered + ' event(s) delivered via poll';
+        }
+      }
+
+      const metricInterval = document.getElementById('metric-interval');
+      if (metricInterval) {
+        const hbPart = pushEnabled ? 'heartbeat ' + String(data.heartbeat_ms) + 'ms' : 'push off';
+        const pollPart = pollEnabled ? 'poll ' + String(data.poll_interval_ms) + 'ms' : 'poll off';
+        metricInterval.textContent = hbPart + ' · ' + pollPart;
       }
     }
 
     function updateSubscriptionStates(data) {
       const list = data.active_streams || [];
       const openStreams = data.open_streams || [];
+      const activePolls = data.active_polls || [];
       const pushKeys = new Set(openStreams.map((s) => s.key));
-      const pollOnlyKeys = list.filter((k) => !pushKeys.has(k));
+      const pollKeys = new Set(activePolls.map((p) => p.key));
+      for (const k of list) {
+        if (!pushKeys.has(k)) pollKeys.add(k);
+      }
 
-      const hbPush = pushKeys.has('system.heartbeat:*');
-      const hbActive = hbPush || list.some((s) => s.startsWith('system.heartbeat:'));
+      const hbPush = pushKeys.has('system.pulse:*');
+      const hbPoll = pollKeys.has('system.pulse:*');
+      const hbActive = hbPush || hbPoll || list.some((s) => s.startsWith('system.pulse:'));
       const jobStream = openStreams.map((s) => s.key).find((s) => s.startsWith('job.status_changed:'))
+        || activePolls.map((p) => p.key).find((s) => s.startsWith('job.status_changed:'))
         || list.find((s) => s.startsWith('job.status_changed:'));
       const jobActive = Boolean(jobStream);
       const jobPush = Boolean(jobStream && pushKeys.has(jobStream));
@@ -3131,11 +3701,13 @@ DASHBOARD_HTML = """<!doctype html>
       setTriggerActive('trigger-gap', jobActive, 'btn-primary');
       setTriggerActive('trigger-revoke', jobActive, 'btn-danger');
 
-      document.getElementById('hint-hb').textContent = hbPush
-        ? 'Client subscribed via push to system.heartbeat. Click Send heartbeat to wake the agent immediately.'
-        : (hbActive
-          ? 'Client is polling system.heartbeat. Click Send heartbeat to wake the agent. Edit the prompt to subscribe once if you want a single trigger.'
-          : 'Waiting for a system.heartbeat subscription, or click Send heartbeat anytime. Edit the prompt to subscribe once if you want it to stop after the first event.');
+      document.getElementById('hint-hb').textContent = hbPush && hbPoll
+        ? 'Subscribed via push and poll to system.pulse. Click Send pulse to trigger both.'
+        : (hbPush
+          ? 'Client subscribed via push to system.pulse. Click Send pulse to wake the agent immediately.'
+          : (hbActive
+            ? 'Client is polling system.pulse. Click Send pulse to wake the agent on the next poll.'
+            : 'Waiting for a system.pulse subscription, or click Send pulse anytime. Edit the prompt to subscribe once if you want it to stop after the first event.'));
       document.getElementById('hint-job').textContent = jobPush
         ? 'Client subscribed via push to job.status_changed (' + activeJobId + '). Emit running or done.'
         : (jobActive
@@ -3143,17 +3715,22 @@ DASHBOARD_HTML = """<!doctype html>
           : 'Waiting for a job.status_changed subscription, then emit running and done.');
 
       const statusEl = document.getElementById('scope-status');
-      if (openStreams.length && pollOnlyKeys.length) {
-        statusEl.textContent = 'Push (' + openStreams.length + ') + Poll: ' + list.join(', ');
+      if (openStreams.length && pollKeys.size) {
+        statusEl.textContent = 'Push (' + openStreams.length + ') + Poll (' + (activePolls.length || pollKeys.size) + '): ' + list.join(', ');
       } else if (openStreams.length) {
         const label = openStreams.length === 1 ? '1 stream' : openStreams.length + ' streams';
         statusEl.textContent = 'Push active (' + label + '): ' + Array.from(pushKeys).join(', ');
-      } else if (pollOnlyKeys.length) {
-        statusEl.textContent = 'Polling: ' + pollOnlyKeys.join(', ');
+      } else if (pollKeys.size) {
+        const label = activePolls.length === 1 ? '1 poller' : (activePolls.length || pollKeys.size) + ' pollers';
+        statusEl.textContent = 'Polling (' + label + '): ' + Array.from(pollKeys).join(', ');
+      } else if (!pushEnabled && !pollEnabled) {
+        statusEl.textContent = 'Push and poll disabled — events/list advertises no delivery modes (-32026)';
       } else if (!pushEnabled) {
         statusEl.textContent = 'Push disabled — events/list advertises poll only';
+      } else if (!pollEnabled) {
+        statusEl.textContent = 'Poll disabled — events/list advertises push only';
       } else {
-        statusEl.textContent = 'Waiting for a client to subscribe or poll this room';
+        statusEl.textContent = 'Waiting for an MCP client to subscribe via push or poll';
       }
     }
 
@@ -3170,28 +3747,35 @@ DASHBOARD_HTML = """<!doctype html>
         .replace(/>/g, '&gt;');
     }
 
-    function renderPushClients(data) {
-      const section = document.getElementById('push-clients-section');
+    function renderSubscribers(data) {
       const badge = document.getElementById('push-clients-badge');
       const listEl = document.getElementById('push-clients-list');
       const openStreams = data.open_streams || [];
+      const activePolls = data.active_polls || [];
+      const totalActive = openStreams.length + activePolls.length;
 
-      if (section) section.classList.toggle('is-disabled', !pushEnabled);
       if (badge) {
-        badge.textContent = openStreams.length + ' connected';
-        badge.className = 'status-pill ' + (pushEnabled && openStreams.length > 0 ? 'pill-on' : 'pill-off');
+        const parts = [];
+        if (openStreams.length) parts.push(openStreams.length + ' push');
+        if (activePolls.length) parts.push(activePolls.length + ' poll');
+        badge.textContent = totalActive ? parts.join(' · ') : '0 active';
+        badge.className = 'status-pill ' + (totalActive > 0 ? 'pill-on' : 'pill-off');
       }
 
-      if (!pushEnabled) {
-        listEl.innerHTML = '<p class="empty-state">Push delivery is disabled in this room — open push streams close cleanly, reconnects receive -32026, and new subscriptions select events/poll.</p>';
-        return;
-      }
-      if (!openStreams.length) {
-        listEl.innerHTML = '<p class="empty-state">No active push streams. Connect fast-agent and subscribe to system.heartbeat or job.status_changed.</p>';
+      if (!totalActive) {
+        if (!pushEnabled && !pollEnabled) {
+          listEl.innerHTML = '<p class="empty-state">Both push and poll delivery are disabled in this room — enable at least one mode above so clients can subscribe.</p>';
+        } else if (!pushEnabled) {
+          listEl.innerHTML = '<p class="empty-state">Push delivery is disabled — new subscriptions automatically use events/poll and will appear here as active pollers.</p>';
+        } else if (!pollEnabled) {
+          listEl.innerHTML = '<p class="empty-state">Poll delivery is disabled — new subscriptions use events/stream (push only) and will appear here as open push streams.</p>';
+        } else {
+          listEl.innerHTML = '<p class="empty-state">No active subscribers yet. Connect fast-agent and subscribe to system.pulse or job.status_changed.</p>';
+        }
         return;
       }
 
-      listEl.innerHTML = openStreams.map((s) => {
+      const pushRows = openStreams.map((s) => {
         const argsStr = formatArgs(s.arguments);
         const hb = s.heartbeat_ms !== undefined ? s.heartbeat_ms : data.heartbeat_ms;
         return (
@@ -3199,6 +3783,7 @@ DASHBOARD_HTML = """<!doctype html>
             '<div class="roster-main">' +
               '<div class="roster-title">' +
                 '<span class="live-dot" aria-hidden="true"></span>' +
+                '<span class="mode-badge mode-push">PUSH</span>' +
                 '<span>' + escapeHtml(s.client || 'mcp-client') + '</span>' +
                 '<span class="stream-tag">#' + escapeHtml(s.stream) + '</span>' +
                 '<span class="stream-tag">' + escapeHtml(s.name) + ' (' + escapeHtml(argsStr) + ')</span>' +
@@ -3206,19 +3791,55 @@ DASHBOARD_HTML = """<!doctype html>
               '<div class="roster-meta">' +
                 'cursor ' + escapeHtml(s.cursor) +
                 ' · delivered ' + escapeHtml(s.delivered || 0) +
-                ' · hb ' + escapeHtml(hb) + 'ms' +
+                ' · heartbeat ' + escapeHtml(hb) + 'ms' +
                 ' · since ' + escapeHtml(shortTime(s.opened_at)) +
               '</div>' +
             '</div>' +
             '<button type="button" class="btn-secondary btn-compact" onclick="dropPushStreams(' + Number(s.stream) + ')">Drop</button>' +
           '</div>'
         );
-      }).join('');
+      });
+
+      const pollRows = activePolls.map((p) => {
+        const argsStr = formatArgs(p.arguments);
+        const idle = typeof p.idle_seconds === 'number' ? p.idle_seconds.toFixed(1) + 's ago' : shortTime(p.last_polled_at);
+        return (
+          '<div class="roster-row">' +
+            '<div class="roster-main">' +
+              '<div class="roster-title">' +
+                '<span class="live-dot dot-poll" aria-hidden="true"></span>' +
+                '<span class="mode-badge mode-poll">POLL</span>' +
+                '<span>' + escapeHtml(p.client || 'mcp-client') + '</span>' +
+                '<span class="stream-tag">' + escapeHtml(p.name) + ' (' + escapeHtml(argsStr) + ')</span>' +
+              '</div>' +
+              '<div class="roster-meta">' +
+                'cursor ' + escapeHtml(p.cursor) +
+                ' · delivered ' + escapeHtml(p.delivered || 0) +
+                ' · polls ' + escapeHtml(p.polls || 1) +
+                ' · last poll ' + escapeHtml(idle) +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      });
+
+      listEl.innerHTML = pushRows.concat(pollRows).join('');
     }
 
     function renderFormatted(data) {
+      const limit = data.activity_limit || 10;
+      const badgeEl = document.getElementById('activity-window-badge');
+      if (badgeEl) badgeEl.textContent = 'Last ' + limit;
+
       const evContainer = document.getElementById('events-list');
-      const events = (data.recent_events || []).slice().reverse();
+      const events = (data.recent_events || []).slice(-limit).reverse();
+      const totalEvents = data.event_count || events.length;
+      const evNote = document.getElementById('events-window-note');
+      if (evNote) {
+        evNote.textContent = totalEvents > limit
+          ? 'last ' + events.length + ' of ' + totalEvents
+          : totalEvents + ' emitted';
+      }
       if (!events.length) {
         evContainer.innerHTML = '<p class="empty-state">No events emitted in this room yet.</p>';
       } else {
@@ -3237,7 +3858,14 @@ DASHBOARD_HTML = """<!doctype html>
       }
 
       const pollContainer = document.getElementById('polls-list');
-      const deliveries = (data.recent_deliveries || data.recent_polls || []).slice().reverse();
+      const deliveries = (data.recent_deliveries || data.recent_polls || []).slice(-limit).reverse();
+      const totalDeliveries = data.delivery_count || deliveries.length;
+      const delNote = document.getElementById('deliveries-window-note');
+      if (delNote) {
+        delNote.textContent = totalDeliveries > deliveries.length
+          ? 'last ' + deliveries.length + ' of ' + totalDeliveries + ' frames'
+          : deliveries.length + (deliveries.length === 1 ? ' entry' : ' entries');
+      }
       if (!deliveries.length) {
         pollContainer.innerHTML = '<p class="empty-state">Waiting for push deliveries or events/poll calls.</p>';
       } else {
@@ -3247,13 +3875,16 @@ DASHBOARD_HTML = """<!doctype html>
           const badge = '<span class="mode-badge ' + badgeClass + '">' + escapeHtml(mode.toUpperCase()) + '</span>';
           const clientPart = p.client ? ' · ' + escapeHtml(p.client) : '';
           let summary = '';
-          if (mode === 'stream') {
+          if (p.error) {
+            summary = '<span class="status-warn">' + escapeHtml(p.error) + '</span>';
+          } else if (mode === 'stream') {
             const note = p.note || 'stream lifecycle';
             const cOut = p.cursor_out === null || p.cursor_out === undefined ? 'none' : p.cursor_out;
             summary = escapeHtml(note) + ' (cursor ' + escapeHtml(cOut) + ')';
           } else {
             const flags = [];
             if (p.returned > 0) flags.push('<span class="status-ok">delivered ' + escapeHtml(p.returned) + '</span>');
+            if ((p.polls || 0) > 1) flags.push('idle ×' + escapeHtml(p.polls));
             if (p.truncated) flags.push('<span class="status-warn">truncated</span>');
             if (p.has_more) flags.push('<span class="status-warn">hasMore</span>');
             const cIn = p.cursor_in === null || p.cursor_in === undefined ? 'none' : p.cursor_in;
@@ -3278,17 +3909,29 @@ DASHBOARD_HTML = """<!doctype html>
         const data = await r.json();
 
         document.getElementById('metric-events').textContent = String(data.event_count || 0);
-        document.getElementById('metric-polls').textContent = String(data.poll_count || 0);
-        document.getElementById('metric-interval').textContent = String(data.poll_interval_ms) + ' ms';
+
+        const tickerEl = document.getElementById('scope-last-signal');
+        if (tickerEl && tickerEl.textContent === 'IDLE · awaiting room traffic') {
+          const latestDel = (data.recent_deliveries || []).slice(-1)[0];
+          const latestEv = (data.recent_events || []).slice(-1)[0];
+          if (latestDel) {
+            const m = String(latestDel.mode || 'poll').toUpperCase();
+            tickerEl.textContent = m + ' · ' + latestDel.name + (latestDel.client ? ' · ' + latestDel.client : '');
+          } else if (latestEv) {
+            tickerEl.textContent = 'EMIT · ' + latestEv.event_id + ' · ' + latestEv.name;
+          }
+        }
 
         syncPushControls(data);
         updateSubscriptionStates(data);
-        renderPushClients(data);
+        renderSubscribers(data);
         renderFormatted(data);
 
         document.getElementById('events-raw').textContent = JSON.stringify({
           room_id: data.room_id,
+          activity_limit: data.activity_limit,
           push_enabled: data.push_enabled,
+          poll_enabled: data.poll_enabled,
           heartbeat_ms: data.heartbeat_ms,
           poll_interval_ms: data.poll_interval_ms,
           active_streams: data.active_streams,
@@ -3299,7 +3942,9 @@ DASHBOARD_HTML = """<!doctype html>
         }, null, 2);
         document.getElementById('polls-raw').textContent = JSON.stringify({
           push_delivered_count: data.push_delivered_count,
+          poll_delivered_count: data.poll_delivered_count,
           open_streams: data.open_streams,
+          active_polls: data.active_polls,
           recent_deliveries: data.recent_deliveries,
           poll_count: data.poll_count,
           recent_polls: data.recent_polls,
@@ -3317,6 +3962,7 @@ DASHBOARD_HTML = """<!doctype html>
           const msg = JSON.parse(ev.data);
           if (
             msg.kind === 'emit' ||
+            msg.kind === 'stream_open' ||
             msg.kind === 'push' ||
             msg.kind === 'heartbeat' ||
             msg.kind === 'poll' ||

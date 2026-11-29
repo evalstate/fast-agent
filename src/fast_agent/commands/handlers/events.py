@@ -266,9 +266,9 @@ def _add_markdown(outcome: CommandOutcome, text: str, right_info: str) -> None:
 
 def _active_subscriptions_signature(
     manager: EventSubscriptionManager,
-) -> tuple[tuple[str, bool, bool, int | None, str], ...]:
+) -> tuple[tuple[str, str, bool, bool, int | None, str], ...]:
     return tuple(
-        (sub.key, sub.wake, sub.once, sub.min_poll_ms, sub.origin)
+        (sub.key, sub.delivery, sub.wake, sub.once, sub.min_poll_ms, sub.origin)
         for sub in manager.subscriptions()
         if sub.status == "active"
     )
@@ -378,6 +378,12 @@ def _render_status(aggregator: _EventsAggregator) -> str:
         status = subscription.status
         if subscription.last_error:
             status = f"{status}: {subscription.last_error}"
+        elif (
+            subscription.status == "active"
+            and subscription.delivery == "push"
+            and not manager.is_push_stream_open(subscription.key)
+        ):
+            status = "active (reconnecting)"
         arguments = json.dumps(subscription.arguments, sort_keys=True)
         if subscription.delivery == "push":
             poll_text = "-"

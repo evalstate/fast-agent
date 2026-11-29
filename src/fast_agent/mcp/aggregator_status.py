@@ -14,6 +14,7 @@ from fast_agent.config import MCPServerSettings
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.app_integrations import AppServerConfig
 from fast_agent.mcp.events_extension import server_supports_mcp_events
+from fast_agent.mcp.events_subscriptions import EventServerSnapshot
 from fast_agent.mcp.mcp_connection_manager import ServerConnection
 from fast_agent.mcp.transport_tracking import TransportSnapshot
 from fast_agent.skills.mcp_registry import server_supports_mcp_skills
@@ -77,6 +78,7 @@ class ServerStatus(BaseModel):
     app_integration_config: AppServerConfig | None = None
     mcp_skills_enabled: bool | None = None
     mcp_events_enabled: bool | None = None
+    mcp_events_subscriptions: EventServerSnapshot | None = None
     reconnect_count: int = 0
     ping_interval_seconds: int | None = None
     ping_max_missed: int | None = None
@@ -205,6 +207,7 @@ async def collect_server_status(
             status.server_capabilities = await aggregator._capabilities_for_status(server_name)
         status.mcp_skills_enabled = server_supports_mcp_skills(status.server_capabilities)
         status.mcp_events_enabled = server_supports_mcp_events(status.server_capabilities)
+        status.mcp_events_subscriptions = aggregator.event_server_snapshot(server_name)
         status_map[server_name] = status
 
     return status_map
@@ -336,6 +339,27 @@ def apply_session_status(
     status.session_id = server_conn.session_id
 
 
+def _latest_transport_message_at(snapshot: TransportSnapshot | None) -> datetime | None:
+    if snapshot is None:
+        return None
+    channels = (
+        snapshot.post,
+        snapshot.post_sse,
+        snapshot.post_json,
+        snapshot.listen,
+        snapshot.get,
+        snapshot.resumption,
+        snapshot.stdio,
+    )
+    timestamps: list[datetime] = []
+    for channel in channels:
+        if channel is None or channel.last_message_at is None:
+            continue
+        ts = channel.last_message_at
+        timestamps.append(ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc))
+    return max(timestamps) if timestamps else None
+
+
 def apply_transport_status(
     status: ServerStatus,
     server_conn: ServerConnection,
@@ -344,6 +368,17 @@ def apply_transport_status(
 ) -> None:
     transport_snapshot = transport_snapshot_for_status(server_conn, log=log)
     status.transport_channels = transport_snapshot
+
+    latest_channel_at = _latest_transport_message_at(transport_snapshot)
+    if latest_channel_at is not None:
+        existing_call_at = status.last_call_at
+        if existing_call_at is not None and existing_call_at.tzinfo is None:
+            existing_call_at = existing_call_at.replace(tzinfo=timezone.utc)
+        if existing_call_at is None or latest_channel_at > existing_call_at:
+            status.last_call_at = latest_channel_at
+            status.staleness_seconds = max(
+                0.0, (datetime.now(timezone.utc) - latest_channel_at).total_seconds()
+            )
 
     bucket_seconds = (
         transport_snapshot.activity_bucket_seconds
