@@ -219,10 +219,10 @@ def test_commands_json_index_preserves_structured_actions_for_migrated_commands(
     events_actions = {action["name"]: action for action in by_name["events"]["actions"]}
     assert events_actions["subscribe"] == {
         "name": "subscribe",
-        "summary": "poll a server for an event type",
+        "summary": "subscribe to an event type, by push when the server offers it",
         "usage": (
             "/events subscribe <server> <event> [key=value ...] "
-            "[--no-wake] [--once] [--every <duration>]"
+            "[--no-wake] [--once] [--every <duration>] [--poll|--push]"
         ),
     }
     tools_actions = {action["name"]: action for action in by_name["tools"]["actions"]}

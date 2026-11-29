@@ -161,8 +161,14 @@ async def test_events_lifecycle_uses_compact_ptc_display(monkeypatch: pytest.Mon
         )
 
     async def poll_events(
-        server_name: str, name: str, arguments: dict[str, object] | None = None
+        server_name: str,
+        name: str,
+        arguments: dict[str, object] | None = None,
+        *,
+        cursor: str | None = None,
+        max_age_ms: int | None = None,
     ) -> PollEventsResult:
+        del server_name, name, arguments, cursor, max_age_ms
         return PollEventsResult(events=[], cursor="start", next_poll_ms=60_000)
 
     agent = McpAgent(

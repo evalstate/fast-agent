@@ -105,8 +105,9 @@ class _Aggregator:
         arguments: dict[str, Any] | None = None,
         *,
         cursor: str | None = None,
+        max_age_ms: int | None = None,
     ) -> AsyncGenerator[EventStreamFrame]:
-        del server_name, name, arguments, cursor
+        del server_name, name, arguments, cursor, max_age_ms
 
         async def stream() -> AsyncGenerator[EventStreamFrame]:
             yield EventStreamActive(cursor="s0")
@@ -459,3 +460,21 @@ async def test_events_select_tui_propagates_buffer_prefill_and_refreshes() -> No
 
     assert outcome.buffer_prefill == "/events subscribe jobs job.status_changed job_id="
     assert agent.aggregator.list_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_events_poll_reports_live_push_stream_accurately() -> None:
+    agent = _Agent()
+    context = _context(agent)
+
+    sub_outcome = await handle_events(
+        context, agent_name="main", argument="subscribe jobs job.log_line --push"
+    )
+    assert "by push" in _text(sub_outcome)
+    [subscription] = agent.aggregator.events.subscriptions()
+
+    poll_outcome = await handle_events(
+        context, agent_name="main", argument=f"poll {subscription.key}"
+    )
+    assert "already on a live push stream" in _text(poll_outcome)
+    await agent.aggregator.events.aclose()

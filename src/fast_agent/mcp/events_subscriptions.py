@@ -37,6 +37,7 @@ from fast_agent.mcp.events_extension import (
     ListEventsResult,
     PollEventsResult,
 )
+from fast_agent.mcp.events_stream import EventStreamOverflowError
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
 if TYPE_CHECKING:
@@ -156,6 +157,7 @@ class EventRequests(Protocol):
         arguments: dict[str, Any] | None = None,
         *,
         cursor: str | None = None,
+        max_age_ms: int | None = None,
     ) -> OpenEventStream: ...
 
     def can_hold_event_stream(self, server_name: str) -> bool: ...
@@ -537,7 +539,7 @@ class EventSubscriptionManager:
         ``min_poll_ms`` sets a client-side floor on the interval between polls.
         When ``cursor`` is provided, the initial poll or stream resumes from that
         cursor and queues any missed events or truncation gap notices.
-        ``max_age_ms`` applies to a resumed poll.
+        ``max_age_ms`` applies to a resumed poll or initial resumed stream.
         Subscribing again with the same arguments updates the flags and keeps
         the mode, unless a ``model`` call targets a user/declared subscription.
 
@@ -609,7 +611,11 @@ class EventSubscriptionManager:
             state = _Running(subscription)
             if delivery == "push":
                 state.stream = await self._requests.open_event_stream(
-                    server_name, name, subscription.arguments, cursor=cursor
+                    server_name,
+                    name,
+                    subscription.arguments,
+                    cursor=cursor,
+                    max_age_ms=max_age_ms if cursor is not None else None,
                 )
                 await self._replace(key, existing)
                 self._running[key] = state
@@ -686,6 +692,22 @@ class EventSubscriptionManager:
             if await self.unsubscribe(key):
                 removed += 1
         return removed
+
+    def subscription(self, key: str) -> EventSubscription | None:
+        """Return the active or terminated subscription for ``key``, if known."""
+        state = self._running.get(key)
+        if state is not None:
+            return state.subscription
+        return self._terminated.get(key)
+
+    def is_push_stream_open(self, key: str) -> bool:
+        """Whether ``key`` currently has a live open push stream."""
+        state = self._running.get(key)
+        return state is not None and state.stream is not None
+
+    def can_push(self, server_name: str) -> bool:
+        """Whether ``server_name`` has a persistent connection that can hold a push stream."""
+        return self._requests.can_hold_event_stream(self.canonical_server_name(server_name))
 
     def poll_now(self, key: str) -> bool:
         """Poll a subscription at once, from the cursor it already holds.
@@ -838,6 +860,17 @@ class EventSubscriptionManager:
             await self._follow(state, stream)
         except TimeoutError:
             subscription.last_error = "The event stream went quiet"
+        except EventStreamOverflowError as exc:
+            subscription.last_error = str(exc)
+            if subscription.cursor is None:
+                self._deliver(
+                    state,
+                    "gap",
+                    detail=(
+                        "The event stream buffer overflowed without a replay cursor; "
+                        "some events may have been lost. Read current state with tools if it matters."
+                    ),
+                )
         except Exception as exc:
             subscription.last_error = str(exc) or type(exc).__name__
         finally:
@@ -864,12 +897,14 @@ class EventSubscriptionManager:
                         quiet_after = STREAM_QUIET_HEARTBEATS * frame.heartbeat_ms / 1000
                 case EventOccurrence():
                     delivered = self._accept_occurrence(state, frame)
-                    self._advance_cursor(state, frame.cursor)
+                    if frame.cursor is not None:
+                        self._advance_cursor(state, frame.cursor)
                     if subscription.once and delivered:
                         self._complete_once(state)
                         return
                 case EventStreamHeartbeat():
-                    self._advance_cursor(state, frame.cursor)
+                    if frame.cursor is not None:
+                        self._advance_cursor(state, frame.cursor)
                 case EventStreamError():
                     subscription.last_error = frame.error.message
                 case EventStreamTerminated():
@@ -968,7 +1003,7 @@ class EventSubscriptionManager:
         """Move the cursor, and the consumed cursor when nothing is waiting in the inbox."""
         subscription = state.subscription
         subscription.cursor = cursor
-        if not self._has_pending_for(subscription.key):
+        if cursor is None or not self._has_pending_for(subscription.key):
             subscription.consumed_cursor = cursor
 
     def _has_pending_for(self, key: str) -> bool:

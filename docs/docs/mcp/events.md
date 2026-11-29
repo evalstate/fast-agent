@@ -47,9 +47,10 @@ Inside herdr-core, `/events` also shows which children can resume the session
 when they report or exit, the elapsed wait from the toolbar, and any running
 services. This is a read-only status section, separate from MCP subscriptions.
 
-A subscription is delivered by push when the event type offers it, and by poll
-otherwise. `--poll` or `--push` picks the mode. In both modes `fast-agent` drops
-events whose `eventId` it has already seen.
+A subscription is delivered by push when the event type offers it and the
+server uses a persistent connection, and by poll otherwise. `--poll` or `--push`
+picks the mode (`--push` requires a persistent connection). In both modes
+`fast-agent` drops events whose `eventId` it has already seen.
 
 A push subscription holds one `events/stream` request open, and the server
 sends events on it as they occur. The server also sends a heartbeat when it has
@@ -63,7 +64,8 @@ with a floor of one second and polls again at once while the server reports
 
 A poll that fails, or a stream that cannot be opened, is retried with a doubling
 delay of up to five minutes, from the same cursor. `/events poll <id>` ends that
-wait. When a poll or a stream is rejected with a header mismatch, the event
+wait (for a subscription already on a live push stream, it reports that the
+stream is live without opening a second one). When a poll or a stream is rejected with a header mismatch, the event
 types are listed again and the request is tried once more from the same cursor.
 A second mismatch ends the subscription.
 

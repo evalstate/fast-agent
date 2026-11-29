@@ -115,6 +115,33 @@ When upgrading any dependency listed below:
 
 ---
 
+## `mcp`
+
+- **Wire-order Events push stream routing and caller-minted `request_id` (`src/fast_agent/mcp/client_connection.py`, `src/fast_agent/mcp/events_stream.py`)**
+  - `_FastAgentMcpClient._build_session()` chains `ClientSession._intercept_notification`
+    to route `notifications/events/*` synchronously on the dispatcher receive loop
+    in wire order.
+  - `MCPClientConnection._send_stream_request()` uses `ClientSession._stamp()` and
+    `ClientSession._dispatcher.send_raw_request(..., opts)` with
+    `CallOptions(request_id=...)` (omitting `timeout` so idle push streams are not
+    killed by the session read timeout) while preserving `Mcp-Name` header encoding
+    and `StreamEventsResult` validation.
+  - Why: in `mcp==2.3.0`, typed `ClientSession.send_request()` does not expose
+    `CallOptions.request_id` (needed to correlate `notifications/events/*` frames
+    before send), and `ClientExtension.notifications()` dispatches each notification
+    method through a separate 256-item FIFO queue (which can reorder `event`,
+    `heartbeat`, `active`, and `terminated` frames relative to each other and the
+    stream response).
+  - Check on upgrade: verify `Client._build_session`,
+    `ClientSession._intercept_notification`, `ClientSession._stamp`,
+    `ClientSession._dispatcher.send_raw_request`, and `CallOptions["request_id"]`,
+    or migrate to public SDK Events / caller-id APIs when added.
+  - Tests: `tests/unit/fast_agent/mcp/test_events_stream.py`,
+    `tests/unit/fast_agent/mcp/test_events_subscriptions.py`,
+    `tests/integration/mcp_2026/test_modern_events.py`.
+
+---
+
 ## `agent-client-protocol` (`acp`)
 
 - **`field_meta` attribute for wire `_meta` (`src/fast_agent/acp/tool_progress.py`)**

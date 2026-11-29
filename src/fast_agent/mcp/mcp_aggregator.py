@@ -3091,12 +3091,15 @@ class MCPAggregator(ContextDependent):
         arguments: dict[str, Any] | None = None,
         *,
         cursor: str | None = None,
+        max_age_ms: int | None = None,
     ) -> EventStream:
         """Open one push subscription on one server via SEP-3415."""
         server_name = await self._require_events_server(server_name)
         method_args: dict[str, Any] = {"name": name, "arguments": arguments or {}}
         if cursor is not None:
             method_args["cursor"] = cursor
+        if max_age_ms is not None:
+            method_args["max_age_ms"] = max_age_ms
         return await self._execute_on_server(
             server_name=server_name,
             operation_type="events/stream",

@@ -161,3 +161,65 @@ async def test_configured_subscriptions_start_only_for_the_agent_in_use(fast_age
             assert app.unused.aggregator.events.subscriptions() == []
 
     await run_probe()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_pushed_event_with_ptc_enabled_via_exec_sandbox(fast_agent) -> None:
+    pytest.importorskip("pydantic_monty")
+    from fast_agent.ptc import PTC_TOOL_NAME
+
+    @fast_agent.agent(name="probe", model="passthrough?ptc=on", servers=["job_events"])
+    async def run_probe() -> None:
+        async with fast_agent.run() as app:
+            tools = await app.probe.list_tools()
+            assert any(tool.name == PTC_TOOL_NAME for tool in tools.tools)
+
+            subscribe_result = await app.probe.call_tool(
+                PTC_TOOL_NAME,
+                {
+                    "code": "\n".join(
+                        [
+                            "sub = await events(action='subscribe', server='job_events', name='job.status_changed', arguments={'job_id': 'job-ptc'}, wake=True)",
+                            "status = await events(action='status')",
+                            "await store('sub_id', sub['id'])",
+                            "[sub['id'], len(status['subscriptions'])]",
+                        ]
+                    )
+                },
+            )
+            assert not subscribe_result.is_error, subscribe_result.content
+
+            manager = app.probe.aggregator.events
+            [subscription] = manager.subscriptions()
+            assert subscription.delivery == "push"
+            assert subscription.arguments == {"job_id": "job-ptc"}
+
+            trigger_result = await app.probe.call_tool(
+                PTC_TOOL_NAME,
+                {"code": "await job_events__set_job_stage(job_id='job-ptc', stage='COMPLETED')"},
+            )
+            assert not trigger_result.is_error, trigger_result.content
+
+            await asyncio.wait_for(app.probe.wait_for_event_wake(), timeout=10)
+            [text] = app.probe.take_event_messages()
+            assert 'name="job.status_changed"' in text
+            assert '"job_id": "job-ptc"' in text
+            assert '"stage": "COMPLETED"' in text
+
+            unsub_result = await app.probe.call_tool(
+                PTC_TOOL_NAME,
+                {
+                    "code": "\n".join(
+                        [
+                            "sub_id = await load('sub_id')",
+                            "removed = await events(action='unsubscribe', id=sub_id)",
+                            "removed['unsubscribed']",
+                        ]
+                    )
+                },
+            )
+            assert not unsub_result.is_error, unsub_result.content
+            assert manager.subscriptions() == []
+
+    await run_probe()

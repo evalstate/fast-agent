@@ -58,6 +58,8 @@ class EventsPickerManager(Protocol):
 
     def subscriptions(self) -> list[EventSubscription]: ...
 
+    def can_push(self, server_name: str) -> bool: ...
+
     async def subscribe(
         self,
         server_name: str,
@@ -82,6 +84,10 @@ class _DisplayServerNameManager(Protocol):
 
 def _identity_server_name(server_name: str) -> str:
     return server_name
+
+
+def _allow_push(_server_name: str) -> bool:
+    return True
 
 
 def _required_argument_names(descriptor: EventDescriptor | None) -> tuple[str, ...]:
@@ -115,6 +121,7 @@ class EventsPickerItem:
     name: str
     descriptor: EventDescriptor | None = None
     subscription: EventSubscription | None = None
+    can_push: bool = True
 
     @property
     def is_subscribed(self) -> bool:
@@ -129,22 +136,30 @@ class EventsPickerItem:
         return self.descriptor is not None and self.descriptor.supports("poll")
 
     @property
+    def is_subscribable(self) -> bool:
+        if self.descriptor is None:
+            return False
+        return self.descriptor.supports("poll") or (
+            self.can_push and self.descriptor.supports("push")
+        )
+
+    @property
     def is_selectable(self) -> bool:
-        return self.is_subscribed or self.is_pollable
+        return self.is_subscribed or self.is_subscribable
 
     @property
     def is_dimmed(self) -> bool:
         if self.is_subscribed:
             return not self.is_active
-        return not self.is_pollable
+        return not self.is_subscribable
 
     @property
     def required_args(self) -> tuple[str, ...]:
         return _required_argument_names(self.descriptor)
 
     def prefill_command(self) -> str | None:
-        """Draft ``/events subscribe`` command for an available pollable event with required args."""
-        if self.kind != "available" or not self.is_pollable or not self.required_args:
+        """Draft ``/events subscribe`` command for an available subscribable event with required args."""
+        if self.kind != "available" or not self.is_subscribable or not self.required_args:
             return None
         arg_placeholders = " ".join(f"{arg}=" for arg in self.required_args)
         return (
@@ -213,10 +228,8 @@ def format_event_detail_fragments(item: EventsPickerItem | None) -> StyleAndText
     descriptor = item.descriptor
     if descriptor is not None:
         delivery = ", ".join(descriptor.delivery) or "none"
-        if not descriptor.supports("poll"):
-            fragments.append(
-                ("class:attention", f"Delivery: {delivery} (not subscribable via poll)\n")
-            )
+        if not item.is_subscribable:
+            fragments.append(("class:attention", f"Delivery: {delivery} (not subscribable)\n"))
         else:
             fragments.append(("class:muted", f"Delivery: {delivery}\n"))
 
@@ -289,11 +302,13 @@ class EventsPickerState:
         subscriptions: Sequence[EventSubscription],
         descriptors_by_server: Mapping[str, Sequence[EventDescriptor]],
         display_server_name: Callable[[str], str] = _identity_server_name,
+        can_push: Callable[[str], bool] = _allow_push,
     ) -> EventsPickerState:
         descriptor_lookup: dict[tuple[str, str], EventDescriptor] = {}
         available_by_server: dict[str, tuple[EventsPickerItem, ...]] = {}
         for raw_server_name, descriptors in descriptors_by_server.items():
             server_name = display_server_name(raw_server_name)
+            push_usable = can_push(raw_server_name)
             for descriptor in descriptors:
                 descriptor_lookup[(server_name, descriptor.name)] = descriptor
             available_by_server[server_name] = tuple(
@@ -302,6 +317,7 @@ class EventsPickerState:
                     server_name=server_name,
                     name=descriptor.name,
                     descriptor=descriptor,
+                    can_push=push_usable,
                 )
                 for descriptor in descriptors
             )
@@ -433,8 +449,8 @@ class EventsPickerState:
             return ("close", None)
         if item.is_subscribed:
             return ("close", None)
-        if not item.is_pollable:
-            self.status_message = f"{item.name} is not subscribable via poll"
+        if not item.is_subscribable:
+            self.status_message = f"{item.name} is not subscribable"
             return ("noop", None)
         prefill = item.prefill_command()
         if prefill is not None:
@@ -459,6 +475,7 @@ class _EventsPicker:
             subscriptions=manager.subscriptions(),
             descriptors_by_server=descriptors_by_server,
             display_server_name=display_fn,
+            can_push=manager.can_push,
         )
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._mutation_in_flight = False
@@ -665,8 +682,8 @@ class _EventsPicker:
                 self._spawn(self._unsubscribe_item(item.subscription.key))
                 return
             if item.kind == "available":
-                if not item.is_pollable:
-                    state.status_message = f"{item.name} is not subscribable via poll"
+                if not item.is_subscribable:
+                    state.status_message = f"{item.name} is not subscribable"
                     return
                 if item.required_args:
                     state.status_message = "Press Enter to fill required arguments"

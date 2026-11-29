@@ -1,7 +1,7 @@
 """An MCP Events (SEP-3415) server with one event type, job.status_changed, by push or poll."""
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from mcp.server.extension import Extension, MethodBinding
@@ -56,26 +56,41 @@ async def list_events(ctx: Any, params: PaginatedRequestParams) -> ListEventsRes
     )
 
 
-def _subscription(params: PollEventsRequestParams | StreamEventsRequestParams) -> tuple[str, int]:
-    """Check a subscription and return its job and the position it resumes from."""
+def _subscription(
+    params: PollEventsRequestParams | StreamEventsRequestParams,
+) -> tuple[str, int, bool]:
+    """Check a subscription and return its job, resume position, and whether events were skipped."""
     if params.name != EVENT_NAME:
         raise MCPError(EVENTS_NOT_FOUND, "NotFound", {"kind": "event"})
     job_id = params.arguments.get("job_id")
     if not isinstance(job_id, str):
         raise MCPError(INVALID_PARAMS, "job_id is required")
+    history = job_history.get(job_id, [])
     if params.cursor is None:
-        return job_id, len(job_history.get(job_id, []))
-    return job_id, int(params.cursor)
+        return job_id, len(history), False
+    try:
+        position = int(params.cursor)
+    except ValueError as exc:
+        raise MCPError(INVALID_PARAMS, f"Invalid cursor: {params.cursor!r}") from exc
+    if position < 0 or position > len(history):
+        return job_id, len(history), True
+    truncated = False
+    if params.max_age_ms is not None and params.max_age_ms >= 0:
+        cutoff = datetime.now(UTC) - timedelta(milliseconds=params.max_age_ms)
+        while position < len(history) and datetime.fromisoformat(history[position][1]) < cutoff:
+            position += 1
+            truncated = True
+    return job_id, position, truncated
 
 
-def _occurrences(job_id: str, start: int) -> list[EventOccurrence]:
+def _occurrences(job_id: str, start: int, *, include_cursor: bool = False) -> list[EventOccurrence]:
     return [
         EventOccurrence(
             event_id=f"{job_id}:{index}:{stage}",
             name=EVENT_NAME,
             timestamp=timestamp,
             data={"job_id": job_id, "stage": stage},
-            cursor=str(index + 1),
+            cursor=str(index + 1) if include_cursor else None,
         )
         for index, (stage, timestamp) in enumerate(job_history.get(job_id, [])[start:], start=start)
     ]
@@ -83,16 +98,17 @@ def _occurrences(job_id: str, start: int) -> list[EventOccurrence]:
 
 async def poll_events(ctx: Any, params: PollEventsRequestParams) -> PollEventsResult:
     del ctx
-    job_id, start = _subscription(params)
+    job_id, start, truncated = _subscription(params)
     return PollEventsResult(
         events=_occurrences(job_id, start),
         cursor=str(len(job_history.get(job_id, []))),
+        truncated=truncated,
         next_poll_ms=POLL_INTERVAL_MS,
     )
 
 
 async def stream_events(ctx: Any, params: StreamEventsRequestParams) -> StreamEventsResult:
-    job_id, position = _subscription(params)
+    job_id, position, truncated = _subscription(params)
     heartbeat_ms = params.heartbeat_ms or HEARTBEAT_MS
     meta = {SUBSCRIPTION_ID_META_KEY: ctx.request_id}
     loop = asyncio.get_running_loop()
@@ -104,11 +120,14 @@ async def stream_events(ctx: Any, params: StreamEventsRequestParams) -> StreamEv
         )
         await ctx.session.send_notification(notification, related_request_id=ctx.request_id)
 
-    await send("active", EventStreamActive(cursor=str(position), heartbeat_ms=heartbeat_ms))
+    await send(
+        "active",
+        EventStreamActive(cursor=str(position), truncated=truncated, heartbeat_ms=heartbeat_ms),
+    )
     last_sent = loop.time()
     # The stream runs until the client cancels the request.
     while True:
-        for occurrence in _occurrences(job_id, position):
+        for occurrence in _occurrences(job_id, position, include_cursor=True):
             await send("event", occurrence)
             position += 1
             last_sent = loop.time()

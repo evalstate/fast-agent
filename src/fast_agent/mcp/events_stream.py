@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections import deque
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from mcp.client.extension import ClientExtension, NotificationBinding
+from mcp.client.extension import ClientExtension
 from mcp.shared.dispatcher import as_request_id, coerce_request_id
 from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
+from pydantic import ValidationError
 
+from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.events_extension import (
     EVENT_STREAM_NOTIFICATIONS,
     EVENTS_EXTENSION,
     EventStreamFrame,
+    EventStreamTerminated,
 )
 
 if TYPE_CHECKING:
@@ -21,7 +26,14 @@ if TYPE_CHECKING:
 
     from mcp_types import RequestId
 
+logger = get_logger(__name__)
+
 STREAM_OPEN_TIMEOUT_SECONDS = 30.0
+DEFAULT_MAX_STREAM_FRAMES = 1024
+
+
+class EventStreamOverflowError(RuntimeError):
+    """Raised when a push stream buffers more unread frames than its bound."""
 
 
 class EventStream:
@@ -32,88 +44,147 @@ class EventStream:
     the subscription on the server.
     """
 
-    def __init__(self, request: asyncio.Future[object]) -> None:
-        self.request = request
+    def __init__(self, *, max_frames: int = DEFAULT_MAX_STREAM_FRAMES) -> None:
+        if max_frames <= 0:
+            raise ValueError("max_frames must be greater than 0")
+        self.request: asyncio.Future[object] | None = None
         self.frames: deque[EventStreamFrame] = deque()
+        self._max_frames = max_frames
+        self._overflowed = False
+        self._closed = False
+        self._on_close: Callable[[], None] | None = None
         self.changed = asyncio.Event()
-        request.add_done_callback(lambda _: self.changed.set())
+
+    def attach_request(self, request: asyncio.Future[object]) -> None:
+        self.request = request
+        request.add_done_callback(self._on_request_done)
+
+    def _on_request_done(self, _: asyncio.Future[object]) -> None:
+        self._finish_route()
+        self.changed.set()
+
+    def set_on_close(self, callback: Callable[[], None]) -> None:
+        self._on_close = callback
+
+    def has_pending(self) -> bool:
+        return bool(self.frames) or self._overflowed
+
+    def push(self, frame: EventStreamFrame) -> None:
+        if self._closed or self._overflowed:
+            return
+        if len(self.frames) >= self._max_frames and not isinstance(frame, EventStreamTerminated):
+            self._overflowed = True
+            if self.request is not None:
+                self.request.cancel()
+            self.changed.set()
+            return
+        self.frames.append(frame)
+        self.changed.set()
+
+    def _finish_route(self) -> None:
+        if self._on_close is not None:
+            callback, self._on_close = self._on_close, None
+            callback()
 
     def __aiter__(self) -> EventStream:
         return self
 
     async def __anext__(self) -> EventStreamFrame:
-        while not self.frames:
-            if self.request.done():
+        while True:
+            if self.frames:
+                return self.frames.popleft()
+            if self._overflowed:
+                self._finish_route()
+                raise EventStreamOverflowError(
+                    f"Event stream buffer exceeded {self._max_frames} queued frames"
+                )
+            if self.request is not None and self.request.done():
+                self._finish_route()
                 if not self.request.cancelled():
                     self.request.result()
                 raise StopAsyncIteration
             self.changed.clear()
             await self.changed.wait()
-        return self.frames.popleft()
 
     async def aclose(self) -> None:
-        self.request.cancel()
-        await asyncio.gather(self.request, return_exceptions=True)
+        self._closed = True
+        self._finish_route()
+        if self.request is not None:
+            self.request.cancel()
+            await asyncio.gather(self.request, return_exceptions=True)
 
 
 class EventStreamRouter(ClientExtension):
-    """Advertise the Events extension and give each open stream its messages.
+    """Advertise the Events extension and route push notifications in wire order.
 
-    A message names its stream by the id of the ``events/stream`` request.
-    ``ClientSession.send_request`` does not report the id it assigns, so
-    streams open one at a time and the first message with an unknown id
-    belongs to the stream that is opening.
-
-    The SDK queues each notification method separately, so messages of
-    different kinds can arrive out of wire order.
+    Each stream is registered under its caller-minted JSON-RPC request id
+    before ``events/stream`` is sent. Incoming ``notifications/events/*``
+    frames are intercepted synchronously on the dispatcher's receive loop so
+    events, heartbeats, active notices, and termination stay in wire order
+    with each other and with the stream's final response.
     """
 
     identifier = EVENTS_EXTENSION
 
-    def __init__(self, *, open_timeout_seconds: float = STREAM_OPEN_TIMEOUT_SECONDS) -> None:
+    def __init__(
+        self,
+        *,
+        open_timeout_seconds: float = STREAM_OPEN_TIMEOUT_SECONDS,
+        max_frames: int = DEFAULT_MAX_STREAM_FRAMES,
+    ) -> None:
         self._open_timeout_seconds = open_timeout_seconds
+        self._max_frames = max_frames
+        self._next_id = itertools.count(1)
         self._streams: dict[RequestId, EventStream] = {}
-        self._opening: EventStream | None = None
-        self._open_lock = asyncio.Lock()
 
-    def notifications(self) -> list[NotificationBinding[Any]]:
-        return [
-            NotificationBinding(method=method, params_type=frame_type, handler=self._receive)
-            for method, frame_type in EVENT_STREAM_NOTIFICATIONS.items()
-        ]
+    def _unregister(self, subscription_id: RequestId, stream: EventStream) -> None:
+        if self._streams.get(subscription_id) is stream:
+            self._streams.pop(subscription_id, None)
 
-    async def _receive(self, frame: EventStreamFrame) -> None:
-        raw_id = as_request_id((frame.meta or {}).get(SUBSCRIPTION_ID_META_KEY))
+    def intercept_notification(self, method: str, params: Mapping[str, Any] | None) -> bool:
+        """Synchronously route one ``notifications/events/*`` frame in receive order."""
+        frame_type = EVENT_STREAM_NOTIFICATIONS.get(method)
+        if frame_type is None:
+            return False
+        if not isinstance(params, Mapping):
+            return True
+        meta = params.get("_meta")
+        if not isinstance(meta, Mapping):
+            return True
+        raw_id = as_request_id(meta.get(SUBSCRIPTION_ID_META_KEY))
         if raw_id is None:
-            return
+            return True
         subscription_id = coerce_request_id(raw_id)
         stream = self._streams.get(subscription_id)
         if stream is None:
-            stream, self._opening = self._opening, None
-            if stream is None:
-                return
-            self._streams[subscription_id] = stream
-            stream.request.add_done_callback(lambda _: self._streams.pop(subscription_id, None))
-        stream.frames.append(frame)
-        stream.changed.set()
+            return True
+        try:
+            frame = frame_type.model_validate(params)
+        except ValidationError:
+            logger.debug(f"Ignoring malformed {method} notification", exc_info=True)
+            return True
+        stream.push(frame)
+        return True
 
-    async def open(self, send: Callable[[], Awaitable[object]]) -> EventStream:
+    async def open(self, send: Callable[[RequestId], Awaitable[object]]) -> EventStream:
         """Send an ``events/stream`` request and return its stream once a message arrives.
 
         Raises what the request raises when the server rejects it, and
         ``TimeoutError`` when the server stays silent.
         """
-        async with self._open_lock:
-            stream = self._opening = EventStream(asyncio.ensure_future(send()))
-            try:
-                async with asyncio.timeout(self._open_timeout_seconds):
-                    await stream.changed.wait()
-                if not stream.frames:
-                    await stream.request
-                    raise RuntimeError("The server closed the event stream before any message")
-            except BaseException:
-                await stream.aclose()
-                raise
-            finally:
-                self._opening = None
+        request_id: RequestId = f"events-stream-{next(self._next_id)}"
+        stream = EventStream(max_frames=self._max_frames)
+        self._streams[request_id] = stream
+        stream.set_on_close(lambda: self._unregister(request_id, stream))
+        stream.attach_request(asyncio.ensure_future(send(request_id)))
+        try:
+            async with asyncio.timeout(self._open_timeout_seconds):
+                await stream.changed.wait()
+            if not stream.has_pending():
+                assert stream.request is not None
+                await stream.request
+                raise RuntimeError("The server closed the event stream before any message")
+        except BaseException:
+            await stream.aclose()
+            raise
         return stream

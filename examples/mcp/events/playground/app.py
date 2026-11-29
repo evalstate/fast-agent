@@ -204,13 +204,13 @@ class StoredEvent:
     timestamp: datetime
     data: dict[str, Any]
 
-    def to_occurrence(self) -> EventOccurrence:
+    def to_occurrence(self, *, include_cursor: bool = False) -> EventOccurrence:
         return EventOccurrence(
             event_id=self.event_id,
             name=self.name,
             timestamp=self.timestamp.isoformat(),
             data=self.data,
-            cursor=str(self.stream_seq),
+            cursor=str(self.stream_seq) if include_cursor else None,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -232,7 +232,6 @@ class PlaygroundState:
     streams: dict[tuple[str, str], list[StoredEvent]] = field(default_factory=dict)
     stream_totals: dict[tuple[str, str], int] = field(default_factory=dict)
     pending_gaps: set[tuple[str, str]] = field(default_factory=set)
-    gap_epochs: dict[tuple[str, str], int] = field(default_factory=dict)
     forbidden_keys: set[tuple[str, str]] = field(default_factory=set)
     poll_log: list[dict[str, Any]] = field(default_factory=list)
     recent_events: list[dict[str, Any]] = field(default_factory=list)
@@ -264,22 +263,14 @@ class PlaygroundState:
         self.notify_browser(payload)
         self.wake_streams()
 
-    def has_active_poller(self, key: tuple[str, str]) -> bool:
-        window = max((self.poll_interval_ms * 4) / 1000.0, 20.0)
-        ts = self.last_polled.get(key)
-        return ts is not None and ts >= time.monotonic() - window
-
-    def has_open_push_stream(self, key: tuple[str, str]) -> bool:
-        target = f"{key[0]}:{key[1]}"
-        return any(info.get("key") == target for info in self.open_streams.values())
-
     def arm_gap(self, key: tuple[str, str]) -> None:
         self.touch()
-        self.gap_epochs[key] = self.gap_epochs.get(key, 0) + 1
-        # Arm poll-side one-shot marker when a poller is active or no push stream is open,
-        # so concurrent push and poll subscribers each observe the gap without stealing it.
-        if self.has_active_poller(key) or not self.has_open_push_stream(key):
-            self.pending_gaps.add(key)
+        # Arm both the next-poll one-shot marker and every matching currently open push stream.
+        self.pending_gaps.add(key)
+        target = f"{key[0]}:{key[1]}"
+        for info in self.open_streams.values():
+            if info.get("key") == target:
+                info["pending_gap"] = True
         self.notify({"kind": "fault", "reason": "gap_armed", "name": key[0]})
 
     def active_streams(self) -> list[str]:
@@ -384,14 +375,14 @@ class RoomRegistry:
         if len(self._rooms) > MAX_ROOMS:
             evictable = sorted(
                 (
-                    (room.last_touched, rid)
+                    (bool(room.open_streams or room.subscribers), room.last_touched, rid)
                     for rid, room in self._rooms.items()
                     if rid != PUBLIC_ROOM_ID
                 ),
-                key=lambda item: item[0],
+                key=lambda item: (item[0], item[1]),
             )
             overflow = len(self._rooms) - MAX_ROOMS
-            for _, rid in evictable[:overflow]:
+            for _, _, rid in evictable[:overflow]:
                 self._rooms.pop(rid, None)
 
 
@@ -583,18 +574,22 @@ async def stream_events(ctx: Any, params: StreamEventsRequestParams) -> StreamEv
         raise MCPError(EVENTS_FORBIDDEN, "Subscription revoked by server")
 
     heartbeat_ms = max(1_000, min(params.heartbeat_ms or DEFAULT_HEARTBEAT_MS, MAX_HEARTBEAT_MS))
+    heartbeat_s = heartbeat_ms / 1000.0
     meta = {SUBSCRIPTION_ID_META_KEY: ctx.request_id}
+    loop = asyncio.get_running_loop()
+    last_sent = loop.time()
 
     async def send(kind: str, frame: BaseModel) -> None:
+        nonlocal last_sent
         notification = Notification[dict[str, Any], str](
             method=f"notifications/events/{kind}",
             params=frame.model_dump(by_alias=True, exclude_none=True) | {"_meta": meta},
         )
         await ctx.session.send_notification(notification, related_request_id=ctx.request_id)
+        last_sent = loop.time()
 
-    # Take the wake-up event and gap epoch before reading, so an emit or gap during send is not missed.
+    # Take the wake-up event before reading, so an emit or gap during send is not missed.
     changed = state.changed
-    seen_gap_epoch = state.gap_epochs.get(key, 0)
     if params.cursor is None:
         events, position, truncated = [], state.stream_totals.get(key, 0), False
     else:
@@ -608,7 +603,9 @@ async def stream_events(ctx: Any, params: StreamEventsRequestParams) -> StreamEv
     if params.max_age_ms is not None and params.max_age_ms >= 0:
         cutoff = datetime.now(UTC) - timedelta(milliseconds=params.max_age_ms)
         recent = [ev for ev in events if ev.timestamp >= cutoff]
-        truncated = truncated or len(recent) < len(events)
+        if len(recent) < len(events):
+            truncated = True
+            position = recent[0].stream_seq - 1 if recent else events[-1].stream_seq
         events = recent
 
     state.push_stream_count += 1
@@ -621,6 +618,7 @@ async def stream_events(ctx: Any, params: StreamEventsRequestParams) -> StreamEv
         "opened_at": datetime.now(UTC).isoformat(),
         "cursor": str(position),
         "delivered": 0,
+        "pending_gap": False,
     }
     state.open_streams[stream_id] = info
     state.notify_browser({"kind": "state"})
@@ -633,7 +631,7 @@ async def stream_events(ctx: Any, params: StreamEventsRequestParams) -> StreamEv
         while True:
             delivered_now = 0
             for ev in events:
-                await send("event", ev.to_occurrence())
+                await send("event", ev.to_occurrence(include_cursor=True))
                 position = ev.stream_seq
                 info["delivered"] += 1
                 delivered_now += 1
@@ -650,8 +648,9 @@ async def stream_events(ctx: Any, params: StreamEventsRequestParams) -> StreamEv
                     }
                 )
 
+            remaining = max(0.0, (last_sent + heartbeat_s) - loop.time())
             try:
-                async with asyncio.timeout(heartbeat_ms / 1000):
+                async with asyncio.timeout(remaining):
                     await changed.wait()
             except TimeoutError:
                 state.touch()
@@ -661,12 +660,11 @@ async def stream_events(ctx: Any, params: StreamEventsRequestParams) -> StreamEv
                 state.notify_browser({"kind": "fault", "reason": "forbidden", "name": params.name})
                 error = ErrorData(code=EVENTS_FORBIDDEN, message="Subscription revoked by server")
                 await send("terminated", EventStreamTerminated(error=error))
-                return StreamEventsResult()
+                return StreamEventsResult.model_validate({"_meta": meta})
             changed = state.changed
             events, position, truncated = _events_after(state, key, position)
-            current_gap_epoch = state.gap_epochs.get(key, 0)
-            if current_gap_epoch > seen_gap_epoch:
-                seen_gap_epoch = current_gap_epoch
+            if info["pending_gap"]:
+                info["pending_gap"] = False
                 truncated = True
             if truncated:
                 state.notify_browser(
@@ -878,7 +876,10 @@ async def http_stats(request: Request) -> JSONResponse:
             "active_streams": state.active_streams(),
             "pending_gaps": [f"{k[0]}:{k[1]}" for k in sorted(state.pending_gaps)],
             "forbidden": [f"{k[0]}:{k[1]}" for k in sorted(state.forbidden_keys)],
-            "open_streams": list(state.open_streams.values()),
+            "open_streams": [
+                {k: v for k, v in info.items() if k != "pending_gap"}
+                for info in state.open_streams.values()
+            ],
             "event_count": state.event_seq,
             "poll_count": len(state.poll_log),
             "recent_events": state.recent_events[-15:],

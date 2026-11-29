@@ -60,7 +60,9 @@ class _FakeEventsAggregator:
         arguments: dict[str, Any] | None = None,
         *,
         cursor: str | None = None,
+        max_age_ms: int | None = None,
     ) -> OpenEventStream:
+        del server_name, name, arguments, cursor, max_age_ms
         raise NotImplementedError
 
     async def poll_events(

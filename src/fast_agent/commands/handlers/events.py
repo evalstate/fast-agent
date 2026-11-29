@@ -233,9 +233,22 @@ async def handle_events(
                 "events subscribe",
             )
         elif action == "poll" and len(rest) == 1:
-            if not aggregator.events.poll_now(rest[0]):
-                raise ValueError(f"No active subscription with id '{rest[0]}'")
-            _add_markdown(outcome, f"Checking `{rest[0]}` now.", "events poll")
+            key = rest[0]
+            live_push = aggregator.events.is_push_stream_open(key)
+            if not aggregator.events.poll_now(key):
+                raise ValueError(f"No active subscription with id '{key}'")
+            if live_push:
+                _add_markdown(
+                    outcome,
+                    f"Subscription `{key}` is already on a live push stream.",
+                    "events poll",
+                )
+            else:
+                sub = aggregator.events.subscription(key)
+                if sub is not None and sub.delivery == "push":
+                    _add_markdown(outcome, f"Reopening push stream for `{key}` now.", "events poll")
+                else:
+                    _add_markdown(outcome, f"Checking `{key}` now.", "events poll")
         elif action == "unsubscribe" and len(rest) == 1:
             message = await _unsubscribe(aggregator, rest[0])
             await _persist_session_events(ctx, cast("AgentProtocol", agent))

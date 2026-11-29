@@ -20,6 +20,7 @@ from fast_agent.mcp.events_extension import (
     ListEventsResult,
     PollEventsResult,
 )
+from fast_agent.mcp.events_stream import EventStreamOverflowError
 from fast_agent.mcp.events_subscriptions import (
     EventInboxItem,
     EventSubscriptionManager,
@@ -83,6 +84,7 @@ class _Poller:
         self.delivery = ["poll"] if delivery is None else delivery
         self.streams = list(streams or [])
         self.stream_cursors: list[str | None] = []
+        self.stream_max_age_ms: list[int | None] = []
         self.persistent = True
         self.cursors: list[str | None] = []
         self.max_ages: list[int | None] = []
@@ -128,11 +130,13 @@ class _Poller:
         arguments: dict[str, Any] | None = None,
         *,
         cursor: str | None = None,
+        max_age_ms: int | None = None,
     ) -> AsyncGenerator[EventStreamFrame]:
         del server_name, name, arguments
         if not self.streams:
             await asyncio.Event().wait()
         self.stream_cursors.append(cursor)
+        self.stream_max_age_ms.append(max_age_ms)
         stream = self.streams.pop(0)
         if isinstance(stream, Exception):
             raise stream
@@ -1384,4 +1388,141 @@ async def test_once_push_subscription_completes_and_holds_consumed_cursor_until_
     assert [item.kind for item in manager.take()] == ["event"]
     assert subscription.consumed_cursor == "c2"
     assert poller.stream_cursors == [None]
+    await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_push_opaque_repeating_cursors_and_null_replay_reset() -> None:
+    # Repeating opaque tokens and non-monotonic numeric strings must be preserved verbatim on reconnect.
+    poller = _Poller(
+        [],
+        delivery=["push"],
+        streams=[
+            _stream(
+                EventStreamActive(cursor="OPEN"),
+                _occurrence("CLOSED", "CLOSED"),
+                _occurrence("REOPENED", "OPEN"),
+                ends="closed",
+            ),
+            _stream(
+                EventStreamActive(cursor="12"),
+                EventStreamHeartbeat(cursor="4"),
+                ends="closed",
+            ),
+            _stream(EventStreamActive(cursor="4")),
+        ],
+    )
+    manager = _manager(poller, _Sleeps())
+
+    subscription = await manager.subscribe("demo", EVENT, ARGS)
+    await _until(lambda: len(poller.stream_cursors) == 3)
+
+    assert poller.stream_cursors == [None, "OPEN", "4"]
+    assert subscription.cursor == "4"
+    await manager.aclose()
+
+    # Restoring a non-null cursor against an emit-only server (active cursor=None) clears replay state.
+    emit_only = _Poller(
+        [],
+        delivery=["push"],
+        streams=[
+            _stream(EventStreamActive(cursor=None), ends="closed"),
+            _stream(EventStreamActive(cursor=None)),
+        ],
+    )
+    emit_manager = _manager(emit_only, _Sleeps())
+    resumed = await emit_manager.subscribe(
+        "demo", EVENT, ARGS, cursor="stale-cursor", delivery="push"
+    )
+    await _until(lambda: len(emit_only.stream_cursors) == 2)
+
+    assert emit_only.stream_cursors == ["stale-cursor", None]
+    assert resumed.cursor is None
+    assert resumed.consumed_cursor is None
+    await emit_manager.aclose()
+
+    # Poll parity: restoring a non-null cursor when server returns cursor=None clears replay state too.
+    poll_emit_only = _Poller(
+        [PollEventsResult(cursor=None), PollEventsResult(cursor=None)],
+        delivery=["poll"],
+    )
+    poll_emit_manager = _manager(poll_emit_only, _Sleeps())
+    resumed_poll = await poll_emit_manager.subscribe(
+        "demo", EVENT, ARGS, cursor="stale-cursor", delivery="poll"
+    )
+    await _until(lambda: len(poll_emit_only.cursors) >= 2)
+
+    assert poll_emit_only.cursors[:2] == ["stale-cursor", None]
+    assert resumed_poll.cursor is None
+    assert resumed_poll.consumed_cursor is None
+    await poll_emit_manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_push_overflow_recovery_replays_with_cursor_and_emits_gap_when_emit_only() -> None:
+    # 1. With a non-null cursor, accepted prefix advances cursor and reconnect replays without a spurious gap.
+    durable = _Poller(
+        [],
+        delivery=["push"],
+        streams=[
+            _stream(
+                EventStreamActive(cursor="c0"),
+                _occurrence("RUNNING", "c1"),
+                ends=EventStreamOverflowError("overflow"),
+            ),
+            _stream(EventStreamActive(cursor="c1"), _occurrence("DONE", "c2")),
+        ],
+    )
+    durable_manager = _manager(durable, _Sleeps())
+    durable_sub = await durable_manager.subscribe("demo", EVENT, ARGS)
+    await _until(lambda: durable_sub.cursor == "c2")
+
+    assert durable.stream_cursors == [None, "c1"]
+    assert [item.kind for item in durable_manager.take()] == ["event", "event"]
+    await durable_manager.aclose()
+
+    # 2. Emit-only stream (cursor=None) cannot replay dropped frames, so overflow enqueues a gap notice.
+    emit_only = _Poller(
+        [],
+        delivery=["push"],
+        streams=[
+            _stream(EventStreamActive(cursor=None), ends=EventStreamOverflowError("overflow")),
+            _stream(EventStreamActive(cursor=None)),
+        ],
+    )
+    emit_manager = _manager(emit_only, _Sleeps())
+    await emit_manager.subscribe("demo", EVENT, ARGS)
+    await _until(lambda: emit_manager.pending_count == 1)
+
+    [gap] = emit_manager.take()
+    assert gap.kind == "gap"
+    assert gap.detail is not None and "overflowed" in gap.detail
+    await emit_manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_push_resume_passes_max_age_ms_on_initial_open_only() -> None:
+    poller = _Poller(
+        [],
+        delivery=["push"],
+        streams=[
+            _stream(EventStreamActive(cursor="c1"), ends="closed"),
+            _stream(EventStreamActive(cursor="c1")),
+        ],
+    )
+    sleeps = _Sleeps()
+    manager = _manager(poller, sleeps)
+
+    await manager.subscribe(
+        "demo",
+        EVENT,
+        ARGS,
+        cursor="c0",
+        max_age_ms=86_400_000,
+        delivery="push",
+    )
+    await _until(lambda: len(poller.stream_cursors) == 2)
+
+    assert poller.stream_cursors == ["c0", "c1"]
+    assert poller.stream_max_age_ms == [86_400_000, None]
     await manager.aclose()

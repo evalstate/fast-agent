@@ -3268,7 +3268,9 @@ async def test_events_command_completions_subcommands_servers_events_args_and_id
             arguments: dict[str, Any] | None = None,
             *,
             cursor: str | None = None,
+            max_age_ms: int | None = None,
         ) -> OpenEventStream:
+            del server_name, name, arguments, cursor, max_age_ms
             raise NotImplementedError
 
         def events_capable_servers(self) -> frozenset[str]:
@@ -3295,6 +3297,7 @@ async def test_events_command_completions_subcommands_servers_events_args_and_id
                         },
                     ),
                     EventDescriptor(name="job.log_line", delivery=["push"]),
+                    EventDescriptor(name="job.webhook_alert", delivery=["webhook"]),
                 ]
             )
 
@@ -3342,22 +3345,32 @@ async def test_events_command_completions_subcommands_servers_events_args_and_id
     await asyncio.sleep(0)
     assert aggregator.list_calls == 1
 
-    # 4. Cached descriptors: pollable only (including quoted server name with spaces)
-    assert _complete("/events subscribe jobs ") == ["job.status_changed"]
+    # 4. Cached descriptors: poll and usable push (webhook-only hidden)
+    assert _complete("/events subscribe jobs ") == ["job.status_changed", "job.log_line"]
     await aggregator.events.list_descriptors("my jobs")
-    assert _complete("/events subscribe 'my jobs' ") == ["job.status_changed"]
+    assert _complete("/events subscribe 'my jobs' ") == ["job.status_changed", "job.log_line"]
     assert _complete("/events subscribe 'my jobs' job.status_changed ") == [
         "job_id=",
         "verbose=",
         "--no-wake",
         "--once",
         "--every",
+        "--poll",
+        "--push",
     ]
 
-    # 5. Arguments (required first) + flags, skipping present keys/flags
+    # 5. Arguments (required first) + flags, skipping present keys/flags (and --poll/--push mutually exclusive)
     args_and_flags = _complete("/events subscribe jobs job.status_changed ")
-    assert args_and_flags == ["job_id=", "verbose=", "--no-wake", "--once", "--every"]
-    assert _complete("/events subscribe jobs job.status_changed job_id=abc --wake ") == [
+    assert args_and_flags == [
+        "job_id=",
+        "verbose=",
+        "--no-wake",
+        "--once",
+        "--every",
+        "--poll",
+        "--push",
+    ]
+    assert _complete("/events subscribe jobs job.status_changed job_id=abc --wake --push ") == [
         "verbose=",
         "--once",
         "--every",
