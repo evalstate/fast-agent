@@ -1,351 +1,2315 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>MCP Tasks Playground (SEP-2663)</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MCP Tasks Test Lab</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
   <style>
     :root {
-      --bg: #0b1020;
-      --panel: #131b31;
-      --panel-alt: #18223d;
-      --border: #263356;
-      --text: #e6ecf8;
-      --muted: #93a4c7;
-      --accent: #60a5fa;
-      --ok: #22c55e;
-      --warn: #f59e0b;
-      --err: #ef4444;
-      --purple: #a78bfa;
+      color-scheme: light;
+      --bg: #eceef2;
+      --surface: #ffffff;
+      --surface-subtle: #f5f6f9;
+      --border: #d4dae3;
+      --border-strong: #b4becd;
+      --ink: #12161f;
+      --muted: #4c5667;
+      --accent: #1849d6;
+      --accent-hover: #1239aa;
+      --warm: #c84323;
+      --warm-soft: #fdf1ee;
+      --ok: #16794b;
+      --amber: #b45309;
+      --amber-soft: #fffbeb;
+      --amber-border: #fcd34d;
+      --scope-bg: #0d121c;
+      --scope-border: #202a3d;
+      --scope-ink: #e5ebf5;
+      --scope-muted: #8c9bb3;
+      --scope-emit: #3b82f6;
+      --scope-push: #38bdf8;
+      --scope-poll: #34d399;
+      --scope-fault: #f97316;
+      --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --text-heading: 1.125rem;
+      --text-body: 0.9375rem;
+      --text-sm: 0.8125rem;
+      --radius: 10px;
+      --radius-sm: 6px;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
     }
+
     * { box-sizing: border-box; }
+
+    html, body {
+      overflow-x: clip;
+    }
+
     body {
       margin: 0;
-      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
       background: var(--bg);
-      color: var(--text);
-      line-height: 1.45;
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: var(--text-body);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
-    header {
+
+    a {
+      color: var(--ink);
+      text-decoration: none;
+    }
+
+    a:hover {
+      color: var(--accent);
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(236, 238, 242, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0.8rem 1.5rem;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
-      padding: 16px 24px;
-      border-bottom: 1px solid var(--border);
-      background: var(--panel);
+      gap: 1rem;
+    }
+
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 0.75rem;
+      min-width: 0;
+    }
+
+    .brand-title {
+      font-size: 1.125rem;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      white-space: nowrap;
+    }
+
+    .brand-room {
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .nav {
+      display: flex;
+      align-items: center;
+      gap: 1.25rem;
+      font-size: var(--text-sm);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .nav a {
+      color: var(--muted);
+      transition: color 160ms var(--ease);
+    }
+
+    .nav a:hover {
+      color: var(--ink);
+    }
+
+    .page {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 1.5rem 1.5rem 3rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.35rem;
+    }
+
+    /* Opening workspace band */
+    .opening {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: 1.5rem;
+      align-items: stretch;
+    }
+
+    .opening > * {
+      min-width: 0;
+    }
+
+    .opening-left {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+    }
+
+    h1 {
+      margin: 0 0 0.5rem;
+      font-size: clamp(1.75rem, 3vw, 2.35rem);
+      font-weight: 600;
+      line-height: 1.08;
+      letter-spacing: -0.03em;
+      color: var(--ink);
+    }
+
+    .opening-lead {
+      margin: 0 0 1.1rem;
+      max-width: 54ch;
+      color: var(--muted);
+      font-size: var(--text-body);
+    }
+
+    .connect-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 0.85rem 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+
+    .connect-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.65rem;
       flex-wrap: wrap;
     }
-    .brand { display: flex; align-items: center; gap: 12px; }
-    .brand img { width: 28px; height: 28px; }
-    .brand h1 { font-size: 1.1rem; margin: 0; }
-    .pill {
+
+    .segmented {
+      display: inline-flex;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .segmented button,
+    .segmented label {
+      position: relative;
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      padding: 4px 10px;
-      border-radius: 999px;
+      justify-content: center;
+      margin: 0;
+      padding: 0.3rem 0.62rem;
+      border: 0;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 150ms var(--ease), color 150ms var(--ease);
+    }
+
+    .segmented button[aria-selected="true"] {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 1px 2px rgba(18, 22, 31, 0.08);
+    }
+
+    .command-row {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+    }
+
+    .command-code {
+      flex: 1;
+      min-width: 0;
+      padding: 0.54rem 0.72rem;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      color: var(--ink);
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0.5rem 0.95rem;
+      border: 1px solid var(--accent);
+      border-radius: var(--radius-sm);
+      background: var(--accent);
+      color: #ffffff;
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 150ms var(--ease), border-color 150ms var(--ease), transform 120ms var(--ease);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .btn-primary:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0.46rem 0.82rem;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 150ms var(--ease), border-color 150ms var(--ease);
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      background: var(--surface-subtle);
+      border-color: var(--ink);
+    }
+
+    .btn-waiting {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0.46rem 0.82rem;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      color: var(--muted);
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 160ms var(--ease), border-color 160ms var(--ease), color 160ms var(--ease);
+    }
+
+    .btn-waiting:hover:not(:disabled) {
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    .btn-danger {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0.46rem 0.82rem;
+      border: 1px solid #e6b4a8;
+      border-radius: var(--radius-sm);
+      background: var(--warm-soft);
+      color: var(--warm);
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 150ms var(--ease), border-color 150ms var(--ease);
+    }
+
+    .btn-danger:hover:not(:disabled) {
+      background: #fae2dc;
+      border-color: var(--warm);
+    }
+
+    .btn-compact {
+      padding: 0.3rem 0.65rem;
       font-size: 0.78rem;
-      background: var(--panel-alt);
+    }
+
+    button:disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+    }
+
+    .toast {
+      min-height: 1.2rem;
+      font-size: var(--text-sm);
+      color: var(--ok);
+      font-weight: 500;
+    }
+
+    .toast.is-error {
+      color: var(--warm);
+    }
+
+    /* Compact live hardware-styled oscilloscope monitor */
+    .scope-unit {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 0.85rem;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .scope-screen {
+      background: var(--scope-bg);
+      border: 1px solid var(--scope-border);
+      border-radius: var(--radius-sm);
+      padding: 0.55rem 0.65rem 0.45rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+
+    .scope-screen-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      color: var(--scope-muted);
+    }
+
+    .scope-leds {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.85rem;
+    }
+
+    .led-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      color: var(--scope-muted);
+      transition: color 180ms var(--ease);
+    }
+
+    .led-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #28354d;
+      transition: background-color 160ms var(--ease), box-shadow 160ms var(--ease);
+    }
+
+    .led-item.lit-task {
+      color: var(--scope-ink);
+    }
+
+    .led-item.lit-task .led-dot {
+      background: var(--scope-emit);
+      box-shadow: 0 0 8px rgba(59, 130, 246, 0.9);
+    }
+
+    .led-item.carrier-on {
+      color: #bae6fd;
+    }
+
+    .led-item.carrier-on .led-dot {
+      background: var(--scope-push);
+      box-shadow: 0 0 6px rgba(56, 189, 248, 0.65);
+    }
+
+    .led-item.lit-input {
+      color: var(--scope-ink);
+    }
+
+    .led-item.lit-input .led-dot {
+      background: var(--scope-push);
+      box-shadow: 0 0 9px rgba(56, 189, 248, 0.95);
+    }
+
+    .led-item.lit-poll {
+      color: var(--scope-ink);
+    }
+
+    .led-item.lit-poll .led-dot {
+      background: var(--scope-poll);
+      box-shadow: 0 0 8px rgba(52, 211, 153, 0.9);
+    }
+
+    .led-item.lit-fault {
+      color: var(--scope-ink);
+    }
+
+    .led-item.lit-fault .led-dot {
+      background: var(--scope-fault);
+      box-shadow: 0 0 8px rgba(249, 115, 22, 0.9);
+    }
+
+    .scope-unit.tasks-disabled #led-task {
+      color: #5b687e;
+      opacity: 0.7;
+    }
+
+    .scope-unit.tasks-disabled #led-task .led-dot {
+      background: #334155;
+      box-shadow: none;
+    }
+
+    .scope-unit.tasks-disabled #trace-task {
+      stroke: #475569;
+      stroke-dasharray: 3 3;
+      opacity: 0.55;
+    }
+
+    .scope-unit.tasks-disabled #label-task {
+      fill: #475569;
+      opacity: 0.65;
+    }
+
+    .scope-unit.tasks-disabled.no-input-carrier #led-input {
+      color: #5b687e;
+      opacity: 0.7;
+    }
+
+    .scope-unit.tasks-disabled.no-input-carrier #led-input .led-dot {
+      background: #334155;
+      box-shadow: none;
+    }
+
+    .scope-unit.tasks-disabled.no-input-carrier #trace-input {
+      stroke: #475569;
+      stroke-dasharray: 3 3;
+      opacity: 0.55;
+    }
+
+    .scope-unit.tasks-disabled.no-input-carrier #label-input {
+      fill: #475569;
+      opacity: 0.65;
+    }
+
+    .scope-canvas {
+      width: 100%;
+      height: 118px;
+      display: block;
+    }
+
+    .scope-readout {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.5rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .readout-value.is-muted {
+      color: var(--muted);
+    }
+
+    .readout-label {
+      display: block;
+      font-size: var(--text-sm);
+      color: var(--muted);
+    }
+
+    .readout-value {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: var(--text-body);
+      font-weight: 500;
+      color: var(--ink);
+    }
+
+    .scope-status-line {
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      color: var(--muted);
+      padding-top: 0.55rem;
+      border-top: 1px solid var(--border);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Sections */
+    .section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.25rem 1.4rem;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+      margin-bottom: 0.85rem;
+    }
+
+    h2 {
+      margin: 0;
+      font-size: var(--text-heading);
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      display: inline-flex;
+      align-items: center;
+      gap: 0.55rem;
+      flex-wrap: wrap;
+    }
+
+    h3 {
+      margin: 0;
+      font-size: var(--text-body);
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .mono-sub {
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      font-weight: 400;
+      color: var(--muted);
+      margin-left: 0.35rem;
+    }
+
+    .section-note {
+      margin: 0;
+      font-size: var(--text-sm);
+      color: var(--muted);
+    }
+
+    .section-note code {
+      font-family: var(--font-mono);
+      color: var(--ink);
+    }
+
+    /* Guided prompts list */
+    .prompt-list {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .prompt-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 0.75rem 1.25rem;
+      align-items: center;
+      padding: 0.9rem 0;
+      border-top: 1px solid var(--border);
+    }
+
+    .prompt-row:first-child {
+      padding-top: 0.2rem;
+      border-top: 0;
+    }
+
+    .prompt-row:last-child {
+      padding-bottom: 0;
+    }
+
+    .prompt-row > div {
+      min-width: 0;
+    }
+
+    .prompt-title {
+      margin: 0 0 0.25rem;
+      font-size: var(--text-body);
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .prompt-input {
+      margin: 0 0 0.3rem;
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      line-height: 1.45;
+      color: var(--ink);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 0.45rem 0.68rem;
+      display: block;
+      width: 100%;
+      resize: vertical;
+      min-height: 2.35rem;
+      transition: border-color 150ms var(--ease), background-color 150ms var(--ease);
+    }
+
+    .prompt-input:focus {
+      outline: none;
+      border-color: var(--accent);
+      background: var(--surface);
+    }
+
+    .prompt-step {
+      margin: 0;
+      font-size: var(--text-sm);
+      color: var(--muted);
+    }
+
+    .prompt-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      align-items: center;
+      justify-content: flex-end;
+      max-width: 340px;
+    }
+
+    .tui-group {
+      margin-top: 1.15rem;
+      padding-top: 1rem;
+      border-top: 1px solid var(--border);
+    }
+
+    .tui-group-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 0.65rem;
+    }
+
+    .tui-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.55rem 1.5rem;
+    }
+
+    .tui-cmd {
+      display: flex;
+      align-items: baseline;
+      gap: 0.65rem;
+      font-size: var(--text-sm);
+      color: var(--muted);
+      padding: 0.38rem 0.55rem;
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      text-align: left;
+      font-family: var(--font-sans);
+      transition: border-color 150ms var(--ease), background-color 150ms var(--ease);
+    }
+
+    .tui-cmd:hover {
+      border-color: var(--border-strong);
+      background: var(--surface);
+    }
+
+    .tui-cmd code {
+      font-family: var(--font-mono);
+      color: var(--ink);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    /* Control deck */
+    .spawn-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+
+    .field-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.65rem;
+      align-items: flex-end;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+      flex: 1;
+      min-width: 160px;
+    }
+
+    .field-compact {
+      flex: 0 0 auto;
+      min-width: 130px;
+      max-width: 170px;
+    }
+
+    .field label {
+      font-size: var(--text-sm);
+      color: var(--muted);
+      font-weight: 500;
+    }
+
+    input[type="text"],
+    input[type="number"] {
+      width: 100%;
+      padding: 0.46rem 0.62rem;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      transition: border-color 150ms var(--ease);
+    }
+
+    input[type="text"]:focus,
+    input[type="number"]:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    .action-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.55rem;
+      align-items: center;
+    }
+
+    .fault-bar {
+      margin-top: 1.15rem;
+      padding-top: 1rem;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+
+    .toggle-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 0.75rem 1rem;
+      padding: 0.75rem 0.9rem;
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+    }
+
+    .toggle-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.65rem;
+    }
+
+    .toggle-switch {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.44rem 0.8rem;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 150ms var(--ease), border-color 150ms var(--ease);
+    }
+
+    .toggle-switch:hover {
+      border-color: var(--ink);
+    }
+
+    .toggle-switch-track {
+      position: relative;
+      width: 30px;
+      height: 17px;
+      border-radius: 999px;
+      background: #cbd5e1;
+      transition: background-color 160ms var(--ease);
+      flex: 0 0 auto;
+    }
+
+    .toggle-switch-track::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 13px;
+      height: 13px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.25);
+      transition: transform 160ms var(--ease);
+    }
+
+    .toggle-switch[aria-pressed="true"] .toggle-switch-track {
+      background: var(--accent);
+    }
+
+    .toggle-switch[aria-pressed="true"] .toggle-switch-track::after {
+      transform: translateX(13px);
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.2rem 0.56rem;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+    }
+
+    .status-pill.pill-on {
+      border-color: #93c5fd;
+      background: #eff6ff;
+      color: #1d4ed8;
+    }
+
+    .status-pill.pill-off {
+      border-color: var(--border);
+      background: var(--surface-subtle);
+      color: var(--muted);
+    }
+
+    .status-pill.pill-working {
+      border-color: #93c5fd;
+      background: #eff6ff;
+      color: #1d4ed8;
+    }
+
+    .status-pill.pill-input_required {
+      border-color: var(--amber-border);
+      background: var(--amber-soft);
+      color: var(--amber);
+    }
+
+    .status-pill.pill-completed {
+      border-color: #86efac;
+      background: #f0fdf4;
+      color: #15803d;
+    }
+
+    .status-pill.pill-failed {
+      border-color: #fca5a5;
+      background: #fef2f2;
+      color: #b91c1c;
+    }
+
+    .status-pill.pill-cancelled {
+      border-color: #cbd5e1;
+      background: #f1f5f9;
+      color: #475569;
+    }
+
+    .fault-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem 1rem;
+      align-items: flex-end;
+      justify-content: space-between;
+    }
+
+    .fault-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      align-items: flex-end;
+    }
+
+    .fault-notes {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.5rem 1.5rem;
+      font-size: var(--text-sm);
+      color: var(--muted);
+    }
+
+    .fault-notes p {
+      margin: 0;
+    }
+
+    .fault-notes strong {
+      color: var(--ink);
+      font-weight: 500;
+    }
+
+    .fault-notes code {
+      font-family: var(--font-mono);
+      color: var(--ink);
+    }
+
+    .is-disabled {
+      opacity: 0.55;
+    }
+
+    /* Tasks roster */
+    .roster-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+
+    .task-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      padding: 0.8rem 0.95rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+
+    .task-card.is-input-required {
+      border-color: var(--amber-border);
+      background: #fffdf5;
+    }
+
+    .task-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.6rem;
+      flex-wrap: wrap;
+    }
+
+    .task-title-group {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .task-title {
+      font-weight: 600;
+      font-size: var(--text-body);
+      color: var(--ink);
+    }
+
+    .mono-tag {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      font-weight: 500;
+      padding: 0.08rem 0.42rem;
+      border-radius: 4px;
+      background: var(--surface);
       border: 1px solid var(--border);
       color: var(--muted);
     }
-    .pill strong { color: var(--text); }
-    main { max-width: 1180px; margin: 0 auto; padding: 20px 24px 48px; display: grid; gap: 18px; }
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px;
+
+    .client-tag {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      font-weight: 500;
+      padding: 0.08rem 0.44rem;
+      border-radius: 4px;
+      background: #e0f2fe;
+      border: 1px solid #bae6fd;
+      color: #0369a1;
     }
-    .card h2 { margin: 0 0 10px; font-size: 0.96rem; color: var(--text); }
-    .muted { color: var(--muted); font-size: 0.85rem; }
-    code, pre {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.82rem;
-    }
-    .cmd-box {
+
+    .task-meta {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
       display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      background: #0a0f1d;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 9px 12px;
-      margin-bottom: 8px;
-      overflow-x: auto;
-    }
-    button {
-      background: var(--panel-alt);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 6px 11px;
-      font-size: 0.8rem;
-      cursor: pointer;
-      transition: border-color 0.15s, background 0.15s;
-    }
-    button:hover { border-color: var(--accent); background: #1e2c4f; }
-    button.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
-    button.primary:hover { background: #1d4ed8; }
-    button.danger { border-color: #7f1d1d; color: #fca5a5; }
-    button.danger:hover { background: #450a0a; border-color: var(--err); }
-    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-    input[type="text"], input[type="number"] {
-      background: #0a0f1d;
-      border: 1px solid var(--border);
-      color: var(--text);
-      border-radius: 7px;
-      padding: 6px 10px;
-      font-size: 0.82rem;
-    }
-    .task-list { display: grid; gap: 12px; }
-    .task-card {
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 13px;
-      display: grid;
-      gap: 9px;
-    }
-    .task-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
       flex-wrap: wrap;
+      gap: 0.35rem 0.9rem;
     }
-    .badge {
-      padding: 2px 9px;
-      border-radius: 999px;
-      font-size: 0.74rem;
-      font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.03em;
+
+    .task-status-msg {
+      font-size: var(--text-sm);
+      color: var(--ink);
     }
-    .badge-working { background: rgba(96, 165, 250, 0.18); color: #93c5fd; }
-    .badge-input_required { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
-    .badge-completed { background: rgba(34, 197, 94, 0.18); color: #86efac; }
-    .badge-failed { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
-    .badge-cancelled { background: rgba(167, 139, 250, 0.18); color: #d8b4fe; }
-    pre.log {
-      background: #0a0f1d;
+
+    .input-callout {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.65rem;
+      flex-wrap: wrap;
+      padding: 0.5rem 0.7rem;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--amber-border);
+      background: var(--amber-soft);
+      font-size: var(--text-sm);
+      color: #92400e;
+    }
+
+    .input-callout code {
+      font-family: var(--font-mono);
+      color: #78350f;
+    }
+
+    .task-outcome {
+      margin: 0.1rem 0 0;
+      padding: 0.55rem 0.7rem;
+      border-radius: var(--radius-sm);
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px;
-      margin: 0;
-      max-height: 280px;
-      overflow: auto;
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      color: var(--ink);
+      overflow-x: auto;
+      max-height: 150px;
       white-space: pre-wrap;
       word-break: break-word;
     }
-    .kv { font-size: 0.8rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 14px; }
+
+    .task-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      align-items: center;
+      padding-top: 0.25rem;
+    }
+
+    /* Activity inspector */
+    .inspector-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.5rem;
+    }
+
+    .inspector-col + .inspector-col {
+      padding-left: 1.5rem;
+      border-left: 1px solid var(--border);
+    }
+
+    .log-list {
+      margin-top: 0.6rem;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .log-item {
+      padding: 0.55rem 0;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 0.2rem;
+      font-size: var(--text-sm);
+    }
+
+    .log-item:first-child {
+      border-top: 0;
+      padding-top: 0.15rem;
+    }
+
+    .log-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+      flex-wrap: wrap;
+    }
+
+    .log-time {
+      color: var(--muted);
+    }
+
+    .log-detail {
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      word-break: break-word;
+    }
+
+    .method-badge {
+      display: inline-block;
+      padding: 0.05rem 0.38rem;
+      border-radius: 4px;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      margin-right: 0.35rem;
+      vertical-align: middle;
+    }
+
+    .method-call {
+      background: #eff6ff;
+      color: #1d4ed8;
+      border: 1px solid #bfdbfe;
+    }
+
+    .method-get {
+      background: #dcfce7;
+      color: #15803d;
+      border: 1px solid #bbf7d0;
+    }
+
+    .method-update {
+      background: #e0f2fe;
+      color: #0369a1;
+      border: 1px solid #bae6fd;
+    }
+
+    .method-cancel {
+      background: #fef2f2;
+      color: #b91c1c;
+      border: 1px solid #fecaca;
+    }
+
+    .status-warn {
+      color: var(--warm);
+      font-weight: 500;
+    }
+
+    .status-ok {
+      color: var(--ok);
+      font-weight: 500;
+    }
+
+    .empty-state {
+      margin: 0.5rem 0 0;
+      font-size: var(--text-sm);
+      color: var(--muted);
+    }
+
+    pre.raw-json {
+      margin: 0.6rem 0 0;
+      padding: 0.85rem;
+      border-radius: var(--radius-sm);
+      background: var(--scope-bg);
+      color: var(--scope-ink);
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      overflow: auto;
+      max-height: 380px;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    /* HF Banner */
+    .hf-banner {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1rem 1.4rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+
+    .hf-banner-left {
+      display: flex;
+      align-items: center;
+      gap: 0.85rem;
+      min-width: 0;
+    }
+
+    .hf-logo {
+      flex: 0 0 auto;
+      width: 38px;
+      height: 38px;
+      display: block;
+    }
+
+    .hf-banner-title {
+      margin: 0;
+      font-size: var(--text-body);
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .hf-banner-sub {
+      margin: 0.1rem 0 0;
+      font-size: var(--text-sm);
+      color: var(--muted);
+    }
+
+    .hf-banner-sub a {
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-weight: 500;
+    }
+
+    .hf-banner-sub a:hover {
+      text-decoration: underline;
+    }
+
+    .footer {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.75rem;
+      font-size: var(--text-sm);
+      color: var(--muted);
+      padding-top: 0.2rem;
+    }
+
+    .footer code {
+      font-family: var(--font-mono);
+      color: var(--ink);
+    }
+
+    @media (max-width: 880px) {
+      .opening {
+        grid-template-columns: 1fr;
+        gap: 1.1rem;
+      }
+      .inspector-grid,
+      .fault-notes,
+      .tui-grid {
+        grid-template-columns: 1fr;
+      }
+      .inspector-col + .inspector-col {
+        padding-left: 0;
+        padding-top: 1.15rem;
+        border-left: 0;
+        border-top: 1px solid var(--border);
+      }
+    }
+
+    @media (max-width: 640px) {
+      .topbar-inner {
+        padding: 0.75rem 1rem;
+        flex-wrap: wrap;
+        gap: 0.4rem 1rem;
+      }
+      .brand-room {
+        display: none;
+      }
+      .nav {
+        gap: 1rem;
+      }
+      .page {
+        padding: 1.15rem 1rem 2.25rem;
+      }
+      .section {
+        padding: 1.05rem 1rem;
+      }
+      .prompt-row {
+        grid-template-columns: 1fr;
+      }
+      .prompt-actions {
+        justify-content: flex-start;
+        max-width: none;
+      }
+      .command-row {
+        flex-direction: column;
+        align-items: stretch;
+      }
+      .segmented {
+        max-width: 100%;
+        overflow-x: auto;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *,
+      *::before,
+      *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
   </style>
 </head>
 <body>
-  <header>
-    <div class="brand">
-      <img src="/static/hf-logo.svg" alt="HF" />
-      <div>
-        <h1>MCP Tasks Playground <span class="muted">(SEP-2663 · 2026-07-28)</span></h1>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-title">MCP Tasks Test Lab</span>
+        <span class="brand-room" id="header-room"></span>
       </div>
-    </div>
-    <div class="controls">
-      <span class="pill">Room: <strong id="room-label">__ROOM_ID__</strong></span>
-      <button onclick="window.location.href='/'">New Room</button>
-      <button class="danger" onclick="resetRoom()">Reset Room</button>
+      <nav class="nav" aria-label="Playground links">
+        <a href="/new">New room</a>
+        <a href="https://modelcontextprotocol.io/seps/2663-tasks-extension" target="_blank" rel="noreferrer">SEP-2663 spec</a>
+        <a href="https://mcp-events.fast-agent.ai" target="_blank" rel="noreferrer">Events Lab</a>
+        <a href="https://fast-agent.ai" target="_blank" rel="noreferrer">fast-agent</a>
+      </nav>
     </div>
   </header>
 
-  <main>
-    <div class="grid-2">
-      <section class="card">
-        <h2>Connect an MCP Client</h2>
-        <p class="muted">Isolated per-room Streamable HTTP endpoint advertising <code>io.modelcontextprotocol/tasks</code>:</p>
-        <div class="cmd-box">
-          <code id="cmd-url"></code>
-          <button onclick="copyEl('cmd-url')">Copy</button>
-        </div>
-        <div class="cmd-box">
-          <code id="cmd-cli"></code>
-          <button onclick="copyEl('cmd-cli')">Copy</button>
-        </div>
-        <div class="cmd-box">
-          <code id="cmd-slash"></code>
-          <button onclick="copyEl('cmd-slash')">Copy</button>
-        </div>
-        <p class="muted" style="margin-top: 10px; font-size: 0.8rem;">
-          Note: <code>/mcp</code> is a shared unauthenticated synthetic demo endpoint. Room links and approval pages are unauthenticated demo controls for testing SEP-2663 clients — do not submit real secrets or credentials.
+  <main class="page">
+    <section class="opening">
+      <div class="opening-left">
+        <h1>MCP Tasks Test Lab</h1>
+        <p class="opening-lead">
+          Exercise SEP-2663 background tasks in an isolated room: detach and wake on completion, drive human-in-the-loop <code>input_required</code> approvals (form, URL, sampling), cancel live jobs, and verify <code>--resume</code>.
         </p>
-      </section>
 
-      <section class="card">
-        <h2>Spawn Demo Task</h2>
-        <p class="muted">Create a live task directly in this room and drive state transitions below, or call <code>run_job</code>, <code>deploy_release</code>, or <code>open_manual_task</code> from your MCP client.</p>
-        <div class="controls" style="margin-bottom: 10px;">
-          <input id="spawn-title" type="text" value="Manual approval job" style="flex: 1; min-width: 160px;" />
-          <input id="spawn-ttl" type="number" placeholder="ttlMs (null)" style="width: 120px;" />
+        <div class="connect-panel">
+          <div class="connect-head">
+            <div class="segmented" role="tablist" aria-label="Connection command format">
+              <button type="button" role="tab" aria-selected="true" data-cmd="uvx" onclick="setCmdMode('uvx')">uvx</button>
+              <button type="button" role="tab" aria-selected="false" data-cmd="go" onclick="setCmdMode('go')">fast-agent go</button>
+              <button type="button" role="tab" aria-selected="false" data-cmd="connect" onclick="setCmdMode('connect')">/mcp connect</button>
+              <button type="button" role="tab" aria-selected="false" data-cmd="url" onclick="setCmdMode('url')">URL</button>
+            </div>
+            <span class="toast" id="toast" role="status" aria-live="polite"></span>
+          </div>
+          <div class="command-row">
+            <code class="command-code" id="cmd-output"></code>
+            <button type="button" class="btn-primary" onclick="copyCurrentCommand()">Copy</button>
+          </div>
         </div>
-        <div class="controls">
-          <button class="primary" onclick="spawnTask('manual')">Spawn Working Task</button>
-          <button onclick="spawnTask('input_form')">Spawn Form Input Task</button>
-          <button onclick="spawnTask('input_url')">Spawn URL Approval Task</button>
-        </div>
-      </section>
-    </div>
+      </div>
 
-    <section class="card">
-      <h2>Active &amp; Recent Tasks (<span id="task-count">0</span>)</h2>
-      <div id="tasks-container" class="task-list">
-        <p class="muted">No tasks in this room yet.</p>
+      <aside class="scope-unit no-input-carrier" id="scope-unit" aria-label="Live signal monitor">
+        <div class="scope-screen">
+          <div class="scope-screen-head">
+            <span>Signal monitor</span>
+            <div class="scope-leds">
+              <span class="led-item" id="led-task"><span class="led-dot"></span>Task</span>
+              <span class="led-item" id="led-input"><span class="led-dot"></span>Input</span>
+              <span class="led-item" id="led-poll"><span class="led-dot"></span>Poll</span>
+            </div>
+          </div>
+          <svg class="scope-canvas" id="scope-svg" viewBox="0 0 420 118" role="img" aria-label="Live 3-channel waveform showing task lifecycle transitions in blue, input_required requests and responses in cyan, and client tasks/get polls in green">
+            <line x1="38" y1="30" x2="420" y2="30" stroke="#1b263b" stroke-width="1" />
+            <line x1="38" y1="68" x2="420" y2="68" stroke="#1f2d45" stroke-width="1" />
+            <line x1="38" y1="102" x2="420" y2="102" stroke="#1b263b" stroke-width="1" />
+            <line x1="133" y1="0" x2="133" y2="118" stroke="#182235" stroke-width="1" />
+            <line x1="229" y1="0" x2="229" y2="118" stroke="#182235" stroke-width="1" />
+            <line x1="324" y1="0" x2="324" y2="118" stroke="#182235" stroke-width="1" />
+            <text id="label-task" x="4" y="33" fill="#8c9bb3" font-family="IBM Plex Mono, monospace" font-size="9">TASK</text>
+            <text id="label-input" x="4" y="71" fill="#8c9bb3" font-family="IBM Plex Mono, monospace" font-size="9">INPUT</text>
+            <text id="label-poll" x="4" y="105" fill="#8c9bb3" font-family="IBM Plex Mono, monospace" font-size="9">POLL</text>
+            <polyline id="trace-task" fill="none" stroke="#3b82f6" stroke-width="2" stroke-linejoin="round" points="38,30 420,30" />
+            <polyline id="trace-input" fill="none" stroke="#38bdf8" stroke-width="1.9" stroke-linejoin="round" points="38,68 420,68" />
+            <polyline id="trace-poll" fill="none" stroke="#34d399" stroke-width="1.8" stroke-linejoin="round" points="38,102 420,102" />
+          </svg>
+        </div>
+
+        <div class="scope-readout">
+          <div>
+            <span class="readout-label">Active</span>
+            <span class="readout-value" id="metric-active">0</span>
+          </div>
+          <div>
+            <span class="readout-label">Input req</span>
+            <span class="readout-value" id="metric-input">0</span>
+          </div>
+          <div>
+            <span class="readout-label">Polls</span>
+            <span class="readout-value" id="metric-polls">0</span>
+          </div>
+          <div>
+            <span class="readout-label">pollInterval</span>
+            <span class="readout-value" id="metric-interval">1000 ms</span>
+          </div>
+        </div>
+
+        <div class="scope-status-line" id="scope-status">Waiting for a client to start a task</div>
+      </aside>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Try it with fast-agent</h2>
+        <p class="section-note">Contextual controls highlight automatically as tasks enter each stage.</p>
+      </div>
+
+      <div class="prompt-list">
+        <div class="prompt-row">
+          <div>
+            <p class="prompt-title">1. Run a multi-step job &amp; detach to background</p>
+            <textarea class="prompt-input" spellcheck="false" id="prompt-1" rows="2" aria-label="Run a multi-step job prompt">Start run_job for "nightly-eval" with steps=12 and step_ms=1500. If it detaches as a background task, wait for it to wake you and summarize the outcome.</textarea>
+            <p class="prompt-step" id="hint-job">Waiting for an automated run_job task. Cancel it mid-flight to test cooperative cancellation.</p>
+          </div>
+          <div class="prompt-actions">
+            <button type="button" class="btn-secondary" onclick="copyPrompt('prompt-1')">Copy prompt</button>
+            <button type="button" class="btn-waiting" id="trigger-cancel-job" onclick="cancelActiveJob()">Cancel active job</button>
+          </div>
+        </div>
+
+        <div class="prompt-row">
+          <div>
+            <p class="prompt-title">2. Human-in-the-loop deployment approval (<code>input_required</code>)</p>
+            <textarea class="prompt-input" spellcheck="false" id="prompt-2" rows="2" aria-label="Deployment approval prompt">Call deploy_release for service="checkout-api" in environment="prod" with approval_mode="url" (try "form", "sampling", or "multi" too) and report once deployed.</textarea>
+            <p class="prompt-step" id="hint-approval">Waiting for a pending out-of-band URL approval. The button lights up as soon as deploy_release emits an approval link.</p>
+          </div>
+          <div class="prompt-actions">
+            <button type="button" class="btn-secondary" onclick="copyPrompt('prompt-2')">Copy prompt</button>
+            <button type="button" class="btn-waiting" id="trigger-open-approval" onclick="openPendingApproval()">Open approval page</button>
+          </div>
+        </div>
+
+        <div class="prompt-row">
+          <div>
+            <p class="prompt-title">3. Drive a manual task state machine &amp; errors</p>
+            <textarea class="prompt-input" spellcheck="false" id="prompt-3" rows="2" aria-label="Manual task state machine prompt">Call open_manual_task titled "operator-gate" and let me drive its progress, approvals, or failure from the lab dashboard.</textarea>
+            <p class="prompt-step" id="hint-manual">Targets the latest active manual task, or spawns one immediately if none is active.</p>
+          </div>
+          <div class="prompt-actions">
+            <button type="button" class="btn-secondary" onclick="copyPrompt('prompt-3')">Copy prompt</button>
+            <button type="button" class="btn-waiting" id="trigger-manual-progress" onclick="driveManualScenario('progress')">Emit progress</button>
+            <button type="button" class="btn-waiting" id="trigger-manual-form" onclick="driveManualScenario('input_form')">Request form</button>
+            <button type="button" class="btn-waiting" id="trigger-manual-url" onclick="driveManualScenario('input_url')">Request URL</button>
+            <button type="button" class="btn-waiting" id="trigger-manual-complete" onclick="driveManualScenario('complete')">Complete</button>
+            <button type="button" class="btn-waiting" id="trigger-manual-fail" onclick="driveManualScenario('fail')">Fail RPC</button>
+          </div>
+        </div>
+
+        <div class="prompt-row">
+          <div>
+            <p class="prompt-title">4. Programmatic / multi-task coordination &amp; TTL expiry</p>
+            <textarea class="prompt-input" spellcheck="false" id="prompt-4" rows="2" aria-label="Parallel tasks prompt">Launch two run_job calls in parallel ("shard-a" and "shard-b", steps=6, step_ms=800) and report when both tasks complete.</textarea>
+            <p class="prompt-step" id="hint-multi">Use Purge finished to clear completed runs or Reset room for a clean slate.</p>
+          </div>
+          <div class="prompt-actions">
+            <button type="button" class="btn-secondary" onclick="copyPrompt('prompt-4')">Copy prompt</button>
+            <button type="button" class="btn-waiting" id="trigger-purge-finished" onclick="purgeFinished()">Purge finished</button>
+            <button type="button" class="btn-danger" onclick="resetRoom()">Reset room</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="tui-group">
+        <div class="tui-group-head">
+          <h3>fast-agent commands</h3>
+          <span class="section-note">Click any command to copy for the TUI</span>
+        </div>
+        <div class="tui-grid">
+          <button type="button" class="tui-cmd" onclick="copyText('/tasks', 'Copied /tasks')">
+            <code>/tasks</code>
+            <span>Inspect active, input_required, completed, and expired tasks</span>
+          </button>
+          <button type="button" class="tui-cmd" onclick="copyText('/tasks status ', 'Copied /tasks status')">
+            <code>/tasks status </code>
+            <span>Refresh and inspect a task handle (e.g. /tasks status task-1)</span>
+          </button>
+          <button type="button" class="tui-cmd" onclick="copyText('/tasks input ', 'Copied /tasks input')">
+            <code>/tasks input </code>
+            <span>Fulfill pending form, URL, or sampling input for a task</span>
+          </button>
+          <button type="button" class="tui-cmd" onclick="copyText('/tasks cancel ', 'Copied /tasks cancel')">
+            <code>/tasks cancel </code>
+            <span>Request cooperative cancellation (/tasks cancel task-1)</span>
+          </button>
+        </div>
       </div>
     </section>
 
-    <section class="card">
-      <h2>Wire RPC Log</h2>
-      <pre id="rpc-log" class="log">Waiting for MCP requests...</pre>
+    <section class="section">
+      <div class="section-head">
+        <h2>Task control deck</h2>
+        <p class="section-note">Spawn manual tasks, adjust room-level SEP-2663 async behavior, and tune live polling cadence.</p>
+      </div>
+
+      <div class="spawn-bar" id="spawn-controls">
+        <h3>Spawn manual task <span class="mono-sub">open_manual_task</span></h3>
+        <div class="field-row">
+          <div class="field">
+            <label for="manual-title">title</label>
+            <input id="manual-title" type="text" placeholder="Manual Playground Task" value="operator-gate">
+          </div>
+          <div class="field field-compact">
+            <label for="manual-ttl">ttlMs (optional)</label>
+            <input id="manual-ttl" type="number" min="500" step="500" placeholder="null (no expiry)">
+          </div>
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn-primary" id="btn-spawn-working" onclick="spawnManual()">Spawn working task</button>
+          <button type="button" class="btn-secondary" id="btn-spawn-form" onclick="spawnManual('input_form')">Spawn form input task</button>
+          <button type="button" class="btn-secondary" id="btn-spawn-url" onclick="spawnManual('input_url')">Spawn URL approval task</button>
+        </div>
+      </div>
+
+      <div class="fault-bar">
+        <div class="toggle-bar">
+          <div class="toggle-group">
+            <button type="button" class="toggle-switch" id="tasks-toggle-btn" aria-pressed="true" onclick="toggleAsyncTasks()">
+              <span class="toggle-switch-track" aria-hidden="true"></span>
+              <span>Async tasks</span>
+            </button>
+            <span class="status-pill pill-on" id="tasks-status-pill">Async tasks enabled (SEP-2663)</span>
+          </div>
+
+          <div class="fault-group">
+            <div class="field field-compact">
+              <label for="poll-ms">pollIntervalMs</label>
+              <input id="poll-ms" type="number" value="1000" min="250" max="60000" step="250">
+            </div>
+            <button type="button" class="btn-secondary" onclick="applyPollInterval()">Apply</button>
+          </div>
+        </div>
+
+        <div class="fault-controls">
+          <div class="fault-group">
+            <button type="button" class="btn-secondary" onclick="purgeFinished()">Purge finished</button>
+            <button type="button" class="btn-danger" onclick="resetRoom()">Reset room</button>
+          </div>
+        </div>
+
+        <div class="fault-notes">
+          <p><strong>Async tasks toggle:</strong> when disabled, <code>run_job(mode="auto")</code> falls back synchronously to <code>resultType: "complete"</code>, while explicit async calls return an error. Existing tasks remain pollable and cancellable.</p>
+          <p><strong>Header enforcement:</strong> <code>tasks/get</code>, <code>tasks/update</code>, and <code>tasks/cancel</code> validate the HTTP <code>Mcp-Name</code> routing header and reject mismatches with <code>-32020</code>.</p>
+          <p><strong>Live pollIntervalMs:</strong> updates <code>pollIntervalMs</code> immediately on non-terminal tasks and sets the room default for newly created tasks.</p>
+          <p><strong>Synthetic demo notice:</strong> room controls and out-of-band approval pages are unauthenticated test fixtures for SEP-2663 interoperability testing. Never submit real secrets or credentials.</p>
+        </div>
+      </div>
     </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Active &amp; recent tasks <span class="status-pill pill-off" id="tasks-count-pill">0 active &middot; 0 total</span></h2>
+        <p class="section-note">Append <code>?client=name</code> to the MCP URL to label multiple clients.</p>
+      </div>
+      <div class="roster-list" id="tasks-list">
+        <p class="empty-state">No tasks in this room yet. Connect fast-agent or spawn a manual task above.</p>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Room activity</h2>
+        <div class="segmented" role="tablist" aria-label="Activity view mode">
+          <button type="button" role="tab" aria-selected="true" data-view="formatted" onclick="setViewMode('formatted')">Formatted</button>
+          <button type="button" role="tab" aria-selected="false" data-view="raw" onclick="setViewMode('raw')">Raw JSON</button>
+        </div>
+      </div>
+
+      <div class="inspector-grid" id="view-formatted">
+        <div class="inspector-col">
+          <h3>Recent task transitions</h3>
+          <div class="log-list" id="transitions-list">
+            <p class="empty-state">No task activity recorded in this room yet.</p>
+          </div>
+        </div>
+        <div class="inspector-col">
+          <h3>SEP-2663 wire RPC log</h3>
+          <div class="log-list" id="rpc-list">
+            <p class="empty-state">Waiting for tools/call, tasks/get, tasks/update, or tasks/cancel.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="inspector-grid hidden" id="view-raw">
+        <div class="inspector-col">
+          <h3>Tasks &amp; URL approvals</h3>
+          <pre class="raw-json" id="tasks-raw">Loading...</pre>
+        </div>
+        <div class="inspector-col">
+          <h3>Wire RPC log</h3>
+          <pre class="raw-json" id="rpc-raw">Loading...</pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="hf-banner" aria-label="Hugging Face MCP Server">
+      <div class="hf-banner-left">
+        <img class="hf-logo" src="/static/hf-logo.svg" alt="Hugging Face logo" width="38" height="38">
+        <div>
+          <p class="hf-banner-title">Try with HF Jobs on the Hugging Face MCP Server</p>
+          <p class="hf-banner-sub">Connect to <a href="https://hf.co/mcp" target="_blank" rel="noreferrer">https://hf.co/mcp</a> to run and monitor live HF Jobs in fast-agent.</p>
+        </div>
+      </div>
+      <a class="btn-secondary" href="https://hf.co/mcp" target="_blank" rel="noreferrer">Open hf.co/mcp</a>
+    </section>
+
+    <footer class="footer">
+      <span>Isolated room <code id="footer-room"></code> expires after 4 hours of inactivity.</span>
+      <span>Manual TUI commands: <code>/tasks</code>, <code>/tasks input</code>, and <code>/tasks cancel</code></span>
+    </footer>
   </main>
 
   <script>
-    const pathParts = window.location.pathname.split("/").filter(Boolean);
-    const roomId = (pathParts[0] === "r" && pathParts[1]) ? decodeURIComponent(pathParts[1]) : "public";
-    const apiPrefix = `/r/${encodeURIComponent(roomId)}/api`;
-    const mcpUrl = `${window.location.origin}/r/${encodeURIComponent(roomId)}/mcp`;
+    const pathParts = window.location.pathname.split('/').filter(Boolean);
+    const roomId = (pathParts[0] === 'r' && pathParts[1]) ? decodeURIComponent(pathParts[1]) : 'public';
+    const apiPrefix = '/r/' + encodeURIComponent(roomId);
+    let mcpUrl = window.location.origin + apiPrefix + '/mcp';
 
-    document.getElementById("room-label").textContent = roomId;
-    document.getElementById("cmd-url").textContent = mcpUrl;
-    document.getElementById("cmd-cli").textContent = `uvx fast-agent-mcp go --url ${mcpUrl}`;
-    document.getElementById("cmd-slash").textContent = `/mcp connect --protocol modern ${mcpUrl}`;
+    let cmdMode = 'uvx';
+    let asyncTasksEnabled = true;
+    let inputRequiredCount = 0;
+    let latestState = null;
 
-    function copyEl(id) {
-      navigator.clipboard.writeText(document.getElementById(id).textContent);
+    document.getElementById('header-room').textContent = 'room: ' + roomId;
+    document.getElementById('footer-room').textContent = roomId;
+
+    function escapeHtml(value) {
+      return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
-    function esc(s) {
-      return String(s ?? "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
+    function formatTime(iso) {
+      if (!iso) return '';
+      try {
+        const d = new Date(iso);
+        return d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      } catch {
+        return String(iso).slice(11, 19);
+      }
     }
 
-    async function spawnTask(kind) {
-      const title = document.getElementById("spawn-title").value.trim() || "Manual task";
-      const ttlVal = document.getElementById("spawn-ttl").value.trim();
-      const res = await fetch(`${apiPrefix}/tasks`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title, ttlMs: ttlVal ? Number(ttlVal) : null }),
+    // -----------------------------------------------------------------------
+    // Live 3-channel oscilloscope waveform (TASK / INPUT / POLL)
+    // -----------------------------------------------------------------------
+    const SAMPLES = 84;
+    const X_START = 38;
+    const X_WIDTH = 420 - X_START;
+    const taskBuf = new Array(SAMPLES).fill(0);
+    const inputBuf = new Array(SAMPLES).fill(0);
+    const pollBuf = new Array(SAMPLES).fill(0);
+    const taskQueue = [];
+    const inputQueue = [];
+    const pollQueue = [];
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    function inputCarrierBase() {
+      return inputRequiredCount > 0 ? 0.22 : 0;
+    }
+
+    function flashLed(kind, targetId) {
+      const id = targetId || (kind === 'task' ? 'led-task' : (kind === 'input' ? 'led-input' : 'led-poll'));
+      const el = document.getElementById(id);
+      if (!el) return;
+      const cls = kind === 'task'
+        ? 'lit-task'
+        : (kind === 'input' ? 'lit-input' : (kind === 'fault' ? 'lit-fault' : 'lit-poll'));
+      el.classList.remove('lit-task', 'lit-input', 'lit-poll', 'lit-fault');
+      void el.offsetWidth;
+      el.classList.add(cls);
+      setTimeout(() => el.classList.remove(cls), 520);
+    }
+
+    function enqueueSamples(queue, samples) {
+      queue.push(...samples);
+      if (queue.length > SAMPLES) {
+        queue.splice(0, queue.length - SAMPLES);
+      }
+    }
+
+    function stepReducedMotion(taskVal, inputVal, pollVal) {
+      taskBuf.shift();
+      taskBuf.push(taskVal);
+      inputBuf.shift();
+      inputBuf.push(inputVal);
+      pollBuf.shift();
+      pollBuf.push(pollVal);
+      renderWaveforms();
+    }
+
+    function pushPulse(msg) {
+      if (!msg || typeof msg !== 'object') return;
+      const base = inputCarrierBase();
+      if (msg.kind === 'task_event') {
+        const ev = msg.event;
+        if (ev === 'failed' || ev === 'cancelled') {
+          if (reducedMotion) {
+            stepReducedMotion(-0.42, base, 0);
+          } else {
+            enqueueSamples(taskQueue, [-0.42, -0.42, 0]);
+          }
+          flashLed('fault', 'led-task');
+        } else {
+          const h = ev === 'progress' ? 0.72 : 1.0;
+          if (reducedMotion) {
+            stepReducedMotion(h, base, 0);
+          } else {
+            enqueueSamples(taskQueue, [h, h, h, 0]);
+          }
+          flashLed('task');
+        }
+      } else if (msg.kind === 'input_event') {
+        if (reducedMotion) {
+          stepReducedMotion(0, 1.0, 0);
+        } else {
+          enqueueSamples(inputQueue, [1.0, 1.0, 1.0, 0.65, base]);
+        }
+        flashLed('input');
+      } else if (msg.kind === 'poll_event') {
+        if (msg.fault) {
+          if (reducedMotion) {
+            stepReducedMotion(0, base, -0.45);
+          } else {
+            enqueueSamples(pollQueue, [-0.45, 0.8, -0.45, 0]);
+          }
+          flashLed('fault', 'led-poll');
+        } else {
+          const h = (msg.status === 'completed' || msg.status === 'input_required') ? 1.0 : 0.65;
+          if (reducedMotion) {
+            stepReducedMotion(0, base, h);
+          } else {
+            enqueueSamples(pollQueue, [h, h, 0]);
+          }
+          flashLed('poll');
+        }
+      }
+    }
+
+    function renderWaveforms() {
+      const step = X_WIDTH / (SAMPLES - 1);
+      const taskPts = taskBuf.map((v, i) => (X_START + i * step).toFixed(1) + ',' + (30 - v * 20).toFixed(1)).join(' ');
+      const inputPts = inputBuf.map((v, i) => (X_START + i * step).toFixed(1) + ',' + (68 - v * 20).toFixed(1)).join(' ');
+      const pollPts = pollBuf.map((v, i) => (X_START + i * step).toFixed(1) + ',' + (102 - v * 18).toFixed(1)).join(' ');
+      document.getElementById('trace-task').setAttribute('points', taskPts);
+      document.getElementById('trace-input').setAttribute('points', inputPts);
+      document.getElementById('trace-poll').setAttribute('points', pollPts);
+    }
+
+    if (!reducedMotion) {
+      setInterval(() => {
+        taskBuf.shift();
+        taskBuf.push(taskQueue.length ? taskQueue.shift() : 0);
+        inputBuf.shift();
+        inputBuf.push(inputQueue.length ? inputQueue.shift() : inputCarrierBase());
+        pollBuf.shift();
+        pollBuf.push(pollQueue.length ? pollQueue.shift() : 0);
+        renderWaveforms();
+      }, 65);
+    }
+
+    // -----------------------------------------------------------------------
+    // Connection command bar & view toggle
+    // -----------------------------------------------------------------------
+    function getCommandText(mode) {
+      if (mode === 'uvx') return 'uvx fast-agent-mcp@latest go --url ' + mcpUrl;
+      if (mode === 'go') return 'fast-agent go --url ' + mcpUrl;
+      if (mode === 'connect') return '/mcp connect ' + mcpUrl + ' --name tasks_lab';
+      return mcpUrl;
+    }
+
+    function setCmdMode(mode) {
+      cmdMode = mode;
+      document.querySelectorAll('[data-cmd]').forEach((btn) => {
+        btn.setAttribute('aria-selected', btn.dataset.cmd === mode ? 'true' : 'false');
       });
-      if (res.ok && (kind === "input_form" || kind === "input_url")) {
-        const created = await res.json();
-        await taskAction(created.taskId, kind);
-        return;
+      document.getElementById('cmd-output').textContent = getCommandText(mode);
+    }
+
+    function setViewMode(mode) {
+      document.querySelectorAll('[data-view]').forEach((btn) => {
+        btn.setAttribute('aria-selected', btn.dataset.view === mode ? 'true' : 'false');
+      });
+      document.getElementById('view-formatted').classList.toggle('hidden', mode !== 'formatted');
+      document.getElementById('view-raw').classList.toggle('hidden', mode !== 'raw');
+    }
+
+    function toast(msg, isError = false) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.toggle('is-error', isError);
+      setTimeout(() => {
+        if (el.textContent === msg) {
+          el.textContent = '';
+          el.classList.remove('is-error');
+        }
+      }, 2800);
+    }
+
+    async function copyText(text, label) {
+      try {
+        await navigator.clipboard.writeText(text);
+        toast(label || 'Copied to clipboard');
+      } catch {
+        toast('Select and copy manually', true);
+      }
+    }
+
+    function copyCurrentCommand() {
+      copyText(getCommandText(cmdMode), 'Command copied');
+    }
+
+    function copyPrompt(id) {
+      const el = document.getElementById(id);
+      if (el) {
+        const text = (typeof el.value === 'string' ? el.value : el.textContent).trim();
+        copyText(text, 'Prompt copied');
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // API helpers & control-plane actions
+    // -----------------------------------------------------------------------
+    async function apiPost(path, body = {}) {
+      const r = await fetch(apiPrefix + path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      let data = {};
+      try {
+        data = await r.json();
+      } catch {
+        data = {};
+      }
+      if (!r.ok) {
+        toast(data.error || ('Request failed (' + r.status + ')'), true);
       }
       await refresh();
+      return { ok: r.ok, status: r.status, data };
+    }
+
+    async function spawnManual(initialAction) {
+      if (!asyncTasksEnabled) {
+        toast('Async tasks are disabled in this room', true);
+        return null;
+      }
+      const titleInput = document.getElementById('manual-title');
+      const ttlInput = document.getElementById('manual-ttl');
+      const title = (titleInput && titleInput.value.trim()) || 'Manual Playground Task';
+      const ttlRaw = ttlInput && ttlInput.value.trim();
+      const ttlMs = ttlRaw ? Number(ttlRaw) : null;
+      const res = await apiPost('/api/tasks', { title, ttlMs });
+      if (!res.ok || !res.data || !res.data.taskId) return null;
+      if (initialAction) {
+        await taskAction(res.data.taskId, initialAction);
+      } else {
+        toast('Spawned ' + res.data.taskId);
+      }
+      return res.data;
     }
 
     async function taskAction(taskId, action, extra = {}) {
-      await fetch(`${apiPrefix}/tasks/${encodeURIComponent(taskId)}/action`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, ...extra }),
-      });
+      const res = await apiPost('/api/tasks/' + encodeURIComponent(taskId) + '/action', { action, ...extra });
+      if (res.ok) {
+        toast(action + ' applied to ' + taskId);
+      }
+      return res;
+    }
+
+    async function toggleAsyncTasks() {
+      const next = !asyncTasksEnabled;
+      const res = await apiPost('/api/config', { asyncTasksEnabled: next });
+      if (res.ok) {
+        toast(next ? 'Async tasks enabled' : 'Async tasks disabled (sync fallback)');
+      }
+    }
+
+    async function applyPollInterval() {
+      const input = document.getElementById('poll-ms');
+      const val = Number(input.value);
+      if (!Number.isInteger(val) || val < 250 || val > 60000) {
+        toast('pollIntervalMs must be an integer between 250 and 60000', true);
+        return;
+      }
+      const res = await apiPost('/api/config', { pollIntervalMs: val });
+      if (res.ok) {
+        toast('pollIntervalMs set to ' + val + ' ms');
+      }
+    }
+
+    async function purgeFinished() {
+      const tasks = (latestState && latestState.tasks) || [];
+      const terminal = tasks.filter((t) => ['completed', 'failed', 'cancelled'].includes(t.status));
+      if (!terminal.length) {
+        toast('No finished tasks to purge');
+        return;
+      }
+      await Promise.all(
+        terminal.map((t) =>
+          fetch(apiPrefix + '/api/tasks/' + encodeURIComponent(t.taskId) + '/action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'purge' }),
+          })
+        )
+      );
+      toast('Purged ' + terminal.length + ' finished task(s)');
       await refresh();
     }
 
     async function resetRoom() {
-      await fetch(`${apiPrefix}/reset`, { method: "POST" });
-      await refresh();
+      const res = await apiPost('/api/reset', {});
+      if (res.ok) {
+        toast('Room reset');
+      }
     }
 
-    function renderTasks(tasks) {
-      document.getElementById("task-count").textContent = String(tasks.length);
-      const container = document.getElementById("tasks-container");
-      if (!tasks.length) {
-        container.innerHTML = '<p class="muted">No tasks in this room yet.</p>';
+    // -----------------------------------------------------------------------
+    // Contextual scenario button handlers
+    // -----------------------------------------------------------------------
+    function findActiveAutoJob(tasks) {
+      return tasks.find((t) => !t.manual && t.toolName === 'run_job' && t.status === 'working') || null;
+    }
+
+    function findPendingUrlApproval(urlApprovals) {
+      const entries = Object.entries(urlApprovals || {});
+      for (const [eid, info] of entries) {
+        if (info && !info.resolved && info.url) {
+          return { eid, ...info };
+        }
+      }
+      return null;
+    }
+
+    function findActiveManualTask(tasks) {
+      return tasks.find((t) => t.manual && !['completed', 'failed', 'cancelled'].includes(t.status)) || null;
+    }
+
+    async function cancelActiveJob() {
+      const tasks = (latestState && latestState.tasks) || [];
+      const job = findActiveAutoJob(tasks);
+      if (!job) {
+        toast('No active run_job task to cancel');
         return;
       }
-      container.innerHTML = tasks.map((t) => {
-        const isTerminal = ["completed", "failed", "cancelled"].includes(t.status);
-        const inputKeys = Object.keys(t.inputRequests || {});
-        const inputsHtml = inputKeys.length
-          ? `<pre class="log">${esc(JSON.stringify(t.inputRequests, null, 2))}</pre>`
-          : "";
-        const resultHtml = t.result
-          ? `<pre class="log">${esc(JSON.stringify(t.result, null, 2))}</pre>`
-          : "";
-        const errorHtml = t.error
-          ? `<pre class="log">${esc(JSON.stringify(t.error, null, 2))}</pre>`
-          : "";
-        const actionsHtml = isTerminal
-          ? `<button class="danger" onclick="taskAction('${esc(t.taskId)}','purge')">Purge / Expire</button>`
-          : (t.manual
-            ? `
-              <button onclick="taskAction('${esc(t.taskId)}','progress',{message:'Progress tick @ ' + new Date().toLocaleTimeString()})">Update Status</button>
-              <button onclick="taskAction('${esc(t.taskId)}','input_form')">Request Form Input</button>
-              <button onclick="taskAction('${esc(t.taskId)}','input_url')">Request URL Approval</button>
-              <button class="primary" onclick="taskAction('${esc(t.taskId)}','complete')">Complete</button>
-              <button onclick="taskAction('${esc(t.taskId)}','tool_error')">Tool Error</button>
-              <button class="danger" onclick="taskAction('${esc(t.taskId)}','fail')">Fail JSON-RPC</button>
-              <button class="danger" onclick="taskAction('${esc(t.taskId)}','cancel')">Cancel</button>
-              <button class="danger" onclick="taskAction('${esc(t.taskId)}','purge')">Purge</button>
-            `
-            : `
-              <span class="pill">Automated worker</span>
-              <button class="danger" onclick="taskAction('${esc(t.taskId)}','cancel')">Cancel</button>
-              <button class="danger" onclick="taskAction('${esc(t.taskId)}','purge')">Purge</button>
-            `);
-        return `
-          <div class="task-card">
-            <div class="task-head">
-              <div>
-                <strong>${esc(t.title)}</strong>
-                <span class="muted"> · <code>${esc(t.taskId)}</code></span>
-              </div>
-              <span class="badge badge-${esc(t.status)}">${esc(t.status)}</span>
-            </div>
-            <div class="kv">
-              <span>Tool: <code>${esc(t.toolName)}</code></span>
-              <span>ttlMs: <code>${t.ttlMs === null ? "null" : esc(t.ttlMs)}</code></span>
-              <span>pollIntervalMs: <code>${esc(t.pollIntervalMs)}</code></span>
-              <span>Status: ${esc(t.statusMessage || "—")}</span>
-            </div>
-            ${inputsHtml}
-            ${resultHtml}
-            ${errorHtml}
-            <div class="controls">${actionsHtml}</div>
-          </div>
-        `;
-      }).join("");
+      await taskAction(job.taskId, 'cancel');
     }
+
+    function openPendingApproval() {
+      const pending = findPendingUrlApproval(latestState && latestState.urlApprovals);
+      if (!pending) {
+        toast('No pending URL approval in this room');
+        return;
+      }
+      window.open(pending.url, '_blank', 'noopener,noreferrer');
+    }
+
+    async function driveManualScenario(action) {
+      const tasks = (latestState && latestState.tasks) || [];
+      let target = findActiveManualTask(tasks);
+      if (!target) {
+        if (!asyncTasksEnabled) {
+          toast('Enable Async tasks first to spawn a manual task', true);
+          return;
+        }
+        const created = await apiPost('/api/tasks', { title: 'operator-gate', ttlMs: null });
+        if (!created.ok || !created.data || !created.data.taskId) return;
+        target = created.data;
+      }
+      await taskAction(target.taskId, action);
+    }
+
+    // -----------------------------------------------------------------------
+    // State rendering
+    // -----------------------------------------------------------------------
+    function findTaskPendingUrl(taskId, urlApprovals) {
+      for (const info of Object.values(urlApprovals || {})) {
+        if (info && info.taskId === taskId && !info.resolved && info.url) {
+          return info.url;
+        }
+      }
+      return null;
+    }
+
+    function updateScopeAndControls(data) {
+      asyncTasksEnabled = data.asyncTasksEnabled !== false;
+      const tasks = data.tasks || [];
+      const activeTasks = tasks.filter((t) => t.status === 'working' || t.status === 'input_required');
+      const workingCount = tasks.filter((t) => t.status === 'working').length;
+      const inputTasks = tasks.filter((t) => t.status === 'input_required');
+      inputRequiredCount = inputTasks.length;
+
+      // Update oscilloscope LED carrier & disabled styling
+      const scopeUnit = document.getElementById('scope-unit');
+      scopeUnit.classList.toggle('tasks-disabled', !asyncTasksEnabled);
+      scopeUnit.classList.toggle('no-input-carrier', inputRequiredCount === 0);
+
+      const ledInput = document.getElementById('led-input');
+      ledInput.classList.toggle('carrier-on', inputRequiredCount > 0);
+
+      // 4-column readout strip
+      const metricActive = document.getElementById('metric-active');
+      if (!asyncTasksEnabled && activeTasks.length === 0) {
+        metricActive.textContent = 'SYNC';
+        metricActive.classList.add('is-muted');
+      } else {
+        metricActive.textContent = String(activeTasks.length);
+        metricActive.classList.remove('is-muted');
+      }
+      document.getElementById('metric-input').textContent = String(inputRequiredCount);
+      document.getElementById('metric-polls').textContent = String(data.pollCount || 0);
+      document.getElementById('metric-interval').textContent = (data.pollIntervalMs || 1000) + ' ms';
+
+      // Scope status caption
+      const statusEl = document.getElementById('scope-status');
+      if (!asyncTasksEnabled) {
+        statusEl.textContent = activeTasks.length > 0
+          ? 'Async tasks disabled — ' + activeTasks.length + ' existing task(s) still active'
+          : 'Async tasks disabled — run_job(auto) runs synchronously';
+      } else if (workingCount > 0 && inputRequiredCount > 0) {
+        statusEl.textContent = workingCount + ' working, ' + inputRequiredCount + ' awaiting input_required';
+      } else if (inputRequiredCount > 0) {
+        statusEl.textContent = inputRequiredCount + ' task(s) awaiting input_required';
+      } else if (workingCount > 0) {
+        statusEl.textContent = workingCount + ' active task(s) working';
+      } else if (tasks.length > 0) {
+        statusEl.textContent = tasks.length + ' completed/terminal task(s) in room';
+      } else {
+        statusEl.textContent = 'Waiting for a client to start a task';
+      }
+
+      // Toggle switch & spawn controls disabled state
+      const toggleBtn = document.getElementById('tasks-toggle-btn');
+      toggleBtn.setAttribute('aria-pressed', asyncTasksEnabled ? 'true' : 'false');
+      const statusPill = document.getElementById('tasks-status-pill');
+      statusPill.textContent = asyncTasksEnabled
+        ? 'Async tasks enabled (SEP-2663)'
+        : 'Async tasks disabled (sync fallback)';
+      statusPill.className = 'status-pill ' + (asyncTasksEnabled ? 'pill-on' : 'pill-off');
+
+      const spawnBox = document.getElementById('spawn-controls');
+      spawnBox.classList.toggle('is-disabled', !asyncTasksEnabled);
+      ['btn-spawn-working', 'btn-spawn-form', 'btn-spawn-url'].forEach((id) => {
+        const b = document.getElementById(id);
+        if (b) b.disabled = !asyncTasksEnabled;
+      });
+
+      const pollInput = document.getElementById('poll-ms');
+      if (document.activeElement !== pollInput && data.pollIntervalMs) {
+        pollInput.value = String(data.pollIntervalMs);
+      }
+
+      // Contextual scenario buttons
+      const activeJob = findActiveAutoJob(tasks);
+      const cancelBtn = document.getElementById('trigger-cancel-job');
+      cancelBtn.className = activeJob ? 'btn-danger' : 'btn-waiting';
+      document.getElementById('hint-job').textContent = activeJob
+        ? 'Active job "' + activeJob.title + '" (' + activeJob.taskId + ') is working — click to test cooperative cancellation.'
+        : 'Waiting for an automated run_job task. Cancel it mid-flight to test cooperative cancellation.';
+
+      const pendingUrl = findPendingUrlApproval(data.urlApprovals);
+      const approvalBtn = document.getElementById('trigger-open-approval');
+      approvalBtn.className = pendingUrl ? 'btn-primary' : 'btn-waiting';
+      document.getElementById('hint-approval').textContent = pendingUrl
+        ? 'Pending URL approval ready for ' + (pendingUrl.service || 'task') + ' (' + (pendingUrl.environment || 'prod') + ') — open to approve or decline.'
+        : 'Waiting for a pending out-of-band URL approval. The button lights up as soon as deploy_release emits an approval link.';
+
+      const activeManual = findActiveManualTask(tasks);
+      ['trigger-manual-progress', 'trigger-manual-form', 'trigger-manual-url', 'trigger-manual-complete'].forEach((id) => {
+        const b = document.getElementById(id);
+        if (b) b.className = activeManual ? 'btn-primary' : 'btn-waiting';
+      });
+      const failBtn = document.getElementById('trigger-manual-fail');
+      if (failBtn) failBtn.className = activeManual ? 'btn-danger' : 'btn-waiting';
+      document.getElementById('hint-manual').textContent = activeManual
+        ? 'Controlling manual task "' + activeManual.title + '" (' + activeManual.taskId + ', status=' + activeManual.status + ').'
+        : 'Targets the latest active manual task, or spawns one immediately if none is active.';
+
+      const hasTerminal = tasks.some((t) => ['completed', 'failed', 'cancelled'].includes(t.status));
+      const purgeBtn = document.getElementById('trigger-purge-finished');
+      purgeBtn.className = hasTerminal ? 'btn-secondary' : 'btn-waiting';
+    }
+
+    function renderTasks(data) {
+      const tasks = data.tasks || [];
+      const activeCount = tasks.filter((t) => t.status === 'working' || t.status === 'input_required').length;
+      const pill = document.getElementById('tasks-count-pill');
+      pill.textContent = activeCount + ' active · ' + tasks.length + ' total';
+      pill.className = 'status-pill ' + (activeCount > 0 ? 'pill-on' : 'pill-off');
+
+      const container = document.getElementById('tasks-list');
+      if (!tasks.length) {
+        container.innerHTML = '<p class="empty-state">No tasks in this room yet. Connect fast-agent or spawn a manual task above.</p>';
+        return;
+      }
+
+      container.innerHTML = tasks.map((t) => {
+        const isTerminal = ['completed', 'failed', 'cancelled'].includes(t.status);
+        const safeId = escapeHtml(t.taskId);
+        const clientBadge = t.client
+          ? '<span class="client-tag">' + escapeHtml(t.client) + '</span>'
+          : '';
+        const pendingUrl = findTaskPendingUrl(t.taskId, data.urlApprovals);
+        const inputKeys = Object.keys(t.inputRequests || {});
+        const inputHtml = t.status === 'input_required'
+          ? '<div class="input-callout">' +
+              '<span>Awaiting inputRequests: <code>' + escapeHtml(inputKeys.join(', ') || 'pending') + '</code></span>' +
+              (pendingUrl
+                ? '<a class="btn-primary btn-compact" href="' + escapeHtml(pendingUrl) + '" target="_blank" rel="noreferrer">Open URL approval</a>'
+                : '') +
+            '</div>'
+          : '';
+
+        let outcomeHtml = '';
+        if (t.result) {
+          outcomeHtml = '<pre class="task-outcome">' + escapeHtml(JSON.stringify(t.result, null, 2)) + '</pre>';
+        } else if (t.error) {
+          outcomeHtml = '<pre class="task-outcome">' + escapeHtml(JSON.stringify(t.error, null, 2)) + '</pre>';
+        }
+
+        let actionsHtml = '';
+        if (!isTerminal && t.manual) {
+          actionsHtml =
+            '<button type="button" class="btn-secondary btn-compact" data-tid="' + safeId + '" data-act="progress">Step progress</button>' +
+            '<button type="button" class="btn-secondary btn-compact" data-tid="' + safeId + '" data-act="input_form">Form input</button>' +
+            '<button type="button" class="btn-secondary btn-compact" data-tid="' + safeId + '" data-act="input_url">URL approval</button>' +
+            '<button type="button" class="btn-primary btn-compact" data-tid="' + safeId + '" data-act="complete">Complete</button>' +
+            '<button type="button" class="btn-secondary btn-compact" data-tid="' + safeId + '" data-act="tool_error">Tool error</button>' +
+            '<button type="button" class="btn-danger btn-compact" data-tid="' + safeId + '" data-act="fail">Fail JSON-RPC</button>' +
+            '<button type="button" class="btn-danger btn-compact" data-tid="' + safeId + '" data-act="cancel">Cancel</button>' +
+            '<button type="button" class="btn-secondary btn-compact" data-tid="' + safeId + '" data-act="purge">Purge</button>';
+        } else if (!isTerminal) {
+          actionsHtml =
+            '<span class="mono-tag">Automated worker</span>' +
+            '<button type="button" class="btn-danger btn-compact" data-tid="' + safeId + '" data-act="cancel">Cancel</button>' +
+            '<button type="button" class="btn-secondary btn-compact" data-tid="' + safeId + '" data-act="purge">Purge</button>';
+        } else {
+          actionsHtml =
+            '<button type="button" class="btn-secondary btn-compact" data-tid="' + safeId + '" data-act="purge">Purge / Expire</button>';
+        }
+
+        return (
+          '<article class="task-card' + (t.status === 'input_required' ? ' is-input-required' : '') + '">' +
+            '<div class="task-card-head">' +
+              '<div class="task-title-group">' +
+                '<span class="task-title">' + escapeHtml(t.title) + '</span>' +
+                '<span class="mono-tag">' + safeId + '</span>' +
+                clientBadge +
+              '</div>' +
+              '<span class="status-pill pill-' + escapeHtml(t.status) + '">' + escapeHtml(t.status) + '</span>' +
+            '</div>' +
+            '<div class="task-meta">' +
+              '<span>Tool: ' + escapeHtml(t.toolName) + '</span>' +
+              '<span>ttlMs: ' + escapeHtml(t.ttlMs === null ? 'null' : t.ttlMs) + '</span>' +
+              '<span>pollIntervalMs: ' + escapeHtml(t.pollIntervalMs ?? '-') + '</span>' +
+              '<span>Updated: ' + escapeHtml(formatTime(t.lastUpdatedAt)) + '</span>' +
+            '</div>' +
+            '<div class="task-status-msg">' + escapeHtml(t.statusMessage || '-') + '</div>' +
+            inputHtml +
+            outcomeHtml +
+            '<div class="task-actions">' + actionsHtml + '</div>' +
+          '</article>'
+        );
+      }).join('');
+    }
+
+    function methodBadgeClass(method) {
+      if (method === 'tools/call') return 'method-call';
+      if (method === 'tasks/get') return 'method-get';
+      if (method === 'tasks/update') return 'method-update';
+      if (method === 'tasks/cancel') return 'method-cancel';
+      return 'method-call';
+    }
+
+    function renderActivity(data) {
+      const tasks = data.tasks || [];
+      const rpcLog = data.rpcLog || [];
+
+      const transitionsEl = document.getElementById('transitions-list');
+      if (!tasks.length) {
+        transitionsEl.innerHTML = '<p class="empty-state">No task activity recorded in this room yet.</p>';
+      } else {
+        transitionsEl.innerHTML = tasks.slice(0, 20).map((t) => {
+          const clientPart = t.client ? ' &middot; ' + escapeHtml(t.client) : '';
+          return (
+            '<div class="log-item">' +
+              '<div class="log-meta">' +
+                '<span><span class="status-pill pill-' + escapeHtml(t.status) + '">' + escapeHtml(t.status) + '</span> ' + escapeHtml(t.title) + '</span>' +
+                '<span class="log-time">' + escapeHtml(formatTime(t.lastUpdatedAt)) + '</span>' +
+              '</div>' +
+              '<div class="log-detail">' +
+                escapeHtml(t.taskId) + ' (' + escapeHtml(t.toolName) + ')' + clientPart +
+                (t.statusMessage ? ' &mdash; ' + escapeHtml(t.statusMessage) : '') +
+              '</div>' +
+            '</div>'
+          );
+        }).join('');
+      }
+
+      const rpcEl = document.getElementById('rpc-list');
+      if (!rpcLog.length) {
+        rpcEl.innerHTML = '<p class="empty-state">Waiting for tools/call, tasks/get, tasks/update, or tasks/cancel.</p>';
+      } else {
+        rpcEl.innerHTML = rpcLog.slice(0, 30).map((entry) => {
+          const method = entry.method || 'rpc';
+          const parts = [];
+          if (entry.client) parts.push('client=' + entry.client);
+          if (entry.tool) parts.push('tool=' + entry.tool);
+          if (entry.taskId) parts.push('taskId=' + entry.taskId);
+          if (entry.resultType) parts.push('resultType=' + entry.resultType);
+          if (entry.status) parts.push('status=' + entry.status);
+          if (entry.keys && entry.keys.length) parts.push('keys=[' + entry.keys.join(',') + ']');
+          if (entry.error) parts.push('error=' + entry.error);
+          return (
+            '<div class="log-item">' +
+              '<div class="log-meta">' +
+                '<span><span class="method-badge ' + methodBadgeClass(method) + '">' + escapeHtml(method) + '</span>' +
+                (entry.error ? '<span class="status-warn">error</span>' : '<span class="status-ok">ok</span>') +
+                '</span>' +
+                '<span class="log-time">' + escapeHtml(formatTime(entry.at)) + '</span>' +
+              '</div>' +
+              '<div class="log-detail">' + escapeHtml(parts.join(' · ')) + '</div>' +
+            '</div>'
+          );
+        }).join('');
+      }
+
+      document.getElementById('tasks-raw').textContent = JSON.stringify(
+        {
+          roomId: data.roomId,
+          asyncTasksEnabled: data.asyncTasksEnabled,
+          pollIntervalMs: data.pollIntervalMs,
+          pollCount: data.pollCount,
+          tasks: data.tasks,
+          urlApprovals: data.urlApprovals,
+        },
+        null,
+        2
+      );
+      document.getElementById('rpc-raw').textContent = JSON.stringify(rpcLog, null, 2);
+    }
+
+    // Event delegation for task card action buttons (safe against special chars in taskId)
+    document.getElementById('tasks-list').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-tid][data-act]');
+      if (!btn) return;
+      const tid = btn.getAttribute('data-tid');
+      const act = btn.getAttribute('data-act');
+      if (tid && act) {
+        taskAction(tid, act);
+      }
+    });
 
     async function refresh() {
       try {
-        const res = await fetch(`${apiPrefix}/state`);
-        const data = await res.json();
-        renderTasks(data.tasks || []);
-        const logEl = document.getElementById("rpc-log");
-        logEl.textContent = (data.rpcLog && data.rpcLog.length)
-          ? JSON.stringify(data.rpcLog.slice().reverse(), null, 2)
-          : "Waiting for MCP requests...";
-      } catch (err) {
-        document.getElementById("rpc-log").textContent = String(err);
+        const r = await fetch(apiPrefix + '/api/state');
+        if (!r.ok) return;
+        const data = await r.json();
+        latestState = data;
+        if (data.mcpEndpoint) {
+          mcpUrl = data.mcpEndpoint;
+          setCmdMode(cmdMode);
+        }
+        updateScopeAndControls(data);
+        renderTasks(data);
+        renderActivity(data);
+      } catch {
+        // Keep current view on transient network error
       }
     }
 
-    function connectStream() {
-      if (typeof EventSource === "undefined") return;
-      const es = new EventSource(`${apiPrefix}/events`);
-      es.onmessage = () => refresh();
+    function connectEvents() {
+      const es = new EventSource(apiPrefix + '/api/events');
+      es.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          pushPulse(msg);
+        } catch {
+          // Ignore malformed event payloads
+        }
+        refresh();
+      };
+      es.onerror = () => {
+        es.close();
+        setTimeout(connectEvents, 2000);
+      };
     }
 
+    setCmdMode('uvx');
+    renderWaveforms();
     refresh();
-    setInterval(refresh, 5000);
-    window.addEventListener("load", () => setTimeout(connectStream, 150));
+    connectEvents();
   </script>
 </body>
 </html>
