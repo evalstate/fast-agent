@@ -44,6 +44,12 @@ class _FakeTasksAggregator:
     def tasks(self) -> McpTaskManager:
         return self._tasks
 
+    def tasks_capable_servers(self) -> frozenset[str]:
+        return frozenset()
+
+    def has_tracked_tasks(self) -> bool:
+        return bool(self._tasks.entries)
+
     def server_display_name(self, server_name: str) -> str:
         return server_name
 

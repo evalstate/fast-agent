@@ -43,6 +43,9 @@ class _FakeResumeAggregator:
     def tasks(self) -> McpTaskManager:
         return self._tasks
 
+    def tasks_capable_servers(self) -> frozenset[str]:
+        return frozenset()
+
     def has_tracked_tasks(self) -> bool:
         return self._tasks.has_entries()
 

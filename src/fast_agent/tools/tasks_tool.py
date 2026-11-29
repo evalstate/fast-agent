@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from mcp.shared.exceptions import MCPError
@@ -70,7 +71,32 @@ class TasksAggregatorProtocol(Protocol):
     @property
     def tasks(self) -> McpTaskManager: ...
 
+    def tasks_capable_servers(self) -> frozenset[str]: ...
+
+    def has_tracked_tasks(self) -> bool: ...
+
     def server_display_name(self, server_name: str) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class TasksToolRuntime:
+    """Runtime adapter exposing the built-in ``tasks`` tool when an aggregator supports it."""
+
+    aggregator: TasksAggregatorProtocol
+
+    def _enabled(self) -> bool:
+        return bool(self.aggregator.tasks_capable_servers() or self.aggregator.has_tracked_tasks())
+
+    @property
+    def tools(self) -> list[Tool]:
+        return [build_tasks_tool()] if self._enabled() else []
+
+    def owns_tool(self, name: str) -> bool:
+        return name == TASKS_TOOL_NAME and self._enabled()
+
+    async def call_tool(self, name: str, arguments: Mapping[str, Any] | None) -> CallToolResult:
+        del name
+        return await execute_tasks_tool(self.aggregator, arguments)
 
 
 def build_tasks_tool() -> Tool:

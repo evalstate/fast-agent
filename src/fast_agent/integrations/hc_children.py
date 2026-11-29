@@ -84,14 +84,6 @@ class HcAttachments:
     event_wake_paused: bool = False
 
     @property
-    def has_event_waits(self) -> bool:
-        return bool(self.event_waits)
-
-    @property
-    def has_task_waits(self) -> bool:
-        return bool(self.task_waits)
-
-    @property
     def has_background_waits(self) -> bool:
         return bool(self.event_waits or self.task_waits)
 
@@ -393,14 +385,6 @@ def active_background_waits(
     event_waits = tuple(item.label for item in items if item.kind == "event")
     task_waits = tuple(item.label for item in items if item.kind == "task")
     return event_waits, task_waits, bool(wake_paused)
-
-
-def active_event_waits(agent: object) -> tuple[tuple[str, ...], bool]:
-    """Return ``(event_wait_labels, wake_paused)`` for an agent's active wake event subscriptions."""
-    event_waits, _task_waits, wake_paused = active_background_waits(agent)
-    if not event_waits:
-        return (), False
-    return event_waits, wake_paused
 
 
 def format_turn_end_lines(

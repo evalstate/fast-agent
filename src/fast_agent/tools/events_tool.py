@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from mcp.shared.exceptions import MCPError
@@ -93,7 +94,27 @@ class EventsAggregatorProtocol(Protocol):
     @property
     def events(self) -> EventSubscriptionManager: ...
 
+    def events_capable_servers(self) -> frozenset[str]: ...
+
     async def supports_events(self, server_name: str) -> bool: ...
+
+
+@dataclass(frozen=True, slots=True)
+class EventsToolRuntime:
+    """Runtime adapter exposing the built-in ``events`` tool when an aggregator supports it."""
+
+    aggregator: EventsAggregatorProtocol
+
+    @property
+    def tools(self) -> list[Tool]:
+        return [build_events_tool()] if self.aggregator.events_capable_servers() else []
+
+    def owns_tool(self, name: str) -> bool:
+        return name == EVENTS_TOOL_NAME and bool(self.aggregator.events_capable_servers())
+
+    async def call_tool(self, name: str, arguments: Mapping[str, Any] | None) -> CallToolResult:
+        del name
+        return await execute_events_tool(self.aggregator, arguments)
 
 
 def build_events_tool() -> Tool:

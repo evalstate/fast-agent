@@ -115,11 +115,7 @@ from fast_agent.tools.elicitation import (
     run_elicitation_form,
     set_elicitation_input_callback,
 )
-from fast_agent.tools.events_tool import (
-    EVENTS_TOOL_NAME,
-    build_events_tool,
-    execute_events_tool,
-)
+from fast_agent.tools.events_tool import EventsToolRuntime
 from fast_agent.tools.file_read_access import (
     SKILL_READER_FILE_READS,
     TOOL_FILE_READS,
@@ -131,11 +127,7 @@ from fast_agent.tools.image_gen import (
     resolve_image_gen_model,
 )
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
-from fast_agent.tools.tasks_tool import (
-    TASKS_TOOL_NAME,
-    build_tasks_tool,
-    execute_tasks_tool,
-)
+from fast_agent.tools.tasks_tool import TasksToolRuntime
 from fast_agent.tools.tool_surface import ToolSurface  # noqa: TC001 - runtime type hints
 from fast_agent.types import (
     PromptMessageExtended,
@@ -466,14 +458,6 @@ class McpAgent(ABC, ToolAgent):
     def background_wake(self) -> BackgroundWake:
         """Unified background wake coordinator across MCP Events and MCP Tasks."""
         return self._aggregator.background_wake
-
-    async def start_configured_events(self) -> None:
-        """Start configured background MCP event subscriptions (compat shim)."""
-        await self.background_wake.start_configured()
-
-    async def wait_for_event_wake(self) -> None:
-        """Wait for a background MCP wake (compat shim)."""
-        await self.background_wake.wait_for_wake()
 
     async def reset_events(self) -> None:
         """Reset session-scoped event subscriptions, inbox, wake budget, and toolbar notices."""
@@ -1284,17 +1268,9 @@ class McpAgent(ABC, ToolAgent):
                 tool_handler=self.tool_handler_for(request_params),
             )
 
-        if name == EVENTS_TOOL_NAME:
-            if self._events_runtime_tool() is not None and (
-                builtin_only or name not in self._execution_tools
-            ):
-                return await execute_events_tool(self._aggregator, arguments)
-
-        if name == TASKS_TOOL_NAME:
-            if self._tasks_runtime_tool() is not None and (
-                builtin_only or name not in self._execution_tools
-            ):
-                return await execute_tasks_tool(self._aggregator, arguments)
+        for runtime in self._extension_tool_runtimes():
+            if runtime.owns_tool(name) and (builtin_only or name not in self._execution_tools):
+                return await runtime.call_tool(name, arguments)
 
         if name == HUMAN_INPUT_TOOL_NAME:
             if builtin_only and self._human_input_runtime_tool() is None:
@@ -1753,8 +1729,7 @@ class McpAgent(ABC, ToolAgent):
             or self._shell.is_filesystem_runtime_tool(name)
             or (self._skill_reader is not None and name == READ_SKILL_TOOL_NAME)
             or self._shell.owns_shell_tool(name)
-            or (name == EVENTS_TOOL_NAME and self._events_runtime_tool() is not None)
-            or (name == TASKS_TOOL_NAME and self._tasks_runtime_tool() is not None)
+            or any(runtime.owns_tool(name) for runtime in self._extension_tool_runtimes())
             or name == HUMAN_INPUT_TOOL_NAME
             or name in self._execution_tools
         )
@@ -2438,12 +2413,10 @@ class McpAgent(ABC, ToolAgent):
         skill_tool = self._skill_reader_fallback_tool()
         if skill_tool is not None:
             tools.append(skill_tool)
-        events_tool = self._events_runtime_tool()
-        if events_tool is not None and all(tool.name != events_tool.name for tool in tools):
-            tools.append(events_tool)
-        tasks_tool = self._tasks_runtime_tool()
-        if tasks_tool is not None and all(tool.name != tasks_tool.name for tool in tools):
-            tools.append(tasks_tool)
+        for runtime in self._extension_tool_runtimes():
+            for ext_tool in runtime.tools:
+                if all(tool.name != ext_tool.name for tool in tools):
+                    tools.append(ext_tool)
         human_tool = self._human_input_runtime_tool()
         # ToolAgent may already install its own human input tool under the same name.
         if human_tool is not None and all(tool.name != human_tool.name for tool in tools):
@@ -2479,23 +2452,12 @@ class McpAgent(ABC, ToolAgent):
             return self._skill_reader.tool
         return None
 
+    def _extension_tool_runtimes(self) -> tuple[EventsToolRuntime, TasksToolRuntime]:
+        return (EventsToolRuntime(self._aggregator), TasksToolRuntime(self._aggregator))
+
     def events_capable_servers(self) -> frozenset[str]:
         """Return attached server display names that declared MCP Events support (cached only)."""
         return self._aggregator.events_capable_servers()
-
-    def _events_runtime_tool(self) -> Tool | None:
-        if not self.events_capable_servers():
-            return None
-        return build_events_tool()
-
-    def tasks_capable_servers(self) -> frozenset[str]:
-        """Return attached server display names that declared MCP Tasks support (cached only)."""
-        return self._aggregator.tasks_capable_servers()
-
-    def _tasks_runtime_tool(self) -> Tool | None:
-        if not self.tasks_capable_servers() and not self._aggregator.has_tracked_tasks():
-            return None
-        return build_tasks_tool()
 
     def _human_input_runtime_tool(self) -> Tool | None:
         if not self.config.human_input:

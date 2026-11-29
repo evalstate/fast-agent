@@ -303,26 +303,6 @@ def build_event_prompt_message(items: list[EventInboxItem]) -> PromptMessageExte
     )
 
 
-def is_mcp_events_message(message: PromptMessageExtended) -> bool:
-    """True when ``message`` is a user message carrying an MCP events block."""
-    return message.role == "user" and any(
-        MCP_EVENTS_BLOCK_META in (block.meta or {}) for block in message.content
-    )
-
-
-def mcp_events_heading(message: PromptMessageExtended) -> str | None:
-    """A panel heading for an MCP events message, or None for other messages."""
-    from fast_agent.mcp.background_wake import _heading_for_meta_key
-
-    return _heading_for_meta_key(
-        message,
-        meta_key=MCP_EVENTS_BLOCK_META,
-        prefix="events",
-        singular_noun="event",
-        plural_noun="events",
-    )
-
-
 @dataclass
 class _Running:
     subscription: EventSubscription

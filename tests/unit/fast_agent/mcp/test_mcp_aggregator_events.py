@@ -165,8 +165,8 @@ async def test_events_guards_reject_before_dispatch(method: str, capabilities) -
 
 @pytest.mark.asyncio
 async def test_take_event_prompt_messages_clears_toolbar_pending_count() -> None:
+    from fast_agent.mcp.background_wake import is_mcp_wake_message
     from fast_agent.mcp.events_extension import EventDescriptor, EventOccurrence
-    from fast_agent.mcp.events_subscriptions import is_mcp_events_message
     from fast_agent.ui import notification_tracker
 
     class _SubscribedAggregator(_BaseAggregator):
@@ -215,7 +215,7 @@ async def test_take_event_prompt_messages_clears_toolbar_pending_count() -> None
 
         messages = aggregator.take_event_prompt_messages()
         assert len(messages) == 1
-        assert is_mcp_events_message(messages[0])
+        assert is_mcp_wake_message(messages[0])
         assert notification_tracker.get_counts_by_type() == {"tool_update": 1}
     finally:
         await aggregator.events.aclose()

@@ -6,17 +6,20 @@ import pytest
 
 from fast_agent.agents.agent_types import AgentType
 from fast_agent.core.agent_app import AgentRefreshResult
+from fast_agent.mcp.background_wake import (
+    BackgroundWaitItem,
+    BackgroundWake,
+    is_mcp_wake_message,
+)
 from fast_agent.mcp.events_extension import EventOccurrence
 from fast_agent.mcp.events_subscriptions import (
     EventInboxItem,
     build_event_prompt_message,
-    is_mcp_events_message,
 )
 from fast_agent.ui import interactive_prompt
 
 if TYPE_CHECKING:
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-from fast_agent.mcp.background_wake import BackgroundWaitItem, BackgroundWake
 from fast_agent.ui.command_payloads import EventWakeCommand
 from fast_agent.ui.interactive_prompt import InteractivePrompt
 
@@ -129,7 +132,7 @@ async def test_event_wake_starts_a_turn_and_returns_the_typed_text(monkeypatch) 
     )
 
     assert sent == [app.agent.pending_message]
-    assert is_mcp_events_message(sent[0])
+    assert is_mcp_wake_message(sent[0])
     assert result == "ok"
     assert prompts[0]["wait_for_wake"] == app.agent.background_wake.wait_for_wake
     assert prompts[1]["pre_populate_buffer"] == "draft"

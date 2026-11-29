@@ -338,7 +338,7 @@ async def test_refresh_session_attachments_reports_event_waits_outside_hc(
 
 
 def test_active_background_waits_separates_events_and_tasks_and_renders_status_bar_badge() -> None:
-    from fast_agent.integrations.hc_children import active_background_waits, active_event_waits
+    from fast_agent.integrations.hc_children import active_background_waits
     from fast_agent.mcp.background_wake import BackgroundWaitItem, BackgroundWake
     from fast_agent.ui.prompt.status_bar.renderer import _hc_waiting_badge
 
@@ -375,7 +375,7 @@ def test_active_background_waits_separates_events_and_tasks_and_renders_status_b
     assert event_waits == ()
     assert task_waits == ("jobs/build (tsk_1)", "jobs/test (tsk_2)")
     assert paused is False
-    assert active_event_waits(agent) == ((), False)
+    assert active_background_waits(object()) == ((), (), False)
 
     badge = _hc_waiting_badge(HcAttachments(task_waits=task_waits), compact=False)
     assert "2 tasks" in badge
