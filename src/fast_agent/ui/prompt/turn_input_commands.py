@@ -31,6 +31,7 @@ from fast_agent.ui.command_payloads import (
     ShowUsageCommand,
     SkillsCommand,
     SubagentsCommand,
+    TasksCommand,
     WarmCommand,
     is_command_payload,
 )
@@ -85,6 +86,10 @@ def is_concurrent_safe_command(parsed: str | CommandPayload) -> bool:
     if isinstance(parsed, EventsCommand):
         arg = (parsed.argument or "").strip().lower()
         return arg in ("", "status", "list")
+
+    if isinstance(parsed, TasksCommand):
+        arg = (parsed.argument or "").strip().lower()
+        return arg in ("", "list", "help")
 
     if isinstance(parsed, A2ACommand):
         return parsed.action in ("status", "tasks") and parsed.error is None

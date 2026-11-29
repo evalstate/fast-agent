@@ -49,8 +49,13 @@ def _format_task_table(
         status = "expired" if entry.expired else entry.status
         unanswered = entry.unanswered_input_requests()
         if unanswered:
-            status = f"{status} (input: {', '.join(sorted(unanswered.keys()))})"
-        detail = entry.status_message or entry.last_poll_error or ""
+            status = f"{status} (input: {', '.join(entry.display_input_keys())})"
+        elif entry.last_poll_error and not entry.is_terminal:
+            status = f"{status} (retrying)"
+        if entry.status_message and entry.last_poll_error:
+            detail = f"{entry.status_message} (poll error: {entry.last_poll_error})"
+        else:
+            detail = entry.status_message or entry.last_poll_error or ""
         lines.append(
             "| "
             + " | ".join(
@@ -153,6 +158,14 @@ async def handle_tasks(
     rest = tokens[1:]
 
     try:
+        if action in {"help", "-h", "--help"}:
+            outcome.add_message(
+                "\n".join(command_usage_lines("tasks")),
+                channel="info",
+                right_info="tasks",
+            )
+            return outcome
+
         if action == "list":
             entries = manager.entries()
             display_map = {

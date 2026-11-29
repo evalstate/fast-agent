@@ -111,7 +111,7 @@ from fast_agent.mcp.tasks_extension import (
     UpdateTaskResult,
     server_supports_tasks,
 )
-from fast_agent.mcp.tasks_manager import McpTaskManager
+from fast_agent.mcp.tasks_manager import McpTaskManager, TaskServerSnapshot
 from fast_agent.mcp.tool_execution_handler import NoOpToolExecutionHandler, ToolExecutionHandler
 from fast_agent.mcp.tool_permission_handler import (
     NoOpToolPermissionHandler,
@@ -3089,6 +3089,13 @@ class MCPAggregator(ContextDependent):
     def has_tracked_tasks(self) -> bool:
         """Whether this aggregator has any tracked MCP tasks (active or recent)."""
         return self._tasks is not None and self._tasks.has_entries()
+
+    def task_server_snapshot(self, server_name: str) -> TaskServerSnapshot | None:
+        """Return SEP-2663 task summary for ``server_name``, if any tasks are tracked."""
+        if self._tasks is None:
+            return None
+        snapshot = self._tasks.server_snapshot(server_name)
+        return snapshot if snapshot.has_tasks else None
 
     def task_next_handle_num(self) -> int:
         """Return the current high-water mark for local MCP task handles without creating a manager."""

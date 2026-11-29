@@ -20,6 +20,7 @@ from fast_agent.utils.time import format_compact_duration, format_two_unit_durat
 if TYPE_CHECKING:
     from fast_agent.mcp.events_subscriptions import EventServerSnapshot
     from fast_agent.mcp.mcp_aggregator import ServerStatus
+    from fast_agent.mcp.tasks_manager import TaskServerSnapshot
 
 
 @runtime_checkable
@@ -319,7 +320,16 @@ def _format_capability_shorthand(
                 and status.mcp_events_subscriptions.active_count > 0
             ),
         ),
-        ("Tk", bool(status.mcp_tasks_enabled), False),
+        (
+            "Tk",
+            bool(
+                status.mcp_tasks_enabled
+                or (status.mcp_tasks_summary is not None and status.mcp_tasks_summary.has_tasks)
+            ),
+            bool(
+                status.mcp_tasks_summary is not None and status.mcp_tasks_summary.active_count > 0
+            ),
+        ),
         ("Ui", _app_integration_capability_state(status), False),
         ("Ro", bool(status.roots_configured), False),
         ("El", _elicitation_capability_state(status.elicitation_mode), False),
@@ -1270,6 +1280,88 @@ def _render_mcp_events_hint(server: str, status: ServerStatus, *, indent: str) -
     _status_console().print(events_line)
 
 
+def _build_mcp_tasks_status_line(tasks_summary: TaskServerSnapshot, *, indent: str) -> Text:
+    segments: list[Text] = []
+
+    active_segment = Text()
+    if tasks_summary.active_count > 0:
+        active_segment.append(
+            f"{tasks_summary.active_count} active",
+            style=Colours.TEXT_WARNING
+            if tasks_summary.input_required_count > 0
+            else Colours.TEXT_SUCCESS,
+        )
+        mode_parts: list[str] = []
+        if tasks_summary.working_count:
+            mode_parts.append(f"{tasks_summary.working_count} working")
+        if tasks_summary.input_required_count:
+            mode_parts.append(f"{tasks_summary.input_required_count} input_required")
+        active_segment.append(f" ({', '.join(mode_parts)})", style=Colours.TEXT_DEFAULT)
+    else:
+        active_segment.append("0 active", style=Colours.TEXT_DIM)
+    segments.append(active_segment)
+
+    if tasks_summary.completed_count > 0:
+        completed_seg = Text("completed: ", style=Colours.TEXT_DIM)
+        completed_seg.append(str(tasks_summary.completed_count), style=Colours.TEXT_DEFAULT)
+        segments.append(completed_seg)
+
+    if tasks_summary.failed_count > 0:
+        failed_seg = Text("failed: ", style=Colours.TEXT_DIM)
+        failed_seg.append(str(tasks_summary.failed_count), style=Colours.TEXT_ERROR)
+        segments.append(failed_seg)
+
+    if tasks_summary.cancelled_count > 0:
+        cancelled_seg = Text("cancelled: ", style=Colours.TEXT_DIM)
+        cancelled_seg.append(str(tasks_summary.cancelled_count), style=Colours.TEXT_WARNING)
+        segments.append(cancelled_seg)
+
+    if tasks_summary.expired_count > 0:
+        expired_seg = Text("expired: ", style=Colours.TEXT_DIM)
+        expired_seg.append(str(tasks_summary.expired_count), style=Colours.TEXT_ERROR)
+        segments.append(expired_seg)
+
+    queued_seg = Text("queued: ", style=Colours.TEXT_DIM)
+    queued_seg.append(
+        str(tasks_summary.queued_count),
+        style=Colours.TEXT_WARNING if tasks_summary.queued_count > 0 else Colours.TEXT_DIM,
+    )
+    segments.append(queued_seg)
+
+    tasks_line = Text(indent + "  ")
+    tasks_line.append("mcp tasks: ", style=Colours.TEXT_DIM)
+    for index, segment in enumerate(segments):
+        if index:
+            tasks_line.append("  |  ", style="dim")
+        tasks_line.append_text(segment)
+    return tasks_line
+
+
+def _render_mcp_tasks_hint(status: ServerStatus, *, indent: str) -> None:
+    tasks_summary = status.mcp_tasks_summary
+    if tasks_summary is not None and tasks_summary.has_tasks:
+        _status_console().print(_build_mcp_tasks_status_line(tasks_summary, indent=indent))
+        if tasks_summary.last_error:
+            error_line = Text(indent + "  ")
+            error_line.append("mcp tasks error: ", style=Colours.TEXT_DIM)
+            error_line.append(
+                _truncate_detail(tasks_summary.last_error, max_len=60),
+                style=Colours.TEXT_ERROR,
+            )
+            _status_console().print(error_line)
+        return
+
+    if not status.mcp_tasks_enabled:
+        return
+
+    tasks_line = Text(indent + "  ")
+    tasks_line.append(
+        "Tasks are available: use `/tasks` to inspect background tasks",
+        style=Colours.TEXT_SUCCESS,
+    )
+    _status_console().print(tasks_line)
+
+
 def _render_capability_banner(
     tokens: list[tuple[str, str]],
     *,
@@ -1315,6 +1407,7 @@ def _render_server_status_block(
     _render_channel_summary(status, indent, total_width)
     _render_mcp_skills_hint(server, status, indent=indent)
     _render_mcp_events_hint(server, status, indent=indent)
+    _render_mcp_tasks_hint(status, indent=indent)
     _render_capability_banner(
         primary_caps + secondary_caps,
         indent=indent,

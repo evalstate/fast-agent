@@ -1071,3 +1071,67 @@ async def test_completed_push_during_foreground_input_returns_result_without_tas
         assert "tasks/update" not in sent_methods
     finally:
         await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_tasks_server_snapshot_and_transport_notification_handler() -> None:
+    from typing import cast
+
+    async def _slow_sleep(_sec: float) -> None:
+        await asyncio.sleep(60)
+
+    req = _FakeTaskRequests()
+    manager = McpTaskManager(req, sleep=_slow_sleep, jitter=lambda: 0.0)
+    transport_methods: list[str] = []
+
+    class _FakeAgg:
+        def __init__(self, mgr: McpTaskManager) -> None:
+            self.tasks = mgr
+
+    callbacks = MCPClientCallbackRuntime(
+        server_name="srv",
+        server_config=None,
+        aggregator=cast("Any", _FakeAgg(manager)),
+        transport_notification_handler=transport_methods.append,
+    )
+    ext = TasksClientExtension(callbacks)
+    now_iso = "2026-11-29T12:00:00Z"
+    try:
+        entry = manager.register_created(
+            server_name="srv",
+            tool_name="train_job",
+            created=_created("tsk_snap_1"),
+        )
+        manager.start_background_watcher(entry.handle)
+        entry.last_poll_error = "503 Service Unavailable"
+
+        snap_active = manager.server_snapshot("srv")
+        assert snap_active.working_count == 1
+        assert snap_active.active_count == 1
+        assert snap_active.last_error == "503 Service Unavailable"
+
+        assert ext.intercept_notification(
+            "notifications/tasks",
+            {
+                "taskId": "tsk_snap_1",
+                "status": "completed",
+                "createdAt": now_iso,
+                "lastUpdatedAt": now_iso,
+                "ttlMs": 60_000,
+                "result": CallToolResult(
+                    content=[TextContent(type="text", text="done")]
+                ).model_dump(by_alias=True, exclude_none=True),
+            },
+        )
+        assert transport_methods == ["notifications/tasks"]
+        for _ in range(5):
+            if entry.is_terminal:
+                break
+            await asyncio.sleep(0)
+
+        snap_done = manager.server_snapshot("srv")
+        assert snap_done.active_count == 0
+        assert snap_done.completed_count == 1
+        assert snap_done.queued_count == 1
+    finally:
+        await manager.aclose()

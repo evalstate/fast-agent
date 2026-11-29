@@ -6,7 +6,7 @@ import asyncio
 import json
 import random
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -434,6 +434,35 @@ class TaskEntry:
         ]
 
 
+@dataclass(frozen=True, slots=True)
+class TaskServerSnapshot:
+    """Per-server summary of SEP-2663 tracked tasks and inbox state."""
+
+    working_count: int = 0
+    input_required_count: int = 0
+    completed_count: int = 0
+    failed_count: int = 0
+    cancelled_count: int = 0
+    expired_count: int = 0
+    queued_count: int = 0
+    last_error: str | None = None
+
+    @property
+    def active_count(self) -> int:
+        return self.working_count + self.input_required_count
+
+    @property
+    def has_tasks(self) -> bool:
+        return (
+            self.active_count
+            + self.completed_count
+            + self.failed_count
+            + self.cancelled_count
+            + self.expired_count
+            + self.queued_count
+        ) > 0
+
+
 @dataclass(frozen=True)
 class TaskInboxItem:
     """One background task update queued for the next wake or model turn."""
@@ -612,6 +641,52 @@ class McpTaskManager(WakeSource):
 
     def has_entries(self) -> bool:
         return bool(self._entries)
+
+    def server_snapshot(self, server_name: str) -> TaskServerSnapshot:
+        """Return a summary of SEP-2663 tracked tasks and inbox state for ``server_name``."""
+        canonical = self._requests.resolve_server_key(server_name)
+        working_count = 0
+        input_required_count = 0
+        completed_count = 0
+        failed_count = 0
+        cancelled_count = 0
+        expired_count = 0
+        active_error: str | None = None
+        terminal_error: str | None = None
+
+        for entry in self._entries.values():
+            if entry.server_name != canonical:
+                continue
+            if entry.expired:
+                expired_count += 1
+            elif entry.status == "working":
+                working_count += 1
+            elif entry.status == "input_required":
+                input_required_count += 1
+            elif entry.status == "completed":
+                completed_count += 1
+            elif entry.status == "failed":
+                failed_count += 1
+            elif entry.status == "cancelled":
+                cancelled_count += 1
+
+            if entry.last_poll_error:
+                if not entry.is_terminal and active_error is None:
+                    active_error = entry.last_poll_error
+                elif terminal_error is None:
+                    terminal_error = entry.last_poll_error
+
+        queued_count = sum(1 for item in self._inbox if item.server_name == canonical)
+        return TaskServerSnapshot(
+            working_count=working_count,
+            input_required_count=input_required_count,
+            completed_count=completed_count,
+            failed_count=failed_count,
+            cancelled_count=cancelled_count,
+            expired_count=expired_count,
+            queued_count=queued_count,
+            last_error=active_error or terminal_error,
+        )
 
     def get_entry(self, handle: str) -> TaskEntry | None:
         return self._entries.get(handle)
@@ -1460,6 +1535,9 @@ class TasksClientExtension(ClientExtension):
             server_name = self._callbacks.server_name
             if aggregator is not None and server_name is not None:
                 aggregator.tasks.handle_status_notification(server_name, validated)
+            if self._callbacks.transport_notification_handler is not None:
+                with suppress(Exception):
+                    self._callbacks.transport_notification_handler(method)
         except Exception as exc:
             logger.debug(f"Ignoring invalid notifications/tasks payload: {exc}")
         return True

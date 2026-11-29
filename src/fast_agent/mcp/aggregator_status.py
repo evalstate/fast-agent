@@ -17,6 +17,7 @@ from fast_agent.mcp.events_extension import server_supports_mcp_events
 from fast_agent.mcp.events_subscriptions import EventServerSnapshot
 from fast_agent.mcp.mcp_connection_manager import ServerConnection
 from fast_agent.mcp.tasks_extension import server_supports_tasks
+from fast_agent.mcp.tasks_manager import TaskServerSnapshot
 from fast_agent.mcp.transport_tracking import TransportSnapshot
 from fast_agent.skills.mcp_registry import server_supports_mcp_skills
 
@@ -81,6 +82,7 @@ class ServerStatus(BaseModel):
     mcp_events_enabled: bool | None = None
     mcp_events_subscriptions: EventServerSnapshot | None = None
     mcp_tasks_enabled: bool | None = None
+    mcp_tasks_summary: TaskServerSnapshot | None = None
     reconnect_count: int = 0
     ping_interval_seconds: int | None = None
     ping_max_missed: int | None = None
@@ -211,6 +213,7 @@ async def collect_server_status(
         status.mcp_events_enabled = server_supports_mcp_events(status.server_capabilities)
         status.mcp_events_subscriptions = aggregator.event_server_snapshot(server_name)
         status.mcp_tasks_enabled = server_supports_tasks(status.server_capabilities)
+        status.mcp_tasks_summary = aggregator.task_server_snapshot(server_name)
         status_map[server_name] = status
 
     return status_map

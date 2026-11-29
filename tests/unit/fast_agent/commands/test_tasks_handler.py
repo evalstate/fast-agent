@@ -341,4 +341,22 @@ async def test_tasks_handler_redacts_unknown_task_surfaces_url_and_honest_cancel
     key_text = str(key_status.messages[0].text)
     assert "tsk_cmd_key_secret" not in key_text
     assert f"step-{entry2.handle}" in key_text
+
+    list_redacted = await handle_tasks(ctx, agent_name="main", argument="list")
+    list_redacted_text = str(list_redacted.messages[0].text)
+    assert "tsk_cmd_key_secret" not in list_redacted_text
+    assert f"step-{entry2.handle}" in list_redacted_text
+
+    entry2.pending_input_requests = None
+    entry2.status = "working"
+    entry2.status_message = "Epoch 2/5"
+    entry2.last_poll_error = "503 Service Unavailable"
+    retry_table = await handle_tasks(ctx, agent_name="main", argument="list")
+    retry_text = str(retry_table.messages[0].text)
+    assert "working (retrying)" in retry_text
+    assert "Epoch 2/5 (poll error: 503 Service Unavailable)" in retry_text
+
+    help_outcome = await handle_tasks(ctx, agent_name="main", argument="help")
+    assert help_outcome.messages[0].channel == "info"
+    assert "/tasks" in str(help_outcome.messages[0].text)
     await agg.tasks.aclose()
