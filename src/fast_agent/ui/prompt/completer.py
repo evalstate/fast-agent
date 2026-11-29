@@ -171,6 +171,8 @@ class _EventsCompleterManager(Protocol):
 
     def cached_descriptors(self, server_name: str) -> list[EventDescriptor] | None: ...
 
+    def can_push(self, server_name: str) -> bool: ...
+
     async def list_descriptors(
         self, server_name: str, *, refresh: bool = False
     ) -> list[EventDescriptor]: ...
@@ -186,8 +188,8 @@ class _EventsCompleterAggregator(Protocol):
 
 _EVENTS_SUBCOMMANDS: dict[str, str] = {
     "list": "Show the event types attached servers offer",
-    "subscribe": "Poll a server for an event type",
-    "poll": "Poll a subscription now, from its cursor",
+    "subscribe": "Subscribe to an event type (push or poll)",
+    "poll": "Poll a subscription now, or reopen its stream",
     "unsubscribe": "Stop a subscription (or all)",
     "select": "Interactively browse and manage event subscriptions",
 }
@@ -196,6 +198,8 @@ _EVENTS_SUBSCRIBE_FLAGS: tuple[tuple[str, str], ...] = (
     ("--no-wake", "Buffer events passively without waking an idle session"),
     ("--once", "Stop after the first event"),
     ("--every", "Minimum poll interval (e.g. 5m)"),
+    ("--poll", "Force poll delivery"),
+    ("--push", "Force push delivery"),
 )
 
 
@@ -2278,6 +2282,9 @@ class AgentCompleter(Completer):
                 present_flags.add("--once")
             elif token == "--every" or token.startswith("--every="):
                 present_flags.add("--every")
+            elif token in ("--poll", "--push"):
+                present_flags.add("--poll")
+                present_flags.add("--push")
             elif "=" in token:
                 key, _, _ = token.partition("=")
                 if key:
@@ -2289,12 +2296,14 @@ class AgentCompleter(Completer):
         completions: list[Completion] = []
         if not partial.startswith("-"):
             descriptors = aggregator.events.cached_descriptors(server_name)
+            can_push = aggregator.events.can_push(server_name)
             descriptor = (
                 next(
                     (
                         item
                         for item in descriptors
-                        if item.name == event_name and item.supports("poll")
+                        if item.name == event_name
+                        and (item.supports("poll") or (can_push and item.supports("push")))
                     ),
                     None,
                 )
@@ -2422,15 +2431,16 @@ class AgentCompleter(Completer):
                 if descriptors is None:
                     self._schedule_event_descriptor_fetch(aggregator.events, server_name)
                     return []
+                can_push = aggregator.events.can_push(server_name)
                 return [
                     Completion(
                         descriptor.name,
                         start_position=-len(raw_partial),
                         display=descriptor.name,
-                        display_meta=descriptor.description or "poll event",
+                        display_meta=descriptor.description or "event",
                     )
                     for descriptor in descriptors
-                    if descriptor.supports("poll")
+                    if (descriptor.supports("poll") or (can_push and descriptor.supports("push")))
                     and (not partial or starts_with_casefold(descriptor.name, partial))
                 ]
 

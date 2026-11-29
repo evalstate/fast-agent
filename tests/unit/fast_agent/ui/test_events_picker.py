@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from fast_agent.mcp.events_extension import EventDescriptor
@@ -46,6 +48,11 @@ def _sample_descriptors() -> dict[str, list[EventDescriptor]]:
                 name="job.log_line",
                 description="Live log line (push only)",
                 delivery=["push"],
+            ),
+            EventDescriptor(
+                name="job.webhook_alert",
+                description="Webhook only alert",
+                delivery=["webhook"],
             ),
         ],
         "ci": [
@@ -111,11 +118,14 @@ def test_events_picker_state_groups_rows_and_formatting() -> None:
         "○ jobs job.status_changed (job_id*) poll",
         "○ jobs job.heartbeat poll",
         "○ jobs job.log_line push",
+        "○ jobs job.webhook_alert webhook",
     ]
     assert not state.visible[0].is_dimmed
     assert state.visible[0].is_selectable
-    assert state.visible[2].is_dimmed
-    assert not state.visible[2].is_selectable
+    assert not state.visible[2].is_dimmed
+    assert state.visible[2].is_selectable
+    assert state.visible[3].is_dimmed
+    assert not state.visible[3].is_selectable
 
 
 def test_events_picker_starts_on_first_server_when_no_subscriptions() -> None:
@@ -125,7 +135,7 @@ def test_events_picker_starts_on_first_server_when_no_subscriptions() -> None:
     )
 
     assert state.group == "jobs"
-    assert len(state.visible) == 3
+    assert len(state.visible) == 4
 
 
 def test_events_picker_filtering_and_detail_pane() -> None:
@@ -147,7 +157,7 @@ def test_events_picker_filtering_and_detail_pane() -> None:
     assert "stage, progress" in detail
 
     state.clear_query()
-    assert len(state.visible) == 3
+    assert len(state.visible) == 4
 
 
 def test_events_picker_toggle_wake_and_enter_actions() -> None:
@@ -174,12 +184,25 @@ def test_events_picker_toggle_wake_and_enter_actions() -> None:
         "prefill",
         "/events subscribe jobs job.status_changed job_id=",
     )
-    # 2. No required args -> immediate subscribe
+    # 2. No required args (poll) -> immediate subscribe
     state.move(1)
     assert state.enter_action() == ("subscribe", None)
-    # 3. Non-pollable -> noop
+    # 3. Push-only (when server can hold a stream) -> immediate subscribe
+    state.move(1)
+    assert state.enter_action() == ("subscribe", None)
+    # 4. Webhook-only -> noop
     state.move(1)
     assert state.enter_action() == ("noop", None)
+
+    # When push is not usable (e.g., request-scoped server), push-only row is disabled.
+    no_push_state = EventsPickerState.from_data(
+        subscriptions=[],
+        descriptors_by_server=_sample_descriptors(),
+        can_push=lambda _: False,
+    )
+    no_push_state.move(2)
+    assert no_push_state.current is not None and no_push_state.current.name == "job.log_line"
+    assert no_push_state.enter_action() == ("noop", None)
 
 
 def test_events_picker_refresh_subscriptions_clamps_cursor() -> None:
@@ -221,7 +244,7 @@ async def test_events_picker_toggle_wake_takes_user_ownership_and_removes_ended(
     import asyncio
 
     from fast_agent.mcp.events_extension import ListEventsResult, PollEventsResult
-    from fast_agent.mcp.events_subscriptions import EventSubscriptionManager
+    from fast_agent.mcp.events_subscriptions import EventSubscriptionManager, OpenEventStream
     from fast_agent.ui.events_picker import _EventsPicker
 
     class _Poller:
@@ -230,6 +253,21 @@ async def test_events_picker_toggle_wake_takes_user_ownership_and_removes_ended(
         ) -> ListEventsResult:
             del server_name, cursor
             return ListEventsResult(events=[EventDescriptor(name="job.done", delivery=["poll"])])
+
+        def can_hold_event_stream(self, server_name: str) -> bool:
+            return True
+
+        async def open_event_stream(
+            self,
+            server_name: str,
+            name: str,
+            arguments: dict[str, Any] | None = None,
+            *,
+            cursor: str | None = None,
+            max_age_ms: int | None = None,
+        ) -> OpenEventStream:
+            del server_name, name, arguments, cursor, max_age_ms
+            raise NotImplementedError
 
         async def poll_events(
             self,
