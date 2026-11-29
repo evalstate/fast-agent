@@ -12,6 +12,7 @@ from httpx2 import HTTPStatusError
 from mcp.client.sse import sse_client
 from mcp.client.stdio import StdioServerParameters, get_default_environment
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
 from mcp_types import JSONRPCMessage, JSONRPCRequest
 from pydantic import TypeAdapter, ValidationError
 
@@ -161,6 +162,8 @@ def is_http_auth_challenge(
 
 
 def _text_signals_auth_challenge(value: object) -> bool:
+    if isinstance(value, MCPError):
+        return False
     normalized = " ".join(strip_casefold("" if value is None else str(value)).split())
     return any(
         marker in normalized

@@ -8,7 +8,6 @@ from typing import (
     Literal,
     Protocol,
     cast,
-    runtime_checkable,
 )
 
 from mcp_types import CallToolResult, ContentBlock, ListToolsResult, TextContent
@@ -25,7 +24,11 @@ from fast_agent.constants import (
 )
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.queued_input import take_queued_messages
-from fast_agent.interfaces import MessageHistoryAgentProtocol, TurnCancellationStateCapable
+from fast_agent.interfaces import (
+    BackgroundWakeCapable,
+    MessageHistoryAgentProtocol,
+    TurnCancellationStateCapable,
+)
 from fast_agent.llm.request_params import tool_result_mode_is_passthrough
 from fast_agent.mcp.helpers.content_helpers import text_content
 from fast_agent.types import PromptMessageExtended, RequestParams
@@ -41,13 +44,6 @@ if TYPE_CHECKING:
 
 class _AgentConfig(Protocol):
     use_history: bool
-
-
-@runtime_checkable
-class _EventMessageSource(Protocol):
-    async def start_configured_events(self) -> None: ...
-
-    def take_event_prompt_messages(self) -> list[PromptMessageExtended]: ...
 
 
 class _ToolLoopAgent(MessageHistoryAgentProtocol, Protocol):
@@ -226,11 +222,11 @@ class ToolRunner:
         if self._iteration > 0:
             for text in take_queued_messages(self._agent):
                 self._append_input_message(text)
-        # MCP events are drained and appended on every step.
-        if isinstance(self._agent, _EventMessageSource):
-            await self._agent.start_configured_events()
-            for event_message in self._agent.take_event_prompt_messages():
-                self._append_input_message(event_message)
+        # MCP background wake messages (events, tasks) are drained and appended on every step.
+        if isinstance(self._agent, BackgroundWakeCapable):
+            await self._agent.background_wake.start_configured()
+            for wake_message in self._agent.background_wake.take_wake_messages():
+                self._append_input_message(wake_message)
 
         await self._run_before_llm_hook()
         assistant_message = await self._call_llm()

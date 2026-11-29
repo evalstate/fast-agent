@@ -139,6 +139,21 @@ When upgrading any dependency listed below:
   - Tests: `tests/unit/fast_agent/mcp/test_events_stream.py`,
     `tests/unit/fast_agent/mcp/test_events_subscriptions.py`,
     `tests/integration/mcp_2026/test_modern_events.py`.
+- **Forced-modern client entry (`src/fast_agent/mcp/client_connection.py`)**
+  - `_ForcedModernClient.__aenter__()` reads/sets `Client._entered`, calls
+    `Client._build_session(exit_stack)`, and assigns `Client._session` and
+    `Client._exit_stack` so `protocol_mode="modern"` performs a single
+    `discover` handshake without legacy fallback.
+  - Check on upgrade: verify `Client._entered`, `Client._build_session`,
+    `Client._session`, and `Client._exit_stack`, or migrate if `Client` exposes
+    a public strict-modern mode.
+- **Server session connection & cleanup hooks (`src/fast_agent/mcp/server/harness_adapter.py`, `src/fast_agent/mcp/server/instance_lease_pool.py`)**
+  - `harness_adapter.py` reads `call._ctx.request_context.session._connection`
+    for per-connection server session identity; `instance_lease_pool.py` pushes
+    cleanup callbacks onto `session._exit_stack`.
+  - Check on upgrade: verify `ServerSession._connection` and
+    `ServerSession._exit_stack` or switch to public server-session lifecycle
+    hooks when added.
 
 ---
 

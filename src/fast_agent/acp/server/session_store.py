@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 from fast_agent.acp.content_conversion import convert_mcp_content_to_acp
 from fast_agent.core.logging.logger import get_logger
-from fast_agent.mcp.events_subscriptions import is_mcp_events_message
+from fast_agent.mcp.background_wake import is_mcp_wake_message
 from fast_agent.mcp.message_roles import is_message_role
 from fast_agent.ptc.context_blocks import user_authored_content
 from fast_agent.session import (
@@ -257,7 +257,7 @@ class ACPServerSessionStore:
             update_builder = update_builders[role_value]
 
             blocks = user_authored_content(message.content, as_typed=role_value == "user")
-            if not blocks and role_value == "user" and is_mcp_events_message(message):
+            if not blocks and role_value == "user" and is_mcp_wake_message(message):
                 blocks = list(message.content)
             for content in blocks:
                 acp_block = convert_mcp_content_to_acp(content)

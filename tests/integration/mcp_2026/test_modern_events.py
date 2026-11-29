@@ -76,7 +76,7 @@ async def test_pushed_event_arrives_on_the_stream_and_wakes_the_agent(fast_agent
 
             await app.probe.call_tool("set_job_stage", {"job_id": "job-2", "stage": "RUNNING"})
             await app.probe.call_tool("set_job_stage", {"job_id": "job-1", "stage": "COMPLETED"})
-            await asyncio.wait_for(app.probe.wait_for_event_wake(), timeout=10)
+            await asyncio.wait_for(app.probe.background_wake.wait_for_wake(), timeout=10)
             # Each subscription has its own stream, so job-2's event can land after the wake.
             for _ in range(100):
                 if manager.pending_count == 2:
@@ -85,7 +85,8 @@ async def test_pushed_event_arrives_on_the_stream_and_wakes_the_agent(fast_agent
             else:
                 pytest.fail("the job-2 event did not arrive")
 
-            [text] = app.probe.take_event_messages()
+            [msg] = app.probe.background_wake.take_wake_messages()
+            text = msg.first_text()
             assert text.count("<mcp-event ") == 2
             assert '"stage": "COMPLETED"' in text
             assert '"stage": "RUNNING"' in text
@@ -106,7 +107,7 @@ async def test_configured_subscriptions_follow_server_attach_and_detach(fast_age
         async with fast_agent.run() as app:
             manager = app.probe.aggregator.events
             assert manager.subscriptions() == []
-            await app.probe.start_configured_events()
+            await app.probe.background_wake.start_configured()
             [configured] = manager.subscriptions()
             assert configured.arguments == {"job_id": "job-1"}
             assert configured.wake
@@ -136,8 +137,9 @@ async def test_configured_subscriptions_follow_server_attach_and_detach(fast_age
                 "job_events_configured__set_job_stage", {"job_id": "job-1", "stage": "RUNNING"}
             )
             assert manager.poll_now(configured.key)
-            await asyncio.wait_for(app.probe.wait_for_event_wake(), timeout=10)
-            [text] = app.probe.take_event_messages()
+            await asyncio.wait_for(app.probe.background_wake.wait_for_wake(), timeout=10)
+            [msg] = app.probe.background_wake.take_wake_messages()
+            text = msg.first_text()
             assert 'server="job_events_configured"' in text
             assert '"stage": "RUNNING"' in text
 
@@ -201,8 +203,9 @@ async def test_pushed_event_with_ptc_enabled_via_exec_sandbox(fast_agent) -> Non
             )
             assert not trigger_result.is_error, trigger_result.content
 
-            await asyncio.wait_for(app.probe.wait_for_event_wake(), timeout=10)
-            [text] = app.probe.take_event_messages()
+            await asyncio.wait_for(app.probe.background_wake.wait_for_wake(), timeout=10)
+            [msg] = app.probe.background_wake.take_wake_messages()
+            text = msg.first_text()
             assert 'name="job.status_changed"' in text
             assert '"job_id": "job-ptc"' in text
             assert '"stage": "COMPLETED"' in text

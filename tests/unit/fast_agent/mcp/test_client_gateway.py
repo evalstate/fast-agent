@@ -403,3 +403,15 @@ async def test_connection_manager_uses_attachment_local_config() -> None:
     stored = registry.get_server_config("simulator")
     assert stored is not None
     assert stored.command == "missing-registry-command"
+
+
+def test_mcp_error_message_mentioning_401_is_not_treated_as_http_auth_challenge() -> None:
+    from mcp.shared.exceptions import MCPError
+
+    from fast_agent.mcp.client_gateway import is_http_auth_challenge
+
+    rpc_error = MCPError(
+        -32603, "Upstream API returned 401 Unauthorized (WWW-Authenticate: Bearer)"
+    )
+    assert is_http_auth_challenge(rpc_error) is False
+    assert is_http_auth_challenge(RuntimeError("HTTP error: 401 Unauthorized")) is True

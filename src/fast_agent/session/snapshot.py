@@ -1321,12 +1321,11 @@ def _capture_http_mcp_servers(agent: "AgentProtocol") -> list[SessionHttpMcpServ
 def _capture_event_subscriptions(
     agent: "AgentProtocol",
 ) -> list[SessionEventSubscriptionSnapshot]:
-    list_subscriptions = getattr(agent, "list_active_event_subscriptions", None)
-    if not callable(list_subscriptions):
+    from fast_agent.mcp.types import McpAgentProtocol
+
+    if not isinstance(agent, McpAgentProtocol):
         return []
-    subscriptions = list_subscriptions()
-    if not isinstance(subscriptions, Sequence) or isinstance(subscriptions, (str, bytes)):
-        return []
+    subscriptions = agent.aggregator.list_active_event_subscriptions()
 
     snapshots: list[SessionEventSubscriptionSnapshot] = []
     for subscription in subscriptions:

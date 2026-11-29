@@ -56,7 +56,61 @@ class _ProviderStub:
     config_name = "anthropic"
 
 
+class _FakeEventsAggregatorProxy:
+    def __init__(self, owner: _FakeEventsAgent) -> None:
+        self._owner = owner
+
+    def list_active_event_subscriptions(self) -> list[EventSubscription]:
+        return self._owner.list_active_event_subscriptions()
+
+    def is_declared_event(
+        self,
+        server_name: str,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> bool:
+        return self._owner.is_declared_event(server_name, name, arguments)
+
+    async def restore_event_subscription(
+        self,
+        server_name: str,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        wake: bool = False,
+        once: bool = False,
+        min_poll_ms: int | None = None,
+        origin: SubscriptionOrigin = "user",
+        cursor: str | None = None,
+        max_age_ms: int | None = None,
+        delivery: SubscriptionDelivery | None = None,
+    ) -> EventSubscription:
+        return await self._owner.restore_event_subscription(
+            server_name,
+            name,
+            arguments,
+            wake=wake,
+            once=once,
+            min_poll_ms=min_poll_ms,
+            origin=origin,
+            cursor=cursor,
+            max_age_ms=max_age_ms,
+            delivery=delivery,
+        )
+
+
 class _FakeEventsAgent:
+    agent_type = None
+    display = None
+    initialized = True
+    instruction_template = ""
+    skill_manifests: tuple[Any, ...] = ()
+    skill_read_access: Any = None
+    skill_registry: Any = None
+    shell_runtime_enabled = False
+    shell_runtime = None
+    shell_access_modes: tuple[str, ...] = ()
+
     def __init__(
         self,
         *,
@@ -99,6 +153,108 @@ class _FakeEventsAgent:
             registry.registry[server_name] = cfg
         self.context: Context = Context(server_registry=registry)
         self._registered_names = set(registered_servers or {})
+        self.instruction_context: dict[str, str] = {}
+        self.aggregator: Any = _FakeEventsAggregatorProxy(self)
+
+    async def initialize(self) -> None:
+        return None
+
+    async def shutdown(self) -> None:
+        return None
+
+    async def set_model(self, model: str | None) -> None:
+        del model
+
+    def pop_last_message(self) -> Any:
+        return None
+
+    async def __call__(self, message: Any) -> str:
+        del message
+        return ""
+
+    async def send(self, message: Any, request_params: Any = None) -> str:
+        del message, request_params
+        return ""
+
+    async def generate(self, messages: Any, request_params: Any = None) -> Any:
+        del messages, request_params
+        return None
+
+    async def structured(self, messages: Any, model: Any, request_params: Any = None) -> Any:
+        del messages, model, request_params
+        return None, None
+
+    async def structured_schema(
+        self, messages: Any, schema: Any, request_params: Any = None
+    ) -> Any:
+        del messages, schema, request_params
+        return None, None
+
+    async def detach_mcp_server(self, server_name: str) -> Any:
+        del server_name
+        return None
+
+    def set_skill_manifests(self, manifests: Any) -> None:
+        del manifests
+
+    def set_instruction_context(self, context: dict[str, str]) -> None:
+        del context
+
+    def set_instruction(self, instruction: str) -> None:
+        self.instruction = instruction
+
+    async def attach_llm(self, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        return self.llm
+
+    async def list_tools(self) -> Any:
+        return None
+
+    async def list_mcp_tools(self) -> Any:
+        return None
+
+    async def list_resources(self, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        return {}
+
+    async def get_resource(self, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        return None
+
+    async def with_resource(self, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        return ""
+
+    async def list_prompts(self, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        return {}
+
+    async def get_prompt(self, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        return None
+
+    async def apply_prompt(self, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        return ""
+
+    async def run_tools(self, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        return None
+
+    async def agent_card(self) -> Any:
+        return None
+
+    async def show_assistant_message(self, *args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+
+    def is_declared_event(
+        self,
+        server_name: str,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> bool:
+        del server_name, name, arguments
+        return False
 
     def clear(self, *, clear_prompts: bool = False) -> None:
         del clear_prompts
@@ -526,10 +682,11 @@ class _CommandEventsAggregator:
 class _CommandEventsAgent(_FakeEventsAgent):
     def __init__(self) -> None:
         super().__init__(attached_servers=["jobs"])
-        self.aggregator = _CommandEventsAggregator()
-
-    def list_active_event_subscriptions(self) -> list[EventSubscription]:
-        return self.aggregator.events.persistable_subscriptions()
+        agg: Any = _CommandEventsAggregator()
+        agg.list_active_event_subscriptions = agg.events.persistable_subscriptions
+        agg.is_declared_event = lambda *_args, **_kwargs: False
+        agg.restore_event_subscription = agg.events.subscribe
+        self.aggregator = agg
 
 
 @pytest.mark.asyncio
@@ -569,7 +726,7 @@ async def test_events_command_persists_session_on_subscribe_and_unsubscribe(
             )
         ]
 
-        sub_key = agent.list_active_event_subscriptions()[0].key
+        sub_key = agent.aggregator.list_active_event_subscriptions()[0].key
         unsub_outcome = await handle_events(
             ctx,
             agent_name="worker",
@@ -723,10 +880,11 @@ async def test_handle_resume_session_preserves_restored_subscriptions_and_replay
     class _RealResumeEventsAgent(_FakeEventsAgent):
         def __init__(self) -> None:
             super().__init__(attached_servers=["jobs"])
-            self.aggregator = _ReplayEventsAggregator()
-
-        def list_active_event_subscriptions(self) -> list[EventSubscription]:
-            return self.aggregator.events.persistable_subscriptions()
+            agg: Any = _ReplayEventsAggregator()
+            agg.list_active_event_subscriptions = agg.events.persistable_subscriptions
+            agg.is_declared_event = lambda *_args, **_kwargs: False
+            agg.restore_event_subscription = self.restore_event_subscription
+            self.aggregator = agg
 
         async def reset_events(self) -> None:
             await self.aggregator.events.reset()

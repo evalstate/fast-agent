@@ -1,7 +1,7 @@
 import sys
 from asyncio import Lock
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import (
@@ -55,6 +55,12 @@ from fast_agent.mcp.app_integrations import (
     mark_tool_metadata,
 )
 from fast_agent.mcp.auth.context import request_bearer_token
+from fast_agent.mcp.background_wake import (
+    BackgroundWaitItem,
+    BackgroundWake,
+    clear_mcp_event_counts,
+    record_mcp_event_count,
+)
 from fast_agent.mcp.client_callback_runtime import (
     AgentSamplingTargetResolver,
     MCPClientCallbackRuntime,
@@ -90,6 +96,7 @@ from fast_agent.mcp.gen_client import gen_client
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.interfaces import ServerRegistryProtocol
 from fast_agent.mcp.mcp_connection_manager import MCPConnectionManager, ServerConnection
+from fast_agent.mcp.oauth_client import suppress_interactive_oauth
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.skills_extension import (
     GetSkillResult,
@@ -144,10 +151,33 @@ _CONNECTION_ERROR_REPLAY_SAFE_METHODS = frozenset(
 )
 
 
-def _sync_event_notifications(pending_count: int, *, owner: str) -> None:
-    from fast_agent.ui import notification_tracker
+class _EventsWakeSource:
+    """WakeSource adapter bridging MCPAggregator's EventSubscriptionManager into BackgroundWake."""
 
-    notification_tracker.set_mcp_event_count(pending_count, owner=owner)
+    def __init__(self, aggregator: "MCPAggregator") -> None:
+        self._aggregator = aggregator
+
+    def has_wake_ready(self) -> bool:
+        return self._aggregator._events is not None and self._aggregator._events.has_wake_ready()
+
+    async def wait_for_wake_ready(self) -> None:
+        await self._aggregator.events.wait_for_wake_ready()
+
+    def take_wake_messages(self) -> list[PromptMessageExtended]:
+        return self._aggregator.take_event_prompt_messages()
+
+    def active_wait_items(self) -> tuple[BackgroundWaitItem, ...]:
+        items: list[BackgroundWaitItem] = []
+        for sub in self._aggregator.active_wake_subscriptions():
+            label = f"{sub.server_name}/{sub.name}"
+            if sub.arguments:
+                args = ", ".join(f"{k}={v}" for k, v in sorted(sub.arguments.items()))
+                label = f"{label} ({args})"
+            items.append(BackgroundWaitItem(kind="event", label=label))
+        return tuple(items)
+
+    async def start_configured(self) -> None:
+        await self._aggregator.start_configured_events()
 
 
 def _display_tool_id(tool_id: str | None) -> str:
@@ -556,6 +586,8 @@ class MCPAggregator(ContextDependent):
         self._events: EventSubscriptionManager | None = None
         self._configured_events_started = False
         self._configured_events_lock = Lock()
+        self._background_wake = BackgroundWake()
+        self._background_wake.register_source(_EventsWakeSource(self))
 
         # Cache for capabilities discovered by on-demand clients.
         self._capabilities_cache: dict[str, ServerCapabilities] = {}
@@ -668,9 +700,7 @@ class MCPAggregator(ContextDependent):
             self._closed = True
             if self._events is not None:
                 await self._events.aclose()
-                from fast_agent.ui import notification_tracker
-
-                notification_tracker.clear_mcp_events(owner=self._event_notification_owner())
+                clear_mcp_event_counts(owner=self._event_notification_owner())
             try:
                 if (
                     self.connection_persistence
@@ -1805,6 +1835,87 @@ class MCPAggregator(ContextDependent):
             await self.load_servers()
         return self._app_integration_configs.get(server_name)
 
+    async def run_on_server(
+        self,
+        server_name: str,
+        call: Callable[[MCPOperationClient], Awaitable[R]],
+        *,
+        operation_type: str,
+        operation_name: str = "",
+        detail_label: str | None = None,
+        replay_safe: bool = False,
+        interactive: bool = True,
+        error_factory: Callable[[str], R] | None = None,
+    ) -> R:
+        """Execute a typed operation on ``server_name`` with reconnect and call-recording support.
+
+        When ``interactive=False`` (for background pollers/streams), interactive OAuth
+        challenge prompts are suppressed via ``suppress_interactive_oauth()`` while stored
+        credentials and silent token refresh remain active.
+        """
+        label = detail_label or operation_type
+        success_flag: bool | None = None
+        result: R | None = None
+        oauth_guard = nullcontext() if interactive else suppress_interactive_oauth()
+
+        with oauth_guard:
+            try:
+                result = await self._execute_initial_server_operation(server_name, call)
+                success_flag = True
+            except ConnectionError as exc:
+                if not replay_safe:
+                    await self._reconnect_for_future_operations(server_name, label)
+                    result = self._handle_session_method_error(
+                        exc=exc,
+                        server_name=server_name,
+                        operation_name=operation_name,
+                        method_name=label,
+                        error_factory=error_factory,
+                    )
+                    success_flag = False
+                else:
+                    recovery = await self._handle_connection_error(
+                        server_name,
+                        call,
+                        error_factory,
+                    )
+                    result = recovery.result
+                    success_flag = recovery.success
+            except ServerSessionTerminatedError as exc:
+                recovery = await self._handle_session_terminated(
+                    server_name,
+                    call,
+                    error_factory,
+                    exc,
+                )
+                result = recovery.result
+                success_flag = recovery.success
+            except Exception as exc:
+                if interactive and self._should_retry_with_oauth(server_name, exc):
+                    recovery = await self._handle_auth_challenge(server_name, call, error_factory)
+                    result = recovery.result
+                    success_flag = recovery.success
+                else:
+                    result = self._handle_session_method_error(
+                        exc=exc,
+                        server_name=server_name,
+                        operation_name=operation_name,
+                        method_name=label,
+                        error_factory=error_factory,
+                    )
+                    success_flag = False
+            finally:
+                if success_flag is not None:
+                    await self._record_server_call(server_name, operation_type, success_flag)
+
+        return self._resolved_server_operation_result(
+            result,
+            server_name=server_name,
+            operation_name=operation_name,
+            method_name=label,
+            error_factory=error_factory,
+        )
+
     async def _execute_on_server(
         self,
         server_name: str,
@@ -1817,18 +1928,6 @@ class MCPAggregator(ContextDependent):
     ) -> R:
         """
         Generic method to execute operations on a specific server.
-
-        Args:
-            server_name: Name of the server to execute the operation on
-            operation_type: Type of operation (for logging) e.g., "tool", "prompt"
-            operation_name: Name of the specific operation being called (for logging)
-            method_name: Name of the high-level client method to call
-            method_args: Arguments to pass to the method
-            error_factory: Function to create an error return value if the operation fails
-            progress_callback: Optional progress callback for operations that support it
-
-        Returns:
-            Result from the operation or an error result
         """
 
         async def try_execute(client: MCPOperationClient) -> R:
@@ -1839,60 +1938,14 @@ class MCPAggregator(ContextDependent):
                 progress_callback=progress_callback,
             )
 
-        success_flag: bool | None = None
-        result: R | None = None
-
-        try:
-            result = await self._execute_initial_server_operation(server_name, try_execute)
-            success_flag = True
-        except ConnectionError as exc:
-            if method_name not in _CONNECTION_ERROR_REPLAY_SAFE_METHODS:
-                await self._reconnect_for_future_operations(server_name, method_name)
-                result = self._handle_session_method_error(
-                    exc=exc,
-                    server_name=server_name,
-                    operation_name=operation_name,
-                    method_name=method_name,
-                    error_factory=error_factory,
-                )
-                success_flag = False
-            else:
-                recovery = await self._handle_connection_error(
-                    server_name, try_execute, error_factory
-                )
-                result = recovery.result
-                success_flag = recovery.success
-        except ServerSessionTerminatedError as exc:
-            recovery = await self._handle_session_terminated(
-                server_name, try_execute, error_factory, exc
-            )
-            result = recovery.result
-            success_flag = recovery.success
-        except Exception as exc:
-            if self._should_retry_with_oauth(server_name, exc):
-                recovery = await self._handle_auth_challenge(
-                    server_name, try_execute, error_factory
-                )
-                result = recovery.result
-                success_flag = recovery.success
-            else:
-                result = self._handle_session_method_error(
-                    exc=exc,
-                    server_name=server_name,
-                    operation_name=operation_name,
-                    method_name=method_name,
-                    error_factory=error_factory,
-                )
-                success_flag = False
-        finally:
-            if success_flag is not None:
-                await self._record_server_call(server_name, operation_type, success_flag)
-
-        return self._resolved_server_operation_result(
-            result,
-            server_name=server_name,
+        return await self.run_on_server(
+            server_name,
+            try_execute,
+            operation_type=operation_type,
             operation_name=operation_name,
-            method_name=method_name,
+            detail_label=method_name,
+            replay_safe=method_name in _CONNECTION_ERROR_REPLAY_SAFE_METHODS,
+            interactive=True,
             error_factory=error_factory,
         )
 
@@ -2126,10 +2179,7 @@ class MCPAggregator(ContextDependent):
         self._log_server_progress(ProgressAction.CONNECTING, server_name, "reconnecting")
 
         try:
-            result = await self._reconnect_and_replay_server_operation(
-                server_name,
-                try_execute,
-            )
+            result = await self._reconnect_and_replay_server_operation(server_name, try_execute)
 
             # Success!
             self._log_server_progress(ProgressAction.READY, server_name, "reconnected")
@@ -2256,10 +2306,7 @@ class MCPAggregator(ContextDependent):
         )
 
         try:
-            result = await self._reconnect_and_replay_server_operation(
-                server_name,
-                try_execute,
-            )
+            result = await self._reconnect_and_replay_server_operation(server_name, try_execute)
 
             # Success! Record the reconnection
             await self._record_reconnect(server_name)
@@ -2858,13 +2905,18 @@ class MCPAggregator(ContextDependent):
         return f"aggregator:{id(self)}"
 
     @property
+    def background_wake(self) -> BackgroundWake:
+        """Unified background wake coordinator across MCP Events and MCP Tasks."""
+        return self._background_wake
+
+    @property
     def events(self) -> EventSubscriptionManager:
         """Event subscriptions held for this aggregator's servers (SEP-3415)."""
         if self._events is None:
             owner = self._event_notification_owner()
-            manager = EventSubscriptionManager(self)
+            manager = EventSubscriptionManager(self, wake_budget=self._background_wake)
             manager.add_listener(
-                lambda _item: _sync_event_notifications(manager.pending_count, owner=owner)
+                lambda _item: record_mcp_event_count(manager.pending_count, owner=owner)
             )
             self._events = manager
         return self._events
@@ -2874,9 +2926,7 @@ class MCPAggregator(ContextDependent):
             return []
         items = self._events.take()
         if items:
-            from fast_agent.ui import notification_tracker
-
-            notification_tracker.clear_mcp_events(owner=self._event_notification_owner())
+            clear_mcp_event_counts(owner=self._event_notification_owner())
         normalized: list[EventInboxItem] = []
         for item in items:
             display_name = self.server_display_name(item.server_name)
@@ -2980,28 +3030,12 @@ class MCPAggregator(ContextDependent):
             delivery=delivery,
         )
 
-    def record_event_wake_turn(self) -> None:
-        """Record one consecutive wake turn on the event subscription manager."""
-        if self._events is not None:
-            self._events.record_wake_turn()
-
-    def reset_event_wake_budget(self) -> None:
-        """Reset the consecutive wake turn budget after a human-typed turn."""
-        if self._events is not None:
-            self._events.reset_wake_budget()
-
-    @property
-    def event_wake_paused(self) -> bool:
-        """Whether consecutive wake turns have reached the configured budget."""
-        return self._events is not None and self._events.wake_paused
-
     async def reset_events(self) -> None:
         """Reset session-scoped event subscriptions, inbox, wake budget, and toolbar notices."""
         if self._events is not None:
             await self._events.reset()
-        from fast_agent.ui import notification_tracker
-
-        notification_tracker.clear_mcp_events(owner=self._event_notification_owner())
+        self._background_wake.reset_wake_budget()
+        clear_mcp_event_counts(owner=self._event_notification_owner())
 
     def cached_capabilities(self, server_name: str) -> ServerCapabilities | None:
         """Return cached server capabilities without opening new connections."""
@@ -3050,13 +3084,12 @@ class MCPAggregator(ContextDependent):
     ) -> ListEventsResult:
         """List one page of event types from one server via SEP-3415."""
         server_name = await self._require_events_server(server_name)
-        method_args = {"cursor": cursor} if cursor is not None else None
-        return await self._execute_on_server(
-            server_name=server_name,
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.list_events(cursor=cursor),
             operation_type="events/list",
-            operation_name="",
-            method_name="list_events",
-            method_args=method_args,
+            replay_safe=True,
+            interactive=True,
         )
 
     async def poll_events(
@@ -3070,27 +3103,31 @@ class MCPAggregator(ContextDependent):
         max_events: int | None = None,
     ) -> PollEventsResult:
         """Poll one event subscription on one server via SEP-3415."""
-        server_name = await self._require_events_server(server_name)
-        method_args: dict[str, Any] = {"name": name, "arguments": arguments or {}}
-        if cursor is not None:
-            method_args["cursor"] = cursor
-        if max_age_ms is not None:
-            method_args["max_age_ms"] = max_age_ms
-        if max_events is not None:
-            method_args["max_events"] = max_events
-        return await self._execute_on_server(
-            server_name=server_name,
+        server_name = await self._require_events_server(server_name, interactive=False)
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.poll_events(
+                name,
+                arguments or {},
+                cursor=cursor,
+                max_age_ms=max_age_ms,
+                max_events=max_events,
+            ),
             operation_type="events/poll",
             operation_name=name,
-            method_name="poll_events",
-            method_args=method_args,
+            replay_safe=True,
+            interactive=False,
+        )
+
+    def holds_persistent_connection(self, server_name: str) -> bool:
+        """Whether connections to ``server_name`` persist across requests."""
+        return self.connection_persistence and not self._should_use_request_scoped_connection(
+            self._resolve_server_key(server_name)
         )
 
     def can_hold_event_stream(self, server_name: str) -> bool:
         """Whether a stream to this server outlives the request that opens it."""
-        return self.connection_persistence and not self._should_use_request_scoped_connection(
-            self._resolve_server_key(server_name)
-        )
+        return self.holds_persistent_connection(server_name)
 
     async def open_event_stream(
         self,
@@ -3102,28 +3139,34 @@ class MCPAggregator(ContextDependent):
         max_age_ms: int | None = None,
     ) -> EventStream:
         """Open one push subscription on one server via SEP-3415."""
-        server_name = await self._require_events_server(server_name)
-        method_args: dict[str, Any] = {"name": name, "arguments": arguments or {}}
-        if cursor is not None:
-            method_args["cursor"] = cursor
-        if max_age_ms is not None:
-            method_args["max_age_ms"] = max_age_ms
-        return await self._execute_on_server(
-            server_name=server_name,
+        server_name = await self._require_events_server(server_name, interactive=False)
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.open_event_stream(
+                name,
+                arguments or {},
+                cursor=cursor,
+                max_age_ms=max_age_ms,
+            ),
             operation_type="events/stream",
             operation_name=name,
-            method_name="open_event_stream",
-            method_args=method_args,
+            replay_safe=False,
+            interactive=False,
         )
 
-    async def _require_events_server(self, server_name: str) -> str:
-        if not self.initialized:
-            await self.load_servers()
+    async def _require_events_server(self, server_name: str, *, interactive: bool = True) -> str:
+        oauth_guard = nullcontext() if interactive else suppress_interactive_oauth()
+        with oauth_guard:
+            if not self.initialized:
+                await self.load_servers()
 
-        server_name = self._resolve_server_key(server_name)
-        if server_name not in self.server_names:
-            raise ValueError(f"Server '{server_name}' not found")
-        if not server_supports_mcp_events(await self.get_capabilities(server_name)):
+            server_name = self._resolve_server_key(server_name)
+            if server_name not in self.server_names:
+                raise ValueError(f"Server '{server_name}' not found")
+            capabilities = self.cached_capabilities(server_name)
+            if capabilities is None:
+                capabilities = await self.get_capabilities(server_name)
+        if not server_supports_mcp_events(capabilities):
             raise ValueError(f"Server '{server_name}' does not support the events extension")
         return server_name
 

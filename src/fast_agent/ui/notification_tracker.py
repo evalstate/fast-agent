@@ -9,6 +9,21 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, TypeAlias
 
+from fast_agent.mcp.background_wake import (
+    clear_mcp_event_counts as _clear_mcp_event_counts,
+)
+from fast_agent.mcp.background_wake import (
+    get_mcp_event_count_total as _get_mcp_event_count_total,
+)
+from fast_agent.mcp.background_wake import (
+    increment_mcp_event_count as _increment_mcp_event_count,
+)
+from fast_agent.mcp.background_wake import (
+    record_mcp_event_count as _record_mcp_event_count,
+)
+from fast_agent.mcp.background_wake import (
+    set_mcp_event_invalidation_hook as _set_mcp_event_invalidation_hook,
+)
 from fast_agent.utils.count_display import format_count
 from fast_agent.utils.text import strip_casefold
 
@@ -38,7 +53,6 @@ active_events: dict[ActiveEventKey, dict[str, str]] = {}
 notifications: list[dict[str, str]] = []
 
 # Bounded pending MCP event counts keyed by (owner, server_name)
-_mcp_event_counts: dict[tuple[str | None, str | None], int] = {}
 
 # Startup warnings are tracked separately so they can be emitted once
 # without polluting toolbar warning counters.
@@ -66,38 +80,17 @@ def set_mcp_event_count(
     server_name: str | None = None,
 ) -> None:
     """Set the bounded pending MCP event count for an owner (and optional server)."""
-    key = (owner, server_name)
-    previous = _mcp_event_counts.get(key, 0)
-    normalized = max(0, count)
-    if normalized == previous:
-        return
-    if normalized > 0:
-        _mcp_event_counts[key] = normalized
-    else:
-        _mcp_event_counts.pop(key, None)
-    _invalidate_prompt()
+    _record_mcp_event_count(count, owner=owner, server_name=server_name)
 
 
 def add_mcp_event(server_name: str, *, owner: str | None = None) -> None:
     """Increment the pending MCP event count for a server waiting for the next model call."""
-    key = (owner, server_name)
-    _mcp_event_counts[key] = _mcp_event_counts.get(key, 0) + 1
-    _invalidate_prompt()
+    _increment_mcp_event_count(server_name, owner=owner)
 
 
 def clear_mcp_events(*, server_name: str | None = None, owner: str | None = None) -> int:
     """Clear pending MCP event notifications, optionally scoped by server and/or owner."""
-    matching = [
-        key
-        for key in _mcp_event_counts
-        if (owner is None or key[0] == owner) and (server_name is None or key[1] == server_name)
-    ]
-    removed = 0
-    for key in matching:
-        removed += _mcp_event_counts.pop(key, 0)
-    if removed:
-        _invalidate_prompt()
-    return removed
+    return _clear_mcp_event_counts(server_name=server_name, owner=owner)
 
 
 def add_warning(
@@ -160,6 +153,9 @@ def _invalidate_prompt() -> None:
         get_app().invalidate()
     except Exception:
         pass
+
+
+_set_mcp_event_invalidation_hook(_invalidate_prompt)
 
 
 def _start_active_event(event_type: str, server_name: str) -> None:
@@ -230,7 +226,7 @@ def get_active_status() -> dict[str, str] | None:
 def clear() -> None:
     """Clear all notifications and active events."""
     notifications.clear()
-    _mcp_event_counts.clear()
+    _clear_mcp_event_counts()
     active_events.clear()
     startup_warnings.clear()
     _startup_warning_seen.clear()
@@ -238,13 +234,13 @@ def clear() -> None:
 
 def get_count() -> int:
     """Get the current completed notification count."""
-    return len(notifications) + sum(_mcp_event_counts.values())
+    return len(notifications) + _get_mcp_event_count_total()
 
 
 def get_counts_by_type() -> dict[str, int]:
     """Aggregate completed notifications by event type."""
     counts = Counter(notification["type"] for notification in notifications)
-    mcp_event_total = sum(_mcp_event_counts.values())
+    mcp_event_total = _get_mcp_event_count_total()
     if mcp_event_total > 0:
         counts["mcp_event"] += mcp_event_total
     return _ordered_event_counts(counts)

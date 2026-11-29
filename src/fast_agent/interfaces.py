@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from fast_agent.context import Context
     from fast_agent.llm.model_info import ModelInfo
     from fast_agent.llm.resolved_model import ResolvedModelSpec
+    from fast_agent.mcp.background_wake import BackgroundWake
     from fast_agent.mcp.provider_management import ProviderManagedMCPState
     from fast_agent.tools.execution_environment import ShellRuntimeInfo
 
@@ -52,6 +53,7 @@ __all__ = [
     "ACPAwareProtocol",
     "AgentBackedToolProvider",
     "AgentProtocol",
+    "BackgroundWakeCapable",
     "CardToolProvider",
     "FastAgentLLMProtocol",
     "LLMFactoryProtocol",
@@ -518,6 +520,14 @@ class TurnCancellationStateCapable(Protocol):
     ) -> None: ...
 
     def clear_last_turn_cancellation(self) -> None: ...
+
+
+@runtime_checkable
+class BackgroundWakeCapable(Protocol):
+    """Canonical protocol for agents exposing unified background wake coordination."""
+
+    @property
+    def background_wake(self) -> "BackgroundWake": ...
 
 
 @runtime_checkable
