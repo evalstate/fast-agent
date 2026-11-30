@@ -7,7 +7,16 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from rich.text import Text
 
 from fast_agent.constants import FAST_AGENT_SAFETY_DETAILS
-from fast_agent.integrations.hc_children import hc_message_heading, is_hc_message
+from fast_agent.integrations.hc_children import (
+    hc_message_heading,
+    unwrap_hc_message,
+)
+from fast_agent.mcp.events_subscriptions import (
+    EVENT_MESSAGE_PREAMBLE,
+    MCP_EVENTS_BLOCK_META,
+    is_mcp_events_message,
+    mcp_events_heading,
+)
 from fast_agent.mcp.helpers.content_helpers import (
     get_text,
     is_image_content,
@@ -120,7 +129,30 @@ def _is_local_image_content(content: "ContentBlock") -> bool:
     return source_uri is not None and source_uri.startswith("file://")
 
 
-def _message_display_text(message: PromptMessageExtended) -> str:
+def _message_display_text(message: PromptMessageExtended, *, unwrap_hc: bool = False) -> str:
+    text = _message_text(message)
+    return unwrap_hc_message(text) if unwrap_hc else text
+
+
+def _mcp_events_display_text(message: PromptMessageExtended) -> str:
+    from mcp_types import TextContent
+
+    parts: list[str] = []
+    for content in message.content:
+        if not isinstance(content, TextContent):
+            continue
+        if MCP_EVENTS_BLOCK_META not in (content.meta or {}):
+            continue
+        text = content.text
+        if text.startswith(EVENT_MESSAGE_PREAMBLE):
+            stripped = text[len(EVENT_MESSAGE_PREAMBLE) :].lstrip("\n")
+            text = stripped or text
+        if text:
+            parts.append(text)
+    return "\n\n".join(parts)
+
+
+def _message_text(message: PromptMessageExtended) -> str:
     from mcp_types import TextContent
 
     for content in message.content:
@@ -137,18 +169,22 @@ def _message_display_text(message: PromptMessageExtended) -> str:
         text = get_text(content)
         if text is not None:
             return text
+    if is_mcp_events_message(message):
+        return _mcp_events_display_text(message)
     return ""
 
 
 def build_user_message_display(
     messages: Sequence[PromptMessageExtended],
+    *,
+    unwrap_hc: bool = False,
 ) -> tuple[str, list[str] | None]:
     if not messages:
         return "", None
 
     if len(messages) == 1:
         message = messages[0]
-        message_text = _message_display_text(message)
+        message_text = _message_display_text(message, unwrap_hc=unwrap_hc)
         attachments = extract_user_attachments(message)
         return message_text, attachments or None
 
@@ -157,7 +193,7 @@ def build_user_message_display(
         attachments = extract_user_attachments(message)
         if attachments:
             lines.append(f"🔗 {', '.join(attachments)}")
-        message_text = _message_display_text(message)
+        message_text = _message_display_text(message, unwrap_hc=unwrap_hc)
         if message_text:
             lines.append(message_text)
         if index < len(messages):
@@ -166,24 +202,25 @@ def build_user_message_display(
     return "\n".join(lines), None
 
 
+def _user_message_sender_heading(message: PromptMessageExtended) -> str | None:
+    events_heading = mcp_events_heading(message)
+    if events_heading is not None:
+        return events_heading
+    return hc_message_heading([message.first_text()])
+
+
 def group_user_messages_by_sender(
     messages: Sequence[PromptMessageExtended],
 ) -> list[tuple[str | None, list[PromptMessageExtended]]]:
-    """Split consecutive user messages into panels, each with its hc heading.
+    """Split consecutive user messages into panels, each with its sender heading.
 
-    Input delivered by herdr-core gets its own heading; a person did not type it.
+    Input delivered by herdr-core or MCP events gets a heading; a person did not type it.
     The heading is None for typed input.
     """
-    panels: list[tuple[str | None, list[PromptMessageExtended]]] = []
-    for from_hc, group in groupby(
-        messages, key=lambda message: is_hc_message(message.first_text())
-    ):
-        panel = list(group)
-        heading = (
-            hc_message_heading([message.first_text() for message in panel]) if from_hc else None
-        )
-        panels.append((heading, panel))
-    return panels
+    return [
+        (heading, list(group))
+        for heading, group in groupby(messages, key=_user_message_sender_heading)
+    ]
 
 
 def build_tool_use_additional_message(
@@ -201,13 +238,10 @@ def build_tool_use_additional_message(
         return None
     if tool_use_requests_process_lifecycle(message):
         return None
+    del file_read
     if shell_access:
-        message_text = "The assistant requested shell access"
-    elif file_read:
-        return None
-    else:
-        message_text = "The assistant requested tool calls"
-    return Text(message_text, style="dim green italic")
+        return Text("The assistant requested shell access", style="dim green italic")
+    return None
 
 
 def _safety_details_category(message: "PromptMessageExtended") -> str | None:

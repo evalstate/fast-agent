@@ -21,6 +21,7 @@ from fast_agent.ui.message_display_helpers import (
     build_user_message_image_previews,
     extract_user_attachments,
     extract_user_local_image_previews,
+    group_user_messages_by_sender,
     resolve_highlight_indexes,
     tool_use_requests_file_read_access,
     tool_use_requests_process_lifecycle,
@@ -173,8 +174,7 @@ def test_mixed_process_and_other_tool_use_keeps_generic_additional_message() -> 
 
     assert not tool_use_requests_process_lifecycle(message)
     additional = build_tool_use_additional_message(message)
-    assert additional is not None
-    assert additional.plain == "The assistant requested tool calls"
+    assert additional is None
 
 
 def test_build_tool_use_additional_message_pluralizes_file_reads() -> None:
@@ -319,6 +319,26 @@ def test_build_user_message_display_prefers_original_text_metadata() -> None:
     assert attachments == ["image (file:///tmp/photo.png)"]
 
 
+def test_build_user_message_display_unwraps_hc_envelopes_only_when_headed() -> None:
+    notice = "<hc>t1 probe exited (exit 0).\nRead: hc read t1</hc>"
+    peer_text = '<hc from="t7 review">Review ok</hc>'
+    single = PromptMessageExtended(role="user", content=[TextContent(type="text", text=peer_text)])
+    multi = PromptMessageExtended(role="user", content=[TextContent(type="text", text=notice)])
+
+    # Headless callers (e.g. A2A) retain sender tags; hc-headed panels unwrap them.
+    assert build_user_message_display([single])[0] == peer_text
+    assert build_user_message_display([single], unwrap_hc=True)[0] == "Review ok"
+    assert build_user_message_display([single, multi], unwrap_hc=True)[0] == (
+        "Review ok\n\nt1 probe exited (exit 0).\nRead: hc read t1"
+    )
+    assert [(h, len(g)) for h, g in group_user_messages_by_sender([single, multi])] == [
+        ("hc · t7 review", 1),
+        ("hc · t1 exited", 1),
+    ]
+    # The model and saved history still see what hc delivered.
+    assert multi.first_text() == notice
+
+
 _ROSTER = TextContent(
     type="text", text="<fastagent:tool-sources>", meta={TOOL_SOURCES_FINGERPRINT_META: "abc"}
 )
@@ -349,6 +369,46 @@ def test_build_user_message_display_shows_embedded_text_but_not_generated_blocks
 def test_build_user_message_display_hides_generated_only_messages() -> None:
     message = PromptMessageExtended(role="user", content=[_DEFINITIONS, _ROSTER])
     assert build_user_message_display([message])[0] == ""
+
+
+def test_mcp_events_message_grouping_and_display_text() -> None:
+    from fast_agent.mcp.events_extension import EventOccurrence
+    from fast_agent.mcp.events_subscriptions import (
+        EVENT_MESSAGE_PREAMBLE,
+        EventInboxItem,
+        build_event_prompt_message,
+    )
+    from fast_agent.ptc.context_blocks import user_authored_text
+
+    event_message = build_event_prompt_message(
+        [
+            EventInboxItem(
+                "event",
+                "sub123",
+                "jobs",
+                "job.status_changed",
+                occurrence=EventOccurrence(
+                    event_id="ev-1",
+                    name="job.status_changed",
+                    timestamp="2026-11-12T10:00:00Z",
+                    data={"stage": "COMPLETED"},
+                ),
+            )
+        ]
+    )
+    typed = PromptMessageExtended(role="user", content=[TextContent(type="text", text="hello")])
+
+    assert user_authored_text(event_message.content) == ""
+    grouped = group_user_messages_by_sender([typed, event_message])
+    assert [(heading, len(group)) for heading, group in grouped] == [
+        (None, 1),
+        ("events · jobs/job.status_changed", 1),
+    ]
+    display_text, attachments = build_user_message_display([event_message])
+    assert attachments is None
+    assert EVENT_MESSAGE_PREAMBLE not in display_text
+    assert 'subscription="sub123"' in display_text
+    assert '"stage": "COMPLETED"' in display_text
 
 
 def test_content_metadata_returns_none_without_metadata_protocol() -> None:

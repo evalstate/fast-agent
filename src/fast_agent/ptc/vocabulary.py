@@ -22,6 +22,7 @@ PTC_VOCABULARY_META: Final = "fast-agent-ptc-vocabulary"
 PTC_BUILTIN_ORDER: Final = (
     PTC_SHELL_FUNCTION,
     "process",
+    "events",
     "write_text_file",
     "edit_file",
     "attach_media",
@@ -51,7 +52,7 @@ class PtcBuiltinNameReserver(Protocol):
     def reserve_ptc_builtin_name(self, name: str) -> bool: ...
 
 
-BUILTIN_TOOL_OWNERS: Final = frozenset({"harness", "subagent", "elicitation"})
+BUILTIN_TOOL_OWNERS: Final = frozenset({"harness", "subagent", "elicitation", "image_gen"})
 """``meta["fast_agent"]["builtin"]`` values of tools the fast-agent runtime installs."""
 
 

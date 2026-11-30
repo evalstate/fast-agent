@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from mcp.client import CacheConfig, CacheMode, Client, Transport
 from mcp.shared.exceptions import MCPError
+from mcp.shared.inbound import MCP_NAME_HEADER, encode_header_value, find_invalid_x_mcp_header
 from mcp_types import (
     INVALID_REQUEST,
     CallToolResult,
@@ -30,6 +31,20 @@ from mcp_types import (
 from mcp_types.version import LATEST_MODERN_VERSION, MODERN_PROTOCOL_VERSIONS
 
 from fast_agent.core.exceptions import ServerSessionTerminatedError
+from fast_agent.core.logging.logger import get_logger
+from fast_agent.mcp.events_extension import (
+    EventDescriptor,
+    ListEventsRequest,
+    ListEventsRequestParams,
+    ListEventsResult,
+    PollEventsRequest,
+    PollEventsRequestParams,
+    PollEventsResult,
+    StreamEventsRequest,
+    StreamEventsRequestParams,
+    StreamEventsResult,
+)
+from fast_agent.mcp.events_stream import EventStream, EventStreamRouter
 from fast_agent.mcp.skills_extension import (
     GetSkillRequest,
     GetSkillRequestParams,
@@ -50,12 +65,16 @@ from fast_agent.mcp.url_elicitation_required import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
     from types import TracebackType
 
-    from mcp.shared.dispatcher import ProgressFnT
+    from mcp.client.session import ClientSession
+    from mcp.shared.dispatcher import CallOptions, ProgressFnT
+    from mcp_types import RequestId
 
     from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
+
+logger = get_logger(__name__)
 
 URL_ELICITATION_REQUIRED = -32042
 T = TypeVar("T")
@@ -66,7 +85,33 @@ def sdk_connect_mode(protocol_mode: Literal["auto", "modern", "legacy"]) -> str:
     return LATEST_MODERN_VERSION if protocol_mode == "modern" else protocol_mode
 
 
-class _ForcedModernClient(Client):
+class _FastAgentMcpClient(Client):
+    """SDK Client subclass that wires wire-order MCP Events notification interception."""
+
+    def __init__(
+        self,
+        *args: Any,
+        event_streams: EventStreamRouter,
+        **kwargs: Any,
+    ) -> None:
+        self._event_streams = event_streams
+        super().__init__(*args, **kwargs)
+
+    async def _build_session(self, exit_stack: AsyncExitStack) -> ClientSession:
+        session = await super()._build_session(exit_stack)
+        orig_intercept = session._intercept_notification
+        event_streams = self._event_streams
+
+        def _chained_intercept(method: str, params: Mapping[str, Any] | None) -> bool:
+            if event_streams.intercept_notification(method, params):
+                return True
+            return orig_intercept(method, params)
+
+        session._intercept_notification = _chained_intercept  # type: ignore[method-assign]
+        return session
+
+
+class _ForcedModernClient(_FastAgentMcpClient):
     """Enter atomically after a successful modern discovery request."""
 
     async def __aenter__(self) -> _ForcedModernClient:
@@ -107,8 +152,11 @@ class MCPClientConnection:
         protocol_mode: Literal["auto", "modern", "legacy"] = "auto",
     ) -> None:
         self.callbacks = callbacks
-        client_type = _ForcedModernClient if protocol_mode == "modern" else Client
-        self.client = client_type(
+        self._event_streams = EventStreamRouter(
+            on_notification=callbacks.transport_notification_handler,
+        )
+        client_type = _ForcedModernClient if protocol_mode == "modern" else _FastAgentMcpClient
+        self.client: Client = client_type(
             transport,
             mode=sdk_connect_mode(protocol_mode),
             read_timeout_seconds=read_timeout_seconds,
@@ -119,6 +167,8 @@ class MCPClientConnection:
             message_handler=callbacks.message_handler,
             client_info=callbacks.client_info,
             cache=CacheConfig() if cache else None,
+            extensions=[self._event_streams],
+            event_streams=self._event_streams,
         )
 
     async def __aenter__(self) -> MCPClientConnection:
@@ -308,6 +358,92 @@ class MCPClientConnection:
         return await self._request(
             self.client.session.send_request(request, ReadResourceDirectoryResult)
         )
+
+    async def list_events(self, *, cursor: str | None = None) -> ListEventsResult:
+        """List event types published under the MCP Events extension.
+
+        SEP-3415 requires leaving out an event type whose ``x-mcp-header``
+        annotations are invalid.
+        """
+        request = ListEventsRequest(params=ListEventsRequestParams(cursor=cursor))
+        result = await self._request(self.client.session.send_request(request, ListEventsResult))
+        kept: list[EventDescriptor] = []
+        for event in result.events:
+            reason = find_invalid_x_mcp_header(event.input_schema)
+            if reason is None:
+                kept.append(event)
+            else:
+                logger.warning(
+                    f"Dropping event type '{event.name}': invalid x-mcp-header ({reason})"
+                )
+        result.events = kept
+        return result
+
+    async def poll_events(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        cursor: str | None = None,
+        max_age_ms: int | None = None,
+        max_events: int | None = None,
+    ) -> PollEventsResult:
+        """Poll one subscription under the MCP Events extension."""
+        request = PollEventsRequest(
+            params=PollEventsRequestParams(
+                name=name,
+                arguments=arguments or {},
+                cursor=cursor,
+                max_age_ms=max_age_ms,
+                max_events=max_events,
+            )
+        )
+        return await self._request(self.client.session.send_request(request, PollEventsResult))
+
+    async def open_event_stream(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        cursor: str | None = None,
+        max_age_ms: int | None = None,
+    ) -> EventStream:
+        """Open one push subscription under the MCP Events extension.
+
+        Returns once the server confirms the stream. Close it to end the
+        subscription.
+        """
+        request = StreamEventsRequest(
+            params=StreamEventsRequestParams(
+                name=name,
+                arguments=arguments or {},
+                cursor=cursor,
+                max_age_ms=max_age_ms,
+            )
+        )
+        return await self._event_streams.open(
+            lambda request_id: self._request(self._send_stream_request(request, request_id))
+        )
+
+    async def _send_stream_request(
+        self, request: StreamEventsRequest, request_id: RequestId
+    ) -> StreamEventsResult:
+        """Send ``events/stream`` with an explicit caller-minted ``request_id``."""
+        session = self.client.session
+        data = request.model_dump(by_alias=True, mode="json", exclude_none=True)
+        method: str = data["method"]
+        # The heartbeat is the liveness signal, so omit the session read timeout.
+        opts: CallOptions = {"request_id": request_id}
+        session._stamp(data, opts)
+        headers = opts.setdefault("headers", {})
+        if (key := type(request).name_param) is not None and MCP_NAME_HEADER not in headers:
+            params_data: dict[str, Any] = data.get("params") or {}
+            name = params_data.get(key)
+            if not isinstance(name, str):
+                raise ValueError(f"{method} requires params[{key!r}] for Mcp-Name")
+            headers[MCP_NAME_HEADER] = encode_header_value(name)
+        raw = await session._dispatcher.send_raw_request(method, data.get("params"), opts)
+        return StreamEventsResult.model_validate(raw, by_name=False)
 
     async def _request(self, operation: Awaitable[T]) -> T:
         try:

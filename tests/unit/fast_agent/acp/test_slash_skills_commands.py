@@ -12,7 +12,6 @@ from fast_agent.acp.slash.handlers import skills as skills_handler_module
 from fast_agent.acp.slash.handlers.skills import (
     handle_skills,
     handle_skills_add,
-    handle_skills_available,
     handle_skills_registry,
     handle_skills_remove,
     send_skills_update,
@@ -158,28 +157,33 @@ async def test_handle_skills_unknown_action_uses_catalog_message() -> None:
 
 
 @pytest.mark.asyncio
-async def test_handle_skills_search_escapes_backticks_in_no_match_query(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_handle_skills_search_no_match_delegates_to_shared_handler(
+    tmp_path: Path,
 ) -> None:
-    async def fetch_marketplace(_url: str) -> list[MarketplaceSkill]:
-        return [
-            MarketplaceSkill(
-                name="alpha",
-                description=None,
-                repo_url="https://github.com/example/skills",
-                repo_ref="main",
-                repo_path="skills/alpha",
-            )
-        ]
-
-    monkeypatch.setattr(skills_handler_module, "fetch_marketplace_skills", fetch_marketplace)
-
-    message = await handle_skills_available(
-        cast("SlashCommandHandler", None),
-        query="missing`query",
+    marketplace_path = tmp_path / "marketplace.json"
+    marketplace_path.write_text(
+        json.dumps(
+            {
+                "plugins": [
+                    {
+                        "name": "alpha",
+                        "repo_url": "https://github.com/example/skills",
+                        "repo_ref": "main",
+                        "repo_path": "skills/alpha",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
     )
 
-    assert "No skills matched query `` missing`query ``." in message
+    message = await handle_skills(
+        _slash_handler(),
+        f"search missing_query --registry {marketplace_path}",
+    )
+
+    assert message.startswith("# skills search")
+    assert "No skills found" in message
 
 
 @pytest.mark.asyncio
@@ -334,3 +338,22 @@ async def test_send_skills_update_emits_start_and_progress() -> None:
     assert progress.status == "completed"
     assert progress.content is not None
     assert "Installed alpha" in str(progress.content)
+
+
+@pytest.mark.asyncio
+async def test_skills_remove_and_update_preserve_acp_slash_options(tmp_path: Path) -> None:
+    empty_dir = tmp_path / "no-such-folder"
+    handler = _slash_handler()
+
+    remove_message = await handle_skills(handler, f"remove missing --skills {empty_dir}")
+    assert remove_message.startswith("# skills remove")
+    assert "Unknown option" not in remove_message
+    assert "No local skills to remove." in remove_message
+
+    update_message = await handle_skills(handler, f"update --skills {empty_dir} --check")
+    assert update_message.startswith("# skills update")
+    assert "Unknown option" not in update_message
+    assert "Skill update check:" in update_message
+
+    parse_error = await handle_skills(handler, "update --skills-dir")
+    assert parse_error == "# skills update\n\nMissing value for --skills-dir"

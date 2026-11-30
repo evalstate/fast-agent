@@ -15,6 +15,7 @@ from fast_agent.commands.command_discovery import (
 )
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.config import get_settings
+from fast_agent.interfaces import ShellRuntimeInfoProvider, ShellRuntimeProvider
 from fast_agent.mcp.types import McpAgentProtocol
 from fast_agent.tools.durable_processes import (
     DurableProcessRecordError,
@@ -33,20 +34,8 @@ if TYPE_CHECKING:
     from fast_agent.commands.context import CommandContext
     from fast_agent.core.agent_app import AgentApp
     from fast_agent.interfaces import AgentProtocol
-    from fast_agent.tools.execution_environment import ShellRuntimeInfo
     from fast_agent.tools.shell_runtime import ManagedProcessSnapshot, ProcessTerminationOutcome
     from fast_agent.types import PromptMessageExtended
-
-
-@runtime_checkable
-class _ShellRuntimeProvider(Protocol):
-    @property
-    def shell_runtime(self) -> object | None: ...
-
-
-@runtime_checkable
-class _ShellRuntimeInfoProvider(Protocol):
-    def runtime_info(self) -> "ShellRuntimeInfo": ...
 
 
 @runtime_checkable
@@ -92,6 +81,15 @@ async def handle_show_usage(ctx: CommandContext, *, agent_name: str) -> CommandO
     if not agents_to_show:
         outcome.add_message("No usage data available", channel="warning", right_info="usage")
         return outcome
+
+    if ctx.sessions_enabled:
+        from fast_agent.session.subagent_runs import collect_hc_child_usage_rollups
+        from fast_agent.ui.usage_display import usage_rows_from_hc_rollups
+
+        for row in usage_rows_from_hc_rollups(
+            collect_hc_child_usage_rollups(ctx.resolve_session_manager())
+        ):
+            agents_to_show[row.name] = row
 
     await ctx.io.display_usage_report(agents_to_show)
     return outcome
@@ -163,19 +161,19 @@ async def handle_show_mcp_status(
 
 
 def _active_environment_name(agent: object) -> str | None:
-    if not isinstance(agent, _ShellRuntimeProvider):
+    if not isinstance(agent, ShellRuntimeProvider):
         return None
     shell_runtime = agent.shell_runtime
-    if not isinstance(shell_runtime, _ShellRuntimeInfoProvider):
+    if not isinstance(shell_runtime, ShellRuntimeInfoProvider):
         return None
     return shell_runtime.runtime_info().environment_name
 
 
 def _active_runtime_detail(agent: object) -> str:
-    if not isinstance(agent, _ShellRuntimeProvider):
+    if not isinstance(agent, ShellRuntimeProvider):
         return ""
     shell_runtime = agent.shell_runtime
-    if not isinstance(shell_runtime, _ShellRuntimeInfoProvider):
+    if not isinstance(shell_runtime, ShellRuntimeInfoProvider):
         return ""
     info = shell_runtime.runtime_info()
     parts = (
@@ -218,7 +216,7 @@ async def handle_processes(
     """Render active processes by default, or retained finished history."""
     outcome = CommandOutcome()
     agent = ctx.agent_provider._agent(agent_name)
-    if not isinstance(agent, _ShellRuntimeProvider):
+    if not isinstance(agent, ShellRuntimeProvider):
         outcome.add_message(
             "Managed shell processes are not available for this agent.",
             channel="warning",

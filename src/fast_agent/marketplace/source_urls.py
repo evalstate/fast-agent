@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence  # noqa: TC003 - runtime type hints
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
-from urllib.parse import quote, unquote, urlparse
+from typing import Any
+from urllib.parse import (
+    ParseResult,
+    quote,
+    unquote,
+    urlparse,
+)
 
 from fast_agent.io.path_uri import file_uri_to_path
 from fast_agent.marketplace.source_models import MarketplaceRepoFields, ParsedGitHubUrl
 from fast_agent.utils.text import strip_casefold, strip_str_to_none
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
-    from urllib.parse import ParseResult
 
 _GITHUB_WEB_HOSTS = frozenset({"github.com", "www.github.com"})
 GITHUB_RAW_HOST = "raw.githubusercontent.com"
@@ -358,9 +360,10 @@ def explicit_entry_source_url(
 def marketplace_repo_fields(
     data: Mapping[str, Any],
     *,
-    repo_path_keys: "Sequence[str]",
-    repo_url_keys: "Sequence[str]" = MARKETPLACE_REPO_URL_KEYS,
-    repo_ref_keys: "Sequence[str]" = MARKETPLACE_REPO_REF_KEYS,
+    repo_path_keys: Sequence[str],
+    repo_url_keys: Sequence[str] = MARKETPLACE_REPO_URL_KEYS,
+    repo_ref_keys: Sequence[str] = MARKETPLACE_REPO_REF_KEYS,
+    prefer_url_ref_without_path: bool = False,
 ) -> MarketplaceRepoFields:
     """Extract and normalize common repository fields from a marketplace entry."""
     repo_url = first_nonempty_str(data, *repo_url_keys)
@@ -375,9 +378,14 @@ def marketplace_repo_fields(
             repo_path=repo_path,
         )
 
+    resolved_ref = (
+        parsed.repo_ref
+        if prefer_url_ref_without_path and not repo_path
+        else (repo_ref or parsed.repo_ref)
+    )
     return MarketplaceRepoFields(
         repo_url=parsed.repo_url,
-        repo_ref=repo_ref or parsed.repo_ref,
+        repo_ref=resolved_ref,
         repo_path=repo_path or parsed.repo_path,
     )
 
@@ -411,3 +419,101 @@ def repo_fields_from_source_url(
         repo_ref=repo_ref,
         repo_path=repo_path,
     )
+
+
+def normalize_marketplace_entry_fields(
+    data: Mapping[str, Any],
+    context: Mapping[str, Any] | None,
+    *,
+    repo_path_keys: Sequence[str],
+    repo_ref_keys: Sequence[str] = MARKETPLACE_REPO_REF_KEYS,
+    url_keys: Sequence[str] = ("url", "source_url"),
+    source_or_path_keys: Sequence[str] = (),
+    kind_keys: Sequence[str] = ("kind", "type"),
+    prefer_url_ref_without_path: bool = False,
+    allow_non_git_source_url: bool = False,
+    preserve_non_git_source_url: bool = False,
+    preserve_repo_path_with_source_url: bool = False,
+    fallback_name: Callable[[str], str] | None = None,
+    normalize_source_path: Callable[[str, Mapping[str, Any]], str | None] | None = None,
+) -> dict[str, Any]:
+    """Normalize common repository, source, and metadata fields for a marketplace entry."""
+    ctx = context or {}
+    default_repo_url = ctx.get("repo_url")
+    default_repo_ref = ctx.get("repo_ref")
+    default_source_url = ctx.get("source_url")
+
+    repo_fields = marketplace_repo_fields(
+        data,
+        repo_path_keys=repo_path_keys,
+        repo_ref_keys=repo_ref_keys,
+        prefer_url_ref_without_path=prefer_url_ref_without_path,
+    )
+    repo_url = repo_fields.repo_url
+    repo_ref = repo_fields.repo_ref
+    repo_path = repo_fields.repo_path
+
+    source_candidate = (
+        first_nonempty_str(data, *source_or_path_keys) if source_or_path_keys else None
+    )
+    source_candidate_is_url = is_git_source_url(source_candidate)
+    explicit_url = explicit_entry_source_url(
+        data,
+        *url_keys,
+        default_source_url=default_source_url,
+    )
+    explicit_url_is_url = is_git_source_url(explicit_url)
+
+    if source_candidate_is_url:
+        effective_source_url = source_candidate
+        entry_source_url = source_candidate
+    elif explicit_url_is_url or allow_non_git_source_url:
+        effective_source_url = explicit_url
+        entry_source_url = explicit_url
+    elif explicit_url and repo_path and not repo_url:
+        repo_url = explicit_url
+        effective_source_url = None
+        entry_source_url = explicit_url
+    else:
+        effective_source_url = None
+        entry_source_url = explicit_url if preserve_non_git_source_url else None
+
+    parsed_effective_url = parse_github_url(effective_source_url) if effective_source_url else None
+    if preserve_repo_path_with_source_url and repo_url and repo_path and parsed_effective_url:
+        if repo_url == default_repo_url:
+            repo_url = parsed_effective_url.repo_url
+    else:
+        resolved_fields = repo_fields_from_source_url(
+            repo_url=repo_url,
+            repo_ref=repo_ref,
+            repo_path=repo_path,
+            source_url=effective_source_url,
+            default_repo_url=default_repo_url,
+        )
+        repo_url = resolved_fields.repo_url
+        repo_ref = resolved_fields.repo_ref
+        repo_path = resolved_fields.repo_path
+
+    if source_candidate and not source_candidate_is_url and not repo_path:
+        repo_path = (
+            normalize_source_path(source_candidate, data)
+            if normalize_source_path is not None
+            else source_candidate
+        )
+
+    name = first_nonempty_str(data, "name", "id", "slug", "title")
+    if not name and repo_path and fallback_name is not None:
+        name = fallback_name(repo_path)
+
+    normalized: dict[str, Any] = {
+        "name": name,
+        "description": first_nonempty_str(data, "description", "summary"),
+        "repo_url": repo_url or default_repo_url,
+        "repo_ref": repo_ref or default_repo_ref,
+        "repo_path": repo_path,
+        "source_url": entry_source_url or default_source_url,
+        "bundle_name": first_nonempty_str(data, "bundle_name"),
+    }
+    if kind_keys:
+        normalized["kind"] = first_nonempty_str(data, *kind_keys)
+    return normalized

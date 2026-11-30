@@ -38,6 +38,7 @@ from fast_agent.tools.execution_environment import (
 )
 from fast_agent.tools.local_shell_executor import LocalShellExecutor
 from fast_agent.tools.process_resources import ProcessResourceSnapshot
+from fast_agent.tools.shell_display import ShellDisplayController
 from fast_agent.tools.shell_output import ShellOutputBuffer
 from fast_agent.tools.shell_runtime import ShellRuntime
 from fast_agent.tools.shell_tool_definitions import parse_poll_process_arguments
@@ -445,7 +446,7 @@ class _CancellableLocalShellExecutor(LocalShellExecutor):
 
 
 @contextmanager
-def _no_progress():
+def _no_progress(*, keep_dock: bool = False):
     yield
 
 
@@ -571,8 +572,8 @@ def test_truncation_notice_style_reflects_per_call_limit() -> None:
         output_byte_limit_requested=True,
     )
 
-    assert ShellRuntime._truncation_notice_style(configured_limit) == "black on red"
-    assert ShellRuntime._truncation_notice_style(per_call_limit) == "black on blue"
+    assert ShellDisplayController.truncation_notice_style(configured_limit) == "black on red"
+    assert ShellDisplayController.truncation_notice_style(per_call_limit) == "black on blue"
 
 
 def test_shell_runtime_reads_typed_shell_settings() -> None:
@@ -592,8 +593,8 @@ def test_shell_runtime_reads_typed_shell_settings() -> None:
         config=settings,
     )
 
-    assert runtime._output_display_lines == 7
-    assert runtime._show_bash_output is False
+    assert runtime._display_controller.output_display_lines == 7
+    assert runtime._display_controller.show_bash_output is False
     assert runtime.prefer_local_shell is True
     assert runtime._max_process_poll_seconds == 240
     assert runtime._foreground_auto_await_max_seconds == 45

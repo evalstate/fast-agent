@@ -7,6 +7,7 @@ from mcp_types import (
     CallToolResult,
     TextContent,
 )
+from rich.cells import cell_len
 from rich.console import Console, Group
 from rich.syntax import Syntax
 from typer._click.utils import strip_ansi
@@ -14,6 +15,7 @@ from typer._click.utils import strip_ansi
 from fast_agent.config import LoggerSettings, Settings, ShellSettings, ToolDisplaySettings
 from fast_agent.constants import FAST_AGENT_SHELL_PROCESS_METADATA
 from fast_agent.mcp.tool_result_metadata import update_tool_result_display_metadata
+from fast_agent.ptc.search import ToolSearchResult, ToolSearchSourceResult
 from fast_agent.types import PromptMessageExtended
 from fast_agent.ui import console
 from fast_agent.ui.console_display import ConsoleDisplay
@@ -75,10 +77,194 @@ def test_compact_mcp_call_shows_arguments_and_hides_successful_result() -> None:
     rendered = " ".join(capture.get().split())
     assert "▎◀ agent tool (MCP) huggingface hf_fs · id: call_…456789" in rendered
     assert (
-        "▎▶ agent tool (MCP) huggingface hf_fs · text only 17 chars · 12.0s · id: call_…456789"
+        "▎▶ agent tool (MCP) huggingface hf_fs · text (17 chars) · 12.0s · id: call_…456789"
     ) in rendered
     assert "datasets/example" in rendered
     assert "large result body" not in rendered
+
+
+def test_compact_search_always_places_the_query_above_its_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminal = Console(width=95)
+    monkeypatch.setattr(console, "console", terminal)
+    with terminal.capture() as capture:
+        _display().show_tool_search(
+            {"query": "list models", "server": "huggingface", "limit": 1},
+            ToolSearchResult(
+                "async def hf_models_list(author: str): ...",
+                "1 of 3 matches",
+                "huggingface__hf_models_list",
+                sources=(
+                    ToolSearchSourceResult("huggingface", 1, 3, "huggingface__hf_models_list"),
+                ),
+            ),
+            tool_call_id="call_abcdef0123456789:ptc-1",
+        )
+
+    assert capture.get().splitlines() == [
+        "▎▶ tool search  “list models”  @huggingface",
+        "   ╰─ huggingface · 1 of 3 matches → hf_models_list",
+    ]
+
+
+def test_compact_search_long_query_does_not_change_single_source_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminal = Console(width=160)
+    monkeypatch.setattr(console, "console", terminal)
+    with terminal.capture() as capture:
+        _display().show_tool_search(
+            {"query": "Hugging Face hub API HTTP request " * 5},
+            ToolSearchResult(
+                "not rendered",
+                "5 of 50 matches",
+                "huggingface_co__hf_docs_search",
+                already_shown=1,
+                sources=(
+                    ToolSearchSourceResult(
+                        "huggingface_co", 5, 50, "huggingface_co__hf_docs_search"
+                    ),
+                ),
+            ),
+        )
+
+    query, outcome = capture.get().splitlines()
+    assert query.startswith("▎▶ tool search  “Hugging Face hub API HTTP request")
+    assert query.endswith("…") and cell_len(query) <= 96
+    assert outcome == "   ╰─ huggingface_co · 5 of 50 matches → hf_docs_search · 1 already shown"
+
+
+def test_compact_search_fits_a_narrow_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal = Console(width=42)
+    monkeypatch.setattr(console, "console", terminal)
+    with terminal.capture() as capture:
+        _display().show_tool_search(
+            {"query": "検索についての長い入力\n" * 6},
+            ToolSearchResult("not rendered", "no matches"),
+        )
+
+    query_row, result_row = capture.get().splitlines()
+    assert "検索" in query_row
+    assert "…" in query_row
+    assert cell_len(query_row) <= terminal.width
+    assert result_row == "   ╰─ no matches"
+
+
+def test_compact_search_groups_returned_matches_by_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminal = Console(width=170)
+    monkeypatch.setattr(console, "console", terminal)
+    with terminal.capture() as capture:
+        _display().show_tool_search(
+            {"query": "list repository files " * 6},
+            ToolSearchResult(
+                "not rendered",
+                "4 of 7 matches",
+                "github__list_files",
+                1,
+                (
+                    ToolSearchSourceResult("github", 3, 5, "github__list_files"),
+                    ToolSearchSourceResult("huggingface", 1, 2, "huggingface__hf_repo_list_files"),
+                ),
+            ),
+        )
+
+    query, summary, github, hf = capture.get().splitlines()
+    assert "list repository files" in query and "…" in query
+    assert summary == "   ├─ 4 of 7 matches · 1 already shown"
+    assert github == "   ├─ github · 3 of 5 matches → list_files"
+    assert hf == "   ╰─ huggingface · 1 of 2 matches → hf_repo_list_files"
+    assert max(map(cell_len, (query, summary, github, hf))) <= 96
+
+
+@pytest.mark.parametrize(
+    ("settings", "visible", "hidden"),
+    [
+        (ToolDisplaySettings(arguments="none"), "1 match", "look it up"),
+        (ToolDisplaySettings(results="none"), "look it up", "1 match"),
+        (ToolDisplaySettings(results="all"), "async def lookup(", "· 1 match"),
+        (ToolDisplaySettings(layout="full"), "async def lookup(", "· 1 match"),
+    ],
+)
+def test_search_display_respects_detail_settings(
+    settings: ToolDisplaySettings, visible: str, hidden: str
+) -> None:
+    with console.console.capture() as capture:
+        _display(tool_display=settings).show_tool_search(
+            {"query": "look it up"},
+            ToolSearchResult("async def lookup(): ...", "1 match", "lookup"),
+        )
+
+    assert visible in capture.get()
+    assert hidden not in capture.get()
+
+
+def test_compact_result_previews_recognized_collection(monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal = Console(width=100)
+    monkeypatch.setattr(console, "console", terminal)
+    result = CallToolResult(
+        content=[TextContent(type="text", text="verbose fallback")],
+        structured_content={
+            "result": {
+                "models": [
+                    {"id": "org/atlas-small", "description": "not part of the preview"},
+                    {"id": "org/atlas-base"},
+                    {"id": "org/atlas-large"},
+                ],
+                "total": 10,
+            }
+        },
+    )
+    with terminal.capture() as capture:
+        _display().show_tool_result(result, tool_name="hf_models_list", timing_ms=182)
+
+    header, preview = capture.get().splitlines()
+    assert "3 models returned" in header
+    assert "182ms" in header
+    assert preview == "  org/atlas-small · org/atlas-base · +1 more"
+    assert (
+        result.structured_content is not None and result.structured_content["result"]["total"] == 10
+    )
+    assert isinstance(result.content[0], TextContent)
+    assert result.content[0].text == "verbose fallback"
+
+
+@pytest.mark.parametrize(
+    ("settings", "visible", "hidden"),
+    [
+        (ToolDisplaySettings(), "state: open", '"priority"'),
+        (ToolDisplaySettings(results="none"), "text (", "Billing question"),
+        (ToolDisplaySettings(results="all"), '"priority"', "state: open"),
+    ],
+)
+def test_compact_result_previews_json_records_only_in_auto(
+    settings: ToolDisplaySettings, visible: str, hidden: str
+) -> None:
+    result = CallToolResult(
+        content=[
+            TextContent(
+                type="text", text='{"title": "Billing question", "state": "open", "priority": 2}'
+            )
+        ]
+    )
+    with console.console.capture() as capture:
+        _display(tool_display=settings).show_tool_result(result, tool_name="ticket")
+
+    assert visible in capture.get()
+    assert hidden not in capture.get()
+
+
+def test_unknown_json_shape_keeps_generic_result_summary() -> None:
+    result = CallToolResult(
+        content=[TextContent(type="text", text='{"values": [1, 2, 3], "cost": 100}')]
+    )
+    with console.console.capture() as capture:
+        _display().show_tool_result(result, tool_name="metrics")
+
+    assert "text (" in capture.get()
+    assert '"values"' not in capture.get()
 
 
 def test_compact_generic_arguments_use_six_unwrapped_rows_with_truncation() -> None:
@@ -429,7 +615,7 @@ def test_compact_completed_process_collapses_to_exit_summary() -> None:
         )
 
     rendered = " ".join(capture.get().split())
-    assert "▎ exit code 0 2 lines id: call_…456789" in rendered
+    assert "▎· exit code 0 · 2 lines · id: call_…456789" in rendered
     assert "▎▶ dev process" not in rendered
     assert "background process started" not in rendered
     assert "output_activity" not in rendered
@@ -519,3 +705,140 @@ async def test_history_review_forces_full_tool_bodies() -> None:
     assert "■ structured content" in rendered
     assert rendered.count("structured-history-record") == 1
     assert structured_tail in rendered
+
+
+def test_compact_exec_sandbox_uses_python_sandbox_pill_and_short_rules() -> None:
+    display = _display()
+    result = CallToolResult(
+        content=[TextContent(type="text", text="Script completed in 0.12s")],
+        is_error=False,
+    )
+
+    with console.console.capture() as capture:
+        display.show_tool_call(
+            "exec_sandbox",
+            {"code": "print(42)"},
+            name="dev",
+            metadata={"variant": "code", "code_arg": "code", "language": "python"},
+            tool_call_id="call_abcdef0123456789",
+        )
+        display.show_tool_result(
+            result,
+            name="dev",
+            tool_name="exec_sandbox",
+            tool_call_id="call_abcdef0123456789",
+            timing_ms=120.0,
+        )
+
+    lines = capture.get().splitlines()
+    assert any(
+        "▎◀ dev" in line and " python (sandbox) " in line and "id: call_…456789" in line
+        for line in lines
+    )
+    assert any("print(42)" in line for line in lines)
+    assert any(line == "─" * 36 for line in lines)
+    assert any(
+        line.startswith(
+            "▎▶ dev  python (sandbox) result  text (25 chars) · 120ms · id: call_…456789"
+        )
+        for line in lines
+    )
+
+
+def test_compact_exec_sandbox_omits_default_agent_name() -> None:
+    display = _display()
+    result = CallToolResult(
+        content=[TextContent(type="text", text="ok")],
+        is_error=False,
+    )
+    shell_result = CallToolResult(
+        content=[TextContent(type="text", text="ok\nprocess exit code was 0")],
+        is_error=False,
+    )
+    update_tool_result_display_metadata(shell_result, {"output_line_count": 3})
+    previous = progress_display.default_agent_name
+    progress_display.set_default_agent_name("agent")
+    try:
+        with console.console.capture() as capture:
+            display.show_tool_call(
+                "exec_sandbox",
+                {"code": "print(1)"},
+                name="agent",
+                metadata={"variant": "code", "code_arg": "code", "language": "python"},
+                tool_call_id="call_abcdef0123456789",
+            )
+            display.show_tool_call(
+                "Bash",
+                {"command": "ls"},
+                name="agent",
+                metadata={"variant": "shell", "command": "ls", "shell_name": "bash"},
+                tool_call_id="call_abcdef0123456789:ptc-1",
+            )
+            display.show_tool_result(
+                shell_result,
+                name="agent",
+                tool_name="Bash",
+                tool_call_id="call_abcdef0123456789:ptc-1",
+                timing_ms=3080.0,
+            )
+            display.show_tool_result(
+                result,
+                name="agent",
+                tool_name="exec_sandbox",
+                tool_call_id="call_abcdef0123456789",
+                timing_ms=150.0,
+            )
+    finally:
+        progress_display.set_default_agent_name(previous)
+
+    lines = capture.get().splitlines()
+    assert any(line.startswith("▎◀  python (sandbox)  id: call_…456789") for line in lines)
+    assert any(line == "─" * 36 for line in lines)
+    assert any(line.startswith("▎◀ bash · id:") for line in lines)
+    assert any("▎· exit code 0 · 3 lines · 3.08s · id:" in line for line in lines)
+    assert any(
+        line.startswith("▎▶  python (sandbox) result  text (2 chars) · 150ms · id: call_…456789")
+        for line in lines
+    )
+    assert not any("agent" in line for line in lines)
+
+
+def test_compact_write_text_file_frames_header_closer_group_python_and_result() -> None:
+    display = _display()
+    py_with_heredoc = 'async def run():\n    await shell(command="""echo one\necho two""")\n'
+    result = CallToolResult(
+        content=[TextContent(type="text", text="wrote file")],
+        is_error=False,
+    )
+
+    with console.console.capture() as capture:
+        display.show_tool_call(
+            "write_text_file",
+            {"path": "scripts/deploy.py", "content": py_with_heredoc},
+            name="dev",
+            tool_call_id="call_abcdef0123456789",
+        )
+        display.show_tool_result(
+            result,
+            name="dev",
+            tool_name="write_text_file",
+            tool_call_id="call_abcdef0123456789",
+        )
+
+    lines = capture.get().splitlines()
+    assert any("▎◀ dev" in line and " python (write_text_file) " in line for line in lines)
+    assert any("path: scripts/deploy.py" in line for line in lines)
+    assert any("echo one" in line for line in lines)
+    assert any(line == "─" * 36 for line in lines)
+    assert any("▎▶ dev file write" in line for line in lines)
+
+
+def test_edit_file_preview_header_uses_bold_white_style() -> None:
+    from fast_agent.ui.apply_patch_preview import style_apply_patch_preview_text
+
+    styled = style_apply_patch_preview_text(
+        "edit_file preview: src/app.py (+1 -1)\n@@ -1 +1 @@\n-old\n+new",
+        default_style="dim",
+    )
+    first_line_spans = [span for span in styled.spans if span.start == 0]
+    assert any(span.style == "bold white" for span in first_line_spans)

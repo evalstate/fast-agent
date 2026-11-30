@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path  # noqa: TC003 - runtime type hints
 from typing import Literal
 
-from fast_agent.marketplace.provenance_io import repo_subdir_for_manifest_path
+from fast_agent.marketplace.provenance_io import (
+    install_dir_name_for_manifest_path,
+    repo_subdir_for_manifest_path,
+)
+from fast_agent.marketplace.source_models import LOCAL_REVISION as LOCAL_REVISION
 from fast_agent.marketplace.update_status import CommonMarketplaceUpdateStatus
 from fast_agent.utils.text import strip_casefold
 
@@ -27,7 +31,6 @@ SKILL_SOURCE_FILENAME = ".skill-source.json"
 SKILL_MANIFEST_FILENAME = "SKILL.md"
 SKILL_MANIFEST_FILENAME_LOWER = strip_casefold(SKILL_MANIFEST_FILENAME)
 SKILL_SOURCE_SCHEMA_VERSION = 1
-LOCAL_REVISION = "local"
 SKILL_NAME_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
 
 SkillSourceOrigin = Literal["remote", "local", "mcp"]
@@ -110,7 +113,8 @@ class MarketplaceSkill:
     def install_dir_name(self) -> str:
         if self.install_dir_name_override:
             return self.install_dir_name_override
-        path = PurePosixPath(self.repo_path)
-        if strip_casefold(path.name) == SKILL_MANIFEST_FILENAME_LOWER:
-            return path.parent.name or self.name
-        return path.name or self.name
+        return install_dir_name_for_manifest_path(
+            self.repo_path,
+            SKILL_MANIFEST_FILENAME,
+            fallback_name=self.name,
+        )

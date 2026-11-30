@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import re
+import shlex
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
@@ -16,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast, runtime
 from urllib.parse import unquote
 
 from mcp_types import ResourceTemplate
+from prompt_toolkit.application.current import get_app_or_none
 from prompt_toolkit.completion import Completer, Completion
 
 from fast_agent.agents.agent_types import AgentType
@@ -67,13 +70,14 @@ from fast_agent.utils.text import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Iterable, Iterator, Sequence
-
-    from mcp_types import ListToolsResult
+    from collections.abc import Callable, Coroutine, Iterator
 
     from fast_agent.core.agent_app import AgentApp
-    from fast_agent.interfaces import FastAgentLLMProtocol
+    from fast_agent.interfaces import FastAgentLLMProtocol, LlmCapableProtocol
+    from fast_agent.mcp.events_extension import EventDescriptor
+    from fast_agent.mcp.events_subscriptions import EventSubscription
     from fast_agent.session.session_manager import SessionManager
+    from fast_agent.tools.tool_surface import ToolLister
     from fast_agent.types import PromptMessageExtended
 
 
@@ -130,24 +134,6 @@ class _ManagedCompletionEntry:
         return self.managed_meta if self.is_managed else self.local_meta
 
 
-@runtime_checkable
-class _ResourceServerCapabilities(Protocol):
-    @property
-    def resources(self) -> object | None: ...
-
-
-@runtime_checkable
-class _ConnectedServerStatus(Protocol):
-    @property
-    def is_connected(self) -> bool | None: ...
-
-
-@runtime_checkable
-class _ResourceServerStatus(_ConnectedServerStatus, Protocol):
-    @property
-    def server_capabilities(self) -> object | None: ...
-
-
 def _current_completion_token(raw_tokens: list[str], *, trailing_space: bool) -> str:
     if trailing_space or not raw_tokens:
         return ""
@@ -179,75 +165,42 @@ def _mcp_server_target_parts(server_config: Any) -> _McpServerTargetParts:
     )
 
 
-class CompleterHistoryAgent(Protocol):
-    @property
-    def message_history(self) -> list["PromptMessageExtended"]: ...
+@runtime_checkable
+class _EventsCompleterManager(Protocol):
+    def subscriptions(self) -> "Sequence[EventSubscription]": ...
 
+    def cached_descriptors(self, server_name: str) -> list[EventDescriptor] | None: ...
 
-class CompleterLlmAgent(Protocol):
-    @property
-    def llm(self) -> FastAgentLLMProtocol | None: ...
+    def can_push(self, server_name: str) -> bool: ...
 
-
-class CompleterMcpServerRegistry(Protocol):
-    @property
-    def registry(self) -> dict[object, object]: ...
-
-
-class CompleterMcpContext(Protocol):
-    @property
-    def server_registry(self) -> CompleterMcpServerRegistry: ...
-
-
-class CompleterMcpAggregator(Protocol):
-    @property
-    def context(self) -> CompleterMcpContext: ...
-
-    def list_attached_servers(self) -> Iterable[str]: ...
-
-    def list_configured_detached_servers(self) -> Iterable[str]: ...
-
-    async def collect_server_status(self) -> object: ...
-
-    async def get_capabilities(self, server_name: object) -> object: ...
-
-
-class CompleterMcpAgent(Protocol):
-    @property
-    def aggregator(self) -> CompleterMcpAggregator: ...
-
-
-class CompleterResourceAgent(Protocol):
-    async def list_resources(self, *, namespace: str) -> object: ...
-
-
-class CompleterResourceAggregator(CompleterMcpAggregator, Protocol):
-    async def list_resource_templates(self, server_name: str) -> object: ...
-
-    async def complete_resource_argument(
-        self,
-        *,
-        server_name: str,
-        template_uri: str,
-        argument_name: str,
-        value: str,
-        context_args: dict[str, str] | None = None,
-    ) -> object: ...
-
-
-class CompleterResourceMcpAgent(Protocol):
-    @property
-    def aggregator(self) -> CompleterResourceAggregator: ...
-
-
-class CompleterResourceArgumentCompletion(Protocol):
-    @property
-    def values(self) -> object: ...
+    async def list_descriptors(
+        self, server_name: str, *, refresh: bool = False
+    ) -> list[EventDescriptor]: ...
 
 
 @runtime_checkable
-class CompleterToolAgent(Protocol):
-    async def list_tools(self) -> "ListToolsResult": ...
+class _EventsCompleterAggregator(Protocol):
+    @property
+    def events(self) -> _EventsCompleterManager: ...
+
+    def events_capable_servers(self) -> "Iterable[str]": ...
+
+
+_EVENTS_SUBCOMMANDS: dict[str, str] = {
+    "list": "Show the event types attached servers offer",
+    "subscribe": "Subscribe to an event type (push or poll)",
+    "poll": "Poll a subscription now, or reopen its stream",
+    "unsubscribe": "Stop a subscription (or all)",
+    "select": "Interactively browse and manage event subscriptions",
+}
+
+_EVENTS_SUBSCRIBE_FLAGS: tuple[tuple[str, str], ...] = (
+    ("--no-wake", "Buffer events passively without waking an idle session"),
+    ("--once", "Stop after the first event"),
+    ("--every", "Minimum poll interval (e.g. 5m)"),
+    ("--poll", "Force poll delivery"),
+    ("--push", "Force push delivery"),
+)
 
 
 def _catalog_command_description(command_name: str) -> str:
@@ -259,7 +212,7 @@ def _catalog_command_description(command_name: str) -> str:
     examples.extend(spec.examples)
     if not spec.examples:
         examples.extend(f"/{spec.command} {action.action}" for action in spec.actions)
-    return f"{spec.summary} ({', '.join(examples)})"
+    return f"{spec.summary} ({', '.join(dict.fromkeys(examples))})"
 
 
 class AgentCompleter(Completer):
@@ -309,7 +262,7 @@ class AgentCompleter(Completer):
                 "(or /history show|detail|save|load|clear|rewind|fix)"
             ),
             "compact": "Compact history into a checkpoint summary (/compact preview|prompt)",
-            "warm": "Keep the prompt cache warm while idle (/warm [minutes|off|status])",
+            "warm": "Keep the prompt cache warm while idle (/warm [minutes|off|status|ping])",
             "tool": "Show one tool's input and structured output JSON schemas",
             "tools": "List tools or show one tool's JSON schemas",
             "model": _catalog_command_description("model"),
@@ -325,6 +278,7 @@ class AgentCompleter(Completer):
             "markdown": "Show last assistant message without markdown formatting",
             "environment": "List configured execution environments",
             "process": "Show, attach, or terminate shell processes",
+            "events": _catalog_command_description("events"),
             "resume": "Resume the last session or specified session id",
             "session": "Manage sessions (/session list|new|resume|title|fork|delete|pin|unpin|export)",
             "card": _catalog_command_description("card"),
@@ -345,6 +299,7 @@ class AgentCompleter(Completer):
         self._mention_cache: dict[tuple[Any, ...], AgentCompleter._CacheEntry] = {}
         self._mention_cache_ttl_seconds = 3.0
         self._completion_wait_timeout_seconds = 1.5
+        self._event_descriptor_fetches: set[tuple[str | None, str]] = set()
         try:
             self._owner_loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -612,28 +567,17 @@ class AgentCompleter(Completer):
         return normalized[: limit - 1] + "…"
 
     def _iter_user_turns(self) -> list[PromptMessageExtended]:
-        agent_obj = self._current_history_agent()
-        if agent_obj is None:
+        agent_obj = self._current_agent_object()
+        history = getattr(agent_obj, "message_history", None)
+        if not isinstance(history, Iterable) or isinstance(history, (str, bytes)):
             return []
-        return [turn.prompt for turn in collect_user_turns(list(agent_obj.message_history))]
+        return [turn.prompt for turn in collect_user_turns(list(history))]
 
-    def _current_history_agent(self) -> CompleterHistoryAgent | None:
-        if not self.agent_provider or not self.current_agent:
+    def _current_llm_agent(self) -> LlmCapableProtocol | None:
+        agent_obj = self._current_agent_object()
+        if agent_obj is None or getattr(agent_obj, "llm", None) is None:
             return None
-        try:
-            agent_obj = self.agent_provider._agent(self.current_agent)
-        except Exception:
-            return None
-        return cast("CompleterHistoryAgent", agent_obj)
-
-    def _current_llm_agent(self) -> CompleterLlmAgent | None:
-        if not self.agent_provider or not self.current_agent:
-            return None
-        try:
-            agent_obj = self.agent_provider._agent(self.current_agent)
-        except Exception:
-            return None
-        return cast("CompleterLlmAgent", agent_obj)
+        return cast("LlmCapableProtocol", agent_obj)
 
     def _current_agent_llm(self) -> FastAgentLLMProtocol | None:
         agent_obj = self._current_llm_agent()
@@ -1033,14 +977,31 @@ class AgentCompleter(Completer):
         from fast_agent.paths import resolve_home_paths
         from fast_agent.plugins.configuration import installed_plugin_roots
         from fast_agent.plugins.operations import list_local_plugins
+        from fast_agent.utils.text import strip_to_none
 
         settings = get_settings()
         home_paths = resolve_home_paths(settings)
-        roots = (
-            installed_plugin_roots(settings, project_plugins=home_paths.plugins)
-            if all_scopes or scope is not None
-            else [("project", home_paths.plugins)]
-        )
+        all_roots = installed_plugin_roots(settings, project_plugins=home_paths.plugins)
+        shared_global_root: Path | None = None
+        if all_scopes:
+            roots = all_roots
+            if scope == "global" and all(root_scope != "global" for root_scope, _ in roots):
+                global_home_value = strip_to_none(settings._fast_agent_global_plugin_home)
+                if global_home_value is not None:
+                    shared_global_root = (
+                        Path(global_home_value).expanduser() / "plugins"
+                    ).resolve()
+        else:
+            roots_by_scope = dict(all_roots)
+            target_scope = scope or ("global" if "global" in roots_by_scope else "project")
+            target_root = roots_by_scope.get(target_scope)
+            if target_root is None and target_scope == "global":
+                global_home_value = strip_to_none(settings._fast_agent_global_plugin_home)
+                if global_home_value is not None:
+                    target_root = Path(global_home_value).expanduser() / "plugins"
+            if target_root is None:
+                return
+            roots = [(target_scope, target_root)]
         scoped_plugins = [
             (root_scope, plugin)
             for root_scope, root in roots
@@ -1059,7 +1020,12 @@ class AgentCompleter(Completer):
                 aliases=(entry.plugin_dir.name,),
             )
             for index, (entry_scope, entry) in enumerate(scoped_plugins, 1)
-            if scope is None or entry_scope == scope
+            if scope is None
+            or entry_scope == scope
+            or (
+                shared_global_root is not None
+                and entry.plugin_dir.parent.resolve() == shared_global_root
+            )
         )
         yield from self._managed_item_completions(
             entries,
@@ -1312,13 +1278,15 @@ class AgentCompleter(Completer):
             return _ConfiguredMcpServers(configured, attached, server_targets)
 
         try:
-            agent = cast("CompleterMcpAgent", lookup_agent(self.agent_provider, self.current_agent))
-            if agent is None:
+            agent = lookup_agent(self.agent_provider, self.current_agent)
+            aggregator = getattr(agent, "aggregator", None)
+            if aggregator is None:
                 return _ConfiguredMcpServers(configured, attached, server_targets)
-            aggregator = agent.aggregator
             attached.update(aggregator.list_attached_servers())
             configured.update(aggregator.list_configured_detached_servers())
-            registry_data = aggregator.context.server_registry.registry
+            context = getattr(aggregator, "context", None)
+            server_registry = getattr(context, "server_registry", None)
+            registry_data = getattr(server_registry, "registry", None)
         except Exception:
             return _ConfiguredMcpServers(configured, attached, server_targets)
 
@@ -1455,9 +1423,9 @@ class AgentCompleter(Completer):
 
     async def _list_tool_completion_entries(self) -> list[tuple[str, str]]:
         agent = self._current_agent_object()
-        if not isinstance(agent, CompleterToolAgent):
+        if not callable(getattr(agent, "list_tools", None)):
             return []
-        surface = await resolve_tool_surface(agent)
+        surface = await resolve_tool_surface(cast("ToolLister", agent))
         entries = [
             (surface_tool.tool.name, surface_tool.tool.description or "View complete JSON schema")
             for surface_tool in surface.tools
@@ -1479,16 +1447,16 @@ class AgentCompleter(Completer):
 
     @staticmethod
     def _resource_capability_enabled(capabilities: object | None) -> bool:
-        if not isinstance(capabilities, _ResourceServerCapabilities):
+        if capabilities is None:
             return False
-        return AgentCompleter._feature_enabled(capabilities.resources)
+        return AgentCompleter._feature_enabled(getattr(capabilities, "resources", None))
 
     @staticmethod
     def _resource_server_status_enabled(status: object) -> bool:
-        return (
-            isinstance(status, _ResourceServerStatus)
-            and status.is_connected is True
-            and AgentCompleter._resource_capability_enabled(status.server_capabilities)
+        return getattr(
+            status, "is_connected", None
+        ) is True and AgentCompleter._resource_capability_enabled(
+            getattr(status, "server_capabilities", None)
         )
 
     @staticmethod
@@ -1504,27 +1472,44 @@ class AgentCompleter(Completer):
 
     async def _resource_server_names_from_status_api(
         self,
-        aggregator: CompleterMcpAggregator,
+        aggregator: object,
     ) -> list[str] | None:
+        collect_status = getattr(aggregator, "collect_server_status", None)
+        if not callable(collect_status):
+            return None
         try:
-            status_map = await aggregator.collect_server_status()
+            status_result = collect_status()
+            status_map = (
+                await status_result if inspect.isawaitable(status_result) else status_result
+            )
         except Exception:
             return None
         return self._resource_server_names_from_status(status_map)
 
     async def _resource_server_names_from_capabilities_api(
         self,
-        aggregator: CompleterMcpAggregator,
+        aggregator: object,
     ) -> list[str]:
+        list_attached = getattr(aggregator, "list_attached_servers", None)
+        get_capabilities = getattr(aggregator, "get_capabilities", None)
+        if not callable(list_attached) or not callable(get_capabilities):
+            return []
+
         names: set[str] = set()
         try:
-            attached_servers = aggregator.list_attached_servers()
+            attached_servers = list_attached()
         except Exception:
             return []
+        if not isinstance(attached_servers, Sequence) or isinstance(attached_servers, (str, bytes)):
+            try:
+                attached_servers = list(attached_servers)
+            except TypeError:
+                return []
 
         for server_name in attached_servers:
             try:
-                capabilities = await aggregator.get_capabilities(server_name)
+                cap_result = get_capabilities(server_name)
+                capabilities = await cap_result if inspect.isawaitable(cap_result) else cap_result
             except Exception:
                 continue
             if self._resource_capability_enabled(capabilities):
@@ -1532,13 +1517,15 @@ class AgentCompleter(Completer):
         return sorted(names)
 
     async def _list_connected_resource_servers(self) -> list[str]:
-        agent = cast("CompleterMcpAgent | None", self._current_agent_object())
+        agent = self._current_agent_object()
         if agent is None:
             return []
 
         try:
-            aggregator = agent.aggregator
+            aggregator = getattr(agent, "aggregator", None)
         except Exception:
+            return []
+        if aggregator is None:
             return []
 
         names = await self._resource_server_names_from_status_api(aggregator)
@@ -1622,12 +1609,14 @@ class AgentCompleter(Completer):
             executor.shutdown(wait=False, cancel_futures=True)
 
     async def _list_server_resource_uris(self, server_name: str) -> list[str]:
-        agent = cast("CompleterResourceAgent | None", self._current_agent_object())
-        if agent is None:
+        agent = self._current_agent_object()
+        list_resources = getattr(agent, "list_resources", None)
+        if not callable(list_resources):
             return []
 
         try:
-            result = await agent.list_resources(namespace=server_name)
+            raw_result = list_resources(namespace=server_name)
+            result = await raw_result if inspect.isawaitable(raw_result) else raw_result
         except Exception:
             return []
 
@@ -1666,12 +1655,14 @@ class AgentCompleter(Completer):
         return sorted(choices, key=lambda choice: choice[0].lower())
 
     async def _list_server_resource_templates(self, server_name: str) -> list[ResourceTemplate]:
-        agent = cast("CompleterResourceMcpAgent | None", self._current_agent_object())
-        if agent is None:
+        aggregator = getattr(self._current_agent_object(), "aggregator", None)
+        list_templates = getattr(aggregator, "list_resource_templates", None)
+        if not callable(list_templates):
             return []
 
         try:
-            result = await agent.aggregator.list_resource_templates(server_name)
+            raw_result = list_templates(server_name)
+            result = await raw_result if inspect.isawaitable(raw_result) else raw_result
         except Exception:
             return []
 
@@ -1696,25 +1687,26 @@ class AgentCompleter(Completer):
         value: str,
         context_args: dict[str, str] | None = None,
     ) -> list[str]:
-        agent = cast("CompleterResourceMcpAgent | None", self._current_agent_object())
-        if agent is None:
+        aggregator = getattr(self._current_agent_object(), "aggregator", None)
+        complete_argument = getattr(aggregator, "complete_resource_argument", None)
+        if not callable(complete_argument):
             return []
 
         try:
-            completion = cast(
-                "CompleterResourceArgumentCompletion",
-                await agent.aggregator.complete_resource_argument(
-                    server_name=server_name,
-                    template_uri=template_uri,
-                    argument_name=argument_name,
-                    value=value,
-                    context_args=context_args,
-                ),
+            raw_completion = complete_argument(
+                server_name=server_name,
+                template_uri=template_uri,
+                argument_name=argument_name,
+                value=value,
+                context_args=context_args,
             )
-            values = completion.values
+            completion = (
+                await raw_completion if inspect.isawaitable(raw_completion) else raw_completion
+            )
+            values = getattr(completion, "values", None)
         except Exception:
             return []
-        if not isinstance(values, list):
+        if not isinstance(values, Sequence) or isinstance(values, (str, bytes)):
             return []
         return [str(item) for item in values]
 
@@ -2157,6 +2149,313 @@ class AgentCompleter(Completer):
 
         return None
 
+    def _current_events_aggregator(self) -> _EventsCompleterAggregator | None:
+        if self.agent_provider is None or not self.current_agent:
+            return None
+        agent = lookup_agent(self.agent_provider, self.current_agent)
+        aggregator = getattr(agent, "aggregator", None)
+        if not isinstance(aggregator, _EventsCompleterAggregator):
+            return None
+        return aggregator
+
+    def _events_capable_servers(self, aggregator: _EventsCompleterAggregator) -> list[str]:
+        return sorted(dict.fromkeys(aggregator.events_capable_servers()))
+
+    def _schedule_event_descriptor_fetch(
+        self,
+        manager: _EventsCompleterManager,
+        server_name: str,
+    ) -> None:
+        fetch_key = (self.current_agent, server_name)
+        if fetch_key in self._event_descriptor_fetches:
+            return
+        loop = self._owner_loop
+        if loop is None or not loop.is_running():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+        self._event_descriptor_fetches.add(fetch_key)
+
+        async def _fetch() -> None:
+            try:
+                await manager.list_descriptors(server_name)
+            except Exception:
+                return
+            finally:
+                self._event_descriptor_fetches.discard(fetch_key)
+            app = get_app_or_none()
+            if app is not None:
+                app.invalidate()
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            loop.create_task(_fetch())
+        else:
+            asyncio.run_coroutine_threadsafe(_fetch(), loop)
+
+    @staticmethod
+    def _split_events_commandline(remainder: str) -> tuple[list[str], str, str, bool]:
+        """Quote-aware tokenizer for ``/events`` completion that tolerates unclosed quotes."""
+        completed: list[str] = []
+        token_chars: list[str] = []
+        token_start: int | None = None
+        quote: str | None = None
+        escaped = False
+
+        for index, ch in enumerate(remainder):
+            if escaped:
+                if token_start is None:
+                    token_start = index
+                token_chars.append(ch)
+                escaped = False
+                continue
+            if ch == "\\" and quote != "'":
+                if token_start is None:
+                    token_start = index
+                escaped = True
+                continue
+            if quote is not None:
+                if ch == quote:
+                    quote = None
+                else:
+                    token_chars.append(ch)
+                continue
+            if ch in ("'", '"'):
+                if token_start is None:
+                    token_start = index
+                quote = ch
+                continue
+            if ch.isspace():
+                if token_start is not None:
+                    completed.append("".join(token_chars))
+                    token_chars = []
+                    token_start = None
+                continue
+            if token_start is None:
+                token_start = index
+            token_chars.append(ch)
+
+        if token_start is None:
+            trailing_space = bool(remainder) and remainder[-1].isspace()
+            return completed, "", "", trailing_space
+        return completed, "".join(token_chars), remainder[token_start:], False
+
+    def _complete_event_servers(
+        self,
+        aggregator: _EventsCompleterAggregator,
+        partial: str,
+        raw_partial: str | None = None,
+    ) -> list[Completion]:
+        replace_len = len(partial) if raw_partial is None else len(raw_partial)
+        return [
+            Completion(
+                shlex.quote(server_name),
+                start_position=-replace_len,
+                display=server_name,
+                display_meta="events server",
+            )
+            for server_name in self._events_capable_servers(aggregator)
+            if not partial or starts_with_casefold(server_name, partial)
+        ]
+
+    def _complete_event_subscribe_args(
+        self,
+        aggregator: _EventsCompleterAggregator,
+        server_name: str,
+        event_name: str,
+        preceding: Sequence[str],
+        partial: str,
+    ) -> list[Completion]:
+        if preceding and preceding[-1] == "--every":
+            return []
+
+        present_keys: set[str] = set()
+        present_flags: set[str] = set()
+        for token in preceding:
+            if token in ("--wake", "--no-wake"):
+                present_flags.add("--no-wake")
+            elif token == "--once":
+                present_flags.add("--once")
+            elif token == "--every" or token.startswith("--every="):
+                present_flags.add("--every")
+            elif token in ("--poll", "--push"):
+                present_flags.add("--poll")
+                present_flags.add("--push")
+            elif "=" in token:
+                key, _, _ = token.partition("=")
+                if key:
+                    present_keys.add(key)
+
+        if "=" in partial:
+            return []
+
+        completions: list[Completion] = []
+        if not partial.startswith("-"):
+            descriptors = aggregator.events.cached_descriptors(server_name)
+            can_push = aggregator.events.can_push(server_name)
+            descriptor = (
+                next(
+                    (
+                        item
+                        for item in descriptors
+                        if item.name == event_name
+                        and (item.supports("poll") or (can_push and item.supports("push")))
+                    ),
+                    None,
+                )
+                if descriptors is not None
+                else None
+            )
+            schema = descriptor.input_schema if descriptor is not None else None
+            properties = schema.get("properties") if isinstance(schema, Mapping) else None
+            if isinstance(properties, Mapping):
+                raw_required = schema.get("required") if isinstance(schema, Mapping) else None
+                required_order = (
+                    [name for name in raw_required if isinstance(name, str) and name in properties]
+                    if isinstance(raw_required, list)
+                    else []
+                )
+                required_set = set(required_order)
+                ordered_keys = [
+                    *required_order,
+                    *(
+                        key
+                        for key in properties
+                        if isinstance(key, str) and key not in required_set
+                    ),
+                ]
+                for key in ordered_keys:
+                    if key in present_keys:
+                        continue
+                    if partial and not starts_with_casefold(key, partial):
+                        continue
+                    prop = properties.get(key)
+                    desc = prop.get("description") if isinstance(prop, Mapping) else None
+                    tag = "required" if key in required_set else "optional"
+                    meta = f"{tag}: {desc}" if isinstance(desc, str) and desc.strip() else tag
+                    completions.append(
+                        Completion(
+                            f"{key}=",
+                            start_position=-len(partial),
+                            display=f"{key}=",
+                            display_meta=meta,
+                        )
+                    )
+
+        for flag, description in _EVENTS_SUBSCRIBE_FLAGS:
+            if flag in present_flags:
+                continue
+            if partial and not starts_with_casefold(flag, partial):
+                continue
+            completions.append(
+                Completion(
+                    flag,
+                    start_position=-len(partial),
+                    display=flag,
+                    display_meta=description,
+                )
+            )
+        return completions
+
+    def _events_command_completions(self, text: str, text_lower: str) -> list[Completion] | None:
+        if not text_lower.startswith("/events "):
+            return None
+
+        remainder = text[len("/events ") :]
+        completed, partial, raw_partial, _ = self._split_events_commandline(remainder)
+
+        if not completed:
+            parts = [partial] if partial else []
+            return list(self._complete_subcommands(parts, remainder, _EVENTS_SUBCOMMANDS))
+
+        aggregator = self._current_events_aggregator()
+        if aggregator is None:
+            return []
+
+        subcmd = casefold_text(completed[0])
+        if subcmd == "list":
+            if len(completed) == 1:
+                return self._complete_event_servers(aggregator, partial, raw_partial)
+            return []
+
+        if subcmd == "poll":
+            if len(completed) == 1:
+                return [
+                    Completion(
+                        sub.key,
+                        start_position=-len(raw_partial),
+                        display=sub.key,
+                        display_meta=f"{sub.server_name}/{sub.name}",
+                    )
+                    for sub in aggregator.events.subscriptions()
+                    if sub.status == "active"
+                    and (not partial or starts_with_casefold(sub.key, partial))
+                ]
+            return []
+
+        if subcmd == "unsubscribe":
+            if len(completed) == 1:
+                completions = [
+                    Completion(
+                        sub.key,
+                        start_position=-len(raw_partial),
+                        display=sub.key,
+                        display_meta=f"{sub.server_name}/{sub.name}",
+                    )
+                    for sub in aggregator.events.subscriptions()
+                    if not partial or starts_with_casefold(sub.key, partial)
+                ]
+                if not partial or starts_with_casefold("all", partial):
+                    completions.append(
+                        Completion(
+                            "all",
+                            start_position=-len(raw_partial),
+                            display="all",
+                            display_meta="Remove all event subscriptions",
+                        )
+                    )
+                return completions
+            return []
+
+        if subcmd == "subscribe":
+            if len(completed) == 1:
+                return self._complete_event_servers(aggregator, partial, raw_partial)
+
+            server_name = completed[1]
+            if len(completed) == 2:
+                descriptors = aggregator.events.cached_descriptors(server_name)
+                if descriptors is None:
+                    self._schedule_event_descriptor_fetch(aggregator.events, server_name)
+                    return []
+                can_push = aggregator.events.can_push(server_name)
+                return [
+                    Completion(
+                        descriptor.name,
+                        start_position=-len(raw_partial),
+                        display=descriptor.name,
+                        display_meta=descriptor.description or "event",
+                    )
+                    for descriptor in descriptors
+                    if (descriptor.supports("poll") or (can_push and descriptor.supports("push")))
+                    and (not partial or starts_with_casefold(descriptor.name, partial))
+                ]
+
+            event_name = completed[2]
+            preceding = completed[3:]
+            return self._complete_event_subscribe_args(
+                aggregator,
+                server_name,
+                event_name,
+                preceding,
+                partial,
+            )
+
+        return []
+
     def _slash_command_completions(self, text_lower: str) -> list[Completion] | None:
         if not text_lower.startswith("/"):
             return None
@@ -2239,6 +2538,11 @@ class AgentCompleter(Completer):
         plugin_completions = self._plugin_command_argument_completions(text)
         if plugin_completions is not None:
             yield from plugin_completions
+            return
+
+        events_completions = self._events_command_completions(text, text_lower)
+        if events_completions is not None:
+            yield from events_completions
             return
 
         from fast_agent.ui.prompt.completion_sources import command_completions

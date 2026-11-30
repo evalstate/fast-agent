@@ -1,0 +1,166 @@
+# Dependency Update Exceptions
+
+This file tracks places where `fast-agent` relies on private/internal APIs or
+version-specific workarounds in third-party libraries.
+
+When upgrading any dependency listed below:
+1. Re-check whether the referenced private attributes, imports, or behavioral
+   assumptions still hold (and run `uv run scripts/typecheck.py` plus the listed
+   targeted tests).
+2. Re-check whether upstream has fixed the underlying issue or exposed a public
+   API so the workaround can be simplified or removed.
+3. Update or remove the entry here when the workaround changes.
+
+---
+
+## `prompt-toolkit`
+
+- **Inline toolbar, dynamic menu height, CPR drain, and resize debounce (`src/fast_agent/ui/prompt/input_runtime.py`, `src/fast_agent/ui/prompt/keybindings.py`)**
+  - `_configure_inline_toolbar()` sets `renderer.cpr_support = CPR_Support.NOT_SUPPORTED`,
+    zeros `renderer._min_available_height`, wraps `renderer.render` in DEC Mode 2026
+    synchronized output on `Vt100_Output`, replaces the `class:bottom-toolbar`
+    `ConditionalContainer.filter` to drop `renderer_height_is_known`, and overrides
+    `session._get_default_buffer_control_height` / `current_window.height` to keep
+    one blank line below the prompt (`Dimension(min=2)`) and expand to
+    `reserve_space_for_menu` only when `complete_state.completions` is non-empty.
+  - `_install_resilient_resize_handler()` wraps `session.app._on_resize` with a
+    50 ms debounce, skips redundant resize notifications when
+    `renderer.output.get_size() == renderer._last_size`, drains
+    `renderer._waiting_for_cpr_futures`, zeros `renderer._min_available_height`,
+    and wraps `erase()` + redraw in a single DEC Mode 2026 synchronized frame.
+  - `reset_renderer_cpr_state()` drains `renderer._waiting_for_cpr_futures` and
+    optionally resets `renderer.cpr_support`; `_clear_terminal_screen()` resets
+    scroll region/SGR and scrolls the visible viewport into scrollback on
+    `Vt100_Output` before clearing.
+  - Check on upgrade: verify `Renderer._waiting_for_cpr_futures`,
+    `Renderer.cpr_support`, `Renderer._min_available_height`,
+    `Renderer._last_screen`, `Renderer._last_size`, `Renderer.render`,
+    `Application._on_resize`,
+    `PromptSession._get_default_buffer_control_height`, and the
+    `class:bottom-toolbar` `ConditionalContainer` layout structure.
+  - Tests: `tests/unit/fast_agent/ui/test_prompt_input_runtime.py`,
+    `tests/unit/fast_agent/ui/test_prompt_keybindings.py`.
+
+- **Typeahead replay (`src/fast_agent/ui/prompt/turn_input.py`)**
+  - Uses `prompt_toolkit.input.typeahead.get_typeahead`, `store_typeahead`, and
+    `prompt_toolkit.application.current.get_app_session` to capture and replay
+    buffered input into the next prompt.
+  - Check on upgrade: verify `typeahead` module helpers remain intact.
+  - Tests: `tests/unit/fast_agent/ui/test_prompt_turn_outcomes.py`.
+
+---
+
+## `rich`
+
+- **Live transcript writes (`src/fast_agent/ui/progress/display.py`)**
+  - `print_transcript()` holds `Live._lock` across `Console.print()`. The Live
+    render hook otherwise releases its lock after capturing the cursor reset,
+    before render/write, so a concurrent refresh can change the active frame height.
+  - Check on upgrade: verify the lock is still reentrant and shared by refresh,
+    or migrate to a public atomic print operation.
+  - Tests: `tests/unit/fast_agent/ui/test_rich_progress.py` and
+    `tests/unit/fast_agent/ui/test_ptc_tool_display.py`.
+
+---
+
+## `textual-image`
+
+- **Private `_terminal` probe & cell-size helpers (`src/fast_agent/ui/terminal_images/probe.py`, `renderer.py`, `sixel.py`, `halfcell.py`, `src/fast_agent/cli/checks/terminal.py`)**
+  - Imports private module `textual_image._terminal` (`probe_terminal`,
+    `get_cell_size`, `CellSize`, `TerminalError`) and temporarily scopes a
+    compatibility wrapper around its batched terminal probe in `probe.py`.
+  - Why: `textual-image 0.14.2` treats primary DA as an end marker during its
+    batched probe and does not absorb duplicate Kitty graphics replies (which
+    multiplexers such as `herdr-core` can emit), causing false negatives or
+    leaked escape replies.
+  - Check on upgrade: verify `_terminal` symbols/signatures and whether
+    upstream fixed out-of-order DA / duplicate Kitty graphics reply handling.
+  - Tests: `tests/unit/fast_agent/ui/` terminal-image tests (`pytest -k terminal_image`).
+
+---
+
+## `openai`
+
+- **Private strict-schema helper (`src/fast_agent/llm/provider/openai/schema_sanitizer.py`)**
+  - Imports `openai.lib._pydantic._ensure_strict_json_schema` (private, mutates
+    in place; wrapped in `sanitize_response_format_schema` with `deepcopy`).
+  - Check on upgrade: verify location/signature or migrate if OpenAI exposes a
+    public strict-schema normalizer.
+- **Private `_custom_headers` & `_enforce_credentials` (`src/fast_agent/llm/provider/openai/llm_openai.py`, `src/fast_agent/llm/provider/copilot/openai_client.py`)**
+  - Mutates `client._custom_headers` after `AsyncOpenAI(...)` construction to
+    isolate/strip ambient `OPENAI_CUSTOM_HEADERS` and `Authorization` headers;
+    Copilot gateway client also passes `_enforce_credentials=False`.
+  - `src/fast_agent/llm/provider/openai/client.py` overrides `_validate_headers` for explicit no-auth clients.
+  - Check on upgrade: verify `AsyncOpenAI` still stores merged custom headers on
+    `_custom_headers` and accepts `_enforce_credentials`, or switch to a public
+    opt-out if added.
+- **Optional reasoning-delta event imports (`src/fast_agent/llm/provider/openai/openresponses_streaming.py`)**
+  - Uses a defensive `try/except` around newer SDK reasoning delta event classes.
+  - Check on upgrade: simplify once minimum supported `openai` version includes
+    those event types.
+
+---
+
+## `anthropic` (and `DefaultAsyncHttpxClient` / `httpx`)
+
+- **Proxy mounts & custom header isolation (`src/fast_agent/llm/provider/copilot/messages.py`)**
+  - Calls `http_client._mounts.clear()` on `DefaultAsyncHttpxClient(trust_env=False)`
+    and replaces `client._custom_headers = headers` on `AsyncAnthropic(...)`.
+  - Why: the pinned Anthropic SDK still installs environment proxy mounts even
+    when `trust_env=False`, and merges `ANTHROPIC_CUSTOM_HEADERS` during
+    construction.
+  - Check on upgrade: verify whether `DefaultAsyncHttpxClient(trust_env=False)`
+    no longer installs proxy mounts and whether `AsyncAnthropic._custom_headers`
+    behavior changed.
+
+---
+
+## `mcp`
+
+- **Wire-order Events push stream routing and caller-minted `request_id` (`src/fast_agent/mcp/client_connection.py`, `src/fast_agent/mcp/events_stream.py`)**
+  - `_FastAgentMcpClient._build_session()` chains `ClientSession._intercept_notification`
+    to route `notifications/events/*` synchronously on the dispatcher receive loop
+    in wire order.
+  - `MCPClientConnection._send_stream_request()` uses `ClientSession._stamp()` and
+    `ClientSession._dispatcher.send_raw_request(..., opts)` with
+    `CallOptions(request_id=...)` (omitting `timeout` so idle push streams are not
+    killed by the session read timeout) while preserving `Mcp-Name` header encoding
+    and `StreamEventsResult` validation.
+  - Why: in `mcp==2.3.0`, typed `ClientSession.send_request()` does not expose
+    `CallOptions.request_id` (needed to correlate `notifications/events/*` frames
+    before send), and `ClientExtension.notifications()` dispatches each notification
+    method through a separate 256-item FIFO queue (which can reorder `event`,
+    `heartbeat`, `active`, and `terminated` frames relative to each other and the
+    stream response).
+  - Check on upgrade: verify `Client._build_session`,
+    `ClientSession._intercept_notification`, `ClientSession._stamp`,
+    `ClientSession._dispatcher.send_raw_request`, and `CallOptions["request_id"]`,
+    or migrate to public SDK Events / caller-id APIs when added.
+  - Tests: `tests/unit/fast_agent/mcp/test_events_stream.py`,
+    `tests/unit/fast_agent/mcp/test_events_subscriptions.py`,
+    `tests/integration/mcp_2026/test_modern_events.py`.
+
+---
+
+## `agent-client-protocol` (`acp`)
+
+- **`field_meta` attribute for wire `_meta` (`src/fast_agent/acp/tool_progress.py`)**
+  - Relies on the ACP Python SDK's `field_meta` attribute name when setting or
+    reading `_meta` on update payloads.
+  - Check on upgrade: verify `field_meta` naming/aliasing on ACP schema models.
+
+---
+
+## `pydantic-monty`
+
+- **`sorted()` shim for `pathlib.Path` ordering (`src/fast_agent/ptc/runtime.py`)**
+  - `_PRELUDE` wraps builtin `sorted()` so `sorted(paths)` (e.g.
+    `sorted(p.iterdir())`, `sorted(p.glob(...))`, `sorted(p.rglob(...))`) falls
+    back to `key=lambda p: p.parts` when `key is None` and all elements are
+    `pathlib.Path` instances.
+  - Why: `pydantic-monty 1.7.0` does not implement rich ordering comparisons
+    (`<`, `<=`, `>`, `>=`) on `PosixPath`.
+  - Check on upgrade: test `pathlib.Path("a") < pathlib.Path("b")` inside Monty;
+    remove the `_PRELUDE` `sorted` wrapper once upstream supports `PosixPath`
+    ordering.
+  - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.

@@ -49,6 +49,7 @@ from fast_agent.commands.protocols import HistoryEditableAgent
 from fast_agent.config import get_settings
 from fast_agent.core.exceptions import PromptExitError
 from fast_agent.core.queued_input import queued_input_source
+from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.integrations.herdr_lifecycle import herdr_blocked
 from fast_agent.interfaces import AgentProtocol, TurnCancellationStateCapable
 from fast_agent.tools.execution_environment import ShellExecutionResult
@@ -58,6 +59,7 @@ from fast_agent.ui import enhanced_prompt
 from fast_agent.ui.command_payloads import (
     CommandPayload,
     EOFCommand,
+    EventWakeCommand,
     InterruptCommand,
     ShellCommand,
     is_command_payload,
@@ -138,6 +140,17 @@ class PendingCommandExecution:
 class _ShellRuntimeProvider(Protocol):
     @property
     def shell_runtime(self) -> object | None: ...
+
+
+@runtime_checkable
+class _EventWakeAgent(Protocol):
+    def take_event_prompt_messages(self) -> list[PromptMessageExtended]: ...
+
+    async def wait_for_event_wake(self) -> None: ...
+
+    def record_event_wake_turn(self) -> None: ...
+
+    def reset_event_wake_budget(self) -> None: ...
 
 
 @runtime_checkable
@@ -230,6 +243,15 @@ def _hash_send_status_text(prefix: str, target_agent: str, suffix: str, *, style
 
 def _warning_text(message: str) -> Text:
     return Text(message, style="yellow")
+
+
+def _turn_end_line_text(line: str) -> Text:
+    """Quiet hc state; the background-process line warns that nothing will resume us."""
+    if line.startswith("⧗"):
+        return Text.assemble(("⧗", "cyan"), (line.removeprefix("⧗"), "dim"))
+    if line.startswith("hc "):
+        return Text(line, style="dim")
+    return _warning_text(line)
 
 
 def _clear_current_task_cancellation_requests() -> int:
@@ -803,6 +825,7 @@ class InteractivePrompt:
         session_manager: "SessionManager | None",
     ) -> PromptInputPhase:
         no_home_mode = prompt_provider.no_home_mode
+        wake_agent = self._event_wake_agent(prompt_provider, agent_state.current_agent)
         try:
             user_input = await get_enhanced_input(
                 agent_name=agent_state.current_agent,
@@ -816,6 +839,7 @@ class InteractivePrompt:
                 no_home_mode=no_home_mode,
                 pre_populate_buffer=buffer_prefill,
                 session_manager=session_manager,
+                wait_for_wake=wake_agent.wait_for_event_wake if wake_agent else None,
             )
         except KeyboardInterrupt:
             self._handle_ctrl_c_interrupt(
@@ -832,6 +856,8 @@ class InteractivePrompt:
         next_buffer_prefill = ""
         if isinstance(user_input, str):
             user_input = parse_special_input(user_input)
+        elif isinstance(user_input, EventWakeCommand):
+            next_buffer_prefill = user_input.buffer_text
 
         if not isinstance(user_input, InterruptCommand):
             self._clear_ctrl_c_interrupt(runtime_state=runtime_state)
@@ -1250,20 +1276,90 @@ class InteractivePrompt:
         prompt_provider: "AgentApp",
         agent_name: str,
         runtime_state: PromptLoopRuntimeState,
+        available_agents: list[str] | None = None,
+        session_manager: "SessionManager | None" = None,
     ) -> PromptLoopResult | None:
         emit_prompt_mark("C")
         write_interactive_trace("prompt.send.start", agent=agent_name)
         self._clear_progress_for_agent(agent_name)
         progress_display.resume()
         exit_code = 1
+        concurrent_tasks: set[asyncio.Task[None]] = set()
         try:
-            with hold_turn_input() as input_reader:
+            from fast_agent.ui.prompt.input import (
+                agent_histories,
+                build_lazy_agent_completer,
+                resolve_shell_working_dir,
+            )
+            from fast_agent.ui.prompt.input_runtime import format_prompt_prefix
+            from fast_agent.ui.prompt.turn_input_commands import (
+                execute_concurrent_command,
+                parse_concurrent_command,
+            )
+
+            turn_agents = list(available_agents) if available_agents is not None else [agent_name]
+            prompt_prefix = format_prompt_prefix(
+                agent_name, default_agent_name=progress_display.default_agent_name
+            )
+            dock_completer = build_lazy_agent_completer(
+                agents=turn_agents,
+                agent_types=self.agent_types,
+                is_human_input=False,
+                current_agent=agent_name,
+                agent_provider=prompt_provider,
+                no_home_mode=bool(getattr(prompt_provider, "noenv_mode", False)),
+                session_manager=session_manager,
+            )
+
+            def on_turn_submit(text: str) -> bool:
+                parsed = parse_concurrent_command(text)
+                if parsed is None:
+                    return False
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return False
+                agent_histories[agent_name].append_string(text)
+                shell_cwd = resolve_shell_working_dir(
+                    agent_name=agent_name,
+                    agent_provider=prompt_provider,
+                )
+
+                async def _run_command() -> None:
+                    try:
+                        await execute_concurrent_command(
+                            parsed,
+                            raw_text=text,
+                            prompt_prefix=prompt_prefix,
+                            interactive_prompt=self,
+                            prompt_provider=prompt_provider,
+                            agent_name=agent_name,
+                            available_agents=turn_agents,
+                            session_manager=session_manager,
+                            shell_working_dir=shell_cwd,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        from rich.markup import escape as escape_markup
+
+                        rich_print(f"[red]Command error: {escape_markup(str(exc))}[/red]")
+
+                task = loop.create_task(_run_command())
+                concurrent_tasks.add(task)
+                task.add_done_callback(concurrent_tasks.discard)
+                return True
+
+            with hold_turn_input(
+                prompt_prefix=prompt_prefix,
+                completer=dock_completer,
+                on_submit=on_turn_submit,
+            ) as input_reader:
                 # Keep terminal parsing here; the runtime only sees submitted text.
                 # Scope to the addressed instance, not any delegated tool agents.
                 def take_messages() -> list[str]:
                     if input_reader is None:
                         return []
-                    from fast_agent.ui.prompt.input import agent_histories
 
                     messages = input_reader.take_messages()
                     for message in messages:
@@ -1304,6 +1400,12 @@ class InteractivePrompt:
             self._handle_inflight_cancel(runtime_state=runtime_state)
             return None
         finally:
+            if concurrent_tasks:
+                for task in list(concurrent_tasks):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*list(concurrent_tasks), return_exceptions=True)
+                concurrent_tasks.clear()
             write_interactive_trace("prompt.send.finally_pause", agent=agent_name)
             progress_display.pause(cancel_deferred_on_noop=True)
             emit_prompt_mark(f"D;{exit_code}")
@@ -1327,7 +1429,7 @@ class InteractivePrompt:
         for line in await refresh_session_attachments(
             agent_name=agent_name, agent_provider=prompt_provider
         ):
-            rich_print(Text(line, style="dim"))
+            rich_print(_turn_end_line_text(line))
 
         return result
 
@@ -1345,6 +1447,46 @@ class InteractivePrompt:
             if pending_result.buffer_prefill is not None
             else buffer_prefill,
             True,
+        )
+
+    @staticmethod
+    def _event_wake_agent(prompt_provider: "AgentApp", agent_name: str) -> _EventWakeAgent | None:
+        try:
+            agent = prompt_provider._agent(agent_name)
+        except Exception:
+            return None
+        return agent if isinstance(agent, _EventWakeAgent) else None
+
+    async def _send_event_wake_turn(
+        self,
+        *,
+        send_func: SendFunc,
+        prompt_provider: "AgentApp",
+        agent_name: str,
+        runtime_state: PromptLoopRuntimeState,
+    ) -> PromptLoopResult | None:
+        """Start a turn whose input is the MCP events that ended the prompt."""
+        wake_agent = self._event_wake_agent(prompt_provider, agent_name)
+        if wake_agent is None:
+            return None
+        messages = wake_agent.take_event_prompt_messages()
+        if not messages:
+            return None
+        wake_agent.record_event_wake_turn()
+        prompt_payload = (
+            messages[0]
+            if len(messages) == 1
+            else PromptMessageExtended(
+                role="user",
+                content=[block for message in messages for block in message.content],
+            )
+        )
+        return await self._send_regular_message(
+            send_func=send_func,
+            prompt_payload=prompt_payload,
+            prompt_provider=prompt_provider,
+            agent_name=agent_name,
+            runtime_state=runtime_state,
         )
 
     async def prompt_loop(
@@ -1443,6 +1585,17 @@ class InteractivePrompt:
             buffer_prefill = input_phase.buffer_prefill
             user_input = input_phase.user_input
 
+            if isinstance(user_input, EventWakeCommand):
+                wake_result = await self._send_event_wake_turn(
+                    send_func=send_func,
+                    prompt_provider=prompt_provider,
+                    agent_name=agent_state.current_agent,
+                    runtime_state=runtime_state,
+                )
+                if wake_result is not None:
+                    result = wake_result
+                continue
+
             command_phase = await self._process_turn_command_phase(
                 prompt_provider=prompt_provider,
                 agent_state=agent_state,
@@ -1489,12 +1642,17 @@ class InteractivePrompt:
             if prompt_payload is None:
                 buffer_prefill = user_input
                 continue
+            wake_agent = self._event_wake_agent(prompt_provider, agent_state.current_agent)
+            if wake_agent is not None and not is_hc_message(user_input):
+                wake_agent.reset_event_wake_budget()
             send_result = await self._send_regular_message(
                 send_func=send_func,
                 prompt_payload=prompt_payload,
                 prompt_provider=prompt_provider,
                 agent_name=agent_state.current_agent,
                 runtime_state=runtime_state,
+                available_agents=agent_state.available_agents,
+                session_manager=session_manager,
             )
             if send_result is not None:
                 result = send_result

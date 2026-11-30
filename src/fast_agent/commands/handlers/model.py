@@ -91,7 +91,7 @@ model_supports_service_tier = _model_capabilities.model_supports_service_tier
 model_supports_task_budget = _model_capabilities.model_supports_task_budget
 model_supports_text_verbosity = _model_capabilities.model_supports_text_verbosity
 
-ServiceTierCommandValue = Literal["status", "toggle", "on", "off", "flex"]
+ServiceTierCommandValue = Literal["status", "toggle", "on", "off", "flex", "ultrafast"]
 ModelActionHandler = Callable[..., Awaitable[CommandOutcome]]
 _DIRECT_SERVICE_TIER_COMMAND_VALUES: tuple[ServiceTierValue, ...] = tuple(
     tier for tier in SERVICE_TIER_VALUES if tier != "fast"
@@ -176,8 +176,8 @@ def _resolve_service_tier_command_selection(
         selection = _FIXED_SERVICE_TIER_SELECTIONS[command_value]
         if selection is None or selection in available_tiers:
             return selection
-    if command_value == "flex" and command_value in available_tiers:
-        return "flex"
+    if command_value in _DIRECT_SERVICE_TIER_COMMAND_VALUES and command_value in available_tiers:
+        return cast("ServiceTierValue", command_value)
     raise ValueError
 
 

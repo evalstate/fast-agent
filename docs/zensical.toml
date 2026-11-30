@@ -39,6 +39,7 @@ nav = [
     { "Core Concepts" = "guides/core-concepts.md" },
     { "Migrating to 0.10" = "guides/migrating-to-0-10.md" },
     "guides/subagents.md",
+    { "Herdr" = "guides/herdr.md" },
     "guides/tui.md",
     "guides/codex.md",
     "guides/hf-dev.md",
@@ -131,6 +132,7 @@ nav = [
     ] },
     { "Features" = [
       { "Skills over MCP" = "mcp/skills-over-mcp.md" },
+      { "MCP Events" = "mcp/events.md" },
       { "Elicitations" = "mcp/elicitations.md" },
       "mcp/resources.md",
     ] },

@@ -19,7 +19,6 @@ from fast_agent.commands.command_catalog import (
 from fast_agent.commands.command_discovery import render_direct_command_help
 from fast_agent.commands.handlers import skills as skills_handlers
 from fast_agent.commands.renderers.skills_markdown import (
-    render_marketplace_skills,
     render_skill_list,
     render_skills_by_directory,
     render_skills_remove_list,
@@ -28,19 +27,12 @@ from fast_agent.config import get_settings
 from fast_agent.core.instruction_refresh import rebuild_agent_instruction
 from fast_agent.skills import SKILLS_DEFAULT
 from fast_agent.skills.command_support import (
-    filter_marketplace_skills,
-    marketplace_repository_hint,
     parse_skills_slash_options,
     skills_usage_lines,
 )
-from fast_agent.skills.configuration import format_marketplace_display_url, get_marketplace_url
-from fast_agent.skills.operations import (
-    fetch_marketplace_skills,
-    reload_skill_manifests,
-)
+from fast_agent.skills.operations import reload_skill_manifests
 from fast_agent.skills.registry import SkillRegistry
 from fast_agent.skills.scope import (
-    order_skill_directories_for_display,
     resolve_skill_directories,
     resolve_skills_management_scope,
 )
@@ -49,17 +41,10 @@ from fast_agent.utils.action_normalization import (
     is_help_flag,
     split_action_arguments,
 )
-from fast_agent.utils.collections import unique_preserve_order
 from fast_agent.utils.markdown import markdown_code_span
-from fast_agent.utils.path_display import format_relative_path
 from fast_agent.utils.text import strip_to_none
 
 SkillsActionHandler = Callable[["SlashCommandHandler", str], Awaitable[str]]
-
-
-def _skills_usage_text() -> str:
-    return "\n".join(skills_usage_lines())
-
 
 if TYPE_CHECKING:
     from fast_agent.acp.command_io import ACPCommandIO
@@ -67,57 +52,8 @@ if TYPE_CHECKING:
     from fast_agent.interfaces import AgentProtocol
 
 
-async def handle_skills_available(
-    _handler: "SlashCommandHandler",
-    *,
-    query: str | None = None,
-    registry: str | None = None,
-) -> str:
-    normalized_query = strip_to_none(query)
-    heading = "skills available" if normalized_query is None else "skills search"
-    marketplace_url = registry or get_marketplace_url(get_settings())
-    display_url = format_marketplace_display_url(marketplace_url)
-    try:
-        marketplace = await fetch_marketplace_skills(marketplace_url)
-    except Exception as exc:
-        return (
-            f"# {heading}\n\n"
-            f"Failed to load skills: {exc}\n\n"
-            f"Repository: {markdown_code_span(display_url)}"
-        )
-
-    if not marketplace:
-        return f"# {heading}\n\nNo skills found in the registry."
-
-    selected_marketplace = list(marketplace)
-    if normalized_query is not None:
-        selected_marketplace = filter_marketplace_skills(marketplace, normalized_query)
-        if not selected_marketplace:
-            return (
-                "# skills search\n\n"
-                f"No skills matched query {markdown_code_span(normalized_query)}.\n\n"
-                "Try `/skills available` to browse all skills."
-            )
-
-    repository = display_url
-    repo_hint = marketplace_repository_hint(marketplace)
-    if repo_hint:
-        repository = repo_hint
-
-    rendered = render_marketplace_skills(
-        selected_marketplace,
-        heading=heading,
-        repository=repository,
-    )
-    if normalized_query is not None:
-        rendered = "\n".join(
-            [
-                rendered,
-                "",
-                "Install filtered results with `/skills add <name>`. ",
-            ]
-        )
-    return rendered
+def _skills_usage_text() -> str:
+    return "\n".join(skills_usage_lines())
 
 
 async def handle_skills(handler: "SlashCommandHandler", arguments: str | None = None) -> str:
@@ -142,6 +78,25 @@ def _parse_skills_action(arguments: str | None) -> tuple[str, str]:
     return "unknown", requested_action
 
 
+async def _delegate_skills_command(
+    handler: "SlashCommandHandler",
+    *,
+    action: str,
+    argument: str,
+    interactive: bool = False,
+) -> str:
+    ctx = handler._build_command_context()
+    io = cast("ACPCommandIO", ctx.io)
+    outcome = await skills_handlers.handle_skills_command(
+        ctx,
+        agent_name=handler.current_agent_name,
+        action=action,
+        argument=argument or None,
+        interactive=interactive,
+    )
+    return handler._format_outcome_as_markdown(outcome, f"skills {action}", io=io)
+
+
 async def _handle_skills_help_action(_handler: "SlashCommandHandler", _remainder: str) -> str:
     return _skills_usage_text()
 
@@ -156,29 +111,15 @@ async def _handle_skills_list_action(handler: "SlashCommandHandler", remainder: 
 
 
 async def _handle_skills_available_action(handler: "SlashCommandHandler", remainder: str) -> str:
-    return await _handle_skills_catalog_action(handler, action="available", argument=remainder)
+    return await _delegate_skills_command(
+        handler, action="available", argument=remainder, interactive=True
+    )
 
 
 async def _handle_skills_search_action(handler: "SlashCommandHandler", remainder: str) -> str:
-    return await _handle_skills_catalog_action(handler, action="search", argument=remainder)
-
-
-async def _handle_skills_catalog_action(
-    handler: "SlashCommandHandler",
-    *,
-    action: str,
-    argument: str,
-) -> str:
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await skills_handlers.handle_skills_command(
-        ctx,
-        agent_name=handler.current_agent_name,
-        action=action,
-        argument=argument,
-        interactive=True,
+    return await _delegate_skills_command(
+        handler, action="search", argument=remainder, interactive=True
     )
-    return handler._format_outcome_as_markdown(outcome, f"skills {action}", io=io)
 
 
 async def _handle_unknown_skills_action(_handler: "SlashCommandHandler", remainder: str) -> str:
@@ -186,14 +127,7 @@ async def _handle_unknown_skills_action(_handler: "SlashCommandHandler", remaind
 
 
 async def handle_skills_registry(handler: "SlashCommandHandler", argument: str) -> str:
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await skills_handlers.handle_set_skills_registry(
-        ctx,
-        agent_name=handler.current_agent_name,
-        argument=argument,
-    )
-    return handler._format_outcome_as_markdown(outcome, "skills registry", io=io)
+    return await _delegate_skills_command(handler, action="registry", argument=argument)
 
 
 def handle_skills_list(
@@ -201,20 +135,10 @@ def handle_skills_list(
     *,
     skills_dir: str | None = None,
 ) -> str:
-    settings = get_settings()
-    management_scope = resolve_skills_management_scope(
-        settings,
+    all_manifests = skills_handlers.load_local_skills_by_directory(
+        get_settings(),
         managed_directory_override=skills_dir,
     )
-    discovered_directories = order_skill_directories_for_display(
-        management_scope.discovered_directories,
-        settings=settings,
-        managed_directory_override=skills_dir,
-    )
-    all_manifests = {
-        directory: SkillRegistry.load_directory(directory) if directory.exists() else []
-        for directory in discovered_directories
-    }
     response = render_skills_by_directory(all_manifests, heading="skills", cwd=Path.cwd())
     override_section = skills_override_section(handler)
     if override_section:
@@ -230,12 +154,7 @@ def skills_override_section(handler: "SlashCommandHandler") -> str | None:
     if config.skills is SKILLS_DEFAULT:
         return None
     manifests = list(config.skill_manifests)
-    sources: list[str] = []
-    for manifest in manifests:
-        path = manifest.path
-        source_path = path.parent if Path(path).is_file() else Path(path)
-        sources.append(format_relative_path(source_path))
-    sources = unique_preserve_order(sources)
+    sources = skills_handlers.get_agent_skill_override_sources(manifests)
     lines = [
         "## Active agent skills (override)",
         "",
@@ -314,24 +233,15 @@ async def handle_skills_add(handler: "SlashCommandHandler", argument: str) -> st
         )
         return f"# skills add\n\nFailed to install skill: {exc}"
 
-    if any(message.channel == "error" for message in outcome.messages):
-        await send_skills_update(
-            handler,
-            agent,
-            tool_call_id,
-            title="Install failed",
-            status="completed",
-            message="Failed to install skill",
-        )
-    else:
-        await send_skills_update(
-            handler,
-            agent,
-            tool_call_id,
-            title="Install complete",
-            status="completed",
-            message="Installed skill",
-        )
+    failed = any(message.channel == "error" for message in outcome.messages)
+    await send_skills_update(
+        handler,
+        agent,
+        tool_call_id,
+        title="Install failed" if failed else "Install complete",
+        status="completed",
+        message="Failed to install skill" if failed else "Installed skill",
+    )
 
     return handler._format_outcome_as_markdown(outcome, "skills add", io=io)
 

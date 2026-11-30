@@ -39,6 +39,54 @@ of the stdin interpreter. This includes direct interpreters such as
 TypeScript executed with `pnpm exec tsx -` (including `pnpm -C <dir> exec`).
 Highlighting is applied while the heredoc is still streaming.
 
+## Compact tool activity
+
+In the compact transcript, sandbox `search_tools()` shows the query first,
+with results indented below. Each shown source gets a row with its match
+count and top tool. Recognized JSON tool results can show a short preview,
+such as a returned item count and up to two names. Other results keep the
+ordinary summary. These previews only affect
+scrollback, not the tool data the model receives.
+
+Individual generic programmatic calls show the tool, timing and known result
+count on the header. Arguments use an amber `in:` row, result previews a cyan
+`out:` row, and error details a red `err:` row. Compact PTC activity uses at most
+96 columns; width clips a row without moving details into another row.
+Successful serial reads of the same resolved tool in one cell can use a short
+`in: Δ` row for changed arguments. The comparison is with the previous
+successful, non-overlapping call to that tool, even if other tools ran between
+them. Opaque strings show their length, for example `cursor=<10 chars>`,
+without revealing the value. `Δ cursor=<10 chars> (changed)` means the input
+differs, even if its length stayed the same. It does not say where the cursor
+came from, whether it advanced, or whether more results are available. Failed and cancelled calls keep their own
+argument summary. An overlapping burst can show identical arguments once if
+the tool declares itself read-only. A call that hasn't
+finished after about 600 ms gets a `running…` line first; a slow batch shows
+how many calls are still running. The completion is printed separately rather
+than rewriting scrollback. In the live progress panel, concurrent MCP calls
+from the same sandbox cell share one row.
+
+In compact PTC output, the built-in `events()` tool leads with the outcome
+(for example, `Subscribed to playground/system.pulse`) instead of separate
+`in:` and `out:` rows. Discovery and status show up to three entries in a tree,
+followed by a count of any remaining entries. If a call is slow, the initial
+activity line and its completion share the same call ID. Full detail and sandbox
+return values are unchanged.
+
+In compact PTC output, overlapping foreground shell calls that exit with
+code 0 and run for under about 600 ms share one summary line, such as
+`7× bash · exited 0`. Time waiting to launch does not count toward that limit.
+At 600 ms, a group with pending calls shows how many are still running out
+of the total so far. If exactly one call is pending, its ID links the running
+line to its individual result. Non-zero exits keep their individual inverse exit-code
+badges, and slow calls and process handles still appear individually.
+This does not change direct shell calls or the results passed to the sandbox.
+Set `logger.tool_display.aggregate_parallel: false` to keep individual rows.
+
+Set `logger.tool_display.arguments` or `logger.tool_display.results` to `all`
+to opt into detailed arguments or results, or use `logger.tool_display.layout:
+full` for the full tool cards.
+
 ## Terminal program status (OSC 7501)
 
 Interactive fast-agent sessions emit the
@@ -79,6 +127,25 @@ The new Herdr app recognizes agents from their status reports. Displaying the
 usage summary in its agents panel requires a custom mod reading the terminal's
 `report.msg`; the old Herdr TUI's `$context`/`$cost` row configuration does not
 carry over.
+
+## Terminal program resume (OSC 7577)
+
+When a supporting terminal (such as Rex or Herdr) supplies `OSC7577_TOKEN` in
+the environment, interactive fast-agent sessions emit the
+[Program Resume Protocol (OSC 7577)](https://www.superlogical.com/rex/docs/build/program-resume)
+so the terminal can automatically restore the session with
+`fast-agent go --resume <session-id>` after a terminal restart or machine
+reboot.
+
+- `OSC7577_TOKEN` is removed from the process environment at startup so shell
+  tools, MCP servers, and child processes cannot inherit or spoof it.
+- The resume command is published once the active session has persisted
+  history, updated when switching or forking sessions, re-emitted on `SIGCONT`
+  after `Ctrl+Z`, and cleared on intentional exit (`STOP`, `EXIT`, `Ctrl+D`, or
+  double `Ctrl+C`). Exiting due to terminal close, `SIGHUP`, or `SIGTERM`
+  leaves the record intact so the terminal can restore it.
+- To disable OSC 7577 reporting while still stripping `OSC7577_TOKEN` from
+  child environments, set `FAST_AGENT_DISABLE_PROGRAM_RESUME=1`.
 
 ## Terminal images
 
@@ -352,9 +419,11 @@ This lets the agent read a worker report after `hc wait` returns, without first
 finishing its answer. Consumed messages remain part of the current conversation
 turn and are not replayed into the next prompt.
 
-Commands (`/`, `!`, `@`, `#`), resource/attachment mentions and pasted image paths
-stay on the normal prompt path after the turn ends. Later messages cannot overtake
-these deferred inputs. Text without the active submit key remains a draft. Messages
+Shell commands (`!`, `!!`, `!!!`) wait until the turn ends and then run through the
+normal shell path. The dock marks their previews in red. Read-only slash commands
+such as `/usage` can run during the turn. Other deferred commands, resource or
+attachment mentions, and pasted image paths stay on the normal prompt path.
+Later messages cannot overtake deferred input. Text without the active submit key remains a draft. Messages
 arriving after the last continuation boundary become the next turn; `hc wait` returning
 `reason: message` does not guarantee that all message bytes have arrived yet.
 
@@ -366,10 +435,13 @@ draft stays in the input line. hc messages are never held back as commands.
 multiline mode enabled, its message remains a draft. Multiline message content
 still works in normal mode through paste or Ctrl+J newlines followed by Enter.
 
-While input is held, only the count (`⧗ 1 queued`) appears in the live streaming
-header or progress display and the OSC 7501 status message. Submitted input
-remaining at turn completion keeps the status working through the prompt handoff;
-an unfinished draft does not. Consumed messages appear before the next model response.
+While a turn is running, an inline input dock stays visible at the bottom of the
+live streaming or progress display showing your active draft and queued message
+previews (while the OSC 7501 status message continues reporting the queued count).
+Standard editing keys work inside the dock, and pressing ++up++ on an empty draft
+pulls the last queued message back into the editor. Submitted input remaining at
+turn completion keeps the status working through the prompt handoff; an unfinished
+draft does not. Consumed messages appear before the next model response.
 
 Press ++escape++ (or Ctrl+C) to cancel the current turn; `hc interrupt` sends
 Escape. Messages already queued are still sent after the cancellation. Forms such as
@@ -396,6 +468,8 @@ FAST_AGENT_TEST_HC=1 uv run pytest tests/integration/ui/test_hc_queued_input.py 
 ```
 
 ### Starting fast-agent with `hc`
+
+See [Working with Herdr](herdr.md) for templates, the wake loop, cross-machine workflows, and built-in integrations.
 
 fast-agent does not take its first message as a positional argument
 (`hc run --bg fast-agent "task"` fails with an explanation). Either start it and
@@ -535,8 +609,8 @@ Unsupported controls are omitted.
 
 Use `/help` for the command list and `/` with completion to find a command.
 
-- [`/warm [minutes|off|status]`](cache_warming.md): keep the prompt cache warm
-  while idle, stop the explicit window, or inspect recent keep-warm requests.
+- [`/warm [minutes|off|status|ping]`](cache_warming.md): keep the prompt cache warm
+  while idle, send an immediate keep-warm ping, stop the explicit window, or inspect recent keep-warm requests.
 
 ## Prompt Shortcuts
 

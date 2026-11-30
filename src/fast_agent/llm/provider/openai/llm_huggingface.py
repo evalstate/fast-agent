@@ -1,8 +1,9 @@
 import json
+import math
 import os
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
 from openai import APIStatusError, AsyncOpenAI, BadRequestError
@@ -21,7 +22,7 @@ from fast_agent.llm.provider.openai.llm_openai import (
     _OpenAICompletionResponse,
 )
 from fast_agent.llm.provider.openai.llm_openai_compatible import OpenAICompatibleLLM
-from fast_agent.llm.provider.openai.request_images import (
+from fast_agent.llm.provider.request_images import (
     ChatRequestImageFitter,
     ImageBudget,
     ImageFitReport,
@@ -31,6 +32,9 @@ from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import EFFORT_LEVELS, ReasoningEffortSetting
 from fast_agent.llm.router_profiles import RouterRoute
 from fast_agent.types import RequestParams
+
+if TYPE_CHECKING:
+    from openai.types.completion_usage import CompletionUsage
 
 HUGGINGFACE_BASE_URL = "https://router.huggingface.co/v1"
 
@@ -298,6 +302,14 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
             return model_name, None
         base_model, upstream_provider = self._split_provider_suffix(wire_model)
         return base_model or model_name, upstream_provider
+
+    def _reported_chat_cost_usd(self, usage: "CompletionUsage") -> float | None:
+        if not self._uses_huggingface_router():
+            return None
+        cost = (usage.model_extra or {}).get("cost")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and 0 <= cost < math.inf:
+            return cost
+        return None
 
     @staticmethod
     def _omit_empty_tools(arguments: dict[str, Any]) -> None:

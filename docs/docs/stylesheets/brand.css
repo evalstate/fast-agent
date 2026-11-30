@@ -141,7 +141,8 @@ a:focus-visible, button:focus-visible { outline: 3px solid var(--teal); outline-
 
 /* ── Code ─────────────────────────────────────────────────────────────── */
 .md-typeset :is(code, pre, kbd) { font-family: var(--font-code); }
-.md-typeset code { font-size: .9em; padding: 1px 4px; color: var(--fa-ink); background: var(--fa-inset); border: 2px solid var(--fa-keyline); border-radius: 6px; }
+.md-typeset code { font-size: .875em; padding: 1px 5px; color: var(--fa-ink); background: var(--fa-inset); border: 1px solid color-mix(in srgb, var(--fa-keyline) 22%, transparent); border-radius: 5px; }
+.md-typeset :is(h1, h2, h3, h4, h5, h6) code { padding: 0; background: transparent; border: 0; font-size: .92em; }
 .md-typeset pre { margin: 20px 0; background: transparent !important; }
 .md-typeset pre > code, .md-typeset .highlight pre > code { display: block; padding: 16px 20px !important; color: var(--fa-ink) !important; background: var(--fa-raised) !important; border: 2px solid var(--fa-keyline); border-radius: 10px; font-size: 12.5px; line-height: 1.6; }
 .md-typeset .highlight { margin: 20px 0; }

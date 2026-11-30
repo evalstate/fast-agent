@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+import json
+
+from fast_agent.commands.command_catalog import (
+    command_action_names,
+    get_command_spec,
+    suggest_command_name,
+)
 from fast_agent.commands.command_discovery import (
     parse_commands_discovery_arguments,
     render_command_detail_markdown,
     render_commands_index_markdown,
     render_commands_json,
 )
+from fast_agent.commands.handlers.events import EVENTS_USAGE
 
 
 def test_parse_commands_discovery_arguments_supports_json_and_name() -> None:
@@ -152,3 +160,85 @@ def test_model_skills_discovery_exposes_registry_browse_without_ambiguous_add() 
     assert '"/skills add <number|name|github-url|path>' in add
     assert '"required": true' in add
     assert "A selector is required for model-facing installation." in add
+
+
+def test_catalog_backed_commands_drive_discovery_and_events_usage() -> None:
+    expected_actions = {
+        "compact": ("preview", "prompt"),
+        "warm": ("off", "status", "ping"),
+        "process": ("history", "attach", "terminate"),
+        "events": ("select", "list", "subscribe", "poll", "unsubscribe"),
+        "tools": ("add", "select"),
+        "prompt": ("load",),
+    }
+
+    index = render_commands_index_markdown()
+    for command_name, actions in expected_actions.items():
+        spec = get_command_spec(command_name)
+        assert spec is not None
+        assert command_action_names(command_name) == actions
+        assert f"- `/{command_name}`" in index
+        assert f"  - {', '.join(actions)}" in index
+
+        detail = render_command_detail_markdown(command_name)
+        assert detail is not None
+        assert f"Usage: `{spec.usage}`" in detail
+
+    events_spec = get_command_spec("events")
+    assert events_spec is not None
+    assert EVENTS_USAGE == f"Usage: {events_spec.usage}"
+    assert "--no-wake" in EVENTS_USAGE
+
+    process_history = render_command_detail_markdown("process", "--history")
+    assert process_history is not None
+    assert "# commands process history" in process_history
+
+    tools_browse = render_command_detail_markdown("tools", "browse")
+    assert tools_browse is not None
+    assert "# commands tools select" in tools_browse
+
+    for query in ("tools", "model", "event"):
+        suggestions = suggest_command_name(query)
+        assert len(suggestions) == len(set(suggestions))
+
+
+def test_commands_json_index_preserves_structured_actions_for_migrated_commands() -> None:
+    index_payload = json.loads(render_commands_json())
+    by_name = {entry["name"]: entry for entry in index_payload["commands"]}
+
+    # Existing catalog families keep compact index action entries.
+    assert by_name["skills"]["actions"][0] == {"name": "list", "summary": ""}
+
+    # Migrated commands preserve structured action metadata in /commands --json.
+    assert by_name["process"]["actions"][0] == {
+        "name": "history",
+        "summary": "show retained finished processes",
+        "aliases": ["--history"],
+        "usage": "/process --history",
+    }
+    events_actions = {action["name"]: action for action in by_name["events"]["actions"]}
+    assert events_actions["subscribe"] == {
+        "name": "subscribe",
+        "summary": "subscribe to an event type, by push when the server offers it",
+        "usage": (
+            "/events subscribe <server> <event> [key=value ...] "
+            "[--no-wake] [--once] [--every <duration>] [--poll|--push]"
+        ),
+    }
+    tools_actions = {action["name"]: action for action in by_name["tools"]["actions"]}
+    assert tools_actions["select"] == {
+        "name": "select",
+        "summary": "pick PTC functions interactively and add their ^tool: mentions",
+        "aliases": ["browse", "explore"],
+        "usage": "/tools select",
+    }
+    for name in ("compact", "warm", "prompt"):
+        assert all(action["summary"] for action in by_name[name]["actions"])
+
+    # Model-facing index preserves structured actions while still filtering /tools.
+    model_payload = json.loads(render_commands_json(model_facing=True))
+    model_by_name = {entry["name"]: entry for entry in model_payload["commands"]}
+    assert model_by_name["process"]["actions"][0] == by_name["process"]["actions"][0]
+    assert model_by_name["events"]["actions"] == by_name["events"]["actions"]
+    assert model_by_name["tools"]["actions"] == []
+    assert model_by_name["tools"]["usage"] == "/tools [--all|ptc|<tool-name>]"

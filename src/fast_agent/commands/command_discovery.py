@@ -10,7 +10,6 @@ from fast_agent.commands.command_catalog import (
     COMMAND_SPECS,
     SKILLS_ADD_SELECTOR,
     CommandActionSpec,
-    get_command_action_spec,
     get_command_spec,
 )
 from fast_agent.commands.mcp_command_intents import MCP_TOP_LEVEL_ACTION_DESCRIPTIONS
@@ -39,6 +38,9 @@ if TYPE_CHECKING:
 
 SCHEMA_VERSION = "1"
 _DISCOVERY_USAGE = "Usage: /commands [<command> [<action>]] [--json]"
+_INDEX_STRUCTURED_ACTION_COMMANDS: frozenset[str] = frozenset(
+    {"compact", "warm", "process", "events", "tools", "prompt"}
+)
 
 
 class ActionArgumentPayload(TypedDict):
@@ -183,6 +185,18 @@ def _action_payload_from_catalog(action: CommandActionSpec) -> ActionPayload:
         ]
     if action.notes:
         payload["notes"] = list(action.notes)
+    return payload
+
+
+def _index_action_payload_from_catalog(action: CommandActionSpec) -> ActionPayload:
+    payload: ActionPayload = {
+        "name": action.action,
+        "summary": action.help,
+    }
+    if action.aliases:
+        payload["aliases"] = list(action.aliases)
+    if action.usage:
+        payload["usage"] = action.usage
     return payload
 
 
@@ -388,7 +402,11 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
             "name": spec.command,
             "summary": spec.summary,
             "usage": spec.usage,
-            "actions": [action.action for action in spec.actions],
+            "actions": (
+                [_index_action_payload_from_catalog(action) for action in spec.actions]
+                if spec.command in _INDEX_STRUCTURED_ACTION_COMMANDS
+                else [action.action for action in spec.actions]
+            ),
             "examples": list(spec.examples),
         }
         for spec in COMMAND_SPECS
@@ -412,26 +430,6 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
             usage="/attach [clear|path|url ...]",
             examples=["/attach README.md", "/attach clear"],
         ),
-        {
-            "name": "compact",
-            "summary": "Compact history into a checkpoint summary",
-            "usage": "/compact [preview|prompt|<instructions>]",
-            "actions": [
-                {"name": "preview", "summary": "show what compaction would keep (no model call)"},
-                {"name": "prompt", "summary": "show the active compaction prompt"},
-            ],
-            "examples": ["/compact", "/compact preview", "/compact focus on the DB migration"],
-        },
-        {
-            "name": "warm",
-            "summary": "Keep the prompt cache warm while the prompt is idle",
-            "usage": "/warm [minutes|off|status]",
-            "actions": [
-                {"name": "off", "summary": "stop warming at the idle prompt"},
-                {"name": "status", "summary": "show settings and recent keep-warm requests"},
-            ],
-            "examples": ["/warm", "/warm 60", "/warm status", "/warm off"],
-        },
         _simple_command_entry(
             "connect",
             summary="Attach a configured MCP server or connect an ad-hoc target",
@@ -447,7 +445,7 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
         _simple_command_entry(
             "fast",
             summary="Set the active model service tier (shortcut for /model fast)",
-            usage="/fast [on|off|flex|status]",
+            usage="/fast [on|ultrafast|off|flex|status]",
             examples=["/fast flex"],
         ),
         {
@@ -472,35 +470,6 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
             examples=["/load history.json"],
         ),
         {
-            "name": "process",
-            "summary": "Show, attach, or terminate managed shell processes",
-            "usage": "/process [--history|attach <process-id>|terminate <process-id>]",
-            "actions": [
-                {
-                    "name": "history",
-                    "summary": "show retained finished processes",
-                    "aliases": ["--history"],
-                    "usage": "/process --history",
-                },
-                {
-                    "name": "attach",
-                    "summary": "adopt durable process management and observation",
-                    "usage": "/process attach <process-id>",
-                },
-                {
-                    "name": "terminate",
-                    "summary": "terminate a managed or discoverable durable process",
-                    "usage": "/process terminate <process-id>",
-                },
-            ],
-            "examples": [
-                "/process",
-                "/process --history",
-                "/process attach process-k7m2q",
-                "/process terminate process-k7m2q",
-            ],
-        },
-        {
             "name": "mcp",
             "summary": "Runtime MCP control",
             "usage": "/mcp [list|status|attach|connect|disconnect|reconnect] [args]",
@@ -520,31 +489,6 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
             usage="/tool <tool-name>",
             examples=["/tool <tool-name>"],
         ),
-        {
-            "name": "tools",
-            "summary": "List callable tools or show one tool's JSON schemas",
-            "usage": "/tools [--all|ptc|<tool-name>|add <function>...|select]",
-            "actions": [
-                {
-                    "name": "add",
-                    "summary": "add ^tool: mentions for PTC functions to the input draft",
-                    "usage": "/tools add <function> [<function>...]",
-                },
-                {
-                    "name": "select",
-                    "summary": "pick PTC functions interactively and add their ^tool: mentions",
-                    "aliases": ["browse", "explore"],
-                    "usage": "/tools select",
-                },
-            ],
-            "examples": [
-                "/tools",
-                "/tools --all",
-                "/tools <tool-name>",
-                "/tools add <function>",
-                "/tools select",
-            ],
-        },
         _simple_command_entry(
             "prompts",
             summary="List prompt templates",
@@ -557,15 +501,6 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
             usage="/status",
             examples=["/status"],
         ),
-        {
-            "name": "prompt",
-            "summary": "Load or select prompt templates",
-            "usage": "/prompt [load|<number|name>]",
-            "actions": [
-                {"name": "load", "summary": "load prompt template by file"},
-            ],
-            "examples": ["/prompts", "/prompt load prompt.md"],
-        },
         _simple_command_entry(
             "reload",
             summary="Reload agent definitions",
@@ -755,10 +690,7 @@ def _find_action_detail(detail: CommandDetailEntry, action_name: str) -> ActionP
         if _action_payload_matches(action_map, normalized_action):
             return action_map
 
-    action_spec = get_command_action_spec(detail["name"], normalized_action)
-    if action_spec is None:
-        return None
-    return _action_payload_from_catalog(action_spec)
+    return None
 
 
 def _action_payload_matches(action: ActionPayload, normalized_action: str) -> bool:
@@ -922,7 +854,11 @@ def _render_action_list_item(action_map: ActionPayload) -> str | None:
     return f"- {label}{alias_text}"
 
 
-def render_commands_index_markdown(*, command_names: Collection[str] | None = None) -> str:
+def render_commands_index_markdown(
+    *,
+    command_names: Collection[str] | None = None,
+    model_facing: bool = False,
+) -> str:
     """Render markdown for /commands index."""
 
     allowed = _normalized_command_name_filter(command_names)
@@ -935,18 +871,8 @@ def render_commands_index_markdown(*, command_names: Collection[str] | None = No
         lines.append(
             f"- {markdown_code_span(f'/{name}')} — {escape_markdown_text(entry['summary'])}"
         )
-        actions = entry["actions"]
-        if not actions:
-            continue
-
-        action_names: list[str] = []
-        for action in actions:
-            if isinstance(action, str):
-                action_names.append(action)
-                continue
-            action_name = action.get("name")
-            if action_name:
-                action_names.append(action_name)
+        payload = _command_index_payload(entry, model_facing=model_facing)
+        action_names = [action["name"] for action in payload["actions"]]
         if action_names:
             lines.append(f"  - {', '.join(action_names)}")
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from functools import partial
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING
 
 from prompt_toolkit.completion import Completion
 
@@ -80,17 +80,6 @@ _PLUGINS_ADD_ACTIONS = _catalog_action_tokens("plugins", "add")
 _PLUGINS_REMOVE_ACTIONS = _catalog_action_tokens("plugins", "remove")
 _PLUGINS_UPDATE_ACTIONS = _catalog_action_tokens("plugins", "update")
 _PLUGINS_REGISTRY_ACTIONS = _catalog_action_tokens("plugins", "registry")
-
-
-@runtime_checkable
-class _AttachedServerAggregator(Protocol):
-    def list_attached_servers(self) -> list[str]: ...
-
-
-@runtime_checkable
-class _AttachedServerAgent(Protocol):
-    @property
-    def aggregator(self) -> _AttachedServerAggregator: ...
 
 
 def _completion_parts(text: str) -> list[str]:
@@ -269,8 +258,12 @@ def _attached_mcp_servers_for_completion(completer: "AgentCompleter") -> list[st
     if completer.agent_provider is not None and completer.current_agent:
         try:
             agent = completer.agent_provider._agent(completer.current_agent)
-            if isinstance(agent, _AttachedServerAgent):
-                return agent.aggregator.list_attached_servers()
+            aggregator = getattr(agent, "aggregator", None)
+            list_servers = getattr(aggregator, "list_attached_servers", None)
+            if callable(list_servers):
+                servers = list_servers()
+                if isinstance(servers, Iterable) and not isinstance(servers, (str, bytes)):
+                    return [server for server in servers if isinstance(server, str)]
         except Exception:
             return []
     return []
@@ -538,6 +531,7 @@ def _warm_command_completions(
         {
             "off": "Stop warming at the idle prompt",
             "status": "Show settings and recent keep-warm requests",
+            "ping": "Send one keep-warm request now and refresh the cache window",
         },
     )
 
@@ -1022,10 +1016,18 @@ def _plugins_remove_completions(
     argument: str,
     results: list[Completion],
 ) -> list[Completion]:
+    tokens = set(argument.split())
+    scope = "global" if "--global" in tokens else "project" if "--project" in tokens else None
+    partial = _current_argument_token(argument)
+    results.extend(_catalog_option_completions("plugins", "remove", argument))
     return _extend_name_or_signature_completions(
         results,
-        argument,
-        name_completions=completer._complete_local_plugin_names(argument),
+        partial,
+        name_completions=completer._complete_local_plugin_names(
+            partial,
+            all_scopes=False,
+            scope=scope,
+        ),
         signature_kind="installed plugin",
     )
 

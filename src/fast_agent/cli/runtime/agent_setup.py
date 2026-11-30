@@ -980,17 +980,24 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
         # mirroring the notices shown for other model sources.
         return "session resumption"
 
+    from fast_agent.integrations.hc_children import is_hc_child_terminal
+
     settings = _load_request_settings(request)
-    can_prompt_for_model = _should_prompt_for_model_picker(
-        request,
-        stdin_is_tty=sys.stdin.isatty(),
-        stdout_is_tty=sys.stdout.isatty(),
+    hc_child = await asyncio.to_thread(is_hc_child_terminal)
+    can_prompt_for_model = (
+        False
+        if hc_child
+        else _should_prompt_for_model_picker(
+            request,
+            stdin_is_tty=sys.stdin.isatty(),
+            stdout_is_tty=sys.stdout.isatty(),
+        )
     )
     startup_model_defined_by_card = _explicit_agent_cards_define_startup_model(
         request,
         model_references=settings.model_references,
         system_default_requires_explicit=(
-            can_prompt_for_model
+            (can_prompt_for_model or hc_child)
             and _system_default_reference_is_missing(_settings_model_references(settings))
         ),
     )
@@ -1004,9 +1011,18 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
         model_references=settings.model_references,
     )
 
-    if not startup_model_defined_by_card and _should_prompt_for_unpinned_system_default(
-        settings, can_prompt=can_prompt_for_model
+    needs_unpinned_default = not startup_model_defined_by_card and (
+        _should_prompt_for_unpinned_system_default(settings, can_prompt=True)
+    )
+
+    if (
+        hc_child
+        and not startup_model_defined_by_card
+        and (needs_unpinned_default or resolved_model.source is None)
     ):
+        return await _resolve_hc_child_fallback_model(request, settings=settings)
+
+    if can_prompt_for_model and needs_unpinned_default:
         initial_selection = _resolve_model_picker_initial_selection(settings=settings)
         request.model = await _select_model_from_picker(
             request,
@@ -1040,6 +1056,31 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
         return "model picker"
 
     return None
+
+
+async def _resolve_hc_child_fallback_model(
+    request: AgentRunRequest,
+    *,
+    settings: Any,
+) -> str:
+    """Resolve a startup model for a headless ``hc`` child without opening a TUI picker."""
+    from fast_agent.cli.runtime.hc_recovery import resolve_hc_parent_session
+
+    hc_parent = await asyncio.to_thread(resolve_hc_parent_session, request)
+    if hc_parent is not None and hc_parent.parent_model:
+        request.model = hc_parent.parent_model
+        return "hc parent session"
+
+    last_used = _last_used_model_reference(_settings_model_references(settings))
+    if last_used is not None:
+        request.model = last_used
+        return "last used model"
+
+    raise AgentConfigError(
+        "No model configured for headless hc child startup.",
+        "Pass --model <provider.model> when launching fast-agent via hc run "
+        "(or configure default_model).",
+    )
 
 
 def _serve_permissions_enabled(request: AgentRunRequest) -> bool:
@@ -1085,10 +1126,31 @@ def _apply_cli_subagent_overrides(fast: Any, request: AgentRunRequest) -> None:
         )
 
 
+def _apply_cli_image_gen_overrides(fast: Any, request: AgentRunRequest) -> None:
+    """Apply CLI --image-gen / --image-gen-model overrides to registered agents."""
+    from fast_agent.agents.agent_types import AgentConfig
+
+    if request.image_gen is None and request.image_gen_model is None:
+        return
+
+    override: bool | str = (
+        request.image_gen_model if request.image_gen_model is not None else bool(request.image_gen)
+    )
+    fast._cli_image_gen_override = override
+    for agent_data in fast.agents.values():
+        config = agent_data.get("config")
+        if not isinstance(config, AgentConfig):
+            continue
+        if bool(agent_data.get("tool_only", False)):
+            continue
+        config.image_gen = override
+
+
 def _build_fast_agent(request: AgentRunRequest):
     from fast_agent import FastAgent
+    from fast_agent.constants import NONINTERACTIVE_ENVIRONMENT_INSTRUCTION
 
-    return FastAgent(
+    fast = FastAgent(
         name=request.name,
         config_path=request.config_path,
         ignore_unknown_args=True,
@@ -1100,6 +1162,9 @@ def _build_fast_agent(request: AgentRunRequest):
         no_home=request.no_home,
         isolated=request.isolated,
     )
+    if request.execution_mode in {"one_shot_message", "one_shot_prompt_file"}:
+        fast.set_prompt_context({"env:noninteractive": NONINTERACTIVE_ENVIRONMENT_INSTRUCTION})
+    return fast
 
 
 def _apply_fast_args(
@@ -1122,6 +1187,8 @@ def _apply_fast_args(
     fast.args.card_tools = request.card_tools
     fast.args.subagents = request.subagents
     fast.args.subagent_model = request.subagent_model
+    fast.args.image_gen = request.image_gen
+    fast.args.image_gen_model = request.image_gen_model
     fast.args.agent = request.target_agent_name or request.agent_name or "agent"
 
 
@@ -1525,6 +1592,7 @@ async def _run_initialized_agent_request(
         _validate_target_agent_name(fast, request)
 
     _apply_cli_subagent_overrides(fast, request)
+    _apply_cli_image_gen_overrides(fast, request)
 
     if request.mode == "serve":
         await fast.app.initialize()
@@ -1642,8 +1710,29 @@ def _classify_cli_mcp_failure(
 
 async def run_agent_request(request: AgentRunRequest) -> None:
     """Run the normalized CLI request."""
+    from fast_agent.cli.runtime.hc_recovery import (
+        resolve_hc_startup_recovery,
+        should_check_hc_recovery,
+    )
+    from fast_agent.cli.runtime.program_resume import build_cli_resume_command
+    from fast_agent.integrations.herdr_lifecycle import herdr_startup_hold
+    from fast_agent.integrations.program_resume import (
+        clear_program_resume,
+        configure_program_resume,
+    )
+
+    if request.mode == "interactive" and request.is_repl and not request.no_home:
+        configure_program_resume(lambda session_id: build_cli_resume_command(request, session_id))
+    else:
+        configure_program_resume(None)
+
     try:
+        if should_check_hc_recovery(request):
+            with herdr_startup_hold():
+                await resolve_hc_startup_recovery(request)
         startup_model_source_override = await _select_startup_model_if_needed(request)
+    except PromptExitError as exc:
+        raise SystemExit(0) from exc
     except SessionCheckpointBusyError as exc:
         typer.echo(str(exc), err=True)
         raise SystemExit(1) from exc
@@ -1668,7 +1757,10 @@ async def run_agent_request(request: AgentRunRequest) -> None:
             instruction=instruction,
             serve_permissions_enabled=serve_permissions_enabled,
         )
-    except SystemExit:
+        clear_program_resume()
+    except SystemExit as exc:
+        if exc.code in (None, 0):
+            clear_program_resume()
         # Already reported (the harness renders startup errors before exiting).
         await _rollback_cli_startup(fast, request)
         raise

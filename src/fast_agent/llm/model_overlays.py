@@ -186,7 +186,7 @@ class ModelOverlayDefaults(BaseModel):
     presence_penalty: float | None = None
     repetition_penalty: float | None = None
     transport: Literal["sse", "websocket", "auto"] | None = None
-    service_tier: Literal["fast", "flex"] | None = None
+    service_tier: Literal["fast", "flex", "ultrafast"] | None = None
     streaming_timeout: float | None = None
     web_search: bool | None = None
     web_fetch: bool | None = None

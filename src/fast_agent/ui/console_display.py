@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Callable, Generator, Mapping, MutableMapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -8,7 +9,6 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkabl
 
 from mcp_types import CallToolResult, ContentBlock
 from rich.console import Group, RenderableType
-from rich.markdown import Markdown
 from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.protocol import is_renderable
@@ -26,7 +26,12 @@ from fast_agent.ui.display_suppression import (
     display_status_enabled,
     display_tools_enabled,
 )
-from fast_agent.ui.markdown import build_markdown_renderable, prepare_markdown_content
+from fast_agent.ui.markdown import (
+    build_markdown_renderable,
+    build_rich_markdown,
+    prepare_markdown_content,
+)
+from fast_agent.ui.markdown.content import count_non_code_xml_tags
 from fast_agent.ui.mermaid_utils import (
     MermaidDiagram,
     create_mermaid_live_link,
@@ -67,6 +72,8 @@ if TYPE_CHECKING:
     from fast_agent.command_actions import MarkdownTextStyle
     from fast_agent.mcp.app_integrations import AppServerConfig
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+    from fast_agent.ptc.search import ToolSearchResult
+    from fast_agent.ui.ptc_tool_display import PtcToolDisplay
     from fast_agent.ui.terminal_images import ImageRenderItem
 
 logger = get_logger(__name__)
@@ -170,10 +177,9 @@ class ConsoleDisplay:
         return self._logger_settings
 
     def update_logger_settings(self, logger_settings: LoggerSettings) -> None:
-        """Replace display logger settings and keep the backing config in sync."""
+        """Replace logger settings for this display without mutating shared config."""
         self._logger_settings = logger_settings
         self._markup = logger_settings.enable_markup
-        self._sync_logger_settings()
 
     def _sync_logger_settings(self) -> None:
         if self.config is None:
@@ -505,9 +511,12 @@ class ConsoleDisplay:
             left += f"[{arrow_style}]{arrow}[/{arrow_style}]"
         if show_hook_indicator:
             left += f" [{block_color}]{HOOK_INDICATOR_GLYPH}[/{block_color}]"
-        if name:
+        from fast_agent.ui.progress_display import progress_display
+
+        display_name = None if progress_display.is_default_agent_name(name) else name
+        if display_name:
             name_color = block_color if not is_error else "red"
-            left += f" [{name_color}]{escape_markup(name)}[/{name_color}]"
+            left += f" [{name_color}]{escape_markup(display_name)}[/{name_color}]"
         return left
 
     def display_message(
@@ -744,7 +753,12 @@ class ConsoleDisplay:
     ) -> str | None:
         if is_error:
             return "dim red"
-        if message_type in (MessageType.USER, MessageType.ASSISTANT, MessageType.SYSTEM):
+        if message_type in (
+            MessageType.USER,
+            MessageType.HC,
+            MessageType.ASSISTANT,
+            MessageType.SYSTEM,
+        ):
             return None
         return "dim"
 
@@ -767,21 +781,21 @@ class ConsoleDisplay:
             from fast_agent.ui.markdown.renderables import style_markdown_renderable
 
             renderable = style_markdown_renderable(renderable, markdown_styles)
-        console.console.print(renderable, markup=self._markup)
+        console.console.print(renderable, markup=self._markup, soft_wrap=True)
+
+    _LEADING_XML_TAG_RE = re.compile(r"^<[A-Za-z_][A-Za-z0-9_:.-]*(?:\s[^<>]*?)?/?>")
 
     @staticmethod
     def _looks_like_xml_content(content: str) -> bool:
-        import re
-
-        xml_pattern = r"^<[a-zA-Z_][a-zA-Z0-9_-]*[^>]*>"
-        return bool(re.match(xml_pattern, content.strip())) and content.count("<") > 5
+        return bool(
+            ConsoleDisplay._LEADING_XML_TAG_RE.match(content.strip())
+        ) and ConsoleDisplay._has_substantial_xml(content)
 
     @staticmethod
     def _has_substantial_xml(content: str) -> bool:
-        import re
-
-        xml_probe = re.sub(r"<(?:https?://|mailto:)[^>]+>", "", content)
-        return xml_probe.count("<") > 5 and xml_probe.count(">") > 5
+        if content.count("<") <= 5 or content.count(">") <= 5:
+            return False
+        return count_non_code_xml_tags(content) > 5
 
     def _display_forced_markdown_string(
         self,
@@ -870,7 +884,7 @@ class ConsoleDisplay:
             if render_markdown:
                 prepared_content = prepare_markdown_content(plain_text, self._escape_xml)
                 console.console.print(
-                    Markdown(prepared_content, code_theme=self.code_style),
+                    build_rich_markdown(prepared_content, code_theme=self.code_style),
                     markup=self._markup,
                 )
             else:
@@ -1035,6 +1049,22 @@ class ConsoleDisplay:
         console.console.print()
         console.console.print(line, markup=self._markup)
         console.console.print()
+
+    def ptc_tool_display(self, name: str | None) -> "PtcToolDisplay | None":
+        return self._tool_display.ptc_tool_display(name) if display_tools_enabled() else None
+
+    def show_tool_search(
+        self,
+        arguments: dict[str, Any],
+        result: "ToolSearchResult",
+        *,
+        name: str | None = None,
+        tool_call_id: str | None = None,
+    ) -> None:
+        if display_tools_enabled():
+            self._tool_display.show_tool_search(
+                arguments, result, name=name, tool_call_id=tool_call_id
+            )
 
     def show_tool_result(
         self,
@@ -1204,7 +1234,7 @@ class ConsoleDisplay:
         if self._looks_like_markdown(joined):
             try:
                 prepared = prepare_markdown_content(joined, self._escape_xml)
-                markdown = Markdown(
+                markdown = build_rich_markdown(
                     prepared,
                     code_theme=self.code_style,
                     style="dim italic",
@@ -1650,8 +1680,9 @@ class ConsoleDisplay:
         image_previews: list["ImageRenderItem"] | None = None,
         part_count: int | None = None,
         show_hook_indicator: bool = False,
+        from_hc: bool = False,
     ) -> None:
-        """Display a user message in the new visual style."""
+        """Display a user message in the new visual style; ``from_hc`` input is set apart."""
         if not self._chat_output_enabled():
             return
 
@@ -1659,7 +1690,7 @@ class ConsoleDisplay:
 
         self.display_message(
             content=message,
-            message_type=MessageType.USER,
+            message_type=MessageType.HC if from_hc else MessageType.USER,
             name=name,
             right_info=self._user_message_right_info(
                 chat_turn=chat_turn,
@@ -1672,6 +1703,8 @@ class ConsoleDisplay:
                 attachments=attachments,
                 image_previews=image_previews,
             ),
+            # Preserve literal newlines in hc notices (e.g. `Last lines:` terminal tables).
+            render_markdown=False if from_hc else None,
             show_hook_indicator=show_hook_indicator,
             header_rule_fill=True,
         )

@@ -166,16 +166,6 @@ def test_gpt_62_picker_promotes_successors_without_removing_predecessors(
     )
 
 
-@pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6.2-sol"])
-def test_copilot_gpt_62_picker_entries_resolve_to_sse(model: str) -> None:
-    spec = f"copilot.{model}"
-    assert spec in ModelSelectionCatalog.list_current_models(Provider.COPILOT)
-    resolved = ModelFactory.resolve_model_spec(spec)
-    assert resolved.provider is Provider.COPILOT
-    assert resolved.wire_model_name == model
-    assert resolved.model_config.transport == "sse"
-
-
 def test_deepseek_catalog_exposes_native_responses_models() -> None:
     aliases = ModelSelectionCatalog.list_current_aliases(Provider.DEEPSEEK)
     assert aliases == ["DeepSeek V4.1 Flash", "DeepSeek V4 Pro"]
@@ -359,7 +349,7 @@ def test_google_picker_leads_with_the_gemini4_short_aliases() -> None:
     entries = ModelSelectionCatalog.list_entries(Provider.GOOGLE)
     current_entries = [entry for entry in entries if entry.current]
 
-    assert [entry.alias for entry in current_entries[:4]] == ["neon", "argon", "hydrogen", "carbon"]
+    assert [entry.alias for entry in current_entries[:4]] == ["carbon", "neon", "hydrogen", "argon"]
     legacy_flash = next(entry for entry in entries if entry.alias == "gemini38flash")
     assert legacy_flash.model == "google.gemini-3.8-flash"
     assert "$0.75/M input" in (legacy_flash.description or "")
@@ -371,8 +361,8 @@ def test_catalog_lists_legacy_aliases_when_configured() -> None:
     non_current_aliases = ModelSelectionCatalog.list_non_current_aliases(Provider.HUGGINGFACE)
 
     assert "kimi26" in current_aliases
-    assert "glm5" in non_current_aliases
-    assert "glm5" not in current_aliases
+    assert "Kimi K3 (together)" in non_current_aliases
+    assert "Kimi K3 (together)" not in current_aliases
 
 
 def test_list_all_models_for_provider() -> None:

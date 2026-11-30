@@ -2,7 +2,7 @@ import json
 import os
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, Protocol, cast, runtime_checkable
+from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
 from anthropic.types.beta import (
@@ -42,6 +42,7 @@ from fast_agent.constants import (
     ANTHROPIC_THINKING_BLOCKS,
 )
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.interfaces import ModelDumpable
 from fast_agent.llm.provider.anthropic.web_tools import is_server_tool_trace_payload
 from fast_agent.mcp.helpers.content_helpers import (
     canonicalize_tool_result_content_for_llm,
@@ -71,11 +72,6 @@ _ANTHROPIC_CONTENT_BLOCK_LIST_ADAPTER = TypeAdapter(list[BetaContentBlockParam])
 
 # List of image MIME types supported by Anthropic API
 SUPPORTED_IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
-
-
-@runtime_checkable
-class _SupportsModelDump(Protocol):
-    def model_dump(self, *args: Any, **kwargs: Any) -> Any: ...
 
 
 class AnthropicConverter:
@@ -380,7 +376,7 @@ class AnthropicConverter:
             return None
 
         normalized = validated_blocks[0]
-        if isinstance(normalized, _SupportsModelDump):
+        if isinstance(normalized, ModelDumpable):
             try:
                 normalized = normalized.model_dump(mode="json", exclude_none=False)
             except TypeError:

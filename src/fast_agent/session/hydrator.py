@@ -6,9 +6,10 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from fast_agent.core.exceptions import AgentConfigError
+from fast_agent.interfaces import AgentBackedToolProvider
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.prompts.prompt_load import (
@@ -24,18 +25,24 @@ from .snapshot import (
     PtcStoreProvider,
     SessionAgentSnapshot,
     SessionAttachmentRef,
+    SessionHttpMcpServerSnapshot,
     SessionRequestSettingsSnapshot,
     SessionSnapshot,
+    is_credential_free_http_mcp_url,
     load_session_snapshot,
     snapshot_from_session_info,
 )
 
 if TYPE_CHECKING:
+    from fast_agent.config import MCPServerSettings
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.session.git_metadata import GitMetadata
     from fast_agent.session.snapshot import SessionGitSnapshot
 
     from .session_manager import Session
+
+
+DEFAULT_RESTORE_EVENT_MAX_AGE_MS = 24 * 60 * 60 * 1000
 
 
 @dataclass(slots=True, frozen=True)
@@ -107,26 +114,23 @@ class _McpAttachCapable(Protocol):
 
 
 @runtime_checkable
-class _AgentToolAttachCapable(Protocol):
-    def add_agent_tool(
+class _EventSubscriptionRestoreCapable(Protocol):
+    def list_attached_mcp_servers(self) -> list[str]: ...
+
+    async def restore_event_subscription(
         self,
-        child: object,
+        server_name: str,
+        name: str,
+        arguments: dict[str, Any] | None = None,
         *,
-        name: str | None = None,
-        description: str | None = None,
-    ) -> str: ...
-
-
-@runtime_checkable
-class _AgentToolProvider(Protocol):
-    @property
-    def agent_backed_tools(self) -> Mapping[str, object]: ...
-
-
-@runtime_checkable
-class _NamedAgent(Protocol):
-    @property
-    def name(self) -> str: ...
+        wake: bool = False,
+        once: bool = False,
+        min_poll_ms: int | None = None,
+        origin: Literal["user", "declared", "model"] = "user",
+        cursor: str | None = None,
+        max_age_ms: int | None = None,
+        delivery: Literal["poll", "push"] | None = None,
+    ) -> object: ...
 
 
 def _git_state_changes(persisted: "SessionGitSnapshot", captured: "GitMetadata") -> list[str]:
@@ -182,6 +186,23 @@ class SessionHydrator:
             for name, agent in agents.items():
                 if name not in agent_snapshots and isinstance(agent, PtcSessionAgent):
                     await agent.clear_session_ptc(refresh_instruction=False)
+                reset_events = getattr(agent, "reset_events", None)
+                if callable(reset_events):
+                    try:
+                        result = reset_events()
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception as exc:
+                        warnings.append(
+                            SessionHydrationWarning(
+                                code="event-subscription-reset-failed",
+                                message=(
+                                    f"Failed to reset previous event subscriptions for agent "
+                                    f"'{name}': {exc}"
+                                ),
+                                agent_name=name,
+                            )
+                        )
 
         for agent_name, agent_snapshot in agent_snapshots.items():
             await self._hydrate_agent(
@@ -267,6 +288,7 @@ class SessionHydrator:
                 agent_snapshot=agent_snapshot,
                 agents=agents,
                 warnings=state.warnings,
+                usage_notices=state.usage_notices,
             )
         if policy.restore_transcript:
             await self._restore_agent_transcript(
@@ -508,6 +530,7 @@ class SessionHydrator:
         agent_snapshot: SessionAgentSnapshot,
         agents: Mapping[str, AgentProtocol],
         warnings: list[SessionHydrationWarning],
+        usage_notices: list[str],
     ) -> None:
         # Before the model, whose attachment decides PTC with the session's own setting.
         restored_ptc = agent_snapshot.ptc_enabled
@@ -536,6 +559,9 @@ class SessionHydrator:
         self._restore_agent_request_settings(agent, agent_name, agent_snapshot, warnings)
         self._restore_agent_capability_mode(agent, agent_name, agent_snapshot, warnings)
         await self._restore_mcp_attachments(agent, agent_name, agent_snapshot, warnings)
+        await self._restore_event_subscriptions(
+            agent, agent_name, agent_snapshot, warnings, usage_notices
+        )
         self._restore_agent_tool_attachments(agent, agent_name, agent_snapshot, agents, warnings)
 
     async def _restore_agent_model(
@@ -647,12 +673,36 @@ class SessionHydrator:
         if not server_names or not isinstance(agent, _McpAttachCapable):
             return
 
+        persisted_http_servers = {entry.name: entry for entry in agent_snapshot.http_mcp_servers}
         attached = set(agent.list_attached_mcp_servers())
         for server_name in server_names:
             if server_name in attached:
                 continue
+            fallback_config = self._validated_persisted_http_server_config(
+                persisted_http_servers.get(server_name)
+            )
             try:
-                await agent.attach_mcp_server(server_name=server_name)
+                registered = self._is_registered_mcp_server(agent, server_name)
+                if registered is False and fallback_config is not None:
+                    await agent.attach_mcp_server(
+                        server_name=server_name,
+                        server_config=fallback_config,
+                    )
+                else:
+                    try:
+                        await agent.attach_mcp_server(server_name=server_name)
+                    except ValueError as exc:
+                        if (
+                            registered is None
+                            and fallback_config is not None
+                            and "not found in registry" in str(exc)
+                        ):
+                            await agent.attach_mcp_server(
+                                server_name=server_name,
+                                server_config=fallback_config,
+                            )
+                        else:
+                            raise
             except Exception as exc:
                 warnings.append(
                     SessionHydrationWarning(
@@ -668,6 +718,116 @@ class SessionHydrator:
             else:
                 attached.add(server_name)
 
+    def _is_registered_mcp_server(
+        self,
+        agent: AgentProtocol,
+        server_name: str,
+    ) -> bool | None:
+        context = getattr(agent, "context", None)
+        server_registry = getattr(context, "server_registry", None)
+        registry = getattr(server_registry, "registry", None)
+        if not isinstance(registry, Mapping):
+            return None
+        return server_name in registry
+
+    def _validated_persisted_http_server_config(
+        self,
+        entry: SessionHttpMcpServerSnapshot | None,
+    ) -> MCPServerSettings | None:
+        if entry is None:
+            return None
+        if entry.transport not in ("http", "sse"):
+            return None
+        url = entry.url.strip()
+        if not is_credential_free_http_mcp_url(url):
+            return None
+
+        from fast_agent.config import MCPServerSettings
+        from fast_agent.mcp.hf_auth import add_hf_auth_header
+
+        return MCPServerSettings(
+            name=entry.name,
+            transport=entry.transport,
+            url=url,
+            headers=add_hf_auth_header(url, None),
+            protocol_mode=entry.protocol_mode,
+        )
+
+    async def _restore_event_subscriptions(
+        self,
+        agent: AgentProtocol,
+        agent_name: str,
+        agent_snapshot: SessionAgentSnapshot,
+        warnings: list[SessionHydrationWarning],
+        usage_notices: list[str],
+    ) -> None:
+        if not agent_snapshot.event_subscriptions or not isinstance(
+            agent, _EventSubscriptionRestoreCapable
+        ):
+            return
+
+        attached = set(agent.list_attached_mcp_servers())
+        restored_count = 0
+        wake_count = 0
+        for entry in agent_snapshot.event_subscriptions:
+            if entry.server not in attached:
+                warnings.append(
+                    SessionHydrationWarning(
+                        code="event-subscription-restore-failed",
+                        message=(
+                            f"Could not restore event subscription '{entry.name}' on server "
+                            f"'{entry.server}' for agent '{agent_name}': server is not attached."
+                        ),
+                        agent_name=agent_name,
+                        ref=f"{entry.server}/{entry.name}",
+                    )
+                )
+                continue
+            arguments = dict(entry.arguments)
+            origin = entry.origin
+            is_declared_event = getattr(agent, "is_declared_event", None)
+            if callable(is_declared_event):
+                if is_declared_event(entry.server, entry.name, arguments):
+                    origin = "declared"
+                elif origin == "declared":
+                    origin = "user"
+            try:
+                await agent.restore_event_subscription(
+                    entry.server,
+                    entry.name,
+                    arguments,
+                    wake=entry.wake,
+                    once=entry.once,
+                    min_poll_ms=entry.min_poll_ms,
+                    origin=origin,
+                    cursor=entry.cursor,
+                    max_age_ms=(
+                        DEFAULT_RESTORE_EVENT_MAX_AGE_MS if entry.cursor is not None else None
+                    ),
+                    delivery=entry.delivery,
+                )
+            except Exception as exc:
+                warnings.append(
+                    SessionHydrationWarning(
+                        code="event-subscription-restore-failed",
+                        message=(
+                            f"Failed to restore event subscription '{entry.name}' on server "
+                            f"'{entry.server}' for agent '{agent_name}': {exc}"
+                        ),
+                        agent_name=agent_name,
+                        ref=f"{entry.server}/{entry.name}",
+                    )
+                )
+            else:
+                restored_count += 1
+                if entry.wake:
+                    wake_count += 1
+
+        if restored_count > 0:
+            noun = "subscription" if restored_count == 1 else "subscriptions"
+            wake_suffix = f" ({wake_count} wakes)" if wake_count > 0 else ""
+            usage_notices.append(f"Restored {restored_count} event {noun}{wake_suffix}")
+
     def _restore_agent_tool_attachments(
         self,
         agent: AgentProtocol,
@@ -677,7 +837,8 @@ class SessionHydrator:
         warnings: list[SessionHydrationWarning],
     ) -> None:
         tool_names = self._persisted_attached_agent_tools(agent_snapshot.attachment_refs)
-        if not tool_names or not isinstance(agent, _AgentToolAttachCapable):
+        add_agent_tool = getattr(agent, "add_agent_tool", None)
+        if not tool_names or not callable(add_agent_tool):
             return
 
         attached_tool_names = self._attached_agent_tool_names(agent)
@@ -701,7 +862,7 @@ class SessionHydrator:
                 continue
 
             try:
-                agent.add_agent_tool(child_agent)
+                add_agent_tool(child_agent)
             except Exception as exc:
                 warnings.append(
                     SessionHydrationWarning(
@@ -887,15 +1048,16 @@ class SessionHydrator:
         return tool_names
 
     def _attached_agent_tool_names(self, agent: AgentProtocol) -> set[str]:
-        if not isinstance(agent, _AgentToolProvider):
+        if not isinstance(agent, AgentBackedToolProvider):
             return set()
 
         attached: set[str] = set()
         for tool_name, child_agent in agent.agent_backed_tools.items():
             if tool_name.startswith("agent__"):
                 attached.add(tool_name.split("__", 1)[1])
-            if isinstance(child_agent, _NamedAgent):
-                attached.add(child_agent.name)
+            child_name = getattr(child_agent, "name", None)
+            if isinstance(child_name, str):
+                attached.add(child_name)
         return attached
 
     def _load_snapshot(
