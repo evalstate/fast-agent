@@ -22,6 +22,8 @@ from mcp_types import (
     Tool,
 )
 from PIL import Image as PILImage
+from rich.console import Console
+from typer._click.utils import strip_ansi
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.mcp_agent import McpAgent
@@ -47,8 +49,11 @@ from fast_agent.ptc.values import MediaStore
 from fast_agent.tools.invocation_context import is_programmatic_tool_call, outer_tool_call_id
 from fast_agent.tools.local_shell_executor import LocalEnvironment
 from fast_agent.tools.shell_program_value import programmatic_shell_tool
+from fast_agent.ui import console
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from fast_agent.ptc.runtime import PtcToolFormat
 
 pytest.importorskip("pydantic_monty")
@@ -265,6 +270,18 @@ async def test_settle_gathers_every_result_and_survives_conversation_reset(runti
     for result in (first, after_reset):
         assert not result.is_error, _text(result)
         assert _text(result).endswith('Result:\n["dict", "RuntimeError", "dict"]')
+
+
+@pytest.mark.asyncio
+async def test_prelude_preimports_os_and_pathlib(runtime) -> None:
+    """``os`` and ``pathlib`` are pre-imported so fresh runs can use them without importing."""
+    dispatch = RecordingDispatcher()
+    code = "[os.path.join('a', 'b'), str(pathlib.Path('a') / 'b')]"
+
+    result = await runtime.execute({"code": code}, dispatch)
+
+    assert not result.is_error, _text(result)
+    assert _text(result).endswith('Result:\n["a/b", "a/b"]')
 
 
 def test_cpython_guidance_is_removed_when_shell_tool_is_removed() -> None:
@@ -700,14 +717,14 @@ async def test_agent_context_exit_closes_ptc_resources(raise_in_context) -> None
                 await agent.list_tools()
                 result = await agent.call_tool(PTC_TOOL_NAME, {"code": "42"}, "call-1")
                 assert not result.is_error, _text(result)
-                runtime = agent._ptc_runtime
+                runtime = agent._ptc.current_runtime
                 assert runtime is not None
                 assert runtime._pool is not None
                 if raise_in_context:
                     raise ValueError("context failed")
         except ValueError as exc:
             assert raise_in_context and str(exc) == "context failed"
-        runtime = agent._ptc_runtime
+        runtime = agent._ptc.current_runtime
         assert runtime is not None
         assert runtime._pool is None
     finally:
@@ -1436,7 +1453,7 @@ async def test_shell_from_code_returns_streams_and_exit_code_instead_of_raising(
     )
     try:
         model_tools = {tool.name for tool in (await agent.list_tools()).tools}
-        runtime = agent._programmatic_tool_runtime()
+        runtime = agent._ptc.runtime()
         assert runtime is not None
         shell = next(name for name, f in runtime.functions.items() if f.tool_name == "shell")
         # PTC is not optional: shell and process are reachable only through code.
@@ -1456,6 +1473,52 @@ async def test_shell_from_code_returns_streams_and_exit_code_instead_of_raising(
 
         assert not result.is_error, _text(result)
         assert _text(result).endswith('Result:\n[3.0, "oops\\n", 4, true]')
+    finally:
+        await agent.shutdown()
+        await environment.close()
+
+
+@pytest.mark.asyncio
+async def test_ptc_shell_fanout_folds_fast_successes_but_keeps_inverse_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    terminal = Console(width=120, force_terminal=True, color_system="standard")
+    monkeypatch.setattr(console, "console", terminal)
+    # The renderer's timing behavior is tested separately; host scheduling can vary.
+    monkeypatch.setattr("fast_agent.ui.ptc_tool_display._SLOW_CALL_SECONDS", 60)
+    environment = LocalEnvironment(logger=get_logger(__name__), working_directory=tmp_path)
+    agent = McpAgent(
+        AgentConfig(name="ptc-shell", servers=[], shell=True),
+        shell_environment=environment,
+        context=Context(
+            config=Settings(
+                ptc=ProgrammaticToolCallingSettings(enabled=True),
+                shell_execution=ShellSettings(tool_profile="freeform_shell"),
+            )
+        ),
+    )
+    try:
+        await agent.list_tools()
+        runtime = agent._ptc.runtime()
+        assert runtime is not None and runtime.catalog.shell_function is not None
+        shell = runtime.catalog.shell_function.python_name
+        commands = ["printf a"] * 24 + ["printf b; exit 2"]
+        calls = ", ".join(f"{shell}(command={command!r})" for command in commands)
+        code = (
+            f"import asyncio\nresults = await asyncio.gather({calls})\n"
+            "[results[0]['stdout'], results[-1]['stdout'], results[-1]['exit_code']]"
+        )
+        with terminal.capture() as capture:
+            result = await agent.call_tool(PTC_TOOL_NAME, {"code": code}, "call_parent")
+        output = capture.get()
+        assert not result.is_error, _text(result)
+        assert _text(result).endswith('Result:\n["a", "b", 2]')
+        assert len((result.meta or {})[FAST_AGENT_PTC_CALLS]) == 25
+        assert strip_ansi(output).count("24× bash · exited 0") == 1
+        assert "bash · id:" not in strip_ansi(output)
+        assert "exit code 0" not in strip_ansi(output)
+        assert "\x1b[1;7;31m exit code 2 " in output  # bold, inverse red
+        assert "ptc-25" in strip_ansi(output)
     finally:
         await agent.shutdown()
         await environment.close()
@@ -1503,7 +1566,7 @@ async def test_failed_nested_calls_raise_short_messages_not_display_text(
     )
     try:
         await agent.list_tools()
-        runtime = agent._programmatic_tool_runtime()
+        runtime = agent._ptc.runtime()
         assert runtime is not None
         shell = next(name for name, f in runtime.functions.items() if f.tool_name == "shell")
         code = (
@@ -1599,6 +1662,22 @@ async def test_syntax_errors_are_explained_with_a_nested_quote_hint(type_check) 
     assert "delimited with ''' instead" in text
     assert "unresolved-reference" not in text
     assert unsupported.is_error and "SyntaxError:" not in _text(unsupported)
+
+
+@pytest.mark.asyncio
+async def test_syntax_errors_explain_backtick_string_delimiters() -> None:
+    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(enabled=True))
+    runtime.model_tools(TOOLS)
+    dispatch = RecordingDispatcher()
+    try:
+        result = await runtime.execute({"code": "x = `hello`"}, dispatch)
+    finally:
+        await runtime.close()
+
+    text = _text(result)
+    assert result.is_error and not dispatch.calls
+    assert "SyntaxError:" in text
+    assert "backticks" in text
 
 
 def _listed_modules(instructions: str, start: str, end: str) -> list[str]:
@@ -1848,3 +1927,42 @@ async def test_gather_return_exceptions_and_semaphore_give_targeted_hints() -> N
     assert r_sem.is_error
     sem_text = "\n".join(b.text for b in r_sem.content if isinstance(b, TextContent))
     assert "batching calls into chunks" in sem_text
+
+
+@pytest.mark.asyncio
+async def test_nested_ptc_calls_record_start_offset_and_timing_ms(runtime) -> None:
+    async def dispatch(name: str, args: dict[str, Any], call_id: str) -> CallToolResult:
+        if args.get("customer_id") == "slow":
+            await asyncio.sleep(0.03)
+        if args.get("customer_id") == "boom":
+            await asyncio.sleep(0.01)
+            raise RuntimeError("boom")
+        return CallToolResult(content=[TextContent(type="text", text="ok")])
+
+    result = await runtime.execute(
+        {
+            "code": (
+                "await orders__get_orders(customer_id='slow')\n"
+                "await orders__get_orders(customer_id='fast')\n"
+            )
+        },
+        dispatch,
+    )
+    assert not result.is_error
+    records = (result.meta or {})[FAST_AGENT_PTC_CALLS]
+    assert len(records) == 2
+    first, second = records
+    assert isinstance(first["start_offset_ms"], float) and first["start_offset_ms"] >= 0.0
+    assert isinstance(first["timing_ms"], float) and first["timing_ms"] >= 20.0
+    assert isinstance(second["start_offset_ms"], float)
+    assert second["start_offset_ms"] >= first["start_offset_ms"] + 20.0
+    assert isinstance(second["timing_ms"], float) and second["timing_ms"] >= 0.0
+
+    err_result = await runtime.execute(
+        {"code": "await orders__get_orders(customer_id='boom')"},
+        dispatch,
+    )
+    assert err_result.is_error
+    [err_record] = (err_result.meta or {})[FAST_AGENT_PTC_CALLS]
+    assert err_record["status"] == "raised"
+    assert isinstance(err_record["timing_ms"], float) and err_record["timing_ms"] >= 5.0

@@ -8,7 +8,9 @@ from mcp_types import TextContent
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.llm_agent import LlmAgent
 from fast_agent.constants import FAST_AGENT_USAGE
+from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.provider.openai.codex_responses import CodexResponsesLLM
+from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
 from fast_agent.llm.provider.openai.openresponses import OpenResponsesLLM
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
 from fast_agent.llm.provider_types import Provider
@@ -197,6 +199,40 @@ def test_load_history_rehydrates_responses_usage_when_model_matches(tmp_path) ->
     assert turn.prompt.total == 120
     assert turn.completion.total == 30
     assert llm.usage_accumulator.model == "gpt-5.3-codex"
+
+
+@pytest.mark.unit
+def test_restore_hf_usage_keeps_reported_cost(tmp_path) -> None:
+    model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    usage = {
+        "schema": "fast-agent.usage/v2",
+        "provider_attempts": [
+            {
+                "provider": "hf",
+                "upstream_provider": "together",
+                "usage_schema": "openai-chat",
+                "model": model,
+                "prompt": {"total": 288},
+                "completion": {"total": 3},
+                "cost_usd": 0.00009,
+            }
+        ],
+    }
+    assistant = Prompt.assistant("OK")
+    assistant.channels = {FAST_AGENT_USAGE: [TextContent(type="text", text=json.dumps(usage))]}
+    history_path = tmp_path / "history.json"
+    save_messages([Prompt.user("Say OK."), assistant], str(history_path))
+    agent = LlmAgent(AgentConfig("resume-hf"))
+    llm = ModelFactory.create_factory(f"hf.{model}:together")(agent=agent)
+    assert isinstance(llm, HuggingFaceLLM)
+    agent._llm = llm
+
+    assert rehydrate_usage_from_history(agent, history_path) is None
+    assert rehydrate_usage_from_history(agent, history_path) is None
+
+    [attempt] = llm.usage_accumulator.turns
+    assert attempt.cost_usd == 0.00009
+    assert attempt.total == 291
 
 
 @pytest.mark.unit

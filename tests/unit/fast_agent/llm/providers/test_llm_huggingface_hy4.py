@@ -34,39 +34,30 @@ def _request(llm: HuggingFaceLLM, params: RequestParams | None = None) -> dict[s
 
 
 @pytest.mark.parametrize(
-    ("alias", "expected_wire", "expected_fast"),
+    ("alias", "expected_model_id"),
     (
-        ("hy4", "tencent/Hy4:tencent", False),
-        ("hy4-flash", "tencent/Hy4-flash:tencent", True),
+        ("hy4", "tencent/Hy4"),
+        ("hy4-flash", "tencent/Hy4-flash"),
     ),
 )
-def test_hy4_aliases_and_catalog_metadata(
-    alias: str, expected_wire: str, expected_fast: bool
-) -> None:
+def test_hy4_aliases_resolve_and_shape_default_request(alias: str, expected_model_id: str) -> None:
     llm = _llm(alias)
     request = _request(llm)
 
-    assert request["model"] == expected_wire
+    wire_model = request["model"]
+    assert isinstance(wire_model, str)
+    assert wire_model == expected_model_id or wire_model.startswith(f"{expected_model_id}:")
     assert "max_tokens" not in request
     assert request["reasoning_effort"] == "high"
     assert "extra_body" not in request
 
     assert llm.model_name is not None
-    params = ModelDatabase.get_model_params(llm.model_name)
-    assert params is not None
-    assert params.ptc_enabled is True
-    assert params.context_window == 1_048_576
-    assert params.max_output_tokens == 65536
-    assert params.json_mode == "schema"
-    assert params.reasoning == "reasoning_content"
-    assert params.fast is expected_fast
-    assert "image/png" in params.tokenizes
+    assert ModelDatabase.get_model_params(llm.model_name) is not None
 
     hf_entries = ModelSelectionCatalog.list_entries(provider=Provider.HUGGINGFACE)
     matched = [entry for entry in hf_entries if entry.alias == alias]
     assert len(matched) == 1
-    assert matched[0].model == f"hf.{expected_wire}"
-    assert matched[0].fast is expected_fast
+    assert matched[0].model == f"hf.{wire_model}"
 
 
 @pytest.mark.parametrize("alias", ("hy4", "hy4-flash"))

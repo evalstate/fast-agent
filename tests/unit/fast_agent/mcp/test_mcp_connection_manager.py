@@ -1373,3 +1373,36 @@ def test_oauth_traceback_filter_suppresses_non_debug_oauth_flow_errors() -> None
         root_logger.setLevel(original_level)
         for filt in oauth_logger.filters[initial_filter_count:]:
             oauth_logger.removeFilter(filt)
+
+
+def test_apply_transport_status_refreshes_last_activity_for_push_notifications() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from mcp_types import JSONRPCNotification
+
+    from fast_agent.mcp.aggregator_status import ServerStatus, apply_transport_status
+    from fast_agent.mcp.transport_tracking import ChannelEvent
+
+    server_conn = _make_server_connection()
+    metrics = TransportChannelMetrics()
+    metrics.record_event(
+        ChannelEvent(
+            channel="post-sse",
+            event_type="message",
+            message=JSONRPCNotification(jsonrpc="2.0", method="notifications/events/event"),
+        )
+    )
+    server_conn.transport_metrics = metrics
+
+    old_call_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    status = ServerStatus(
+        server_name="playground",
+        last_call_at=old_call_at,
+        staleness_seconds=300.0,
+    )
+    apply_transport_status(status, server_conn)
+
+    assert status.last_call_at is not None
+    assert status.last_call_at > old_call_at
+    assert status.staleness_seconds is not None
+    assert status.staleness_seconds < 5.0

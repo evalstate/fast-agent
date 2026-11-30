@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
@@ -25,6 +25,7 @@ from fast_agent.commands.handlers import agent_cards as agent_card_handlers
 from fast_agent.commands.handlers import cards_manager as cards_handlers
 from fast_agent.commands.handlers import compact as compact_handlers
 from fast_agent.commands.handlers import display as display_handlers
+from fast_agent.commands.handlers import events as events_handlers
 from fast_agent.commands.handlers import history as history_handlers
 from fast_agent.commands.handlers import mcp_runtime as mcp_runtime_handlers
 from fast_agent.commands.handlers import model as model_handlers
@@ -57,6 +58,7 @@ from fast_agent.ui.command_payloads import (
     CompactCommand,
     CreateSessionCommand,
     EnvironmentCommand,
+    EventsCommand,
     ExportSessionCommand,
     ForkSessionCommand,
     HashAgentCommand,
@@ -174,10 +176,32 @@ class _PluginCommandRequest:
     base_path: Path | None
 
 
-@dataclass(frozen=True)
-class _DispatchStep:
-    name: str
-    run: Callable[[], Awaitable[DispatchResult | None]]
+@dataclass(frozen=True, slots=True)
+class _DispatchRequest:
+    owner: "InteractivePrompt"
+    prompt_provider: "AgentApp"
+    agent: str
+    available_agents_set: set[str]
+    merge_pinned_agents: Callable[[list[str]], list[str]]
+    buffer_prefill: str = ""
+    shell_working_dir: Path | None = None
+    session_manager: "SessionManager | None" = None
+
+    def command_context(self) -> CommandContext:
+        return build_command_context(
+            self.prompt_provider,
+            self.agent,
+            session_manager=self.session_manager,
+        )
+
+    async def run_handler(self, handler: CommandOutcomeHandler) -> CommandOutcome:
+        context = self.command_context()
+        outcome = await handler(context)
+        await emit_command_outcome(context, outcome)
+        return outcome
+
+
+_PayloadDispatcher = Callable[[CommandPayload, _DispatchRequest], Awaitable[DispatchResult | None]]
 
 
 CommandOutcomeHandler = Callable[[CommandContext], Awaitable[CommandOutcome]]
@@ -275,6 +299,12 @@ _COMMAND_OUTCOME_ROUTES: tuple[_CommandOutcomeRoute, ...] = (
         "display",
         "process_view",
         display_handlers.handle_processes,
+    ),
+    _CommandOutcomeRoute(
+        EventsCommand,
+        "display",
+        "argument",
+        events_handlers.handle_events,
     ),
     _CommandOutcomeRoute(
         CheckCommand,
@@ -453,6 +483,23 @@ def _command_route_handler(
     return partial(route.handler, agent_name=agent, value=value_payload.value)
 
 
+def _group_route_handler(
+    payload: CommandPayload,
+    req: _DispatchRequest,
+    *,
+    group: _CommandRouteGroup,
+) -> CommandOutcomeHandler | None:
+    route = _command_route(payload, group=group)
+    if route is None:
+        return None
+    return _command_route_handler(
+        payload,
+        route=route,
+        prompt_provider=req.prompt_provider,
+        agent=req.agent,
+    )
+
+
 async def _run_command_handler(
     *,
     prompt_provider: "AgentApp",
@@ -467,16 +514,13 @@ async def _run_command_handler(
 
 
 async def _local_attach_paths(
-    *,
-    prompt_provider: "AgentApp",
-    agent_name: str,
+    req: _DispatchRequest,
     paths: tuple[str, ...],
-    session_manager: "SessionManager | None",
 ) -> list[str] | None:
     if paths:
         return list(paths)
 
-    context = build_command_context(prompt_provider, agent_name, session_manager=session_manager)
+    context = req.command_context()
     prompted_path = await context.io.prompt_text(
         "Attach file path or HTTP(S) URL:",
         allow_empty=False,
@@ -517,12 +561,7 @@ def _attachment_tokens(
 
 async def _dispatch_attach_command(
     payload: AttachCommand,
-    *,
-    prompt_provider: "AgentApp",
-    agent_name: str,
-    buffer_prefill: str,
-    shell_working_dir: "Path | None",
-    session_manager: "SessionManager | None",
+    req: _DispatchRequest,
 ) -> DispatchResult:
     result = DispatchResult(handled=True)
     if payload.error:
@@ -530,35 +569,28 @@ async def _dispatch_attach_command(
         return result
 
     if payload.clear:
-        result.buffer_prefill = strip_local_attachment_tokens(buffer_prefill)
+        result.buffer_prefill = strip_local_attachment_tokens(req.buffer_prefill)
         return result
 
-    paths = await _local_attach_paths(
-        prompt_provider=prompt_provider,
-        agent_name=agent_name,
-        paths=payload.paths,
-        session_manager=session_manager,
-    )
+    paths = await _local_attach_paths(req, payload.paths)
     if paths is None:
-        result.buffer_prefill = buffer_prefill
+        result.buffer_prefill = req.buffer_prefill
         return result
 
-    tokens = _attachment_tokens(paths, shell_working_dir=shell_working_dir)
-    result.buffer_prefill = append_attachment_tokens(buffer_prefill, tokens)
+    tokens = _attachment_tokens(paths, shell_working_dir=req.shell_working_dir)
+    result.buffer_prefill = append_attachment_tokens(req.buffer_prefill, tokens)
     return result
 
 
 async def _dispatch_switch_agent_command(
     payload: SwitchAgentCommand,
-    *,
-    prompt_provider: "AgentApp",
-    available_agents_set: set[str],
+    req: _DispatchRequest,
 ) -> DispatchResult:
     result = DispatchResult(handled=True)
-    if payload.agent_name in available_agents_set:
+    if payload.agent_name in req.available_agents_set:
         result.next_agent = payload.agent_name
         rich_print()
-        await enhanced_prompt._display_agent_info_helper(payload.agent_name, prompt_provider)
+        await enhanced_prompt._display_agent_info_helper(payload.agent_name, req.prompt_provider)
         return result
 
     _print_styled(f"Agent '{payload.agent_name}' not found", "red")
@@ -567,11 +599,10 @@ async def _dispatch_switch_agent_command(
 
 def _dispatch_hash_agent_command(
     payload: HashAgentCommand,
-    *,
-    available_agents_set: set[str],
+    req: _DispatchRequest,
 ) -> DispatchResult:
     result = DispatchResult(handled=True)
-    if payload.agent_name not in available_agents_set:
+    if payload.agent_name not in req.available_agents_set:
         _print_styled(f"Agent '{payload.agent_name}' not found", "red")
         return result
     if not payload.message:
@@ -587,37 +618,17 @@ def _dispatch_hash_agent_command(
 
 async def _dispatch_local_ui_payload(
     payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    available_agents_set: set[str],
-    agent_name: str,
-    buffer_prefill: str,
-    shell_working_dir: Path | None = None,
-    session_manager: "SessionManager | None" = None,
+    req: _DispatchRequest,
 ) -> DispatchResult | None:
     match payload:
         case InterruptCommand():
             raise KeyboardInterrupt()
         case SwitchAgentCommand():
-            return await _dispatch_switch_agent_command(
-                payload,
-                prompt_provider=prompt_provider,
-                available_agents_set=available_agents_set,
-            )
+            return await _dispatch_switch_agent_command(payload, req)
         case HashAgentCommand():
-            return _dispatch_hash_agent_command(
-                payload,
-                available_agents_set=available_agents_set,
-            )
+            return _dispatch_hash_agent_command(payload, req)
         case AttachCommand():
-            return await _dispatch_attach_command(
-                payload,
-                prompt_provider=prompt_provider,
-                agent_name=agent_name,
-                buffer_prefill=buffer_prefill,
-                shell_working_dir=shell_working_dir,
-                session_manager=session_manager,
-            )
+            return await _dispatch_attach_command(payload, req)
         case _:
             return _dispatch_simple_local_ui_payload(payload)
 
@@ -669,21 +680,13 @@ def _dispatch_simple_local_ui_payload(payload: CommandPayload) -> DispatchResult
 
 async def _dispatch_prompt_payload(
     payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-    session_manager: "SessionManager | None",
+    req: _DispatchRequest,
 ) -> DispatchResult | None:
-    handler = _prompt_handler(payload, agent=agent)
+    handler = _prompt_handler(payload, agent=req.agent)
     if handler is None:
         return None
 
-    outcome = await _run_command_handler(
-        prompt_provider=prompt_provider,
-        agent=agent,
-        handler=handler,
-        session_manager=session_manager,
-    )
+    outcome = await req.run_handler(handler)
     result = DispatchResult(handled=True)
     if isinstance(payload, (SelectPromptCommand, LoadPromptCommand)):
         result.buffer_prefill = outcome.buffer_prefill
@@ -718,44 +721,20 @@ def _prompt_handler(
 
 async def _dispatch_catalog_payload(
     payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-    buffer_prefill: str,
-    session_manager: "SessionManager | None",
+    req: _DispatchRequest,
 ) -> DispatchResult | None:
-    handler = _catalog_handler(payload, prompt_provider=prompt_provider, agent=agent)
+    handler = _group_route_handler(payload, req, group="catalog")
     if handler is None:
         return None
 
-    outcome = await _run_command_handler(
-        prompt_provider=prompt_provider,
-        agent=agent,
-        handler=handler,
-        session_manager=session_manager,
-    )
+    outcome = await req.run_handler(handler)
     result = DispatchResult(handled=True)
     if outcome.buffer_prefill:
         # Catalog commands (e.g. `/tools add`) contribute text to the draft, not replace it.
-        result.buffer_prefill = append_attachment_tokens(buffer_prefill, [outcome.buffer_prefill])
+        result.buffer_prefill = append_attachment_tokens(
+            req.buffer_prefill, [outcome.buffer_prefill]
+        )
     return result
-
-
-def _catalog_handler(
-    payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-) -> CommandOutcomeHandler | None:
-    route = _command_route(payload, group="catalog")
-    if route is None:
-        return None
-    return _command_route_handler(
-        payload,
-        route=route,
-        prompt_provider=prompt_provider,
-        agent=agent,
-    )
 
 
 def _default_a2a_agent_name(existing: set[str]) -> str:
@@ -784,12 +763,8 @@ def _print_a2a_help() -> None:
 
 
 async def _dispatch_a2a_payload(
-    owner: "InteractivePrompt",
     payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-    available_agents_set: set[str],
+    req: _DispatchRequest,
 ) -> DispatchResult | None:
     if not isinstance(payload, A2ACommand):
         return None
@@ -805,7 +780,9 @@ async def _dispatch_a2a_payload(
 
     if payload.action == "list":
         names = sorted(
-            name for name in available_agents_set if owner.agent_types.get(name) == AgentType.A2A
+            name
+            for name in req.available_agents_set
+            if req.owner.agent_types.get(name) == AgentType.A2A
         )
         if not names:
             rich_print("[yellow]No A2A agents are currently registered.[/yellow]")
@@ -816,18 +793,13 @@ async def _dispatch_a2a_payload(
         return result
 
     if payload.action == "connect":
-        return await _dispatch_a2a_connect_payload(
-            owner,
-            payload,
-            prompt_provider=prompt_provider,
-            available_agents_set=available_agents_set,
-        )
+        return await _dispatch_a2a_connect_payload(payload, req)
 
     if payload.action in {"status", "tasks", "card", "reset", "transport"}:
         from fast_agent.a2a.remote_agent import A2ARemoteAgent
 
-        target = payload.argument or agent
-        remote_agent = owner._get_agent_or_warn(prompt_provider, target)
+        target = payload.argument or req.agent
+        remote_agent = req.owner._get_agent_or_warn(req.prompt_provider, target)
         if remote_agent is None:
             return result
         if not isinstance(remote_agent, A2ARemoteAgent):
@@ -844,11 +816,8 @@ async def _dispatch_a2a_payload(
 
 
 async def _dispatch_a2a_connect_payload(
-    owner: "InteractivePrompt",
     payload: A2ACommand,
-    *,
-    prompt_provider: "AgentApp",
-    available_agents_set: set[str],
+    req: _DispatchRequest,
 ) -> DispatchResult:
     result = DispatchResult(handled=True)
     request, error = parse_a2a_connect_arguments(payload.argument)
@@ -856,8 +825,8 @@ async def _dispatch_a2a_connect_payload(
         rich_print(f"[red]{error}[/red]")
         return result
 
-    name = request.name or _default_a2a_agent_name(available_agents_set)
-    if name in available_agents_set:
+    name = request.name or _default_a2a_agent_name(req.available_agents_set)
+    if name in req.available_agents_set:
         rich_print(f"[red]Agent '{name}' already exists. Choose --name NAME.[/red]")
         return result
 
@@ -879,12 +848,12 @@ async def _dispatch_a2a_connect_payload(
         rich_print(f"[red]Unable to connect to A2A agent: {exc}[/red]")
         return result
 
-    agents = cast("dict[str, Any]", prompt_provider.registered_agents())
+    agents = cast("dict[str, Any]", req.prompt_provider.registered_agents())
     agents[name] = remote_agent
-    prompt_provider._apply_agent_registry()
-    owner.agent_types[name] = AgentType.A2A
+    req.prompt_provider._apply_agent_registry()
+    req.owner.agent_types[name] = AgentType.A2A
     result.next_agent = name
-    result.available_agents = prompt_provider.visible_agent_names(force_include=name)
+    result.available_agents = req.prompt_provider.visible_agent_names(force_include=name)
     result.available_agents_set = set(result.available_agents)
     rich_print(f"[green]Connected A2A agent '{name}'.[/green]")
     rich_print(f"  URL: {request.url}")
@@ -956,30 +925,14 @@ def _dispatch_a2a_existing_agent_action(
 
 async def _dispatch_display_payload(
     payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-    session_manager: "SessionManager | None",
+    req: _DispatchRequest,
 ) -> DispatchResult | None:
-    route = _command_route(payload, group="display")
-    if route is None:
-        return None
-    handler = _command_route_handler(
-        payload,
-        route=route,
-        prompt_provider=prompt_provider,
-        agent=agent,
-    )
+    handler = _group_route_handler(payload, req, group="display")
     if handler is None:
         return None
 
-    await _run_command_handler(
-        prompt_provider=prompt_provider,
-        agent=agent,
-        handler=handler,
-        session_manager=session_manager,
-    )
-    return DispatchResult(handled=True)
+    outcome = await req.run_handler(handler)
+    return DispatchResult(handled=True, buffer_prefill=outcome.buffer_prefill)
 
 
 def _history_command_target_agent(payload: CommandPayload) -> str | None:
@@ -1061,26 +1014,20 @@ def _history_handler(
     return handler
 
 
-def _history_target_missing(
-    owner: "InteractivePrompt",
-    *,
-    prompt_provider: "AgentApp",
-    payload: CommandPayload,
-) -> bool:
+def _history_target_missing(payload: CommandPayload, req: _DispatchRequest) -> bool:
     target_agent = _history_command_target_agent(payload)
-    return bool(target_agent and owner._get_agent_or_warn(prompt_provider, target_agent) is None)
+    return bool(
+        target_agent and req.owner._get_agent_or_warn(req.prompt_provider, target_agent) is None
+    )
 
 
 def _dispatch_history_show_command(
-    owner: "InteractivePrompt",
     payload: HistoryViewCommand,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
+    req: _DispatchRequest,
 ) -> DispatchResult:
     result = DispatchResult(handled=True)
-    target_name = payload.agent or agent
-    target = owner._get_history_agent_or_warn(prompt_provider, target_name)
+    target_name = payload.agent or req.agent
+    target = req.owner._get_history_agent_or_warn(req.prompt_provider, target_name)
     if target is None:
         return result
 
@@ -1092,10 +1039,7 @@ def _dispatch_history_show_command(
 
 async def _dispatch_mcp_connect_command(
     payload: McpConnectCommand,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-    session_manager: "SessionManager | None",
+    req: _DispatchRequest,
 ) -> DispatchResult:
     result = DispatchResult(handled=True)
     if payload.error:
@@ -1105,11 +1049,11 @@ async def _dispatch_mcp_connect_command(
         rich_print("[red]Connection target is required[/red]")
         return result
 
-    context = build_command_context(prompt_provider, agent, session_manager=session_manager)
+    context = req.command_context()
     outcome = await handle_mcp_connect(
         context=context,
-        prompt_provider=prompt_provider,
-        agent=agent,
+        prompt_provider=req.prompt_provider,
+        agent=req.agent,
         request=payload.request,
         resolve_configured_name=payload.resolve_configured_name,
     )
@@ -1126,29 +1070,9 @@ def _mcp_server_command_error(server_name: str | None, error: str | None) -> str
     return None
 
 
-def _mcp_handler(
-    payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-) -> CommandOutcomeHandler | None:
-    route = _command_route(payload, group="mcp")
-    if route is None:
-        return None
-    return _command_route_handler(
-        payload,
-        route=route,
-        prompt_provider=prompt_provider,
-        agent=agent,
-    )
-
-
 async def _dispatch_warm_payload(
     payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-    session_manager: "SessionManager | None",
+    req: _DispatchRequest,
 ) -> DispatchResult | None:
     if not isinstance(payload, WarmCommand):
         return None
@@ -1156,11 +1080,14 @@ async def _dispatch_warm_payload(
     if payload.error:
         _print_styled(payload.error, "red")
         return DispatchResult(handled=True)
-    context = build_command_context(prompt_provider, agent, session_manager=session_manager)
-    outcome = await warm_handlers.handle_warm(
-        context, agent_name=agent, action=payload.action, minutes=payload.minutes
+    await req.run_handler(
+        partial(
+            warm_handlers.handle_warm,
+            agent_name=req.agent,
+            action=payload.action,
+            minutes=payload.minutes,
+        )
     )
-    await emit_command_outcome(context, outcome)
     return DispatchResult(handled=True)
 
 
@@ -1198,39 +1125,33 @@ async def _dispatch_compact_payload(
     return result
 
 
-async def _dispatch_history_payload(
-    owner: "InteractivePrompt",
+async def _dispatch_compact_request(
     payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-    session_manager: "SessionManager | None",
+    req: _DispatchRequest,
+) -> DispatchResult | None:
+    return await _dispatch_compact_payload(
+        payload,
+        prompt_provider=req.prompt_provider,
+        agent=req.agent,
+        session_manager=req.session_manager,
+    )
+
+
+async def _dispatch_history_payload(
+    payload: CommandPayload,
+    req: _DispatchRequest,
 ) -> DispatchResult | None:
     result = DispatchResult(handled=True)
     match payload:
         case HistoryViewCommand(view="table"):
-            return _dispatch_history_show_command(
-                owner,
-                payload,
-                prompt_provider=prompt_provider,
-                agent=agent,
-            )
+            return _dispatch_history_show_command(payload, req)
         case _:
-            handler = _history_handler(payload, agent=agent)
+            handler = _history_handler(payload, agent=req.agent)
             if handler is None:
                 return None
-            if _history_target_missing(
-                owner,
-                prompt_provider=prompt_provider,
-                payload=payload,
-            ):
+            if _history_target_missing(payload, req):
                 return result
-            outcome = await _run_command_handler(
-                prompt_provider=prompt_provider,
-                agent=agent,
-                handler=handler,
-                session_manager=session_manager,
-            )
+            outcome = await req.run_handler(handler)
             if isinstance(payload, HistoryRewindCommand):
                 result.buffer_prefill = outcome.buffer_prefill
             return result
@@ -1238,26 +1159,14 @@ async def _dispatch_history_payload(
 
 async def _dispatch_mcp_payload(
     payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-    session_manager: "SessionManager | None",
+    req: _DispatchRequest,
 ) -> DispatchResult | None:
     result = DispatchResult(handled=True)
     match payload:
         case McpConnectCommand():
-            return await _dispatch_mcp_connect_command(
-                payload,
-                prompt_provider=prompt_provider,
-                agent=agent,
-                session_manager=session_manager,
-            )
+            return await _dispatch_mcp_connect_command(payload, req)
         case _:
-            handler = _mcp_handler(
-                payload,
-                prompt_provider=prompt_provider,
-                agent=agent,
-            )
+            handler = _group_route_handler(payload, req, group="mcp")
             if handler is None:
                 if isinstance(
                     payload,
@@ -1270,61 +1179,26 @@ async def _dispatch_mcp_payload(
                 ):
                     return result
                 return None
-            await _run_command_handler(
-                prompt_provider=prompt_provider,
-                agent=agent,
-                handler=handler,
-                session_manager=session_manager,
-            )
+            await req.run_handler(handler)
             return result
 
 
 async def _dispatch_model_payload(
     payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-    session_manager: "SessionManager | None",
+    req: _DispatchRequest,
 ) -> DispatchResult | None:
-    result = DispatchResult(handled=True)
-    handler = _model_handler(payload, prompt_provider=prompt_provider, agent=agent)
+    handler = _group_route_handler(payload, req, group="model")
     if handler is not None:
-        await _run_command_handler(
-            prompt_provider=prompt_provider,
-            agent=agent,
-            handler=handler,
-            session_manager=session_manager,
-        )
-        return result
+        await req.run_handler(handler)
+        return DispatchResult(handled=True)
 
     if not isinstance(payload, ModelSwitchCommand):
         return None
 
-    context = build_command_context(prompt_provider, agent, session_manager=session_manager)
-    outcome = await model_handlers.handle_model_switch(
-        context,
-        agent_name=agent,
-        value=payload.value,
+    await req.run_handler(
+        partial(model_handlers.handle_model_switch, agent_name=req.agent, value=payload.value)
     )
-    await emit_command_outcome(context, outcome)
-    return result
-
-
-def _model_handler(
-    payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-) -> CommandOutcomeHandler | None:
-    route = _command_route(payload, group="model")
-    if route is None:
-        return None
-    return _command_route_handler(
-        payload,
-        route=route,
-        prompt_provider=prompt_provider,
-        agent=agent,
-    )
+    return DispatchResult(handled=True)
 
 
 async def _dispatch_create_session_command(
@@ -1494,65 +1368,55 @@ async def _dispatch_session_payload(
             return result
 
 
-def _refresh_available_agents(
-    owner: "InteractivePrompt",
-    prompt_provider: "AgentApp",
-    merge_pinned_agents: Callable[[list[str]], list[str]],
+async def _dispatch_session_request(
+    payload: CommandPayload,
+    req: _DispatchRequest,
+) -> DispatchResult | None:
+    return await _dispatch_session_payload(
+        payload,
+        prompt_provider=req.prompt_provider,
+        agent=req.agent,
+        session_manager=req.session_manager,
+    )
+
+
+def _refresh_dispatch_agents(
+    result: DispatchResult,
+    req: _DispatchRequest,
 ) -> tuple[list[str], set[str]]:
-    base_agent_names = list(prompt_provider.visible_agent_names())
-    next_available_agents = merge_pinned_agents(base_agent_names)
+    base_agent_names = list(req.prompt_provider.visible_agent_names())
+    next_available_agents = req.merge_pinned_agents(base_agent_names)
     force_include = next_available_agents[0] if next_available_agents else None
-    owner.agent_types = prompt_provider.visible_agent_types(force_include=force_include)
+    req.owner.agent_types = req.prompt_provider.visible_agent_types(force_include=force_include)
     next_available_agents_set = set(next_available_agents)
     enhanced_prompt.available_agents = set(next_available_agents)
+    result.available_agents = next_available_agents
+    result.available_agents_set = next_available_agents_set
     return next_available_agents, next_available_agents_set
 
 
 def _apply_refresh_preferences(
+    req: _DispatchRequest,
     *,
-    prompt_provider: "AgentApp",
-    current_agent: str,
     next_available_agents: list[str],
     next_available_agents_set: set[str],
 ) -> str | None:
-    refresh_result = prompt_provider.latest_refresh_result()
+    refresh_result = req.prompt_provider.latest_refresh_result()
     for warning in refresh_result.warnings:
         rich_print(Text(warning, style="yellow"))
     preferred_agent = refresh_result.active_agent
     if preferred_agent and preferred_agent in next_available_agents_set:
         return preferred_agent
-    if current_agent in next_available_agents_set:
+    if req.agent in next_available_agents_set:
         return None
     if next_available_agents:
         return next_available_agents[0]
     return None
 
 
-def _refresh_dispatch_agents(
-    result: DispatchResult,
-    *,
-    owner: "InteractivePrompt",
-    prompt_provider: "AgentApp",
-    merge_pinned_agents: Callable[[list[str]], list[str]],
-) -> tuple[list[str], set[str]]:
-    next_available_agents, next_available_agents_set = _refresh_available_agents(
-        owner,
-        prompt_provider,
-        merge_pinned_agents,
-    )
-    result.available_agents = next_available_agents
-    result.available_agents_set = next_available_agents_set
-    return next_available_agents, next_available_agents_set
-
-
 async def _dispatch_agent_card_payload(
-    owner: "InteractivePrompt",
     payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-    merge_pinned_agents: Callable[[list[str]], list[str]],
-    session_manager: "SessionManager | None",
+    req: _DispatchRequest,
 ) -> DispatchResult | None:
     result = DispatchResult(handled=True)
     match payload:
@@ -1566,63 +1430,50 @@ async def _dispatch_agent_card_payload(
             if error:
                 _print_styled(error, "red")
                 return result
-            context = build_command_context(
-                prompt_provider,
-                agent,
-                session_manager=session_manager,
-            )
             if action == "show":
-                outcome = await agent_card_handlers.handle_card_show(
-                    context,
-                    manager=prompt_provider,
-                    current_agent=agent,
-                    target_agent=target_agent,
+                outcome = await req.run_handler(
+                    partial(
+                        agent_card_handlers.handle_card_show,
+                        manager=req.prompt_provider,
+                        current_agent=req.agent,
+                        target_agent=target_agent,
+                    )
                 )
             else:
-                outcome = await agent_card_handlers.handle_card_load(
-                    context,
-                    manager=prompt_provider,
-                    filename=source,
-                    add_tool=as_tool,
-                    remove_tool=False,
-                    current_agent=agent,
+                outcome = await req.run_handler(
+                    partial(
+                        agent_card_handlers.handle_card_load,
+                        manager=req.prompt_provider,
+                        filename=source,
+                        add_tool=as_tool,
+                        remove_tool=False,
+                        current_agent=req.agent,
+                    )
                 )
-            await emit_command_outcome(context, outcome)
             if outcome.requires_refresh:
                 next_available_agents, next_available_agents_set = _refresh_dispatch_agents(
-                    result,
-                    owner=owner,
-                    prompt_provider=prompt_provider,
-                    merge_pinned_agents=merge_pinned_agents,
+                    result, req
                 )
-                if agent not in next_available_agents_set:
+                if req.agent not in next_available_agents_set:
                     if next_available_agents:
                         result.next_agent = next_available_agents[0]
                     else:
                         rich_print("[red]No agents available after load.[/red]")
                         result.should_return = True
             return result
-        case AgentCommand(
-            action=action,
-            agent_name=agent_name,
-            error=error,
-        ):
+        case AgentCommand(action=action, agent_name=agent_name, error=error):
             if error:
                 _print_styled(error, "red")
                 return result
-            context = build_command_context(
-                prompt_provider,
-                agent,
-                session_manager=session_manager,
+            outcome = await req.run_handler(
+                partial(
+                    agent_card_handlers.handle_agent_command,
+                    manager=req.prompt_provider,
+                    current_agent=req.agent,
+                    action=action,
+                    target_agent=agent_name,
+                )
             )
-            outcome = await agent_card_handlers.handle_agent_command(
-                context,
-                manager=prompt_provider,
-                current_agent=agent,
-                action=action,
-                target_agent=agent_name,
-            )
-            await emit_command_outcome(context, outcome)
             result.next_agent = outcome.switch_agent
             return result
         case _:
@@ -1631,10 +1482,7 @@ async def _dispatch_agent_card_payload(
 
 async def _dispatch_subagents_payload(
     payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-    session_manager: "SessionManager | None",
+    req: _DispatchRequest,
 ) -> DispatchResult | None:
     if not isinstance(payload, SubagentsCommand):
         return None
@@ -1643,73 +1491,40 @@ async def _dispatch_subagents_payload(
     if payload.error is not None:
         _print_styled(payload.error, "red")
         return result
-    context = build_command_context(
-        prompt_provider,
-        agent,
-        session_manager=session_manager,
+    await req.run_handler(
+        partial(
+            subagents_handlers.handle_subagents_command,
+            agent_name=req.agent,
+            action=payload.action,
+        )
     )
-    outcome = await subagents_handlers.handle_subagents_command(
-        context,
-        agent_name=agent,
-        action=payload.action,
-    )
-    await emit_command_outcome(context, outcome)
     return result
 
 
 async def _dispatch_reload_payload(
-    owner: "InteractivePrompt",
     payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-    merge_pinned_agents: Callable[[list[str]], list[str]],
-    session_manager: "SessionManager | None",
+    req: _DispatchRequest,
 ) -> DispatchResult | None:
+    if not isinstance(payload, ReloadAgentsCommand):
+        return None
+
     result = DispatchResult(handled=True)
-    match payload:
-        case ReloadAgentsCommand():
-            context = build_command_context(
-                prompt_provider,
-                agent,
-                session_manager=session_manager,
-            )
-            outcome = await agent_card_handlers.handle_reload_agents(
-                context,
-                manager=prompt_provider,
-            )
-            await emit_command_outcome(context, outcome)
-            if outcome.requires_refresh:
-                next_available_agents, next_available_agents_set = _refresh_dispatch_agents(
-                    result,
-                    owner=owner,
-                    prompt_provider=prompt_provider,
-                    merge_pinned_agents=merge_pinned_agents,
-                )
-                next_agent = _apply_refresh_preferences(
-                    prompt_provider=prompt_provider,
-                    current_agent=agent,
-                    next_available_agents=next_available_agents,
-                    next_available_agents_set=next_available_agents_set,
-                )
-                if next_agent is not None:
-                    result.next_agent = next_agent
-                elif not next_available_agents:
-                    rich_print("[red]No agents available after reload.[/red]")
-                    result.should_return = True
-            return result
-        case _:
-            return None
-
-
-async def _first_dispatch_result(
-    dispatchers: Sequence[_DispatchStep],
-) -> DispatchResult | None:
-    for dispatcher in dispatchers:
-        result = await dispatcher.run()
-        if result is not None:
-            return result
-    return None
+    outcome = await req.run_handler(
+        partial(agent_card_handlers.handle_reload_agents, manager=req.prompt_provider)
+    )
+    if outcome.requires_refresh:
+        next_available_agents, next_available_agents_set = _refresh_dispatch_agents(result, req)
+        next_agent = _apply_refresh_preferences(
+            req,
+            next_available_agents=next_available_agents,
+            next_available_agents_set=next_available_agents_set,
+        )
+        if next_agent is not None:
+            result.next_agent = next_agent
+        elif not next_available_agents:
+            rich_print("[red]No agents available after reload.[/red]")
+            result.should_return = True
+    return result
 
 
 async def dispatch_command_payload(
@@ -1726,160 +1541,21 @@ async def dispatch_command_payload(
     session_manager: "SessionManager | None" = None,
 ) -> DispatchResult:
     del available_agents
-
-    result = await _first_dispatch_result(
-        (
-            _DispatchStep(
-                name="plugin command fallback",
-                run=lambda: _dispatch_plugin_command_payload(
-                    owner,
-                    payload,
-                    prompt_provider=prompt_provider,
-                    agent=agent,
-                    available_agents_set=available_agents_set,
-                    merge_pinned_agents=merge_pinned_agents,
-                    shell_working_dir=shell_working_dir,
-                    session_manager=session_manager,
-                ),
-            ),
-            _DispatchStep(
-                name="local UI command",
-                run=lambda: _dispatch_local_ui_payload(
-                    payload,
-                    prompt_provider=prompt_provider,
-                    available_agents_set=available_agents_set,
-                    agent_name=agent,
-                    buffer_prefill=buffer_prefill,
-                    shell_working_dir=shell_working_dir,
-                    session_manager=session_manager,
-                ),
-            ),
-            _DispatchStep(
-                name="prompt command",
-                run=lambda: _dispatch_prompt_payload(
-                    payload,
-                    prompt_provider=prompt_provider,
-                    agent=agent,
-                    session_manager=session_manager,
-                ),
-            ),
-            _DispatchStep(
-                name="catalog command",
-                run=lambda: _dispatch_catalog_payload(
-                    payload,
-                    prompt_provider=prompt_provider,
-                    agent=agent,
-                    buffer_prefill=buffer_prefill,
-                    session_manager=session_manager,
-                ),
-            ),
-            _DispatchStep(
-                name="a2a command",
-                run=lambda: _dispatch_a2a_payload(
-                    owner,
-                    payload,
-                    prompt_provider=prompt_provider,
-                    agent=agent,
-                    available_agents_set=available_agents_set,
-                ),
-            ),
-            _DispatchStep(
-                name="display command",
-                run=lambda: _dispatch_display_payload(
-                    payload,
-                    prompt_provider=prompt_provider,
-                    agent=agent,
-                    session_manager=session_manager,
-                ),
-            ),
-            _DispatchStep(
-                name="compact command",
-                run=lambda: _dispatch_compact_payload(
-                    payload,
-                    prompt_provider=prompt_provider,
-                    agent=agent,
-                    session_manager=session_manager,
-                ),
-            ),
-            _DispatchStep(
-                name="warm command",
-                run=lambda: _dispatch_warm_payload(
-                    payload,
-                    prompt_provider=prompt_provider,
-                    agent=agent,
-                    session_manager=session_manager,
-                ),
-            ),
-            _DispatchStep(
-                name="history command",
-                run=lambda: _dispatch_history_payload(
-                    owner,
-                    payload,
-                    prompt_provider=prompt_provider,
-                    agent=agent,
-                    session_manager=session_manager,
-                ),
-            ),
-            _DispatchStep(
-                name="mcp command",
-                run=lambda: _dispatch_mcp_payload(
-                    payload,
-                    prompt_provider=prompt_provider,
-                    agent=agent,
-                    session_manager=session_manager,
-                ),
-            ),
-            _DispatchStep(
-                name="model command",
-                run=lambda: _dispatch_model_payload(
-                    payload,
-                    prompt_provider=prompt_provider,
-                    agent=agent,
-                    session_manager=session_manager,
-                ),
-            ),
-            _DispatchStep(
-                name="session command",
-                run=lambda: _dispatch_session_payload(
-                    payload,
-                    prompt_provider=prompt_provider,
-                    agent=agent,
-                    session_manager=session_manager,
-                ),
-            ),
-            _DispatchStep(
-                name="subagents command",
-                run=lambda: _dispatch_subagents_payload(
-                    payload,
-                    prompt_provider=prompt_provider,
-                    agent=agent,
-                    session_manager=session_manager,
-                ),
-            ),
-            _DispatchStep(
-                name="agent/card command",
-                run=lambda: _dispatch_agent_card_payload(
-                    owner,
-                    payload,
-                    prompt_provider=prompt_provider,
-                    agent=agent,
-                    merge_pinned_agents=merge_pinned_agents,
-                    session_manager=session_manager,
-                ),
-            ),
-            _DispatchStep(
-                name="reload command",
-                run=lambda: _dispatch_reload_payload(
-                    owner,
-                    payload,
-                    prompt_provider=prompt_provider,
-                    agent=agent,
-                    merge_pinned_agents=merge_pinned_agents,
-                    session_manager=session_manager,
-                ),
-            ),
-        )
+    req = _DispatchRequest(
+        owner=owner,
+        prompt_provider=prompt_provider,
+        agent=agent,
+        available_agents_set=available_agents_set,
+        merge_pinned_agents=merge_pinned_agents,
+        buffer_prefill=buffer_prefill,
+        shell_working_dir=shell_working_dir,
+        session_manager=session_manager,
     )
+    result: DispatchResult | None = None
+    for dispatcher in _PAYLOAD_DISPATCHERS:
+        result = await dispatcher(payload, req)
+        if result is not None:
+            break
     if result is not None:
         from fast_agent.integrations.herdr_session import report_current_session
 
@@ -1989,6 +1665,8 @@ def _plugin_command_context(
     prompt_provider: "AgentApp",
     shell_working_dir: Path | None,
 ) -> PluginCommandActionContext:
+    from fast_agent.session.subagent_runs import with_hc_child_user_turn_usage
+
     return PluginCommandActionContext(
         command_name=command_name,
         arguments=arguments,
@@ -2000,7 +1678,10 @@ def _plugin_command_context(
             current_agent_name=current_agent.name,
         ),
         is_tui=True,
-        user_turn_usage=prompt_provider.user_turn_usage,
+        user_turn_usage=with_hc_child_user_turn_usage(
+            prompt_provider.user_turn_usage,
+            context.resolve_session_manager(),
+        ),
     )
 
 
@@ -2054,7 +1735,11 @@ def _plugin_action_outcome(
             post_content=post_content,
         )
     elif action_result.message:
-        outcome.add_message(action_result.message, post_content=post_content)
+        if post_content is not None:
+            outcome.add_message("", render_markdown=True, post_content=post_content)
+            outcome.add_message(action_result.message)
+        else:
+            outcome.add_message(action_result.message)
     elif post_content is not None:
         outcome.add_message("", render_markdown=True, post_content=post_content)
     return outcome
@@ -2068,51 +1753,27 @@ def _plugin_dispatch_result(outcome: CommandOutcome) -> DispatchResult:
     )
 
 
-def _refresh_plugin_dispatch_agents(
-    result: DispatchResult,
-    *,
-    owner: "InteractivePrompt",
-    prompt_provider: "AgentApp",
-    merge_pinned_agents: Callable[[list[str]], list[str]],
-) -> set[str]:
-    next_available_agents, next_available_agents_set = _refresh_available_agents(
-        owner,
-        prompt_provider,
-        merge_pinned_agents,
-    )
-    result.available_agents = next_available_agents
-    result.available_agents_set = next_available_agents_set
-    return next_available_agents_set
-
-
 async def _dispatch_plugin_command_payload(
-    owner: "InteractivePrompt",
     payload: CommandPayload,
-    *,
-    prompt_provider: "AgentApp",
-    agent: str,
-    available_agents_set: set[str],
-    merge_pinned_agents: Callable[[list[str]], list[str]],
-    shell_working_dir: Path | None,
-    session_manager: "SessionManager | None",
+    req: _DispatchRequest,
 ) -> DispatchResult | None:
     request = _plugin_command_request(
         payload,
-        prompt_provider=prompt_provider,
-        agent=agent,
+        prompt_provider=req.prompt_provider,
+        agent=req.agent,
     )
     if request is None:
         return None
 
     try:
-        context = build_command_context(prompt_provider, agent, session_manager=session_manager)
+        context = req.command_context()
         plugin_context = _plugin_command_context(
             command_name=request.command_name,
             arguments=request.arguments,
             current_agent=request.agent,
             context=context,
-            prompt_provider=prompt_provider,
-            shell_working_dir=shell_working_dir,
+            prompt_provider=req.prompt_provider,
+            shell_working_dir=req.shell_working_dir,
         )
         action_result = await _execute_plugin_command_action(
             command_name=request.command_name,
@@ -2137,13 +1798,9 @@ async def _dispatch_plugin_command_payload(
     await emit_command_outcome(context, outcome)
     result = _plugin_dispatch_result(outcome)
 
+    available_agents_set = req.available_agents_set
     if outcome.requires_refresh:
-        available_agents_set = _refresh_plugin_dispatch_agents(
-            result,
-            owner=owner,
-            prompt_provider=prompt_provider,
-            merge_pinned_agents=merge_pinned_agents,
-        )
+        _, available_agents_set = _refresh_dispatch_agents(result, req)
 
     if result.next_agent is not None and result.next_agent not in available_agents_set:
         message = Text("Unknown agent: ", style="red")
@@ -2152,3 +1809,22 @@ async def _dispatch_plugin_command_payload(
         result.next_agent = None
 
     return result
+
+
+_PAYLOAD_DISPATCHERS: tuple[_PayloadDispatcher, ...] = (
+    _dispatch_plugin_command_payload,
+    _dispatch_local_ui_payload,
+    _dispatch_prompt_payload,
+    _dispatch_catalog_payload,
+    _dispatch_a2a_payload,
+    _dispatch_display_payload,
+    _dispatch_compact_request,
+    _dispatch_warm_payload,
+    _dispatch_history_payload,
+    _dispatch_mcp_payload,
+    _dispatch_model_payload,
+    _dispatch_session_request,
+    _dispatch_subagents_payload,
+    _dispatch_agent_card_payload,
+    _dispatch_reload_payload,
+)

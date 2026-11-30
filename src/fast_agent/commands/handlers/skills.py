@@ -8,7 +8,7 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, cast
 
 from rich.text import Text
 
@@ -39,6 +39,7 @@ from fast_agent.commands.handlers.shared import (
 )
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.core.instruction_refresh import rebuild_agent_instruction
+from fast_agent.interfaces import ShellRuntimeInfoProvider, ShellRuntimeProvider
 from fast_agent.marketplace.formatting import (
     format_installed_revision_display,
     format_source_provenance,
@@ -85,9 +86,9 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from fast_agent.commands.context import CommandContext
+    from fast_agent.config import Settings
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.skills.sources import SkillCatalogEntry, SkillInstallSource
-    from fast_agent.tools.execution_environment import ShellRuntimeInfo
 
 
 REMOTE_ENVIRONMENT_SKILLS_WARNING = (
@@ -118,22 +119,11 @@ class _SkillCatalogPage:
         return self.page + 1 if self.result_end < self.total else None
 
 
-@runtime_checkable
-class _ShellRuntimeProvider(Protocol):
-    @property
-    def shell_runtime(self) -> object | None: ...
-
-
-@runtime_checkable
-class _ShellRuntimeInfoProvider(Protocol):
-    def runtime_info(self) -> "ShellRuntimeInfo": ...
-
-
 def _uses_remote_shell_environment(agent: object) -> bool:
-    if not isinstance(agent, _ShellRuntimeProvider):
+    if not isinstance(agent, ShellRuntimeProvider):
         return False
     shell_runtime = agent.shell_runtime
-    if not isinstance(shell_runtime, _ShellRuntimeInfoProvider):
+    if not isinstance(shell_runtime, ShellRuntimeInfoProvider):
         return False
     return shell_runtime.runtime_info().kind != "local"
 
@@ -681,13 +671,33 @@ def _format_update_results(updates: Sequence[SkillUpdateInfo], *, title: str) ->
     return content
 
 
-def _get_agent_skill_override_sources(manifests: list[SkillManifest]) -> list[str]:
+def get_agent_skill_override_sources(manifests: Sequence[SkillManifest]) -> list[str]:
     sources: list[str] = []
     for manifest in manifests:
         path = Path(manifest.path)
         source_path = path.parent if path.is_file() else path
         sources.append(format_display_path(source_path))
     return unique_preserve_order(sources)
+
+
+def load_local_skills_by_directory(
+    settings: Settings,
+    *,
+    managed_directory_override: str | Path | None = None,
+) -> dict[Path, list[SkillManifest]]:
+    management_scope = resolve_skills_management_scope(
+        settings,
+        managed_directory_override=managed_directory_override,
+    )
+    discovered_directories = order_skill_directories_for_display(
+        management_scope.discovered_directories,
+        settings=settings,
+        managed_directory_override=managed_directory_override,
+    )
+    return {
+        directory: SkillRegistry.load_directory(directory) if directory.exists() else []
+        for directory in discovered_directories
+    }
 
 
 async def _refresh_agent_skills(
@@ -722,21 +732,10 @@ async def handle_list_skills(
 ) -> CommandOutcome:
     outcome = CommandOutcome()
 
-    settings = ctx.resolve_settings()
-    management_scope = resolve_skills_management_scope(
-        settings,
+    manifests_by_dir = load_local_skills_by_directory(
+        ctx.resolve_settings(),
         managed_directory_override=managed_directory_override,
     )
-    discovered_directories = order_skill_directories_for_display(
-        management_scope.discovered_directories,
-        settings=settings,
-        managed_directory_override=managed_directory_override,
-    )
-    manifests_by_dir: dict[Path, list[SkillManifest]] = {}
-    for directory in discovered_directories:
-        manifests_by_dir[directory] = (
-            SkillRegistry.load_directory(directory) if directory.exists() else []
-        )
 
     agent_obj = ctx.agent_provider._agent(agent_name)
     warn_for_remote_environment = _uses_remote_shell_environment(agent_obj)
@@ -751,7 +750,7 @@ async def handle_list_skills(
     config = agent_obj.config
     if config.skills is not SKILLS_DEFAULT:
         manifests = list(config.skill_manifests or [])
-        sources = _get_agent_skill_override_sources(manifests)
+        sources = get_agent_skill_override_sources(manifests)
         outcome.add_message(
             _format_agent_skills_override(manifests, source_paths=sources),
             right_info="skills",
@@ -1187,34 +1186,31 @@ async def handle_update_skill(
     updates = check_skill_updates(destination_root=managed_skills_dir)
     updates = await _check_skill_update_sources(ctx, agent_name=agent_name, updates=updates)
 
-    if parsed.selector is None:
+    if parsed.selector is not None and parsed.selector.strip().lower() != "all":
+        selected = select_skill_updates(updates, parsed.selector)
+        if not selected:
+            outcome.add_message(f"Skill not found: {parsed.selector}", channel="error")
+            return outcome
+    else:
+        selected = updates
+
+    if parsed.check:
         outcome.add_message(
-            _format_update_results(updates, title="Skill update check:"),
+            _format_update_results(selected, title="Skill update check:"),
             right_info="skills",
             agent_name=agent_name,
         )
         outcome.add_message(
-            "Apply with `/skills update <number|name|all> [--force] [--yes]`.",
+            "Apply with `/skills update [<number|name|all>] [--force]`.",
             channel="info",
             right_info="skills",
             agent_name=agent_name,
         )
         return outcome
 
-    selected = select_skill_updates(updates, parsed.selector)
     if not selected:
-        outcome.add_message(f"Skill not found: {parsed.selector}", channel="error")
-        return outcome
-
-    if len(selected) > 1 and not parsed.yes:
         outcome.add_message(
-            _format_update_results(selected, title="Update plan:"),
-            right_info="skills",
-            agent_name=agent_name,
-        )
-        outcome.add_message(
-            "Multiple skills selected. Re-run with `--yes` to apply updates.",
-            channel="warning",
+            _format_update_results([], title="Skill update results:"),
             right_info="skills",
             agent_name=agent_name,
         )

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from functools import partial
@@ -57,6 +58,10 @@ from fast_agent.llm.provider.openai._stream_capture import (
 from fast_agent.llm.provider.openai._stream_capture import (
     stream_capture_filename as _stream_capture_filename,
 )
+from fast_agent.llm.provider.openai.provider_profiles import (
+    ResponsesProviderProfile,
+    resolve_profile_base_url,
+)
 from fast_agent.llm.provider.openai.responses_cache import (
     ASTRA_MODEL,
     prepare_cached_input,
@@ -97,6 +102,12 @@ from fast_agent.llm.provider.openai.web_tools import (
     resolve_web_search,
 )
 from fast_agent.llm.provider.reasoning_config import reasoning_setting_from_config
+from fast_agent.llm.provider.request_images import (
+    ImageBudget,
+    ResponsesRequestImageFitter,
+    has_responses_images,
+    request_bytes,
+)
 from fast_agent.llm.provider.streaming_timeouts import (
     enter_stream_with_timeout,
     with_stream_idle_timeout,
@@ -133,7 +144,7 @@ OPENAI_TOOL_SEARCH_TOOL = {"type": "tool_search", "execution": "server"}
 
 ResponsesTransport = Literal["sse", "websocket", "auto"]
 ResponsesActiveTransport = Literal["sse", "websocket"]
-ResponsesServiceTier = Literal["fast", "flex"]
+ResponsesServiceTier = Literal["fast", "flex", "ultrafast"]
 ResponsesWsTurnOutcome = Literal["fresh", "reused", "reconnected"]
 
 RESPONSES_TRANSPORT_SSE: ResponsesActiveTransport = "sse"
@@ -228,6 +239,18 @@ _CLOSE_KINDS = frozenset(
 )
 
 
+def _strip_omit_values(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            key: _strip_omit_values(item)
+            for key, item in value.items()
+            if not isinstance(item, Omit)
+        }
+    if isinstance(value, list):
+        return [_strip_omit_values(item) for item in value if not isinstance(item, Omit)]
+    return value
+
+
 def _close_snapshot_fields(
     ws_error: ResponsesWebSocketError | None, stream: Any | None
 ) -> dict[str, Any]:
@@ -277,6 +300,13 @@ class ResponsesLLM(
     """LLM implementation for OpenAI's Responses models."""
 
     config_section: str | None = None
+    provider_profile: ClassVar[ResponsesProviderProfile | None] = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        profile = cls.__dict__.get("provider_profile")
+        if profile is not None and profile.config_section is not None:
+            cls.config_section = profile.config_section
 
     NATIVE_COMPACTION_VENDOR: ClassVar[str] = "OpenAI"
     NATIVE_COMPACTION_REQUEST: ClassVar[str] = (
@@ -301,7 +331,7 @@ class ResponsesLLM(
         self,
         turn_usage: TurnUsage | None = None,
         *,
-        requested_service_tier: Literal["fast", "flex"] | None = None,
+        requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
         usage: TurnUsage | None = None,
     ) -> None:
         turn_usage = usage if usage is not None else turn_usage
@@ -313,11 +343,17 @@ class ResponsesLLM(
             requested_service_tier=requested_service_tier,
         )
 
-    def __init__(self, provider: Provider = Provider.RESPONSES, **kwargs) -> None:
+    def __init__(self, provider: Provider | None = None, **kwargs) -> None:
+        profile = self.provider_profile
+        resolved_provider = (
+            provider
+            if provider is not None
+            else (profile.provider if profile is not None else Provider.RESPONSES)
+        )
         long_context_requested = kwargs.pop("long_context", False)
         web_search_override = kwargs.pop("web_search", None)
         kwargs.pop("provider", None)
-        super().__init__(provider=provider, **kwargs)
+        super().__init__(provider=resolved_provider, **kwargs)
         self.logger = get_logger(f"{__name__}.{self.name}" if self.name else __name__)
         settings = self._get_provider_config()
 
@@ -360,6 +396,7 @@ class ResponsesLLM(
             RESPONSES_WS_RECONNECT_OUTCOME: 0,
         }
         self._file_id_cache: dict[str, str] = {}
+        self._image_fitter = ResponsesRequestImageFitter()
         self._transport: ResponsesTransport = self._default_transport_setting()
         self._last_transport_used: ResponsesActiveTransport | None = None
         self._ws_connections = WebSocketConnectionManager(
@@ -535,6 +572,8 @@ class ResponsesLLM(
             return "fast"
         if normalized == "flex":
             return "flex"
+        if normalized == "ultrafast":
+            return "ultrafast"
 
         self.logger.warning(f"Invalid service tier setting: {raw_value}")
         return None
@@ -547,7 +586,9 @@ class ResponsesLLM(
             self._get_model_response_service_tiers(model_name) if model_name else None
         )
         if self.provider == Provider.CODEX_RESPONSES:
-            return ("fast",) if configured_tiers and "fast" in configured_tiers else ()
+            if not configured_tiers:
+                return ()
+            return tuple(tier for tier in configured_tiers if tier in ("fast", "ultrafast"))
         if configured_tiers is not None:
             return configured_tiers
         return ("fast", "flex")
@@ -603,9 +644,12 @@ class ResponsesLLM(
     def _map_service_tier_to_wire_value(service_tier: ResponsesServiceTier) -> str:
         if service_tier == "fast":
             return "priority"
-        return "flex"
+        return service_tier
 
     def _default_transport_setting(self) -> ResponsesTransport:
+        profile = self.provider_profile
+        if profile is not None and profile.default_transport is not None:
+            return profile.default_transport
         if self.provider in {Provider.RESPONSES, Provider.CODEX_RESPONSES}:
             return RESPONSES_TRANSPORT_AUTO
         return RESPONSES_TRANSPORT_SSE
@@ -843,9 +887,14 @@ class ResponsesLLM(
         return DEFAULT_REASONING_EFFORT
 
     def _initialize_default_params(self, kwargs: dict[str, Any]) -> RequestParams:
-        return self._initialize_default_params_with_model_fallback(kwargs, DEFAULT_RESPONSES_MODEL)
+        profile = self.provider_profile
+        default_model = profile.default_model if profile is not None else DEFAULT_RESPONSES_MODEL
+        return self._initialize_default_params_with_model_fallback(kwargs, default_model)
 
     def _provider_config_fallback_sections(self) -> tuple[str, ...]:
+        profile = self.provider_profile
+        if profile is not None:
+            return profile.config_fallback_sections
         return ("openai",)
 
     def _openai_settings(self):
@@ -854,6 +903,9 @@ class ResponsesLLM(
     @property
     def web_search_supported(self) -> bool:
         """Responses-family models currently expose the web_search server tool."""
+        profile = self.provider_profile
+        if profile is not None:
+            return profile.web_search_supported
         return True
 
     @property
@@ -884,6 +936,9 @@ class ResponsesLLM(
     @property
     def service_tier_supported(self) -> bool:
         """Responses-family models expose service tier selection."""
+        profile = self.provider_profile
+        if profile is not None and profile.service_tier_supported is not None:
+            return profile.service_tier_supported
         return bool(self.available_service_tiers)
 
     @property
@@ -906,12 +961,24 @@ class ResponsesLLM(
         self.default_request_params.service_tier = parsed_value
 
     def _provider_base_url(self) -> str | None:
+        profile = self.provider_profile
+        if profile is not None:
+            return resolve_profile_base_url(
+                self._get_provider_config(),
+                default_base_url=profile.default_base_url,
+                base_url_env=profile.base_url_env,
+            )
         settings = self._openai_settings()
         return settings.base_url if settings else None
 
+    def _default_provider_base_url(self) -> str | None:
+        import os
+
+        return os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1"
+
     def _provider_default_headers(self) -> dict[str, str] | None:
         settings = self._openai_settings()
-        return settings.default_headers if settings else None
+        return getattr(settings, "default_headers", None) if settings else None
 
     async def _prepare_responses_client(
         self, model: str, transport: ResponsesActiveTransport
@@ -920,15 +987,19 @@ class ResponsesLLM(
 
     def _responses_client(self) -> AsyncOpenAI:
         try:
-            kwargs: dict[str, Any] = {
-                "api_key": self._api_key(),
-                "base_url": self._base_url(),
-                "http_client": DefaultAioHttpClient(),
-            }
-            default_headers = self._default_headers()
-            if default_headers:
-                kwargs["default_headers"] = default_headers
-            return AsyncOpenAI(**kwargs)
+            from fast_agent.llm.provider.openai.llm_openai import build_async_openai_client
+
+            no_auth = self._uses_explicit_no_auth()
+            return build_async_openai_client(
+                api_key="" if no_auth else self._api_key(),
+                base_url=self._base_url(),
+                default_headers=self._default_headers(),
+                http_client=DefaultAioHttpClient(),
+                no_auth=no_auth,
+                isolate_ambient_headers=self._should_isolate_origin_headers(),
+                strip_authorization_headers=self._requires_serve_oauth_request_token(),
+                client_cls=AsyncOpenAI,
+            )
         except AuthenticationError as e:
             raise ProviderKeyError(
                 "Invalid OpenAI API key",
@@ -1675,12 +1746,34 @@ class ResponsesLLM(
         append_retry_channel(retry_message, [self._empty_completion_retry(diagnostics)])
         return retry_message
 
+    def _responses_image_budget(self, *, overhead_bytes: int = 0) -> ImageBudget | None:
+        del overhead_bytes
+        return None
+
+    def _responses_body_overhead(
+        self,
+        input_items: list[dict[str, Any]],
+        request_params: RequestParams | None,
+        tools: list[Tool] | None,
+    ) -> int:
+        if request_params is None or not has_responses_images(input_items):
+            return 0
+        shell_args = self._build_response_args([], request_params, tools)
+        shell_args.pop("extra_headers", None)
+        extra_body = shell_args.pop("extra_body", None)
+        if isinstance(extra_body, Mapping):
+            shell_args.update(extra_body)
+        wire_shell = _strip_omit_values(shell_args)
+        return max(0, request_bytes(wire_shell) - request_bytes({"input": []}))
+
     async def _normalize_request_files(
         self,
         client: AsyncOpenAI,
         input_items: list[dict[str, Any]],
         *,
         display_model: str,
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
     ) -> list[dict[str, Any]]:
         normalized, uploaded = await run_with_upload_progress(
             lambda: self._normalize_input_files(client, input_items),
@@ -1689,6 +1782,26 @@ class ResponsesLLM(
         if uploaded:
             # Uploads run after the Sending event here; restore it for the request.
             self._log_chat_progress(self.chat_turn(), model=display_model)
+        if self._responses_image_budget() is not None and has_responses_images(normalized):
+            overhead = self._responses_body_overhead(normalized, request_params, tools)
+            budget = self._responses_image_budget(overhead_bytes=overhead)
+            assert budget is not None
+            fitted, report = self._image_fitter.fit({"input": normalized}, budget)
+            if report.changed:
+                self.logger.info(
+                    "Fitted inline images to Responses request budget",
+                    data={
+                        "model": display_model,
+                        "images": report.images,
+                        "resized": report.resized,
+                        "reencoded": report.reencoded,
+                        "omitted": report.omitted,
+                        "request_bytes_before": report.request_bytes_before,
+                        "request_bytes_after": report.request_bytes_after,
+                        "dimensions": report.dimensions,
+                    },
+                )
+                normalized = fitted["input"]
         return normalized
 
     async def _responses_completion_sse(
@@ -1703,7 +1816,11 @@ class ResponsesLLM(
             await self._prepare_responses_client(model_name, "sse")
             async with self._responses_client() as client:
                 normalized_input = await self._normalize_request_files(
-                    client, input_items, display_model=model_name
+                    client,
+                    input_items,
+                    display_model=model_name,
+                    request_params=request_params,
+                    tools=tools,
                 )
                 arguments = self._build_response_args(normalized_input, request_params, tools)
                 if self._keep_warm_request:
@@ -1798,7 +1915,11 @@ class ResponsesLLM(
         async with self._responses_client() as client:
             phase_started_at = time.perf_counter()
             normalized_input = await self._normalize_request_files(
-                client, input_items, display_model=f"{model_name} [ws]"
+                client,
+                input_items,
+                display_model=f"{model_name} [ws]",
+                request_params=request_params,
+                tools=tools,
             )
             self._record_ws_phase(phase_timings, "normalize_input", phase_started_at)
 
@@ -2181,6 +2302,7 @@ class ResponsesLLM(
 
     def clear(self, *, clear_prompts: bool = False) -> None:
         super().clear(clear_prompts=clear_prompts)
+        self._image_fitter.reset_watermark()
         self._responses_prompt_cache_key = uuid4().hex
         self._tool_call_id_map.clear()
         self._tool_kind_map.clear()

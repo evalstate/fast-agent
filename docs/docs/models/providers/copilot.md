@@ -108,8 +108,8 @@ not canonical and has no alias; use `copilot.claude-opus-5`.
 | `copilot.gpt-5.6-luna` | Responses |
 | `copilot.gpt-5.6-terra` | Responses |
 | `copilot.gpt-5.6-sol` | Responses |
-| `copilot.gpt-6.2-astra` (`copilot.astra`) | Responses (SSE) |
-| `copilot.gpt-6.2-sol` (`copilot.sol`) | Responses (SSE) |
+| `copilot.gpt-6.2-astra` (`copilot.astra`) | Responses |
+| `copilot.gpt-6.2-sol` (`copilot.sol`) | Responses |
 | `copilot.gpt-6-astra` | Responses |
 | `copilot.gpt-6.1-sol` | Responses |
 | `copilot.gpt-6.1-terra` | Responses |
@@ -138,6 +138,13 @@ service tiers are not enabled through Copilot. Neon text, `xhigh` reasoning and
 PTC tool calls were smoke-tested on November 18, 2026; structured output has not
 been verified for any Gemini 4 route. Catalog availability does not guarantee
 entitlement for every account.
+
+Gemini 4 routes use Google's implicit prompt caching (4,096-token minimum, no
+cache-write charge, exact `cached_tokens` reported in usage) rather than
+`copilot.cache_mode` / `copilot.cache_ttl`. Because implicit caching has no
+documented fixed TTL, [prompt-cache warming](../../guides/cache_warming.md)
+schedules keep-warm requests from conservative observed retentions (`neon`: 30m,
+`hydrogen`/`carbon`: 15m, `argon`: 4m) using `x-initiator: agent`.
 
 ## Structured output
 
@@ -276,13 +283,13 @@ threshold compaction.
 
 ## Transport and compatibility
 
-GPT-6.2 Astra and Sol use HTTP/SSE; the gateway's WebSocket endpoint returns
-`internal_error` for them (rechecked 2026-11-18). Their history is append-only like
-OpenAI Responses: the system prompt leads the input, and effort and structured-output
-changes are sent as `configuration_update` items (see
+GPT models, including GPT-6.2 Astra and Sol, default to **WebSockets**, using
+static curated capability metadata; no remote catalog is required. GPT-6.2 Astra
+and Sol still use append-only history like OpenAI Responses: the system prompt
+leads the input, and effort and structured-output changes are sent as
+`configuration_update` items (see
 [Responses prompt caching](../../guides/responses-caching.md)).
-The other GPT models default to **WebSockets**, using static curated capability
-metadata; no remote catalog is required. Select HTTP/SSE explicitly if needed:
+Select HTTP/SSE explicitly if needed:
 
 ```bash
 fast-agent --model 'copilot.gpt-6-astra?transport=sse'
@@ -323,15 +330,17 @@ Copilot credential; upload failures fall back to inline images.
 The adapter retains original image data in saved history. Upload URLs are cached
 in memory per adapter and credential (up to 128 entries, refreshed after 30
 minutes), not persisted into the session. Resuming a session uploads its images
-again as needed. At most 20 image URLs are used per request, including existing
-URL images; additional inline images remain inline rather than being dropped.
+again as needed. Per request, up to 20 image URLs are used on Messages and up to
+50 on Responses (including existing URL images); additional images remain inline.
 
-Messages images are proportionally resized to a maximum dimension of 2,000
-pixels before upload or inline fallback, avoiding the stricter dimension limit
-on many-image requests. JPEG stays JPEG; other resized formats become PNG
-(animated images are flattened to the first frame when resizing is necessary).
-This only changes the request representation, not the original files or history.
-It does not remove the provider's total image-count or context limits.
+Inline request images are deterministically normalized (proportionally resized to
+1,568 pixels on Messages and 2,048 pixels on Responses, with heavy opaque PNGs
+re-encoded as JPEG when smaller; animated Messages images above 2,000 pixels are
+flattened to the first frame). If a screenshot-heavy conversation still
+approaches the route's HTTP body limit before token compaction triggers, the
+oldest request images are omitted in a batch with a text placeholder down to a
+low-water mark so subsequent turns preserve prompt caching while canonical
+session history stays intact.
 
 Run the live smoke test with existing Copilot credentials (uses inference quota):
 

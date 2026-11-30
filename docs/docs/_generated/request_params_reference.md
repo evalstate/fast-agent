@@ -40,4 +40,4 @@
 | `presence_penalty` | `float | None` | `None` |  |
 | `frequency_penalty` | `float | None` | `None` |  |
 | `repetition_penalty` | `float | None` | `None` |  |
-| `service_tier` | `Literal['fast', 'flex'] | None` | `None` |  |
+| `service_tier` | `Literal['fast', 'flex', 'ultrafast'] | None` | `None` |  |

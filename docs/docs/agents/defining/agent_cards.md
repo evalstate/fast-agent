@@ -87,6 +87,26 @@ or as YAML-only files:
 Markdown cards are usually easier to read because the frontmatter contains
 configuration and the body contains the instruction prompt.
 
+## Configure built-in image generation
+
+Enable the built-in `generate_image` and `edit_image` tools on a card with
+`image_gen: true` (auto-resolves from config, the agent's provider, or
+available credentials) or pin a specific model/provider shorthand:
+
+```md
+---
+name: designer
+model: sonnet
+image_gen: xai.grok-imagine-image-2.0
+---
+
+Generate and iterate on visual assets.
+```
+
+Both tools save full-resolution images to disk (defaulting to
+`<environment_dir>/images/`) and return bounded image previews alongside the
+saved file paths so follow-up `edit_image` calls can iterate directly on them.
+
 ## Configure built-in subagents
 
 The built-in `subagent` tool is disabled unless the card sets
@@ -355,6 +375,9 @@ mcp_connect:
 - `protocol_mode` (optional): `auto`, `modern`, or `legacy`.
 - `headers` (optional): structured HTTP headers.
 - `auth` (optional): structured auth settings, for example `oauth: true`.
+- `events` (optional): [MCP Events](../../mcp/events.md) subscriptions to start
+  when the agent is first used, each with `name`, `arguments`, `wake` and
+  `delivery`.
 - Process fields (`command`, `args`, `env`, and `cwd`) are not permitted in
   AgentCards. Declare a trusted `target`; fast-agent materializes process
   settings from that target.

@@ -35,7 +35,7 @@ The following variables are available in System Prompt templates:
 | <nobr>`{{hostPlatform}}`</nobr> | Host platform information |  |
 | <nobr>`{{pythonVer}}`</nobr> | Python version |  |
 | <nobr>`{{env}}`</nobr> | Formatted environment block with all environment details |  |
-| <nobr>`{{herdrInstructions}}`</nobr> | Concise fast-agent/herdr-core coordination guidance | Empty unless hc terminal identity is present, the active execution environment is local, and the agent has shell access |
+| <nobr>`{{herdrInstructions}}`</nobr> | Built-in fast-agent/herdr-core guidance plus optional `~/.fast-agent/AGENTS.herdr.md` (or `$FAST_AGENT_HOME/AGENTS.herdr.md`) | Empty unless hc terminal identity is present, the active execution environment is local, and the agent has shell access |
 | <nobr>`{{currentDate}}`</nobr> | Current date in long format |  |
 
 **Example `{{env}}` output:**

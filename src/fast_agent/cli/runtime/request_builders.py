@@ -161,6 +161,19 @@ def validate_subagent_conflicts(
         )
 
 
+def validate_image_gen_conflicts(
+    *,
+    image_gen: bool | None,
+    image_gen_model: str | None,
+) -> None:
+    """Reject an explicit disable paired with an explicit image generation model."""
+    if image_gen is False and image_gen_model is not None:
+        raise typer.BadParameter(
+            "Cannot combine --image-gen-model with --no-image-gen.",
+            param_hint="--image-gen-model",
+        )
+
+
 def validate_execution_mode_inputs(
     *,
     message: str | None,
@@ -519,6 +532,7 @@ def build_agent_run_request(
     quiet: bool = False,
     timeout_seconds: int | None = None,
     prefer_local_shell: bool = False,
+    acp_client_tools: bool | None = None,
     no_shell: bool = False,
     missing_shell_cwd_policy: Literal["ask", "create", "warn", "error"] | None = None,
     json_schema: str | None = None,
@@ -531,6 +545,8 @@ def build_agent_run_request(
     workspace: Path | None = None,
     subagents: bool | None = None,
     subagent_model: str | None = None,
+    image_gen: bool | None = None,
+    image_gen_model: str | None = None,
     model_base_url: str | None = None,
     ptc: bool | None = None,
     ptc_all: bool = False,
@@ -556,6 +572,7 @@ def build_agent_run_request(
     )
     validate_shell_conflicts(shell_enabled=shell_enabled, no_shell=no_shell)
     validate_subagent_conflicts(subagents=subagents, subagent_model=subagent_model)
+    validate_image_gen_conflicts(image_gen=image_gen, image_gen_model=image_gen_model)
     execution_mode = validate_execution_mode_inputs(
         message=message,
         prompt_file=prompt_file,
@@ -584,6 +601,7 @@ def build_agent_run_request(
     if isolated:
         no_shell = True
         subagents = False
+        image_gen = False
     if no_home or isolated:
         merged_agent_cards = normalize_explicit_card_sources(agent_cards)
         merged_card_tools = normalize_explicit_card_sources(card_tools)
@@ -636,6 +654,7 @@ def build_agent_run_request(
         shell_runtime=effective_shell_enabled,
         no_shell=no_shell,
         prefer_local_shell=prefer_local_shell,
+        acp_client_tools=acp_client_tools,
         mode=mode,
         transport=transport,
         host=host,
@@ -655,6 +674,8 @@ def build_agent_run_request(
         missing_shell_cwd_policy=missing_shell_cwd_policy,
         subagents=True if subagent_model is not None else subagents,
         subagent_model=subagent_model,
+        image_gen=True if image_gen_model is not None else image_gen,
+        image_gen_model=image_gen_model,
         model_base_url=model_base_url,
         ptc=True if (ptc_all or ptc_search) else ptc,
         ptc_search=False if ptc_all else (True if ptc_search else None),
@@ -713,6 +734,7 @@ def build_command_run_request(
     quiet: bool = False,
     timeout_seconds: int | None = None,
     prefer_local_shell: bool = False,
+    acp_client_tools: bool | None = None,
     no_shell: bool = False,
     missing_shell_cwd_policy: Literal["ask", "create", "warn", "error"] | None = None,
     no_home: bool = False,
@@ -725,6 +747,8 @@ def build_command_run_request(
     workspace: Path | None = None,
     subagents: bool | None = None,
     subagent_model: str | None = None,
+    image_gen: bool | None = None,
+    image_gen_model: str | None = None,
     model_base_url: str | None = None,
     ptc: bool | None = None,
     ptc_all: bool = False,
@@ -739,6 +763,7 @@ def build_command_run_request(
     )
     validate_shell_conflicts(shell_enabled=shell_enabled, no_shell=no_shell)
     validate_subagent_conflicts(subagents=subagents, subagent_model=subagent_model)
+    validate_image_gen_conflicts(image_gen=image_gen, image_gen_model=image_gen_model)
 
     stdio_commands = collect_stdio_commands(npx, uvx, stdio)
     resolved_instruction = resolve_instruction_option(
@@ -780,6 +805,7 @@ def build_command_run_request(
         isolated=isolated,
         shell_enabled=shell_enabled,
         prefer_local_shell=prefer_local_shell,
+        acp_client_tools=acp_client_tools,
         no_shell=no_shell,
         mode=mode,
         transport=transport,
@@ -796,6 +822,8 @@ def build_command_run_request(
         missing_shell_cwd_policy=missing_shell_cwd_policy,
         subagents=subagents,
         subagent_model=subagent_model,
+        image_gen=image_gen,
+        image_gen_model=image_gen_model,
         model_base_url=model_base_url,
         ptc=ptc,
         ptc_all=ptc_all,

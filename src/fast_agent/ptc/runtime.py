@@ -14,7 +14,7 @@ import fnmatch
 import json
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field, replace
 from io import StringIO
@@ -43,17 +43,25 @@ from fast_agent.ptc.catalog import (
     unavailable_tool_message,
 )
 from fast_agent.ptc.output import (
-    OUTPUT_HELPER_NAMES,
-    OUTPUT_PRELUDE,
-    OUTPUT_STUBS,
+    SHOW_HELPER,
+    SLICE_FILE_HELPER,
     PtcOutputGuidance,
-    shell_output_note,
+    SandboxHelper,
+)
+from fast_agent.ptc.prompt import (
+    BASE_PRELUDE,
+    PTC_BATCHING_INSTRUCTION_TEMPLATE,
+    PTC_TOOL_NAME,
+    SEARCH_EXAMPLE_CALL,
+    render_instructions,
+    render_tool_description,
 )
 from fast_agent.ptc.search import (
     SEARCH_FUNCTION_NAME,
     SEARCH_STUBS,
     CellSearchState,
-    search_tools,
+    ToolSearchResult,
+    run_tool_search,
 )
 from fast_agent.ptc.store import STORE_STUBS, SandboxStore
 from fast_agent.ptc.stubs import PtcFunction, build_functions, render_stubs, tool_ptc_options
@@ -93,7 +101,6 @@ if TYPE_CHECKING:
     from fast_agent.mcp.url_elicitation_required import URLElicitationRequiredDisplayPayload
     from fast_agent.ptc.files import SandboxFilesystem
 
-PTC_TOOL_NAME = "exec_sandbox"
 PTC_TOOL_META = {"variant": "code", "code_arg": "code", "language": "python"}
 PtcToolFormat = Literal["json", "freeform"]
 # Responses custom tool calls carry their raw input under this argument name.
@@ -118,142 +125,12 @@ _CARRIED_RESULT_META = (FAST_AGENT_SUBAGENT_RESULT_METADATA,)
 
 ToolDispatcher = Callable[[str, dict[str, Any], str], Awaitable[CallToolResult]]
 """Dispatch a nested call: (tool name, arguments, nested call id) -> result."""
-SearchObserver = Callable[[str, dict[str, Any], str], None]
-"""Observe a ``search_tools`` call: (call id, arguments, result text)."""
+SearchObserver = Callable[[str, dict[str, Any], ToolSearchResult], None]
+"""Observe a ``search_tools`` call: (call id, arguments, result)."""
 
-PTC_BATCHING_INSTRUCTION_TEMPLATE = (
-    "Batch independent searches, file reads, and other read-only calls in a single "
-    "`{tool}` invocation using `asyncio.gather`. Prefer this over separate invocations "
-    "or sequential awaits when no result depends on another. Inspect every result; use "
-    "`settle()` when each result must be collected despite individual failures. Keep dependent "
-    "steps, approvals, and potentially conflicting mutations sequential."
-)
-PTC_BATCHING_INSTRUCTION = PTC_BATCHING_INSTRUCTION_TEMPLATE.format(tool=PTC_TOOL_NAME)
-
-# The system prompt carries the batching guidance (PTC_BATCHING_INSTRUCTION); the description
-# says what the sandbox is, how to call functions and what comes back. Keep every claim here
-# checked against Monty: models act on it literally.
-_INSTRUCTIONS = """\
-Run a Python script in a sandbox: a restricted Python 3.14 interpreter (Monty), separate from \
-the machine's Python. Only `print()` output and the final expression value come back to you \
-(capped at about {output_limit}; longer output loses its middle): compute counts, sorts, \
-filters, and compact per-item summaries in code rather than printing raw dumps.
-{input_note}\
-- Sandbox Python: the only importable modules are asyncio, base64, binascii, bisect, \
-collections, copy, csv, dataclasses, datetime, decimal, fnmatch, functools, hashlib, itertools, json, \
-math, os, os.path, pathlib, random, re, sys, time, tomllib, typing and unicodedata. No other \
-standard library (difflib, heapq, io, string, struct, subprocess, ...), no packages, no \
-environment variables. Unsupported syntax: class inheritance, `@staticmethod`/`@classmethod`/\
-`@property`, `yield`, `del`, `async with`/`async for`, `except*`, `import *`.
-{shell_python_note}\
-{functions_note}\
-{search_note}\
-- Independent calls can run concurrently: `a, b = await asyncio.gather(f(x=1), g(y=2))` \
-(asyncio, collections, datetime, itertools, json, math and re are pre-imported). `settle(aw)` returns an exception instead of raising, so \
-`await asyncio.gather(*[settle(f(x=x)) for x in xs])` collects every result \
-(`return_exceptions=` is unsupported).
-{shell_batch_note}\
-{shell_output_note}\
-{io_note}\
-{shared_note}\
-- Function results: structured content as a dict, JSON text parsed, other text as a str. A \
-failing call raises RuntimeError{shell_exit_note}.
-- Images, audio and binary resources arrive as `{{"media_id": ...}}` handles: return them in \
-the final expression to see them; printed handles are not attached. A structured result with \
-such blocks is `{{"structured_content": ..., "content": [...]}}`.
-- {store_note}{type_check_note}
-"""
-# Helpers defined in every sandbox session before model code runs. Common data/async
-# modules are pre-imported because models routinely use them without importing in fresh runs.
-_PRELUDE = """\
-import asyncio
-import collections
-import datetime
-import itertools
-import json
-import math
-import re
-
-
-async def settle(awaitable):
-    try:
-        return await awaitable
-    except Exception as exc:
-        return exc
-"""
-_FUNCTIONS_BLOCK = """
-Available functions:
-```python
-{stubs}```
-"""
-_SEARCH_NOTE = (
-    "- Additional functions from connected tool sources are searchable on demand: run "
-    '`print(await search_tools(query="operation object"))` (or scope with `server="..."`) to '
-    "get full Python signatures, then call them in the next step or if you already know their "
-    "signature.\n"
-)
-_SEARCH_EXAMPLE_CALL = 'await search_tools(query="...")'
-_FREEFORM_INPUT_NOTE = (
-    "This is a FREEFORM tool: send the Python source itself, not JSON, quotes or markdown fences.\n"
-)
-# The sandbox callables are always "functions"; "tool" means only something the model can call
-# directly (the code tool, or a function also exposed as a direct tool). Models act on "tool"
-# by emitting a direct tool call, so the wording must not blur the two.
-_FUNCTIONS_NOTE = (
-    "- The functions below are defined in the sandbox{only_code}. Call them as "
-    '`r = await name(arg="value")` (async, keyword arguments only, no import). `= ...` marks an '
-    "optional parameter; pass `None` only where the type allows it. Where other instructions "
-    "{mapping}\n"
-)
-_TOOL_MAPPING = (
-    'say to use a tool of the same name (e.g. "use the `{tool}` tool"), call `{call}` here.'
-)
-# With only search_tools upfront, every tool other instructions name is a deferred function.
-_SEARCH_MAPPING = "say to use a tool, call the function of the same name here."
-_SEARCH_IO = "find them with `search_tools`"
-_SHELL_BATCH_NOTE = (
-    "- Run independent shell commands as separate gathered `{function}` calls rather than "
-    "chained with `;` or `&&`, so each keeps its own stdout, stderr and exit_code: "
-    "`cmds = [...]` then `rs = await asyncio.gather(*[{function}(command=c) for c in cmds])`.\n"
-)
-_SHELL_EXIT_NOTE = (
-    "; a shell command that exits non-zero does not raise: check `r['exit_code']`, or pass "
-    "`check=True`"
-)
-# Running the machine's Python from a file avoids a heredoc inside a string inside a shell call.
-_SHELL_PYTHON_NOTE = (
-    "- For other modules, packages or heavy computation, use the machine's Python: write the "
-    "script to a file, then run it with `{call_python}` (install `python3` if it is missing).\n"
-)
-_DIRECT_SHELL_PYTHON_NOTE = (
-    "- For other modules, packages or heavy computation, run a script with the machine's "
-    "`python3` using the `{tool}` tool (install `python3` if it is missing).\n"
-)
-_SHARED_NOTE = (
-    "- {functions} can also be called directly as tools: directly for a one-off step, "
-    "especially with quotes, heredocs or source code; from code for several steps or to "
-    "process results.\n"
-)
-_IO_NOTE = (
-    "- The functions are your only access to files, commands and the network, {how}; "
-    "`open()`, `os`, `pathlib` and `subprocess` cannot reach them here.\n"
-)
-_FILES_NOTE = (
-    "- Files are the machine's real files: `open()`, `pathlib.Path` and the `os` file functions "
-    "(`os.listdir`, `os.walk`, `os.path.exists`, `os.makedirs`, ...) read and write them, "
-    "relative to the working directory.{commands}\n"
-)
-_READ_LIMITS_NOTE = (
-    "- A read loads the whole file (at most {binary} binary or {text} text), even for `read(n)` "
-    "or `seek()`.{advice}\n"
-)
-_READ_LIMITS_ADVICE = (
-    " For larger or binary files, use commands such as `head -c` or `xxd` via `{shell}`."
-)
-_COMMANDS_NOTE = " Commands and the network go through the functions, {how}."
 # Sandbox errors from trying to do I/O directly instead of through tool functions.
 _DIRECT_IO_ERROR = re.compile(
-    r"PermissionError|`open` used when not defined|Module `os` has no member"
+    r"PermissionError|Module `os` has no member"
     r"|Cannot resolve imported module `(?:subprocess|shutil|glob|io|socket|urllib|http|requests)"
 )
 # The same, when file operations are served by tools: only processes and other I/O are missing.
@@ -277,20 +154,13 @@ _GATHER_HINT = (
     "\nHint: in `asyncio.gather(*[f(x) for x in [...]])` the comprehension needs its own `]` "
     "before `)`. Binding the list first (`items = [...]`) avoids this."
 )
-# pydantic-monty (1.3, 1.4) runs os.walk, os.scandir and map, but its type-checker stubs omit them.
+# pydantic-monty (through 1.7) runs os.walk, os.scandir and map, but its type-checker stubs omit them.
 _STUB_GAP = re.compile(
     r"Module `os` has no member `(?:walk|scandir)`|Name `map` used when not defined"
 )
 # How Monty renders a coroutine from a function call that was never awaited.
 _UNAWAITED_CALL = re.compile(r"<coroutine external_future\(\d+\)>")
 _MAX_HINT_EXAMPLES = 4
-_TYPE_CHECK_NOTE = " Code is type-checked against these signatures first; on errors nothing runs."
-# Each run gets a fresh sandbox; the store is the only state that carries between runs.
-_STORE_NOTE = (
-    "Each run starts in a fresh sandbox: variables, functions and imports do not carry over. "
-    'Keep values later runs need with `await store("rows", rows)` and get them back with '
-    '`rows = await load("rows")`; `await stored()` lists what is kept.'
-)
 
 
 @dataclass(slots=True)
@@ -324,6 +194,7 @@ class _NestedCalls:
     dispatch: ToolDispatcher
     stats: _ExecutionStats
     call_prefix: str
+    execution_started: float = field(default_factory=time.perf_counter)
     # Outstanding dispatches only: a finished task holds its full result, which sandbox code may
     # long since have discarded, so keeping them all would grow host memory with fetched data.
     tasks: set[asyncio.Task[CallToolResult]] = field(default_factory=set)
@@ -346,8 +217,12 @@ class _NestedCalls:
         call_id = f"{self.call_prefix}{stats.started}"
         # Snapshot before dispatch: tools may mutate arguments, and parallel calls may
         # finish out of order. This ledger is metadata, never model-visible output.
+        call_started = time.perf_counter()
         record = _started_call_record(call_id, tool_name, arguments)
         record["function"] = function_name
+        record["start_offset_ms"] = round(
+            max(0.0, (call_started - self.execution_started) * 1000), 2
+        )
         stats.calls.append(record)
         try:
             with programmatic_tool_call(call_id):
@@ -359,6 +234,8 @@ class _NestedCalls:
             record.update(status="raised", is_error=True)
             stats.failed.append(function_name)
             raise
+        finally:
+            record["timing_ms"] = round(max(0.0, (time.perf_counter() - call_started) * 1000), 2)
         record.update(_call_record(call_id, tool_name, result), status="completed")
         (stats.failed if result.is_error else stats.completed).append(function_name)
         stats.track_process(arguments, result)
@@ -459,6 +336,7 @@ class ProgrammaticToolRuntime:
         file_write: bool = False,
         sources: Mapping[str, str] | None = None,
         unavailable_sources: Mapping[str, str] | None = None,
+        events_sources: Collection[str] = (),
         routes: Mapping[str, ToolRoute] | None = None,
     ) -> list[Tool]:
         """Replace the agent's tools with the code tool, keeping configured direct tools.
@@ -502,6 +380,7 @@ class ProgrammaticToolRuntime:
             direct_names={tool.name for tool in direct},
             sources=sources or {},
             unavailable_sources=unavailable_sources or {},
+            events_sources=events_sources,
             routes=routes or {},
         )
         return [self.tool(), *direct]
@@ -513,10 +392,12 @@ class ProgrammaticToolRuntime:
         direct_names: set[str],
         sources: Mapping[str, str],
         unavailable_sources: Mapping[str, str],
+        events_sources: Collection[str] = (),
         routes: Mapping[str, ToolRoute],
     ) -> PtcCatalog:
         canonical = self.vocabulary == 1
-        reserved = OUTPUT_HELPER_NAMES if self._output_guidance != "off" else frozenset()
+        active_helpers = self._active_helpers()
+        reserved = frozenset[str]().union(*(helper.names for helper in active_helpers))
         functions = build_functions(
             nested,
             profile_names=not canonical,
@@ -546,9 +427,7 @@ class ProgrammaticToolRuntime:
             and (self.search_forced or extra_stub_bytes > PTC_SEARCH_EXTRA_BYTE_THRESHOLD)
         )
         deferred = frozenset(extras) if search_active else frozenset()
-        stubs = render_stubs(functions)
-        if self._output_guidance != "off":
-            stubs += OUTPUT_STUBS
+        stubs = render_stubs(functions) + "".join(helper.stubs for helper in active_helpers)
         if search_active:
             stubs += SEARCH_STUBS
         return PtcCatalog(
@@ -558,7 +437,12 @@ class ProgrammaticToolRuntime:
             deferred=deferred,
             search_active=search_active,
             roster=(
-                build_roster(function_sources, deferred, unavailable_sources)
+                build_roster(
+                    function_sources,
+                    deferred,
+                    unavailable_sources,
+                    events_sources=events_sources,
+                )
                 if search_active
                 else SourceRoster()
             ),
@@ -580,16 +464,25 @@ class ProgrammaticToolRuntime:
             routes=routes,
         )
 
+    def _active_helpers(self) -> tuple[SandboxHelper, ...]:
+        helpers: list[SandboxHelper] = []
+        if self._output_guidance != "off":
+            helpers.append(SHOW_HELPER)
+        if self._file_read:
+            helpers.append(SLICE_FILE_HELPER)
+        return tuple(helpers)
+
     def _prelude(self, catalog: PtcCatalog) -> str:
         # Old calls stay catchable after a refresh, without advertising missing tools.
-        helpers = self._output_guidance != "off"
-        retired = catalog.retired - OUTPUT_HELPER_NAMES if helpers else catalog.retired
+        active_helpers = self._active_helpers()
+        reserved_helpers = frozenset[str]().union(*(helper.names for helper in active_helpers))
+        retired = catalog.retired - reserved_helpers
         unavailable = "".join(
             f"\nasync def {name}(*args, **kwargs):\n"
             f"    raise RuntimeError({unavailable_tool_message(name)!r})\n"
             for name in sorted(retired)
         )
-        return _PRELUDE + unavailable + (OUTPUT_PRELUDE if helpers else "")
+        return BASE_PRELUDE + unavailable + "".join(helper.prelude for helper in active_helpers)
 
     def surface(
         self, model_tools: Sequence[Tool], *, seen_signatures: frozenset[str] = frozenset()
@@ -646,96 +539,22 @@ class ProgrammaticToolRuntime:
         return PTC_VOCABULARY_VERSION if self.function_names == "canonical" else 0
 
     def _instructions(self) -> str:
-        catalog = self._catalog
-        shared = ", ".join(f"`{name}`" for name in catalog.shared_functions)
-        shell = catalog.shell_function
-        return _INSTRUCTIONS.format(
-            output_limit=f"{max(1, round(self._result_byte_limit / 1000))} KB",
-            shell_exit_note=_SHELL_EXIT_NOTE if shell else "",
-            functions_note=self._functions_note(catalog),
-            search_note=_SEARCH_NOTE if catalog.search_active else "",
-            io_note=self._io_note(catalog),
-            shell_python_note=self._shell_python_note(catalog),
-            shell_output_note=self._shell_output_note(catalog),
-            shell_batch_note=_SHELL_BATCH_NOTE.format(function=shell.python_name) if shell else "",
-            shared_note=_SHARED_NOTE.format(functions=shared) if shared else "",
-            input_note=_FREEFORM_INPUT_NOTE if self._tool_format == "freeform" else "",
-            store_note=_STORE_NOTE,
-            type_check_note=_TYPE_CHECK_NOTE if self._settings.type_check else "",
-        )
-
-    def _functions_note(self, catalog: PtcCatalog) -> str:
-        example = _example_function(catalog)
-        if example is not None:
-            mapping = _TOOL_MAPPING.format(tool=example.tool_name, call=example.example_call())
-        elif catalog.search_active:
-            mapping = _SEARCH_MAPPING
-        else:
-            return ""
-        return _FUNCTIONS_NOTE.format(
-            only_code="" if catalog.shared_functions else ", and code is the only way to call them",
-            mapping=mapping,
-        )
-
-    def _shell_output_note(self, catalog: PtcCatalog) -> str:
-        shell = catalog.shell_function
-        if self._output_guidance == "off" or shell is None:
-            return ""
-        wait, read = None, None
-        for function in catalog.upfront:
-            name = function.tool_name.casefold()
-            if name == PROCESS_TOOL_NAME:
-                wait = f"await {function.python_name}(action='wait', process_id=r['process_id'])"
-                read = (
-                    f"await {function.python_name}(action='read_output', process_id=..., "
-                    "query='error')"
-                )
-                break
-            if name == POLL_PROCESS_TOOL_NAME:
-                wait = f"await {function.python_name}(process_id=r['process_id'])"
-                break
-        return shell_output_note(
-            self._output_guidance,
-            call=shell.example_call(),
+        return render_instructions(
+            self._catalog,
+            output_guidance=self._output_guidance,
             result_byte_limit=self._result_byte_limit,
-            wait=wait,
-            read=read,
+            file_read=self._file_read,
+            file_write=self._file_write,
+            freeform=self._tool_format == "freeform",
+            direct_shell_tool=self._direct_shell_tool,
+            type_check=self._settings.type_check,
         )
-
-    def _shell_python_note(self, catalog: PtcCatalog) -> str:
-        if catalog.shell_function is not None:
-            return _SHELL_PYTHON_NOTE.format(
-                call_python=f'await {catalog.shell_function.python_name}(command="python3 script.py")'
-            )
-        if self._direct_shell_tool is not None:
-            return _DIRECT_SHELL_PYTHON_NOTE.format(tool=self._direct_shell_tool)
-        return ""
-
-    def _io_note(self, catalog: PtcCatalog) -> str:
-        example = _example_function(catalog)
-        how = f"e.g. `r = {example.example_call()}`" if example else None
-        if how is None and catalog.search_active:
-            how = _SEARCH_IO
-        if self._file_read or self._file_write:
-            from fast_agent.ptc.files import MAX_BINARY_READ_BYTES, MAX_TEXT_READ_BYTES, format_size
-
-            files_note = _FILES_NOTE.format(
-                commands=_COMMANDS_NOTE.format(how=how) if how else "",
-            )
-            return files_note + _READ_LIMITS_NOTE.format(
-                binary=format_size(MAX_BINARY_READ_BYTES),
-                text=format_size(MAX_TEXT_READ_BYTES),
-                advice=_READ_LIMITS_ADVICE.format(shell=catalog.shell_function.python_name)
-                if catalog.shell_function
-                else "",
-            )
-        return _IO_NOTE.format(how=how) if how else ""
 
     def _io_guidance(self, catalog: PtcCatalog) -> str:
         """Tell sandbox code that cannot do some I/O itself which functions can."""
         calls = [function.example_call() for function in catalog.upfront[:_MAX_HINT_EXAMPLES]]
         if catalog.search_active:
-            calls.append(_SEARCH_EXAMPLE_CALL)
+            calls.append(SEARCH_EXAMPLE_CALL)
         if not calls:
             return "No functions are available to do it."
         examples = ", ".join(f"`{call}`" for call in calls)
@@ -814,7 +633,7 @@ class ProgrammaticToolRuntime:
             }
         return Tool(
             name=self.tool_name,
-            description=self._instructions() + _FUNCTIONS_BLOCK.format(stubs=f"{stubs}\n"),
+            description=render_tool_description(self._instructions(), stubs=stubs),
             input_schema={
                 "type": "object",
                 "properties": {
@@ -889,6 +708,7 @@ class ProgrammaticToolRuntime:
             self._executions += 1
             stats = _ExecutionStats()
             output = _PrintedOutput()
+            started = time.perf_counter()
             calls = _NestedCalls(
                 dispatch,
                 stats,
@@ -897,6 +717,7 @@ class ProgrammaticToolRuntime:
                     if parent_call_id
                     else f"ptc-{self._executions}-"
                 ),
+                execution_started=started,
             )
             from fast_agent.ptc.files import SandboxFilesystem
 
@@ -911,7 +732,6 @@ class ProgrammaticToolRuntime:
                     catalog, calls, on_search, byte_limit=self._result_byte_limit
                 )
             lookup.update(self._store.functions())
-            started = time.perf_counter()
             try:
                 async with await self._checkout(catalog) as session:
                     await session.feed_run(prelude)
@@ -1301,7 +1121,9 @@ def _search_function(
         record["function"] = SEARCH_FUNCTION_NAME
         stats.calls.append(record)
         try:
-            text = search_tools(catalog, **kwargs, byte_limit=byte_limit, cell_state=cell_state)
+            result = run_tool_search(
+                catalog, **kwargs, byte_limit=byte_limit, cell_state=cell_state
+            )
         except Exception:
             record.update(status="raised", is_error=True)
             stats.failed.append(SEARCH_FUNCTION_NAME)
@@ -1311,15 +1133,10 @@ def _search_function(
         if on_search is not None:
             # Displaying the search must never fail the sandbox code that made it.
             with suppress(Exception):
-                on_search(call_id, dict(kwargs), text)
-        return text
+                on_search(call_id, dict(kwargs), result)
+        return result.text
 
     return call
-
-
-def _example_function(catalog: PtcCatalog) -> PtcFunction | None:
-    """The function the code tool's description uses in examples: never a deferred one."""
-    return catalog.shell_function or next(iter(catalog.upfront), None)
 
 
 def _returns_shell_output(tool: Tool) -> bool:

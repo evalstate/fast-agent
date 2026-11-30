@@ -43,6 +43,7 @@ def _responses_model(
     web_search: bool = True,
     websocket: bool = True,
     native_compaction: bool = True,
+    max_prompt_images: int | None = None,
 ) -> CopilotModelSpec:
     return CopilotModelSpec(
         model_id,
@@ -51,6 +52,7 @@ def _responses_model(
         ("sse", "websocket") if websocket else ("sse",),
         supports_web_search=web_search,
         supports_native_compaction=native_compaction,
+        max_prompt_images=max_prompt_images,
     )
 
 
@@ -59,16 +61,16 @@ COPILOT_PICKER_MODELS: Final = (
     _messages_model("claude-opus-5.5", False),
     _messages_model("claude-sonnet-5.5", False),
     _messages_model("claude-haiku-5.5", True),
-    # Base Responses route: WebSockets return internal_error (rechecked 2026-11-18);
-    # web search and native compaction are unverified.
+    # Base Responses route: WebSockets verified 2026-11-28;
+    # web search and native compaction remain unverified.
     *(
-        _responses_model(model_id, websocket=False, web_search=False, native_compaction=False)
+        _responses_model(model_id, web_search=False, native_compaction=False)
         for model_id in ("gpt-6.2-astra", "gpt-6.2-sol")
     ),
+    _responses_model("gpt-6-astra", max_prompt_images=50),
     *(
         _responses_model(model_id)
         for model_id in (
-            "gpt-6-astra",
             "gpt-6.1-sol",
             "gpt-6.1-terra",
             "gpt-6-luna",
@@ -86,10 +88,10 @@ COPILOT_PICKER_MODELS: Final = (
             max_prompt_tokens=936_000 if model_id == "gemini-4-carbon" else 983_040,
         )
         for model_id in (
-            "gemini-4-neon",
-            "gemini-4-argon",
-            "gemini-4-hydrogen",
             "gemini-4-carbon",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-4-argon",
         )
     ),
     # xAI on the Copilot gateway: SSE only, and no compaction_trigger support.

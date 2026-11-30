@@ -80,6 +80,18 @@ Python 3.13+ and current typing guidance.
 - Avoid `hasattr` checks when accessing attributes that all implementations share. Instead, add
   the attribute to the Protocol so the type checker can verify access. This eliminates dynamic
   lookups and makes the interface explicit.
+- Do not invent local 1-attribute `@runtime_checkable Protocol` classes (especially returning
+  `object | None`) just to avoid `getattr` — at runtime `isinstance(x, Protocol)` only checks
+  attribute existence and is slower than `getattr` without validating value types. Instead, follow
+  this order of preference:
+  1. Concrete types / `isinstance(x, Settings)` for internal domain objects (`Settings`, `Context`,
+     `ShellRuntime`, `MCPAggregator`, etc.).
+  2. Attributes on core protocols (`AgentProtocol`, `FastAgentLLMProtocol`) when shared across
+     implementations.
+  3. Canonical shared capability protocols defined once in `src/fast_agent/interfaces.py` for
+     genuine optional agent capabilities.
+  4. `getattr` + immediate `isinstance` narrowing (e.g., a small typed helper) at genuinely dynamic
+     boundaries (external SDK unions, plugins, lightweight test stubs).
 - When accepting an `Iterable` but needing multiple passes or sorting, materialize to `list`
   once at the boundary to avoid exhausting generators.
 - Annotate public APIs and module boundaries first (CLI entry points, FastAPI routes, shared utils).

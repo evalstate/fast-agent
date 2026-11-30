@@ -1,8 +1,9 @@
 import json
+import math
 import os
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
 from openai import APIStatusError, AsyncOpenAI, BadRequestError
@@ -21,7 +22,7 @@ from fast_agent.llm.provider.openai.llm_openai import (
     _OpenAICompletionResponse,
 )
 from fast_agent.llm.provider.openai.llm_openai_compatible import OpenAICompatibleLLM
-from fast_agent.llm.provider.openai.request_images import (
+from fast_agent.llm.provider.request_images import (
     ChatRequestImageFitter,
     ImageBudget,
     ImageFitReport,
@@ -31,6 +32,9 @@ from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import EFFORT_LEVELS, ReasoningEffortSetting
 from fast_agent.llm.router_profiles import RouterRoute
 from fast_agent.types import RequestParams
+
+if TYPE_CHECKING:
+    from openai.types.completion_usage import CompletionUsage
 
 HUGGINGFACE_BASE_URL = "https://router.huggingface.co/v1"
 
@@ -142,7 +146,10 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
             kwargs.get("model"),
             DEFAULT_HUGGINGFACE_MODEL,
         )
-        base_model, explicit_provider = self._split_provider_suffix(requested_model)
+        if self._preserves_opaque_wire_model_name():
+            base_model, explicit_provider = requested_model, None
+        else:
+            base_model, explicit_provider = self._split_provider_suffix(requested_model)
         base_model = base_model or requested_model
         kwargs["model"] = base_model
 
@@ -296,6 +303,14 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
         base_model, upstream_provider = self._split_provider_suffix(wire_model)
         return base_model or model_name, upstream_provider
 
+    def _reported_chat_cost_usd(self, usage: "CompletionUsage") -> float | None:
+        if not self._uses_huggingface_router():
+            return None
+        cost = (usage.model_extra or {}).get("cost")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and 0 <= cost < math.inf:
+            return cost
+        return None
+
     @staticmethod
     def _omit_empty_tools(arguments: dict[str, Any]) -> None:
         if arguments.get("tools") == []:
@@ -389,12 +404,31 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
 
     def _route_profile(self, model: str | None) -> HuggingFaceRouteProfile | None:
         route = self._router_route(model)
-        return HUGGINGFACE_ROUTE_PROFILES.resolve(route) if route else None
+        if route is None:
+            return None
+        profile = HUGGINGFACE_ROUTE_PROFILES.resolve(route)
+        if profile is not None:
+            return profile
+        overlay = self._resolved_model_spec.overlay if self._resolved_model_spec else None
+        if overlay is not None and overlay.manifest.profile is not None:
+            profile_model = ModelDatabase.normalize_model_name(overlay.manifest.profile)
+            if profile_model:
+                return HUGGINGFACE_ROUTE_PROFILES.resolve(
+                    RouterRoute(model=profile_model, backend=route.backend)
+                )
+        return None
+
+    def _preserves_opaque_wire_model_name(self) -> bool:
+        overlay = self._resolved_model_spec.overlay if self._resolved_model_spec else None
+        return bool(overlay is not None and overlay.preserve_wire_model_name)
 
     def _router_route(self, model: str | None) -> RouterRoute | None:
         if not model:
             return None
-        base_model, explicit_provider = self._split_provider_suffix(model)
+        if self._preserves_opaque_wire_model_name():
+            base_model, explicit_provider = model, None
+        else:
+            base_model, explicit_provider = self._split_provider_suffix(model)
         normalized_model = ModelDatabase.normalize_model_name(base_model or model)
         if not normalized_model:
             return None
@@ -423,6 +457,8 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
         )
 
     def _resolve_default_provider(self) -> str | None:
+        if not self._uses_huggingface_router():
+            return None
         config_provider = None
         if self.context and self.context.config and self.context.config.hf:
             config_provider = self.context.config.hf.default_provider

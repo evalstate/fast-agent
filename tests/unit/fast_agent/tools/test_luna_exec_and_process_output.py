@@ -702,7 +702,7 @@ async def test_running_output_policy_and_completion_readback(
         process_id = metadata["process_id"]
         assert metadata["lifecycle"] == lifecycle
         start_gate.touch()
-        store = runtime._durable_process_store
+        store = runtime._durable_bridge.store
         process = await runtime._get_managed_process(process_id)
         async with asyncio.timeout(10):
             if lifecycle == "persistent":

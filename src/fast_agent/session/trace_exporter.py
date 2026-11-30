@@ -1,21 +1,24 @@
 """Session trace export service."""
 
-from __future__ import annotations
-
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 from pydantic import ValidationError
 
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.history.atif_reconstruction import reconstruct_history
+from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.prompt_serialization import load_messages, messages_from_dict
+from fast_agent.privacy.sanitizer import TraceSanitizer
+from fast_agent.session.session_manager import SessionManager
 from fast_agent.session.snapshot import SessionSnapshot, load_session_snapshot
 from fast_agent.session.trace_export_atif import AtifTraceWriter
 from fast_agent.session.trace_export_codex import CodexTraceWriter
+from fast_agent.session.trace_export_common import message_timestamp, normalize_utc
 from fast_agent.session.trace_export_errors import (
     InvalidSessionExportTargetError,
     SessionExportAgentNotFoundError,
@@ -41,13 +44,6 @@ from fast_agent.utils.count_display import format_count
 from fast_agent.utils.filename import sanitize_filename_component
 from fast_agent.utils.text import strip_casefold, strip_str_to_none
 
-if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
-
-    from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-    from fast_agent.privacy.sanitizer import TraceSanitizer
-    from fast_agent.session.session_manager import SessionManager
-
 
 @dataclass(frozen=True, slots=True)
 class _ResolvedExportAgent:
@@ -57,7 +53,7 @@ class _ResolvedExportAgent:
 
 @dataclass(frozen=True, slots=True)
 class _LoadedExportHistory:
-    messages: list["PromptMessageExtended"]
+    messages: list[PromptMessageExtended]
     timestamps: tuple[datetime | None, ...]
 
 
@@ -316,7 +312,7 @@ class SessionTraceExporter:
         else:
             history = load_messages(str(history_path))
         model_timestamps = tuple(
-            _normalize_utc(message.timestamp) if message.timestamp is not None else None
+            normalize_utc(message.timestamp) if message.timestamp is not None else None
             for message in history
         )
         if raw_timestamps is not None and len(raw_timestamps) == len(history):
@@ -344,53 +340,33 @@ class SessionTraceExporter:
         for item in messages:
             if not isinstance(item, dict):
                 return None
-            timestamps.append(_message_timestamp(cast("dict[object, object]", item)))
+            timestamps.append(message_timestamp(cast("dict[object, object]", item)))
         return tuple(timestamps)
 
-    def _writer_for_format(self, export_format: str, *, privacy_filter: bool):
+    def _resolve_sanitizer(self, *, privacy_filter: bool) -> TraceSanitizer | None:
+        if not privacy_filter:
+            return None
+        if self._privacy_sanitizer is None:
+            raise SessionExportPrivacyFilterError(
+                "Privacy filtering was requested, but no privacy filter backend is configured."
+            )
+        return self._privacy_sanitizer
+
+    def _writer_for_format(
+        self,
+        export_format: str,
+        *,
+        privacy_filter: bool,
+    ) -> CodexTraceWriter | AtifTraceWriter:
         if export_format == "codex":
-            sanitizer = self._privacy_sanitizer if privacy_filter else None
-            if privacy_filter and sanitizer is None:
-                raise SessionExportPrivacyFilterError(
-                    "Privacy filtering was requested, but no privacy filter backend is configured."
-                )
-            return CodexTraceWriter(sanitizer=sanitizer, progress_callback=self._progress_callback)
+            return CodexTraceWriter(
+                sanitizer=self._resolve_sanitizer(privacy_filter=privacy_filter),
+                progress_callback=self._progress_callback,
+            )
         if export_format == "atif":
-            sanitizer = self._privacy_sanitizer if privacy_filter else None
-            if privacy_filter and sanitizer is None:
-                raise SessionExportPrivacyFilterError(
-                    "Privacy filtering was requested, but no privacy filter backend is configured."
-                )
-            return AtifTraceWriter(sanitizer=sanitizer)
+            return AtifTraceWriter(
+                sanitizer=self._resolve_sanitizer(privacy_filter=privacy_filter),
+            )
         raise UnsupportedTraceExportFormatError(
             f"Unsupported session export format: {export_format}"
         )
-
-
-def _message_timestamp(message: Mapping[object, object]) -> datetime | None:
-    for key in ("timestamp", "created_at", "started_at", "completed_at"):
-        value = message.get(key)
-        timestamp = _parse_timestamp(value)
-        if timestamp is not None:
-            return timestamp
-    return None
-
-
-def _parse_timestamp(value: object) -> datetime | None:
-    if isinstance(value, datetime):
-        return _normalize_utc(value)
-    if isinstance(value, str):
-        normalized = value.replace("Z", "+00:00")
-        try:
-            return _normalize_utc(datetime.fromisoformat(normalized))
-        except ValueError:
-            return None
-    if isinstance(value, int | float) and not isinstance(value, bool):
-        return datetime.fromtimestamp(value, tz=timezone.utc)
-    return None
-
-
-def _normalize_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)

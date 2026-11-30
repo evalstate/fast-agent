@@ -40,6 +40,7 @@ from fast_agent.ui.command_payloads import (
     CompactCommand,
     CreateSessionCommand,
     EnvironmentCommand,
+    EventsCommand,
     ExportSessionCommand,
     ForkSessionCommand,
     HashAgentCommand,
@@ -297,11 +298,11 @@ def _parse_warm_command(remainder: str) -> CommandPayload:
     argument = strip_casefold(remainder)
     if not argument:
         return WarmCommand()
-    if argument in ("off", "status"):
+    if argument in ("off", "status", "ping"):
         return WarmCommand(action=argument)
     if argument.isdecimal() and 1 <= int(argument) <= 24 * 60:
         return WarmCommand(minutes=int(argument))
-    return WarmCommand(error="Usage: /warm [minutes|off|status] (minutes: 1-1440)")
+    return WarmCommand(error="Usage: /warm [minutes|off|status|ping] (minutes: 1-1440)")
 
 
 def _parse_compact_command(remainder: str) -> CommandPayload:
@@ -777,6 +778,7 @@ _COMMAND_PARSERS: dict[str, _RemainderCommandParser] = {
     "tools": lambda remainder: ListToolsCommand(argument=strip_to_none(remainder)),
     "process": _parse_process_command,
     "processes": _parse_process_command,
+    "events": lambda remainder: EventsCommand(argument=strip_to_none(remainder)),
 }
 
 

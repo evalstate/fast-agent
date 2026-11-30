@@ -17,9 +17,12 @@ from fast_agent.integrations.herdr_lifecycle import report_session_warm
 from fast_agent.ui.console import rich_print
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable
+    from collections.abc import AsyncGenerator, Callable, Coroutine
 
     from prompt_toolkit import PromptSession
+
+# How often an idle prompt waiting on hc children redraws its elapsed wait.
+_WAITING_REDRAW_SECONDS = 30.0
 
 
 async def _redraw_when_cache_lapses(
@@ -31,18 +34,45 @@ async def _redraw_when_cache_lapses(
         report(None)
 
 
+async def _redraw_while_waiting(session: "PromptSession") -> None:
+    """Keep the toolbar's elapsed wait on hc children current while idle."""
+    while True:
+        await asyncio.sleep(_WAITING_REDRAW_SECONDS)
+        session.app.invalidate()
+
+
+@asynccontextmanager
+async def _running(coroutine: Coroutine[object, object, None]) -> AsyncGenerator[None]:
+    """Run a redraw loop for the scope; leaving it cancels the loop."""
+    task = asyncio.create_task(coroutine)
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
 @asynccontextmanager
 async def idle_cache_warming(
-    *, session: "PromptSession", warmer: CacheWarmer | None
+    *,
+    session: "PromptSession",
+    warmer: CacheWarmer | None,
+    has_event_waits: bool = False,
 ) -> AsyncGenerator[None]:
     """Show the cache's expected lifetime while the prompt is idle, and keep it warm if asked.
 
-    A ``/warm`` window is one reason to warm; herdr-core children that will
-    resume this session are the other. Leaving the scope (any submitted input)
-    stops warming before the next turn makes a request of its own.
+    A ``/warm`` window is one reason to warm; herdr-core children or wake-enabled
+    MCP event subscriptions that will resume this session are the other. Leaving
+    the scope (any submitted input) stops warming before the next turn makes a
+    request of its own.
     """
+    hc_attached = bool(current_hc_attachments().resuming)
+    attached = hc_attached or has_event_waits
+    waiting = _running(_redraw_while_waiting(session)) if attached else nullcontext()
     if warmer is None:
-        yield
+        async with waiting:
+            yield
         return
 
     def report(line: str | None) -> None:
@@ -57,17 +87,11 @@ async def idle_cache_warming(
 
     report(None)
     armed = warmer.armed_until is not None
-    attached = bool(current_hc_attachments().resuming)
+    reason = "/warm" if armed else ("hc" if hc_attached else "events")
     warming = (
-        warmer.keep_warm("/warm" if armed else "hc", automatic=attached, armed=armed, report=report)
+        warmer.keep_warm(reason, automatic=attached, armed=armed, report=report)
         if armed or attached
         else nullcontext()
     )
-    redraw = asyncio.create_task(_redraw_when_cache_lapses(warmer, report))
-    try:
-        async with warming:
-            yield
-    finally:
-        redraw.cancel()
-        with suppress(asyncio.CancelledError):
-            await redraw
+    async with waiting, _running(_redraw_when_cache_lapses(warmer, report)), warming:
+        yield

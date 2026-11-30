@@ -82,6 +82,7 @@ async def run_plugin_post_user_turn(
     report_session_usage: Callable[[str], None] | None = None,
     display_images: Callable[[Sequence[PluginCommandActionImage]], None] | None = None,
     turn_messages: tuple[PromptMessageExtended, ...] = (),
+    session_id: str | None = None,
 ) -> None:
     for loaded in handlers:
         ctx = PluginPostUserTurnContext(
@@ -91,16 +92,17 @@ async def run_plugin_post_user_turn(
             session_usage=session_usage,
             config=config.get(loaded.plugin_name, {}),
             turn_messages=turn_messages,
+            session_id=session_id,
         )
         try:
             result = loaded.handler(ctx)
             if inspect.isawaitable(result):
                 result = await result
             if isinstance(result, PluginPostUserTurnOutput):
-                if result.display:
-                    display(result.display)
                 if result.images and display_images is not None:
                     display_images(result.images)
+                if result.display:
+                    display(result.display)
                 if result.session_usage and report_session_usage is not None:
                     report_session_usage(result.session_usage)
             elif result is not None and not isinstance(result, str):

@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path  # noqa: TC003 - runtime type hints
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from fast_agent.marketplace.provenance_io import repo_subdir_for_manifest_path
+from fast_agent.marketplace.provenance_io import (
+    install_dir_name_for_manifest_path,
+    repo_subdir_for_manifest_path,
+)
+from fast_agent.marketplace.source_models import LOCAL_REVISION as LOCAL_REVISION
 from fast_agent.marketplace.update_status import CommonMarketplaceUpdateStatus
-from fast_agent.utils.text import strip_casefold
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Mapping, Sequence
-
     from mcp_types import Tool
 
     from fast_agent.command_actions.models import (
@@ -33,7 +35,6 @@ DEFAULT_PLUGIN_MARKETPLACE_URL = (
 PLUGIN_MANIFEST_FILENAME = "plugin.yaml"
 PLUGIN_SOURCE_FILENAME = ".plugin-source.json"
 PLUGIN_SOURCE_SCHEMA_VERSION = 1
-LOCAL_REVISION = "local"
 
 PluginSourceOrigin = Literal["remote", "local"]
 PluginUpdateStatus = CommonMarketplaceUpdateStatus | Literal["invalid_local_plugin"]
@@ -95,6 +96,8 @@ class PluginPostUserTurnContext:
     turn_messages: tuple[PromptMessageExtended, ...] = ()
     """The completed turn in the selected agent's history, as stored (process polls
     may be folded; see ``restore_process_poll_history``)."""
+    session_id: str | None = None
+    """The active session ID, if the turn belongs to a session."""
 
 
 class PluginPostUserTurnFunction(Protocol):
@@ -173,10 +176,11 @@ class MarketplacePlugin:
 
     @property
     def install_dir_name(self) -> str:
-        path = PurePosixPath(self.repo_path)
-        if strip_casefold(path.name) == PLUGIN_MANIFEST_FILENAME:
-            return path.parent.name or self.name
-        return path.name or self.name
+        return install_dir_name_for_manifest_path(
+            self.repo_path,
+            PLUGIN_MANIFEST_FILENAME,
+            fallback_name=self.name,
+        )
 
 
 @dataclass(frozen=True)

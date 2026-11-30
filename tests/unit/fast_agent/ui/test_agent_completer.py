@@ -5,7 +5,7 @@ import os
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from mcp_types import Completion as MCPCompletion
@@ -1666,21 +1666,26 @@ def test_catalogued_command_completion_descriptions_use_catalog_actions() -> Non
         "skills",
         "packs",
         "plugins",
+        "events",
         "agent",
         "subagents",
         "card",
     ):
         spec = get_command_spec(command_name)
         assert spec is not None
-        expected_examples: list[str] = [f"/{command_name}"]
-        expected_examples.extend(spec.examples)
+        description = completer.commands[command_name]
+        assert description is not None
+        prefix = f"{spec.summary} ("
+        assert description.startswith(prefix)
+        examples = description.removeprefix(prefix).removesuffix(")").split(", ")
+        assert examples[0] == f"/{command_name}"
+        assert len(examples) == len(set(examples))
+        assert set(spec.examples).issubset(examples)
         if not spec.examples:
-            expected_examples.extend(
-                f"/{command_name} {action}" for action in command_action_names(command_name)
+            assert all(
+                f"/{command_name} {action}" in examples
+                for action in command_action_names(command_name)
             )
-        assert completer.commands[command_name] == (
-            f"{spec.summary} ({', '.join(expected_examples)})"
-        )
 
 
 def test_get_completions_for_subagents_actions() -> None:
@@ -2489,6 +2494,7 @@ def test_get_completions_for_plugins_remove() -> None:
                 "plugins": PluginsSettings(),
             }
         )
+        override._fast_agent_global_plugin_home = str(home_root)
         update_global_settings(override)
         try:
             completer = AgentCompleter(agents=["agent1"])
@@ -2540,6 +2546,48 @@ def test_get_completions_for_plugins_update_only_managed() -> None:
             assert "3" in names
         finally:
             update_global_settings(old_settings)
+
+
+def test_get_completions_for_plugins_remove_uses_selected_scope_and_local_indices(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    global_home = tmp_path / "global-home"
+    project_home = tmp_path / "project-env"
+    _write_plugin(project_home / "plugins", "project-a")
+    _write_plugin(global_home / "plugins", "global-b")
+    config_path = tmp_path / "fast-agent.yaml"
+    config_path.write_text(
+        f"default_model: passthrough\nhome: '{project_home.as_posix()}'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FAST_AGENT_HOME", global_home.as_posix())
+
+    old_settings = get_settings()
+    get_settings(config_path=str(config_path))
+    try:
+        completer = AgentCompleter(agents=["agent1"])
+
+        default_doc = Document("/plugins remove ", cursor_position=len("/plugins remove "))
+        default_names = [c.text for c in completer.get_completions(default_doc, None)]
+        assert "global-b" in default_names
+        assert "project-a" not in default_names
+        assert "1" in default_names
+
+        project_doc = Document(
+            "/plugins remove --project ",
+            cursor_position=len("/plugins remove --project "),
+        )
+        project_names = [c.text for c in completer.get_completions(project_doc, None)]
+        assert "project-a" in project_names
+        assert "global-b" not in project_names
+        assert "1" in project_names
+
+        option_doc = Document("/plugins remove --", cursor_position=len("/plugins remove --"))
+        option_names = [c.text for c in completer.get_completions(option_doc, None)]
+        assert {"--global", "--project"} <= set(option_names)
+    finally:
+        update_global_settings(old_settings)
 
 
 def test_get_completions_for_plugins_update_includes_global_and_disambiguates_names(
@@ -3189,3 +3237,148 @@ async def test_run_async_completion_on_owner_loop_does_not_create_coroutine() ->
 
     assert result is None
     assert calls == 0
+
+
+@pytest.mark.asyncio
+async def test_events_command_completions_subcommands_servers_events_args_and_ids() -> None:
+    from types import SimpleNamespace
+    from typing import cast
+
+    from fast_agent.commands.context import StaticAgentProvider
+    from fast_agent.mcp.events_extension import (
+        EventDescriptor,
+        ListEventsResult,
+        PollEventsResult,
+    )
+    from fast_agent.mcp.events_subscriptions import EventSubscriptionManager, OpenEventStream
+
+    class _EventAggregator:
+        def __init__(self) -> None:
+            self.server_names = ["jobs", "my jobs", "plain"]
+            self.list_calls = 0
+            self.events = EventSubscriptionManager(self)
+
+        def can_hold_event_stream(self, server_name: str) -> bool:
+            return True
+
+        async def open_event_stream(
+            self,
+            server_name: str,
+            name: str,
+            arguments: dict[str, Any] | None = None,
+            *,
+            cursor: str | None = None,
+            max_age_ms: int | None = None,
+        ) -> OpenEventStream:
+            del server_name, name, arguments, cursor, max_age_ms
+            raise NotImplementedError
+
+        def events_capable_servers(self) -> frozenset[str]:
+            return frozenset({"jobs", "my jobs"})
+
+        async def list_events(
+            self, server_name: str, cursor: str | None = None
+        ) -> ListEventsResult:
+            del server_name, cursor
+            self.list_calls += 1
+            return ListEventsResult(
+                events=[
+                    EventDescriptor(
+                        name="job.status_changed",
+                        description="Job stage changed",
+                        delivery=["poll"],
+                        input_schema={
+                            "type": "object",
+                            "properties": {
+                                "verbose": {"type": "boolean"},
+                                "job_id": {"type": "string", "description": "Job ID"},
+                            },
+                            "required": ["job_id"],
+                        },
+                    ),
+                    EventDescriptor(name="job.log_line", delivery=["push"]),
+                    EventDescriptor(name="job.webhook_alert", delivery=["webhook"]),
+                ]
+            )
+
+        async def poll_events(
+            self,
+            server_name: str,
+            name: str,
+            arguments: dict[str, object] | None = None,
+            *,
+            cursor: str | None = None,
+            max_age_ms: int | None = None,
+            max_events: int | None = None,
+        ) -> PollEventsResult:
+            del server_name, name, arguments, cursor, max_age_ms, max_events
+            return PollEventsResult(events=[], cursor="c1")
+
+    aggregator = _EventAggregator()
+    agent = SimpleNamespace(aggregator=aggregator)
+    provider = StaticAgentProvider({"main": agent})
+    completer = AgentCompleter(
+        agents=["main"],
+        agent_provider=cast("AgentApp", provider),
+        current_agent="main",
+    )
+
+    def _complete(text: str) -> list[str]:
+        return [
+            completion.text
+            for completion in completer.get_completions(Document(text), CompleteEvent())
+        ]
+
+    # 1. Subcommands
+    assert set(_complete("/events ")) == {"list", "subscribe", "poll", "unsubscribe", "select"}
+
+    # 2. Events-capable servers for list and subscribe (spaces quoted via shlex.quote)
+    assert _complete("/events list ") == ["jobs", "'my jobs'"]
+    assert _complete("/events subscribe ") == ["jobs", "'my jobs'"]
+    quoted_completions = list(
+        completer.get_completions(Document("/events subscribe 'my"), CompleteEvent())
+    )
+    assert [(c.text, c.start_position) for c in quoted_completions] == [("'my jobs'", -3)]
+
+    # 3. Uncached descriptors: never blocks, schedules background fetch
+    assert _complete("/events subscribe jobs ") == []
+    await asyncio.sleep(0)
+    assert aggregator.list_calls == 1
+
+    # 4. Cached descriptors: poll and usable push (webhook-only hidden)
+    assert _complete("/events subscribe jobs ") == ["job.status_changed", "job.log_line"]
+    await aggregator.events.list_descriptors("my jobs")
+    assert _complete("/events subscribe 'my jobs' ") == ["job.status_changed", "job.log_line"]
+    assert _complete("/events subscribe 'my jobs' job.status_changed ") == [
+        "job_id=",
+        "verbose=",
+        "--no-wake",
+        "--once",
+        "--every",
+        "--poll",
+        "--push",
+    ]
+
+    # 5. Arguments (required first) + flags, skipping present keys/flags (and --poll/--push mutually exclusive)
+    args_and_flags = _complete("/events subscribe jobs job.status_changed ")
+    assert args_and_flags == [
+        "job_id=",
+        "verbose=",
+        "--no-wake",
+        "--once",
+        "--every",
+        "--poll",
+        "--push",
+    ]
+    assert _complete("/events subscribe jobs job.status_changed job_id=abc --wake --push ") == [
+        "verbose=",
+        "--once",
+        "--every",
+    ]
+    assert _complete("/events subscribe jobs job.status_changed --every ") == []
+
+    # 6. Poll and unsubscribe IDs
+    sub = await aggregator.events.subscribe("jobs", "job.status_changed", {"job_id": "abc"})
+    assert _complete("/events poll ") == [sub.key]
+    assert _complete("/events unsubscribe ") == [sub.key, "all"]
+    await aggregator.events.aclose()

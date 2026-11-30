@@ -228,8 +228,8 @@ class RequestParams(CreateMessageRequestParams):
     )
     """Optional repetition penalty (provider support varies)."""
 
-    service_tier: Literal["fast", "flex"] | None = None
-    """Provider service tier override: fast/priority or flex where supported."""
+    service_tier: Literal["fast", "flex", "ultrafast"] | None = None
+    """Provider service tier override: fast/priority, ultrafast, or flex where supported."""
 
     def for_model_handoff(self) -> "RequestParams":
         """Keep explicitly set harness controls, not options for the old model."""

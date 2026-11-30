@@ -505,7 +505,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
     def _get_model_response_service_tiers(
         self,
         model_name: str | None,
-    ) -> tuple[Literal["fast", "flex"], ...] | None:
+    ) -> tuple[Literal["fast", "flex", "ultrafast"], ...] | None:
         params = self._get_model_params(model_name)
         return params.response_service_tiers if params is not None else None
 
@@ -642,16 +642,16 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         return False
 
     @property
-    def available_service_tiers(self) -> tuple[Literal["fast", "flex"], ...]:
+    def available_service_tiers(self) -> tuple[Literal["fast", "flex", "ultrafast"], ...]:
         """Ordered provider-side service tier options available to this LLM instance."""
         return ()
 
     @property
-    def service_tier(self) -> Literal["fast", "flex"] | None:
+    def service_tier(self) -> Literal["fast", "flex", "ultrafast"] | None:
         """Current provider-side service tier selection for this LLM instance."""
         return None
 
-    def set_service_tier(self, value: Literal["fast", "flex"] | None) -> None:
+    def set_service_tier(self, value: Literal["fast", "flex", "ultrafast"] | None) -> None:
         if value is not None and not self.service_tier_supported:
             raise ValueError("Current model does not support service tier configuration.")
 
@@ -905,6 +905,10 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         exception_module_roots = {
             exception_type.__module__.partition(".")[0] for exception_type in type(error).__mro__
         }
+        if "anthropic" in exception_module_roots:
+            from anthropic import APIStatusError as AnthropicAPIStatusError
+
+            return isinstance(error, AnthropicAPIStatusError) and error.status_code == 413
         if "openai" in exception_module_roots:
             from openai import APIStatusError as OpenAIAPIStatusError
 
@@ -935,9 +939,8 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         }
         if "anthropic" in exception_module_roots:
             from anthropic import BadRequestError as AnthropicBadRequestError
-            from anthropic import RequestTooLargeError as AnthropicRequestTooLargeError
 
-            if isinstance(error, (AnthropicBadRequestError, AnthropicRequestTooLargeError)):
+            if isinstance(error, AnthropicBadRequestError):
                 return True
 
         if "openai" in exception_module_roots:
@@ -1642,7 +1645,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         self,
         turn_usage: "TurnUsage",
         *,
-        requested_service_tier: Literal["fast", "flex"] | None = None,
+        requested_service_tier: Literal["fast", "flex", "ultrafast"] | None = None,
     ) -> None:
         """Set tool call count on TurnUsage and add to accumulator."""
         reasoning_effort = self.reasoning_effort
@@ -1928,12 +1931,16 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         self.history.clear(clear_prompts=clear_prompts)
         self._usage_accumulator.reset()
 
-    def _api_key(self):
-        if self.provider is not None:
-            from fast_agent.llm.provider_key_manager import ProviderKeyManager
+    def _requires_serve_oauth_request_token(self) -> bool:
+        if self.provider is None:
+            return False
+        from fast_agent.llm.provider_key_manager import ProviderKeyManager
 
-            if ProviderKeyManager.serve_oauth_requires_request_token(self.provider.config_name):
-                return self._provider_api_key()
+        return ProviderKeyManager.serve_oauth_requires_request_token(self.provider.config_name)
+
+    def _api_key(self):
+        if self._requires_serve_oauth_request_token():
+            return self._provider_api_key()
 
         if self._init_api_key is not None:
             return self._init_api_key
@@ -1942,14 +1949,11 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
 
     def validate_provider_credentials(self) -> None:
         """Validate that this provider has a locally configured credential source."""
-        if self.provider is not None:
-            from fast_agent.llm.provider_key_manager import ProviderKeyManager
-
-            if ProviderKeyManager.serve_oauth_requires_request_token(self.provider.config_name):
-                # Credentials are supplied per-request via the caller's forwarded
-                # OAuth token; there is no local credential source to validate and
-                # a request-time call would (correctly) fail closed here.
-                return
+        if self._requires_serve_oauth_request_token():
+            # Credentials are supplied per-request via the caller's forwarded
+            # OAuth token; there is no local credential source to validate and
+            # a request-time call would (correctly) fail closed here.
+            return
         self._api_key()
 
     def _provider_api_key(self):
@@ -1966,9 +1970,55 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
     def _provider_base_url(self) -> str | None:
         return None
 
+    def _default_provider_base_url(self) -> str | None:
+        return None
+
+    @staticmethod
+    def _url_origin(url: str | None) -> tuple[str, str, int] | None:
+        if not url:
+            return None
+        from urllib.parse import urlsplit
+
+        try:
+            parsed = urlsplit(url.strip())
+            port = parsed.port
+        except ValueError:
+            return None
+        scheme = parsed.scheme.lower()
+        hostname = parsed.hostname
+        if not scheme or not hostname:
+            return None
+        effective_port = port if port is not None else (443 if scheme == "https" else 80)
+        return (scheme, hostname.rstrip(".").lower(), effective_port)
+
+    def _should_isolate_origin_headers(self) -> bool:
+        overlay = self._resolved_model_spec.overlay if self._resolved_model_spec else None
+        if overlay is None:
+            return False
+        if overlay.isolate_origin_headers:
+            return True
+        if self._init_base_url is not None:
+            provider_base_url = self._provider_base_url() or self._default_provider_base_url()
+            if provider_base_url is None:
+                return True
+            return self._url_origin(self._init_base_url) != self._url_origin(provider_base_url)
+        return False
+
+    def _uses_explicit_no_auth(self) -> bool:
+        if self._requires_serve_oauth_request_token():
+            return False
+        overlay = self._resolved_model_spec.overlay if self._resolved_model_spec else None
+        return (
+            overlay is not None
+            and overlay.manifest.connection.auth == "none"
+            and overlay.override_api_key is None
+        )
+
     def _default_headers(self) -> dict[str, str] | None:
         if self._init_default_headers is not None:
             return dict(self._init_default_headers)
+        if self._should_isolate_origin_headers():
+            return {}
 
         return self._provider_default_headers()
 

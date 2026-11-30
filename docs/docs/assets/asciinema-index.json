@@ -56,6 +56,32 @@
       "embedded": [
         {
           "autoplay": true,
+          "cols": 100,
+          "fit": "width",
+          "idle_time_limit": 1.5,
+          "page": "docs/docs/guides/herdr.md",
+          "poster": "npt:0:09.8",
+          "reference": "../../assets/herdr/herdr-wake-loop.cast",
+          "rows": 28
+        }
+      ],
+      "height": 28,
+      "idle_time_limit": 1.5,
+      "line_count": 251,
+      "notes": "Live recording of fast-agent launching an hc worker, idling on waiting status, and waking on report-back.",
+      "path": "docs/docs/assets/herdr/herdr-wake-loop.cast",
+      "present": true,
+      "problems": [],
+      "record_command": "asciinema rec docs/docs/assets/herdr/herdr-wake-loop.cast",
+      "recorder": "herdr-wake-loop",
+      "timestamp": 1795957898,
+      "title": "fast-agent launching an hc child, waiting, and waking on its report",
+      "width": 100
+    },
+    {
+      "embedded": [
+        {
+          "autoplay": true,
           "cols": 96,
           "fit": "width",
           "idle_time_limit": 1.3,
@@ -103,6 +129,32 @@
       "timestamp": 1785830023,
       "title": "fast-agent legacy remote MCP status",
       "width": 112
+    },
+    {
+      "embedded": [
+        {
+          "autoplay": true,
+          "cols": 96,
+          "fit": "width",
+          "idle_time_limit": 1.3,
+          "page": "docs/docs/models/providers/llamacpp.md",
+          "poster": "npt:0:04",
+          "reference": "../../../assets/models/llamacpp-local.cast",
+          "rows": 24
+        }
+      ],
+      "height": 24,
+      "idle_time_limit": 1.3,
+      "line_count": 376,
+      "notes": "Live recording of llama server startup and fast-agent local auto-discovery.",
+      "path": "docs/docs/assets/models/llamacpp-local.cast",
+      "present": true,
+      "problems": [],
+      "record_command": "fast-agent local -m 'What is MCP in one sentence?'",
+      "recorder": "llamacpp-local",
+      "timestamp": 1795264016,
+      "title": "fast-agent local with llama.cpp",
+      "width": 96
     },
     {
       "embedded": [

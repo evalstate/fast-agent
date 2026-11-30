@@ -1,38 +1,29 @@
+from __future__ import annotations
+
 import asyncio
 import json
+import os
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from functools import partial
-from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, runtime_checkable
 
 import httpx
-from mcp import Tool
 from mcp_types import (
     CallToolRequest,
     CallToolRequestParams,
     ContentBlock,
     TextContent,
 )
-from openai import APIError, AsyncOpenAI, AuthenticationError, DefaultAioHttpClient
-from openai.lib.streaming.chat import ChatCompletionStreamState
-
-# from openai.types.beta.chat import
-from openai.types.chat import (
-    ChatCompletionMessage,
-    ChatCompletionMessageParam,
-    ChatCompletionMessageToolCall,
-    ChatCompletionSystemMessageParam,
-    ChatCompletionToolParam,
-    ChatCompletionUserMessageParam,
-)
-from openai.types.chat.chat_completion_message_tool_call import Function
-from openai.types.completion_usage import CompletionUsage
 from pydantic import BaseModel
 from pydantic_core import from_json
 
-from fast_agent.constants import FAST_AGENT_SAFETY_DETAILS, REASONING
+from fast_agent.constants import (
+    DEFAULT_MAX_ITERATIONS,
+    FAST_AGENT_SAFETY_DETAILS,
+    REASONING,
+)
 from fast_agent.core.exceptions import ProviderKeyError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
@@ -54,7 +45,11 @@ from fast_agent.llm.provider.openai._stream_capture import (
 from fast_agent.llm.provider.openai._stream_capture import (
     stream_capture_filename as _stream_capture_filename,
 )
-from fast_agent.llm.provider.openai.multipart_converter_openai import OpenAIConverter
+from fast_agent.llm.provider.openai.provider_profiles import (
+    OpenAIProviderProfile,
+    move_sampling_fields_to_extra_body,
+    resolve_profile_base_url,
+)
 from fast_agent.llm.provider.openai.responses_files import ResponsesFileMixin
 from fast_agent.llm.provider.openai.schema_sanitizer import (
     sanitize_tool_input_schema,
@@ -85,6 +80,19 @@ from fast_agent.utils.reasoning_chunk_join import (
 from fast_agent.utils.text import strip_casefold, strip_to_none
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from mcp import Tool
+    from openai import AsyncOpenAI
+    from openai.types.chat import (
+        ChatCompletionMessage,
+        ChatCompletionMessageParam,
+        ChatCompletionMessageToolCall,
+        ChatCompletionToolParam,
+    )
+    from openai.types.completion_usage import CompletionUsage
+
     from fast_agent.config import OpenAISettings
 
 _logger = get_logger(__name__)
@@ -114,6 +122,8 @@ class _OpenAIChoicesHolder(Protocol):
 
 
 def _coerce_openai_usage(value: object) -> CompletionUsage | None:
+    from openai.types.completion_usage import CompletionUsage
+
     if isinstance(value, CompletionUsage):
         return value
     if isinstance(value, dict):
@@ -204,14 +214,98 @@ class _OpenAIStopResult:
     requested_tool_calls: dict[str, CallToolRequest] | None = None
 
 
+def build_async_openai_client(
+    *,
+    api_key: str,
+    base_url: str | None,
+    default_headers: dict[str, str] | None,
+    http_client: Any,
+    no_auth: bool = False,
+    isolate_ambient_headers: bool = False,
+    strip_authorization_headers: bool = False,
+    client_cls: Callable[..., AsyncOpenAI] | None = None,
+) -> AsyncOpenAI:
+    """Build an AsyncOpenAI client with optional no-auth and ambient-header isolation."""
+    from openai import AsyncOpenAI, Omit
+
+    effective_headers: dict[str, str] | None = (
+        {
+            k: v
+            for k, v in default_headers.items()
+            if not strip_authorization_headers or k.lower() != "authorization"
+        }
+        if default_headers
+        else None
+    )
+    kwargs: dict[str, Any] = {
+        "api_key": "" if no_auth else api_key,
+        "base_url": base_url,
+        "http_client": http_client,
+    }
+    if effective_headers:
+        kwargs["default_headers"] = dict(effective_headers)
+    if no_auth:
+        kwargs["_enforce_credentials"] = False
+    if isolate_ambient_headers:
+        kwargs["organization"] = ""
+        kwargs["project"] = ""
+        kwargs["admin_api_key"] = ""
+
+    factory = AsyncOpenAI if client_cls is None else client_cls
+    if no_auth and factory is AsyncOpenAI:
+        from fast_agent.llm.provider.openai.client import NoAuthAsyncOpenAI
+
+        factory = NoAuthAsyncOpenAI
+    client = factory(**kwargs)
+
+    explicit_authorization = bool(
+        effective_headers and any(k.lower() == "authorization" for k in effective_headers)
+    )
+    if isolate_ambient_headers:
+        client.organization = None
+        client.project = None
+        isolated_headers: dict[str, str | Omit] = (
+            dict(effective_headers) if effective_headers else {}
+        )
+        if no_auth and not explicit_authorization:
+            isolated_headers["Authorization"] = Omit()
+        # The SDK merges OPENAI_CUSTOM_HEADERS during construction; only explicit
+        # overlay headers belong on an isolated custom-origin client.
+        client._custom_headers = isolated_headers
+    elif strip_authorization_headers:
+        # In mandatory caller-token serve-OAuth mode, strip any competing ambient or
+        # configured Authorization header so only the caller's bearer token is sent.
+        client._custom_headers = {
+            k: v for k, v in client._custom_headers.items() if k.lower() != "authorization"
+        }
+    elif no_auth and not explicit_authorization:
+        # On true no-auth, never inherit an ambient Authorization header from
+        # OPENAI_CUSTOM_HEADERS unless the overlay explicitly defined one.
+        custom_headers: dict[str, str | Omit] = {
+            k: v for k, v in client._custom_headers.items() if k.lower() != "authorization"
+        }
+        custom_headers["Authorization"] = Omit()
+        client._custom_headers = custom_headers
+
+    return client
+
+
 class OpenAILLM(
     OpenAIStructuredOutputMixin,
     OpenAIToolNotificationMixin,
     ResponsesFileMixin,
-    FastAgentLLM[ChatCompletionMessageParam, ChatCompletionMessage],
+    FastAgentLLM["ChatCompletionMessageParam", "ChatCompletionMessage"],
 ):
     # Config section name override (falls back to provider value)
     config_section: str | None = None
+    provider_profile: ClassVar[OpenAIProviderProfile | None] = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        profile = cls.__dict__.get("provider_profile")
+        if profile is not None and profile.config_section is not None:
+            cls.config_section = profile.config_section
+
     # OpenAI-specific parameter exclusions
     OPENAI_EXCLUDE_FIELDS: ClassVar[set[str]] = {
         FastAgentLLM.PARAM_MESSAGES,
@@ -226,18 +320,31 @@ class OpenAILLM(
         FastAgentLLM.PARAM_STOP_SEQUENCES,
     }
 
-    def __init__(self, provider: Provider = Provider.OPENAI, **kwargs) -> None:
+    def __init__(self, provider: Provider | None = None, **kwargs) -> None:
+        profile = self.provider_profile
+        resolved_provider = (
+            profile.provider
+            if profile is not None
+            else (provider if provider is not None else Provider.OPENAI)
+        )
         self._reasoning_field: str | None = kwargs.pop("reasoning_field", None)
         kwargs.pop("provider", None)
-        super().__init__(provider=provider, **kwargs)
+        super().__init__(provider=resolved_provider, **kwargs)
 
         # Initialize logger with name if available
         self.logger = get_logger(f"{__name__}.{self.name}" if self.name else __name__)
         self._file_id_cache: dict[str, str] = {}
 
         # Set up reasoning-related attributes
+        explicit_reasoning_effort = "reasoning_effort" in kwargs
         raw_setting = kwargs.get("reasoning_effort")
-        config = self._openai_reasoning_settings()
+        config = (
+            self._openai_reasoning_settings()
+            if profile is None
+            or profile.inherit_openai_reasoning_config
+            or explicit_reasoning_effort
+            else None
+        )
         if config is not None:
             if raw_setting is None:
                 raw_setting, warn_deprecated_reasoning_effort = reasoning_setting_from_config(
@@ -415,12 +522,41 @@ class OpenAILLM(
 
     def _initialize_default_params(self, kwargs: dict) -> RequestParams:
         """Initialize OpenAI-specific default parameters"""
-        return self._initialize_default_params_with_model_fallback(kwargs, DEFAULT_OPENAI_MODEL)
+        profile = self.provider_profile
+        if profile is None:
+            return self._initialize_default_params_with_model_fallback(kwargs, DEFAULT_OPENAI_MODEL)
+
+        if profile.use_model_db_max_tokens:
+            base_params = self._initialize_default_params_with_model_fallback(
+                kwargs, profile.default_model
+            )
+            base_params.parallel_tool_calls = profile.parallel_tool_calls
+            return base_params
+
+        chosen_model = self._resolve_default_model_name(kwargs.get("model"), profile.default_model)
+        return RequestParams(
+            model=chosen_model,
+            system_prompt=self.instruction,
+            parallel_tool_calls=profile.parallel_tool_calls,
+            max_iterations=DEFAULT_MAX_ITERATIONS,
+            use_history=True,
+        )
 
     def _provider_base_url(self) -> str | None:
+        profile = self.provider_profile
+        if profile is not None:
+            return resolve_profile_base_url(
+                self._get_provider_config(),
+                default_base_url=profile.default_base_url,
+                base_url_env=profile.base_url_env,
+                base_url_env_ignore_empty=profile.base_url_env_ignore_empty,
+            )
         if self.context.config and self.context.config.openai:
             return self.context.config.openai.base_url
         return None
+
+    def _default_provider_base_url(self) -> str | None:
+        return os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1"
 
     def _provider_default_headers(self) -> dict[str, str] | None:
         """
@@ -438,19 +574,19 @@ class OpenAILLM(
         Note: The returned client should be used within an async context manager
         to ensure proper cleanup of aiohttp sessions.
         """
+        from openai import AuthenticationError, DefaultAioHttpClient
+
         try:
-            kwargs: dict[str, Any] = {
-                "api_key": self._api_key(),
-                "base_url": self._base_url(),
-                "http_client": DefaultAioHttpClient(),
-            }
-
-            # Add custom headers if configured
-            default_headers = self._default_headers()
-            if default_headers:
-                kwargs["default_headers"] = default_headers
-
-            return AsyncOpenAI(**kwargs)
+            no_auth = self._uses_explicit_no_auth()
+            return build_async_openai_client(
+                api_key="" if no_auth else self._api_key(),
+                base_url=self._base_url(),
+                default_headers=self._default_headers(),
+                http_client=DefaultAioHttpClient(),
+                no_auth=no_auth,
+                isolate_ambient_headers=self._should_isolate_origin_headers(),
+                strip_authorization_headers=self._requires_serve_oauth_request_token(),
+            )
         except AuthenticationError as e:
             raise ProviderKeyError(
                 "Invalid OpenAI API key",
@@ -798,6 +934,8 @@ class OpenAILLM(
         capture_filename: Path | None = None,
     ) -> tuple[Any, list[str]]:
         """Process the streaming response and display real-time token usage."""
+        from openai.lib.streaming.chat import ChatCompletionStreamState
+
         # Track estimated output tokens by counting text chunks
         estimated_tokens = 0
         reasoning_active = False
@@ -1041,6 +1179,9 @@ class OpenAILLM(
     def _manual_stream_tool_calls(
         state: _ManualOpenAIStreamState,
     ) -> list[ChatCompletionMessageToolCall] | None:
+        from openai.types.chat import ChatCompletionMessageToolCall
+        from openai.types.chat.chat_completion_message_tool_call import Function
+
         tool_calls = []
         for idx in sorted(state.tool_calls_map):
             tool_call_data = state.tool_calls_map[idx]
@@ -1079,6 +1220,8 @@ class OpenAILLM(
         raise RuntimeError(format_incomplete_tool_call_error(incomplete_tools))
 
     def _manual_stream_completion(self, state: _ManualOpenAIStreamState) -> Any:
+        from openai.types.chat import ChatCompletionMessage
+
         message = ChatCompletionMessage(
             content=state.accumulated_content,
             role=cast("Any", state.role),
@@ -1112,6 +1255,8 @@ class OpenAILLM(
         completion: object,
         reasoning_parts: list[str],
     ) -> bool:
+        from openai.types.chat import ChatCompletionMessage
+
         if any(part.strip() for part in reasoning_parts):
             return True
 
@@ -1240,6 +1385,8 @@ class OpenAILLM(
         message: list[ChatCompletionMessageParam] | None,
         request_params: RequestParams,
     ) -> list[ChatCompletionMessageParam]:
+        from openai.types.chat import ChatCompletionSystemMessageParam
+
         messages: list[ChatCompletionMessageParam] = []
         system_prompt = self.instruction or request_params.system_prompt
         if system_prompt:
@@ -1279,6 +1426,8 @@ class OpenAILLM(
         request: _OpenAICompletionRequest,
         capture_filename: Path | None,
     ) -> _OpenAICompletionResponse:
+        from openai.types.chat import ChatCompletionMessage
+
         timeout = request.params.streaming_timeout
         streamed = True
         try:
@@ -1390,6 +1539,10 @@ class OpenAILLM(
         del arguments
         return model_name, None
 
+    def _reported_chat_cost_usd(self, usage: CompletionUsage) -> float | None:
+        """Read a provider's USD cost extension when the endpoint defines one."""
+        return None
+
     def _track_openai_response_usage(
         self,
         response: Any,
@@ -1408,12 +1561,15 @@ class OpenAILLM(
                 provider=self.provider,
                 model=model_name,
                 upstream_provider=upstream_provider,
+                cost_usd=self._reported_chat_cost_usd(usage),
             )
             self._finalize_turn_usage(turn_usage)
         except Exception as e:
             self.logger.warning(f"Failed to track usage: {e}")
 
     def _raise_openai_response_error(self, response: Any) -> None:
+        from openai import AuthenticationError
+
         if isinstance(response, AuthenticationError):
             raise ProviderKeyError(
                 "Rejected OpenAI API key",
@@ -1659,6 +1815,8 @@ class OpenAILLM(
         tools: list[Tool] | None,
     ) -> PromptMessageExtended:
         """One request, built fresh: finalizing appends the reply to its messages."""
+        from openai import APIError
+
         request = self._openai_completion_request(message, request_params, tools)
         try:
             completion = await self._run_openai_completion_request(request)
@@ -1676,6 +1834,8 @@ class OpenAILLM(
 
     def _handle_retry_failure(self, error: Exception) -> PromptMessageExtended | None:
         """Persist exhausted provider failures without hiding programming/config errors."""
+        from openai import APIError
+
         if isinstance(error, (APIError, TimeoutError, EmptyStreamError)):
             model_name = self.default_request_params.model or DEFAULT_OPENAI_MODEL
             return build_stream_failure_response(self.provider, error, model_name)
@@ -1695,6 +1855,8 @@ class OpenAILLM(
         Provider-specific prompt application.
         Templates are handled by the agent; messages already include them.
         """
+        from openai.types.chat import ChatCompletionUserMessageParam
+
         # Determine effective params
         req_params = self.get_request_params(request_params)
 
@@ -1748,6 +1910,9 @@ class OpenAILLM(
         )
         if request_params.sampling_tool_choice is not None and tools:
             arguments["tool_choice"] = request_params.sampling_tool_choice
+        profile = self.provider_profile
+        if profile is not None and profile.extra_body_sampling_keys:
+            move_sampling_fields_to_extra_body(arguments, profile.extra_body_sampling_keys)
         self._apply_configured_reasoning_field(arguments)
         return arguments
 
@@ -1866,6 +2031,8 @@ class OpenAILLM(
         Returns:
             List of OpenAI ChatCompletionMessageParam objects
         """
+        from fast_agent.llm.provider.openai.multipart_converter_openai import OpenAIConverter
+
         converted: list[ChatCompletionMessageParam] = []
         model = self.default_request_params.model
         reasoning_mode = self._get_model_reasoning(model)

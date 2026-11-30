@@ -28,6 +28,10 @@ from fast_agent.constants import (
 from fast_agent.core.exceptions import ModelConfigError, ProviderKeyError
 from fast_agent.llm.fastagent_llm import FastAgentLLM
 from fast_agent.llm.model_database import ModelDatabase
+from fast_agent.llm.prompt_cache import (
+    GOOGLE_GEMINI_OBSERVED_CACHE_TTL_SECONDS,
+    uses_google_implicit_cache,
+)
 from fast_agent.llm.provider.google._stream_capture import (
     save_stream_chunk,
     save_stream_request,
@@ -174,6 +178,13 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         self._configure_service_tier()
 
     @property
+    def cache_retention_seconds(self) -> int | None:
+        model = self.default_request_params.model
+        if model and uses_google_implicit_cache(model):
+            return GOOGLE_GEMINI_OBSERVED_CACHE_TTL_SECONDS
+        return None
+
+    @property
     def web_search_supported(self) -> bool:
         """Whether provider-side web search is supported by this model/provider."""
         if self._resolved_model_spec is None:
@@ -207,7 +218,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
 
     def _ensure_google_service_tier(
         self,
-        value: Literal["fast", "flex"] | None,
+        value: Literal["fast", "flex", "ultrafast"] | None,
         *,
         model: str | None,
         source: str,
@@ -254,7 +265,7 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
         value = self.default_request_params.service_tier
         return value if value == "flex" else None
 
-    def set_service_tier(self, value: Literal["fast", "flex"] | None) -> None:
+    def set_service_tier(self, value: Literal["fast", "flex", "ultrafast"] | None) -> None:
         try:
             resolved = self._ensure_google_service_tier(
                 value,

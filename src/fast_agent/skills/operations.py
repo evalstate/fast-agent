@@ -11,23 +11,25 @@ keeping the interface path- and URI-oriented:
 from __future__ import annotations
 
 import shutil
-import subprocess
+import subprocess  # noqa: TC003 - runtime type hints
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from fast_agent.marketplace import fetch as marketplace_fetch
 from fast_agent.marketplace import git_sources as marketplace_git_sources
 from fast_agent.marketplace import provenance_io as marketplace_provenance_io
 from fast_agent.marketplace import source_models as marketplace_source_models
 from fast_agent.marketplace import source_urls as marketplace_source_urls
-from fast_agent.marketplace import update_status as marketplace_update_status
 from fast_agent.marketplace.selection import (
     select_one_by_name_or_index,
     select_updates_by_name_or_index,
 )
-from fast_agent.marketplace.update_status import is_update_applicable
+from fast_agent.marketplace.update_status import (
+    SKIPPED_DIRTY_DETAIL,
+    format_applied_update_detail,
+    is_update_applicable,
+)
 from fast_agent.skills.marketplace_parsing import (
     parse_marketplace_payload,
 )
@@ -37,7 +39,6 @@ from fast_agent.skills.models import (
     SKILL_MANIFEST_FILENAME_LOWER,
     InstalledSkillSource,
     MarketplaceSkill,
-    SkillSourceOrigin,
     SkillUpdateInfo,
     SkillUpdateStatus,
 )
@@ -55,19 +56,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
 HeadResolution = marketplace_source_models.SourceRevision[SkillUpdateStatus]
-
-
-@dataclass(frozen=True, slots=True)
-class _CopiedSkillSource:
-    origin: SkillSourceOrigin
-    commit: str | None
-    path_oid: str | None
-    resolved_repo_path: str
-
-
-PathResolution = marketplace_source_models.SourcePathOid[SkillUpdateStatus]
-HeadCache = dict[tuple[str, str | None], HeadResolution]
-PathCache = dict[tuple[str, str | None, str, str], PathResolution]
+HeadCache = marketplace_git_sources.SourceHeadCache
+PathCache = marketplace_git_sources.SourcePathCache
 __all__ = [
     "apply_skill_updates",
     "candidate_marketplace_urls",
@@ -99,6 +89,10 @@ def candidate_marketplace_urls(url: str) -> list[str]:
     return marketplace_source_urls.candidate_marketplace_urls(url)
 
 
+def parse_ls_remote_commit(output: str) -> str | None:
+    return marketplace_git_sources.parse_ls_remote_commit(output)
+
+
 async def fetch_marketplace_skills(url: str) -> list[MarketplaceSkill]:
     skills, _ = await fetch_marketplace_skills_with_source(url)
     return skills
@@ -111,7 +105,6 @@ async def fetch_marketplace_skills_with_source(
         url,
         candidate_urls=candidate_marketplace_urls,
         normalize_url=normalize_marketplace_url,
-        load_local_payload=marketplace_fetch.load_local_marketplace_payload,
         parse_payload=lambda payload, source_url: parse_marketplace_payload(
             payload,
             source_url=source_url,
@@ -178,13 +171,10 @@ def select_skill_by_name_or_index(
     entries: Iterable[MarketplaceSkill],
     selector: str,
 ) -> MarketplaceSkill | None:
-    def names(entry: MarketplaceSkill) -> list[str]:
-        return [entry.name, entry.install_dir_name]
-
     return select_one_by_name_or_index(
         entries,
         selector,
-        names=names,
+        names=lambda entry: (entry.name, entry.install_dir_name),
     )
 
 
@@ -192,10 +182,11 @@ def select_manifest_by_name_or_index(
     manifests: Iterable[SkillManifest],
     selector: str,
 ) -> SkillManifest | None:
-    def names(manifest: SkillManifest) -> list[str]:
-        return [manifest.name]
-
-    return select_one_by_name_or_index(manifests, selector, names=names)
+    return select_one_by_name_or_index(
+        manifests,
+        selector,
+        names=lambda manifest: (manifest.name,),
+    )
 
 
 def reload_skill_manifests(
@@ -265,7 +256,7 @@ def apply_skill_updates(
                     name=refreshed.name,
                     skill_dir=refreshed.skill_dir,
                     status="skipped_dirty",
-                    detail="local modifications detected; rerun with --force",
+                    detail=SKIPPED_DIRTY_DETAIL,
                     current_revision=refreshed.current_revision,
                     available_revision=refreshed.available_revision,
                     managed_source=source,
@@ -323,17 +314,13 @@ def apply_skill_updates(
             )
             continue
 
-        detail = "updated"
-        if is_dirty and force:
-            detail = "updated with --force (local changes overwritten)"
-
         results.append(
             SkillUpdateInfo(
                 index=refreshed.index,
                 name=refreshed.name,
                 skill_dir=refreshed.skill_dir,
                 status="updated",
-                detail=detail,
+                detail=format_applied_update_detail(is_dirty=is_dirty, force=force),
                 current_revision=source.installed_revision,
                 available_revision=installed_source.installed_revision,
                 managed_source=installed_source,
@@ -432,59 +419,6 @@ def _evaluate_skill_update(
     )
 
 
-def _skill_update_info(
-    *,
-    name: str,
-    skill_dir: Path,
-    index: int,
-    status: SkillUpdateStatus,
-    detail: str | None = None,
-    current_revision: str | None = None,
-    available_revision: str | None = None,
-    managed_source: InstalledSkillSource | None = None,
-) -> SkillUpdateInfo:
-    return SkillUpdateInfo(
-        index=index,
-        name=name,
-        skill_dir=skill_dir,
-        status=status,
-        detail=detail,
-        current_revision=current_revision,
-        available_revision=available_revision,
-        managed_source=managed_source,
-    )
-
-
-def _local_non_git_skill_update(
-    *,
-    name: str,
-    skill_dir: Path,
-    index: int,
-    source: InstalledSkillSource,
-) -> SkillUpdateInfo:
-    source_path_error = _validate_source_path_exists(source, name)
-    if source_path_error is not None:
-        return _skill_update_info(
-            name=name,
-            skill_dir=skill_dir,
-            index=index,
-            status="source_path_missing",
-            detail=source_path_error,
-            current_revision=source.installed_revision,
-            managed_source=source,
-        )
-    return _skill_update_info(
-        name=name,
-        skill_dir=skill_dir,
-        index=index,
-        status="unknown_revision",
-        detail="source is local non-git; compare unavailable",
-        current_revision=source.installed_revision,
-        available_revision=source.installed_revision,
-        managed_source=source,
-    )
-
-
 def _evaluate_managed_skill_update(
     *,
     name: str,
@@ -495,10 +429,10 @@ def _evaluate_managed_skill_update(
     path_cache: PathCache,
 ) -> SkillUpdateInfo:
     if source.source_origin == "mcp":
-        return _skill_update_info(
+        return SkillUpdateInfo(
+            index=index,
             name=name,
             skill_dir=skill_dir,
-            index=index,
             status="unknown_revision",
             detail="source is an MCP skill registry; compare unavailable",
             current_revision=source.installed_revision,
@@ -506,78 +440,22 @@ def _evaluate_managed_skill_update(
             managed_source=source,
         )
 
-    if source.installed_commit is None and source.installed_revision == LOCAL_REVISION:
-        return _local_non_git_skill_update(
-            name=name,
-            skill_dir=skill_dir,
-            index=index,
-            source=source,
-        )
-
-    resolved_revision = resolve_source_revision(source, head_cache)
-    if resolved_revision.status is not None:
-        return _skill_update_info(
-            name=name,
-            skill_dir=skill_dir,
-            index=index,
-            status=resolved_revision.status,
-            detail=resolved_revision.detail,
-            current_revision=source.installed_revision,
-            managed_source=source,
-        )
-
-    available_revision = resolved_revision.revision
-    if available_revision is None:
-        return _skill_update_info(
-            name=name,
-            skill_dir=skill_dir,
-            index=index,
-            status="source_unreachable",
-            detail="unable to resolve source revision",
-            current_revision=source.installed_revision,
-            managed_source=source,
-        )
-    available_path = _resolve_source_path_oid(
+    evaluation = marketplace_git_sources.evaluate_installed_source_update(
         source,
-        available_revision,
-        path_cache,
-    )
-    if available_path.status is not None:
-        return _skill_update_info(
-            name=name,
-            skill_dir=skill_dir,
-            index=index,
-            status=available_path.status,
-            detail=available_path.detail,
-            current_revision=source.installed_revision,
-            managed_source=source,
-        )
-
-    current_path_oid = source.installed_path_oid
-    if current_path_oid is None and source.installed_commit is not None:
-        current_path_oid = _resolve_source_path_oid(
-            source,
-            source.installed_commit,
-            path_cache,
-        ).path_oid
-
-    current_revision = source.installed_commit or source.installed_revision
-    decision = marketplace_update_status.decide_source_update_status(
-        available_path_oid=available_path.path_oid,
-        current_path_oid=current_path_oid,
-        available_revision=available_revision,
-        current_revision=current_revision,
+        head_cache=head_cache,
+        path_cache=path_cache,
+        validate_local_source_path=lambda: _validate_source_path_exists(source, name),
         content_changed_detail="skill content changed",
+        resolve_revision_fn=lambda: resolve_source_revision(source, head_cache),
     )
-
-    return _skill_update_info(
+    return SkillUpdateInfo(
+        index=index,
         name=name,
         skill_dir=skill_dir,
-        index=index,
-        status=decision.status,
-        detail=decision.detail,
-        current_revision=current_revision,
-        available_revision=available_revision,
+        status=evaluation.status,
+        detail=evaluation.detail,
+        current_revision=evaluation.current_revision,
+        available_revision=evaluation.available_revision,
         managed_source=source,
     )
 
@@ -586,24 +464,21 @@ def _validate_source_path_exists(
     source: InstalledSkillSource,
     skill_name: str | None,
 ) -> str | None:
-    local_repo = marketplace_git_sources.resolve_local_repo(source.repo_url)
-    if local_repo is None:
-        return None
+    def validate_skill_dir(repo_subdir_dir: Path) -> None:
+        source_dir = _resolve_skill_source_dir(repo_subdir_dir, skill_name)
+        if not source_dir.exists():
+            raise FileNotFoundError(f"Skill path not found in repository: {source.repo_path}")
+        if not _has_skill_manifest(source_dir):
+            raise FileNotFoundError(
+                f"{SKILL_MANIFEST_FILENAME} not found in repository path: {source.repo_path}"
+            )
 
-    try:
-        source_dir = _resolve_repo_subdir(local_repo, source.repo_path)
-    except ValueError as exc:
-        return str(exc)
-
-    try:
-        source_dir = _resolve_skill_source_dir(source_dir, skill_name)
-    except FileNotFoundError as exc:
-        return str(exc)
-    if not source_dir.exists():
-        return f"Skill path not found in repository: {source.repo_path}"
-    if not _has_skill_manifest(source_dir):
-        return f"{SKILL_MANIFEST_FILENAME} not found in repository path: {source.repo_path}"
-    return None
+    return marketplace_git_sources.validate_local_source_subdir(
+        repo_url=source.repo_url,
+        repo_subdir=source.repo_path,
+        label="Skill",
+        validate_source_dir=validate_skill_dir,
+    )
 
 
 def resolve_source_revision(
@@ -620,36 +495,8 @@ def resolve_source_revision(
         local_revision=LOCAL_REVISION,
         source_ref_missing_status="source_ref_missing",
         source_unreachable_status="source_unreachable",
-        resolve_local_repo_fn=resolve_local_repo_fn or marketplace_git_sources.resolve_local_repo,
-        resolve_git_commit_fn=marketplace_git_sources.resolve_git_commit,
-        run_subprocess_fn=run_subprocess_fn or subprocess.run,
-    )
-
-
-def parse_ls_remote_commit(output: str) -> str | None:
-    """Extract a commit hash from `git ls-remote` output.
-
-    For annotated tags, prefer the peeled commit (`refs/tags/<tag>^{}`) when present.
-    """
-    return marketplace_git_sources.parse_ls_remote_commit(output)
-
-
-def _resolve_source_path_oid(
-    source: InstalledSkillSource,
-    commit: str,
-    path_cache: PathCache,
-) -> PathResolution:
-    return marketplace_git_sources.resolve_source_path_oid(
-        repo_url=source.repo_url,
-        repo_ref=source.repo_ref,
-        repo_path=source.repo_path,
-        commit=commit,
-        path_cache=path_cache,
-        source_ref_missing_status="source_ref_missing",
-        source_unreachable_status="source_unreachable",
-        source_path_missing_status="source_path_missing",
-        resolve_local_repo_fn=marketplace_git_sources.resolve_local_repo,
-        resolve_git_path_oid_fn=marketplace_git_sources.resolve_git_path_oid,
+        resolve_local_repo_fn=resolve_local_repo_fn,
+        run_subprocess_fn=run_subprocess_fn,
     )
 
 
@@ -717,86 +564,22 @@ def _copy_skill_from_marketplace_source(
     *,
     destination_dir: Path,
     pinned_revision: str | None,
-) -> _CopiedSkillSource:
-    checkout_ref = marketplace_git_sources.pinned_checkout_ref(
-        pinned_revision,
-        local_revision=LOCAL_REVISION,
-    )
-    local_repo = marketplace_git_sources.resolve_local_repo(skill.repo_url)
-    if local_repo is not None:
-        requested_revision = checkout_ref or skill.repo_ref
-        if requested_revision:
-            commit = marketplace_git_sources.resolve_git_commit(
-                local_repo,
-                requested_revision,
-            )
-            if commit is None:
-                raise FileNotFoundError(f"Skill source ref not found: {requested_revision}")
-            resolved_repo_path = _copy_skill_source_from_git_commit(
-                repo_root=local_repo,
-                commit=commit,
-                repo_subdir=skill.repo_subdir,
-                skill_name=skill.name,
-                destination_dir=destination_dir,
-            )
-        else:
-            repo_subdir_dir = _resolve_repo_subdir(local_repo, skill.repo_subdir)
-            source_dir = _resolve_skill_source_dir(repo_subdir_dir, skill.name)
-            if not source_dir.exists():
-                raise FileNotFoundError(f"Skill path not found in repository: {skill.repo_subdir}")
-            _copy_skill_source(source_dir, destination_dir)
-            resolved_repo_path = _repo_relative_skill_path(local_repo, source_dir)
-            if marketplace_git_sources.is_git_source_dirty(local_repo, source_dir):
-                return _CopiedSkillSource(
-                    origin="local",
-                    commit=None,
-                    path_oid=None,
-                    resolved_repo_path=resolved_repo_path,
-                )
-            commit = marketplace_git_sources.resolve_git_commit(local_repo, "HEAD")
-        path_oid = marketplace_git_sources.resolve_git_path_oid_if_commit(
-            local_repo,
-            commit,
-            resolved_repo_path,
-            resolve_git_path_oid_fn=marketplace_git_sources.resolve_git_path_oid,
-        )
-        return _CopiedSkillSource(
-            origin="local",
-            commit=commit,
-            path_oid=path_oid,
-            resolved_repo_path=resolved_repo_path,
-        )
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_path = Path(tmp_dir)
-        marketplace_git_sources.clone_sparse_checkout(
-            repo_url=skill.repo_url,
-            repo_ref=skill.repo_ref,
-            repo_subdir=skill.repo_subdir,
-            destination_dir=tmp_path,
-            checkout_ref=checkout_ref,
-        )
-
-        repo_subdir_dir = _resolve_repo_subdir(tmp_path, skill.repo_subdir)
-        source_dir = _resolve_skill_source_dir(repo_subdir_dir, skill.name)
+) -> marketplace_source_models.SourceCopyResult[Literal["local", "remote"]]:
+    def copy_source_dir(source_dir: Path, install_dir: Path) -> None:
         if not source_dir.exists():
             raise FileNotFoundError(f"Skill path not found in repository: {skill.repo_subdir}")
+        _copy_skill_source(source_dir, install_dir)
 
-        _copy_skill_source(source_dir, destination_dir)
-        resolved_repo_path = _repo_relative_skill_path(tmp_path, source_dir)
-        commit = marketplace_git_sources.resolve_git_commit(tmp_path, "HEAD")
-        path_oid = marketplace_git_sources.resolve_git_path_oid_if_commit(
-            tmp_path,
-            commit,
-            resolved_repo_path,
-            resolve_git_path_oid_fn=marketplace_git_sources.resolve_git_path_oid,
-        )
-        return _CopiedSkillSource(
-            origin="remote",
-            commit=commit,
-            path_oid=path_oid,
-            resolved_repo_path=resolved_repo_path,
-        )
+    return marketplace_git_sources.copy_marketplace_source(
+        repo_url=skill.repo_url,
+        repo_ref=skill.repo_ref,
+        repo_subdir=skill.repo_subdir,
+        destination_dir=destination_dir,
+        pinned_revision=pinned_revision,
+        label="Skill",
+        copy_source_dir=copy_source_dir,
+        resolve_subdir_fn=lambda source_dir: _resolve_skill_source_dir(source_dir, skill.name),
+    )
 
 
 def _expand_implicit_skill_bundles(skills: Sequence[MarketplaceSkill]) -> list[MarketplaceSkill]:
@@ -920,31 +703,6 @@ def _copy_skill_source(source_dir: Path, install_dir: Path) -> None:
         shutil.copytree(source_dir, install_dir)
 
 
-def _copy_skill_source_from_git_commit(
-    *,
-    repo_root: Path,
-    commit: str,
-    repo_subdir: str,
-    skill_name: str | None,
-    destination_dir: Path,
-) -> str:
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        extracted_dir = Path(tmp_dir) / "source"
-        marketplace_git_sources.copy_git_path_from_commit(
-            repo_root=repo_root,
-            commit=commit,
-            repo_subdir=repo_subdir,
-            destination_dir=extracted_dir,
-            missing_message=f"Skill source path not found at revision {commit}: {repo_subdir}",
-        )
-        source_dir = _resolve_skill_source_dir(extracted_dir, skill_name)
-        _copy_skill_source(source_dir, destination_dir)
-        nested_path = _repo_relative_skill_path(extracted_dir, source_dir)
-        if nested_path == ".":
-            return repo_subdir
-        return str(PurePosixPath(repo_subdir) / PurePosixPath(nested_path))
-
-
 def _resolve_skill_source_dir(source_dir: Path, skill_name: str | None) -> Path:
     if _has_skill_manifest(source_dir):
         return source_dir
@@ -969,15 +727,6 @@ def _resolve_skill_source_dir(source_dir: Path, skill_name: str | None) -> Path:
             )
 
     return source_dir
-
-
-def _repo_relative_skill_path(repo_root: Path, source_dir: Path) -> str:
-    try:
-        relative = source_dir.resolve().relative_to(repo_root.resolve())
-    except ValueError:
-        return "."
-    relative_text = relative.as_posix()
-    return relative_text or "."
 
 
 def _has_skill_manifest(source_dir: Path) -> bool:

@@ -39,15 +39,6 @@
       "rationale": "Model configuration and frozen query overrides intentionally expose parallel typed fields with distinct semantics."
     },
     {
-      "tokens": 114,
-      "paths": [
-        "fast_agent/llm/provider/openai/openresponses_streaming.py",
-        "fast_agent/llm/provider/openai/responses_streaming.py"
-      ],
-      "code_hash": "5e91e8131fd60669412b784d479fb31c3cb067e338669e1cf6c0d54e2b0897f5",
-      "rationale": "TYPE_CHECKING host contracts intentionally document the requirements of two independent streaming mixins."
-    },
-    {
       "tokens": 107,
       "paths": [
         "fast_agent/cli/runtime/request_builders.py",
