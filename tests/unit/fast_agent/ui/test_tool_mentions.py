@@ -361,15 +361,16 @@ def test_draft_flags_tool_tokens_that_cannot_name_a_function() -> None:
 @pytest.mark.asyncio
 async def test_tool_mentions_ignore_code_spans_bare_prefix_and_placeholders() -> None:
     text = (
-        "Examples: `^tool:nonexistent_tool`, bare ^tool: in prose, "
-        "placeholder ^tool:<name>, and fenced:\n"
-        "```\n"
+        "Examples: `^tool:nonexistent_tool`, multiline `first\n^tool:multiline_code`, "
+        "escaped \\` ^tool:jobs_list, bare ^tool: in prose, "
+        "placeholder ^tool:<name>, and longer-closed fence:\n"
+        "```text\n"
         "^tool:also_not_a_mention\n"
-        "```\n"
-        "Plus real ^tool:jobs_list"
+        "````\n"
+        "Plus real `tail` and ^tool:jobs_status"
     )
     parsed = parse_mentions(text)
-    assert [m.resource_uri for m in parsed.mentions] == ["jobs_list"]
+    assert [m.resource_uri for m in parsed.mentions] == ["jobs_list", "jobs_status"]
     resolved = await resolve_mentions(_ToolAgent(), parsed)
     assert len(resolved.resources) == 1
 

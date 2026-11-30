@@ -36,8 +36,10 @@ sentence punctuation (``, . ) : ; ? !``) ends the token instead of being part of
 _TOOL_MENTION_RE = re.compile(rf"(?<!\S){TOOL_MENTION_PATTERN}")
 _TOOL_MENTION_PREFIX_LEN: Final = len(TOOL_MENTION_SERVER) + 2
 _MARKDOWN_CODE_SPAN_RE = re.compile(
-    r"(?m)^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*(?:\n|\Z)"
-    r"|(`+)([^\n]*?)\2"
+    r"^[ \t]*(`{3,})[^\n]*\n[\s\S]*?^[ \t]*\1`*[ \t]*(?:\n|\Z)"
+    r"|^[ \t]*(~{3,})[^\n]*\n[\s\S]*?^[ \t]*\2~*[ \t]*(?:\n|\Z)"
+    r"|(?<!\\)(`+)(?!`)(?:(?!\n[ \t]*\n)[\s\S])*?\3(?!`)",
+    re.MULTILINE,
 )
 
 

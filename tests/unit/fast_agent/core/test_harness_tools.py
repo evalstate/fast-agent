@@ -148,7 +148,7 @@ async def test_harness_tools_install_execute_and_disable() -> None:
     _, tools_heading, after_tools_heading = commands_text.partition("- `/tools`")
     assert tools_heading
     tools_entry = after_tools_heading.partition("\n- ")[0]
-    assert "\n  - " not in tools_entry
+    assert tools_entry.endswith("\n  - list, view, ptc")
     assert "AgentCard" in resource_text
 
     for command, expected in (

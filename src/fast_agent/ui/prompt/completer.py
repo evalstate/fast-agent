@@ -62,6 +62,7 @@ from fast_agent.ui.prompt.attachment_tokens import (
 )
 from fast_agent.ui.prompt.completion_sources import (
     ToolCompletionEntry,
+    _attached_mcp_servers_for_completion,
     make_tool_completion_entry,
     match_tool_name_prefix,
 )
@@ -1429,7 +1430,14 @@ class AgentCompleter(Completer):
         if not callable(getattr(agent, "list_tools", None)):
             return []
         surface = await resolve_tool_surface(cast("ToolLister", agent))
-        attached_servers = await self._list_connected_resource_servers()
+        attached_servers = list(
+            dict.fromkeys(
+                [
+                    *_attached_mcp_servers_for_completion(self),
+                    *(await self._list_connected_resource_servers()),
+                ]
+            )
+        )
         ptc = surface.programmatic
 
         entries: list[ToolCompletionEntry] = []
@@ -1934,7 +1942,14 @@ class AgentCompleter(Completer):
         if surface.programmatic is None:
             return False, []
 
-        attached_servers = await self._list_connected_resource_servers()
+        attached_servers = list(
+            dict.fromkeys(
+                [
+                    *_attached_mcp_servers_for_completion(self),
+                    *(await self._list_connected_resource_servers()),
+                ]
+            )
+        )
         entries: list[Completion] = []
         for function in sorted(
             surface.programmatic_functions(), key=lambda tool: not tool.deferred

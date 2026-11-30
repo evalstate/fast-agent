@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import uuid4
 
 from mcp.types import TextContent
-from openai import APIStatusError
 
 from fast_agent.constants import (
     COPILOT_REASONING_OPAQUE,
@@ -398,49 +397,54 @@ class CopilotChatCompletionsLLM(OpenAILLM):
             endpoint.headers,
             agent_initiated=agent_initiated,
         )
+        from openai import APIStatusError
+
         state = self._copilot_recovery_state.get()
-        try:
-            return await super()._run_openai_completion_request(recovered_request)
-        except APIStatusError as error:
-            if error.status_code != 413 or not image_report.images:
+        current_request = recovered_request
+        retried_413 = False
+        while True:
+            try:
+                return await super()._run_openai_completion_request(current_request)
+            except APIStatusError as error:
+                if retried_413 or error.status_code != 413 or not image_report.images:
+                    raise
+                sent = request_bytes(pre_policy_arguments)
+                retry_args, retry_report = self._image_fitter.fit(
+                    pre_policy_arguments,
+                    self._413_retry_budget(sent),
+                    update_watermark=False,
+                )
+                if not retry_report.changed:
+                    raise
+                self._image_fitter.record_extra_evictions(retry_report.omitted)
+                current_request = replace(
+                    recovered_request,
+                    arguments=apply_policy(
+                        retry_args,
+                        spec,
+                        endpoint.headers,
+                        agent_initiated=agent_initiated,
+                    ),
+                )
+                retried_413 = True
+                self.logger.warning(
+                    "Copilot rejected the Chat Completions request as too large (413); "
+                    "resending with fewer images",
+                    data={
+                        "model": request.model_name,
+                        "request_bytes": sent,
+                        "retry_request_bytes": request_bytes(retry_args),
+                        "omitted": retry_report.omitted,
+                    },
+                )
+            except EmptyStreamError:
+                if state is not None:
+                    state["reason"] = "empty_stream"
                 raise
-            sent = request_bytes(pre_policy_arguments)
-            retry_args, retry_report = self._image_fitter.fit(
-                pre_policy_arguments,
-                self._413_retry_budget(sent),
-                update_watermark=False,
-            )
-            if not retry_report.changed:
+            except TimeoutError as error:
+                if state is not None and not isinstance(error, StreamIdleTimeoutError):
+                    state["reason"] = "start_timeout"
                 raise
-            self._image_fitter.record_extra_evictions(retry_report.omitted)
-            retry_request = replace(
-                recovered_request,
-                arguments=apply_policy(
-                    retry_args,
-                    spec,
-                    endpoint.headers,
-                    agent_initiated=agent_initiated,
-                ),
-            )
-            self.logger.warning(
-                "Copilot rejected the Chat Completions request as too large (413); "
-                "resending with fewer images",
-                data={
-                    "model": request.model_name,
-                    "request_bytes": sent,
-                    "retry_request_bytes": request_bytes(retry_args),
-                    "omitted": retry_report.omitted,
-                },
-            )
-            return await super()._run_openai_completion_request(retry_request)
-        except EmptyStreamError:
-            if state is not None:
-                state["reason"] = "empty_stream"
-            raise
-        except TimeoutError as error:
-            if state is not None and not isinstance(error, StreamIdleTimeoutError):
-                state["reason"] = "start_timeout"
-            raise
 
     def _openai_client(self) -> AsyncOpenAI:
         from fast_agent.llm.provider.copilot.openai_client import create_openai_client

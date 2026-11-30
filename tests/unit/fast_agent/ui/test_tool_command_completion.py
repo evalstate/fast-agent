@@ -64,3 +64,33 @@ def test_compact_tool_display_and_local_name_matching() -> None:
     assert "Second line" not in entry.display_meta
     assert match_tool_completion_entry(entry, "gr1_")
     assert match_tool_completion_entry(entry, "huggingface_co__gr1")
+
+
+def test_tools_view_completes_local_name_for_tool_only_mcp_server() -> None:
+    from types import SimpleNamespace
+
+    from mcp_types import Tool
+
+    class _ToolOnlyServerAgent:
+        aggregator = SimpleNamespace(list_attached_servers=lambda: ["github"])
+
+        async def list_tools(self) -> ListToolsResult:
+            return ListToolsResult(
+                tools=[
+                    Tool(
+                        name="github__list_issues",
+                        description="List repository issues",
+                        input_schema={"type": "object", "properties": {}},
+                    )
+                ]
+            )
+
+    completer = AgentCompleter(
+        agents=["main"],
+        current_agent="main",
+        agent_provider=AgentApp({"main": cast("AgentProtocol", _ToolOnlyServerAgent())}),
+    )
+    completions = list(completer.get_completions(Document("/tools view list"), None))
+    assert [c.text for c in completions] == ["github__list_issues"]
+    assert completions[0].display_text == "list_issues"
+    assert "github" in str(completions[0].display_meta)
