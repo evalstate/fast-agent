@@ -61,6 +61,7 @@ from fast_agent.agents.mcp_tool_presentation import (
 from fast_agent.agents.subagent_directive import resolve_subagent_directive
 from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.agents.tool_call_planning import PlannedToolCall, plan_tool_calls
+from fast_agent.command_actions.runtime import PluginRuntime, PluginRuntimeFacade
 from fast_agent.constants import (
     HUMAN_INPUT_TOOL_NAME,
     should_parallelize_tool_calls,
@@ -100,6 +101,7 @@ from fast_agent.mcp.tool_result_truncation import (
     bound_tool_result_for_llm,
     page_read_text_file_result,
 )
+from fast_agent.plugins.models import PluginToolContext, PluginToolSpec
 from fast_agent.ptc.catalog import (
     PtcBindings,
     ToolRoute,
@@ -313,6 +315,15 @@ class McpAgent(ABC, ToolAgent):
         # Register the interactive elicitation handler so local tools can call it
         # without importing MCP types. This avoids circular imports and ensures the callback is ready.
         self._register_mcp_elicitation_adapter()
+
+        self._plugin_tools_override: tuple[PluginToolSpec, ...] | None = None
+        self._plugin_config_override: dict[str, dict[str, Any]] | None = None
+        self._plugin_tool_sources: dict[str, str] = {}
+        # declared manifest tool name -> (currently installed tool name, FunctionTool)
+        self._owned_plugin_tools: dict[str, tuple[str, FunctionTool]] = {}
+        self._owned_plugin_specs: dict[str, PluginToolSpec] = {}
+        self._plugin_tool_runtime: PluginRuntime = self._build_plugin_tool_runtime()
+        self._sync_plugin_tools()
 
     def _managed_mcp_setup(
         self,
@@ -678,6 +689,10 @@ class McpAgent(ABC, ToolAgent):
         for server_name in self.list_attached_mcp_servers():
             if server_name not in attached:
                 await mcp_clone.attach_mcp_server(server_name=server_name)
+        mcp_clone.set_plugin_tools(
+            self._active_plugin_tool_specs(),
+            config=self._active_plugin_config(),
+        )
 
     @property
     def instruction_context(self) -> dict[str, str]:
@@ -2444,6 +2459,7 @@ class McpAgent(ABC, ToolAgent):
             card_tool_names=self.card_tool_names,
             agent_tool_names=self.agent_backed_tools.keys(),
             events_sources=self.events_capable_servers(),
+            plugin_tool_sources=self._plugin_tool_sources,
             model_params=self._shell.resolve_shell_model_params(self._llm),
             shell_runtime_enabled=self._shell.shell_runtime_enabled,
             filesystem_tools=self._shell.filesystem_tool_names(),
@@ -2458,10 +2474,23 @@ class McpAgent(ABC, ToolAgent):
 
     def _displace_local_tool(self, original_name: str, displaced: FunctionTool) -> None:
         card_tool = original_name in self._card_tool_names
+        plugin_source = self._plugin_tool_sources.pop(original_name, None)
+        declared_name = next(
+            (
+                declared
+                for declared, (installed_name, _tool) in self._owned_plugin_tools.items()
+                if installed_name == original_name
+            ),
+            None,
+        )
         self.remove_tool(original_name)
         self.add_tool(displaced)
         if card_tool:
             self._card_tool_names.add(displaced.name)
+        if plugin_source is not None:
+            self._plugin_tool_sources[displaced.name] = plugin_source
+        if declared_name is not None:
+            self._owned_plugin_tools[declared_name] = (displaced.name, displaced)
 
     def reserve_ptc_builtin_name(self, name: str) -> bool:
         """Move an installed user function aside before installing a canonical PTC built-in."""
@@ -2479,7 +2508,203 @@ class McpAgent(ABC, ToolAgent):
             merged_tools.append(tool)
             existing_names.add(tool.name)
 
+    def set_plugin_tools(
+        self,
+        specs: Sequence[PluginToolSpec],
+        *,
+        config: Mapping[str, Mapping[str, Any]] | None = None,
+        force_reload: bool = False,
+    ) -> None:
+        """Update the active plugin tool specifications and config snapshot for this agent."""
+        self._plugin_tools_override = tuple(specs)
+        if config is not None:
+            self._plugin_config_override = {
+                plugin_name: dict(values) for plugin_name, values in config.items()
+            }
+        self._sync_plugin_tools(force_reload=force_reload)
+
+    def _active_plugin_tool_specs(self) -> tuple[PluginToolSpec, ...]:
+        if self._plugin_tools_override is not None:
+            return self._plugin_tools_override
+        settings = self.context.config if self.context is not None else None
+        if settings is None:
+            return ()
+        return settings._plugin_tools
+
+    def _active_plugin_config(self) -> dict[str, dict[str, Any]]:
+        if self._plugin_config_override is not None:
+            return {k: dict(v) for k, v in self._plugin_config_override.items()}
+        settings = self.context.config if self.context is not None else None
+        if settings is None:
+            return {}
+        return {k: dict(v) for k, v in settings.plugins.config.items()}
+
+    def _plugin_tool_session_cwd(self) -> Path:
+        if (
+            self._context is not None
+            and self._context.acp is not None
+            and self._context.acp.session_cwd
+        ):
+            return Path(self._context.acp.session_cwd).expanduser().resolve()
+        if self._shell.shell_environment is not None:
+            from fast_agent.tools.local_shell_executor import LocalEnvironment
+
+            if isinstance(self._shell.shell_environment, LocalEnvironment):
+                return self._shell.shell_environment.working_directory()
+        return (self.config.cwd or Path.cwd()).resolve()
+
+    def _ensure_plugin_runtime_target(self, target_agent_name: str) -> None:
+        if target_agent_name != self.name:
+            raise RuntimeError(
+                f"Plugin tool runtime is scoped to agent '{self.name}' "
+                f"and cannot target '{target_agent_name}'."
+            )
+
+    def _build_plugin_tool_runtime(self) -> PluginRuntime:
+        from fast_agent.core.instruction_refresh import rebuild_agent_instruction
+
+        async def _attach(
+            target_agent_name: str,
+            server_name: str,
+            server_config: MCPServerSettings | None,
+            options: MCPAttachOptions | None,
+        ) -> MCPAttachResult:
+            self._ensure_plugin_runtime_target(target_agent_name)
+            result = await self.attach_mcp_server(
+                server_name=server_name,
+                server_config=server_config,
+                options=options,
+            )
+            await rebuild_agent_instruction(self)
+            return result
+
+        async def _detach(target_agent_name: str, server_name: str) -> MCPDetachResult:
+            self._ensure_plugin_runtime_target(target_agent_name)
+            result = await self.detach_mcp_server(server_name)
+            await rebuild_agent_instruction(self)
+            return result
+
+        async def _list_attached(target_agent_name: str) -> list[str]:
+            self._ensure_plugin_runtime_target(target_agent_name)
+            return self.list_attached_mcp_servers()
+
+        async def _list_detached(target_agent_name: str) -> list[str]:
+            self._ensure_plugin_runtime_target(target_agent_name)
+            return self._aggregator.list_configured_detached_servers()
+
+        return PluginRuntimeFacade(
+            current_agent_name=self.name,
+            attach_mcp_server_callback=_attach,
+            detach_mcp_server_callback=_detach,
+            list_attached_mcp_servers_callback=_list_attached,
+            list_configured_detached_mcp_servers_callback=_list_detached,
+        )
+
+    def _make_plugin_tool_context_factory(
+        self, plugin_name: str
+    ) -> Callable[[], PluginToolContext]:
+        def _factory() -> PluginToolContext:
+            from fast_agent.config import get_settings
+
+            settings = (
+                self.context.config
+                if self.context is not None and self.context.config is not None
+                else get_settings()
+            )
+            plugin_config = self._active_plugin_config().get(plugin_name, {})
+            return PluginToolContext(
+                plugin_name=plugin_name,
+                agent_name=self.name,
+                settings=settings,
+                config=plugin_config,
+                session_cwd=self._plugin_tool_session_cwd(),
+                runtime=self._plugin_tool_runtime,
+            )
+
+        return _factory
+
+    def _sync_plugin_tools(self, *, force_reload: bool = False) -> None:
+        desired = {spec.name: spec for spec in self._active_plugin_tool_specs()}
+
+        reloaded_aliases: dict[str, str] = {}
+
+        # Tear down only plugin tools whose declared spec was removed/changed, force-reloaded, or lost ownership.
+        for declared_name, (installed_name, owned_tool) in list(self._owned_plugin_tools.items()):
+            current_spec = self._owned_plugin_specs.get(declared_name)
+            desired_spec = desired.get(declared_name)
+            still_installed = self._execution_tools.get(installed_name) is owned_tool
+            if (
+                force_reload
+                or desired_spec is None
+                or current_spec != desired_spec
+                or not still_installed
+            ):
+                if (
+                    installed_name != declared_name
+                    and desired_spec is not None
+                    and declared_name in self._execution_tools
+                ):
+                    reloaded_aliases[declared_name] = installed_name
+                if still_installed:
+                    self.remove_tool(installed_name)
+                if (
+                    desired_spec is None
+                    and installed_name != declared_name
+                    and self._ptc._displaced_functions.get(declared_name) is owned_tool
+                ):
+                    self._ptc._displaced_functions.pop(declared_name, None)
+                self._owned_plugin_tools.pop(declared_name, None)
+                self._owned_plugin_specs.pop(declared_name, None)
+                self._plugin_tool_sources.pop(installed_name, None)
+
+        if not desired:
+            return
+
+        from fast_agent.plugins.tools import build_plugin_function_tool
+
+        for spec in desired.values():
+            owned_entry = self._owned_plugin_tools.get(spec.name)
+            if owned_entry is not None:
+                installed_name, owned_tool = owned_entry
+                if (
+                    not force_reload
+                    and self._owned_plugin_specs.get(spec.name) == spec
+                    and self._execution_tools.get(installed_name) is owned_tool
+                ):
+                    continue
+            target_name = reloaded_aliases.get(spec.name, spec.name)
+            if target_name in self._execution_tools:
+                self.logger.warning(
+                    "Skipping plugin tool due to name collision with existing tool",
+                    plugin_name=spec.plugin_name,
+                    tool_name=target_name,
+                )
+                continue
+            try:
+                fast_tool = build_plugin_function_tool(
+                    spec,
+                    context_factory=self._make_plugin_tool_context_factory(spec.plugin_name),
+                    force_reload=force_reload,
+                )
+            except Exception as exc:
+                self.logger.warning(
+                    "Failed to load plugin tool",
+                    plugin_name=spec.plugin_name,
+                    tool_name=spec.name,
+                    handler=spec.handler,
+                    error=str(exc),
+                )
+                continue
+            if target_name != fast_tool.name:
+                fast_tool = fast_tool.model_copy(update={"name": target_name})
+                self._ptc._displaced_functions[spec.name] = fast_tool
+            self.add_tool(fast_tool, replace=False)
+            self._owned_plugin_tools[spec.name] = (fast_tool.name, fast_tool)
+            self._owned_plugin_specs[spec.name] = spec
+            self._plugin_tool_sources[fast_tool.name] = spec.plugin_name
+
     async def _additional_runtime_tools(self) -> list[Tool]:
+        self._sync_plugin_tools()
         tools = list((await super().list_tools()).tools)
         tools.extend(self._terminal_runtime_tools())
         tools.extend(self._filesystem_runtime_tools())

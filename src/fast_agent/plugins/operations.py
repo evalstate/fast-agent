@@ -212,6 +212,7 @@ def load_enabled_plugin_contributions(
     commands: dict[str, Any] = {}
     post_user_turn: dict[str, PluginPostUserTurnSpec] = {}
     tool_call_review: dict[str, PluginToolCallReviewSpec] = {}
+    tools: dict[str, Any] = {}
     for name in enabled:
         try:
             plugin_dir = _resolve_enabled_plugin_dir(destination_root=destination_root, name=name)
@@ -247,10 +248,22 @@ def load_enabled_plugin_contributions(
             post_user_turn[manifest.name] = manifest.post_user_turn
         if manifest.tool_call_review is not None:
             tool_call_review[manifest.name] = manifest.tool_call_review
+        for tool_name, tool_spec in manifest.tools.items():
+            existing = tools.get(tool_name)
+            if existing is not None and existing.plugin_name != tool_spec.plugin_name:
+                warnings.warn(
+                    f"Plugin tool '{tool_name}' from '{tool_spec.plugin_name}' conflicts with "
+                    f"'{existing.plugin_name}'; keeping '{existing.plugin_name}'.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                continue
+            tools[tool_name] = tool_spec
     return PluginContributions(
         commands=commands,
         post_user_turn=post_user_turn,
         tool_call_review=tool_call_review,
+        tools=tools,
     )
 
 

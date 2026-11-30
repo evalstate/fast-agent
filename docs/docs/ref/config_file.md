@@ -168,8 +168,9 @@ once for `shell`; hooks still see the outer code tool. MCP tools merely named
 
 !!! warning "Local POSIX only"
     PTC does not yet support Docker, remote, ACP-owned terminal/filesystem, custom
-    execution environments or non-POSIX hosts. A model default (such as GLM-5.3-Flash)
-    falls back to direct tools there; an explicit `--ptc`, `--ptc-all`, `ptc=on` or
+    execution environments or non-POSIX hosts (including native Windows, even
+    when using `pwsh`). A model default falls back to direct tools there; an
+    explicit `--ptc`, `--ptc-all`, `ptc=on` or
     `ptc.enabled: true` is rejected. With local shell/filesystem access
     enabled, sandbox file operations access the host working directory directly,
     without tool permission prompts; this is not a filesystem sandbox.

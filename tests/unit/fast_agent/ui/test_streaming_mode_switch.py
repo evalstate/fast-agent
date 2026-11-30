@@ -3,6 +3,7 @@ import io
 from typing import Any, cast
 
 import pytest
+from pygments.token import Keyword, Name, String
 from rich.console import Console, Group
 from rich.live import Live
 from rich.syntax import Syntax
@@ -402,6 +403,38 @@ def test_render_tool_segment_uses_syntax_preview_for_code_tools() -> None:
     assert "hf_hub_query_raw" in rendered
     assert "resp = await hf_trending()" in rendered
     assert "print(resp)" in rendered
+
+
+def test_render_tool_segment_highlights_powershell_here_string_pipelines() -> None:
+    handle = _make_handle("markdown")
+    command = (
+        "@'\nfrom pathlib import Path\n'@ | python -\n"
+        "@'\nAdd-Type -AssemblyName UIAutomationClient\n\n'@ | powershell.exe -NoProfile -Command -"
+    )
+    segment = StreamSegment(
+        kind="tool",
+        text="",
+        tool_name="execute",
+        code_preview=ToolCodePreview(
+            code=command,
+            language="powershell",
+            complete=False,
+            variant="shell",
+        ),
+    )
+
+    renderable = handle._render_tool_segment(segment, cursor_suffix="")
+    assert isinstance(renderable, Group)
+    syntax_blocks = [child for child in renderable.renderables if isinstance(child, Syntax)]
+    (syntax,) = syntax_blocks
+    assert syntax.code == command
+    assert syntax.lexer is not None
+    tokens = list(syntax.lexer.get_tokens(command))
+    assert "".join(text for _, text in tokens) == command
+    assert (Keyword.Namespace, "import") in tokens
+    assert (Name.Builtin, "Add-Type") in tokens
+    assert (Name, "-Command") in tokens
+    assert (String.Heredoc, "'@") in tokens
 
 
 def test_render_tool_segment_splits_completed_shell_heredoc_by_language() -> None:

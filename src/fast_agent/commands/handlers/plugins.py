@@ -83,6 +83,7 @@ if TYPE_CHECKING:
         LocalPlugin,
         MarketplacePlugin,
         PluginPostUserTurnSpec,
+        PluginToolSpec,
         PluginUpdateInfo,
     )
 
@@ -104,6 +105,17 @@ class _PluginPostUserTurnProvider(Protocol):
         specs: Sequence["PluginPostUserTurnSpec"],
         *,
         config: Mapping[str, Mapping[str, object]],
+    ) -> None: ...
+
+
+@runtime_checkable
+class _PluginToolsProvider(Protocol):
+    def set_plugin_tools(
+        self,
+        specs: Sequence["PluginToolSpec"],
+        *,
+        config: Mapping[str, Mapping[str, object]] | None = None,
+        force_reload: bool = False,
     ) -> None: ...
 
 
@@ -653,8 +665,20 @@ def _plugin_update_title(title: str, scope: PluginScope | None) -> str:
     return f"{title} ({scope or 'project + global'}):"
 
 
-def _refresh_provider_plugins(ctx: CommandContext, config_path: Path) -> None:
+def _refresh_provider_plugins(
+    ctx: CommandContext,
+    config_path: Path,
+    *,
+    force_reload: bool = False,
+) -> None:
     settings = get_settings(config_path=str(config_path))
+    if ctx.settings is not None:
+        ctx.settings._plugin_tools = settings._plugin_tools
+        ctx.settings._plugin_post_user_turn = settings._plugin_post_user_turn
+        ctx.settings._plugin_tool_call_review = settings._plugin_tool_call_review
+        ctx.settings.plugins.config = {
+            name: dict(values) for name, values in settings.plugins.config.items()
+        }
     provider = ctx.agent_provider
     if isinstance(provider, _PluginCommandProvider):
         provider.set_plugin_commands(settings.commands, base_path=config_path.parent)
@@ -663,6 +687,23 @@ def _refresh_provider_plugins(ctx: CommandContext, config_path: Path) -> None:
             settings._plugin_post_user_turn,
             config=settings.plugins.config,
         )
+    if isinstance(provider, _PluginToolsProvider):
+        provider.set_plugin_tools(
+            settings._plugin_tools,
+            config=settings.plugins.config,
+            force_reload=force_reload,
+        )
+    else:
+        registered = getattr(provider, "registered_agents", None)
+        if callable(registered):
+            for agent in registered().values():
+                setter = getattr(agent, "set_plugin_tools", None)
+                if callable(setter):
+                    setter(
+                        settings._plugin_tools,
+                        config=settings.plugins.config,
+                        force_reload=force_reload,
+                    )
 
 
 async def handle_list_plugins(ctx: CommandContext, *, agent_name: str) -> CommandOutcome:
@@ -1053,7 +1094,7 @@ async def handle_update_plugin(
         agent_name=agent_name,
     )
     if any(is_update_applied(update.status) for update in applied):
-        _refresh_provider_plugins(ctx, _config_path_for_settings(ctx))
+        _refresh_provider_plugins(ctx, _config_path_for_settings(ctx), force_reload=True)
     return outcome
 
 

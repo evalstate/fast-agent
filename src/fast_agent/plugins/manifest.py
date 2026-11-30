@@ -14,6 +14,7 @@ from fast_agent.plugins.models import (
     PLUGIN_MANIFEST_FILENAME,
     PluginManifest,
     PluginToolCallReviewSpec,
+    PluginToolSpec,
 )
 from fast_agent.utils.text import strip_to_none
 
@@ -25,6 +26,26 @@ class _PluginHooksModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class _PluginToolModel(BaseModel):
+    description: str | None = None
+    handler: str
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("description")
+    @classmethod
+    def _normalize_optional_text(cls, value: str | None) -> str | None:
+        return strip_to_none(value)
+
+    @field_validator("handler")
+    @classmethod
+    def _validate_handler(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or ":" not in cleaned:
+            raise ValueError("tool handler must be in 'module.py:function' format")
+        return cleaned
+
+
 class _PluginManifestModel(BaseModel):
     schema_version: int = 1
     name: str
@@ -32,6 +53,7 @@ class _PluginManifestModel(BaseModel):
     description: str | None = None
     commands: dict[str, Any] = Field(default_factory=dict)
     hooks: _PluginHooksModel = Field(default_factory=_PluginHooksModel)
+    tools: dict[str, _PluginToolModel] = Field(default_factory=dict)
 
     model_config = ConfigDict(extra="ignore")
 
@@ -74,6 +96,11 @@ def load_plugin_manifest(plugin_dir: Path) -> PluginManifest:
             "The tool_call_review hook requires schema_version: 3",
             f"Manifest: {manifest_path}",
         )
+    if model.schema_version < 3 and model.tools:
+        raise AgentConfigError(
+            "Plugin tools require schema_version: 3",
+            f"Manifest: {manifest_path}",
+        )
 
     commands = parse_plugin_command_action_specs(model.commands, source=str(manifest_path)) or {}
     commands = {
@@ -103,6 +130,21 @@ def load_plugin_manifest(plugin_dir: Path) -> PluginManifest:
             handler=_resolve_handler(model.hooks.tool_call_review, plugin_dir),
         )
 
+    tools: dict[str, PluginToolSpec] = {}
+    for raw_tool_name, tool_model in model.tools.items():
+        tool_name = raw_tool_name.strip()
+        if not tool_name:
+            raise AgentConfigError(
+                "Plugin tool name must not be empty",
+                f"Manifest: {manifest_path}",
+            )
+        tools[tool_name] = PluginToolSpec(
+            plugin_name=model.name,
+            name=tool_name,
+            description=tool_model.description,
+            handler=_resolve_handler(tool_model.handler, plugin_dir),
+        )
+
     return PluginManifest(
         schema_version=model.schema_version,
         name=model.name,
@@ -112,6 +154,7 @@ def load_plugin_manifest(plugin_dir: Path) -> PluginManifest:
         post_user_turn=post_user_turn,
         path=manifest_path,
         tool_call_review=tool_call_review,
+        tools=tools,
     )
 
 

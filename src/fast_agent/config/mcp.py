@@ -275,6 +275,12 @@ class MCPServerSettings(BaseModel):
     url: str | None = None
     """The URL for the server (e.g. for SSE/SHTTP transport)."""
 
+    disallow_private_networks: bool = False
+    """When True, enforce public HTTPS and pin TCP sockets to validated public IPs (or allowed_local_origins)."""
+
+    allowed_local_origins: list[str] | None = None
+    """Optional normalized loopback origins (e.g. 'http://127.0.0.1:8080') permitted when disallow_private_networks is True."""
+
     connector_id: str | None = None
     """OpenAI Responses provider-managed connector identifier."""
 

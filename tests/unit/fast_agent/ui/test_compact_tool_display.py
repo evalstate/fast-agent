@@ -7,6 +7,7 @@ from mcp_types import (
     CallToolResult,
     TextContent,
 )
+from pygments.token import Keyword
 from rich.cells import cell_len
 from rich.console import Console, Group
 from rich.syntax import Syntax
@@ -579,6 +580,21 @@ def test_shell_heredoc_uses_language_block_for_direct_interpreter() -> None:
     assert isinstance(content, Group)
     syntaxes = [renderable for renderable in content.renderables if isinstance(renderable, Syntax)]
     assert [syntax._lexer for syntax in syntaxes] == ["bash", "python", "bash"]
+
+
+def test_shell_tool_call_highlights_powershell_here_string_stdin() -> None:
+    display = _display()
+    command = '@"\r\nimport pathlib\r\n"@ | python.exe -'
+    content = display._tool_display._shell_tool_call_content(
+        command=command,
+        tool_args={"command": command},
+        metadata={"shell_name": "pwsh"},
+    )
+
+    assert isinstance(content, Syntax)
+    assert content.code == command
+    assert content.lexer is not None
+    assert (Keyword.Namespace, "import") in list(content.lexer.get_tokens(content.code))
 
 
 def test_compact_completed_process_collapses_to_exit_summary() -> None:

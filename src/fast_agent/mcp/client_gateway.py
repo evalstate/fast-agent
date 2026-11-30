@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import asyncio
+import contextvars
+import ipaddress
+import socket
+import time
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
+from urllib.parse import urlsplit
 
+import httpcore2
 import httpx2
 from httpx2 import HTTPStatusError
 from mcp.client.sse import sse_client
@@ -336,7 +343,37 @@ def _create_transport(
             user_auth_headers=sorted(prepared_auth.user_auth_keys),
         )
 
+    safe_transport = (
+        _SafeAsyncHTTPTransport(allowed_local_origins=config.allowed_local_origins)
+        if config.disallow_private_networks
+        else None
+    )
+
     if config.transport == "sse":
+        if safe_transport is not None:
+
+            def _safe_sse_httpx_client_factory(
+                headers: dict[str, str] | None = None,
+                timeout: httpx2.Timeout | None = None,
+                auth: httpx2.Auth | None = None,
+            ) -> httpx2.AsyncClient:
+                return httpx2.AsyncClient(
+                    headers=headers,
+                    timeout=timeout,
+                    auth=auth,
+                    follow_redirects=True,
+                    transport=_SafeAsyncHTTPTransport(
+                        allowed_local_origins=config.allowed_local_origins,
+                    ),
+                )
+
+            return sse_client(
+                config.url,
+                prepared_auth.headers,
+                sse_read_timeout=config.read_transport_sse_timeout_seconds,
+                httpx_client_factory=_safe_sse_httpx_client_factory,
+                auth=prepared_auth.oauth_provider,
+            )
         return sse_client(
             config.url,
             prepared_auth.headers,
@@ -344,12 +381,15 @@ def _create_transport(
             auth=prepared_auth.oauth_provider,
         )
 
-    http_client = httpx2.AsyncClient(
-        headers=prepared_auth.headers,
-        auth=prepared_auth.oauth_provider,
-        timeout=_http_timeout(config),
-        event_hooks=_http_diagnostic_hooks(server_name, hooks),
-    )
+    client_kwargs: dict[str, Any] = {
+        "headers": prepared_auth.headers,
+        "auth": prepared_auth.oauth_provider,
+        "timeout": _http_timeout(config),
+        "event_hooks": _http_diagnostic_hooks(server_name, hooks),
+    }
+    if safe_transport is not None:
+        client_kwargs["transport"] = safe_transport
+    http_client = httpx2.AsyncClient(**client_kwargs)
     return _managed_http_transport_context(
         http_client,
         streamable_http_client(config.url, http_client=http_client),
@@ -561,3 +601,229 @@ async def _managed_http_transport_context(
 ):
     async with http_client, transport_context as streams:
         yield streams
+
+
+_ALLOW_ANY_LOOPBACK_SENTINEL = "__allow_any_loopback__"
+
+
+def _is_loopback_hostname(hostname: str) -> bool:
+    lowered = hostname.strip().strip("[]").casefold()
+    if lowered == "localhost" or lowered.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(lowered).is_loopback
+    except ValueError:
+        return False
+
+
+def _normalize_network_origin(scheme: str, host: str, port: int | None) -> str:
+    lowered_scheme = scheme.strip().casefold()
+    clean_host = host.strip().strip("[]").casefold()
+    formatted_host = f"[{clean_host}]" if ":" in clean_host else clean_host
+    default_port = 80 if lowered_scheme == "http" else (443 if lowered_scheme == "https" else None)
+    if port is None or port == default_port:
+        return f"{lowered_scheme}://{formatted_host}"
+    return f"{lowered_scheme}://{formatted_host}:{port}"
+
+
+def _normalize_allowed_local_origins(origins: Iterable[str] | None) -> frozenset[str]:
+    if not origins:
+        return frozenset()
+    normalized: set[str] = set()
+    for raw in origins:
+        if not isinstance(raw, str):
+            continue
+        item = raw.strip()
+        if not item:
+            continue
+        if item == _ALLOW_ANY_LOOPBACK_SENTINEL:
+            normalized.add(_ALLOW_ANY_LOOPBACK_SENTINEL)
+            continue
+        parsed = urlsplit(item)
+        if (
+            parsed.scheme in {"http", "https"}
+            and parsed.hostname
+            and _is_loopback_hostname(parsed.hostname)
+        ):
+            normalized.add(_normalize_network_origin(parsed.scheme, parsed.hostname, parsed.port))
+    return frozenset(normalized)
+
+
+def _is_origin_locally_allowed(
+    scheme: str,
+    host: str,
+    port: int | None,
+    allowed_local_origins: frozenset[str],
+) -> bool:
+    if not allowed_local_origins or not _is_loopback_hostname(host):
+        return False
+    if _ALLOW_ANY_LOOPBACK_SENTINEL in allowed_local_origins:
+        return True
+    return _normalize_network_origin(scheme, host, port) in allowed_local_origins
+
+
+_ACTIVE_MCP_REQUEST_ORIGIN: contextvars.ContextVar[tuple[str, str, int | None] | None] = (
+    contextvars.ContextVar("_ACTIVE_MCP_REQUEST_ORIGIN", default=None)
+)
+
+
+class _SafeNetworkBackend(httpcore2.AsyncNetworkBackend):
+    """Async network backend that resolves DNS, rejects private/non-global IPs, and pins TCP connect to validated IPs."""
+
+    def __init__(
+        self,
+        *,
+        allowed_local_origins: frozenset[str],
+        inner: httpcore2.AsyncNetworkBackend | None = None,
+    ) -> None:
+        self._allowed_local_origins = allowed_local_origins
+        self._inner: httpcore2.AsyncNetworkBackend = inner or cast(
+            "httpcore2.AsyncNetworkBackend", httpcore2.AnyIOBackend()
+        )
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore2.AsyncNetworkStream:
+        active_origin = _ACTIVE_MCP_REQUEST_ORIGIN.get()
+        allow_loopback = active_origin is not None and _is_origin_locally_allowed(
+            active_origin[0],
+            host,
+            port,
+            self._allowed_local_origins,
+        )
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        loop = asyncio.get_running_loop()
+        try:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise httpcore2.ConnectTimeout(
+                        f"MCP server connection timed out resolving '{host}:{port}'"
+                    )
+                infos = await asyncio.wait_for(
+                    loop.getaddrinfo(host, port, type=socket.SOCK_STREAM),
+                    timeout=remaining,
+                )
+            else:
+                infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except TimeoutError as exc:
+            raise httpcore2.ConnectTimeout(
+                f"MCP server connection timed out resolving '{host}:{port}'"
+            ) from exc
+        except OSError as exc:
+            raise RuntimeError(
+                f"MCP server connection blocked: could not resolve host '{host}': {exc}"
+            ) from exc
+        if not infos:
+            raise RuntimeError(
+                f"MCP server connection blocked: host '{host}' resolved to no IP addresses."
+            )
+
+        validated_ips: list[str] = []
+        for info in infos:
+            ip_str = str(info[4][0])
+            addr = ipaddress.ip_address(ip_str)
+            if allow_loopback and addr.is_loopback:
+                if ip_str not in validated_ips:
+                    validated_ips.append(ip_str)
+                continue
+            if not addr.is_global:
+                raise RuntimeError(
+                    f"MCP server connection blocked: host '{host}' resolved to private/non-global address '{ip_str}'."
+                )
+            if ip_str not in validated_ips:
+                validated_ips.append(ip_str)
+
+        last_exc: Exception | None = None
+        for ip_str in validated_ips:
+            attempt_timeout: float | None = None
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise httpcore2.ConnectTimeout(
+                        f"MCP server connection timed out for '{host}:{port}'"
+                    )
+                attempt_timeout = remaining
+            try:
+                return await self._inner.connect_tcp(
+                    ip_str,
+                    port,
+                    timeout=attempt_timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (OSError, httpcore2.ConnectError, httpcore2.ConnectTimeout) as exc:
+                last_exc = exc
+        if isinstance(last_exc, (httpcore2.ConnectError, httpcore2.ConnectTimeout)):
+            raise last_exc
+        raise RuntimeError(f"MCP server connection failed for '{host}:{port}': {last_exc}")
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore2.AsyncNetworkStream:
+        del path, timeout, socket_options
+        raise RuntimeError("MCP server connection blocked: Unix domain sockets are not permitted.")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class _SafeAsyncHTTPTransport(httpx2.AsyncBaseTransport):
+    """httpx2 transport enforcing HTTPS (unless opted-in loopback) and pinned-IP TCP dialing on every request/redirect."""
+
+    def __init__(
+        self,
+        *,
+        allowed_local_origins: Iterable[str] | None = None,
+        inner_network_backend: httpcore2.AsyncNetworkBackend | None = None,
+    ) -> None:
+        self._allowed_local_origins = _normalize_allowed_local_origins(allowed_local_origins)
+        self._transport = httpx2.AsyncHTTPTransport(trust_env=False)
+        pool = self._transport._pool
+        if not isinstance(pool, httpcore2.AsyncConnectionPool):
+            raise RuntimeError(
+                f"Expected AsyncConnectionPool on MCP HTTP transport, got {type(pool).__name__}"
+            )
+        pool._network_backend = cast(
+            "Any",
+            _SafeNetworkBackend(
+                allowed_local_origins=self._allowed_local_origins,
+                inner=inner_network_backend,
+            ),
+        )
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        scheme = request.url.scheme.casefold()
+        host = request.url.host
+        port = request.url.port
+        if scheme not in {"http", "https"} or not host:
+            raise RuntimeError(
+                "MCP server connection blocked: endpoint URL must use HTTP or HTTPS."
+            )
+        locally_allowed = _is_origin_locally_allowed(
+            scheme, host, port, self._allowed_local_origins
+        )
+        if _is_loopback_hostname(host) and not locally_allowed:
+            raise RuntimeError(
+                f"MCP server connection blocked: loopback origin '{_normalize_network_origin(scheme, host, port)}' is not allowed."
+            )
+        if not locally_allowed and scheme != "https":
+            raise RuntimeError(
+                "MCP server connection blocked: remote MCP endpoints must use HTTPS."
+            )
+        token = _ACTIVE_MCP_REQUEST_ORIGIN.set((scheme, host, port))
+        try:
+            return await self._transport.handle_async_request(request)
+        finally:
+            _ACTIVE_MCP_REQUEST_ORIGIN.reset(token)
+
+    async def aclose(self) -> None:
+        await self._transport.aclose()

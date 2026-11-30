@@ -48,6 +48,7 @@ from fast_agent.ui.streaming.json_prefix import format_json_prefix
 from fast_agent.ui.syntax_highlighting import (
     python_syntax_blocks,
     shell_syntax_blocks,
+    shell_syntax_lexer,
     syntax_language_for_path,
 )
 from fast_agent.ui.tool_call_ids import format_tool_call_id
@@ -2182,7 +2183,7 @@ class ToolDisplay:
     def _shell_syntax(self, code: str, language: str) -> Syntax:
         return Syntax(
             code,
-            language,
+            shell_syntax_lexer(language),
             theme=self._display.code_style,
             line_numbers=False,
             word_wrap=self._display.code_word_wrap,

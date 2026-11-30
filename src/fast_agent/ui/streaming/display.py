@@ -44,7 +44,7 @@ from fast_agent.ui.prompt.turn_input_dock import (
 from fast_agent.ui.streaming.plain_text import PlainTextTruncator
 from fast_agent.ui.streaming.segments import StreamSegmentAssembler
 from fast_agent.ui.streaming.viewport import StreamViewport
-from fast_agent.ui.syntax_highlighting import shell_syntax_blocks
+from fast_agent.ui.syntax_highlighting import shell_syntax_blocks, shell_syntax_lexer
 from fast_agent.utils.env import env_flag
 from fast_agent.utils.path_display import fit_path_for_display
 
@@ -1901,7 +1901,7 @@ class StreamingMessageHandle:
                 renderables.append(
                     _CursorSyntax(
                         block.code,
-                        block.language,
+                        shell_syntax_lexer(block.language),
                         theme=self._display.code_style,
                         word_wrap=self._display.code_word_wrap,
                         cursor_suffix=cursor_suffix if index == len(blocks) - 1 else "",
