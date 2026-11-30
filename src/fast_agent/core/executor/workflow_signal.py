@@ -66,6 +66,7 @@ class PendingSignal(BaseModel, Generic[SignalValueT]):
     registration: SignalRegistration
     event: asyncio.Event | None = None
     value: SignalValueT | None = None
+    received: bool = False
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -156,9 +157,9 @@ class AsyncioSignalHandler(BaseSignalHandler[SignalValueT]):
             else:
                 await event.wait()
 
-            # After event is set, value should be populated
-            if pending_signal.value is None:
-                raise ValueError(f"Signal {signal.name} was received but value is None")
+            # A received signal may deliberately carry no payload.
+            if not pending_signal.received:
+                raise ValueError(f"Signal {signal.name} was received without being populated")
             return pending_signal.value
         except asyncio.TimeoutError as e:
             raise TimeoutError(f"Timeout waiting for signal {signal.name}") from e
@@ -196,6 +197,7 @@ class AsyncioSignalHandler(BaseSignalHandler[SignalValueT]):
                 pending = self._pending_signals[signal.name]
                 for ps in pending:
                     ps.value = signal.payload
+                    ps.received = True
                     if ps.event is not None:
                         ps.event.set()
 
@@ -223,6 +225,7 @@ class SignalWaitCallback(Protocol):
 
         Args:
             signal_name: The name of the signal the workflow is pausing on.
+            request_id: The ID of the request that is pausing (if using a workflow engine).
             workflow_id: The ID of the workflow that is pausing (if using a workflow engine).
             metadata: Additional metadata about the signal.
         """
