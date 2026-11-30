@@ -168,7 +168,7 @@ def test_catalog_backed_commands_drive_discovery_and_events_usage() -> None:
         "warm": ("off", "status", "ping"),
         "process": ("history", "attach", "terminate"),
         "events": ("select", "list", "subscribe", "poll", "unsubscribe"),
-        "tools": ("add", "select"),
+        "tools": ("select",),
         "prompt": ("load",),
     }
 
@@ -193,9 +193,9 @@ def test_catalog_backed_commands_drive_discovery_and_events_usage() -> None:
     assert process_history is not None
     assert "# commands process history" in process_history
 
-    tools_browse = render_command_detail_markdown("tools", "browse")
-    assert tools_browse is not None
-    assert "# commands tools select" in tools_browse
+    tools_select = render_command_detail_markdown("tools", "select")
+    assert tools_select is not None
+    assert "# commands tools select" in tools_select
 
     for query in ("tools", "model", "event"):
         suggestions = suggest_command_name(query)
@@ -228,9 +228,8 @@ def test_commands_json_index_preserves_structured_actions_for_migrated_commands(
     tools_actions = {action["name"]: action for action in by_name["tools"]["actions"]}
     assert tools_actions["select"] == {
         "name": "select",
-        "summary": "pick PTC functions interactively and add their ^tool: mentions",
-        "aliases": ["browse", "explore"],
-        "usage": "/tools select",
+        "summary": "pick or specify PTC functions to attach ^tool: definitions to your message",
+        "usage": "/tools select [<function>...]",
     }
     for name in ("compact", "warm", "prompt"):
         assert all(action["summary"] for action in by_name[name]["actions"])
@@ -241,4 +240,4 @@ def test_commands_json_index_preserves_structured_actions_for_migrated_commands(
     assert model_by_name["process"]["actions"][0] == by_name["process"]["actions"][0]
     assert model_by_name["events"]["actions"] == by_name["events"]["actions"]
     assert model_by_name["tools"]["actions"] == []
-    assert model_by_name["tools"]["usage"] == "/tools [--all|ptc|<tool-name>]"
+    assert model_by_name["tools"]["usage"] == "/tools [ptc|--all|<tool-name>]"

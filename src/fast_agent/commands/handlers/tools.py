@@ -48,8 +48,9 @@ _APP_SUFFIX_BADGE_PATTERN = re.compile(
 SHOW_ALL_FLAG = "--all"
 ADD_ACTION = "add"
 SELECT_ACTIONS = ("select", "browse", "explore")
-TOOLS_ADD_USAGE = f"/tools {ADD_ACTION} <function> [<function>...]"
-TOOLS_USAGE = f"/tools [{SHOW_ALL_FLAG}|ptc|<tool-name>|{ADD_ACTION} <function>...|select]"
+TOOLS_SELECT_USAGE = "/tools select [<function>...]"
+TOOLS_ADD_USAGE = TOOLS_SELECT_USAGE
+TOOLS_USAGE = f"/tools [select [<function>...]|ptc|{SHOW_ALL_FLAG}|<tool-name>]"
 TOOL_USAGE = "/tool <tool-name>"
 END_OF_ACTIONS = "--"
 _GROUP_NAMES_WIDTH = 60
@@ -109,12 +110,16 @@ def parse_tools_query(argument: str | None) -> ToolsCommand:
         mention_prefix = tool_mention_token("")
         names = tuple(token.removeprefix(mention_prefix) for token in tokens[1:])
         if not names or any(not name or name.startswith("-") for name in names):
-            raise ValueError(f"Usage: {TOOLS_ADD_USAGE}")
+            raise ValueError(f"Usage: {TOOLS_SELECT_USAGE}")
         return ToolsAddQuery(names=names)
     if action in SELECT_ACTIONS:
-        if len(tokens) > 1:
-            raise ValueError(f"Usage: /tools {tokens[0]}")
-        return ToolsSelectQuery()
+        if len(tokens) == 1:
+            return ToolsSelectQuery()
+        mention_prefix = tool_mention_token("")
+        names = tuple(token.removeprefix(mention_prefix) for token in tokens[1:])
+        if any(not name or name.startswith("-") for name in names):
+            raise ValueError(f"Usage: {TOOLS_SELECT_USAGE}")
+        return ToolsAddQuery(names=names)
 
     names = [token for token in tokens if token != SHOW_ALL_FLAG and token.casefold() != "summary"]
     if len(names) > 1 or any(name.startswith("-") for name in names):
@@ -130,8 +135,8 @@ def resolve_tool_mentions(surface: ToolSurface, names: Sequence[str]) -> list[Su
     ptc = surface.programmatic
     if ptc is None:
         raise ToolMentionError(
-            "Programmatic tool calling is not enabled for this agent, so there are no "
-            "function definitions to add."
+            "All tools are already sent to the model; nothing to attach. "
+            "Use /tools <name> to inspect one."
         )
     for name in names:
         if find_programmatic_function(surface, name) is None and surface.find(name) is not None:
@@ -366,7 +371,7 @@ def _append_deferred_tools(
         content,
         f"Not in the {tool_name} description; still callable. "
         "search_tools(query=..., server=...) finds them; "
-        "^tool:<name> or /tools select adds definitions to your message.",
+        "/tools select or ^tool:<name> attaches definitions to your message.",
     )
     if show_all:
         content.append("\n")
@@ -394,8 +399,8 @@ def _append_programmatic_tools(
     if not show_all:
         content.append("\n")
         content.append(
-            f"     /tools {SHOW_ALL_FLAG} lists signatures · /tools <name> shows one function · "
-            "/tools ptc shows the full code tool description",
+            "     /tools select attaches definitions · /tools <name> inspects · "
+            f"/tools ptc shows what the model sees · /tools {SHOW_ALL_FLAG} lists signatures",
             style="dim",
         )
         content.append("\n\n")
@@ -437,6 +442,9 @@ def render_tools_listing(agent_name: str, listing: ToolsListing, *, show_all: bo
     shown = _append_model_tools(content, listing) if listing.model else 0
     _append_programmatic_tools(content, listing, show_all=show_all, start=shown + 1)
     _append_provider_tool_section(content, listing.provider, programmatic=listing.ptc is not None)
+    if listing.ptc is None and listing.model:
+        content.append("     /tools <name> shows a schema", style="dim")
+        content.append("\n")
     return content
 
 
@@ -447,6 +455,15 @@ def _add_tool_mentions(
     *,
     agent_name: str,
 ) -> None:
+    if surface.programmatic is None:
+        outcome.add_message(
+            "All tools are already sent to the model; nothing to attach. "
+            "Use /tools <name> to inspect one.",
+            channel="info",
+            right_info="tools",
+            agent_name=agent_name,
+        )
+        return
     try:
         functions = resolve_tool_mentions(surface, names)
     except ToolMentionError as exc:
@@ -475,13 +492,19 @@ async def _select_tool_mentions(
         outcome.add_message(message, channel="warning", right_info="tools", agent_name=agent_name)
 
     if surface.programmatic is None:
-        warn("Programmatic tool calling is not enabled for this agent; there are no functions.")
+        outcome.add_message(
+            "All tools are already sent to the model; nothing to attach. "
+            "Use /tools <name> to inspect one.",
+            channel="info",
+            right_info="tools",
+            agent_name=agent_name,
+        )
     elif not surface.programmatic_functions():
         warn(f"No functions are callable from {surface.programmatic.tool_name}.")
     elif not isinstance(ctx.io, ToolPickerIO):
         warn(
             "Interactive tool selection needs the terminal UI. "
-            f"Use {TOOLS_ADD_USAGE} to add function definitions to your message."
+            f"Use {TOOLS_SELECT_USAGE} to attach function definitions to your message."
         )
     elif names := await ctx.io.pick_tools(surface):
         _add_tool_mentions(outcome, surface, names, agent_name=agent_name)
@@ -530,6 +553,18 @@ async def handle_list_tools(
         return outcome
 
     if query.tool_name is not None:
+        if (
+            query.tool_name.casefold() == "ptc"
+            and surface.programmatic is None
+            and surface.find(query.tool_name) is None
+        ):
+            outcome.add_message(
+                "Code mode is off for this agent (enable with --ptc or shell.ptc.enabled).",
+                channel="info",
+                right_info="tools",
+                agent_name=agent_name,
+            )
+            return outcome
         detail = render_tool_query_markdown(query.tool_name, surface)
         if detail is None:
             outcome.add_message(

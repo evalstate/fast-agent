@@ -202,8 +202,8 @@ def test_tools_add_completes_function_names() -> None:
     )
 
     actions = [entry.text for entry in completer.get_completions(Document("/tools "), None)]
-    assert actions[:3] == ["--all", "add", "select"]
-    names = [entry.text for entry in completer.get_completions(Document("/tools add "), None)]
+    assert actions[:3] == ["select", "ptc", "--all"]
+    names = [entry.text for entry in completer.get_completions(Document("/tools select "), None)]
     assert names == ["jobs_list", "jobs_status"]
     rest = completer.get_completions(Document("/tools add jobs_list jo"), None)
     assert [entry.text for entry in rest] == ["jobs_status"]

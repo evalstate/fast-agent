@@ -950,3 +950,140 @@ async def test_copilot_gemini_warm_cache_retention_and_agent_initiator(
     assert request.headers["x-initiator"] == "agent"
     assert body["messages"][-1]["role"] == "user"
     assert not any(msg.get("tool_calls") for msg in body["messages"])
+
+
+@pytest.mark.asyncio
+async def test_gemini_request_byte_budget_omits_oldest_images_and_413_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    from io import BytesIO
+
+    from mcp.types import CallToolResult, ImageContent
+    from PIL import Image
+
+    import fast_agent.llm.provider.copilot.chat_completions as chat_completions_mod
+    from fast_agent.llm.provider.request_images import IMAGE_OMITTED_PLACEHOLDER
+    from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+
+    model = "gemini-4-carbon"
+    requests: list[httpx2.Request] = []
+    bodies: list[dict[str, Any]] = []
+    fail_with_413 = False
+
+    class Broker:
+        async def resolve(
+            self, model_id: str, *, owner_id: str, transport: Literal["sse", "websocket"]
+        ) -> CopilotEndpoint:
+            return CopilotEndpoint(
+                model_id=model_id,
+                wire_api="chat_completions",
+                transport=transport,
+                base_url="https://copilot.example",
+                headers={"authorization": "Bearer dummy-broker-token"},
+            )
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal fail_with_413
+        requests.append(request)
+        bodies.append(json.loads(request.content))
+        if fail_with_413:
+            fail_with_413 = False
+            return httpx2.Response(413, json={"error": {"message": "Request Entity Too Large"}})
+        chunk = {
+            "id": "chat-img-budget",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": "OK"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 2, "total_tokens": 102},
+        }
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
+        )
+
+    def client_factory(**kwargs: Any) -> AsyncOpenAI:
+        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+        return AsyncOpenAI(**kwargs)
+
+    monkeypatch.setattr(
+        "fast_agent.llm.provider.copilot.broker.get_copilot_broker", lambda context: Broker()
+    )
+    monkeypatch.setattr("fast_agent.llm.provider.copilot.openai_client.AsyncOpenAI", client_factory)
+
+    def make_png(seed: int) -> ImageContent:
+        import random
+
+        rng = random.Random(seed)
+        buf = BytesIO()
+        img = Image.frombytes("RGB", (96, 96), rng.randbytes(96 * 96 * 3))
+        img.save(buf, format="PNG")
+        return ImageContent(
+            type="image",
+            mime_type="image/png",
+            data=base64.b64encode(buf.getvalue()).decode("ascii"),
+        )
+
+    images = [make_png(i + 1) for i in range(4)]
+    img_len = len(images[0].data)
+    # High-water allows ~3 images, low-water trims to ~2 images (well below the 10-image count cap).
+    monkeypatch.setattr(
+        chat_completions_mod, "_COPILOT_CHAT_MAX_REQUEST_BYTES", 2000 + int(img_len * 3.2)
+    )
+    monkeypatch.setattr(
+        chat_completions_mod, "_COPILOT_CHAT_LOW_WATER_REQUEST_BYTES", 2000 + int(img_len * 2.2)
+    )
+
+    history: list[PromptMessageExtended] = [Prompt.user("Inspect 4 renders.")]
+    for idx, img in enumerate(images):
+        history.append(
+            PromptMessageExtended(
+                role="user",
+                tool_results={f"call-{idx}": CallToolResult(content=[img])},
+            )
+        )
+
+    def count_sent_images(body: dict[str, Any]) -> int:
+        return sum(
+            1
+            for msg in body["messages"]
+            if isinstance(msg.get("content"), list)
+            for part in msg["content"]
+            if isinstance(part, dict) and part.get("type") == "image_url"
+        )
+
+    llm = CopilotChatCompletionsLLM(model=model, context=Context(config=Settings()))
+
+    # 1) Proactive byte-budget eviction drops oldest images before sending.
+    result = await llm.generate(history)
+    assert result.first_text() == "OK"
+    assert len(bodies) == 1
+    first_sent_images = count_sent_images(bodies[0])
+    assert 0 < first_sent_images < 4
+    assert json.dumps(bodies[0]).count(IMAGE_OMITTED_PLACEHOLDER) == 4 - first_sent_images
+
+    # 2) Reactive 413 halves the budget, resends with fewer images, and persists the eviction.
+    fail_with_413 = True
+    history.append(Prompt.user("Continue."))
+    result2 = await llm.generate(history)
+    assert result2.first_text() == "OK"
+    assert len(bodies) == 3  # attempt 1 (413) + retry (200)
+    retry_sent_images = count_sent_images(bodies[2])
+    assert retry_sent_images < first_sent_images
+    if retry_sent_images == 0:
+        assert "copilot-vision-request" not in requests[2].headers
+
+    # 3) Subsequent turn remembers the 413 evictions and does not re-send dropped images.
+    history.append(Prompt.user("One more check."))
+    result3 = await llm.generate(history)
+    assert result3.first_text() == "OK"
+    assert len(bodies) == 4
+    assert count_sent_images(bodies[3]) == retry_sent_images

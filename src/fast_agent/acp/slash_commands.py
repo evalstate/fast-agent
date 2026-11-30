@@ -184,6 +184,7 @@ class _BuiltinSlashCommandSpec:
     handler: _BuiltinSlashHandler
     input_hint: _BuiltinSlashInputHint = None
     available: Callable[[], bool] | None = None
+    advertised: bool = True
 
     def is_available(self) -> bool:
         return True if self.available is None else self.available()
@@ -310,15 +311,16 @@ class SlashCommandHandler:
             ),
             _BuiltinSlashCommandSpec(
                 name="tools",
-                description="List available tools, or add PTC function definitions to a message",
+                description="List available tools, inspect a schema, or attach PTC function definitions",
                 handler=self._handle_tools,
-                input_hint="[--all|ptc|<tool-name>|add <function>...]",
+                input_hint="[select <function>...|ptc|--all|<tool-name>]",
             ),
             _BuiltinSlashCommandSpec(
                 name="tool",
                 description="Show one tool's input and structured output JSON schemas",
                 handler=self._handle_tool,
                 input_hint="<tool-name>",
+                advertised=False,
             ),
             _BuiltinSlashCommandSpec(
                 name="environment",
@@ -436,7 +438,9 @@ class SlashCommandHandler:
     def get_available_commands(self) -> list[AvailableCommand]:
         """Get combined session commands and current agent's commands."""
         commands = [
-            command.available_command() for command in self._get_allowed_session_commands().values()
+            command.available_command()
+            for command in self._get_allowed_session_commands().values()
+            if command.advertised
         ]
 
         # Add agent-specific commands if current agent is ACP-aware

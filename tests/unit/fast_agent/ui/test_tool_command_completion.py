@@ -38,6 +38,7 @@ def test_singular_tool_completes_tool_names_without_actions() -> None:
     assert _completions("/tool add ") == []
 
 
-def test_plural_tools_completes_actions_and_add_arguments() -> None:
-    assert _completions("/tools ")[:3] == ["--all", "add", "select"]
+def test_plural_tools_completes_actions_and_select_arguments() -> None:
+    assert _completions("/tools ")[:3] == ["select", "ptc", "--all"]
+    assert _completions("/tools select ") == ["jobs_list", "jobs_status"]
     assert _completions("/tools add ") == ["jobs_list", "jobs_status"]

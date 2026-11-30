@@ -263,8 +263,7 @@ class AgentCompleter(Completer):
             ),
             "compact": "Compact history into a checkpoint summary (/compact preview|prompt)",
             "warm": "Keep the prompt cache warm while idle (/warm [minutes|off|status|ping])",
-            "tool": "Show one tool's input and structured output JSON schemas",
-            "tools": "List tools or show one tool's JSON schemas",
+            "tools": "List tools, inspect a schema, or select PTC functions",
             "model": _catalog_command_description("model"),
             "check": _catalog_command_description("check"),
             "commands": "Show command map and detailed command help",
@@ -291,7 +290,6 @@ class AgentCompleter(Completer):
         }
         if is_human_input:
             self.commands.pop("prompt", None)  # Remove prompt command in human input mode
-            self.commands.pop("tool", None)  # Remove tool command in human input mode
             self.commands.pop("tools", None)  # Remove tools command in human input mode
             self.commands.pop("usage", None)  # Remove usage command in human input mode
         self._add_plugin_commands()

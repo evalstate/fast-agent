@@ -311,13 +311,11 @@ def test_tools_completion_lists_all_flag_first_and_available_tools() -> None:
     )
 
     assert [completion.text for completion in completions] == [
-        "--all",
         "search",
         "read_file",
     ]
-    assert "List every tool, including PTC function signatures" in str(completions[0].display_meta)
-    assert "Search indexed documents" in str(completions[1].display_meta)
-    assert "View complete JSON schema" in str(completions[2].display_meta)
+    assert "Search indexed documents" in str(completions[0].display_meta)
+    assert "View complete JSON schema" in str(completions[1].display_meta)
 
 
 def test_tools_completion_filters_tool_names() -> None:

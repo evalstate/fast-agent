@@ -56,6 +56,18 @@ async def handle_tools(handler: "SlashCommandHandler", arguments: str | None = N
         )
 
     if query.tool_name is not None:
+        if (
+            query.tool_name.casefold() == "ptc"
+            and surface.programmatic is None
+            and surface.find(query.tool_name) is None
+        ):
+            return "\n".join(
+                [
+                    f"# {heading}",
+                    "",
+                    "Code mode is off for this agent (enable with --ptc or shell.ptc.enabled).",
+                ]
+            )
         detail = render_tool_query_markdown(query.tool_name, surface)
         if detail is None:
             return "\n".join([f"# {heading}", "", f"Tool not found: {query.tool_name}"])

@@ -966,27 +966,21 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
     ),
     CommandSpec(
         command="tools",
-        summary="List callable tools or show one tool's JSON schemas",
-        usage="/tools [--all|ptc|<tool-name>|add <function>...|select]",
+        summary="List callable tools, inspect a schema, or select PTC functions",
+        usage="/tools [select [<function>...]|ptc|--all|<tool-name>]",
         actions=(
             CommandActionSpec(
-                action="add",
-                help="add ^tool: mentions for PTC functions to the input draft",
-                usage="/tools add <function> [<function>...]",
-            ),
-            CommandActionSpec(
                 action="select",
-                aliases=("browse", "explore"),
-                help="pick PTC functions interactively and add their ^tool: mentions",
-                usage="/tools select",
+                help="pick or specify PTC functions to attach ^tool: definitions to your message",
+                usage="/tools select [<function>...]",
             ),
         ),
         examples=(
             "/tools",
-            "/tools --all",
             "/tools <tool-name>",
-            "/tools add <function>",
             "/tools select",
+            "/tools ptc",
+            "/tools --all",
         ),
     ),
     CommandSpec(

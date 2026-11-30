@@ -1430,8 +1430,12 @@ def _tools_command_completions(
 
     partial = text[len(prefix) :].lstrip()
     words = partial.split(" ")
-    if prefix == "/tools " and len(words) > 1 and words[0].casefold() == "add":
-        # /tools add <function>...: complete each name, skipping those already typed.
+    if (
+        prefix == "/tools "
+        and len(words) > 1
+        and words[0].casefold() in {"select", "add", "browse", "explore"}
+    ):
+        # /tools select <function>... (and hidden alias add): complete each name, skipping typed.
         typed, last = set(words[1:-1]), words[-1]
         return [
             Completion(entry.text, start_position=-len(last), display_meta=entry.display_meta)
@@ -1442,11 +1446,12 @@ def _tools_command_completions(
         return []
 
     entries = completer._run_async_completion(completer._list_tool_completion_entries) or []
-    if prefix == "/tools ":
-        actions = [("--all", "List every tool, including PTC function signatures")]
-        if completer._tool_mention_entries():
-            actions.append(("add", "Add ^tool: definitions of PTC functions to your message"))
-            actions.append(("select", "Browse PTC functions and pick definitions to add"))
+    if prefix == "/tools " and completer._tool_mention_entries():
+        actions = [
+            ("select", "Pick or specify PTC functions to attach ^tool: definitions"),
+            ("ptc", "Show the verbatim code tool description sent to the model"),
+            ("--all", "List every tool, including PTC function signatures"),
+        ]
         entries = [*actions, *entries]
     candidates = entries
     return [
