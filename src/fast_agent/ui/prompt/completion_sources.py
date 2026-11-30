@@ -1421,20 +1421,12 @@ def _tools_command_completions(
     text: str,
     text_lower: str,
 ) -> list[Completion] | None:
-    prefix = next(
-        (candidate for candidate in ("/tools ", "/tool ") if text_lower.startswith(candidate)),
-        None,
-    )
-    if prefix is None:
+    if not text_lower.startswith("/tools "):
         return None
 
-    partial = text[len(prefix) :].lstrip()
+    partial = text[len("/tools ") :].lstrip()
     words = partial.split(" ")
-    if (
-        prefix == "/tools "
-        and len(words) > 1
-        and words[0].casefold() in {"select", "add", "browse", "explore"}
-    ):
+    if len(words) > 1 and words[0].casefold() in {"select", "add", "browse", "explore"}:
         # /tools select <function>... (and hidden alias add): complete each name, skipping typed.
         typed, last = set(words[1:-1]), words[-1]
         return [
@@ -1446,7 +1438,7 @@ def _tools_command_completions(
         return []
 
     entries = completer._run_async_completion(completer._list_tool_completion_entries) or []
-    if prefix == "/tools " and completer._tool_mention_entries():
+    if completer._tool_mention_entries():
         actions = [
             ("select", "Pick or specify PTC functions to attach ^tool: definitions"),
             ("ptc", "Show the verbatim code tool description sent to the model"),

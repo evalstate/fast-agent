@@ -84,7 +84,7 @@ async def test_tools_summary_separates_model_tools_from_code_functions() -> None
     assert "list_tool" in rendered
     assert "/tools select" in rendered
     assert "/tools --all" in rendered
-    assert "Large stubs" in rendered and "big_report" in rendered
+    assert "Large tool definitions" in rendered and "big_report" in rendered
 
 
 @pytest.mark.asyncio

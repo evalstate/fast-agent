@@ -306,7 +306,7 @@ def _programmatic_tool_lines(listing: "ToolsListing", *, show_all: bool) -> list
             f"{format_token_estimate(summary.context_tokens or 0)}"
             for summary in large
         )
-        warning = f"> ⚠ Large stubs (≥ ~{LARGE_STUB_TOKENS} tokens each) inflate the code tool: "
+        warning = f"> ⚠ Large tool definitions (≥ ~{LARGE_STUB_TOKENS} tokens each) in prompt: "
         lines.extend([warning + names, ""])
     lines.extend(_deferred_tool_lines(listing, show_all=show_all, start=start + len(upfront)))
     if not show_all:

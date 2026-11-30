@@ -788,7 +788,7 @@ tmux set-option -t "$SESSION" status off >/dev/null
   tmux send-keys -t "$SESSION" Enter
   wait_for_pane "$SESSION" "Connected MCP server 'hf'" {connect_timeout}
   wait_for_prompt "$SESSION" {prompt_timeout}
-  type_slow "$SESSION" '/tool hf__hf_whoami' {typing_delay}
+  type_slow "$SESSION" '/tools hf__hf_whoami' {typing_delay}
   tmux send-keys -t "$SESSION" Enter
   wait_for_pane "$SESSION" 'Structured output schema' {schema_timeout}
   wait_for_prompt "$SESSION" {prompt_timeout}

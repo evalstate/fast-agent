@@ -51,7 +51,6 @@ SELECT_ACTIONS = ("select", "browse", "explore")
 TOOLS_SELECT_USAGE = "/tools select [<function>...]"
 TOOLS_ADD_USAGE = TOOLS_SELECT_USAGE
 TOOLS_USAGE = f"/tools [select [<function>...]|ptc|{SHOW_ALL_FLAG}|<tool-name>]"
-TOOL_USAGE = "/tool <tool-name>"
 END_OF_ACTIONS = "--"
 _GROUP_NAMES_WIDTH = 60
 _SIGNATURE_WIDTH = 96
@@ -89,22 +88,16 @@ class ToolPickerIO(Protocol):
         ...
 
 
-def tool_detail_argument(tool_name: str) -> str:
-    """``/tools`` argument that looks up ``tool_name`` even when it is named like an action."""
-    return f"{END_OF_ACTIONS} {tool_name}"
-
-
 def parse_tools_query(argument: str | None) -> ToolsCommand:
     """Parse ``/tools`` arguments; raises ValueError with usage text when invalid.
 
-    A leading ``--`` ends action parsing: ``/tools -- add`` (and singular ``/tool add``)
-    inspects a tool named ``add``.
+    A leading ``--`` ends action parsing: ``/tools -- select`` inspects a tool named ``select``.
     """
     tokens = (argument or "").split()
     action = tokens[0].casefold() if tokens else ""
     if action == END_OF_ACTIONS:
         if len(tokens) != 2:
-            raise ValueError(f"Usage: {TOOL_USAGE}")
+            raise ValueError("Usage: /tools -- <tool-name>")
         return ToolsQuery(tool_name=tokens[1])
     if action == ADD_ACTION:
         mention_prefix = tool_mention_token("")
@@ -322,7 +315,7 @@ def _append_large_stub_warning(content: Text, listing: ToolsListing) -> None:
         return
     content.append("     ⚠ ", style="bright_yellow")
     content.append(
-        f"Large stubs (≥ ~{LARGE_STUB_TOKENS} tokens each) inflate the code tool: ",
+        f"Large tool definitions (≥ ~{LARGE_STUB_TOKENS} tokens each) in prompt: ",
         style="yellow",
     )
     content.append(

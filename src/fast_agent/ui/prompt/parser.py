@@ -746,16 +746,6 @@ def _parse_slash_alias_command(
     return None
 
 
-def _parse_tool_command(remainder: str) -> CommandPayload:
-    # Deferred: the tools handler module pulls in the agent runtime.
-    from fast_agent.commands.handlers.tools import TOOL_USAGE, tool_detail_argument
-
-    tool_name = strip_to_none(remainder)
-    if tool_name is None:
-        return CommandError(message=f"Tool name required: {TOOL_USAGE}")
-    return ListToolsCommand(argument=tool_detail_argument(tool_name))
-
-
 _COMMAND_PARSERS: dict[str, _RemainderCommandParser] = {
     "help": _parse_help_command,
     "a2a": _parse_a2a_command,
@@ -774,7 +764,6 @@ _COMMAND_PARSERS: dict[str, _RemainderCommandParser] = {
     "attach": _parse_attach_command,
     "check": lambda remainder: CheckCommand(argument=remainder or None),
     "commands": lambda remainder: CommandsCommand(argument=remainder or None),
-    "tool": _parse_tool_command,
     "tools": lambda remainder: ListToolsCommand(argument=strip_to_none(remainder)),
     "process": _parse_process_command,
     "processes": _parse_process_command,

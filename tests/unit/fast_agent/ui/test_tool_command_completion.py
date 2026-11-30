@@ -1,4 +1,4 @@
-"""Singular ``/tool`` completes tool names only; ``/tools`` also completes its actions."""
+"""``/tools`` completes actions and function names in PTC mode."""
 
 from __future__ import annotations
 
@@ -28,14 +28,6 @@ def _completions(text: str) -> list[str]:
         agent_provider=AgentApp({"main": cast("AgentProtocol", _ListingToolAgent())}),
     )
     return [entry.text for entry in completer.get_completions(Document(text), None)]
-
-
-def test_singular_tool_completes_tool_names_without_actions() -> None:
-    names = _completions("/tool ")
-
-    assert "jobs-list" in names
-    assert not {"--all", "add", "select"} & set(names)
-    assert _completions("/tool add ") == []
 
 
 def test_plural_tools_completes_actions_and_select_arguments() -> None:
