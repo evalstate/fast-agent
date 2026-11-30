@@ -103,7 +103,7 @@ endorsement; record only against a server you trust. Override
 with the pinned SEP-2640 draft.
 The `mcp-tool-schema` scenario requires a Hugging Face MCP server running at
 `http://localhost:3000/mcp`, connects to it as `hf`, and runs
-`/tool hf__hf_whoami` to show both its input schema and declared structured
+`/tools hf__hf_whoami` to show both its input schema and declared structured
 output schema. Override `FAST_AGENT_TOOL_SCHEMA_DEMO_SERVER` when the server is
 available at a different URL.
 The `hf-image-generation` scenario records the Hugging Face dynamic Space flow with halfcell

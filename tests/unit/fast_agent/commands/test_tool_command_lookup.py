@@ -1,4 +1,4 @@
-"""Singular ``/tool <name>`` is a plain lookup; ``/tools <action>`` keeps its actions."""
+"""``/tools -- <name>`` forces a literal lookup; ``/tools <action>`` keeps its actions."""
 
 from __future__ import annotations
 
@@ -58,8 +58,8 @@ def _acp_handler(agent: _SurfaceAgent) -> SlashCommandHandler:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["add", "select"])
-async def test_tui_singular_tool_inspects_tools_named_like_actions(name: str) -> None:
-    command = parse_special_input(f"/tool {name}")
+async def test_tui_tools_double_dash_inspects_tools_named_like_actions(name: str) -> None:
+    command = parse_special_input(f"/tools -- {name}")
     assert isinstance(command, ListToolsCommand)
 
     outcome = await handle_list_tools(
@@ -72,7 +72,7 @@ async def test_tui_singular_tool_inspects_tools_named_like_actions(name: str) ->
 
 @pytest.mark.asyncio
 async def test_tui_plural_tools_keeps_actions() -> None:
-    command = parse_special_input("/tools add create_issue")
+    command = parse_special_input("/tools select create_issue")
     assert isinstance(command, ListToolsCommand)
 
     outcome = await handle_list_tools(
@@ -83,10 +83,10 @@ async def test_tui_plural_tools_keeps_actions() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tui_singular_tool_reports_unknown_and_extra_names() -> None:
+async def test_tui_tools_double_dash_reports_unknown_and_extra_names() -> None:
     for text, message in [
-        ("/tool nope", "Tool not found: nope"),
-        ("/tool add extra", "Usage: /tool <tool-name>"),
+        ("/tools -- nope", "Tool not found: nope"),
+        ("/tools -- add extra", "Usage: /tools -- <tool-name>"),
     ]:
         command = parse_special_input(text)
         assert isinstance(command, ListToolsCommand)
@@ -97,15 +97,17 @@ async def test_tui_singular_tool_reports_unknown_and_extra_names() -> None:
 
 
 @pytest.mark.asyncio
-async def test_acp_singular_tool_inspects_tools_named_like_actions() -> None:
+async def test_acp_tools_double_dash_inspects_tools_named_like_actions() -> None:
     handler = _acp_handler(_SurfaceAgent(_action_named_surface()))
 
-    detail = await handler.execute_command("tool", "add")
-    added = await handler.execute_command("tools", "add create_issue")
+    detail = await handler.execute_command("tools", "-- add")
+    added = await handler.execute_command("tools", "select create_issue")
+    unknown = await handler.execute_command("tool", "add")
 
     assert "# Tool schema: add" in detail
     assert "draft text" not in detail
     assert "^tool:create_issue" in added
+    assert "Unknown command: /tool" in unknown
 
 
 @pytest.mark.asyncio

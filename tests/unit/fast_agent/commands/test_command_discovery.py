@@ -166,10 +166,10 @@ def test_catalog_backed_commands_drive_discovery_and_events_usage() -> None:
     expected_actions = {
         "compact": ("preview", "prompt"),
         "warm": ("off", "status", "ping"),
-        "process": ("history", "attach", "terminate"),
+        "process": ("list", "history", "attach", "terminate"),
         "events": ("select", "list", "subscribe", "poll", "unsubscribe"),
-        "tools": ("add", "select"),
-        "prompt": ("load",),
+        "tools": ("list", "view", "select", "ptc"),
+        "prompt": ("list", "load"),
     }
 
     index = render_commands_index_markdown()
@@ -193,9 +193,9 @@ def test_catalog_backed_commands_drive_discovery_and_events_usage() -> None:
     assert process_history is not None
     assert "# commands process history" in process_history
 
-    tools_browse = render_command_detail_markdown("tools", "browse")
-    assert tools_browse is not None
-    assert "# commands tools select" in tools_browse
+    tools_select = render_command_detail_markdown("tools", "select")
+    assert tools_select is not None
+    assert "# commands tools select" in tools_select
 
     for query in ("tools", "model", "event"):
         suggestions = suggest_command_name(query)
@@ -210,11 +210,12 @@ def test_commands_json_index_preserves_structured_actions_for_migrated_commands(
     assert by_name["skills"]["actions"][0] == {"name": "list", "summary": ""}
 
     # Migrated commands preserve structured action metadata in /commands --json.
-    assert by_name["process"]["actions"][0] == {
+    process_actions = {action["name"]: action for action in by_name["process"]["actions"]}
+    assert process_actions["history"] == {
         "name": "history",
         "summary": "show retained finished processes",
         "aliases": ["--history"],
-        "usage": "/process --history",
+        "usage": "/process history",
     }
     events_actions = {action["name"]: action for action in by_name["events"]["actions"]}
     assert events_actions["subscribe"] == {
@@ -228,17 +229,21 @@ def test_commands_json_index_preserves_structured_actions_for_migrated_commands(
     tools_actions = {action["name"]: action for action in by_name["tools"]["actions"]}
     assert tools_actions["select"] == {
         "name": "select",
-        "summary": "pick PTC functions interactively and add their ^tool: mentions",
-        "aliases": ["browse", "explore"],
-        "usage": "/tools select",
+        "summary": "pick or specify PTC functions to attach ^tool: definitions to your message",
+        "aliases": ["browse", "explore", "add"],
+        "usage": "/tools select [<function>...]",
     }
     for name in ("compact", "warm", "prompt"):
         assert all(action["summary"] for action in by_name[name]["actions"])
 
-    # Model-facing index preserves structured actions while still filtering /tools.
+    # Model-facing index preserves structured actions while still filtering /tools select.
     model_payload = json.loads(render_commands_json(model_facing=True))
     model_by_name = {entry["name"]: entry for entry in model_payload["commands"]}
     assert model_by_name["process"]["actions"][0] == by_name["process"]["actions"][0]
     assert model_by_name["events"]["actions"] == by_name["events"]["actions"]
-    assert model_by_name["tools"]["actions"] == []
-    assert model_by_name["tools"]["usage"] == "/tools [--all|ptc|<tool-name>]"
+    assert [action["name"] for action in model_by_name["tools"]["actions"]] == [
+        "list",
+        "view",
+        "ptc",
+    ]
+    assert model_by_name["tools"]["usage"] == "/tools [list [--all]|view <tool-name>|ptc]"

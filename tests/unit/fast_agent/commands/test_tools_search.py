@@ -161,7 +161,8 @@ def test_upfront_token_totals_exclude_deferred_functions() -> None:
 async def test_tools_listing_separates_upfront_from_searchable_functions() -> None:
     rendered = _rendered(await _run(""))
 
-    assert "search_tools: available" in rendered
+    assert "Code mode · exec_sandbox" in rendered
+    assert "vocabulary" not in rendered
     assert "Callable from exec_sandbox (1 upfront · ~50 tokens inside exec_sandbox)" in rendered
     assert "Runs Python that calls the 1 function listed below. 3 more are found" in rendered
     assert "Searchable from exec_sandbox (3 · ~260 tokens on demand)" in rendered
@@ -187,10 +188,8 @@ async def test_tools_listing_without_deferred_functions_has_no_search_section() 
     rendered = _rendered(await _run("", surface=_surface(deferred=False)))
 
     assert "Callable from exec_sandbox (4 · ~310 tokens inside exec_sandbox)" in rendered
-    assert "search_tools: available" not in rendered
     assert "Searchable" not in rendered
     assert "upfront" not in rendered
-    assert "/tools select" not in rendered
 
 
 def test_tools_markdown_separates_upfront_from_searchable_functions() -> None:
@@ -200,7 +199,7 @@ def test_tools_markdown_separates_upfront_from_searchable_functions() -> None:
     summary = render_tools_markdown(listing, heading="tools")
     full = render_tools_markdown(listing, heading="tools", show_all=True)
 
-    assert r"search\_tools: available" in summary
+    assert r"Code mode · exec\_sandbox" in summary
     assert "## Callable from exec\\_sandbox (1 upfront · ~50 tokens inside" in summary
     assert "## Searchable from exec\\_sandbox (3 · ~260 tokens on demand)" in summary
     assert "- **github** (2): `create_issue`, `list_issues`" in summary
@@ -231,6 +230,7 @@ async def test_tools_detail_for_upfront_function_is_unchanged() -> None:
 @pytest.mark.parametrize(
     ("argument", "expected"),
     [
+        ("select create_issue ^tool:list_issues", ToolsAddQuery(("create_issue", "list_issues"))),
         ("add create_issue ^tool:list_issues", ToolsAddQuery(("create_issue", "list_issues"))),
         ("select", ToolsSelectQuery()),
         ("browse", ToolsSelectQuery()),
@@ -244,7 +244,7 @@ def test_parse_tools_query_subcommands(argument: str, expected: object) -> None:
     assert parse_tools_query(argument) == expected
 
 
-@pytest.mark.parametrize("argument", ["add", "add --all", "select extra"])
+@pytest.mark.parametrize("argument", ["add", "add --all", "select --all"])
 def test_parse_tools_query_rejects_malformed_subcommands(argument: str) -> None:
     with pytest.raises(ValueError, match="Usage: /tools"):
         parse_tools_query(argument)
@@ -264,11 +264,6 @@ async def test_tools_add_prefills_deduplicated_mentions() -> None:
     [
         ("add create_issue nope", _surface(), "^tool:nope: no `exec_sandbox` function"),
         ("add lookup_order", _surface(), "lookup_order is sent to the model as a tool"),
-        (
-            "add create_issue",
-            ToolSurface.direct([_tool("create_issue")]),
-            "Programmatic tool calling is not enabled",
-        ),
     ],
 )
 async def test_tools_add_rejects_names_that_are_not_ptc_functions(
@@ -282,11 +277,21 @@ async def test_tools_add_rejects_names_that_are_not_ptc_functions(
 
 
 @pytest.mark.asyncio
-async def test_tools_select_without_picker_suggests_tools_add() -> None:
+@pytest.mark.parametrize("argument", ["select", "select create_issue", "add create_issue"])
+async def test_tools_select_when_ptc_off_returns_neutral_info(argument: str) -> None:
+    outcome = await _run(argument, surface=ToolSurface.direct([_tool("create_issue")]))
+
+    assert outcome.buffer_prefill is None
+    assert [item.channel for item in outcome.messages] == ["info"]
+    assert "All tools are already sent to the model" in _rendered(outcome)
+
+
+@pytest.mark.asyncio
+async def test_tools_select_without_picker_suggests_tools_select_args() -> None:
     outcome = await _run("select")
 
     assert outcome.buffer_prefill is None
-    assert "/tools add <function>" in _rendered(outcome)
+    assert "/tools select [<function>...]" in _rendered(outcome)
 
 
 @pytest.mark.asyncio
@@ -333,8 +338,11 @@ async def test_acp_tools_add_shows_draft_text_and_select_suggests_add() -> None:
         primary_agent_name="main",
     )
 
-    added = await handler.execute_command("tools", "add create_issue")
+    added = await handler.execute_command("tools", "select create_issue")
     selected = await handler.execute_command("tools", "select")
 
     assert "Command produced draft text:\n\n```text\n^tool:create_issue\n```" in added
-    assert "/tools add <function>" in selected
+    assert "/tools select" in selected
+    advertised_names = {cmd.name for cmd in handler.get_available_commands()}
+    assert "tools" in advertised_names
+    assert "tool" not in advertised_names

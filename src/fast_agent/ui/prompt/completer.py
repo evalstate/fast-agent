@@ -54,11 +54,17 @@ from fast_agent.mcp.connect_targets import (
 )
 from fast_agent.mcp.provider_management import provider_managed_base_url
 from fast_agent.ptc.mentions import TOOL_MENTION_SERVER, resolve_tool_mention_surface
-from fast_agent.tools.tool_surface import resolve_tool_surface
+from fast_agent.tools.tool_surface import ToolExposure, resolve_tool_surface
 from fast_agent.ui.prompt.attachment_tokens import (
     FILE_MENTION_SERVER,
     URL_MENTION_SERVER,
     encode_local_attachment_reference,
+)
+from fast_agent.ui.prompt.completion_sources import (
+    ToolCompletionEntry,
+    _attached_mcp_servers_for_completion,
+    make_tool_completion_entry,
+    match_tool_name_prefix,
 )
 from fast_agent.ui.prompt.resource_mentions import template_argument_names
 from fast_agent.utils.async_utils import run_coroutine
@@ -263,8 +269,7 @@ class AgentCompleter(Completer):
             ),
             "compact": "Compact history into a checkpoint summary (/compact preview|prompt)",
             "warm": "Keep the prompt cache warm while idle (/warm [minutes|off|status|ping])",
-            "tool": "Show one tool's input and structured output JSON schemas",
-            "tools": "List tools or show one tool's JSON schemas",
+            "tools": _catalog_command_description("tools"),
             "model": _catalog_command_description("model"),
             "check": _catalog_command_description("check"),
             "commands": "Show command map and detailed command help",
@@ -291,7 +296,6 @@ class AgentCompleter(Completer):
         }
         if is_human_input:
             self.commands.pop("prompt", None)  # Remove prompt command in human input mode
-            self.commands.pop("tool", None)  # Remove tool command in human input mode
             self.commands.pop("tools", None)  # Remove tools command in human input mode
             self.commands.pop("usage", None)  # Remove usage command in human input mode
         self._add_plugin_commands()
@@ -1421,17 +1425,58 @@ class AgentCompleter(Completer):
         except Exception:
             return None
 
-    async def _list_tool_completion_entries(self) -> list[tuple[str, str]]:
+    async def _list_tool_completion_entries(self) -> list[ToolCompletionEntry]:
         agent = self._current_agent_object()
         if not callable(getattr(agent, "list_tools", None)):
             return []
         surface = await resolve_tool_surface(cast("ToolLister", agent))
-        entries = [
-            (surface_tool.tool.name, surface_tool.tool.description or "View complete JSON schema")
-            for surface_tool in surface.tools
-        ]
-        if surface.programmatic is not None and surface.find(PTC_QUERY) is None:
-            entries.insert(0, (PTC_QUERY, "Full code tool description, as sent to the model"))
+        attached_servers = list(
+            dict.fromkeys(
+                [
+                    *_attached_mcp_servers_for_completion(self),
+                    *(await self._list_connected_resource_servers()),
+                ]
+            )
+        )
+        ptc = surface.programmatic
+
+        entries: list[ToolCompletionEntry] = []
+        if ptc is not None and surface.find(PTC_QUERY) is None:
+            entries.append(
+                ToolCompletionEntry(
+                    name=PTC_QUERY,
+                    local_name=PTC_QUERY,
+                    display=PTC_QUERY,
+                    display_meta="code tool · as sent to the model",
+                )
+            )
+
+        ordered_tools = sorted(
+            surface.tools,
+            key=lambda st: (
+                0 if st.exposure is ToolExposure.MODEL else (1 if not st.deferred else 2)
+            ),
+        )
+        for surface_tool in ordered_tools:
+            if ptc is None:
+                exposure_tag: str | None = None
+            elif surface_tool.tool.name == ptc.tool_name:
+                exposure_tag = "code tool"
+            elif surface_tool.exposure is ToolExposure.MODEL:
+                exposure_tag = "model"
+            elif surface_tool.deferred:
+                exposure_tag = "search"
+            else:
+                exposure_tag = "code"
+            entries.append(
+                make_tool_completion_entry(
+                    surface_tool.tool.name,
+                    source=surface_tool.source,
+                    exposure_tag=exposure_tag,
+                    description=surface_tool.tool.description or "View complete JSON schema",
+                    attached_servers=attached_servers,
+                )
+            )
         return entries
 
     @staticmethod
@@ -1897,19 +1942,31 @@ class AgentCompleter(Completer):
         if surface.programmatic is None:
             return False, []
 
+        attached_servers = list(
+            dict.fromkeys(
+                [
+                    *_attached_mcp_servers_for_completion(self),
+                    *(await self._list_connected_resource_servers()),
+                ]
+            )
+        )
         entries: list[Completion] = []
         for function in sorted(
             surface.programmatic_functions(), key=lambda tool: not tool.deferred
         ):
             if not function.python_name:
                 continue
-            description = (function.tool.description or "").strip().partition("\n")[0]
-            if len(description) > 72:
-                description = f"{description[:71]}…"
-            meta = [function.source or "PTC", f"~{function.stub_tokens} tok"]
-            if description:
-                meta.append(description)
-            entries.append(Completion(function.python_name, display_meta=" · ".join(meta)))
+            entry = make_tool_completion_entry(
+                function.python_name,
+                source=function.source or "PTC",
+                exposure_tag="search" if function.deferred else "code",
+                description=function.tool.description,
+                extra_meta=(f"~{function.stub_tokens} tok",),
+                attached_servers=attached_servers,
+            )
+            entries.append(
+                Completion(entry.name, display=entry.display, display_meta=entry.display_meta)
+            )
         return True, entries
 
     def _ptc_tool_mentions(self) -> tuple[Completion, ...] | None:
@@ -1943,9 +2000,14 @@ class AgentCompleter(Completer):
 
     def _mention_tool_completions(self, partial: str) -> list[Completion]:
         return [
-            Completion(entry.text, start_position=-len(partial), display_meta=entry.display_meta)
+            Completion(
+                entry.text,
+                start_position=-len(partial),
+                display=entry.display,
+                display_meta=entry.display_meta,
+            )
             for entry in self._tool_mention_entries()
-            if starts_with_casefold(entry.text, partial)
+            if match_tool_name_prefix(entry.text, partial)
         ]
 
     def _mention_url_completions(self, partial: str) -> list[Completion]:

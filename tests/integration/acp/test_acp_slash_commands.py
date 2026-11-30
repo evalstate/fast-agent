@@ -244,7 +244,8 @@ async def test_slash_command_available_commands() -> None:
     assert "history" in command_names
     assert "session" in command_names
     assert "subagents" in command_names
-    assert "tool" in command_names
+    assert "tools" in command_names
+    assert "tool" not in command_names
 
     # Check status command structure
     status_cmd = next(cmd for cmd in commands if cmd.name == "status")
@@ -253,12 +254,16 @@ async def test_slash_command_available_commands() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_tool_command_requires_a_tool_name() -> None:
-    handler = _handler(StubAgentInstance())
+async def test_tools_view_requires_a_tool_name() -> None:
+    from fast_agent.agents.llm_agent import LlmAgent
 
-    response = await handler.execute_command("tool", "")
+    handler = _handler(
+        StubAgentInstance(agents={"test-agent": LlmAgent(AgentConfig("test-agent"))})
+    )
 
-    assert response == "Tool name required: /tool <tool-name>"
+    response = await handler.execute_command("tools", "view")
+
+    assert "Usage: /tools view <tool-name>" in response
 
 
 @pytest.mark.integration

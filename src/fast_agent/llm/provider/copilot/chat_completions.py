@@ -21,7 +21,12 @@ from fast_agent.llm.provider.copilot import broker
 from fast_agent.llm.provider.copilot.models import CopilotModelSpec, get_copilot_model
 from fast_agent.llm.provider.copilot.policy import apply_policy, reject_files, reject_overrides
 from fast_agent.llm.provider.openai.llm_openai import EmptyStreamError, OpenAILLM
-from fast_agent.llm.provider.request_images import ChatRequestImageFitter, ImageBudget
+from fast_agent.llm.provider.request_images import (
+    ChatRequestImageFitter,
+    ImageBudget,
+    ImageFitReport,
+    request_bytes,
+)
 from fast_agent.llm.provider.streaming_timeouts import StreamIdleTimeoutError
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.helpers.content_helpers import get_text
@@ -48,6 +53,10 @@ _GEMINI_SPECIAL_TOKEN_RE: Final = re.compile(
 _COPILOT_GEMINI_STREAMING_TIMEOUT: Final = DEFAULT_HIGH_REASONING_STREAMING_TIMEOUT
 _COPILOT_GEMINI_IMAGE_MAX_DIMENSION: Final = 2048
 _COPILOT_GEMINI_IMAGE_REENCODE_MIN_BYTES: Final = 200_000
+# Copilot Chat Completions rejects request bodies above ~5 MiB with HTTP 413.
+# Batch-evict older inline images from 4 MiB down to 2.5 MiB for headroom and cache stability.
+_COPILOT_CHAT_MAX_REQUEST_BYTES: Final = 4 * 1024 * 1024
+_COPILOT_CHAT_LOW_WATER_REQUEST_BYTES: Final = 2_621_440
 _COPILOT_GEMINI_EMPTY_RECOVERY_NOTE: Final = (
     "Your previous response contained no usable output. "
     "Continue with the next tool call or final answer."
@@ -237,25 +246,33 @@ class CopilotChatCompletionsLLM(OpenAILLM):
         ]
 
     @staticmethod
-    def _image_budget(spec: CopilotModelSpec) -> ImageBudget | None:
-        if spec.max_prompt_images is None and spec.max_prompt_image_bytes is None:
-            return None
+    def _image_budget(spec: CopilotModelSpec) -> ImageBudget:
         return ImageBudget(
             max_dimension=_COPILOT_GEMINI_IMAGE_MAX_DIMENSION,
             reencode_min_bytes=_COPILOT_GEMINI_IMAGE_REENCODE_MIN_BYTES,
-            max_request_bytes=None,
+            max_request_bytes=_COPILOT_CHAT_MAX_REQUEST_BYTES,
+            low_water_request_bytes=_COPILOT_CHAT_LOW_WATER_REQUEST_BYTES,
             max_images=spec.max_prompt_images,
             max_image_bytes=spec.max_prompt_image_bytes,
+        )
+
+    @staticmethod
+    def _413_retry_budget(sent_bytes: int) -> ImageBudget:
+        # Wire images are already normalized; omit older slots without re-encoding
+        # surviving JPEGs so the resend prefix stays byte-identical on canonical replay.
+        return ImageBudget(
+            max_dimension=None,
+            reencode_min_bytes=None,
+            max_request_bytes=sent_bytes // 2,
+            low_water_request_bytes=sent_bytes // 4,
         )
 
     def _fit_copilot_images(
         self,
         request: _OpenAICompletionRequest,
         spec: CopilotModelSpec,
-    ) -> _OpenAICompletionRequest:
+    ) -> tuple[_OpenAICompletionRequest, ImageFitReport]:
         budget = self._image_budget(spec)
-        if budget is None:
-            return request
         arguments, report = self._image_fitter.fit(request.arguments, budget)
         if report.changed:
             self.logger.info(
@@ -268,13 +285,14 @@ class CopilotChatCompletionsLLM(OpenAILLM):
                     "omitted": report.omitted,
                     "max_images": budget.max_images,
                     "max_image_bytes": budget.max_image_bytes,
+                    "max_request_bytes": budget.max_request_bytes,
                     "request_bytes_before": report.request_bytes_before,
                     "request_bytes_after": report.request_bytes_after,
                     "dimensions": report.dimensions,
                 },
             )
-            return replace(request, arguments=arguments)
-        return request
+            return replace(request, arguments=arguments), report
+        return request, report
 
     def _prepare_api_request(
         self,
@@ -367,27 +385,66 @@ class CopilotChatCompletionsLLM(OpenAILLM):
             raise ValueError("Copilot Chat Completions requires a Chat Completions model.")
         self._copilot_endpoint.set(endpoint)
         spec = get_copilot_model(endpoint.model_id)
-        fitted_request = self._fit_copilot_images(request, spec)
+        fitted_request, image_report = self._fit_copilot_images(request, spec)
         recovered_request, preserve_agent_initiator = self._apply_gemini_retry_recovery(
             fitted_request
         )
+        agent_initiated = preserve_agent_initiator or self.verb == ProgressAction.WARMING_CACHE
+        pre_policy_arguments = dict(recovered_request.arguments)
         recovered_request.arguments = apply_policy(
             recovered_request.arguments,
             spec,
             endpoint.headers,
-            agent_initiated=preserve_agent_initiator or self.verb == ProgressAction.WARMING_CACHE,
+            agent_initiated=agent_initiated,
         )
+        from openai import APIStatusError
+
         state = self._copilot_recovery_state.get()
-        try:
-            return await super()._run_openai_completion_request(recovered_request)
-        except EmptyStreamError:
-            if state is not None:
-                state["reason"] = "empty_stream"
-            raise
-        except TimeoutError as error:
-            if state is not None and not isinstance(error, StreamIdleTimeoutError):
-                state["reason"] = "start_timeout"
-            raise
+        current_request = recovered_request
+        retried_413 = False
+        while True:
+            try:
+                return await super()._run_openai_completion_request(current_request)
+            except APIStatusError as error:
+                if retried_413 or error.status_code != 413 or not image_report.images:
+                    raise
+                sent = request_bytes(pre_policy_arguments)
+                retry_args, retry_report = self._image_fitter.fit(
+                    pre_policy_arguments,
+                    self._413_retry_budget(sent),
+                    update_watermark=False,
+                )
+                if not retry_report.changed:
+                    raise
+                self._image_fitter.record_extra_evictions(retry_report.omitted)
+                current_request = replace(
+                    recovered_request,
+                    arguments=apply_policy(
+                        retry_args,
+                        spec,
+                        endpoint.headers,
+                        agent_initiated=agent_initiated,
+                    ),
+                )
+                retried_413 = True
+                self.logger.warning(
+                    "Copilot rejected the Chat Completions request as too large (413); "
+                    "resending with fewer images",
+                    data={
+                        "model": request.model_name,
+                        "request_bytes": sent,
+                        "retry_request_bytes": request_bytes(retry_args),
+                        "omitted": retry_report.omitted,
+                    },
+                )
+            except EmptyStreamError:
+                if state is not None:
+                    state["reason"] = "empty_stream"
+                raise
+            except TimeoutError as error:
+                if state is not None and not isinstance(error, StreamIdleTimeoutError):
+                    state["reason"] = "start_timeout"
+                raise
 
     def _openai_client(self) -> AsyncOpenAI:
         from fast_agent.llm.provider.copilot.openai_client import create_openai_client

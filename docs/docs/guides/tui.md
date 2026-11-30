@@ -234,8 +234,10 @@ heading. `/history rewind` and the `/history` turn table count turns the same wa
 
 ## Inspecting Tool Schemas
 
-Use `/tools` to list tools available to the active agent. Use `/tool <name>` (or
-`/tools <name>`) to inspect a tool declaration:
+Use `/tools` to list tools available to the active agent. Use `/tools <name>`
+to inspect a tool declaration (in Code/PTC mode, `/tools select` opens an
+interactive picker to attach `^tool:` function definitions to your next message,
+and `/tools ptc` shows the verbatim code tool description sent to the model):
 
 - the input JSON Schema is always shown;
 - when an MCP tool declares an `outputSchema`, fast-agent identifies it as a
@@ -243,7 +245,7 @@ Use `/tools` to list tools available to the active agent. Use `/tool <name>` (or
 
 ```text
 /tools
-/tool hf__hf_whoami
+/tools hf__hf_whoami
 ```
 
 The recording connects to the Hugging Face MCP server as `hf` and inspects its
