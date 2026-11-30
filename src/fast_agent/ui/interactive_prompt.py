@@ -1239,6 +1239,9 @@ class InteractivePrompt:
         """
         from fast_agent.ui.prompt.input import resolve_shell_working_dir
 
+        if is_hc_message(user_input):
+            return user_input
+
         prompt_payload: str | PromptMessageExtended = user_input
         parsed_mentions = parse_mentions(
             user_input,

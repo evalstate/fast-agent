@@ -46,11 +46,13 @@ _APP_SUFFIX_BADGE_PATTERN = re.compile(
     f"({'|'.join(re.escape(badge) for badge in APP_SUFFIX_BADGES)})"
 )
 SHOW_ALL_FLAG = "--all"
+LIST_ACTION = "list"
+VIEW_ACTIONS = ("view", "show", "inspect")
 ADD_ACTION = "add"
 SELECT_ACTIONS = ("select", "browse", "explore")
 TOOLS_SELECT_USAGE = "/tools select [<function>...]"
 TOOLS_ADD_USAGE = TOOLS_SELECT_USAGE
-TOOLS_USAGE = f"/tools [select [<function>...]|ptc|{SHOW_ALL_FLAG}|<tool-name>]"
+TOOLS_USAGE = f"/tools [list [{SHOW_ALL_FLAG}]|view <tool-name>|select [<function>...]|ptc]"
 END_OF_ACTIONS = "--"
 _GROUP_NAMES_WIDTH = 60
 _SIGNATURE_WIDTH = 96
@@ -99,6 +101,18 @@ def parse_tools_query(argument: str | None) -> ToolsCommand:
         if len(tokens) != 2:
             raise ValueError("Usage: /tools -- <tool-name>")
         return ToolsQuery(tool_name=tokens[1])
+    if action == LIST_ACTION:
+        rest = tokens[1:]
+        invalid = [
+            token for token in rest if token != SHOW_ALL_FLAG and token.casefold() != "summary"
+        ]
+        if invalid:
+            raise ValueError(f"Usage: /tools list [{SHOW_ALL_FLAG}]")
+        return ToolsQuery(show_all=SHOW_ALL_FLAG in rest)
+    if action in VIEW_ACTIONS:
+        if len(tokens) != 2 or tokens[1].startswith("-"):
+            raise ValueError("Usage: /tools view <tool-name>")
+        return ToolsQuery(tool_name=tokens[1])
     if action == ADD_ACTION:
         mention_prefix = tool_mention_token("")
         names = tuple(token.removeprefix(mention_prefix) for token in tokens[1:])
@@ -129,7 +143,7 @@ def resolve_tool_mentions(surface: ToolSurface, names: Sequence[str]) -> list[Su
     if ptc is None:
         raise ToolMentionError(
             "All tools are already sent to the model; nothing to attach. "
-            "Use /tools <name> to inspect one."
+            "Use /tools view <name> to inspect one."
         )
     for name in names:
         if find_programmatic_function(surface, name) is None and surface.find(name) is not None:
@@ -392,8 +406,8 @@ def _append_programmatic_tools(
     if not show_all:
         content.append("\n")
         content.append(
-            "     /tools select attaches definitions · /tools <name> inspects · "
-            f"/tools ptc shows what the model sees · /tools {SHOW_ALL_FLAG} lists signatures",
+            "     /tools view <name> inspects · /tools select attaches · "
+            f"/tools ptc shows what the model sees · /tools list {SHOW_ALL_FLAG} lists signatures",
             style="dim",
         )
         content.append("\n\n")
@@ -436,7 +450,7 @@ def render_tools_listing(agent_name: str, listing: ToolsListing, *, show_all: bo
     _append_programmatic_tools(content, listing, show_all=show_all, start=shown + 1)
     _append_provider_tool_section(content, listing.provider, programmatic=listing.ptc is not None)
     if listing.ptc is None and listing.model:
-        content.append("     /tools <name> shows a schema", style="dim")
+        content.append("     /tools view <name> shows a schema", style="dim")
         content.append("\n")
     return content
 
@@ -451,7 +465,7 @@ def _add_tool_mentions(
     if surface.programmatic is None:
         outcome.add_message(
             "All tools are already sent to the model; nothing to attach. "
-            "Use /tools <name> to inspect one.",
+            "Use /tools view <name> to inspect one.",
             channel="info",
             right_info="tools",
             agent_name=agent_name,
@@ -487,7 +501,7 @@ async def _select_tool_mentions(
     if surface.programmatic is None:
         outcome.add_message(
             "All tools are already sent to the model; nothing to attach. "
-            "Use /tools <name> to inspect one.",
+            "Use /tools view <name> to inspect one.",
             channel="info",
             right_info="tools",
             agent_name=agent_name,

@@ -82,8 +82,9 @@ async def test_tools_summary_separates_model_tools_from_code_functions() -> None
     assert 'ptc.direct_tools "lookup_*"' in rendered
     assert f"Callable from {PTC_TOOL_NAME} (3" in rendered
     assert "list_tool" in rendered
+    assert "/tools view <name>" in rendered
     assert "/tools select" in rendered
-    assert "/tools --all" in rendered
+    assert "/tools list --all" in rendered
     assert "Large tool definitions" in rendered and "big_report" in rendered
 
 
@@ -97,13 +98,16 @@ async def test_tools_all_lists_code_function_signatures() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["list", "list_tool"])
-async def test_tools_detail_resolves_code_functions_by_tool_or_python_name(name: str) -> None:
-    rendered = await _tools(_agent(ptc=True), name)
+@pytest.mark.parametrize("argument", ["view list", "-- list", "list_tool", "view list_tool"])
+async def test_tools_detail_resolves_code_functions_by_tool_or_python_name(argument: str) -> None:
+    rendered = await _tools(_agent(ptc=True), argument)
 
     assert "# Tool schema: list" in rendered
-    assert f"Callable from `{PTC_TOOL_NAME}` as `await list_tool(...)`" in rendered
+    callable_note = f"Callable from `{PTC_TOOL_NAME}` as `await list_tool(...)`"
+    assert callable_note in rendered
     assert "async def list_tool(*, source: str = ...) -> str | Any:" in rendered
+    # Actionable call/attach summary sits at the bottom after the JSON schema dump.
+    assert rendered.index("## Input schema") < rendered.index(callable_note)
 
 
 @pytest.mark.asyncio
@@ -145,7 +149,7 @@ async def test_tools_without_ptc_lists_only_model_tools() -> None:
     assert "Sent to the model (5" in rendered
     assert "Callable from" not in rendered
     assert "Code mode" not in rendered
-    assert "/tools <name> shows a schema" in rendered
+    assert "/tools view <name> shows a schema" in rendered
 
 
 @pytest.mark.asyncio
@@ -153,4 +157,4 @@ async def test_tools_without_ptc_lists_only_model_tools() -> None:
 async def test_tools_rejects_invalid_arguments(arguments: str) -> None:
     rendered = await _tools(_agent(ptc=True), arguments, ok=False)
 
-    assert "Usage: /tools [select [<function>...]|ptc|--all|<tool-name>]" in rendered
+    assert "Usage: /tools [list [--all]|view <tool-name>|select [<function>...]|ptc]" in rendered

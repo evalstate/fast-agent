@@ -385,7 +385,7 @@ def test_parse_special_input_process_rejects_unknown_option() -> None:
 
     assert isinstance(actual, CommandError)
     assert actual.message == (
-        "Usage: /process [--history|attach <process-id>|terminate <process-id>]"
+        "Usage: /process [list|history|attach <process-id>|terminate <process-id>]"
     )
 
 

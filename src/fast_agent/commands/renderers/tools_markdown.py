@@ -30,14 +30,19 @@ if TYPE_CHECKING:
     from fast_agent.tools.tool_surface import SurfaceTool, ToolSurface
 
 TOOLS_LIST_HINT = (
-    "`/tools select` attaches definitions · `/tools <name>` inspects · "
-    "`/tools ptc` shows what the model sees · `/tools --all` lists signatures"
+    "`/tools view <name>` inspects · `/tools select` attaches · "
+    "`/tools ptc` shows what the model sees · `/tools list --all` lists signatures"
 )
 PTC_QUERY = "ptc"
 """``/tools ptc`` shows the code tool description exactly as the model receives it."""
 
 
-def render_tool_schema_markdown(tool: "Tool", *, preamble: "Sequence[str]" = ()) -> str:
+def render_tool_schema_markdown(
+    tool: "Tool",
+    *,
+    preamble: "Sequence[str]" = (),
+    epilogue: "Sequence[str]" = (),
+) -> str:
     name = escape_markdown_text(tool.name)
     input_schema = json.dumps(tool.input_schema, ensure_ascii=False, indent=2)
     sections = [
@@ -52,6 +57,7 @@ def render_tool_schema_markdown(tool: "Tool", *, preamble: "Sequence[str]" = ())
             "Supplied by the MCP tool declaration.\n\n"
             f"```json\n{output_schema}\n```"
         )
+    sections.extend(epilogue)
     return "\n\n".join(sections)
 
 
@@ -116,6 +122,7 @@ def render_tool_detail_markdown(surface_tool: "SurfaceTool", surface: "ToolSurfa
         return render_ptc_description_markdown(surface) or render_tool_schema_markdown(tool)
 
     preamble: list[str] = []
+    epilogue: list[str] = []
     if ptc is not None and surface_tool.exposure is ToolExposure.PROGRAMMATIC:
         python_name = surface_tool.python_name or tool.name
         callable_as = (
@@ -137,14 +144,14 @@ def render_tool_detail_markdown(surface_tool: "SurfaceTool", surface: "ToolSurfa
             )
         if surface_tool.large:
             note += f" {_large_stub_note()}"
-        preamble.append(note)
         preamble.append(f"## Python stub\n\n```python\n{surface_tool.stub or ''}\n```")
+        epilogue.append(note)
     elif ptc is not None and surface_tool.direct_reason is not None:
-        preamble.append(
+        epilogue.append(
             f"Sent to the model directly alongside {markdown_code_span(ptc.tool_name)} "
             f"({escape_markdown_text(surface_tool.direct_reason)})."
         )
-    return render_tool_schema_markdown(tool, preamble=preamble)
+    return render_tool_schema_markdown(tool, preamble=preamble, epilogue=epilogue)
 
 
 def _format_args(args: list[str] | None) -> str | None:

@@ -202,7 +202,7 @@ def test_tools_add_completes_function_names() -> None:
     )
 
     actions = [entry.text for entry in completer.get_completions(Document("/tools "), None)]
-    assert actions[:3] == ["select", "ptc", "--all"]
+    assert actions == ["list", "view", "select", "ptc"]
     names = [entry.text for entry in completer.get_completions(Document("/tools select "), None)]
     assert names == ["jobs_list", "jobs_status"]
     rest = completer.get_completions(Document("/tools add jobs_list jo"), None)
@@ -356,3 +356,33 @@ def test_draft_flags_tool_tokens_that_cannot_name_a_function() -> None:
     summary = summarize_draft_attachments("Show me ^tool:jobs/list", model_name=None)
     assert summary is not None
     assert summary.any_questionable
+
+
+@pytest.mark.asyncio
+async def test_tool_mentions_ignore_code_spans_bare_prefix_and_placeholders() -> None:
+    text = (
+        "Examples: `^tool:nonexistent_tool`, bare ^tool: in prose, "
+        "placeholder ^tool:<name>, and fenced:\n"
+        "```\n"
+        "^tool:also_not_a_mention\n"
+        "```\n"
+        "Plus real ^tool:jobs_list"
+    )
+    parsed = parse_mentions(text)
+    assert [m.resource_uri for m in parsed.mentions] == ["jobs_list"]
+    resolved = await resolve_mentions(_ToolAgent(), parsed)
+    assert len(resolved.resources) == 1
+
+
+@pytest.mark.asyncio
+async def test_hc_messages_bypass_mention_resolution() -> None:
+    from fast_agent.ui.interactive_prompt import InteractivePrompt
+
+    prompt = InteractivePrompt()
+    hc_text = '<hc from="t196">Report mentioning ^tool:nonexistent_example in prose.</hc>'
+    result = await prompt._resolve_prompt_payload(
+        prompt_provider=AgentApp({"main": cast("AgentProtocol", _ToolAgent())}),
+        agent_name="main",
+        user_input=hc_text,
+    )
+    assert result == hc_text

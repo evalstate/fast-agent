@@ -31,6 +31,36 @@ def _completions(text: str) -> list[str]:
 
 
 def test_plural_tools_completes_actions_and_select_arguments() -> None:
-    assert _completions("/tools ")[:3] == ["select", "ptc", "--all"]
+    assert _completions("/tools ") == ["list", "view", "select", "ptc"]
+    assert _completions("/tools list ") == ["--all"]
+    view_items = _completions("/tools view ")
+    assert view_items[0] == "ptc"
+    assert view_items.count("ptc") == 1
+    assert "jobs-list" in view_items
     assert _completions("/tools select ") == ["jobs_list", "jobs_status"]
     assert _completions("/tools add ") == ["jobs_list", "jobs_status"]
+
+
+def test_compact_tool_display_and_local_name_matching() -> None:
+    from fast_agent.ui.prompt.completion_sources import (
+        compact_tool_display,
+        make_tool_completion_entry,
+        match_tool_completion_entry,
+    )
+
+    entry = make_tool_completion_entry(
+        "huggingface_co__gr1_z_image_turbo_generate_highres",
+        source="huggingface_co",
+        exposure_tag="search",
+        description="Generate an image from a text prompt\nSecond line ignored.",
+        attached_servers=("huggingface_co",),
+    )
+    assert entry.name == "huggingface_co__gr1_z_image_turbo_generate_highres"
+    assert entry.local_name == "gr1_z_image_turbo_generate_highres"
+    assert len(entry.display) <= 26
+    assert "…" in entry.display
+    assert entry.display == compact_tool_display("gr1_z_image_turbo_generate_highres")
+    assert "huggingface_co" in entry.display_meta
+    assert "Second line" not in entry.display_meta
+    assert match_tool_completion_entry(entry, "gr1_")
+    assert match_tool_completion_entry(entry, "huggingface_co__gr1")

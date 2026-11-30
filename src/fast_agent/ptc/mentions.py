@@ -35,6 +35,10 @@ TOOL_MENTION_PATTERN: Final = (
 sentence punctuation (``, . ) : ; ? !``) ends the token instead of being part of the name."""
 _TOOL_MENTION_RE = re.compile(rf"(?<!\S){TOOL_MENTION_PATTERN}")
 _TOOL_MENTION_PREFIX_LEN: Final = len(TOOL_MENTION_SERVER) + 2
+_MARKDOWN_CODE_SPAN_RE = re.compile(
+    r"(?m)^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*(?:\n|\Z)"
+    r"|(`+)([^\n]*?)\2"
+)
 
 
 @runtime_checkable
@@ -64,9 +68,26 @@ def tool_mention_token(name: str) -> str:
     return f"^{TOOL_MENTION_SERVER}:{name}"
 
 
+def markdown_code_spans(text: str) -> tuple[tuple[int, int], ...]:
+    """Return ``(start, end)`` ranges of Markdown fenced code blocks and inline code spans."""
+    if "`" not in text and "~" not in text:
+        return ()
+    return tuple((match.start(), match.end()) for match in _MARKDOWN_CODE_SPAN_RE.finditer(text))
+
+
+def in_code_span(position: int, spans: Sequence[tuple[int, int]]) -> bool:
+    """Whether ``position`` falls inside any ``(start, end)`` code span."""
+    return any(start <= position < end for start, end in spans)
+
+
 def iter_tool_mentions(text: str) -> Iterator[re.Match[str]]:
-    """Whitespace-delimited ``^tool:`` tokens; ``mention_name(match)`` is the mentioned name."""
-    return _TOOL_MENTION_RE.finditer(text)
+    """Whitespace-delimited ``^tool:`` tokens outside Markdown code spans."""
+    spans = markdown_code_spans(text)
+    if not spans:
+        return _TOOL_MENTION_RE.finditer(text)
+    return (
+        match for match in _TOOL_MENTION_RE.finditer(text) if not in_code_span(match.start(), spans)
+    )
 
 
 def mention_name(match: re.Match[str]) -> str:

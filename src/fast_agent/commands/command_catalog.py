@@ -891,13 +891,18 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
     CommandSpec(
         command="process",
         summary="Show, attach, or terminate managed shell processes",
-        usage="/process [--history|attach <process-id>|terminate <process-id>]",
+        usage="/process [list|history|attach <process-id>|terminate <process-id>]",
         actions=(
+            CommandActionSpec(
+                action="list",
+                help="show active managed shell processes (default: bare /process)",
+                usage="/process list",
+            ),
             CommandActionSpec(
                 action="history",
                 aliases=("--history",),
                 help="show retained finished processes",
-                usage="/process --history",
+                usage="/process history",
             ),
             CommandActionSpec(
                 action="attach",
@@ -910,9 +915,10 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
                 usage="/process terminate <process-id>",
             ),
         ),
+        default_action="list",
         examples=(
             "/process",
-            "/process --history",
+            "/process history",
             "/process attach process-k7m2q",
             "/process terminate process-k7m2q",
         ),
@@ -966,34 +972,72 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
     ),
     CommandSpec(
         command="tools",
-        summary="List callable tools, inspect a schema, or select PTC functions",
-        usage="/tools [select [<function>...]|ptc|--all|<tool-name>]",
+        summary="List tools (default), view a schema, or select PTC functions",
+        usage="/tools [list [--all]|view <tool-name>|select [<function>...]|ptc]",
         actions=(
             CommandActionSpec(
+                action="list",
+                help="overview of all tools (default: bare /tools)",
+                usage="/tools list [--all]",
+                options=(
+                    CommandOptionSpec(
+                        name="--all",
+                        summary="Expand every function signature (incl. searchable).",
+                    ),
+                ),
+            ),
+            CommandActionSpec(
+                action="view",
+                aliases=("show", "inspect"),
+                help="inspect one tool's schema, or `ptc` for the code tool",
+                usage="/tools view <tool-name>|ptc",
+                arguments=(
+                    CommandArgumentSpec(
+                        name="tool-name",
+                        value_name="tool-name",
+                        summary="Tool or PTC function name, or `ptc`.",
+                        required=True,
+                    ),
+                ),
+            ),
+            CommandActionSpec(
                 action="select",
+                aliases=("browse", "explore", "add"),
                 help="pick or specify PTC functions to attach ^tool: definitions to your message",
                 usage="/tools select [<function>...]",
             ),
+            CommandActionSpec(
+                action="ptc",
+                help="show the code tool description exactly as the model sees it",
+                usage="/tools ptc",
+            ),
         ),
+        default_action="list",
         examples=(
             "/tools",
-            "/tools <tool-name>",
+            "/tools list --all",
+            "/tools view shell",
             "/tools select",
             "/tools ptc",
-            "/tools --all",
         ),
     ),
     CommandSpec(
         command="prompt",
         summary="Load or select prompt templates",
-        usage="/prompt [load|<number|name>]",
+        usage="/prompt [list|load|<number|name>]",
         actions=(
+            CommandActionSpec(
+                action="list",
+                help="list or select MCP prompts (default: bare /prompt)",
+                usage="/prompt list",
+            ),
             CommandActionSpec(
                 action="load",
                 help="load prompt template by file",
             ),
         ),
-        examples=("/prompts", "/prompt load prompt.md"),
+        default_action="list",
+        examples=("/prompt", "/prompt load prompt.md"),
     ),
 )
 

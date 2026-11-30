@@ -322,6 +322,8 @@ def _parse_process_command(remainder: str) -> CommandPayload:
     if not stripped:
         return ProcessCommand()
     option = strip_casefold(stripped)
+    if option == "list":
+        return ProcessCommand()
     if option in {"history", "--history"}:
         return ProcessCommand(show_history=True)
     try:
@@ -335,7 +337,7 @@ def _parse_process_command(remainder: str) -> CommandPayload:
         if action == "terminate":
             return ProcessCommand(terminate_process_id=tokens[1])
     return CommandError(
-        message="Usage: /process [--history|attach <process-id>|terminate <process-id>]",
+        message="Usage: /process [list|history|attach <process-id>|terminate <process-id>]",
     )
 
 
@@ -581,7 +583,14 @@ def _prompt_load_payload(argument: str) -> LoadPromptCommand:
     return LoadPromptCommand(filename=argument, error=None)
 
 
+def _prompt_list_payload(argument: str | None) -> CommandPayload:
+    if argument:
+        return _prompt_selection_payload(argument)
+    return SelectPromptCommand(prompt_index=None, prompt_name=None)
+
+
 _PROMPT_SUBCOMMAND_PARSERS: dict[str, _PromptSubcommandParser] = {
+    "list": _prompt_list_payload,
     "load": _prompt_load_payload,
 }
 

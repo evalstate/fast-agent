@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -24,6 +25,7 @@ from fast_agent.commands.shared_command_intents import (
     SESSION_COMMAND_COMPLETION_DESCRIPTIONS,
 )
 from fast_agent.llm.model_selection import ModelSelectionCatalog
+from fast_agent.mcp.common import SEP as MCP_TOOL_SEP
 from fast_agent.mcp.connect_targets import mcp_connect_flag_descriptions
 from fast_agent.ui.prompt.command_help import HELP_TOPIC_DESCRIPTIONS
 from fast_agent.utils.commandline import join_commandline, split_commandline
@@ -567,7 +569,13 @@ def _prompt_command_completions(
     if text_lower.startswith("/prompt load "):
         return list(completer._complete_prompt_files(text[len("/prompt load ") :]))
 
-    return _subcommand_completions(partial, {"load": "Load prompt template by file"})
+    return _subcommand_completions(
+        partial,
+        {
+            "list": "List or select MCP prompts (default: bare /prompt)",
+            "load": "Load prompt template by file",
+        },
+    )
 
 
 def _attach_command_completions(
@@ -1416,6 +1424,122 @@ def _subagents_command_completions(
     return results
 
 
+_TOOL_DISPLAY_MAX_WIDTH = 26
+_TOOL_META_DESC_MAX_WIDTH = 64
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCompletionEntry:
+    """Structured tool/function completion item with compact display text."""
+
+    name: str
+    local_name: str
+    display: str
+    display_meta: str
+
+
+def compact_tool_display(local_name: str, *, max_width: int = _TOOL_DISPLAY_MAX_WIDTH) -> str:
+    """Keep a tool name compact for completion menus by middle-ellipsizing long names."""
+    if len(local_name) <= max_width or max_width < 4:
+        return local_name
+    head = (max_width - 1) // 2 + (max_width - 1) % 2
+    tail = max_width - 1 - head
+    return f"{local_name[:head]}…{local_name[-tail:]}"
+
+
+def format_tool_meta_description(
+    description: str | None,
+    *,
+    max_width: int = _TOOL_META_DESC_MAX_WIDTH,
+) -> str:
+    """Return a single-line, length-capped description for tool completion metadata."""
+    line = (description or "").strip().partition("\n")[0].strip()
+    if len(line) > max_width:
+        return f"{line[: max_width - 1]}…"
+    return line
+
+
+def split_tool_server_and_local(
+    name: str,
+    *,
+    source: str | None,
+    attached_servers: Collection[str],
+) -> tuple[str | None, str]:
+    """Split ``server__tool`` names into ``(server, local_name)`` when server is known."""
+    if MCP_TOOL_SEP in name:
+        prefix, _, suffix = name.partition(MCP_TOOL_SEP)
+        if suffix:
+            if source is not None and prefix in {source, source.replace("-", "_")}:
+                return source, suffix
+            if prefix in attached_servers:
+                return prefix, suffix
+            normalized_servers = {s.replace("-", "_"): s for s in attached_servers}
+            if prefix in normalized_servers:
+                return normalized_servers[prefix], suffix
+    return source, name
+
+
+def make_tool_completion_entry(
+    name: str,
+    *,
+    source: str | None,
+    exposure_tag: str | None,
+    description: str | None,
+    extra_meta: Sequence[str] = (),
+    attached_servers: Collection[str] = (),
+) -> ToolCompletionEntry:
+    """Build a compact ``ToolCompletionEntry`` from tool metadata."""
+    resolved_server, local_name = split_tool_server_and_local(
+        name,
+        source=source,
+        attached_servers=attached_servers,
+    )
+    meta_parts = [
+        part
+        for part in (
+            exposure_tag,
+            resolved_server,
+            *extra_meta,
+            format_tool_meta_description(description),
+        )
+        if part
+    ]
+    return ToolCompletionEntry(
+        name=name,
+        local_name=local_name,
+        display=compact_tool_display(local_name),
+        display_meta=" · ".join(meta_parts),
+    )
+
+
+def match_tool_name_prefix(full_name: str, partial: str, *, local_name: str | None = None) -> bool:
+    """Match a tool name by either its full name or its local name after ``__``."""
+    if not partial:
+        return True
+    if starts_with_casefold(full_name, partial):
+        return True
+    if local_name is not None:
+        return starts_with_casefold(local_name, partial)
+    if MCP_TOOL_SEP in full_name:
+        return starts_with_casefold(full_name.partition(MCP_TOOL_SEP)[2], partial)
+    return False
+
+
+def match_tool_completion_entry(entry: ToolCompletionEntry, partial: str) -> bool:
+    """Match a tool completion entry by either full name or local tool name."""
+    return match_tool_name_prefix(entry.name, partial, local_name=entry.local_name)
+
+
+def tool_entry_to_completion(entry: ToolCompletionEntry, partial: str) -> Completion:
+    """Convert a ``ToolCompletionEntry`` to a prompt-toolkit ``Completion``."""
+    return Completion(
+        entry.name,
+        start_position=-len(partial),
+        display=entry.display,
+        display_meta=entry.display_meta,
+    )
+
+
 def _tools_command_completions(
     completer: "AgentCompleter",
     text: str,
@@ -1426,36 +1550,55 @@ def _tools_command_completions(
 
     partial = text[len("/tools ") :].lstrip()
     words = partial.split(" ")
-    if len(words) > 1 and words[0].casefold() in {"select", "add", "browse", "explore"}:
-        # /tools select <function>... (and hidden alias add): complete each name, skipping typed.
-        typed, last = set(words[1:-1]), words[-1]
-        return [
-            Completion(entry.text, start_position=-len(last), display_meta=entry.display_meta)
-            for entry in completer._tool_mention_entries()
-            if entry.text not in typed and starts_with_casefold(entry.text, last)
-        ]
-    if any(char.isspace() for char in partial):
+    is_ptc = bool(completer._tool_mention_entries())
+
+    if len(words) > 1:
+        subcommand = words[0].casefold()
+        if subcommand == "list":
+            if not is_ptc or len(words) > 2:
+                return []
+            return _flag_completions(
+                words[1],
+                {"--all": "Expand every function signature (incl. searchable)"},
+            )
+        if subcommand in {"view", "show", "inspect"}:
+            if len(words) > 2:
+                return []
+            target = words[1]
+            entries = completer._run_async_completion(completer._list_tool_completion_entries) or []
+            return [
+                tool_entry_to_completion(entry, target)
+                for entry in entries
+                if match_tool_completion_entry(entry, target)
+            ]
+        if subcommand in {"select", "add", "browse", "explore"}:
+            # /tools select <function>... (and hidden alias add): complete each name, skipping typed.
+            typed, last = set(words[1:-1]), words[-1]
+            return [
+                Completion(
+                    entry.text,
+                    start_position=-len(last),
+                    display=entry.display,
+                    display_meta=entry.display_meta,
+                )
+                for entry in completer._tool_mention_entries()
+                if entry.text not in typed and match_tool_name_prefix(entry.text, last)
+            ]
         return []
 
-    entries = completer._run_async_completion(completer._list_tool_completion_entries) or []
-    if completer._tool_mention_entries():
-        actions = [
-            ("select", "Pick or specify PTC functions to attach ^tool: definitions"),
-            ("ptc", "Show the verbatim code tool description sent to the model"),
-            ("--all", "List every tool, including PTC function signatures"),
-        ]
-        entries = [*actions, *entries]
-    candidates = entries
-    return [
-        Completion(
-            name,
-            start_position=-len(partial),
-            display=name,
-            display_meta=description,
-        )
-        for name, description in candidates
-        if starts_with_casefold(name, partial)
-    ]
+    if is_ptc:
+        subcommands = {
+            "list": "Overview of all tools (default: bare /tools)",
+            "view": "Inspect one tool's schema, or `ptc` for the code tool",
+            "select": "Attach ^tool: definitions for PTC functions to your message",
+            "ptc": "Show the code tool description exactly as the model sees it",
+        }
+    else:
+        subcommands = {
+            "list": "Overview of all tools (default: bare /tools)",
+            "view": "Inspect one tool's full JSON schema",
+        }
+    return _subcommand_completions(partial, subcommands)
 
 
 def _help_command_completions(
@@ -1488,7 +1631,7 @@ def _process_command_completions(
     return _subcommand_completions(
         partial,
         {
-            "--history": "Show retained finished processes",
+            "list": "Show active managed shell processes (default: bare /process)",
             "history": "Show retained finished processes",
             "attach": "Adopt durable process management and observation",
             "terminate": "Terminate a managed or discoverable durable process",
