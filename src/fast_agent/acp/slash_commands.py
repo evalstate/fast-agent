@@ -58,7 +58,6 @@ from fast_agent.commands.context import CommandContext, StaticAgentProvider
 from fast_agent.commands.handlers import display as display_handlers
 from fast_agent.commands.handlers import model as model_handlers
 from fast_agent.commands.handlers import tasks as tasks_handlers
-from fast_agent.commands.handlers.tools import TOOL_USAGE, tool_detail_argument
 from fast_agent.commands.protocols import ACPCommandAllowlistProvider
 from fast_agent.commands.renderers.command_markdown import render_command_outcome_markdown
 from fast_agent.commands.renderers.history_markdown import render_history_overview_markdown
@@ -71,7 +70,7 @@ from fast_agent.interfaces import ACPAwareProtocol, AgentProtocol, FastAgentLLMP
 from fast_agent.session.context import SessionContextCapable
 from fast_agent.session.identity import SessionStoreScope, normalize_session_store_scope
 from fast_agent.utils.slash_commands import parse_slash_command_line
-from fast_agent.utils.text import strip_casefold, strip_to_none
+from fast_agent.utils.text import strip_casefold
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -311,15 +310,9 @@ class SlashCommandHandler:
             ),
             _BuiltinSlashCommandSpec(
                 name="tools",
-                description="List available tools, or add PTC function definitions to a message",
+                description="List available tools, inspect a schema, or attach PTC function definitions",
                 handler=self._handle_tools,
-                input_hint="[--all|ptc|<tool-name>|add <function>...]",
-            ),
-            _BuiltinSlashCommandSpec(
-                name="tool",
-                description="Show one tool's input and structured output JSON schemas",
-                handler=self._handle_tool,
-                input_hint="<tool-name>",
+                input_hint="[select <function>...|ptc|--all|<tool-name>]",
             ),
             _BuiltinSlashCommandSpec(
                 name="environment",
@@ -956,12 +949,6 @@ class SlashCommandHandler:
 
     async def _handle_tools(self, arguments: str | None = None) -> str:
         return await tools_slash_handlers.handle_tools(self, arguments)
-
-    async def _handle_tool(self, arguments: str | None = None) -> str:
-        tool_name = strip_to_none(arguments)
-        if tool_name is None:
-            return f"Tool name required: {TOOL_USAGE}"
-        return await tools_slash_handlers.handle_tools(self, tool_detail_argument(tool_name))
 
     async def _handle_environment(self, arguments: str | None = None) -> str:
         del arguments

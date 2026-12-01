@@ -484,12 +484,6 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
         },
         _session_detail_entry(),
         _simple_command_entry(
-            "tool",
-            summary="Show one tool's input and structured output JSON schemas",
-            usage="/tool <tool-name>",
-            examples=["/tool <tool-name>"],
-        ),
-        _simple_command_entry(
             "prompts",
             summary="List prompt templates",
             usage="/prompts",
@@ -582,11 +576,11 @@ def _command_index_payload(
 
 def _model_facing_command_detail(detail: CommandDetailEntry) -> CommandDetailEntry:
     if detail["name"] == "tools":
-        # `/tools add` and `/tools select` edit the user's input draft.
+        # `/tools select` edits the user's input draft.
         return {
             **detail,
-            "usage": "/tools [--all|ptc|<tool-name>]",
-            "actions": [],
+            "usage": "/tools [list [--all]|view <tool-name>|ptc]",
+            "actions": [action for action in detail["actions"] if action["name"] != "select"],
             "examples": [
                 example
                 for example in detail["examples"]

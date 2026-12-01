@@ -27,17 +27,22 @@ if TYPE_CHECKING:
     from mcp_types import Tool
 
     from fast_agent.commands.tool_summaries import ProviderToolSummary, ToolsListing, ToolSummary
-    from fast_agent.tools.tool_surface import ProgrammaticSurface, SurfaceTool, ToolSurface
+    from fast_agent.tools.tool_surface import SurfaceTool, ToolSurface
 
 TOOLS_LIST_HINT = (
-    "`/tools --all` lists signatures · `/tools <name>` shows one function · "
-    "`/tools ptc` shows the full code tool description"
+    "`/tools view <name>` inspects · `/tools select` attaches · "
+    "`/tools ptc` shows what the model sees · `/tools list --all` lists signatures"
 )
 PTC_QUERY = "ptc"
 """``/tools ptc`` shows the code tool description exactly as the model receives it."""
 
 
-def render_tool_schema_markdown(tool: "Tool", *, preamble: "Sequence[str]" = ()) -> str:
+def render_tool_schema_markdown(
+    tool: "Tool",
+    *,
+    preamble: "Sequence[str]" = (),
+    epilogue: "Sequence[str]" = (),
+) -> str:
     name = escape_markdown_text(tool.name)
     input_schema = json.dumps(tool.input_schema, ensure_ascii=False, indent=2)
     sections = [
@@ -52,6 +57,7 @@ def render_tool_schema_markdown(tool: "Tool", *, preamble: "Sequence[str]" = ())
             "Supplied by the MCP tool declaration.\n\n"
             f"```json\n{output_schema}\n```"
         )
+    sections.extend(epilogue)
     return "\n\n".join(sections)
 
 
@@ -59,50 +65,17 @@ def _large_stub_note() -> str:
     return f"⚠ Large stub (≥ ~{LARGE_STUB_TOKENS} tokens)."
 
 
-def _render_code_tool_markdown(
-    tool: "Tool", surface: "ToolSurface", ptc: "ProgrammaticSurface"
-) -> str:
-    functions = surface.programmatic_functions(deferred=False)
-    tokens = sum(function.context_tokens for function in functions)
-    lines = [
-        f"## Callable functions ({len(functions)} · {format_token_estimate(tokens)})",
-        "",
-    ]
-    for function in functions:
-        line = f"- {markdown_code_span(function.signature or function.tool.name)}"
-        if function.large:
-            line += f" ⚠ {format_token_estimate(function.context_tokens)}"
-        lines.append(line)
-    sections = [
-        f"_{escape_markdown_text(ptc_settings_label(ptc))}_",
-        f"## Instructions\n\n{ptc.instructions.strip()}",
-        "\n".join(lines),
-    ]
-    deferred = surface.programmatic_functions(deferred=True)
-    if deferred:
-        deferred_tokens = sum(function.stub_tokens for function in deferred)
-        names = ", ".join(
-            markdown_code_span(function.python_name or function.tool.name) for function in deferred
-        )
-        sections.append(
-            f"## Searchable functions ({len(deferred)} · "
-            f"{format_token_estimate(deferred_tokens)} on demand)\n\n"
-            f"{_deferred_note(ptc.tool_name)}\n\n{names}"
-        )
-    return render_tool_schema_markdown(tool, preamble=sections)
-
-
 def _deferred_note(tool_name: str) -> str:
     return (
         f"Not in the {markdown_code_span(tool_name)} description; still callable. "
         f"{markdown_code_span('search_tools(query=..., server=...)')} finds them; "
-        f"{markdown_code_span('^tool:<name>')} or {markdown_code_span('/tools add <name>')} "
-        "adds a definition to your message."
+        f"{markdown_code_span('/tools select <name>')} or {markdown_code_span('^tool:<name>')} "
+        "attaches definitions to your message."
     )
 
 
 def render_ptc_description_markdown(surface: "ToolSurface") -> str | None:
-    """Render the code tool description verbatim, with its stubs; None when PTC is off."""
+    """Render the code tool description verbatim with its schema; None when PTC is off."""
     ptc = surface.programmatic
     code_tool = surface.find(ptc.tool_name) if ptc is not None else None
     if ptc is None or code_tool is None:
@@ -110,17 +83,25 @@ def render_ptc_description_markdown(surface: "ToolSurface") -> str | None:
     description = code_tool.tool.description or ""
     longest_run = max((len(run) for run in re.findall(r"`+", description)), default=0)
     fence = "`" * max(3, longest_run + 1)
-    return "\n\n".join(
-        [
-            f"# PTC: {escape_markdown_text(ptc.tool_name)} description",
-            f"_{escape_markdown_text(ptc_settings_label(ptc))}_",
-            (
-                f"Sent to the model verbatim as the {markdown_code_span(ptc.tool_name)} tool "
-                f"description ({format_token_estimate(code_tool.context_tokens)} with its schema)."
-            ),
-            f"{fence}text\n{description.rstrip()}\n{fence}",
-        ]
-    )
+    input_schema = json.dumps(code_tool.tool.input_schema, ensure_ascii=False, indent=2)
+    sections = [
+        f"# Code mode: {escape_markdown_text(ptc.tool_name)}",
+        f"_{escape_markdown_text(ptc_settings_label(ptc, verbose=True))}_",
+        (
+            f"Sent to the model verbatim as the {markdown_code_span(ptc.tool_name)} tool "
+            f"description ({format_token_estimate(code_tool.context_tokens)} with its schema)."
+        ),
+        f"{fence}text\n{description.rstrip()}\n{fence}",
+        f"## Input schema\n\n```json\n{input_schema}\n```",
+    ]
+    if code_tool.tool.output_schema is not None:
+        output_schema = json.dumps(code_tool.tool.output_schema, ensure_ascii=False, indent=2)
+        sections.append(
+            "## Structured output schema\n\n"
+            "Supplied by the MCP tool declaration.\n\n"
+            f"```json\n{output_schema}\n```"
+        )
+    return "\n\n".join(sections)
 
 
 def render_tool_query_markdown(name: str, surface: "ToolSurface") -> str | None:
@@ -138,9 +119,10 @@ def render_tool_detail_markdown(surface_tool: "SurfaceTool", surface: "ToolSurfa
     tool = surface_tool.tool
     ptc = surface.programmatic
     if ptc is not None and tool.name == ptc.tool_name:
-        return _render_code_tool_markdown(tool, surface, ptc)
+        return render_ptc_description_markdown(surface) or render_tool_schema_markdown(tool)
 
     preamble: list[str] = []
+    epilogue: list[str] = []
     if ptc is not None and surface_tool.exposure is ToolExposure.PROGRAMMATIC:
         python_name = surface_tool.python_name or tool.name
         callable_as = (
@@ -162,14 +144,14 @@ def render_tool_detail_markdown(surface_tool: "SurfaceTool", surface: "ToolSurfa
             )
         if surface_tool.large:
             note += f" {_large_stub_note()}"
-        preamble.append(note)
         preamble.append(f"## Python stub\n\n```python\n{surface_tool.stub or ''}\n```")
+        epilogue.append(note)
     elif ptc is not None and surface_tool.direct_reason is not None:
-        preamble.append(
+        epilogue.append(
             f"Sent to the model directly alongside {markdown_code_span(ptc.tool_name)} "
             f"({escape_markdown_text(surface_tool.direct_reason)})."
         )
-    return render_tool_schema_markdown(tool, preamble=preamble)
+    return render_tool_schema_markdown(tool, preamble=preamble, epilogue=epilogue)
 
 
 def _format_args(args: list[str] | None) -> str | None:
@@ -331,7 +313,7 @@ def _programmatic_tool_lines(listing: "ToolsListing", *, show_all: bool) -> list
             f"{format_token_estimate(summary.context_tokens or 0)}"
             for summary in large
         )
-        warning = f"> ⚠ Large stubs (≥ ~{LARGE_STUB_TOKENS} tokens each) inflate the code tool: "
+        warning = f"> ⚠ Large tool definitions (≥ ~{LARGE_STUB_TOKENS} tokens each) in prompt: "
         lines.extend([warning + names, ""])
     lines.extend(_deferred_tool_lines(listing, show_all=show_all, start=start + len(upfront)))
     if not show_all:

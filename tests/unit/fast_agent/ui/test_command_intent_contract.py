@@ -191,14 +191,9 @@ type ExpectedParseResult = str | CommandPayload | dict[str, object]
             id="tools-selects-named-schema",
         ),
         pytest.param(
-            "/tool extra",
+            "/tools -- extra",
             ListToolsCommand(argument="-- extra"),
-            id="tool-selects-named-schema",
-        ),
-        pytest.param(
-            "/tool",
-            CommandError(message="Tool name required: /tool <tool-name>"),
-            id="tool-requires-name",
+            id="tools-double-dash-selects-named-schema",
         ),
         pytest.param(
             "/tools summary",
@@ -390,7 +385,7 @@ def test_parse_special_input_process_rejects_unknown_option() -> None:
 
     assert isinstance(actual, CommandError)
     assert actual.message == (
-        "Usage: /process [--history|attach <process-id>|terminate <process-id>]"
+        "Usage: /process [list|history|attach <process-id>|terminate <process-id>]"
     )
 
 

@@ -113,7 +113,7 @@ def test_mcp_tool_schema_recorder_uses_named_local_server() -> None:
     script = docs_assets._record_script(scenario)
 
     assert "/mcp connect http://localhost:3000/mcp --name hf" in script
-    assert "/tool hf__hf_whoami" in script
+    assert "/tools hf__hf_whoami" in script
     assert """wait_for_pane "$SESSION" "Connected MCP server 'hf'""" in script
     assert """wait_for_pane "$SESSION" 'Structured output schema'""" in script
     assert "search-backward 'Input schema'" in script

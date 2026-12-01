@@ -17,7 +17,9 @@ from fast_agent.ptc.mentions import (
     ORIGINAL_TEXT_META,
     TOOL_MENTION_SERVER,
     ToolMentionError,
+    in_code_span,
     iter_tool_mentions,
+    markdown_code_spans,
     mention_name,
     resolve_tool_mention_surface,
     rewrite_tool_mentions,
@@ -230,18 +232,25 @@ def parse_mentions(
         )
     tool_starts = {mention.start for mention in mentions}
 
+    code_spans = markdown_code_spans(text)
     for match in _TOKEN_RE.finditer(text):
         token = match.group("token")
         token_start = match.start("token")
         token_end = match.end("token")
+        if code_spans and in_code_span(token_start, code_spans):
+            continue
         if tool_mentions and token.startswith(tool_prefix):
             if token_start not in tool_starts:
+                remainder = token.removeprefix(tool_prefix)
+                trimmed = remainder.rstrip(",.):;?!'\"`")
+                if not trimmed or (trimmed.startswith("<") and trimmed.endswith(">")):
+                    continue
                 # Not a function name: an error for PTC agents, a resource URI otherwise.
                 mentions.append(
                     ParsedMention(
                         raw=token,
                         server_name=TOOL_MENTION_SERVER,
-                        resource_uri=token.removeprefix(tool_prefix),
+                        resource_uri=remainder,
                         start=token_start,
                         end=token_end,
                     )
