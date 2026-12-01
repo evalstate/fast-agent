@@ -14,6 +14,7 @@ from abc import ABC
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -171,6 +172,7 @@ if TYPE_CHECKING:
     from fast_agent.config import MCPServerSettings
     from fast_agent.context import Context
     from fast_agent.mcp.app_integrations import AppServerConfig
+    from fast_agent.mcp.definition_tags import PreparedToolTagContext
     from fast_agent.mcp.events_subscriptions import (
         EventSubscription,
         SubscriptionDelivery,
@@ -2385,14 +2387,17 @@ class McpAgent(ABC, ToolAgent):
         tools: list[Tool] | None = None,
         *,
         refresh_tools: bool = False,
+        prepared_tool_tags: Mapping[str, PreparedToolTagContext] | None = None,
     ) -> PromptMessageExtended:
         with self._codex_web_search.turn(request_params):
             ptc_runtime = self._ptc.runtime()
             refresh_tools = refresh_tools or tools is None
             if ptc_runtime is not None:
                 if tools is None:
-                    # Refresh the catalogue so the source roster reflects this turn's tools.
-                    tools = (await self.list_tools()).tools
+                    # Refresh the catalogue so the source roster reflects this turn's tools,
+                    # and keep the matching prepared-tag sidecar from the same read.
+                    list_result, prepared_tool_tags = await self.list_tools_with_prepared_tags()
+                    tools = list_result.tools
                 # Only point the model at search when this request exposes the sandbox.
                 if any(tool.name == ptc_runtime.tool_name for tool in tools):
                     messages = self._ptc.with_tool_sources_notice(
@@ -2402,7 +2407,11 @@ class McpAgent(ABC, ToolAgent):
                         history=self.message_history,
                     )
             return await super()._generate_tool_turn_impl(
-                messages, request_params, tools, refresh_tools=refresh_tools
+                messages,
+                request_params,
+                tools,
+                refresh_tools=refresh_tools,
+                prepared_tool_tags=prepared_tool_tags,
             )
 
     def clear(self, *, clear_prompts: bool = False) -> None:
@@ -2422,17 +2431,45 @@ class McpAgent(ABC, ToolAgent):
 
     async def list_tools(self) -> ListToolsResult:
         """List all tools available to this agent, filtered by configuration."""
-        return await self._list_tools(discover_mcp=True)
+        result, _ = await self._list_tools_with_prepared_tags(discover_mcp=True)
+        return result
+
+    async def list_tools_with_prepared_tags(
+        self,
+    ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
+        """List tools and capture an immutable prepared-tag sidecar from the same catalog read."""
+        return await self._list_tools_with_prepared_tags(discover_mcp=True)
 
     async def _list_tools(self, *, discover_mcp: bool) -> ListToolsResult:
+        result, _ = await self._list_tools_with_prepared_tags(discover_mcp=discover_mcp)
+        return result
+
+    async def _list_tools_with_prepared_tags(
+        self,
+        *,
+        discover_mcp: bool,
+    ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
         self._codex_web_search.sync()
         ptc_runtime = self._ptc.runtime()
-        mcp_tools = (
-            await self._get_filtered_mcp_tools()
-            if discover_mcp or self._aggregator.initialized
-            else []
-        )
-        # Resolve listed names to destinations before any await lets a refresh replace them.
+        if discover_mcp or self._aggregator.initialized:
+            if (
+                "_get_filtered_mcp_tools" not in self.__dict__
+                and type(self)._get_filtered_mcp_tools is McpAgent._get_filtered_mcp_tools
+                and "list_tools" not in self._aggregator.__dict__
+                and type(self._aggregator).list_tools is MCPAggregator.list_tools
+            ):
+                (
+                    aggregator_result,
+                    raw_prepared_tags,
+                ) = await self._aggregator.list_tools_with_prepared_tags()
+                mcp_tools = self._filter_namespaced_tools(aggregator_result.tools)
+            else:
+                raw_prepared_tags = MappingProxyType({})
+                mcp_tools = await self._get_filtered_mcp_tools()
+        else:
+            raw_prepared_tags = MappingProxyType({})
+            mcp_tools = []
+        # Resolve listed names to destinations and prepared tags before any await lets a refresh replace them.
         mcp_catalog = self._aggregator.tool_catalog()
         mcp_routes = [
             ToolRoute(
@@ -2442,6 +2479,11 @@ class McpAgent(ABC, ToolAgent):
             )
             for tool in mcp_tools
         ]
+        prepared_tags: dict[str, PreparedToolTagContext] = {
+            tool.name: raw_prepared_tags[tool.name]
+            for tool in mcp_tools
+            if tool.name in raw_prepared_tags
+        }
         local_tools = await self._additional_runtime_tools()
         if ptc_runtime is None:
             builtin_by_name = {tool.name: tool for tool in local_tools if is_builtin_tool(tool)}
@@ -2450,7 +2492,7 @@ class McpAgent(ABC, ToolAgent):
             self._append_unique_tools(
                 merged_tools, {tool.name for tool in merged_tools}, effective_local_tools
             )
-            return ListToolsResult(tools=merged_tools)
+            return ListToolsResult(tools=merged_tools), MappingProxyType(prepared_tags)
 
         tools = self._ptc.build_model_tools(
             ptc_runtime,
@@ -2467,7 +2509,11 @@ class McpAgent(ABC, ToolAgent):
             filesystem_tools=self._shell.filesystem_tool_names(),
             has_read_text_file_tool=self.has_filesystem_read_text_file_tool,
         )
-        return ListToolsResult(tools=tools)
+        for tool in tools:
+            route = self._ptc.alias_route(tool.name)
+            if route is not None and route.origin == "mcp" and route.name in raw_prepared_tags:
+                prepared_tags[tool.name] = raw_prepared_tags[route.name]
+        return ListToolsResult(tools=tools), MappingProxyType(prepared_tags)
 
     async def tool_surface(self) -> ToolSurface:
         """Describe every tool the model can reach, including those only callable from PTC code."""

@@ -386,6 +386,7 @@ async def _execute_mcp_command(agent: ToolAgent, arguments: str) -> str:
         if intent.error:
             raise AgentConfigError("Invalid /mcp list arguments", intent.error)
         outcome = await mcp_runtime_handlers.handle_mcp_list(
+            context,
             manager=manager,
             agent_name=agent.name,
         )
@@ -496,7 +497,7 @@ def _parse_tools_argument(arguments: str) -> str | None:
         query = tools_handlers.parse_tools_query(argument)
     except ValueError as exc:
         raise AgentConfigError("Invalid /tools arguments", str(exc)) from exc
-    if not isinstance(query, tools_handlers.ToolsQuery):
+    if not isinstance(query, (tools_handlers.ToolsQuery, tools_handlers.ToolsCacheQuery)):
         raise AgentConfigError(
             "Unsupported /tools arguments",
             "`/tools add` and `/tools select` edit the user's input and are not model-facing.",

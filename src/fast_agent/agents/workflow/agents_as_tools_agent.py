@@ -195,6 +195,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Literal, assert_never
 
 from mcp import ListToolsResult, Tool
@@ -247,6 +248,7 @@ if TYPE_CHECKING:
     from fast_agent.agents.llm_agent import LlmAgent
     from fast_agent.agents.tool_runner import ToolRunner
     from fast_agent.llm.request_params import ToolResultMode
+    from fast_agent.mcp.definition_tags import PreparedToolTagContext
     from fast_agent.session.session_manager import Session, SessionManager
 
 logger = get_logger(__name__)
@@ -547,10 +549,16 @@ class AgentsAsToolsAgent(McpAgent):
 
         return child_request_params(request_params)
 
-    async def list_tools(self) -> ListToolsResult:
-        """List MCP tools plus child agents exposed as tools."""
+    async def list_tools_with_prepared_tags(
+        self,
+    ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
+        """List MCP tools plus child agents exposed as tools, with prepared-tag sidecar."""
 
-        base = await super().list_tools()
+        if getattr(McpAgent.list_tools, "__qualname__", None) == "McpAgent.list_tools":
+            base, prepared_tags = await super().list_tools_with_prepared_tags()
+        else:
+            base = await super().list_tools()
+            prepared_tags = MappingProxyType({})
         tools = list(base.tools)
         existing_names = {tool.name for tool in tools}
 
@@ -572,7 +580,12 @@ class AgentsAsToolsAgent(McpAgent):
             )
             existing_names.add(tool_name)
 
-        return ListToolsResult(tools=tools)
+        return ListToolsResult(tools=tools), prepared_tags
+
+    async def list_tools(self) -> ListToolsResult:
+        """List MCP tools plus child agents exposed as tools."""
+        result, _ = await self.list_tools_with_prepared_tags()
+        return result
 
     @contextmanager
     def _child_display_suppressed(self, child: LlmAgent) -> Generator[None]:

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import Mapping
 from contextlib import suppress
 from contextvars import ContextVar
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from fastmcp.tools import FunctionTool, ToolResult
@@ -53,8 +54,11 @@ from fast_agent.ui.tool_display import ToolCallDisplayRequest, ToolResultDisplay
 from fast_agent.utils.async_utils import gather_with_cancel
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Collection, Sequence
+
     from fast_agent.agents.agent_types import AgentConfig
     from fast_agent.context import Context
+    from fast_agent.mcp.definition_tags import PreparedToolTagContext
     from fast_agent.mcp.tool_execution_handler import ToolExecutionHandler
     from fast_agent.tools.execution_environment import EnvironmentTemporaryArtifacts
 
@@ -481,6 +485,7 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         tools: list[Tool] | None = None,
         *,
         refresh_tools: bool = False,
+        prepared_tool_tags: Mapping[str, PreparedToolTagContext] | None = None,
     ) -> PromptMessageExtended:
         """
         Generate a response using the LLM, and handle tool calls if necessary.
@@ -513,9 +518,13 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
                         },
                     )
 
+            resolved_prepared_tags: Mapping[str, PreparedToolTagContext] = (
+                prepared_tool_tags if prepared_tool_tags is not None else MappingProxyType({})
+            )
             if tools is None:
                 refresh_tools = True
-                tools = (await self.list_tools()).tools
+                list_result, resolved_prepared_tags = await self.list_tools_with_prepared_tags()
+                tools = list_result.tools
 
             runner = ToolRunner(
                 agent=self,
@@ -524,6 +533,7 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
                 tools=tools,
                 refresh_tools=refresh_tools,
                 hooks=self._build_tool_runner_hooks(request_params),
+                prepared_tool_tags=resolved_prepared_tags,
             )
             try:
                 return await runner.until_done()
@@ -1186,6 +1196,12 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
     async def list_tools(self) -> ListToolsResult:
         """Return available tools for this agent. Overridable by subclasses."""
         return ListToolsResult(tools=list(self._tool_schemas))
+
+    async def list_tools_with_prepared_tags(
+        self,
+    ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
+        """Return advertised tools and an immutable prepared-tag sidecar from the same read."""
+        return await self.list_tools(), MappingProxyType({})
 
     async def call_tool(
         self,

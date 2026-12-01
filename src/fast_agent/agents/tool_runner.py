@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, nullcontext
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -27,12 +28,17 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.queued_input import take_queued_messages
 from fast_agent.interfaces import MessageHistoryAgentProtocol, TurnCancellationStateCapable
 from fast_agent.llm.request_params import tool_result_mode_is_passthrough
+from fast_agent.mcp.definition_tags import (
+    PreparedToolTagContext,
+    reset_active_prepared_tool_tags,
+    set_active_prepared_tool_tags,
+)
 from fast_agent.mcp.helpers.content_helpers import text_content
 from fast_agent.types import PromptMessageExtended, RequestParams
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
 
     from mcp import Tool
 
@@ -166,6 +172,7 @@ class ToolRunner:
         tools: list[Tool] | None = None,
         refresh_tools: bool = False,
         hooks: ToolRunnerHooks | None = None,
+        prepared_tool_tags: Mapping[str, PreparedToolTagContext] | None = None,
     ) -> None:
         """``refresh_tools`` lists the agent's tools again before each follow-up LLM call;
         it is implied when ``tools`` is None. Tools a caller supplies are otherwise kept."""
@@ -174,6 +181,13 @@ class ToolRunner:
         self._turn_messages: list[PromptMessageExtended] = list(messages)
         self._request_params = request_params
         self._tools = tools
+        # Immutable sidecar of prepared definition tags for the advertised tool list.
+        # Empty MappingProxyType means "model turn with no tag claims" (never invent live tags).
+        self._prepared_tool_tags: Mapping[str, PreparedToolTagContext] = (
+            MappingProxyType(dict(prepared_tool_tags))
+            if prepared_tool_tags is not None
+            else MappingProxyType({})
+        )
         # A slash command or tool may connect or disconnect tool sources mid-turn.
         self._refresh_tools = refresh_tools or tools is None
         self._hooks = hooks or ToolRunnerHooks()
@@ -705,9 +719,13 @@ class ToolRunner:
                     self._flush_deferred_hook_status_messages(_HOOK_STATUS_BUCKET_BEFORE_TOOL_CALL)
             hook_phase = "run_tools"
             async with self._cache_kept_warm(self._pending_tool_request):
-                tool_message = await self._agent.run_tools(
-                    self._pending_tool_request, request_params=self._request_params
-                )
+                tag_token = set_active_prepared_tool_tags(self._prepared_tool_tags)
+                try:
+                    tool_message = await self._agent.run_tools(
+                        self._pending_tool_request, request_params=self._request_params
+                    )
+                finally:
+                    reset_active_prepared_tool_tags(tag_token)
         except Exception as exc:
             tool_calls = self._pending_tool_request.tool_calls or {}
             tool_call_ids = list(tool_calls.keys())
@@ -976,7 +994,15 @@ class ToolRunner:
 
     async def _ensure_tools_ready(self) -> None:
         if self._tools is None or (self._refresh_tools and self._iteration > 0):
-            self._tools = (await self._agent.list_tools()).tools
+            from fast_agent.agents.tool_agent import ToolAgent
+
+            if isinstance(self._agent, ToolAgent):
+                list_result, prepared_tags = await self._agent.list_tools_with_prepared_tags()
+                self._tools = list_result.tools
+                self._prepared_tool_tags = prepared_tags
+            else:
+                self._tools = (await self._agent.list_tools()).tools
+                self._prepared_tool_tags = MappingProxyType({})
 
     async def _ensure_tool_response_staged(self) -> None:
         if self._pending_tool_request is None:

@@ -324,7 +324,41 @@ async def _add_tool_search_hint(
     )
 
 
-async def handle_mcp_list(*, manager: McpRuntimeManager, agent_name: str) -> CommandOutcome:
+def _agent_has_tool_cache_tags(
+    ctx: "CommandContext | None",
+    manager: McpRuntimeManager,
+    agent_name: str,
+) -> bool:
+    agent: object | None = None
+    if ctx is not None:
+        with suppress(Exception):
+            agent = ctx.agent_provider._agent(agent_name)
+    if agent is None:
+        agent_lookup = getattr(manager, "_agent", None)
+        if callable(agent_lookup):
+            with suppress(Exception):
+                agent = agent_lookup(agent_name)
+    if agent is None:
+        return False
+    aggregator = getattr(agent, "aggregator", None)
+    get_states = getattr(aggregator, "get_tool_cache_states", None)
+    if not callable(get_states):
+        return False
+    with suppress(Exception):
+        states = get_states()
+        return any(
+            getattr(state, "list_tag", None) is not None or bool(getattr(state, "tool_tags", None))
+            for state in states
+        )
+    return False
+
+
+async def handle_mcp_list(
+    ctx: "CommandContext | None" = None,
+    *,
+    manager: McpRuntimeManager,
+    agent_name: str,
+) -> CommandOutcome:
     outcome = CommandOutcome()
     attached = await manager.list_attached_mcp_servers(agent_name)
     try:
@@ -340,6 +374,13 @@ async def handle_mcp_list(*, manager: McpRuntimeManager, agent_name: str) -> Com
             right_info="mcp",
             agent_name=agent_name,
         )
+        if _agent_has_tool_cache_tags(ctx, manager, agent_name):
+            outcome.add_message(
+                "Use /tools cache to inspect or refresh tool list caches.",
+                channel="info",
+                right_info="mcp",
+                agent_name=agent_name,
+            )
 
     if detached:
         outcome.add_message(

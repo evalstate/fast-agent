@@ -157,4 +157,7 @@ async def test_tools_without_ptc_lists_only_model_tools() -> None:
 async def test_tools_rejects_invalid_arguments(arguments: str) -> None:
     rendered = await _tools(_agent(ptc=True), arguments, ok=False)
 
-    assert "Usage: /tools [list [--all]|view <tool-name>|select [<function>...]|ptc]" in rendered
+    assert (
+        "Usage: /tools [list [--all]|view <tool-name>|select [<function>...]|"
+        "cache [status|refresh|mode]|ptc]" in rendered
+    )
