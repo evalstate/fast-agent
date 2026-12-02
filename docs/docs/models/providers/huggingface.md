@@ -99,6 +99,21 @@ adapters are retained, but their exposed settings are not wholly unchanged.
 MiniMax has no exposed effort ladder or reasoning control; saved `reasoning=none`
 or `reasoning=off` has no effect (there is no lowest effort to select).
 
+## Amazon Ergo
+
+`ergo` selects [Amazon Ergo](https://huggingface.co/Amazon-FMR/Ergo) on Amazon Bedrock through Hugging Face Inference Providers (`hf.Amazon-FMR/Ergo:amazon-bedrock`):
+
+```bash
+fast-agent --model ergo
+fast-agent --model hf.Amazon-FMR/Ergo:amazon-bedrock
+```
+
+Amazon Ergo is **text-only** (image, PDF, audio, and video attachments are not supported and are removed before sending). It has a 1,048,576-token (1M) context window and a 131,072-token (128K) maximum output limit. Fast-agent omits `max_tokens` by default so the backend default applies; `ergo?max_tokens=...` sends an explicit limit (clamped to 131,072).
+
+Reasoning is fixed and always enabled — Amazon Ergo always reasons, and `reasoning_effort: "none"` is rejected upstream, so no reasoning effort or disable toggle is exposed. Streamed reasoning is preserved verbatim and replayed as `reasoning_content`.
+
+Structured output uses `json_schema`. When tools are available, fast-agent uses the two-phase `defer` policy (tools first, then a schema-only final turn without tools), because combined `tools` + `json_schema` requests can skip tool calls. Programmatic tool calling (`ptc`) is off by default; enable it with `ergo?ptc=on` or `--ptc`.
+
 ## GLM-5.3 and GLM-5.3-Flash
 
 `glm` and `glm53` select `hf.zai-org/GLM-5.3:zai-org`; `glm53flash` selects

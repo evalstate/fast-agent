@@ -1408,6 +1408,16 @@ class ModelDatabase:
 
     HY4_FLASH_HF = HY4_HF.model_copy(update={"fast": True})
 
+    AMAZON_ERGO_HF = ModelParameters(
+        context_window=1_048_576,
+        max_output_tokens=131_072,
+        tokenizes=TEXT_ONLY,
+        json_mode="schema",
+        structured_tool_policy="defer",
+        reasoning="reasoning_content",
+        default_provider=Provider.HUGGINGFACE,
+    )
+
     MINIMAX_21 = ModelParameters(
         context_window=202752,
         max_output_tokens=131072,
@@ -1711,6 +1721,8 @@ class ModelDatabase:
         "hy4-flash-dev": HY4_FLASH_DEV,
         "tencent/hy4": HY4_HF,
         "tencent/hy4-flash": HY4_FLASH_HF,
+        # Amazon FMR models
+        "amazon-fmr/ergo": AMAZON_ERGO_HF,
         # Google Gemini Models (vanilla aliases and versioned)
         "gemini-4-argon": GEMINI_4_STANDARD,
         "gemini-4-hydrogen": _with_fast(GEMINI_4_HYDROGEN),
@@ -1886,6 +1898,7 @@ class ModelDatabase:
         ),
         (Provider.HUGGINGFACE, "tencent/hy4"): "tencent/Hy4",
         (Provider.HUGGINGFACE, "tencent/hy4-flash"): "tencent/Hy4-flash",
+        (Provider.HUGGINGFACE, "amazon-fmr/ergo"): "Amazon-FMR/Ergo",
     }
 
     @classmethod

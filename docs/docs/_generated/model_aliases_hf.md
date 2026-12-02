@@ -1,5 +1,6 @@
 | Model Alias | Maps to |
 | --- | --- |
+| `amazon-fmr/ergo` | `amazon-fmr/ergo` |
 | `beam` | `hf.reflection/Beam-1.0-501B-A23B:together` |
 | `DeepSeek V4.1 Flash (novita)` | `hf.deepseek-ai/DeepSeek-V4.1-Flash:novita` |
 | `deepseek-ai/deepseek-v3.1` | `deepseek-ai/deepseek-v3.1` |
@@ -11,6 +12,7 @@
 | `deepseek-hf` | `hf.deepseek-ai/DeepSeek-V4.1-Flash-1017:fireworks-ai` |
 | `deepseek-v41-hf` | `hf.deepseek-ai/DeepSeek-V4.1-Flash:novita` |
 | `deepseek41-hf` | `hf.deepseek-ai/DeepSeek-V4.1-Flash:novita` |
+| `ergo` | `hf.Amazon-FMR/Ergo:amazon-bedrock` |
 | `glimmer` | `hf.meta-models/Muse-Glimmer-30B:together?temperature=1.0&top_p=0.95&top_k=64` |
 | `glm` | `hf.zai-org/GLM-5.3:together` |
 | `GLM 5.2 (deepinfra)` | `hf.zai-org/GLM-5.2:deepinfra` |

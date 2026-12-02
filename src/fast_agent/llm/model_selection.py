@@ -210,6 +210,11 @@ class ModelSelectionCatalog:
         ),
         Provider.HUGGINGFACE: (
             _builtin_entry(
+                "ergo",
+                display_label="Amazon Ergo (amazon-bedrock)",
+                description="text-only HF route",
+            ),
+            _builtin_entry(
                 "hy4",
                 display_label="Hy4 (together)",
             ),

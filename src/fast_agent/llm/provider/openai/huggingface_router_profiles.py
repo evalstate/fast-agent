@@ -236,6 +236,7 @@ _QWEN_38_2_4T = "qwen/qwen3.8-2.4t-a95b"
 _INKLING_2_MINI = "thinkingmachines/inkling-2-mini"
 _INKLING_2_SMALL = "thinkingmachines/inkling-2-small"
 _BEAM_1 = "reflection/beam-1.0-501b-a23b"
+_AMAZON_ERGO = "amazon-fmr/ergo"
 _MUSE_GLIMMER_PROMPT_CONTEXT_WINDOW = 131_072 - 32_768
 
 # The HF router now forwards these routes through OpenRouter (2026-11-15).
@@ -573,6 +574,15 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
                 ("tencent/hy4", frozenset({"tencent", "together", None})),
                 ("tencent/hy4-flash", frozenset({"tencent", "deepinfra", "fireworks-ai", None})),
             )
+        ),
+        RouterProfileRule(
+            model=_AMAZON_ERGO,
+            backends=frozenset({"amazon-bedrock", None}),
+            profile=HuggingFaceRouteProfile(
+                preserve_raw_reasoning=True,
+                omit_default_max_tokens=True,
+                max_output_tokens=131_072,
+            ),
         ),
     )
 )

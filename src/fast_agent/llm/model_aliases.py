@@ -126,6 +126,7 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "glm": "hf.zai-org/GLM-5.3:together",
     "glm53": "hf.zai-org/GLM-5.3:together",
     "glm53flash": "hf.zai-org/GLM-5.3-Flash:together",
+    "ergo": "hf.Amazon-FMR/Ergo:amazon-bedrock",
     "hy4": "hf.tencent/Hy4:together",
     "hy4-flash": "hf.tencent/Hy4-flash:deepinfra",
     "zaiglm": "zai.glm-5.3",
