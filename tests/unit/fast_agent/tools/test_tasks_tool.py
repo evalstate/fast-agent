@@ -489,3 +489,52 @@ async def test_tasks_tool_wait_returns_when_another_background_update_arrives() 
         assert payload["wait_ended"] == "background updates arrived"
     finally:
         await agg.tasks.aclose()
+
+
+class _SlowPollTasksAggregator(_WakingTasksAggregator):
+    async def get_task(
+        self, server_name: str, task_id: str, *, interactive: bool = True
+    ) -> GetTaskResult:
+        await asyncio.sleep(0.05)
+        return await super().get_task(server_name, task_id, interactive=interactive)
+
+
+@pytest.mark.asyncio
+async def test_tasks_tool_wait_returns_at_once_when_an_update_is_already_queued() -> None:
+    agg = _SlowPollTasksAggregator()
+    source = _ScriptedWakeSource()
+    source.ready.set()
+    agg.background_wake.register_source(source)
+    entry = agg.tasks.register_created(
+        server_name="jobs",
+        tool_name="run_job",
+        created=ModernCreateTaskResult(
+            resultType="task",
+            taskId="tsk_queued_update",
+            status="working",
+            statusMessage="RUNNING",
+            createdAt="2026-11-29T00:00:00Z",
+            lastUpdatedAt="2026-11-29T00:00:00Z",
+            ttlMs=600_000,
+            pollIntervalMs=10_000,
+        ),
+    )
+    agg.next_get = WorkingTaskResult(
+        taskId="tsk_queued_update",
+        status="working",
+        statusMessage="RUNNING",
+        createdAt="2026-11-29T00:00:00Z",
+        lastUpdatedAt="2026-11-29T00:00:00Z",
+        ttlMs=600_000,
+        pollIntervalMs=10_000,
+    )
+    try:
+        async with asyncio.timeout(2):
+            waited = await execute_tasks_tool(
+                agg, {"action": "wait", "task_id": entry.handle, "wait_sec": 30}
+            )
+
+        assert isinstance(waited.content[0], TextContent)
+        assert json.loads(waited.content[0].text)["wait_ended"] == "background updates arrived"
+    finally:
+        await agg.tasks.aclose()
