@@ -9,6 +9,7 @@ edit_uri = "edit/main/docs/docs"
 exclude_docs = """
 _generated/
 assets/**/README.md
+!.well-known/
 """
 # Unlinked prototypes: rendered by `zensical serve`, omitted from builds.
 draft_docs = """
