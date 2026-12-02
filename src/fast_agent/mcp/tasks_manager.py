@@ -789,6 +789,7 @@ class McpTaskManager(WakeSource):
         if entry.is_terminal:
             return False
 
+        before = (entry.status, entry.status_message)
         self._apply_common_fields(entry, task)
         entry.status = task.status
 
@@ -806,7 +807,9 @@ class McpTaskManager(WakeSource):
             entry.pending_input_requests = None
 
         entry.state_seq += 1
-        entry.status_event.set()
+        # An unchanged working poll must not wake the other poll loop, which would poll at once.
+        if (entry.status, entry.status_message) != before or entry.status != "working":
+            entry.status_event.set()
         return True
 
     async def _apply_task_state(

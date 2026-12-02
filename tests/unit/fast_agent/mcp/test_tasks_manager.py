@@ -1568,3 +1568,40 @@ async def test_undetached_non_persistent_poll_failure_removes_entry_before_start
         assert manager.persistable_entries() == []
     finally:
         await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_unchanged_working_polls_do_not_wake_the_other_poll_loop() -> None:
+    class _AlwaysWorking(_FakeTaskRequests):
+        async def get_task(
+            self, server_name: str, task_id: str, *, interactive: bool = True
+        ) -> GetTaskResult:
+            self.get_calls.append((server_name, task_id, interactive))
+            await asyncio.sleep(0.005)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            return WorkingTaskResult(
+                taskId=task_id,
+                status="working",
+                statusMessage="Building...",
+                createdAt=now_iso,
+                lastUpdatedAt=now_iso,
+                ttlMs=600_000,
+                pollIntervalMs=10_000,
+            )
+
+    req = _AlwaysWorking()
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="srv", tool_name="long_job", created=_created("tsk_poll_loop")
+        )
+        entry.poll_interval_ms = 10_000
+        manager.start_background_watcher(entry.handle)
+        await asyncio.sleep(0.1)
+        req.get_calls.clear()
+
+        await manager.wait_for_task(entry.handle, wait_sec=1.0)
+
+        assert len(req.get_calls) <= 2
+    finally:
+        await manager.aclose()
