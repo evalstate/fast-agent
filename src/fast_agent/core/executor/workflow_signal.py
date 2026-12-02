@@ -46,7 +46,7 @@ class SignalHandler(Protocol, Generic[SignalValueT]):
         self,
         signal: Signal[SignalValueT],
         timeout_seconds: int | None = None,
-    ) -> SignalValueT:
+    ) -> SignalValueT | None:
         """Wait for a signal to be emitted."""
 
     def on_signal(self, signal_name: str) -> Callable:
@@ -123,7 +123,7 @@ class BaseSignalHandler(ABC, Generic[SignalValueT]):
         self,
         signal: Signal[SignalValueT],
         timeout_seconds: int | None = None,
-    ) -> SignalValueT:
+    ) -> SignalValueT | None:
         """Wait for a signal to be emitted."""
 
 
@@ -132,7 +132,9 @@ class AsyncioSignalHandler(BaseSignalHandler[SignalValueT]):
     Asyncio-based signal handling using an internal dictionary of asyncio Events.
     """
 
-    async def wait_for_signal(self, signal, timeout_seconds: int | None = None) -> SignalValueT:
+    async def wait_for_signal(
+        self, signal, timeout_seconds: int | None = None
+    ) -> SignalValueT | None:
         event = asyncio.Event()
         unique_name = str(uuid.uuid4())
 
