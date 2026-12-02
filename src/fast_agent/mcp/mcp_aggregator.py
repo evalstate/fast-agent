@@ -72,6 +72,14 @@ from fast_agent.mcp.common import (
     create_namespaced_name,
     is_namespaced_name,
 )
+from fast_agent.mcp.definition_cache_store import (
+    CACHE_FORMAT_VERSION,
+    DefinitionCacheStore,
+    PersistedDefinitionEntry,
+    PersistedListEntry,
+    PersistedServerInfo,
+    definition_cache_label,
+)
 from fast_agent.mcp.definition_tags import (
     STALE_DEFINITIONS_ERROR_CODE,
     PreparedToolTagContext,
@@ -434,6 +442,7 @@ class _FetchedServerTools:
     ttl_ms: int | None = None
     cache_scope: str | None = None
     is_partial: bool = False
+    hydrated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -570,6 +579,7 @@ class MCPAggregator(ContextDependent):
         self._server_to_tool_map: dict[str, list[NamespacedTool]] = {}
         # Per-server tool list cache metadata & versioning counters
         self._server_cache_states: dict[str, ServerToolCacheState] = {}
+        self._definition_cache_store: DefinitionCacheStore | None = None
         self._server_attachment_ids: dict[str, int] = {}
         self._next_attachment_id: int = 0
         self._tool_map_lock = Lock()
@@ -951,7 +961,25 @@ class MCPAggregator(ContextDependent):
             if attachment_owned and disconnect and self._persistent_connection_manager is not None:
                 await self._persistent_connection_manager.disconnect_server(server_name)
 
-    def _discover_tag_for_server(self, server_name: str) -> str | None:
+    def _get_definition_cache_store(self) -> DefinitionCacheStore | None:
+        if self._definition_cache_store is not None:
+            return self._definition_cache_store
+        settings = self.context.config if self.context is not None else None
+        if settings is None or settings._fast_agent_no_home:
+            return None
+        store = DefinitionCacheStore.from_settings(settings)
+        self._definition_cache_store = store
+        return store
+
+    def _get_server_config_for_cache(self, server_name: str) -> MCPServerSettings | None:
+        config = self._attachment_configs.get(server_name)
+        if config is not None:
+            return config
+        if self.context is not None and self.context.server_registry is not None:
+            return self.context.server_registry.get_server_config(server_name)
+        return None
+
+    def _get_persistent_client(self, server_name: str) -> Any | None:
         manager = self._persistent_connection_manager
         if manager is None:
             return None
@@ -961,7 +989,145 @@ class MCPAggregator(ContextDependent):
         server_conn = running.get(server_name)
         if server_conn is None:
             return None
-        client = getattr(server_conn, "client", None)
+        return getattr(server_conn, "client", None)
+
+    def _live_server_cache_metadata(
+        self,
+        server_name: str,
+    ) -> tuple[str | None, PersistedServerInfo | None]:
+        client = self._get_persistent_client(server_name)
+        if client is None:
+            return None, None
+        raw_version = getattr(client, "protocol_version", None)
+        protocol_version = raw_version if isinstance(raw_version, str) and raw_version else None
+        raw_info = getattr(client, "server_info", None)
+        server_info: PersistedServerInfo | None = None
+        if raw_info is not None:
+            raw_name = getattr(raw_info, "name", None)
+            if isinstance(raw_name, str) and raw_name:
+                raw_ver = getattr(raw_info, "version", None)
+                server_info = PersistedServerInfo(
+                    name=raw_name,
+                    version=raw_ver if isinstance(raw_ver, str) else None,
+                )
+        return protocol_version, server_info
+
+    def _live_oauth_active(self, server_name: str) -> bool | None:
+        manager = self._persistent_connection_manager
+        if manager is not None:
+            oauth_active_map = getattr(manager, "_server_oauth_active", None)
+            if isinstance(oauth_active_map, Mapping) and server_name in oauth_active_map:
+                return bool(oauth_active_map[server_name])
+        config = self._get_server_config_for_cache(server_name)
+        if config is None:
+            return None
+        return bool(config.auth is not None and config.auth.oauth)
+
+    def _try_hydrate_server_tools(self, server_name: str) -> _FetchedServerTools | None:
+        if not self.connection_persistence:
+            return None
+        config = self._get_server_config_for_cache(server_name)
+        if config is None or not config.definition_cache:
+            return None
+        settings = self.context.config if self.context is not None else None
+        store = self._get_definition_cache_store()
+        if store is None:
+            return None
+        client = self._get_persistent_client(server_name)
+        if client is None:
+            return None
+        key = store.lookup_key(
+            config,
+            settings=settings,
+            oauth_active=self._live_oauth_active(server_name),
+        )
+        if key is None:
+            return None
+        entry = store.load(key)
+        if entry is None:
+            return None
+        list_entry = entry.lists.get("tools/list")
+        if list_entry is None or not list_entry.tag or list_entry.ttl_ms == 0:
+            return None
+
+        live_protocol_version, live_server_info = self._live_server_cache_metadata(server_name)
+        if live_protocol_version is not None and entry.protocol_version != live_protocol_version:
+            return None
+        if (
+            entry.server_info is not None
+            and live_server_info is not None
+            and (entry.server_info.name, entry.server_info.version)
+            != (live_server_info.name, live_server_info.version)
+        ):
+            return None
+
+        tools = entry.parse_tools()
+        if tools is None:
+            return None
+
+        seed = getattr(client, "seed_tool_listing", None)
+        if callable(seed):
+            seed(tools, complete=True)
+
+        return _FetchedServerTools(
+            tools=tools,
+            list_tag=list_entry.tag,
+            discover_tag=self._discover_tag_for_server(server_name),
+            ttl_ms=list_entry.ttl_ms,
+            cache_scope=list_entry.cache_scope,
+            is_partial=False,
+            hydrated=True,
+        )
+
+    def _persist_server_tools_snapshot(
+        self,
+        server_name: str,
+        fetched: _FetchedServerTools,
+    ) -> None:
+        if not self.connection_persistence:
+            return
+        config = self._get_server_config_for_cache(server_name)
+        if config is None or not config.definition_cache:
+            return
+        settings = self.context.config if self.context is not None else None
+        store = self._get_definition_cache_store()
+        if store is None:
+            return
+        oauth_active = self._live_oauth_active(server_name)
+
+        if fetched.list_tag and not fetched.is_partial and fetched.ttl_ms != 0:
+            key = store.key_for(config, settings=settings, oauth_active=oauth_active)
+            if key is None:
+                return
+            live_protocol_version, live_server_info = self._live_server_cache_metadata(server_name)
+            entry = PersistedDefinitionEntry(
+                version=CACHE_FORMAT_VERSION,
+                key=key,
+                label=definition_cache_label(config),
+                protocol_version=live_protocol_version,
+                server_info=live_server_info,
+                saved_at=time.time(),
+                lists={
+                    "tools/list": PersistedListEntry(
+                        tag=fetched.list_tag,
+                        ttl_ms=fetched.ttl_ms,
+                        cache_scope=fetched.cache_scope,
+                        items=[
+                            tool.model_dump(mode="json", by_alias=True, exclude_none=True)
+                            for tool in fetched.tools
+                        ],
+                    )
+                },
+            )
+            store.save(entry)
+        else:
+            key = store.lookup_key(config, settings=settings, oauth_active=oauth_active)
+            if key is not None:
+                with suppress(OSError):
+                    store.delete(key)
+
+    def _discover_tag_for_server(self, server_name: str) -> str | None:
+        client = self._get_persistent_client(server_name)
         discover_result = getattr(client, "discover_result", None) if client is not None else None
         if discover_result is None:
             return None
@@ -983,13 +1149,20 @@ class MCPAggregator(ContextDependent):
             if tag is not None:
                 tool_tags[tool.name] = tag
 
-        mode_explicit = existing.mode_explicit if existing is not None else False
-        if mode_explicit and existing is not None:
-            mode: ServerToolCacheMode = existing.mode
+        config = self._get_server_config_for_cache(server_name)
+        if existing is None and config is not None and not config.definition_cache:
+            mode_explicit = True
+            mode: ServerToolCacheMode = "bypass"
         else:
-            mode = (
-                "optimistic" if (fetched.list_tag is not None and not fetched.is_partial) else "ttl"
-            )
+            mode_explicit = existing.mode_explicit if existing is not None else False
+            if mode_explicit and existing is not None:
+                mode = existing.mode
+            else:
+                mode = (
+                    "optimistic"
+                    if (fetched.list_tag is not None and not fetched.is_partial)
+                    else "ttl"
+                )
 
         unchanged = (
             existing is not None
@@ -1182,7 +1355,10 @@ class MCPAggregator(ContextDependent):
                     resolved_config,
                     attach_options,
                 )
-            discovery = await self._discover_server_attachment(server_name)
+            discovery = await self._discover_server_attachment(
+                server_name,
+                allow_disk_hydration=not attach_options.force_reconnect,
+            )
             await self._commit_server_attachment(
                 server_name,
                 discovery,
@@ -1313,9 +1489,19 @@ class MCPAggregator(ContextDependent):
         server_name: str,
         *,
         cache_mode: CacheMode = "use",
+        allow_disk_hydration: bool = False,
     ) -> _AttachmentDiscovery:
+        hydrated_tools = (
+            self._try_hydrate_server_tools(server_name)
+            if (allow_disk_hydration and cache_mode == "use")
+            else None
+        )
         if cache_mode == "use":
-            fetched_tools = await self._fetch_server_tools_snapshot(server_name)
+            fetched_tools = (
+                hydrated_tools
+                if hydrated_tools is not None
+                else await self._fetch_server_tools_snapshot(server_name)
+            )
             prompts = await self._fetch_server_prompts(server_name, strict=True)
             mcp_skill_registry = await self._scan_mcp_skill_registry(server_name)
         else:
@@ -1403,7 +1589,7 @@ class MCPAggregator(ContextDependent):
                         server_name,
                         fetched_tools,
                         is_refresh=False,
-                        event="attached",
+                        event="hydrated" if fetched_tools.hydrated else "attached",
                     )
                 self._prompt_cache[server_name] = discovery.prompts
 
@@ -1422,6 +1608,10 @@ class MCPAggregator(ContextDependent):
                     self.server_names.append(server_name)
                 if server_name not in self._attached_server_names:
                     self._attached_server_names.append(server_name)
+
+        fetched_tools_to_persist = getattr(discovery, "fetched_tools", None)
+        if fetched_tools_to_persist is not None and not fetched_tools_to_persist.hydrated:
+            self._persist_server_tools_snapshot(server_name, fetched_tools_to_persist)
 
     async def _refresh_attached_server_cache(
         self,
@@ -1991,6 +2181,46 @@ class MCPAggregator(ContextDependent):
                 )
             )
         return results
+
+    async def clear_tool_cache(
+        self,
+        server_name: str | None = None,
+    ) -> list[str]:
+        """Delete persisted disk tool cache entries for one or all attached servers."""
+        if server_name is not None:
+            key = self._resolve_server_key(server_name)
+            if key not in self._attached_server_names and key not in self._server_cache_states:
+                raise ValueError(f"MCP server '{server_name}' is not attached.")
+            targets = [key]
+        else:
+            targets = list(self._attached_server_names)
+            if not targets:
+                targets = list(self._server_cache_states.keys())
+
+        settings = self.context.config if self.context is not None else None
+        store = self._get_definition_cache_store()
+        cleared: list[str] = []
+        for target in targets:
+            config = self._get_server_config_for_cache(target)
+            if store is not None and config is not None:
+                cache_key = store.lookup_key(
+                    config,
+                    settings=settings,
+                    oauth_active=self._live_oauth_active(target),
+                )
+                if cache_key is not None:
+                    try:
+                        store.delete(cache_key)
+                    except OSError as exc:
+                        raise RuntimeError(
+                            f"Failed to clear persisted tool cache for '{target}': {exc}"
+                        ) from exc
+            async with self._tool_map_lock:
+                state = self._server_cache_states.get(target)
+                if state is not None:
+                    state.last_event = "cleared"
+            cleared.append(target)
+        return cleared
 
     async def list_tools_with_prepared_tags(
         self,
@@ -3303,6 +3533,8 @@ class MCPAggregator(ContextDependent):
                         preserve_fetched_at_if_unchanged=(cache_mode == "use"),
                         event=event or f"refresh({cache_mode})",
                     )
+
+                self._persist_server_tools_snapshot(server_name, fetched)
 
                 logger.info(
                     f"Successfully refreshed tools for server '{server_name}'",

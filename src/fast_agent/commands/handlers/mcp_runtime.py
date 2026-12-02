@@ -526,17 +526,19 @@ def _default_connect_timeout_seconds(
 
 def _connect_server_config(
     *,
+    ctx: "CommandContext",
     parsed: ParsedMcpConnectRequest,
 ) -> tuple[str, MCPServerSettings | None]:
-    overrides = (
-        {"protocol_mode": parsed.options.protocol_mode}
-        if parsed.options.protocol_mode is not None
-        else None
-    )
+    overrides: dict[str, object] = {}
+    settings = ctx.resolve_settings()
+    if settings.mcp is not None:
+        overrides["definition_cache"] = settings.mcp.defaults.definition_cache
+    if parsed.options.protocol_mode is not None:
+        overrides["protocol_mode"] = parsed.options.protocol_mode
     built_config = build_server_config_from_target(
         parsed.target,
         auth_token=parsed.options.auth_token,
-        overrides=overrides,
+        overrides=overrides or None,
     )
     return built_config.server_name, built_config.settings
 
@@ -557,7 +559,7 @@ def _build_connect_plan(
     if configured_server is None:
         if parsed.configured_name_parse_error is not None:
             raise ValueError(parsed.configured_name_parse_error)
-        server_name, config = _connect_server_config(parsed=parsed)
+        server_name, config = _connect_server_config(ctx=ctx, parsed=parsed)
         mode = parsed.target.mode
     else:
         server_name, configured_config = configured_server

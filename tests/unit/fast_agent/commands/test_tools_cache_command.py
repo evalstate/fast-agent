@@ -173,6 +173,19 @@ class _StubAggregator:
             )
         return results
 
+    async def clear_tool_cache(
+        self,
+        server_name: str | None = None,
+    ) -> list[str]:
+        targets = [server_name] if server_name else list(self._states.keys())
+        cleared: list[str] = []
+        for name in targets:
+            if name not in self._states:
+                raise ValueError(f"MCP server '{name}' is not attached.")
+            self._states[name].last_event = "cleared"
+            cleared.append(name)
+        return cleared
+
 
 class _StubAgent:
     name = "main"
@@ -277,3 +290,28 @@ async def test_execute_harness_command_tools_cache_status() -> None:
     rendered = await execute_harness_command(cast("Any", agent), "/tools cache status")
     assert "github" in rendered
     assert "sha256:abcd1234…" in rendered
+
+    cleared_rendered = await execute_harness_command(
+        cast("Any", agent), "/tools cache clear github"
+    )
+    assert "Cleared persisted tool cache for: github." in cleared_rendered
+    assert state.last_event == "cleared"
+
+
+def test_parse_tools_cache_clear() -> None:
+    assert parse_tools_query("cache clear") == ToolsCacheQuery(subaction="clear")
+    assert parse_tools_query("cache clear github") == ToolsCacheQuery(
+        subaction="clear",
+        server_name="github",
+    )
+
+
+def test_render_tool_cache_status_shows_hydrated_last_event() -> None:
+    state = ServerToolCacheState(
+        server_name="demo",
+        mode="optimistic",
+        list_tag="sha256:abcdef123456",
+        last_event="hydrated",
+    )
+    rendered = render_tool_cache_status([state]).plain
+    assert "last: hydrated" in rendered

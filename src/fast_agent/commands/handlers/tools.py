@@ -60,11 +60,12 @@ CACHE_ACTION = "cache"
 TOOLS_SELECT_USAGE = "/tools select [<function>...]"
 TOOLS_ADD_USAGE = TOOLS_SELECT_USAGE
 TOOLS_CACHE_USAGE = (
-    "/tools cache [status|refresh [<server>]|mode <optimistic|ttl|bypass> [<server>]]"
+    "/tools cache [status|refresh [<server>]|clear [<server>]|"
+    "mode <optimistic|ttl|bypass> [<server>]]"
 )
 TOOLS_USAGE = (
     f"/tools [list [{SHOW_ALL_FLAG}]|view <tool-name>|select [<function>...]|"
-    "cache [status|refresh|mode]|ptc]"
+    "cache [status|refresh|clear|mode]|ptc]"
 )
 END_OF_ACTIONS = "--"
 _GROUP_NAMES_WIDTH = 60
@@ -93,9 +94,9 @@ class ToolsSelectQuery:
 
 @dataclass(frozen=True, slots=True)
 class ToolsCacheQuery:
-    """Inspect, refresh, or configure MCP tool list caches."""
+    """Inspect, refresh, clear, or configure MCP tool list caches."""
 
-    subaction: Literal["status", "refresh", "mode"] = "status"
+    subaction: Literal["status", "refresh", "clear", "mode"] = "status"
     mode: ServerToolCacheMode | None = None
     server_name: str | None = None
 
@@ -117,6 +118,11 @@ class _ToolCacheAggregator(Protocol):
         self,
         server_name: str | None = None,
     ) -> list[ToolCacheRefreshResult]: ...
+
+    async def clear_tool_cache(
+        self,
+        server_name: str | None = None,
+    ) -> list[str]: ...
 
 
 @runtime_checkable
@@ -183,6 +189,13 @@ def parse_tools_query(argument: str | None) -> ToolsCommand:
                 raise ValueError("Usage: /tools cache refresh [<server>]")
             return ToolsCacheQuery(
                 subaction="refresh",
+                server_name=rest[1] if len(rest) == 2 else None,
+            )
+        if subaction == "clear":
+            if len(rest) > 2 or (len(rest) == 2 and rest[1].startswith("-")):
+                raise ValueError("Usage: /tools cache clear [<server>]")
+            return ToolsCacheQuery(
+                subaction="clear",
                 server_name=rest[1] if len(rest) == 2 else None,
             )
         if subaction == "mode":
@@ -661,6 +674,9 @@ def render_tool_cache_status(
         content.append(scope_label, style="default")
         content.append("  age: ", style="dim")
         content.append(age_label, style="default")
+        if state.last_event:
+            content.append("  last: ", style="dim")
+            content.append(state.last_event, style="default")
 
         content.append("\n  counters: ", style="dim")
         content.append(
@@ -744,6 +760,32 @@ async def _handle_tools_cache(
             right_info="tools",
             agent_name=agent_name,
         )
+        return outcome
+
+    if query.subaction == "clear":
+        try:
+            cleared = await aggregator.clear_tool_cache(query.server_name)
+        except (ValueError, OSError, RuntimeError) as exc:
+            outcome.add_message(
+                str(exc),
+                channel="warning",
+                right_info="tools",
+                agent_name=agent_name,
+            )
+            return outcome
+        if not cleared:
+            outcome.add_message(
+                "No attached MCP servers to clear.",
+                channel="info",
+                right_info="tools",
+                agent_name=agent_name,
+            )
+        else:
+            outcome.add_message(
+                f"Cleared persisted tool cache for: {', '.join(cleared)}.",
+                right_info="tools",
+                agent_name=agent_name,
+            )
         return outcome
 
     # query.subaction == "mode"

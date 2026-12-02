@@ -23,6 +23,7 @@ class HomePaths:
     skills: Path
     sessions: Path
     permissions_file: Path
+    mcp_tools_cache: Path
 
 
 def _resolve_relative_path(path: Path, base: Path) -> Path:
@@ -128,6 +129,7 @@ def resolve_home_paths(
         skills=root / "skills",
         sessions=root / "sessions",
         permissions_file=root / "auths.md",
+        mcp_tools_cache=root / "cache" / "mcp-tools",
     )
 
 

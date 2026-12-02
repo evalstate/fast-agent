@@ -137,6 +137,7 @@ class MCPDefaultsSettings(BaseModel):
     protocol_mode: Literal["auto", "modern", "legacy"] = "auto"
     reconnect_on_disconnect: bool = True
     include_instructions: bool = True
+    definition_cache: bool = True
 
     model_config = ConfigDict(extra="forbid")
 
@@ -313,6 +314,9 @@ class MCPServerSettings(BaseModel):
 
     include_instructions: bool = True
     """Whether to include this server's instructions in the system prompt (default: True)."""
+
+    definition_cache: bool = True
+    """Whether to cache tagged MCP tool definitions in memory and on disk (default: True)."""
 
     reconnect_on_disconnect: bool = True
     """Whether to automatically reconnect when the server session is terminated (e.g., 404).
@@ -542,6 +546,7 @@ class MCPSettings(BaseModel):
                 "protocol_mode",
                 "reconnect_on_disconnect",
                 "include_instructions",
+                "definition_cache",
             ):
                 if field not in raw_entry:
                     payload.pop(field, None)

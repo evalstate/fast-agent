@@ -249,5 +249,5 @@ def test_commands_json_index_preserves_structured_actions_for_migrated_commands(
     ]
     assert (
         model_by_name["tools"]["usage"]
-        == "/tools [list [--all]|view <tool-name>|cache [status|refresh|mode]|ptc]"
+        == "/tools [list [--all]|view <tool-name>|cache [status|refresh|clear|mode]|ptc]"
     )

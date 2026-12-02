@@ -579,7 +579,7 @@ def _model_facing_command_detail(detail: CommandDetailEntry) -> CommandDetailEnt
         # `/tools select` edits the user's input draft.
         return {
             **detail,
-            "usage": "/tools [list [--all]|view <tool-name>|cache [status|refresh|mode]|ptc]",
+            "usage": "/tools [list [--all]|view <tool-name>|cache [status|refresh|clear|mode]|ptc]",
             "actions": [action for action in detail["actions"] if action["name"] != "select"],
             "examples": [
                 example

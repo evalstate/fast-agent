@@ -1237,6 +1237,8 @@ def _optional_mcp_connect_fields(entry: MCPConnectTarget) -> dict[str, Any]:
         fields["auth"] = dict(entry.auth)
     if entry.protocol_mode is not None:
         fields["protocol_mode"] = entry.protocol_mode
+    if entry.definition_cache is not None:
+        fields["definition_cache"] = entry.definition_cache
     if entry.events is not None:
         fields["events"] = [dict(event) for event in entry.events]
     return fields

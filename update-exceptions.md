@@ -140,6 +140,20 @@ When upgrading any dependency listed below:
     `tests/unit/fast_agent/mcp/test_events_subscriptions.py`,
     `tests/integration/mcp_2026/test_modern_events.py`.
 
+- **Hydrated tool listing seeding (`src/fast_agent/mcp/client_connection.py`)**
+  - `MCPClientConnection.seed_tool_listing()` calls the private
+    `ClientSession._absorb_tool_listing(ListToolsResult(tools=...), complete=...)`
+    helper when hydrating tagged tool definitions from disk without issuing a wire
+    `tools/list` RPC.
+  - Why: `ClientSession.call_tool()` validates structured outputs against
+    `_tool_output_schemas` and mirrors `x-mcp-header` parameters via
+    `_x_mcp_header_maps`; without seeding those maps, the first hydrated
+    `tools/call` would trigger a hidden `tools/list` or miss `Mcp-Param-*` headers.
+  - Check on upgrade: verify `ClientSession._absorb_tool_listing` signature and
+    behavior, or migrate to a public session seeding API if `mcp` adds one.
+  - Tests: `tests/unit/fast_agent/mcp/test_definition_cache_store.py`,
+    `tests/unit/fast_agent/mcp/test_definition_tags_cache.py`.
+
 ---
 
 ## `agent-client-protocol` (`acp`)

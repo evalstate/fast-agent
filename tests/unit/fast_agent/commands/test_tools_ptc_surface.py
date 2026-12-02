@@ -159,5 +159,5 @@ async def test_tools_rejects_invalid_arguments(arguments: str) -> None:
 
     assert (
         "Usage: /tools [list [--all]|view <tool-name>|select [<function>...]|"
-        "cache [status|refresh|mode]|ptc]" in rendered
+        "cache [status|refresh|clear|mode]|ptc]" in rendered
     )
