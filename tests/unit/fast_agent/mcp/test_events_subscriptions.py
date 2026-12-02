@@ -1363,6 +1363,58 @@ async def test_rejected_stream_fails_subscribe_and_terminated_stream_ends() -> N
 
 
 @pytest.mark.asyncio
+async def test_open_stream_forbidden_mcperror_terminates_immediately() -> None:
+    poller = _Poller(
+        [],
+        delivery=["push"],
+        streams=[
+            _stream(
+                EventStreamActive(cursor="c0"),
+                ends=MCPError(EVENTS_FORBIDDEN, "Forbidden"),
+            )
+        ],
+    )
+    sleeps = _Sleeps()
+    manager = _manager(poller, sleeps)
+
+    subscription = await manager.subscribe("demo", EVENT, ARGS)
+    await _until(lambda: subscription.status == "terminated")
+
+    assert subscription.last_error == "Forbidden"
+    assert [item.kind for item in manager.take()] == ["terminated"]
+    assert poller.stream_cursors == [None]
+    assert sleeps.delays == []
+
+
+@pytest.mark.asyncio
+async def test_open_stream_not_found_mcperror_rediscovers_before_terminating() -> None:
+    poller = _Poller(
+        [],
+        delivery=["push"],
+        streams=[
+            _stream(
+                EventStreamActive(cursor="c0"),
+                ends=MCPError(EVENTS_NOT_FOUND, "NotFound"),
+            ),
+            _stream(
+                EventStreamActive(cursor="c9"),
+                ends=MCPError(EVENTS_NOT_FOUND, "NotFound"),
+            ),
+        ],
+    )
+    sleeps = _Sleeps()
+    manager = _manager(poller, sleeps)
+
+    subscription = await manager.subscribe("demo", EVENT, ARGS)
+    await _until(lambda: subscription.status == "terminated")
+
+    assert poller.list_calls == 2
+    assert poller.stream_cursors == [None, None]
+    assert sleeps.delays == [1.0]
+    assert [item.kind for item in manager.take()] == ["gap", "terminated"]
+
+
+@pytest.mark.asyncio
 async def test_once_push_subscription_completes_and_holds_consumed_cursor_until_take() -> None:
     poller = _Poller(
         [],

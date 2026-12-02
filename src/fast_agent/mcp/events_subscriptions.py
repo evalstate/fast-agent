@@ -1016,6 +1016,8 @@ class EventSubscriptionManager:
                         "some events may have been lost. Read current state with tools if it matters."
                     ),
                 )
+        except MCPError:
+            raise
         except Exception as exc:
             subscription.last_error = str(exc) or type(exc).__name__
         finally:
