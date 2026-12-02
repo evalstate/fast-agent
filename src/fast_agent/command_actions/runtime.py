@@ -7,8 +7,20 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from fast_agent.config import MCPServerSettings
     from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
+
+
+@dataclass(frozen=True, slots=True)
+class PluginToolsState:
+    """Effective tool-exposure state for an enabled plugin."""
+
+    plugin_name: str
+    enabled: bool
+    tool_names: tuple[str, ...]
+    config_path: "Path | None" = None
 
 
 AttachMcpServerCallback = Callable[
@@ -17,6 +29,8 @@ AttachMcpServerCallback = Callable[
 ]
 DetachMcpServerCallback = Callable[[str, str], Awaitable["MCPDetachResult"]]
 ListMcpServersCallback = Callable[[str], Awaitable[list[str]]]
+GetPluginToolsStateCallback = Callable[[str], Awaitable[PluginToolsState]]
+SetPluginToolsEnabledCallback = Callable[[str, bool], Awaitable[PluginToolsState]]
 
 
 class PluginRuntime(Protocol):
@@ -54,6 +68,21 @@ class PluginRuntime(Protocol):
     ) -> tuple[str, ...]:
         """List configured MCP servers that are not currently attached."""
 
+    async def get_plugin_tools_state(
+        self,
+        *,
+        plugin_name: str,
+    ) -> PluginToolsState:
+        """Inspect whether a plugin's tools are currently exposed to agents."""
+
+    async def set_plugin_tools_enabled(
+        self,
+        *,
+        plugin_name: str,
+        enabled: bool,
+    ) -> PluginToolsState:
+        """Persist and immediately apply a plugin's tool-exposure state on live agents."""
+
 
 @dataclass(frozen=True, slots=True)
 class PluginRuntimeFacade:
@@ -64,6 +93,8 @@ class PluginRuntimeFacade:
     detach_mcp_server_callback: DetachMcpServerCallback | None = None
     list_attached_mcp_servers_callback: ListMcpServersCallback | None = None
     list_configured_detached_mcp_servers_callback: ListMcpServersCallback | None = None
+    get_plugin_tools_state_callback: GetPluginToolsStateCallback | None = None
+    set_plugin_tools_enabled_callback: SetPluginToolsEnabledCallback | None = None
 
     def _target_agent_name(self, agent_name: str | None) -> str:
         return agent_name or self.current_agent_name
@@ -119,3 +150,22 @@ class PluginRuntimeFacade:
             self._target_agent_name(agent_name)
         )
         return tuple(servers)
+
+    async def get_plugin_tools_state(
+        self,
+        *,
+        plugin_name: str,
+    ) -> PluginToolsState:
+        if self.get_plugin_tools_state_callback is None:
+            raise RuntimeError("Plugin tool state inspection is not available.")
+        return await self.get_plugin_tools_state_callback(plugin_name)
+
+    async def set_plugin_tools_enabled(
+        self,
+        *,
+        plugin_name: str,
+        enabled: bool,
+    ) -> PluginToolsState:
+        if self.set_plugin_tools_enabled_callback is None:
+            raise RuntimeError("Plugin tool toggling is not available.")
+        return await self.set_plugin_tools_enabled_callback(plugin_name, enabled)

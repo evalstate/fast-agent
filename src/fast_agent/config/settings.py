@@ -73,6 +73,7 @@ class PluginsSettings(BaseModel):
     marketplace_url: str | None = None
     marketplace_urls: list[str] | None = None
     config: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    tools_enabled: dict[str, bool] = Field(default_factory=dict)
 
     model_config = ConfigDict(extra="ignore")
 

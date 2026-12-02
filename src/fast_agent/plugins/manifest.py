@@ -54,6 +54,7 @@ class _PluginManifestModel(BaseModel):
     commands: dict[str, Any] = Field(default_factory=dict)
     hooks: _PluginHooksModel = Field(default_factory=_PluginHooksModel)
     tools: dict[str, _PluginToolModel] = Field(default_factory=dict)
+    tools_enabled: bool = True
 
     model_config = ConfigDict(extra="ignore")
 
@@ -155,6 +156,7 @@ def load_plugin_manifest(plugin_dir: Path) -> PluginManifest:
         path=manifest_path,
         tool_call_review=tool_call_review,
         tools=tools,
+        tools_enabled=model.tools_enabled,
     )
 
 

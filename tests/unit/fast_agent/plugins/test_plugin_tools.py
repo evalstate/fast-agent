@@ -1130,3 +1130,176 @@ async def test_acp_slash_handler_uses_agent_app_for_plugin_commands_and_tools(
         assert "greet_tool" not in agent._execution_tools
     finally:
         update_global_settings(old_settings)
+
+
+@pytest.mark.asyncio
+async def test_manifest_tools_enabled_false_and_runtime_toggle_persists(tmp_path: Path) -> None:
+    from fast_agent.acp.slash_commands import SlashCommandHandler
+    from fast_agent.config import get_settings, update_global_settings
+    from fast_agent.core.agent_app import AgentApp
+    from fast_agent.core.fastagent import AgentInstance
+
+    home_root = tmp_path / ".fast-agent"
+    plugin_dir = _write_sample_plugin(home_root / "plugins" / "opt-in")
+    (plugin_dir / "cmd.py").write_text(
+        """from fast_agent.command_actions.models import PluginCommandActionResult
+
+async def toggle_cmd(ctx):
+    arg = (ctx.arguments or "").strip().lower()
+    if arg == "on":
+        state = await ctx.runtime.set_plugin_tools_enabled(plugin_name="opt-in", enabled=True)
+    elif arg == "off":
+        state = await ctx.runtime.set_plugin_tools_enabled(plugin_name="opt-in", enabled=False)
+    else:
+        state = await ctx.runtime.get_plugin_tools_state(plugin_name="opt-in")
+    return PluginCommandActionResult(
+        message=f"enabled={state.enabled} tools={','.join(state.tool_names)} path={state.config_path}"
+    )
+""",
+        encoding="utf-8",
+    )
+    (plugin_dir / "plugin.yaml").write_text(
+        """schema_version: 3
+name: opt-in
+version: 0.1.0
+tools_enabled: false
+commands:
+  optin:
+    description: Toggle opt-in tools
+    handler: ./cmd.py:toggle_cmd
+tools:
+  greet_tool:
+    handler: ./tools_mod.py:greet_tool
+""",
+        encoding="utf-8",
+    )
+    config_path = tmp_path / "fastagent.config.yaml"
+    config_path.write_text(
+        f"default_model: passthrough\nhome: '{home_root.as_posix()}'\nplugins:\n  enabled:\n    - opt-in\n",
+        encoding="utf-8",
+    )
+
+    old_settings = get_settings()
+    settings = get_settings(config_path=str(config_path))
+    try:
+        assert settings.commands is not None and "optin" in settings.commands
+        assert settings._plugin_tools == ()
+
+        agent = McpAgent(
+            config=AgentConfig(name="acp-agent", instruction="test"),
+            context=Context(config=settings),
+        )
+        assert "greet_tool" not in agent._execution_tools
+
+        agents: dict[str, Any] = {"acp-agent": agent}
+        app = AgentApp(agents)
+        app.set_plugin_commands(settings.commands, base_path=config_path.parent)
+        instance = AgentInstance(app=app, agents=agents, registry_version=0)
+        handler = SlashCommandHandler("acp-session", instance, "acp-agent")
+
+        status_out = await handler.execute_command("optin", "")
+        assert "enabled=False" in status_out
+        assert "greet_tool" not in agent._execution_tools
+
+        on_out = await handler.execute_command("optin", "on")
+        assert "enabled=True" in on_out
+        assert "greet" in on_out and "tool" in on_out
+        assert "greet_tool" in agent._execution_tools
+
+        # Reloading settings from disk keeps tools enabled.
+        reloaded = get_settings(config_path=str(config_path))
+        assert reloaded.plugins.tools_enabled.get("opt-in") is True
+        assert [spec.name for spec in reloaded._plugin_tools] == ["greet_tool"]
+
+        off_out = await handler.execute_command("optin", "off")
+        assert "enabled=False" in off_out
+        assert "greet_tool" not in agent._execution_tools
+
+        reloaded_off = get_settings(config_path=str(config_path))
+        assert reloaded_off.plugins.tools_enabled.get("opt-in") is False
+        assert reloaded_off._plugin_tools == ()
+    finally:
+        update_global_settings(old_settings)
+
+
+def test_disabled_plugin_tools_do_not_block_other_plugin_tool_name(tmp_path: Path) -> None:
+    from fast_agent.config import get_settings
+
+    home_root = tmp_path / ".fast-agent"
+    off_dir = _write_sample_plugin(home_root / "plugins" / "off-plugin")
+    (off_dir / "plugin.yaml").write_text(
+        """schema_version: 3
+name: off-plugin
+version: 0.1.0
+tools_enabled: false
+tools:
+  greet_tool:
+    handler: ./tools_mod.py:greet_tool
+""",
+        encoding="utf-8",
+    )
+    on_dir = _write_sample_plugin(home_root / "plugins" / "on-plugin")
+    (on_dir / "plugin.yaml").write_text(
+        """schema_version: 3
+name: on-plugin
+version: 0.1.0
+tools:
+  greet_tool:
+    handler: ./tools_mod.py:greet_tool
+""",
+        encoding="utf-8",
+    )
+    config_path = tmp_path / "fastagent.config.yaml"
+    config_path.write_text(
+        f"default_model: passthrough\nhome: '{home_root.as_posix()}'\nplugins:\n  enabled:\n    - off-plugin\n    - on-plugin\n",
+        encoding="utf-8",
+    )
+    settings = get_settings(config_path=str(config_path))
+    assert [(spec.plugin_name, spec.name) for spec in settings._plugin_tools] == [
+        ("on-plugin", "greet_tool")
+    ]
+
+
+def test_project_plugin_tools_enabled_false_shadows_global_copy(tmp_path: Path) -> None:
+    from fast_agent.config import get_settings
+
+    global_home = tmp_path / "global-home"
+    project_home = tmp_path / "project" / ".fast-agent"
+
+    global_plugin = _write_sample_plugin(global_home / "plugins" / "shared-plugin")
+    (global_plugin / "plugin.yaml").write_text(
+        """schema_version: 3
+name: shared-plugin
+version: 0.1.0
+tools_enabled: true
+tools:
+  greet_tool:
+    handler: ./tools_mod.py:greet_tool
+""",
+        encoding="utf-8",
+    )
+    (global_home / "fastagent.config.yaml").write_text(
+        "plugins:\n  enabled:\n    - shared-plugin\n",
+        encoding="utf-8",
+    )
+
+    project_plugin = _write_sample_plugin(project_home / "plugins" / "shared-plugin")
+    (project_plugin / "plugin.yaml").write_text(
+        """schema_version: 3
+name: shared-plugin
+version: 0.2.0
+tools_enabled: false
+tools:
+  greet_tool:
+    handler: ./tools_mod.py:greet_tool
+""",
+        encoding="utf-8",
+    )
+    project_config = tmp_path / "project" / "fastagent.config.yaml"
+    project_config.write_text(
+        f"default_model: passthrough\nhome: '{project_home.as_posix()}'\nplugins:\n  enabled:\n    - shared-plugin\n",
+        encoding="utf-8",
+    )
+
+    settings = get_settings(config_path=str(project_config), home=str(global_home))
+    assert settings._plugin_tools == ()

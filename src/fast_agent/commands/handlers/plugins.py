@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from rich.text import Text
 
+from fast_agent.command_actions.runtime import PluginToolsState
 from fast_agent.commands.command_catalog import (
     command_usage_lines,
     format_unknown_command_action,
@@ -55,8 +56,10 @@ from fast_agent.plugins.configuration import (
     enable_plugin_in_config,
     enabled_plugins_by_scope,
     get_marketplace_url,
+    has_plugin_tools_enabled_override_in_config,
     installed_plugin_roots,
     resolve_registries,
+    set_plugin_tools_enabled_in_config,
 )
 from fast_agent.plugins.manifest import load_plugin_manifest
 from fast_agent.plugins.operations import (
@@ -678,6 +681,7 @@ def _refresh_provider_plugins(
         ctx.settings.plugins.config = {
             name: dict(values) for name, values in settings.plugins.config.items()
         }
+        ctx.settings.plugins.tools_enabled = dict(settings.plugins.tools_enabled)
     provider = ctx.agent_provider
     if isinstance(provider, _PluginCommandProvider):
         provider.set_plugin_commands(settings.commands, base_path=config_path.parent)
@@ -693,6 +697,96 @@ def _refresh_provider_plugins(
                 config=settings.plugins.config,
                 force_reload=force_reload,
             )
+
+
+def _resolve_enabled_plugin_manifest(
+    ctx: CommandContext,
+    plugin_name: str,
+) -> tuple[bool, bool, bool]:
+    """Return ``(is_enabled, enabled_in_project, manifest_tools_enabled)`` for a plugin."""
+    settings = ctx.resolve_settings()
+    home_enabled, project_enabled = enabled_plugins_by_scope(settings)
+    in_project = plugin_name in project_enabled
+    in_home = plugin_name in home_enabled
+    if not (in_project or in_home):
+        return False, False, True
+
+    home_paths = resolve_home_paths(settings)
+    roots = dict(installed_plugin_roots(settings, project_plugins=home_paths.plugins))
+    search_roots: list[Path] = []
+    if in_project and "project" in roots:
+        search_roots.append(roots["project"])
+    if in_home and "global" in roots:
+        search_roots.append(roots["global"])
+    for root in search_roots:
+        for entry in list_local_plugins(destination_root=root):
+            if entry.manifest is not None and entry.manifest.name == plugin_name:
+                return True, in_project, entry.manifest.tools_enabled
+    return True, in_project, True
+
+
+async def get_plugin_tools_state(
+    ctx: CommandContext,
+    *,
+    plugin_name: str,
+) -> PluginToolsState:
+    """Inspect whether an enabled plugin's tools are currently exposed to agents."""
+    is_enabled, _in_project, manifest_default = _resolve_enabled_plugin_manifest(ctx, plugin_name)
+    if not is_enabled:
+        raise ValueError(f"Plugin '{plugin_name}' is not enabled.")
+    settings = ctx.resolve_settings()
+    effective_enabled = settings.plugins.tools_enabled.get(plugin_name, manifest_default)
+    tool_names = tuple(
+        spec.name for spec in settings._plugin_tools if spec.plugin_name == plugin_name
+    )
+    return PluginToolsState(
+        plugin_name=plugin_name,
+        enabled=effective_enabled,
+        tool_names=tool_names,
+        config_path=None,
+    )
+
+
+async def set_plugin_tools_enabled(
+    ctx: CommandContext,
+    *,
+    plugin_name: str,
+    enabled: bool,
+) -> PluginToolsState:
+    """Persist and immediately apply a plugin's tool-exposure state on live agents."""
+    is_enabled, in_project, _manifest_default = _resolve_enabled_plugin_manifest(ctx, plugin_name)
+    if not is_enabled:
+        raise ValueError(f"Plugin '{plugin_name}' is not enabled.")
+
+    targets = _plugin_install_targets(ctx)
+    project_config = targets["project"].config_path
+    global_target = targets.get("global")
+    if (
+        in_project
+        or global_target is None
+        or has_plugin_tools_enabled_override_in_config(project_config, plugin_name)
+    ):
+        target_config = project_config
+    else:
+        target_config = global_target.config_path
+
+    set_plugin_tools_enabled_in_config(target_config, plugin_name, enabled)
+    _refresh_provider_plugins(ctx, project_config, force_reload=False)
+
+    refreshed_settings = ctx.resolve_settings()
+    effective_enabled = refreshed_settings.plugins.tools_enabled.get(
+        plugin_name,
+        _manifest_default,
+    )
+    tool_names = tuple(
+        spec.name for spec in refreshed_settings._plugin_tools if spec.plugin_name == plugin_name
+    )
+    return PluginToolsState(
+        plugin_name=plugin_name,
+        enabled=effective_enabled,
+        tool_names=tool_names,
+        config_path=target_config,
+    )
 
 
 async def handle_list_plugins(ctx: CommandContext, *, agent_name: str) -> CommandOutcome:
