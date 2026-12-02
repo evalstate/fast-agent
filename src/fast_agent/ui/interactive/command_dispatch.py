@@ -1644,7 +1644,13 @@ def _plugin_runtime_facade(
     prompt_provider: "AgentApp",
     *,
     current_agent_name: str,
+    context: CommandContext,
 ) -> PluginRuntimeFacade:
+    from fast_agent.commands.handlers.plugins import (
+        get_plugin_tools_state,
+        set_plugin_tools_enabled,
+    )
+
     return PluginRuntimeFacade(
         current_agent_name=current_agent_name,
         attach_mcp_server_callback=prompt_provider.attach_mcp_server,
@@ -1652,6 +1658,15 @@ def _plugin_runtime_facade(
         list_attached_mcp_servers_callback=prompt_provider.list_attached_mcp_servers,
         list_configured_detached_mcp_servers_callback=(
             prompt_provider.list_configured_detached_mcp_servers
+        ),
+        get_plugin_tools_state_callback=lambda plugin_name: get_plugin_tools_state(
+            context,
+            plugin_name=plugin_name,
+        ),
+        set_plugin_tools_enabled_callback=lambda plugin_name, enabled: set_plugin_tools_enabled(
+            context,
+            plugin_name=plugin_name,
+            enabled=enabled,
         ),
     )
 
@@ -1676,6 +1691,7 @@ def _plugin_command_context(
         runtime=_plugin_runtime_facade(
             prompt_provider,
             current_agent_name=current_agent.name,
+            context=context,
         ),
         is_tui=True,
         user_turn_usage=with_hc_child_user_turn_usage(

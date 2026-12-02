@@ -73,6 +73,7 @@ class PluginManifest:
     path: Path
     tool_call_review: PluginToolCallReviewSpec | None = None
     tools: dict[str, PluginToolSpec] = field(default_factory=dict)
+    tools_enabled: bool = True
 
 
 @dataclass(frozen=True)

@@ -57,6 +57,7 @@ from fast_agent.commands.command_catalog import command_action_names
 from fast_agent.commands.context import CommandContext, StaticAgentProvider
 from fast_agent.commands.handlers import display as display_handlers
 from fast_agent.commands.handlers import model as model_handlers
+from fast_agent.commands.handlers import plugins as plugins_handlers
 from fast_agent.commands.protocols import ACPCommandAllowlistProvider
 from fast_agent.commands.renderers.command_markdown import render_command_outcome_markdown
 from fast_agent.commands.renderers.history_markdown import render_history_overview_markdown
@@ -877,6 +878,19 @@ class SlashCommandHandler:
                         ),
                         list_configured_detached_mcp_servers_callback=(
                             self._list_configured_detached_mcp_servers_callback
+                        ),
+                        get_plugin_tools_state_callback=lambda plugin_name: (
+                            plugins_handlers.get_plugin_tools_state(
+                                command_context,
+                                plugin_name=plugin_name,
+                            )
+                        ),
+                        set_plugin_tools_enabled_callback=(
+                            lambda plugin_name, enabled: plugins_handlers.set_plugin_tools_enabled(
+                                command_context,
+                                plugin_name=plugin_name,
+                                enabled=enabled,
+                            )
                         ),
                     ),
                     is_acp=True,
