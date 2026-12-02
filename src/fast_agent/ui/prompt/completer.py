@@ -46,6 +46,7 @@ from fast_agent.commands.model_capabilities import (
 )
 from fast_agent.commands.renderers.tools_markdown import PTC_QUERY
 from fast_agent.config import get_settings
+from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.reasoning_effort import available_reasoning_values
 from fast_agent.llm.text_verbosity import available_text_verbosity_values
 from fast_agent.mcp.connect_targets import (
@@ -78,6 +79,7 @@ from fast_agent.utils.text import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterator
 
+    from fast_agent.command_actions.models import PluginCommandCompletionFunction
     from fast_agent.core.agent_app import AgentApp
     from fast_agent.interfaces import FastAgentLLMProtocol, LlmCapableProtocol
     from fast_agent.mcp.events_extension import EventDescriptor
@@ -87,6 +89,7 @@ if TYPE_CHECKING:
     from fast_agent.types import PromptMessageExtended
 
 
+logger = get_logger(__name__)
 CompletionResultT = TypeVar("CompletionResultT")
 McpConnectCompletionContext = Literal["target", "flag", "flag_value", "new_token"]
 JSON_FILE_SUFFIXES = frozenset({".json"})
@@ -303,6 +306,9 @@ class AgentCompleter(Completer):
         self._mention_cache: dict[tuple[Any, ...], AgentCompleter._CacheEntry] = {}
         self._mention_cache_ttl_seconds = 3.0
         self._completion_wait_timeout_seconds = 1.5
+        self._plugin_completer_cache: dict[
+            tuple[str, Path | None], PluginCommandCompletionFunction
+        ] = {}
         self._event_descriptor_fetches: set[tuple[str | None, str]] = set()
         try:
             self._owner_loop = asyncio.get_running_loop()
@@ -357,6 +363,19 @@ class AgentCompleter(Completer):
 
         return None
 
+    def _get_plugin_command_completer(
+        self,
+        completer_spec: str,
+        base_path: Path | None,
+    ) -> PluginCommandCompletionFunction:
+        cache_key = (completer_spec, base_path)
+        cached = self._plugin_completer_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        loaded = load_plugin_command_completion_function(completer_spec, base_path=base_path)
+        self._plugin_completer_cache[cache_key] = loaded
+        return loaded
+
     def _plugin_command_argument_completions(self, text: str) -> list[Completion] | None:
         if not text.startswith("/") or " " not in text or self.current_agent is None:
             return None
@@ -385,7 +404,7 @@ class AgentCompleter(Completer):
 
         try:
             plugin_agent = cast("PluginCommandAgentProtocol", agent)
-            completer = load_plugin_command_completion_function(spec.completer, base_path=base_path)
+            completer = self._get_plugin_command_completer(spec.completer, base_path)
             values = self._run_plugin_command_completion(
                 lambda: cast(
                     "Coroutine[Any, Any, list[PluginCommandCompletion | str]]",
@@ -403,6 +422,7 @@ class AgentCompleter(Completer):
                 ),
             )
         except Exception:
+            logger.debug(f"Plugin command completion failed for /{command_token}", exc_info=True)
             return []
         if values is None:
             return []
@@ -1639,6 +1659,7 @@ class AgentCompleter(Completer):
             try:
                 return run_coroutine(create_awaitable())
             except Exception:
+                logger.debug("Plugin command completion coroutine failed", exc_info=True)
                 return None
 
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fast-agent-completer")
@@ -1649,6 +1670,7 @@ class AgentCompleter(Completer):
             future.cancel()
             return None
         except Exception:
+            logger.debug("Plugin command completion worker failed", exc_info=True)
             return None
         finally:
             executor.shutdown(wait=False, cancel_futures=True)

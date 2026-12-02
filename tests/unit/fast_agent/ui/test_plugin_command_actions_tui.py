@@ -158,6 +158,45 @@ def test_plugin_argument_completion_resolves_agent_relative_completer(tmp_path) 
     assert [completion.text for completion in completions] == ["alpha"]
 
 
+def test_plugin_argument_completion_caches_loaded_module_across_keystrokes(tmp_path) -> None:
+    counter_file = tmp_path / "loads.txt"
+    command_file = tmp_path / "commands.py"
+    command_file.write_text(
+        f"from pathlib import Path\n"
+        f"with Path({str(counter_file)!r}).open('a', encoding='utf-8') as fh:\n"
+        f"    fh.write('1\\n')\n"
+        f"async def complete(ctx):\n"
+        f"    return ['alpha', 'beta']\n",
+        encoding="utf-8",
+    )
+    completer = AgentCompleter(
+        agents=["dev"],
+        current_agent="dev",
+        agent_provider=cast(
+            "AgentApp",
+            _Provider(
+                AgentConfig(name="dev"),
+                plugin_commands={
+                    "review": PluginCommandActionSpec(
+                        name="review",
+                        description="Review",
+                        handler="./commands.py:review",
+                        completer="./commands.py:complete",
+                    )
+                },
+                plugin_command_base_path=tmp_path,
+            ),
+        ),
+    )
+
+    first = list(completer.get_completions(Document("/review ", 8), None))
+    second = list(completer.get_completions(Document("/review al", 10), None))
+
+    assert [c.text for c in first] == ["alpha", "beta"]
+    assert [c.text for c in second] == ["alpha"]
+    assert len(counter_file.read_text(encoding="utf-8").splitlines()) == 1
+
+
 @pytest.mark.asyncio
 async def test_plugin_argument_completion_runs_with_active_loop(tmp_path) -> None:
     command_file = tmp_path / "commands.py"
