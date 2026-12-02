@@ -181,7 +181,9 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
             else:
                 try:
                     local_path.write_text(
-                        await self._filesystem.read_text(edit_input.path), encoding="utf-8"
+                        await self._filesystem.read_text(edit_input.path),
+                        encoding="utf-8",
+                        newline="",
                     )
                 except Exception as exc:
                     return text_result(f"Error reading file: {exc}", is_error=True)
@@ -195,9 +197,11 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
             )
             if result["success"] is True:
                 try:
+                    with local_path.open("r", encoding="utf-8", newline="") as handle:
+                        updated_content = handle.read()
                     await self._filesystem.write_text(
                         edit_input.path,
-                        local_path.read_text(encoding="utf-8"),
+                        updated_content,
                     )
                 except Exception as exc:
                     return text_result(f"Error writing file: {exc}", is_error=True)
