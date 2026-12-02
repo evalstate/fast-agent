@@ -1272,6 +1272,9 @@ class McpTaskManager(WakeSource):
                 return entry
 
             step = min(remaining, _clamp_poll_interval_seconds(entry.poll_interval_ms))
+            if interrupt is not None and interrupt.is_set() and entry.status == "working":
+                self.start_background_watcher(entry.handle)
+                return entry
             entry.status_event.clear()
             try:
                 await asyncio.wait_for(entry.status_event.wait(), timeout=step)
