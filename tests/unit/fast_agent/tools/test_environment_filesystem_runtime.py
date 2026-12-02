@@ -854,3 +854,25 @@ async def test_local_environment_write_text_preserves_newlines(
     await env.write_text(str(target), content)
 
     assert target.read_bytes() == content.encode("utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+async def test_environment_filesystem_runtime_edit_file_preserves_newlines(newline: str) -> None:
+    env = FakeEnvironment()
+    env.files["/workspace/notes.txt"] = f"first{newline}second{newline}third{newline}"
+    runtime = EnvironmentFilesystemRuntime(
+        env, enable_read=True, enable_write=True, enable_edit_file=True
+    )
+
+    result = await runtime.call_tool(
+        "edit_file",
+        {
+            "path": "notes.txt",
+            "old_string": f"first{newline}second",
+            "new_string": f"updated{newline}second",
+        },
+    )
+
+    assert result.is_error is False
+    assert env.files["/workspace/notes.txt"] == f"updated{newline}second{newline}third{newline}"
