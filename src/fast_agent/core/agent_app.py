@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.llm.usage_tracking import TurnUsage, UsageAccumulator
     from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
-    from fast_agent.plugins.models import PluginPostUserTurnSpec, PluginToolSpec
+    from fast_agent.plugins.models import PluginPostUserTurnSpec
     from fast_agent.session.session_manager import ResumeSessionAgentsResult, SessionManager
     from fast_agent.types import PromptMessageExtended, RequestParams
     from fast_agent.ui.interactive_prompt import PromptLoopResult
@@ -251,19 +251,6 @@ class AgentApp:
 
         self._plugin_post_user_turn = load_plugin_post_user_turn_handlers(specs)
         self._plugin_config = config
-
-    def set_plugin_tools(
-        self,
-        specs: Sequence[PluginToolSpec],
-        *,
-        config: Mapping[str, Mapping[str, object]] | None = None,
-        force_reload: bool = False,
-    ) -> None:
-        specs_tuple = tuple(specs)
-        for agent in self._agents.values():
-            setter = getattr(agent, "set_plugin_tools", None)
-            if callable(setter):
-                setter(specs_tuple, config=config, force_reload=force_reload)
 
     @property
     def user_turn_usage(self) -> tuple[UserTurnUsage, ...]:

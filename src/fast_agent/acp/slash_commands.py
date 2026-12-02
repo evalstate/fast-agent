@@ -62,6 +62,7 @@ from fast_agent.commands.renderers.command_markdown import render_command_outcom
 from fast_agent.commands.renderers.history_markdown import render_history_overview_markdown
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.config import get_settings
+from fast_agent.core.agent_app import AgentApp
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.history.history_exporter import HistoryExporter
@@ -614,7 +615,9 @@ class SlashCommandHandler:
         return _ACPAgentCardManager(self)
 
     def _agent_provider(self) -> "AgentProvider":
-        return cast("AgentProvider", self.instance.app)
+        if isinstance(self.instance.app, (AgentApp, StaticAgentProvider)):
+            return self.instance.app
+        return StaticAgentProvider(dict(self.instance.agents))
 
     def _resolve_acp_session_metadata(
         self,
@@ -658,7 +661,7 @@ class SlashCommandHandler:
                 settings=settings,
             )
         return CommandContext(
-            agent_provider=StaticAgentProvider(dict(self.instance.agents)),
+            agent_provider=self._agent_provider(),
             current_agent_name=self.current_agent_name,
             io=ACPCommandIO(),
             settings=settings,

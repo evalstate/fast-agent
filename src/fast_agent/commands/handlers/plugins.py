@@ -686,20 +686,13 @@ def _refresh_provider_plugins(
             settings._plugin_post_user_turn,
             config=settings.plugins.config,
         )
-    if isinstance(provider, PluginToolsAware):
-        provider.set_plugin_tools(
-            settings._plugin_tools,
-            config=settings.plugins.config,
-            force_reload=force_reload,
-        )
-    else:
-        for agent in provider.registered_agents().values():
-            if isinstance(agent, PluginToolsAware):
-                agent.set_plugin_tools(
-                    settings._plugin_tools,
-                    config=settings.plugins.config,
-                    force_reload=force_reload,
-                )
+    for agent in provider.registered_agents().values():
+        if isinstance(agent, PluginToolsAware):
+            agent.set_plugin_tools(
+                settings._plugin_tools,
+                config=settings.plugins.config,
+                force_reload=force_reload,
+            )
 
 
 async def handle_list_plugins(ctx: CommandContext, *, agent_name: str) -> CommandOutcome:

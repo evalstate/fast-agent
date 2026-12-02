@@ -490,7 +490,7 @@ class CardToolProvider(Protocol):
 
 @runtime_checkable
 class PluginToolsAware(Protocol):
-    """Optional capability for providers or agents that accept live plugin tool updates."""
+    """Optional capability for agents that accept live plugin tool updates."""
 
     def set_plugin_tools(
         self,

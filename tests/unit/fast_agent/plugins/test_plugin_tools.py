@@ -1033,3 +1033,100 @@ async def test_failed_force_reload_clears_stale_displaced_function_entry(
     assert "slash_command" not in agent._ptc._displaced_functions
     assert "slash_command_tool" not in agent._execution_tools
     assert "slash_command" in agent._execution_tools
+
+
+@pytest.mark.asyncio
+async def test_acp_slash_handler_uses_agent_app_for_plugin_commands_and_tools(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    from fast_agent.acp.slash_commands import SlashCommandHandler
+    from fast_agent.config import get_settings, update_global_settings
+    from fast_agent.core.agent_app import AgentApp
+    from fast_agent.core.fastagent import AgentInstance
+
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "tests@example.com"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Test User"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    plugin_dir = _write_sample_plugin(repo / "plugins" / "demo-tools")
+    (plugin_dir / "cmd.py").write_text(
+        "async def run(ctx, argument: str = '') -> str:\n    return 'cmd-ok'\n",
+        encoding="utf-8",
+    )
+    manifest_text = (plugin_dir / "plugin.yaml").read_text(encoding="utf-8")
+    (plugin_dir / "plugin.yaml").write_text(
+        manifest_text
+        + "commands:\n  demo_cmd:\n    description: Demo slash command\n    handler: ./cmd.py:run\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "initial"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    marketplace_path = tmp_path / "marketplace.json"
+    marketplace_path.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "name": "demo-tools",
+                        "kind": "plugin",
+                        "repo_url": repo.as_posix(),
+                        "repo_path": "plugins/demo-tools",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    home_root = tmp_path / ".fast-agent"
+    config_path = tmp_path / "fastagent.config.yaml"
+    config_path.write_text(
+        f"default_model: passthrough\nhome: '{home_root.as_posix()}'\nplugins:\n  marketplace_url: '{marketplace_path.as_posix()}'\n",
+        encoding="utf-8",
+    )
+
+    old_settings = get_settings()
+    settings = get_settings(config_path=str(config_path))
+    try:
+        agent = McpAgent(
+            config=AgentConfig(name="acp-agent", instruction="test"),
+            context=Context(config=settings),
+        )
+        agents: dict[str, Any] = {"acp-agent": agent}
+        app = AgentApp(agents)
+        instance = AgentInstance(app=app, agents=agents, registry_version=0)
+        handler = SlashCommandHandler("acp-session", instance, "acp-agent")
+
+        assert handler._build_command_context().agent_provider is app
+        assert app.plugin_commands is None
+        assert "greet_tool" not in agent._execution_tools
+
+        add_out = await handler.execute_command("plugins", "add demo-tools --project")
+        assert "demo-tools" in add_out
+        assert app.plugin_commands is not None and "demo_cmd" in app.plugin_commands
+        assert "greet_tool" in agent._execution_tools
+
+        rem_out = await handler.execute_command("plugins", "remove demo-tools --project")
+        assert "demo-tools" in rem_out
+        assert not app.plugin_commands or "demo_cmd" not in app.plugin_commands
+        assert "greet_tool" not in agent._execution_tools
+    finally:
+        update_global_settings(old_settings)
