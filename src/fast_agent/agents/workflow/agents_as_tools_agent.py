@@ -549,16 +549,7 @@ class AgentsAsToolsAgent(McpAgent):
 
         return child_request_params(request_params)
 
-    async def list_tools_with_prepared_tags(
-        self,
-    ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
-        """List MCP tools plus child agents exposed as tools, with prepared-tag sidecar."""
-
-        if getattr(McpAgent.list_tools, "__qualname__", None) == "McpAgent.list_tools":
-            base, prepared_tags = await super().list_tools_with_prepared_tags()
-        else:
-            base = await super().list_tools()
-            prepared_tags = MappingProxyType({})
+    def _with_child_agent_tools(self, base: ListToolsResult) -> ListToolsResult:
         tools = list(base.tools)
         existing_names = {tool.name for tool in tools}
 
@@ -580,7 +571,22 @@ class AgentsAsToolsAgent(McpAgent):
             )
             existing_names.add(tool_name)
 
-        return ListToolsResult(tools=tools), prepared_tags
+        return ListToolsResult(tools=tools)
+
+    async def list_tools_with_prepared_tags(
+        self,
+    ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
+        """List MCP tools plus child agents exposed as tools, with prepared-tag sidecar."""
+
+        if getattr(McpAgent.list_tools, "__qualname__", None) == "McpAgent.list_tools":
+            base, prepared_tags = await super().list_tools_with_prepared_tags()
+        else:
+            base = await super().list_tools()
+            prepared_tags = MappingProxyType({})
+        return self._with_child_agent_tools(base), prepared_tags
+
+    async def _list_cached_tools(self) -> ListToolsResult:
+        return self._with_child_agent_tools(await super()._list_cached_tools())
 
     async def list_tools(self) -> ListToolsResult:
         """List MCP tools plus child agents exposed as tools."""

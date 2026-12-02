@@ -2440,24 +2440,39 @@ class McpAgent(ABC, ToolAgent):
         """List tools and capture an immutable prepared-tag sidecar from the same catalog read."""
         return await self._list_tools_with_prepared_tags(discover_mcp=True)
 
-    async def _list_tools(self, *, discover_mcp: bool) -> ListToolsResult:
-        result, _ = await self._list_tools_with_prepared_tags(discover_mcp=discover_mcp)
+    async def _list_tools(self, *, discover_mcp: bool, refresh_mcp: bool = True) -> ListToolsResult:
+        result, _ = await self._list_tools_with_prepared_tags(
+            discover_mcp=discover_mcp,
+            refresh_mcp=refresh_mcp,
+        )
         return result
 
     async def _list_tools_with_prepared_tags(
         self,
         *,
         discover_mcp: bool,
+        refresh_mcp: bool = True,
     ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
         self._codex_web_search.sync()
         ptc_runtime = self._ptc.runtime()
-        if discover_mcp or self._aggregator.initialized:
-            if (
-                "_get_filtered_mcp_tools" not in self.__dict__
-                and type(self)._get_filtered_mcp_tools is McpAgent._get_filtered_mcp_tools
-                and "list_tools" not in self._aggregator.__dict__
-                and type(self._aggregator).list_tools is MCPAggregator.list_tools
-            ):
+        use_aggregator_prepared_tags = (
+            "_get_filtered_mcp_tools" not in self.__dict__
+            and type(self)._get_filtered_mcp_tools is McpAgent._get_filtered_mcp_tools
+            and "list_tools" not in self._aggregator.__dict__
+            and type(self._aggregator).list_tools is MCPAggregator.list_tools
+        )
+        if not refresh_mcp:
+            if use_aggregator_prepared_tags:
+                (
+                    aggregator_result,
+                    raw_prepared_tags,
+                ) = await self._aggregator.list_tools_with_prepared_tags(refresh=False)
+                mcp_tools = self._filter_namespaced_tools(aggregator_result.tools)
+            else:
+                raw_prepared_tags = MappingProxyType({})
+                mcp_tools = []
+        elif discover_mcp or self._aggregator.initialized:
+            if use_aggregator_prepared_tags:
                 (
                     aggregator_result,
                     raw_prepared_tags,
@@ -2515,9 +2530,17 @@ class McpAgent(ABC, ToolAgent):
                 prepared_tags[tool.name] = raw_prepared_tags[route.name]
         return ListToolsResult(tools=tools), MappingProxyType(prepared_tags)
 
+    async def _list_cached_tools(self) -> ListToolsResult:
+        return await self._list_tools(discover_mcp=False, refresh_mcp=False)
+
     async def tool_surface(self) -> ToolSurface:
         """Describe every tool the model can reach, including those only callable from PTC code."""
         model_tools = (await self.list_tools()).tools
+        return self._ptc.tool_surface(model_tools, history=self.message_history)
+
+    async def cached_tool_surface(self) -> ToolSurface:
+        """Describe reachable tools from the in-memory catalog without triggering MCP refreshes."""
+        model_tools = (await self._list_cached_tools()).tools
         return self._ptc.tool_surface(model_tools, history=self.message_history)
 
     def _displace_local_tool(self, original_name: str, displaced: FunctionTool) -> None:

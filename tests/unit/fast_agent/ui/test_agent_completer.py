@@ -3228,6 +3228,152 @@ async def test_run_async_completion_on_owner_loop_does_not_create_coroutine() ->
 
 
 @pytest.mark.asyncio
+async def test_lazy_agent_completer_preserves_owner_loop_across_worker_thread() -> None:
+    from fast_agent.commands.context import StaticAgentProvider
+    from fast_agent.tools.tool_surface import ToolSurface
+    from fast_agent.ui.prompt.input import build_lazy_agent_completer
+    from tests.unit.fast_agent.ui.test_tool_mentions import _ToolAgent
+
+    owner_loop = asyncio.get_running_loop()
+    observed_loops: list[asyncio.AbstractEventLoop] = []
+
+    class _LoopBoundAgent(_ToolAgent):
+        async def tool_surface(self) -> ToolSurface:
+            observed_loops.append(asyncio.get_running_loop())
+            assert asyncio.get_running_loop() is owner_loop
+            return await super().tool_surface()
+
+    provider = StaticAgentProvider({"agent1": _LoopBoundAgent()})
+    lazy_completer = build_lazy_agent_completer(
+        agents=["agent1"],
+        current_agent="agent1",
+        agent_provider=provider,
+    )
+
+    completions = await run_in_thread(
+        lambda: list(lazy_completer.get_completions(Document("/tools "), CompleteEvent()))
+    )
+
+    assert observed_loops == [owner_loop]
+    assert "select" in {completion.text for completion in completions}
+
+
+@pytest.mark.asyncio
+async def test_run_async_completion_without_owner_loop_times_out() -> None:
+    completer = AgentCompleter(agents=["agent1"])
+    completer._owner_loop = None
+    completer._completion_wait_timeout_seconds = 0.05
+
+    result = await run_in_thread(lambda: completer._run_async_completion(lambda: asyncio.sleep(5)))
+
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_run_async_completion_does_not_migrate_when_owner_loop_stopped() -> None:
+    stopped_loop = asyncio.new_event_loop()
+    stopped_loop.close()
+    completer = AgentCompleter(agents=["agent1"], owner_loop=stopped_loop)
+    calls = 0
+
+    def create_awaitable():
+        nonlocal calls
+        calls += 1
+        return _async_identity("unreachable")
+
+    result = await run_in_thread(lambda: completer._run_async_completion(create_awaitable))
+
+    assert result is None
+    assert calls == 0
+
+
+@pytest.mark.asyncio
+async def test_plugin_completion_uses_owner_loop_from_worker_thread() -> None:
+    owner_loop = asyncio.get_running_loop()
+    observed_loops: list[asyncio.AbstractEventLoop] = []
+    completer = AgentCompleter(agents=["agent1"])
+
+    from fast_agent.command_actions.models import PluginCommandCompletion
+
+    async def _plugin_hook() -> list[PluginCommandCompletion | str]:
+        observed_loops.append(asyncio.get_running_loop())
+        assert asyncio.get_running_loop() is owner_loop
+        return ["alpha"]
+
+    result = await run_in_thread(lambda: completer._run_plugin_command_completion(_plugin_hook))
+
+    assert result == ["alpha"]
+    assert observed_loops == [owner_loop]
+
+
+@pytest.mark.asyncio
+async def test_tools_completion_uses_cached_surface_without_network_or_status_calls() -> None:
+    from mcp_types import Tool
+
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.mcp_agent import McpAgent
+    from fast_agent.commands.context import StaticAgentProvider
+    from fast_agent.mcp.definition_tags import ServerToolCacheState
+    from fast_agent.mcp.mcp_aggregator import NamespacedTool
+    from fast_agent.ui.prompt.input import build_lazy_agent_completer
+
+    agent = McpAgent(config=AgentConfig(name="agent1", servers=["huggingface_co"]))
+    forbidden_calls: list[str] = []
+
+    async def fail_load(*, force_connect: bool = False) -> None:
+        forbidden_calls.append("load_servers")
+        raise AssertionError("load_servers must not be called during /tools completion")
+
+    async def fail_refresh(*args, **kwargs):
+        forbidden_calls.append("_refresh_server_tools")
+        raise AssertionError("_refresh_server_tools must not be called during /tools completion")
+
+    from fast_agent.mcp.mcp_aggregator import ServerStatus
+
+    async def fail_status() -> dict[str, ServerStatus]:
+        forbidden_calls.append("collect_server_status")
+        raise AssertionError("collect_server_status must not be called during /tools completion")
+
+    agent._aggregator.load_servers = fail_load  # type: ignore[method-assign]
+    agent._aggregator._refresh_server_tools = fail_refresh  # type: ignore[method-assign]
+    agent._aggregator.collect_server_status = fail_status  # type: ignore[method-assign]
+
+    provider = StaticAgentProvider({"agent1": agent})
+    lazy_completer = build_lazy_agent_completer(
+        agents=["agent1"],
+        current_agent="agent1",
+        agent_provider=provider,
+    )
+
+    # Cold agent: zero load/refresh/status calls.
+    cold = await run_in_thread(
+        lambda: list(lazy_completer.get_completions(Document("/tools view "), CompleteEvent()))
+    )
+    assert cold == []
+    assert forbidden_calls == []
+
+    # Warmed bypass/partial server: returns cached tool name with zero refresh/status calls.
+    tool = Tool(name="hf_jobs", description="Run HF jobs", input_schema={"type": "object"})
+    agent._aggregator._attached_server_names.append("huggingface_co")
+    agent._aggregator._server_cache_states["huggingface_co"] = ServerToolCacheState(
+        server_name="huggingface_co",
+        mode="bypass",
+        is_partial=True,
+    )
+    agent._aggregator._namespaced_tool_map["huggingface_co__hf_jobs"] = NamespacedTool(
+        tool=tool,
+        server_name="huggingface_co",
+        namespaced_tool_name="huggingface_co__hf_jobs",
+    )
+
+    warmed = await run_in_thread(
+        lambda: list(lazy_completer.get_completions(Document("/tools view hf"), CompleteEvent()))
+    )
+    assert "huggingface_co__hf_jobs" in {completion.text for completion in warmed}
+    assert forbidden_calls == []
+
+
+@pytest.mark.asyncio
 async def test_events_command_completions_subcommands_servers_events_args_and_ids() -> None:
     from types import SimpleNamespace
     from typing import cast
