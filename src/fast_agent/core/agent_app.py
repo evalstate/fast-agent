@@ -814,7 +814,16 @@ class AgentApp:
                         session_manager.current_session,
                         agent=self._agent(agent_name),
                     )
-            return await send_with_error_handling(message, agent_name, show_usage=True)
+            try:
+                return await send_with_error_handling(message, agent_name, show_usage=True)
+            finally:
+                if session_manager is not None and session_manager.current_session is not None:
+                    from fast_agent.integrations.herdr_session import report_session
+
+                    report_session(
+                        session_manager.current_session,
+                        agent=self._agent(agent_name),
+                    )
 
         async def quiet_send_wrapper(message, agent_name) -> str:
             return await send_with_error_handling(message, agent_name, show_usage=False)

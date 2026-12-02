@@ -382,3 +382,22 @@ def test_build_anthropic_provider_mcp_payload_rejects_connectors() -> None:
 
     with pytest.raises(ValueError, match="only supported for the OpenAI Responses provider"):
         build_anthropic_provider_managed_mcp_payload(state)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_field"),
+    [
+        ({"disallow_private_networks": True}, "disallow_private_networks"),
+        ({"allowed_local_origins": ["http://127.0.0.1:8080"]}, "allowed_local_origins"),
+    ],
+)
+def test_provider_managed_server_rejects_local_network_hardening_fields(
+    kwargs: dict[str, Any],
+    expected_field: str,
+) -> None:
+    with pytest.raises(ValueError, match=expected_field):
+        MCPServerSettings(
+            management="provider",
+            url="https://example.com/mcp",
+            **kwargs,
+        )

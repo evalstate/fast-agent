@@ -766,7 +766,10 @@ class LocalEnvironment(LocalShellExecutor):
         return str(self._resolve_filesystem_path(path))
 
     async def read_text(self, path: str) -> str:
-        return self._resolve_filesystem_path(path).read_text(encoding="utf-8", errors="replace")
+        with self._resolve_filesystem_path(path).open(
+            "r", encoding="utf-8", errors="replace", newline=""
+        ) as handle:
+            return handle.read()
 
     async def write_text(self, path: str, content: str) -> None:
         resolved = self._resolve_filesystem_path(path)

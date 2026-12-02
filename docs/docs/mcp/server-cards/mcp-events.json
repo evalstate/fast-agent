@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+  "name": "ai.fast-agent/mcp-events",
+  "version": "0.1.0",
+  "title": "MCP Events Test Lab",
+  "description": "Interactive SEP-3415 MCP Events test server for poll and push streams, replay, and revocations.",
+  "websiteUrl": "https://mcp-events.fast-agent.ai",
+  "repository": {
+    "url": "https://github.com/evalstate/fast-agent",
+    "source": "github",
+    "subfolder": "examples/mcp/events/playground"
+  },
+  "icons": [
+    {
+      "src": "https://fast-agent.ai/assets/brand/fast-agent-icon.png",
+      "mimeType": "image/png"
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp-events.fast-agent.ai/mcp",
+      "supportedProtocolVersions": [
+        "2025-11-25"
+      ]
+    }
+  ]
+}

@@ -43,6 +43,7 @@ from fast_agent.commands.handlers.shared import (
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.config import find_config_in_directory, get_settings
 from fast_agent.home import PREFERRED_CONFIG_FILENAME
+from fast_agent.interfaces import PluginToolsAware
 from fast_agent.marketplace.formatting import (
     format_installed_revision_display,
     format_source_provenance,
@@ -653,8 +654,30 @@ def _plugin_update_title(title: str, scope: PluginScope | None) -> str:
     return f"{title} ({scope or 'project + global'}):"
 
 
-def _refresh_provider_plugins(ctx: CommandContext, config_path: Path) -> None:
-    settings = get_settings(config_path=str(config_path))
+def _refresh_provider_plugins(
+    ctx: CommandContext,
+    config_path: Path,
+    *,
+    force_reload: bool = False,
+) -> None:
+    home_override: str | None = None
+    no_home = False
+    if ctx.settings is not None:
+        no_home = ctx.settings._fast_agent_no_home
+        if ctx.settings._fast_agent_home_source == "cli" and ctx.settings._fast_agent_home:
+            home_override = ctx.settings._fast_agent_home
+    settings = get_settings(
+        config_path=str(config_path),
+        home=home_override,
+        no_home=no_home,
+    )
+    if ctx.settings is not None:
+        ctx.settings._plugin_tools = settings._plugin_tools
+        ctx.settings._plugin_post_user_turn = settings._plugin_post_user_turn
+        ctx.settings._plugin_tool_call_review = settings._plugin_tool_call_review
+        ctx.settings.plugins.config = {
+            name: dict(values) for name, values in settings.plugins.config.items()
+        }
     provider = ctx.agent_provider
     if isinstance(provider, _PluginCommandProvider):
         provider.set_plugin_commands(settings.commands, base_path=config_path.parent)
@@ -663,6 +686,13 @@ def _refresh_provider_plugins(ctx: CommandContext, config_path: Path) -> None:
             settings._plugin_post_user_turn,
             config=settings.plugins.config,
         )
+    for agent in provider.registered_agents().values():
+        if isinstance(agent, PluginToolsAware):
+            agent.set_plugin_tools(
+                settings._plugin_tools,
+                config=settings.plugins.config,
+                force_reload=force_reload,
+            )
 
 
 async def handle_list_plugins(ctx: CommandContext, *, agent_name: str) -> CommandOutcome:
@@ -1053,7 +1083,7 @@ async def handle_update_plugin(
         agent_name=agent_name,
     )
     if any(is_update_applied(update.status) for update in applied):
-        _refresh_provider_plugins(ctx, _config_path_for_settings(ctx))
+        _refresh_provider_plugins(ctx, _config_path_for_settings(ctx), force_reload=True)
     return outcome
 
 

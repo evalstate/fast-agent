@@ -1,10 +1,22 @@
 import pytest
+from pygments.lexer import Lexer
+from pygments.token import Keyword, String
 
 from fast_agent.ui.syntax_highlighting import (
     SyntaxBlock,
     python_syntax_blocks,
     shell_syntax_blocks,
+    shell_syntax_lexer,
 )
+
+
+def test_powershell_lexer_does_not_span_across_unrelated_here_strings() -> None:
+    command = "@'\nimport text_only\n'@ | python script.py\n@'\nimport pathlib\n'@ | python -"
+    lexer = shell_syntax_lexer("powershell")
+    assert isinstance(lexer, Lexer)
+    tokens = list(lexer.get_tokens(command))
+    assert any(token in String and "import text_only" in text for token, text in tokens)
+    assert tokens.count((Keyword.Namespace, "import")) == 1
 
 
 def test_shell_syntax_blocks_highlights_static_heredoc_body_by_target_extension() -> None:

@@ -583,10 +583,13 @@ class McpPtcCoordinator:
         card_tool_names: Collection[str],
         agent_tool_names: Collection[str],
         server_display_name: Callable[[str], str],
+        plugin_tool_sources: Mapping[str, str] | None = None,
     ) -> dict[str, str]:
-        """Source groups by listed name: MCP servers' display names, card and agent tools."""
+        """Source groups by listed name: MCP servers' display names, card, agent, and plugin tools."""
         local = {name: CARD_SOURCE for name in card_tool_names}
         local.update({name: AGENTS_SOURCE for name in agent_tool_names})
+        if plugin_tool_sources:
+            local.update(plugin_tool_sources)
         sources = dict(local)
         for name, route in routes.items():
             if route.destination is not None:
@@ -628,6 +631,7 @@ class McpPtcCoordinator:
         card_tool_names: Collection[str],
         agent_tool_names: Collection[str],
         events_sources: Collection[str],
+        plugin_tool_sources: Mapping[str, str] | None = None,
         model_params: ModelParameters | None,
         shell_runtime_enabled: bool,
         filesystem_tools: Collection[str],
@@ -656,6 +660,7 @@ class McpPtcCoordinator:
                 card_tool_names=card_tool_names,
                 agent_tool_names=agent_tool_names,
                 server_display_name=aggregator.server_display_name,
+                plugin_tool_sources=plugin_tool_sources,
             ),
             unavailable_sources=self.unavailable_sources(mcp_tools, aggregator=aggregator),
             events_sources=events_sources,

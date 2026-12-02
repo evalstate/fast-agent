@@ -402,3 +402,44 @@ def test_plugin_image_width_and_height_hints_are_honored_and_clamped(monkeypatch
         [PluginCommandActionImage(source=str(img_path), width="100%")],
     )
     assert captured[-1] == (144, 15)
+
+
+def test_ptc_outer_tool_result_skips_images_already_rendered_by_nested_call() -> None:
+    config = Settings(
+        logger=LoggerSettings(
+            terminal_images=TerminalImageSettings(
+                enabled=True,
+                backend="halfcell",
+                width="100%",
+                height="auto",
+            )
+        )
+    )
+    display = ConsoleDisplay(config=config)
+    tool_display = display._tool_display
+    img_a = _image_content()
+    other_png = _png_bytes_of_size(2, 2)
+    img_b = ImageContent(
+        type="image",
+        data=base64.b64encode(other_png).decode("ascii"),
+        mime_type="image/png",
+    )
+
+    # Nested PTC sub-tool renders img_a once
+    nested_rendered = tool_display._render_tool_result_images([img_a], "call_1::ptc-1")
+    assert nested_rendered is not None
+
+    # Outer exec_sandbox re-attaching only img_a suppresses the duplicate render
+    outer_dup = tool_display._render_tool_result_images([img_a], "call_1")
+    assert outer_dup is None
+
+    # Outer exec_sandbox returning both img_a (duplicate) and img_b (new) renders only img_b
+    assert tool_display._render_tool_result_images([img_a], "call_2::ptc-1") is not None
+    outer_mixed = tool_display._render_tool_result_images([img_a, img_b], "call_2")
+    assert isinstance(outer_mixed, Group)
+    # 1 image item = label + image renderable (2 renderables), not 4
+    assert len(outer_mixed.renderables) == 2
+
+    # Unrelated subsequent call with img_a still renders normally
+    unrelated = tool_display._render_tool_result_images([img_a], "call_3")
+    assert unrelated is not None
