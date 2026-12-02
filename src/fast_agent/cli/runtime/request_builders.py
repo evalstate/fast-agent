@@ -403,6 +403,7 @@ def _materialize_startup_mcp_servers(
     client_metadata_url: str | None,
     stdio_commands: list[str] | None,
     protocol_mode: McpProtocolMode | None,
+    definition_cache: bool | None = None,
 ) -> StartupMcpMerge:
     url_values = _expand_startup_urls(urls)
     auth_token: str | None = None
@@ -458,6 +459,8 @@ def _materialize_startup_mcp_servers(
     common_overrides: dict[str, Any] = {}
     if protocol_mode is not None:
         common_overrides["protocol_mode"] = protocol_mode
+    if definition_cache is not None:
+        common_overrides["definition_cache"] = definition_cache
 
     for source, target, target_auth, input_url in targets:
         server_name = _allocate_startup_server_name(infer_server_name(target), selected_names)

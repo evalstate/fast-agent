@@ -134,7 +134,9 @@ async def test_parse_and_dispatch_use_route_registry_for_plain_outcome_commands(
         calls.append(("skills", {"agent": agent_name, "action": action, "argument": argument}))
         return CommandOutcome()
 
-    async def fake_mcp_list(*, manager: object, agent_name: str) -> CommandOutcome:
+    async def fake_mcp_list(
+        _context: object, *, manager: object, agent_name: str
+    ) -> CommandOutcome:
         calls.append(("mcp-list", {"manager": manager, "agent": agent_name}))
         return CommandOutcome()
 

@@ -972,8 +972,8 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
     ),
     CommandSpec(
         command="tools",
-        summary="List tools (default), view a schema, or select PTC functions",
-        usage="/tools [list [--all]|view <tool-name>|select [<function>...]|ptc]",
+        summary="List tools (default), view a schema, manage tool caches, or select PTC functions",
+        usage="/tools [list [--all]|view <tool-name>|select [<function>...]|cache [status|refresh|clear|mode]|ptc]",
         actions=(
             CommandActionSpec(
                 action="list",
@@ -1007,6 +1007,11 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
                 usage="/tools select [<function>...]",
             ),
             CommandActionSpec(
+                action="cache",
+                help="inspect, refresh, clear, or set mode for MCP tool list caches",
+                usage="/tools cache [status|refresh [<server>]|clear [<server>]|mode <optimistic|ttl|bypass> [<server>]]",
+            ),
+            CommandActionSpec(
                 action="ptc",
                 help="show the code tool description exactly as the model sees it",
                 usage="/tools ptc",
@@ -1018,6 +1023,8 @@ COMMAND_SPECS: Final[tuple[CommandSpec, ...]] = (
             "/tools list --all",
             "/tools view shell",
             "/tools select",
+            "/tools cache",
+            "/tools cache refresh",
             "/tools ptc",
         ),
     ),

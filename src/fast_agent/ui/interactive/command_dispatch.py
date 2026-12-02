@@ -449,12 +449,10 @@ def _command_route_handler(
         )
 
     if route.kind == "mcp_list":
-        return _without_context(
-            partial(
-                route.handler,
-                manager=prompt_provider,
-                agent_name=agent,
-            )
+        return partial(
+            route.handler,
+            manager=prompt_provider,
+            agent_name=agent,
         )
 
     if route.kind == "mcp_server":
