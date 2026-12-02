@@ -419,6 +419,12 @@ async def test_tasks_tool_status_acknowledges_terminal_only(
         await agg.tasks.aclose()
 
 
+class _WakingTasksAggregator(_FakeTasksAggregator):
+    def __init__(self) -> None:
+        super().__init__()
+        self.background_wake = BackgroundWake()
+
+
 class _ScriptedWakeSource:
     def __init__(self) -> None:
         self.ready = asyncio.Event()
@@ -441,9 +447,8 @@ class _ScriptedWakeSource:
 
 @pytest.mark.asyncio
 async def test_tasks_tool_wait_returns_when_another_background_update_arrives() -> None:
-    agg = _FakeTasksAggregator()
+    agg = _WakingTasksAggregator()
     source = _ScriptedWakeSource()
-    agg.background_wake = BackgroundWake()
     agg.background_wake.register_source(source)
     entry = agg.tasks.register_created(
         server_name="jobs",
