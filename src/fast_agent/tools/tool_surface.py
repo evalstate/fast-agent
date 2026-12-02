@@ -141,12 +141,21 @@ class ToolSurfaceProvider(Protocol):
     async def tool_surface(self) -> ToolSurface: ...
 
 
+@runtime_checkable
+class CachedToolSurfaceProvider(Protocol):
+    """Optional capability for reading the tool surface without triggering MCP refreshes."""
+
+    async def cached_tool_surface(self) -> ToolSurface: ...
+
+
 class ToolLister(Protocol):
     async def list_tools(self) -> ListToolsResult: ...
 
 
-async def resolve_tool_surface(agent: ToolLister) -> ToolSurface:
+async def resolve_tool_surface(agent: ToolLister, *, refresh: bool = True) -> ToolSurface:
     """Return the agent's tool surface, treating plain agents as all-direct."""
+    if not refresh and isinstance(agent, CachedToolSurfaceProvider):
+        return await agent.cached_tool_surface()
     if isinstance(agent, ToolSurfaceProvider):
         return await agent.tool_surface()
     return ToolSurface.direct((await agent.list_tools()).tools)

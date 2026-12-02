@@ -1064,6 +1064,9 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
                 pass
         return structured_result, call_ctx.summary
 
+    async def _list_cached_tools(self) -> ListToolsResult:
+        return await self.list_tools()
+
     async def warm_prompt_cache(
         self,
         request_params: RequestParams | None = None,
@@ -1078,7 +1081,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         if not any(message.role == "assistant" for message in call_ctx.full_history):
             raise PromptCacheWarmError("Nothing to keep warm: the conversation is empty.")
         if tools is None:
-            tools = (await self.list_tools()).tools
+            tools = (await self._list_cached_tools()).tools
         return await self._require_llm().warm_cache(
             call_ctx.full_history, call_ctx.call_params, tools
         )

@@ -255,6 +255,7 @@ class AgentCompleter(Completer):
         no_home_mode: bool = False,
         cwd: Path | None = None,
         session_manager: "SessionManager | None" = None,
+        owner_loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         self.agents = agents
         self.current_agent = current_agent
@@ -310,10 +311,13 @@ class AgentCompleter(Completer):
             tuple[str, Path | None], PluginCommandCompletionFunction
         ] = {}
         self._event_descriptor_fetches: set[tuple[str | None, str]] = set()
-        try:
-            self._owner_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self._owner_loop = None
+        if owner_loop is not None:
+            self._owner_loop: asyncio.AbstractEventLoop | None = owner_loop
+        else:
+            try:
+                self._owner_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._owner_loop = None
 
     def _add_plugin_commands(self) -> None:
         if self.agent_provider is None or self.current_agent is None:
@@ -1449,15 +1453,8 @@ class AgentCompleter(Completer):
         agent = self._current_agent_object()
         if not callable(getattr(agent, "list_tools", None)):
             return []
-        surface = await resolve_tool_surface(cast("ToolLister", agent))
-        attached_servers = list(
-            dict.fromkeys(
-                [
-                    *_attached_mcp_servers_for_completion(self),
-                    *(await self._list_connected_resource_servers()),
-                ]
-            )
-        )
+        surface = await resolve_tool_surface(cast("ToolLister", agent), refresh=False)
+        attached_servers = _attached_mcp_servers_for_completion(self)
         ptc = surface.programmatic
 
         entries: list[ToolCompletionEntry] = []
@@ -1617,7 +1614,9 @@ class AgentCompleter(Completer):
         self, create_awaitable: Callable[[], Coroutine[Any, Any, CompletionResultT]]
     ) -> CompletionResultT | None:
         owner_loop = self._owner_loop
-        if owner_loop is not None and owner_loop.is_running():
+        if owner_loop is not None:
+            if not owner_loop.is_running():
+                return None
             try:
                 current_loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -1626,20 +1625,21 @@ class AgentCompleter(Completer):
             if current_loop is owner_loop:
                 return None
 
-            if current_loop is not owner_loop:
-                awaitable = create_awaitable()
-                future = asyncio.run_coroutine_threadsafe(awaitable, owner_loop)
-                try:
-                    return future.result(timeout=self._completion_wait_timeout_seconds)
-                except FuturesTimeoutError:
-                    future.cancel()
-                    return None
-                except Exception:
-                    return None
+            awaitable = create_awaitable()
+            future = asyncio.run_coroutine_threadsafe(awaitable, owner_loop)
+            try:
+                return future.result(timeout=self._completion_wait_timeout_seconds)
+            except FuturesTimeoutError:
+                future.cancel()
+                return None
+            except Exception:
+                return None
 
         try:
             awaitable = create_awaitable()
-            return run_coroutine(awaitable)
+            return run_coroutine(
+                asyncio.wait_for(awaitable, timeout=self._completion_wait_timeout_seconds)
+            )
         except Exception:
             return None
 
@@ -1655,17 +1655,26 @@ class AgentCompleter(Completer):
         except RuntimeError:
             current_loop = None
 
+        owner_loop = self._owner_loop
+        if owner_loop is not None and current_loop is not owner_loop:
+            return self._run_async_completion(create_awaitable)
+
+        timeout = self._completion_wait_timeout_seconds
         if current_loop is None or not current_loop.is_running():
             try:
-                return run_coroutine(create_awaitable())
+                return run_coroutine(asyncio.wait_for(create_awaitable(), timeout=timeout))
             except Exception:
                 logger.debug("Plugin command completion coroutine failed", exc_info=True)
                 return None
 
+        # Synchronous callers on the active loop fall back to a bounded worker thread.
+        # Hooks invoked on this compatibility path must not touch loop-bound MCP transports.
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fast-agent-completer")
-        future = executor.submit(lambda: run_coroutine(create_awaitable()))
+        future = executor.submit(
+            lambda: run_coroutine(asyncio.wait_for(create_awaitable(), timeout=timeout))
+        )
         try:
-            return future.result(timeout=self._completion_wait_timeout_seconds)
+            return future.result(timeout=timeout)
         except FuturesTimeoutError:
             future.cancel()
             return None
@@ -1960,18 +1969,11 @@ class AgentCompleter(Completer):
 
     async def _list_tool_mention_entries(self) -> tuple[bool, list[Completion]]:
         """Whether the current agent uses PTC, and completions for its functions."""
-        surface = await resolve_tool_mention_surface(self._current_agent_object())
+        surface = await resolve_tool_mention_surface(self._current_agent_object(), refresh=False)
         if surface.programmatic is None:
             return False, []
 
-        attached_servers = list(
-            dict.fromkeys(
-                [
-                    *_attached_mcp_servers_for_completion(self),
-                    *(await self._list_connected_resource_servers()),
-                ]
-            )
-        )
+        attached_servers = _attached_mcp_servers_for_completion(self)
         entries: list[Completion] = []
         for function in sorted(
             surface.programmatic_functions(), key=lambda tool: not tool.deferred

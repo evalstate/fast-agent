@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import time
 from asyncio import Lock
@@ -476,7 +477,27 @@ class MCPAggregator(ContextDependent):
     def _unique_preserving_order(items: Iterable[str]) -> list[str]:
         return unique_preserve_order(items)
 
+    def _bind_or_assert_owner_loop(self, operation: str) -> None:
+        current_loop = asyncio.get_running_loop()
+        if self._owner_loop is None:
+            self._owner_loop = current_loop
+            return
+        if current_loop is not self._owner_loop:
+            raise RuntimeError(
+                f"MCPAggregator.{operation} called on a different event loop "
+                "than the one that owns its active MCP connections."
+            )
+
+    def _assert_owner_loop(self, operation: str) -> None:
+        owner_loop = self._owner_loop
+        if owner_loop is not None and asyncio.get_running_loop() is not owner_loop:
+            raise RuntimeError(
+                f"MCPAggregator.{operation} called on a different event loop "
+                "than the one that owns its active MCP connections."
+            )
+
     async def __aenter__(self):
+        self._bind_or_assert_owner_loop("__aenter__")
         if self.initialized:
             return self
 
@@ -540,6 +561,7 @@ class MCPAggregator(ContextDependent):
         self._persistent_connection_manager: MCPConnectionManager | None = None
         self._owns_connection_manager = False
         self._lifecycle_lock = Lock()
+        self._owner_loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
 
         # Store tool execution handler for integration with ACP or other protocols.
@@ -706,6 +728,7 @@ class MCPAggregator(ContextDependent):
         """
         Close all attached MCP client runtimes when the aggregator is deleted.
         """
+        self._assert_owner_loop("close")
         async with self._lifecycle_lock:
             if self._closed:
                 return
@@ -818,6 +841,7 @@ class MCPAggregator(ContextDependent):
 
         Set force_connect=True to override load_on_start guards (e.g., when a user issues /connect).
         """
+        self._bind_or_assert_owner_loop("load_servers")
         if self.initialized and not force_connect:
             logger.debug("MCPAggregator already initialized.")
             return
@@ -1296,6 +1320,7 @@ class MCPAggregator(ContextDependent):
         server_config: MCPServerSettings | None = None,
         options: MCPAttachOptions | None = None,
     ) -> MCPAttachResult:
+        self._bind_or_assert_owner_loop("attach_server")
         server_name = self._resolve_server_key(server_name)
         async with self._lifecycle_lock:
             if self._closed:
@@ -1739,6 +1764,7 @@ class MCPAggregator(ContextDependent):
         return len(registry.skills)
 
     async def detach_server(self, server_name: str) -> MCPDetachResult:
+        self._assert_owner_loop("detach_server")
         server_name = self._resolve_server_key(server_name)
         async with self._lifecycle_lock:
             async with self._attachment_locks.setdefault(server_name, Lock()):
@@ -2224,28 +2250,32 @@ class MCPAggregator(ContextDependent):
 
     async def list_tools_with_prepared_tags(
         self,
+        *,
+        refresh: bool = True,
     ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
         """Return aggregated tools and an atomic prepared-tag sidecar from the same catalog read."""
-        if not self.initialized:
-            await self.load_servers()
+        self._assert_owner_loop("list_tools_with_prepared_tags")
+        if refresh:
+            if not self.initialized:
+                await self.load_servers()
 
-        for server_name in list(self._attached_server_names):
-            state = self._server_cache_states.get(server_name)
-            if state is None:
-                continue
-            refresh_mode = self._list_tools_refresh_mode(state)
-            if refresh_mode is not None:
-                refresh = await self._refresh_server_tools(
-                    server_name,
-                    cache_mode=refresh_mode,
-                    notify_display=False,
-                    event=f"list_tools({refresh_mode})",
-                )
-                if refresh_mode == "bypass" and not refresh.ok:
-                    raise RuntimeError(
-                        f"Failed to refresh tools for server '{server_name}' in bypass mode: "
-                        f"{refresh.error or 'unknown error'}"
+            for server_name in list(self._attached_server_names):
+                state = self._server_cache_states.get(server_name)
+                if state is None:
+                    continue
+                refresh_mode = self._list_tools_refresh_mode(state)
+                if refresh_mode is not None:
+                    refresh_result = await self._refresh_server_tools(
+                        server_name,
+                        cache_mode=refresh_mode,
+                        notify_display=False,
+                        event=f"list_tools({refresh_mode})",
                     )
+                    if refresh_mode == "bypass" and not refresh_result.ok:
+                        raise RuntimeError(
+                            f"Failed to refresh tools for server '{server_name}' in bypass mode: "
+                            f"{refresh_result.error or 'unknown error'}"
+                        )
 
         tools: list[Tool] = []
         prepared_tags: dict[str, PreparedToolTagContext] = {}
@@ -2378,6 +2408,7 @@ class MCPAggregator(ContextDependent):
         Returns:
             Result from the operation or an error result
         """
+        self._assert_owner_loop(f"_execute_on_server({method_name})")
 
         async def try_execute(client: MCPOperationClient) -> R:
             return await self._execute_session_method(
