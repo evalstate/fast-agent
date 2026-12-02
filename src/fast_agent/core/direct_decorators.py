@@ -6,6 +6,7 @@ for creating agents in the DirectFastAgent framework.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Coroutine  # noqa: TC003
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -21,16 +22,12 @@ from typing import (
 from pydantic import AnyUrl
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
-
     from fastmcp.tools import FunctionTool
-    from mcp.client.session import ElicitationFnT
-
-    from fast_agent.types import RequestParams
 
 from fast_agent.agents.agent_types import (
     AgentConfig,
     AgentType,
+    ElicitationFnT,
     FunctionToolsConfig,
     ScopedFunctionToolConfig,
     SkillConfig,
@@ -48,6 +45,7 @@ from fast_agent.core.function_tool_support import (
 from fast_agent.core.template_escape import protect_escaped_braces, restore_escaped_braces
 from fast_agent.io.source_resolver import read_text_source
 from fast_agent.skills import SKILLS_DEFAULT
+from fast_agent.types import RequestParams  # noqa: TC001
 
 # Type variables for the decorated function
 P = ParamSpec("P")  # Parameters
