@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -16,6 +17,7 @@ from mcp_types import (
     TextContent,
 )
 
+from fast_agent.mcp.background_wake import BackgroundWake
 from fast_agent.mcp.client_connection import MCPClientConnection
 from fast_agent.mcp.tasks_extension import (
     CancelledTaskResult,
@@ -413,5 +415,72 @@ async def test_tasks_tool_status_acknowledges_terminal_only(
         )
         assert exp_res.is_error is False
         assert acknowledged == [entry.handle, expired_entry.handle]
+    finally:
+        await agg.tasks.aclose()
+
+
+class _ScriptedWakeSource:
+    def __init__(self) -> None:
+        self.ready = asyncio.Event()
+
+    def has_wake_ready(self) -> bool:
+        return self.ready.is_set()
+
+    async def wait_for_wake_ready(self) -> None:
+        await self.ready.wait()
+
+    def take_wake_messages(self) -> list:
+        return []
+
+    def active_wait_items(self) -> tuple:
+        return ()
+
+    async def start_configured(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_tasks_tool_wait_returns_when_another_background_update_arrives() -> None:
+    agg = _FakeTasksAggregator()
+    source = _ScriptedWakeSource()
+    agg.background_wake = BackgroundWake()
+    agg.background_wake.register_source(source)
+    entry = agg.tasks.register_created(
+        server_name="jobs",
+        tool_name="run_job",
+        created=ModernCreateTaskResult(
+            resultType="task",
+            taskId="tsk_long_job",
+            status="working",
+            statusMessage="RUNNING",
+            createdAt="2026-11-29T00:00:00Z",
+            lastUpdatedAt="2026-11-29T00:00:00Z",
+            ttlMs=600_000,
+            pollIntervalMs=10_000,
+        ),
+    )
+    agg.next_get = WorkingTaskResult(
+        taskId="tsk_long_job",
+        status="working",
+        statusMessage="RUNNING",
+        createdAt="2026-11-29T00:00:00Z",
+        lastUpdatedAt="2026-11-29T00:00:00Z",
+        ttlMs=600_000,
+        pollIntervalMs=10_000,
+    )
+    try:
+        waiting = asyncio.create_task(
+            execute_tasks_tool(agg, {"action": "wait", "task_id": entry.handle, "wait_sec": 30})
+        )
+        await asyncio.sleep(0.05)
+        assert not waiting.done()
+        source.ready.set()
+        async with asyncio.timeout(2):
+            waited = await waiting
+
+        assert isinstance(waited.content[0], TextContent)
+        payload = json.loads(waited.content[0].text)
+        assert payload["status"] == "working"
+        assert payload["wait_ended"] == "background updates arrived"
     finally:
         await agg.tasks.aclose()

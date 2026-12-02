@@ -1221,8 +1221,12 @@ class McpTaskManager(WakeSource):
         handle: str,
         *,
         wait_sec: float = DEFAULT_FOREGROUND_TIMEOUT_SECONDS,
+        interrupt: asyncio.Event | None = None,
     ) -> TaskEntry:
-        """Foreground wait for ``handle``, fulfilling ``input_required`` while pausing the clock."""
+        """Foreground wait for ``handle``, fulfilling ``input_required`` while pausing the clock.
+
+        Returns early, leaving the task to the background watcher, once ``interrupt`` is set.
+        """
         entry = self.require_entry(handle)
         entry.last_url_elicitations = []
         deadline = time.monotonic() + max(0.0, wait_sec)
@@ -1273,6 +1277,9 @@ class McpTaskManager(WakeSource):
                 await asyncio.wait_for(entry.status_event.wait(), timeout=step)
             except TimeoutError:
                 pass
+            if interrupt is not None and interrupt.is_set() and entry.status == "working":
+                self.start_background_watcher(entry.handle)
+                return entry
 
     async def cancel_task(self, handle: str) -> TaskEntry:
         """Send cooperative ``tasks/cancel`` for ``handle`` and refresh remote status."""

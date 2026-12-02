@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -28,7 +29,8 @@ _TASKS_TOOL_DESCRIPTION: Final = (
     "- `list`: list active and recent MCP tasks (opaque `task_id` handles, server/tool, status).\n"
     "- `status`: refresh and show detailed status/result for `task_id`.\n"
     "- `wait`: wait in the foreground for `task_id` (up to `wait_sec`, default 30s), fulfilling "
-    "any interactive `input_required` prompts while pausing the wait clock.\n"
+    "any interactive `input_required` prompts while pausing the wait clock. Returns early "
+    "when another background update, such as an event or another task, arrives.\n"
     "- `cancel`: cooperatively cancel `task_id`.\n"
     "- `wake`: toggle automatic idle-prompt wakeups for `task_id` (`wake: true|false`).\n"
     'Detached tasks also deliver `<mcp-task task="...">` blocks automatically when they finish '
@@ -214,6 +216,28 @@ def _attach_url_elicitations(
     return result
 
 
+def _interrupt_on_wake(
+    aggregator: object, status_event: asyncio.Event, interrupt: asyncio.Event
+) -> asyncio.Task[None] | None:
+    """Set ``interrupt`` and wake the wait when any background wake source has an update."""
+    wake = getattr(aggregator, "background_wake", None)
+    sources = tuple(wake.sources) if wake is not None else ()
+    if not sources:
+        return None
+
+    async def watch() -> None:
+        waits = [asyncio.create_task(source.wait_for_wake_ready()) for source in sources]
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in waits:
+                task.cancel()
+        interrupt.set()
+        status_event.set()
+
+    return asyncio.create_task(watch())
+
+
 async def execute_tasks_tool(
     aggregator: TasksAggregatorProtocol,
     arguments: Mapping[str, Any] | None = None,
@@ -260,12 +284,23 @@ async def execute_tasks_tool(
                 raise ValueError("Parameter 'wait_sec' must be a number.")
             if raw_wait < 0:
                 raise ValueError("Parameter 'wait_sec' must be non-negative.")
-            entry = await manager.wait_for_task(task_id, wait_sec=float(raw_wait))
+            entry = manager.require_entry(task_id)
+            interrupt = asyncio.Event()
+            watcher = _interrupt_on_wake(aggregator, entry.status_event, interrupt)
+            try:
+                entry = await manager.wait_for_task(
+                    task_id, wait_sec=float(raw_wait), interrupt=interrupt
+                )
+            finally:
+                if watcher is not None:
+                    watcher.cancel()
             display_server = aggregator.server_display_name(entry.server_name)
-            result = _ok_result(
-                _serialize_entry(entry, server_display_name=display_server, include_result=True),
-                extra_blocks=_non_text_blocks(entry),
+            serialized = _serialize_entry(
+                entry, server_display_name=display_server, include_result=True
             )
+            if interrupt.is_set() and entry.status == "working":
+                serialized["wait_ended"] = "background updates arrived"
+            result = _ok_result(serialized, extra_blocks=_non_text_blocks(entry))
             return _attach_url_elicitations(result, entry, server_display_name=display_server)
         if action == "cancel":
             entry = await manager.cancel_task(task_id)
