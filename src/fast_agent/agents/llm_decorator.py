@@ -28,19 +28,20 @@ if TYPE_CHECKING:
     from fast_agent.hooks.lifecycle_hook_types import LifecycleHookType
     from fast_agent.session.trajectory import TrajectoryRecord
 
-from mcp import ListToolsResult, Tool
 from mcp_types import (
     CallToolResult,
     ContentBlock,
     EmbeddedResource,
     GetPromptResult,
     ImageContent,
+    ListToolsResult,
     Prompt,
     PromptMessage,
     ReadResourceResult,
     ResourceLink,
     TextContent,
     TextResourceContents,
+    Tool,
 )
 from opentelemetry import trace
 from pydantic import BaseModel

@@ -8,12 +8,12 @@ from enum import Enum, auto
 from types import UnionType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, get_args, get_origin
 
-from mcp import Tool
 from mcp_types import (
     CallToolRequest,
     CallToolRequestParams,
     ContentBlock,
     TextContent,
+    Tool,
 )
 from pydantic import BaseModel
 

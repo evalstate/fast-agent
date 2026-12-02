@@ -8,8 +8,7 @@ from functools import partial
 from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
-from mcp import Tool
-from mcp_types import ContentBlock, TextContent
+from mcp_types import ContentBlock, TextContent, Tool
 from openai import APIError, AsyncOpenAI, AuthenticationError, DefaultAioHttpClient, Omit
 
 from fast_agent.config import NATIVE_COMPACTION_DEFAULT, ResponsesProviderSettingsBase

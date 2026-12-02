@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -39,7 +40,6 @@ from fast_agent.ui.apply_patch_preview import (
 from fast_agent.ui.edit_file_preview import build_edit_file_preview, format_edit_file_preview
 from fast_agent.ui.message_primitives import MESSAGE_CONFIGS, MessageType
 from fast_agent.ui.message_styles import build_code_rule, format_code_tool_pill_label
-from fast_agent.ui.ptc_tool_display import PtcToolDisplay, compact_ptc_width, print_compact_ptc_rows
 from fast_agent.ui.shell_output_truncation import (
     format_shell_output_line_count,
     truncate_shell_output_lines,
@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from fast_agent.mcp.app_integrations import AppServerConfig
     from fast_agent.ptc.search import ToolSearchResult
     from fast_agent.ui.console_display import ConsoleDisplay
+    from fast_agent.ui.ptc_tool_display import PtcToolDisplay
 
 
 @dataclass(frozen=True, slots=True)
@@ -867,6 +868,8 @@ class ToolDisplay:
             or "all" in (settings.arguments, settings.results)
         ):
             return None
+        from fast_agent.ui.ptc_tool_display import PtcToolDisplay
+
         return PtcToolDisplay(
             settings,
             lambda pending, error: self._compact_event_prefix(
@@ -911,6 +914,8 @@ class ToolDisplay:
                 source_label="PTC",
             )
             return
+
+        from fast_agent.ui.ptc_tool_display import compact_ptc_width, print_compact_ptc_rows
 
         width = compact_ptc_width()
         header = self._compact_event_line(
@@ -2612,6 +2617,8 @@ class ToolDisplay:
             return
 
         try:
+            if "prompt_toolkit.application.current" not in sys.modules:
+                raise RuntimeError("prompt_toolkit not active")
             from prompt_toolkit.application.current import get_app
 
             app = get_app()

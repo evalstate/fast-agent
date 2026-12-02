@@ -14,8 +14,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
-from rich.markup import escape
-
 from fast_agent.core.exceptions import PromptExitError
 from fast_agent.integrations.hc_children import (
     HcTerminalChildren,
@@ -25,22 +23,13 @@ from fast_agent.integrations.hc_children import (
     read_hc_terminal_children,
     remove_hc_terminals,
 )
-from fast_agent.paths import resolve_home_paths
-from fast_agent.session.locking import SessionLockStore
-from fast_agent.session.session_manager import (
-    SessionInfo,
-    SessionManager,
-    display_session_name,
-    session_metadata_title,
-)
-from fast_agent.session.snapshot import load_session_snapshot
-from fast_agent.session.terminal_pointers import HcParentSessionTarget, read_terminal_pointer
-from fast_agent.ui.console import console
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from fast_agent.cli.runtime.run_request import AgentRunRequest
+    from fast_agent.session.session_manager import SessionInfo
+    from fast_agent.session.terminal_pointers import HcParentSessionTarget
 
 type HcRecoveryAction = Literal["resume", "fresh_clear", "fresh", "noop"]
 
@@ -118,6 +107,8 @@ def inspect_hc_recovery(request: AgentRunRequest) -> HcRecoveryPlan | None:
                 interrupted_session=None,
                 children=children,
             )
+        from fast_agent.session.session_manager import SessionManager, display_session_name
+
         manager = SessionManager(cwd=request.workspace, home_override=request.home)
         interrupted = manager.find_interrupted_terminal_session(env.terminal_id, core_id=core_id)
         if request.resume in ("", "latest"):
@@ -144,6 +135,8 @@ def inspect_hc_recovery(request: AgentRunRequest) -> HcRecoveryPlan | None:
         )
 
     if not request.force_model_picker and request.model_base_url is None:
+        from fast_agent.session.session_manager import SessionManager
+
         manager = SessionManager(cwd=request.workspace, home_override=request.home)
         interrupted = manager.find_interrupted_terminal_session(env.terminal_id, core_id=core_id)
         if interrupted is not None:
@@ -200,6 +193,11 @@ def _available_choices(plan: HcRecoveryPlan) -> tuple[dict[str, HcRecoveryAction
 
 
 def _render_recovery_summary(plan: HcRecoveryPlan) -> None:
+    from rich.markup import escape
+
+    from fast_agent.session.session_manager import display_session_name, session_metadata_title
+    from fast_agent.ui.console import console
+
     parts: list[str] = []
     if plan.interrupted_session is not None:
         parts.append("an interrupted session")
@@ -235,6 +233,11 @@ def _render_recovery_summary(plan: HcRecoveryPlan) -> None:
 
 
 def _prompt_recovery_choice(plan: HcRecoveryPlan) -> HcRecoveryAction:
+    from rich.markup import escape
+
+    from fast_agent.session.session_manager import display_session_name
+    from fast_agent.ui.console import console
+
     choices, default_key = _available_choices(plan)
     _render_recovery_summary(plan)
     console.print()
@@ -315,6 +318,10 @@ async def resolve_hc_startup_recovery(
     if action == "fresh_clear":
         removed, failed = await asyncio.to_thread(remove_hc_terminals, plan.stopped_by_restart)
         if failed:
+            from rich.markup import escape
+
+            from fast_agent.ui.console import console
+
             console.print(
                 "[yellow]Warning: could not remove hc terminal(s): "
                 f"{escape(', '.join(failed))}[/yellow]"
@@ -335,6 +342,8 @@ def _retire_declined_session(
     core_id: str | None,
     expected_updated_at: datetime | None = None,
 ) -> None:
+    from fast_agent.session.session_manager import SessionManager
+
     manager = SessionManager(
         cwd=request.workspace,
         home_override=request.home,
@@ -370,6 +379,11 @@ def resolve_hc_parent_session(request: AgentRunRequest) -> HcParentSessionTarget
     core_id = read_hc_core_id()
     if not core_id:
         return None
+
+    from fast_agent.paths import resolve_home_paths
+    from fast_agent.session.locking import SessionLockStore
+    from fast_agent.session.snapshot import load_session_snapshot
+    from fast_agent.session.terminal_pointers import HcParentSessionTarget, read_terminal_pointer
 
     pointer = read_terminal_pointer(core_id, self_info.parent)
     if pointer is None:

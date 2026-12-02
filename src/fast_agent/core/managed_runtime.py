@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from fast_agent import config
-from fast_agent.agents.subagent_tool import install_subagent_tool
+from fast_agent.agents.subagent_directive import SUBAGENT_DIRECTIVE
 from fast_agent.core.agent_app import AgentApp, AgentCardLoadResult, AgentRefreshResult
 from fast_agent.core.card_tool_attachment import load_and_attach_card_tool_agents
 from fast_agent.core.default_agent import agent_is_default, resolve_default_agent_name
@@ -17,7 +18,6 @@ from fast_agent.core.direct_factory import (
     create_agents_in_dependency_order,
 )
 from fast_agent.core.exceptions import AgentConfigError
-from fast_agent.core.harness_tools import set_harness_tools
 from fast_agent.core.instruction_refresh import rebuild_agent_instruction
 from fast_agent.core.instruction_utils import apply_instruction_context
 from fast_agent.core.logging.logger import get_logger
@@ -57,6 +57,26 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 _DEFAULT_CLI_AGENT_PLACEHOLDER = "agent"
+
+
+def _sync_subagent_tool(agent: "AgentProtocol") -> None:
+    if (
+        (agent.config.tool_only or agent.config.subagents is False)
+        and SUBAGENT_DIRECTIVE not in agent.instruction
+        and "fast_agent.agents.subagent_tool" not in sys.modules
+    ):
+        return
+    from fast_agent.agents.subagent_tool import install_subagent_tool
+
+    install_subagent_tool(agent)
+
+
+def _sync_harness_tools(agent: "AgentProtocol") -> None:
+    if not agent.config.harness_tools and "fast_agent.core.harness_tools" not in sys.modules:
+        return
+    from fast_agent.core.harness_tools import set_harness_tools
+
+    set_harness_tools(agent)
 
 
 class ManagedRuntimeMixin:
@@ -274,8 +294,8 @@ class ManagedRuntimeMixin:
 
         for agent in instance.agents.values():
             apply_subagent_runtime_policy(agent.config, runtime.subagent_policy)
-            install_subagent_tool(agent)
-            set_harness_tools(agent)
+            _sync_subagent_tool(agent)
+            _sync_harness_tools(agent)
 
         restore_result = None
         if runtime.resume_requested:
@@ -404,8 +424,8 @@ class ManagedRuntimeMixin:
 
         for agent in updated_agents.values():
             apply_subagent_runtime_policy(agent.config, runtime.subagent_policy)
-            install_subagent_tool(agent)
-            set_harness_tools(agent)
+            _sync_subagent_tool(agent)
+            _sync_harness_tools(agent)
 
         if not runtime.is_acp_server_mode:
             validate_final_provider_state(updated_agents)

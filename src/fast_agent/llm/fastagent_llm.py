@@ -21,8 +21,7 @@ from typing import (
     cast,
 )
 
-from mcp import Tool
-from mcp_types import GetPromptResult
+from mcp_types import GetPromptResult, Tool
 from pydantic_core import from_json
 
 from fast_agent.constants import (

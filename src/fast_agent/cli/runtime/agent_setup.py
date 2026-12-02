@@ -25,7 +25,6 @@ from fast_agent.core.exceptions import (
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.reasoning_effort import reasoning_setting_telemetry_value
 from fast_agent.mcp.connect_targets import redact_mcp_url
-from fast_agent.mcp.failures import MCPFailure, classify_mcp_failure, render_mcp_failure
 from fast_agent.session.locking import SessionCheckpointBusyError
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.ui.interactive_diagnostics import write_interactive_trace
@@ -99,6 +98,7 @@ if TYPE_CHECKING:
 
     from fast_agent.core.agent_app import AgentApp
     from fast_agent.core.harness import HarnessSession
+    from fast_agent.mcp.failures import MCPFailure
     from fast_agent.mcp_server_registry import ServerRegistry
     from fast_agent.session.session_manager import SessionManager
     from fast_agent.types import PromptMessageExtended
@@ -1697,6 +1697,8 @@ def _classify_cli_mcp_failure(
         input_ref = request.config_path or server_name or "MCP configuration"
         explicit_auth = False
 
+    from fast_agent.mcp.failures import classify_mcp_failure
+
     return classify_mcp_failure(
         cause,
         server_name=server_name,
@@ -1773,6 +1775,8 @@ async def run_agent_request(request: AgentRunRequest) -> None:
         )
         await _rollback_cli_startup(fast, request)
         if failure is not None:
+            from fast_agent.mcp.failures import render_mcp_failure
+
             typer.echo(render_mcp_failure(failure, output_format="cli"), err=True)
             raise SystemExit(1) from exc
         raise

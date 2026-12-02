@@ -13,11 +13,11 @@ from mcp_types import TextContent
 from rich.console import Group
 from rich.text import Text
 
+from fast_agent.constants import EVENTS_TOOL_NAME
 from fast_agent.mcp.tool_result_metadata import (
     get_tool_result_media_preview,
     tool_result_display_metadata,
 )
-from fast_agent.tools.events_tool import EVENTS_TOOL_NAME
 from fast_agent.tools.shell_process import process_result_metadata
 from fast_agent.ui import console
 from fast_agent.ui.display_suppression import display_tools_enabled

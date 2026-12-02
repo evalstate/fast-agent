@@ -4,7 +4,8 @@ These decorators provide type-safe function signatures and IDE support
 for creating agents in the DirectFastAgent framework.
 """
 
-from collections.abc import Callable, Coroutine
+from __future__ import annotations
+
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -17,11 +18,15 @@ from typing import (
     overload,
 )
 
-from mcp.client.session import ElicitationFnT
 from pydantic import AnyUrl
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Coroutine
+
     from fastmcp.tools import FunctionTool
+    from mcp.client.session import ElicitationFnT
+
+    from fast_agent.types import RequestParams
 
 from fast_agent.agents.agent_types import (
     AgentConfig,
@@ -43,7 +48,6 @@ from fast_agent.core.function_tool_support import (
 from fast_agent.core.template_escape import protect_escaped_braces, restore_escaped_braces
 from fast_agent.io.source_resolver import read_text_source
 from fast_agent.skills import SKILLS_DEFAULT
-from fast_agent.types import RequestParams
 
 # Type variables for the decorated function
 P = ParamSpec("P")  # Parameters

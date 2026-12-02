@@ -18,6 +18,7 @@ from fast_agent.commands.model_capabilities import resolve_resolved_model
 from fast_agent.constants import (
     BUILTIN_SUBAGENT_TOOL_NAME,
     DEFAULT_PTC_OUTPUT_BYTE_LIMIT,
+    EVENTS_TOOL_NAME,
     OPENAI_COMPACTION_TRIGGER,
 )
 from fast_agent.context import Context
@@ -49,7 +50,6 @@ from fast_agent.ptc.vocabulary import (
     is_builtin_function_metadata,
     is_builtin_tool,
 )
-from fast_agent.tools.events_tool import EVENTS_TOOL_NAME
 from fast_agent.tools.file_read_access import SandboxFileReads
 from fast_agent.tools.filesystem_tool_definitions import (
     READ_TEXT_FILE_TOOL_NAME,
