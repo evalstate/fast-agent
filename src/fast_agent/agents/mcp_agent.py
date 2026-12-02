@@ -108,7 +108,7 @@ from fast_agent.ptc.catalog import (
     unavailable_tool_message,
 )
 from fast_agent.ptc.store import SandboxStore  # noqa: TC001 - runtime type hints
-from fast_agent.ptc.vocabulary import is_builtin_function_metadata
+from fast_agent.ptc.vocabulary import is_builtin_function_metadata, is_builtin_tool
 from fast_agent.skills import SKILLS_DEFAULT, SkillManifest
 from fast_agent.skills.registry import SkillRegistry
 from fast_agent.tools.codex_web_search import CodexWebSearchAdapter
@@ -2444,9 +2444,11 @@ class McpAgent(ABC, ToolAgent):
         ]
         local_tools = await self._additional_runtime_tools()
         if ptc_runtime is None:
+            builtin_by_name = {tool.name: tool for tool in local_tools if is_builtin_tool(tool)}
+            effective_local_tools = [builtin_by_name.get(tool.name, tool) for tool in local_tools]
             merged_tools = list(mcp_tools)
             self._append_unique_tools(
-                merged_tools, {tool.name for tool in merged_tools}, local_tools
+                merged_tools, {tool.name for tool in merged_tools}, effective_local_tools
             )
             return ListToolsResult(tools=merged_tools)
 
@@ -2731,22 +2733,20 @@ class McpAgent(ABC, ToolAgent):
 
     async def _additional_runtime_tools(self) -> list[Tool]:
         self._sync_plugin_tools()
-        tools: list[Tool] = []
-        seen_names: set[str] = set()
-        self._append_unique_tools(tools, seen_names, self._terminal_runtime_tools())
-        self._append_unique_tools(tools, seen_names, self._filesystem_runtime_tools())
-        self._append_unique_tools(tools, seen_names, self._image_gen_runtime_tools())
+        tools = list((await super().list_tools()).tools)
+        tools.extend(self._terminal_runtime_tools())
+        tools.extend(self._filesystem_runtime_tools())
+        tools.extend(self._image_gen_runtime_tools())
         skill_tool = self._skill_reader_fallback_tool()
         if skill_tool is not None:
-            self._append_unique_tools(tools, seen_names, (skill_tool,))
-        self._append_unique_tools(tools, seen_names, (await super().list_tools()).tools)
+            tools.append(skill_tool)
         events_tool = self._events_runtime_tool()
-        if events_tool is not None:
-            self._append_unique_tools(tools, seen_names, (events_tool,))
+        if events_tool is not None and all(tool.name != events_tool.name for tool in tools):
+            tools.append(events_tool)
         human_tool = self._human_input_runtime_tool()
         # ToolAgent may already install its own human input tool under the same name.
-        if human_tool is not None:
-            self._append_unique_tools(tools, seen_names, (human_tool,))
+        if human_tool is not None and all(tool.name != human_tool.name for tool in tools):
+            tools.append(human_tool)
         return tools
 
     def _terminal_runtime_tools(self) -> list[Tool]:

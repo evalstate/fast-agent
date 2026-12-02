@@ -666,8 +666,6 @@ def _refresh_provider_plugins(
         no_home = ctx.settings._fast_agent_no_home
         if ctx.settings._fast_agent_home_source == "cli" and ctx.settings._fast_agent_home:
             home_override = ctx.settings._fast_agent_home
-        elif ctx.settings.home:
-            home_override = ctx.settings.home
     settings = get_settings(
         config_path=str(config_path),
         home=home_override,
