@@ -1,4 +1,4 @@
-"""Tests for transport-level SSRF & peer-pinning enforcement in MCP client_gateway."""
+"""Tests for transport-level SSRF enforcement in MCP client_gateway."""
 
 from __future__ import annotations
 
@@ -48,8 +48,8 @@ async def test_safe_async_http_transport_blocks_non_https_and_private_dns_rebind
 
 
 @pytest.mark.asyncio
-async def test_safe_network_backend_pins_validated_ip_and_allows_opted_in_loopback() -> None:
-    """Explicitly opted-in loopback origin connects via validated IP; non-opted-in loopback is blocked."""
+async def test_safe_async_http_transport_blocks_unlisted_and_allows_opted_in_loopback() -> None:
+    """Explicitly opted-in loopback origin is permitted; non-opted-in loopback is blocked."""
 
     class _OkHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -214,6 +214,95 @@ async def test_http_only_loopback_opt_in_does_not_allow_https_and_ipv6_falls_bac
                         f"{http_origin}/ping",
                         timeout=httpx2.Timeout(5.0, connect=0.035),
                     )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resolved_ips",
+    [
+        ["93.184.216.34"],
+        ["127.0.0.1", "93.184.216.34"],
+    ],
+)
+async def test_allowed_loopback_origin_blocks_non_loopback_and_mixed_dns_answers(
+    monkeypatch: pytest.MonkeyPatch,
+    resolved_ips: list[str],
+) -> None:
+    loop = asyncio.get_running_loop()
+
+    async def _fake_getaddrinfo(host: str, port: int, *args: Any, **kwargs: Any):
+        del host, args, kwargs
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)) for ip in resolved_ips]
+
+    monkeypatch.setattr(loop, "getaddrinfo", _fake_getaddrinfo)
+    transport = client_gateway._SafeAsyncHTTPTransport(
+        allowed_local_origins=["http://foo.localhost:8080"]
+    )
+    async with httpx2.AsyncClient(transport=transport) as client:
+        with pytest.raises(RuntimeError, match="resolved to non-loopback address '93.184.216.34'"):
+            await client.get("http://foo.localhost:8080/mcp")
+
+
+@pytest.mark.asyncio
+async def test_allow_any_loopback_sentinel_is_ignored_and_multicast_is_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = client_gateway._SafeAsyncHTTPTransport(
+        allowed_local_origins=["__allow_any_loopback__"]
+    )
+    async with httpx2.AsyncClient(transport=transport) as client:
+        with pytest.raises(RuntimeError, match="loopback origin 'http://127.0.0.1:8080'"):
+            await client.get("http://127.0.0.1:8080/mcp")
+
+        loop = asyncio.get_running_loop()
+
+        async def _multicast_dns(host: str, port: int, *args: Any, **kwargs: Any):
+            del host, args, kwargs
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("224.0.0.1", port))]
+
+        monkeypatch.setattr(loop, "getaddrinfo", _multicast_dns)
+        with pytest.raises(
+            RuntimeError, match="resolved to private/non-global address '224.0.0.1'"
+        ):
+            await client.get("https://multicast.example.com/mcp")
+
+
+@pytest.mark.asyncio
+async def test_redirects_to_unlisted_loopback_or_private_ip_are_blocked() -> None:
+    """HTTP 302 redirects to unlisted loopback or link-local IMDS IPs are blocked on the redirect hop."""
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_GET(self) -> None:
+            target = (
+                "http://127.0.0.1:9999/secret"
+                if self.path == "/to-loopback"
+                else "https://169.254.169.254/latest/meta-data"
+            )
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        origin = f"http://127.0.0.1:{port}"
+        transport = client_gateway._SafeAsyncHTTPTransport(allowed_local_origins=[origin])
+        async with httpx2.AsyncClient(transport=transport, follow_redirects=True) as client:
+            with pytest.raises(RuntimeError, match="loopback origin 'http://127.0.0.1:9999'"):
+                await client.get(f"{origin}/to-loopback")
+
+            with pytest.raises(
+                RuntimeError, match="resolved to private/non-global address '169.254.169.254'"
+            ):
+                await client.get(f"{origin}/to-imds")
     finally:
         server.shutdown()
         server.server_close()

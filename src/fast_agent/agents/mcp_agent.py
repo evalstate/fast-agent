@@ -2623,8 +2623,28 @@ class McpAgent(ABC, ToolAgent):
 
         return _factory
 
+    def _reserved_runtime_tool_names(self) -> set[str]:
+        names = {
+            tool.name
+            for tool in (
+                *self._terminal_runtime_tools(),
+                *self._filesystem_runtime_tools(),
+                *self._image_gen_runtime_tools(),
+            )
+        }
+        skill_tool = self._skill_reader_fallback_tool()
+        if skill_tool is not None:
+            names.add(skill_tool.name)
+        elif self._skill_reader is not None:
+            names.add(READ_SKILL_TOOL_NAME)
+        human_tool = self._human_input_runtime_tool()
+        if human_tool is not None:
+            names.add(human_tool.name)
+        return names
+
     def _sync_plugin_tools(self, *, force_reload: bool = False) -> None:
         desired = {spec.name: spec for spec in self._active_plugin_tool_specs()}
+        reserved_runtime_names = self._reserved_runtime_tool_names()
 
         reloaded_aliases: dict[str, str] = {}
 
@@ -2638,6 +2658,7 @@ class McpAgent(ABC, ToolAgent):
                 or desired_spec is None
                 or current_spec != desired_spec
                 or not still_installed
+                or installed_name in reserved_runtime_names
             ):
                 if (
                     installed_name != declared_name
@@ -2648,8 +2669,7 @@ class McpAgent(ABC, ToolAgent):
                 if still_installed:
                     self.remove_tool(installed_name)
                 if (
-                    desired_spec is None
-                    and installed_name != declared_name
+                    installed_name != declared_name
                     and self._ptc._displaced_functions.get(declared_name) is owned_tool
                 ):
                     self._ptc._displaced_functions.pop(declared_name, None)
@@ -2660,7 +2680,13 @@ class McpAgent(ABC, ToolAgent):
         if not desired:
             return
 
-        from fast_agent.plugins.tools import build_plugin_function_tool
+        from fast_agent.plugins.tools import (
+            build_plugin_function_tool,
+            invalidate_plugin_tool_modules,
+        )
+
+        if force_reload:
+            invalidate_plugin_tool_modules(desired.values())
 
         for spec in desired.values():
             owned_entry = self._owned_plugin_tools.get(spec.name)
@@ -2673,7 +2699,7 @@ class McpAgent(ABC, ToolAgent):
                 ):
                     continue
             target_name = reloaded_aliases.get(spec.name, spec.name)
-            if target_name in self._execution_tools:
+            if target_name in self._execution_tools or target_name in reserved_runtime_names:
                 self.logger.warning(
                     "Skipping plugin tool due to name collision with existing tool",
                     plugin_name=spec.plugin_name,
@@ -2684,7 +2710,7 @@ class McpAgent(ABC, ToolAgent):
                 fast_tool = build_plugin_function_tool(
                     spec,
                     context_factory=self._make_plugin_tool_context_factory(spec.plugin_name),
-                    force_reload=force_reload,
+                    force_reload=False,
                 )
             except Exception as exc:
                 self.logger.warning(
@@ -2705,20 +2731,22 @@ class McpAgent(ABC, ToolAgent):
 
     async def _additional_runtime_tools(self) -> list[Tool]:
         self._sync_plugin_tools()
-        tools = list((await super().list_tools()).tools)
-        tools.extend(self._terminal_runtime_tools())
-        tools.extend(self._filesystem_runtime_tools())
-        tools.extend(self._image_gen_runtime_tools())
+        tools: list[Tool] = []
+        seen_names: set[str] = set()
+        self._append_unique_tools(tools, seen_names, self._terminal_runtime_tools())
+        self._append_unique_tools(tools, seen_names, self._filesystem_runtime_tools())
+        self._append_unique_tools(tools, seen_names, self._image_gen_runtime_tools())
         skill_tool = self._skill_reader_fallback_tool()
         if skill_tool is not None:
-            tools.append(skill_tool)
+            self._append_unique_tools(tools, seen_names, (skill_tool,))
+        self._append_unique_tools(tools, seen_names, (await super().list_tools()).tools)
         events_tool = self._events_runtime_tool()
-        if events_tool is not None and all(tool.name != events_tool.name for tool in tools):
-            tools.append(events_tool)
+        if events_tool is not None:
+            self._append_unique_tools(tools, seen_names, (events_tool,))
         human_tool = self._human_input_runtime_tool()
         # ToolAgent may already install its own human input tool under the same name.
-        if human_tool is not None and all(tool.name != human_tool.name for tool in tools):
-            tools.append(human_tool)
+        if human_tool is not None:
+            self._append_unique_tools(tools, seen_names, (human_tool,))
         return tools
 
     def _terminal_runtime_tools(self) -> list[Tool]:

@@ -43,6 +43,7 @@ from fast_agent.commands.handlers.shared import (
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.config import find_config_in_directory, get_settings
 from fast_agent.home import PREFERRED_CONFIG_FILENAME
+from fast_agent.interfaces import PluginToolsAware
 from fast_agent.marketplace.formatting import (
     format_installed_revision_display,
     format_source_provenance,
@@ -83,7 +84,6 @@ if TYPE_CHECKING:
         LocalPlugin,
         MarketplacePlugin,
         PluginPostUserTurnSpec,
-        PluginToolSpec,
         PluginUpdateInfo,
     )
 
@@ -105,17 +105,6 @@ class _PluginPostUserTurnProvider(Protocol):
         specs: Sequence["PluginPostUserTurnSpec"],
         *,
         config: Mapping[str, Mapping[str, object]],
-    ) -> None: ...
-
-
-@runtime_checkable
-class _PluginToolsProvider(Protocol):
-    def set_plugin_tools(
-        self,
-        specs: Sequence["PluginToolSpec"],
-        *,
-        config: Mapping[str, Mapping[str, object]] | None = None,
-        force_reload: bool = False,
     ) -> None: ...
 
 
@@ -671,7 +660,19 @@ def _refresh_provider_plugins(
     *,
     force_reload: bool = False,
 ) -> None:
-    settings = get_settings(config_path=str(config_path))
+    home_override: str | None = None
+    no_home = False
+    if ctx.settings is not None:
+        no_home = ctx.settings._fast_agent_no_home
+        if ctx.settings._fast_agent_home_source == "cli" and ctx.settings._fast_agent_home:
+            home_override = ctx.settings._fast_agent_home
+        elif ctx.settings.home:
+            home_override = ctx.settings.home
+    settings = get_settings(
+        config_path=str(config_path),
+        home=home_override,
+        no_home=no_home,
+    )
     if ctx.settings is not None:
         ctx.settings._plugin_tools = settings._plugin_tools
         ctx.settings._plugin_post_user_turn = settings._plugin_post_user_turn
@@ -687,23 +688,20 @@ def _refresh_provider_plugins(
             settings._plugin_post_user_turn,
             config=settings.plugins.config,
         )
-    if isinstance(provider, _PluginToolsProvider):
+    if isinstance(provider, PluginToolsAware):
         provider.set_plugin_tools(
             settings._plugin_tools,
             config=settings.plugins.config,
             force_reload=force_reload,
         )
     else:
-        registered = getattr(provider, "registered_agents", None)
-        if callable(registered):
-            for agent in registered().values():
-                setter = getattr(agent, "set_plugin_tools", None)
-                if callable(setter):
-                    setter(
-                        settings._plugin_tools,
-                        config=settings.plugins.config,
-                        force_reload=force_reload,
-                    )
+        for agent in provider.registered_agents().values():
+            if isinstance(agent, PluginToolsAware):
+                agent.set_plugin_tools(
+                    settings._plugin_tools,
+                    config=settings.plugins.config,
+                    force_reload=force_reload,
+                )
 
 
 async def handle_list_plugins(ctx: CommandContext, *, agent_name: str) -> CommandOutcome:

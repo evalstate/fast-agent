@@ -2,22 +2,107 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import inspect
+import sys
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, get_type_hints
 
+from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.plugins.models import PluginToolContext, PluginToolSpec
 from fast_agent.tools.function_tool_loader import DefaultFunctionTool, build_default_function_tool
 from fast_agent.tools.python_file_loader import (
     PythonCallableLoadMessages,
-    load_callable_from_file_spec,
+    parse_callable_file_spec,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
+    from types import ModuleType
+
+_MISSING = object()
+
+_PLUGIN_TOOL_LOAD_MESSAGES = PythonCallableLoadMessages(
+    invalid_spec="Invalid plugin tool handler '{spec}'. Expected 'module.py:function'",
+    module_not_found="Plugin tool module file not found for '{spec}'",
+    module_spec_failed="Failed to create module spec for plugin tool handler '{spec}'",
+    import_failed="Failed to import plugin tool module for '{spec}'",
+    callable_not_found="Plugin tool function '{func_name}' not found for '{spec}'",
+    not_callable="Plugin tool target '{func_name}' is not callable for '{spec}'",
+)
+
+_PLUGIN_TOOL_MODULE_CACHE: dict[Path, ModuleType] = {}
+
+
+def _resolve_plugin_module_path(module_path_text: str) -> Path:
+    module_path = Path(module_path_text)
+    if not module_path.is_absolute():
+        return (Path.cwd() / module_path).resolve()
+    return module_path.resolve()
+
+
+def _plugin_tool_module_name(module_path: Path) -> str:
+    digest = hashlib.sha256(str(module_path).encode("utf-8")).hexdigest()[:16]
+    return f"_plugin_tool_{module_path.stem}_{digest}"
+
+
+def _invalidate_module_path(module_path: Path) -> None:
+    with suppress(OSError, ValueError):
+        pyc_path = Path(importlib.util.cache_from_source(str(module_path)))
+        if pyc_path.is_file():
+            pyc_path.unlink()
+    _PLUGIN_TOOL_MODULE_CACHE.pop(module_path, None)
+    sys.modules.pop(_plugin_tool_module_name(module_path), None)
+
+
+def invalidate_plugin_tool_modules(specs: Iterable[PluginToolSpec]) -> None:
+    """Drop cached plugin tool modules and bytecode for the given tool specs."""
+    invalidated = False
+    for spec in specs:
+        module_path_str, sep, _ = spec.handler.rpartition(":")
+        if sep and module_path_str.strip():
+            _invalidate_module_path(_resolve_plugin_module_path(module_path_str.strip()))
+            invalidated = True
+    if invalidated:
+        importlib.invalidate_caches()
+
+
+def _load_plugin_tool_module(module_path: Path, *, raw_spec: str) -> ModuleType:
+    cached = _PLUGIN_TOOL_MODULE_CACHE.get(module_path)
+    if cached is not None:
+        return cached
+
+    if not module_path.exists():
+        raise AgentConfigError(
+            _PLUGIN_TOOL_LOAD_MESSAGES.module_not_found.format(spec=raw_spec),
+            f"Resolved path: {module_path}",
+        )
+
+    module_name = _plugin_tool_module_name(module_path)
+    spec_obj = importlib.util.spec_from_file_location(module_name, module_path)
+    if spec_obj is None or spec_obj.loader is None:
+        raise AgentConfigError(
+            _PLUGIN_TOOL_LOAD_MESSAGES.module_spec_failed.format(spec=raw_spec),
+            f"Resolved path: {module_path}",
+        )
+
+    module = importlib.util.module_from_spec(spec_obj)
+    # Decorators and postponed annotations resolve types through sys.modules.
+    sys.modules[module_name] = module
+    try:
+        spec_obj.loader.exec_module(module)
+    except Exception as exc:
+        sys.modules.pop(module_name, None)
+        raise AgentConfigError(
+            _PLUGIN_TOOL_LOAD_MESSAGES.import_failed.format(spec=raw_spec),
+            str(exc),
+        ) from exc
+
+    _PLUGIN_TOOL_MODULE_CACHE[module_path] = module
+    return module
 
 
 def load_plugin_tool_callable(
@@ -26,26 +111,34 @@ def load_plugin_tool_callable(
     force_reload: bool = False,
 ) -> Callable[..., Any]:
     """Load a plugin tool handler callable from its resolved file spec."""
-    if force_reload:
-        module_path_str, sep, _ = spec.handler.rpartition(":")
-        if sep and module_path_str:
-            with suppress(OSError, ValueError):
-                pyc_path = Path(importlib.util.cache_from_source(module_path_str))
-                if pyc_path.is_file():
-                    pyc_path.unlink()
-        importlib.invalidate_caches()
-    return load_callable_from_file_spec(
+    parsed_spec = parse_callable_file_spec(
         spec.handler,
-        module_name_prefix="_plugin_tool",
-        messages=PythonCallableLoadMessages(
-            invalid_spec="Invalid plugin tool handler '{spec}'. Expected 'module.py:function'",
-            module_not_found="Plugin tool module file not found for '{spec}'",
-            module_spec_failed="Failed to create module spec for plugin tool handler '{spec}'",
-            import_failed="Failed to import plugin tool module for '{spec}'",
-            callable_not_found="Plugin tool function '{func_name}' not found for '{spec}'",
-            not_callable="Plugin tool target '{func_name}' is not callable for '{spec}'",
-        ),
+        invalid_message=_PLUGIN_TOOL_LOAD_MESSAGES.invalid_spec,
     )
+    module_path = _resolve_plugin_module_path(parsed_spec.module_path_text)
+    if force_reload:
+        _invalidate_module_path(module_path)
+        importlib.invalidate_caches()
+
+    module = _load_plugin_tool_module(module_path, raw_spec=spec.handler)
+    func = getattr(module, parsed_spec.callable_name, _MISSING)
+    if func is _MISSING:
+        raise AgentConfigError(
+            _PLUGIN_TOOL_LOAD_MESSAGES.callable_not_found.format(
+                func_name=parsed_spec.callable_name,
+                spec=spec.handler,
+            ),
+            f"Module path: {module_path}",
+        )
+    if not callable(func):
+        raise AgentConfigError(
+            _PLUGIN_TOOL_LOAD_MESSAGES.not_callable.format(
+                func_name=parsed_spec.callable_name,
+                spec=spec.handler,
+            ),
+            f"Module path: {module_path}",
+        )
+    return func
 
 
 def _accepts_plugin_tool_context(sig: inspect.Signature) -> bool:
@@ -176,5 +269,6 @@ __all__ = [
     "PluginToolContext",
     "PluginToolSpec",
     "build_plugin_function_tool",
+    "invalidate_plugin_tool_modules",
     "load_plugin_tool_callable",
 ]

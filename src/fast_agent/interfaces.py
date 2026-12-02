@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from fast_agent.llm.model_info import ModelInfo
     from fast_agent.llm.resolved_model import ResolvedModelSpec
     from fast_agent.mcp.provider_management import ProviderManagedMCPState
+    from fast_agent.plugins.models import PluginToolSpec
     from fast_agent.tools.execution_environment import ShellRuntimeInfo
 
 __all__ = [
@@ -61,6 +62,7 @@ __all__ = [
     "ModelDumpable",
     "ModelFactoryFunctionProtocol",
     "ModelT",
+    "PluginToolsAware",
     "ShellRuntimeInfoProvider",
     "ShellRuntimeProvider",
     "StreamingAgentProtocol",
@@ -484,6 +486,19 @@ class CardToolProvider(Protocol):
 
     @property
     def card_tool_names(self) -> Collection[str]: ...
+
+
+@runtime_checkable
+class PluginToolsAware(Protocol):
+    """Optional capability for providers or agents that accept live plugin tool updates."""
+
+    def set_plugin_tools(
+        self,
+        specs: Sequence["PluginToolSpec"],
+        *,
+        config: Mapping[str, Mapping[str, object]] | None = None,
+        force_reload: bool = False,
+    ) -> None: ...
 
 
 @runtime_checkable

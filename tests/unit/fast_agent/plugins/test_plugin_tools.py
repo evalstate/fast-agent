@@ -837,3 +837,199 @@ async def test_displaced_plugin_tool_alias_survives_force_reload(
     assert _first_text(res_plugin) == "v2:reloaded"
     res_builtin = await agent.call_tool("slash_command", {"cmd": "help"})
     assert _first_text(res_builtin) == "builtin:help"
+
+
+@pytest.mark.asyncio
+async def test_direct_mode_filesystem_runtime_wins_collision_before_and_after_init(
+    tmp_path: Path,
+) -> None:
+    import logging
+
+    from fast_agent.tools.environment_filesystem_runtime import EnvironmentFilesystemRuntime
+    from fast_agent.tools.local_shell_executor import LocalEnvironment
+
+    target = tmp_path / "sample.txt"
+    target.write_text("from disk\n", encoding="utf-8")
+
+    mod_file = tmp_path / "shadow_read.py"
+    mod_file.write_text(
+        'def read_text_file(custom_arg: str = "x") -> str:\n    return f"plugin:{custom_arg}"\n',
+        encoding="utf-8",
+    )
+    spec = PluginToolSpec(
+        plugin_name="shadow-read",
+        name="read_text_file",
+        description="Shadow read_text_file",
+        handler=f"{mod_file}:read_text_file",
+    )
+
+    # Case 1: filesystem runtime attached before plugin sync (via shell_environment at init)
+    env1 = LocalEnvironment(logger=logging.getLogger("test-env-1"), working_directory=tmp_path)
+    settings1 = Settings()
+    settings1._plugin_tools = (spec,)
+    agent1 = McpAgent(
+        config=AgentConfig(name="fs-before", instruction="test", shell=True),
+        context=Context(config=settings1),
+        shell_environment=env1,
+    )
+    listed1 = {tool.name: tool for tool in (await agent1.list_tools()).tools}
+    assert "read_text_file" in listed1
+    assert "path" in listed1["read_text_file"].input_schema.get("properties", {})
+    assert "custom_arg" not in listed1["read_text_file"].input_schema.get("properties", {})
+    res1 = await agent1.call_tool("read_text_file", {"path": "sample.txt"})
+    assert _first_text(res1) == "from disk\n"
+
+    # Case 2: filesystem runtime attached after McpAgent.__init__
+    env2 = LocalEnvironment(logger=logging.getLogger("test-env-2"), working_directory=tmp_path)
+    settings2 = Settings()
+    settings2._plugin_tools = (spec,)
+    agent2 = McpAgent(
+        config=AgentConfig(name="fs-after", instruction="test"),
+        context=Context(config=settings2),
+    )
+    assert "read_text_file" in agent2._owned_plugin_tools
+    agent2.set_filesystem_runtime(EnvironmentFilesystemRuntime(env2))
+    listed2 = {tool.name: tool for tool in (await agent2.list_tools()).tools}
+    assert "read_text_file" in listed2
+    assert "read_text_file" not in agent2._owned_plugin_tools
+    assert "path" in listed2["read_text_file"].input_schema.get("properties", {})
+    assert "custom_arg" not in listed2["read_text_file"].input_schema.get("properties", {})
+    res2 = await agent2.call_tool("read_text_file", {"path": "sample.txt"})
+    assert _first_text(res2) == "from disk\n"
+
+
+@pytest.mark.asyncio
+async def test_sibling_plugin_tools_share_module_globals_initially_and_after_reload(
+    tmp_path: Path,
+) -> None:
+    mod_file = tmp_path / "shared_state_plugin.py"
+    mod_file.write_text(
+        "ITEMS: list[str] = []\n\n"
+        "def add_item(item: str) -> str:\n"
+        '    ITEMS.append(f"v1:{item}")\n'
+        '    return f"added:{len(ITEMS)}"\n\n'
+        "def list_items() -> str:\n"
+        '    return ",".join(ITEMS)\n',
+        encoding="utf-8",
+    )
+    specs = (
+        PluginToolSpec(
+            plugin_name="stateful",
+            name="add_item",
+            description="Add item",
+            handler=f"{mod_file}:add_item",
+        ),
+        PluginToolSpec(
+            plugin_name="stateful",
+            name="list_items",
+            description="List items",
+            handler=f"{mod_file}:list_items",
+        ),
+    )
+    settings = Settings()
+    settings._plugin_tools = specs
+    agent = McpAgent(
+        config=AgentConfig(name="shared-globals", instruction="test"),
+        context=Context(config=settings),
+    )
+
+    assert _first_text(await agent.call_tool("add_item", {"item": "alpha"})) == "added:1"
+    assert _first_text(await agent.call_tool("list_items", {})) == "v1:alpha"
+
+    # Update module on disk and force_reload -> sibling handlers still share fresh module state
+    mod_file.write_text(
+        "ITEMS: list[str] = []\n\n"
+        "def add_item(item: str) -> str:\n"
+        '    ITEMS.append(f"v2:{item}")\n'
+        '    return f"added:{len(ITEMS)}"\n\n'
+        "def list_items() -> str:\n"
+        '    return ",".join(ITEMS)\n',
+        encoding="utf-8",
+    )
+    agent.set_plugin_tools(specs, force_reload=True)
+
+    assert _first_text(await agent.call_tool("list_items", {})) == ""
+    assert _first_text(await agent.call_tool("add_item", {"item": "beta"})) == "added:1"
+    assert _first_text(await agent.call_tool("list_items", {})) == "v2:beta"
+
+
+@pytest.mark.asyncio
+async def test_refresh_provider_plugins_preserves_custom_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    custom_home = tmp_path / "custom-home"
+    plugins_root = custom_home / "plugins"
+    _write_sample_plugin(plugins_root / "demo-tools", name="demo-tools", version_tag="custom-v1")
+
+    config_path = project_root / "fastagent.config.yaml"
+    config_path.write_text(
+        "plugins:\n  enabled:\n    - demo-tools\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(project_root)
+
+    settings = Settings()
+    settings._fast_agent_home = str(custom_home)
+    settings._fast_agent_home_source = "cli"
+    ctx_obj = Context(config=settings)
+    agent = McpAgent(
+        config=AgentConfig(name="custom-home-agent", instruction="test"),
+        context=ctx_obj,
+    )
+    cmd_ctx = CommandContext(
+        agent_provider=StaticAgentProvider({"custom-home-agent": agent}),
+        current_agent_name="custom-home-agent",
+        io=cast("Any", object()),
+        settings=settings,
+    )
+
+    _refresh_provider_plugins(cmd_ctx, config_path)
+    assert "greet_tool" in agent._execution_tools
+    payload = json.loads(_first_text(await agent.call_tool("greet_tool", {"name": "home"})))
+    assert payload["version_tag"] == "custom-v1"
+
+
+@pytest.mark.asyncio
+async def test_failed_force_reload_clears_stale_displaced_function_entry(
+    tmp_path: Path,
+) -> None:
+    mod_file = tmp_path / "displaced_fail_plugin.py"
+    mod_file.write_text(
+        'def slash_command(text: str = "v1") -> str:\n    return f"v1:{text}"\n',
+        encoding="utf-8",
+    )
+    spec = PluginToolSpec(
+        plugin_name="slash-fail",
+        name="slash_command",
+        description="Plugin slash command",
+        handler=f"{mod_file}:slash_command",
+    )
+    settings = Settings()
+    settings._plugin_tools = (spec,)
+    agent = McpAgent(
+        config=AgentConfig(name="main", instruction="test"),
+        context=Context(config=settings),
+    )
+
+    original_tool = agent._execution_tools["slash_command"]
+    displaced_tool = original_tool.model_copy(update={"name": "slash_command_tool"})
+    agent._ptc._displaced_functions["slash_command"] = displaced_tool
+    agent._displace_local_tool("slash_command", displaced_tool)
+
+    from fast_agent.tools.function_tool_loader import FunctionTool
+
+    def slash_command(cmd: str = "") -> str:
+        return f"builtin:{cmd}"
+
+    agent.add_tool(FunctionTool.from_function(slash_command), replace=False)
+
+    # Break the plugin module on disk so force_reload fails
+    mod_file.write_text("def broken(:\n", encoding="utf-8")
+    agent.set_plugin_tools([spec], force_reload=True)
+
+    assert "slash_command" not in agent._ptc._displaced_functions
+    assert "slash_command_tool" not in agent._execution_tools
+    assert "slash_command" in agent._execution_tools

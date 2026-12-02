@@ -854,3 +854,55 @@ async def test_local_environment_write_text_preserves_newlines(
     await env.write_text(str(target), content)
 
     assert target.read_bytes() == content.encode("utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+async def test_environment_filesystem_runtime_edit_file_preserves_newlines(
+    newline: str,
+) -> None:
+    env = FakeEnvironment()
+    path = "/workspace/sample.txt"
+    env.files[path] = f"first{newline}second{newline}third{newline}"
+    runtime = EnvironmentFilesystemRuntime(env, enable_edit_file=True)
+
+    result = await runtime.edit_file(
+        {
+            "path": path,
+            "old_string": "second",
+            "new_string": "SECOND",
+        }
+    )
+
+    assert result.is_error is False
+    assert env.files[path] == f"first{newline}SECOND{newline}third{newline}"
+
+
+@pytest.mark.asyncio
+async def test_local_environment_edit_file_and_apply_patch_preserve_crlf_bytes(
+    tmp_path: Path,
+) -> None:
+    env = LocalEnvironment(logger=logging.getLogger("test-local-crlf"), working_directory=tmp_path)
+    target = tmp_path / "crlf.txt"
+    target.write_bytes(b"first\r\nsecond\r\nthird\r\n")
+    runtime = EnvironmentFilesystemRuntime(
+        env,
+        enable_edit_file=True,
+        enable_apply_patch=True,
+    )
+
+    edit_res = await runtime.edit_file(
+        {
+            "path": "crlf.txt",
+            "old_string": "second",
+            "new_string": "SECOND",
+        }
+    )
+    assert edit_res.is_error is False
+    assert target.read_bytes() == b"first\r\nSECOND\r\nthird\r\n"
+
+    patch = "*** Begin Patch\n*** Update File: crlf.txt\n@@\n-SECOND\n+PATCHED\n*** End Patch\n"
+    patch_res = await runtime.apply_patch({"input": patch})
+    assert patch_res.is_error is False
+    # Untouched CRLF lines survive both LocalEnvironment.read_text and _sync_patch_outputs.
+    assert target.read_bytes() == b"first\r\nPATCHED\nthird\r\n"

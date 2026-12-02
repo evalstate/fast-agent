@@ -705,6 +705,7 @@ def apply_isolation(settings: Settings) -> None:
     settings.commands = None
     settings._plugin_post_user_turn = ()
     settings._plugin_tools = ()
+    settings._plugin_tool_call_review = ()
 
 
 def update_global_settings(settings: Settings) -> None:

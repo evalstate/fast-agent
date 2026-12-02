@@ -164,20 +164,3 @@ When upgrading any dependency listed below:
     remove the `_PRELUDE` `sorted` wrapper once upstream supports `PosixPath`
     ordering.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
-
----
-
-## `httpx2` / `httpcore2`
-
-- **Pinned-IP SSRF network backend (`src/fast_agent/mcp/client_gateway.py`)**
-  - `_SafeAsyncHTTPTransport` replaces `self._transport._pool._network_backend`
-    on `httpx2.AsyncHTTPTransport` with `_SafeNetworkBackend` so DNS resolution,
-    private-network blocking, and pinned-IP TCP connects are enforced on every
-    request and redirect.
-  - Why: `httpx2.AsyncHTTPTransport.__init__()` does not expose a public
-    `network_backend` parameter even though `httpcore2.AsyncConnectionPool`
-    accepts one.
-  - Check on upgrade: verify `AsyncHTTPTransport._pool` remains an
-    `AsyncConnectionPool` with `_network_backend`, or switch to a public
-    `network_backend` argument if added to `httpx2.AsyncHTTPTransport`.
-  - Tests: `tests/unit/fast_agent/mcp/test_client_gateway_ssrf.py`.

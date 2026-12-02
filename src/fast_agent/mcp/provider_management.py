@@ -43,6 +43,8 @@ _PROVIDER_MANAGED_UNSUPPORTED_FIELD_CHECKS: tuple[tuple[str, Callable[[object], 
     ("roots", _truthy),
     ("events", _truthy),
     ("protocol_mode", _is_not_auto),
+    ("disallow_private_networks", _truthy),
+    ("allowed_local_origins", _truthy),
 )
 
 
