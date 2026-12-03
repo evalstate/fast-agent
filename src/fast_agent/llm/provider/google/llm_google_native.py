@@ -12,13 +12,13 @@ from google.genai import (
     errors,
     types,
 )
-from mcp import Tool as McpTool
 from mcp_types import (
     CallToolRequest,
     CallToolRequestParams,
     ContentBlock,
     TextContent,
 )
+from mcp_types import Tool as McpTool
 
 from fast_agent.constants import (
     DEFAULT_MAX_ITERATIONS,

@@ -64,6 +64,7 @@ from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.agents.tool_call_planning import PlannedToolCall, plan_tool_calls
 from fast_agent.command_actions.runtime import PluginRuntime, PluginRuntimeFacade
 from fast_agent.constants import (
+    EVENTS_TOOL_NAME,
     HUMAN_INPUT_TOOL_NAME,
     should_parallelize_tool_calls,
 )
@@ -117,11 +118,6 @@ from fast_agent.tools.elicitation import (
     get_elicitation_tool,
     run_elicitation_form,
     set_elicitation_input_callback,
-)
-from fast_agent.tools.events_tool import (
-    EVENTS_TOOL_NAME,
-    build_events_tool,
-    execute_events_tool,
 )
 from fast_agent.tools.file_read_access import (
     SKILL_READER_FILE_READS,
@@ -1361,6 +1357,8 @@ class McpAgent(ABC, ToolAgent):
             if self._events_runtime_tool() is not None and (
                 builtin_only or name not in self._execution_tools
             ):
+                from fast_agent.tools.events_tool import execute_events_tool
+
                 return await execute_events_tool(self._aggregator, arguments)
 
         if name == HUMAN_INPUT_TOOL_NAME:
@@ -2854,6 +2852,8 @@ class McpAgent(ABC, ToolAgent):
     def _events_runtime_tool(self) -> Tool | None:
         if not self.events_capable_servers():
             return None
+        from fast_agent.tools.events_tool import build_events_tool
+
         return build_events_tool()
 
     def _human_input_runtime_tool(self) -> Tool | None:

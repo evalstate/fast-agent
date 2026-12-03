@@ -1,6 +1,6 @@
 from typing import Any, cast
 
-from mcp import Tool
+from mcp_types import Tool
 
 from fast_agent.llm.fastagent_llm import FastAgentLLM
 from fast_agent.llm.provider.openai.schema_sanitizer import sanitize_response_format_schema

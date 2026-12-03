@@ -45,7 +45,6 @@ from anthropic.types.beta import (
     BetaToolUseBlock,
     BetaToolUseBlockParam,
 )
-from mcp import Tool
 from mcp_types import (
     BlobResourceContents,
     CallToolRequest,
@@ -54,6 +53,7 @@ from mcp_types import (
     ContentBlock,
     EmbeddedResource,
     TextContent,
+    Tool,
 )
 from pydantic import BaseModel
 

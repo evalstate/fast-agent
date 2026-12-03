@@ -3,7 +3,6 @@ from typing import Any, TypeAlias
 
 # Import necessary types from google.genai
 from google.genai import types
-from mcp import Tool
 from mcp_types import (
     BlobResourceContents,
     CallToolRequestParams,
@@ -14,6 +13,7 @@ from mcp_types import (
     ResourceLink,
     TextContent,
     TextResourceContents,
+    Tool,
 )
 
 from fast_agent.mcp.helpers.content_helpers import (

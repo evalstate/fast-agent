@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import uuid4
 
-from mcp.types import TextContent
+from mcp_types import TextContent
 
 from fast_agent.constants import (
     COPILOT_REASONING_OPAQUE,

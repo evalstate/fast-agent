@@ -14,8 +14,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
-from mcp import Tool
-from mcp_types import ContentBlock
+from mcp_types import ContentBlock, Tool
 from rich.text import Text
 
 from fast_agent.agents.agent_types import AgentConfig
