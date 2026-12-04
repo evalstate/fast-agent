@@ -15,7 +15,7 @@ class _PluginInterfaceModule(types.ModuleType):
 
 
 def _load_hatch_build_module() -> "ModuleType":
-    module_path = Path(__file__).resolve().parents[2] / "hatch_build.py"
+    module_path = Path(__file__).resolve().parents[2] / "scripts" / "hatch_build.py"
     spec = importlib.util.spec_from_file_location("hatch_build_module", module_path)
     assert spec is not None
     loader = spec.loader

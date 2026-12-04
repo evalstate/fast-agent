@@ -104,12 +104,14 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.hooks.custom]
+path = "scripts/hatch_build.py"
 
 [tool.hatch.metadata]
 allow-direct-references = true
 
 [tool.hatch.build]
 include = [
+    "scripts/hatch_build.py",
     "src/fast_agent/**/*.py",
     "src/fast_agent/resources/**/*",
     "resources/shared/**/*",

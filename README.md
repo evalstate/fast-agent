@@ -117,21 +117,26 @@ See **[MCP Transport Diagnostics](https://fast-agent.ai/mcp/mcp-inspect-transpor
 
 ---
 
-## Inline Image Generation & Terminal Graphics
+## Built for Real Terminals & Inline Image Generation
 
-Pass `--image-gen` (or `--image-gen=<model>`) to enable built-in `generate_image` and `edit_image` tools across OpenAI/Codex, xAI, and Google. Generated and attached images render inline via Kitty, Sixel, or halfcell graphics and scroll naturally with terminal history:
+`fast-agent` runs in your real primary terminal buffer — never trapping you in an alternate-screen TUI:
+
+- **Native scrollback & copy-paste**: full terminal scrollback, native mouse selection, true ANSI colors, and themeable syntax highlighting.
+- **Modern terminal protocols**: **OSC 133** prompt marks (jump between turns in Kitty, Ghostty, WezTerm, iTerm2), **OSC 7501** live lifecycle status, and **DEC Mode 2026** synchronized output for a flicker-free inline prompt and completion menu.
+- **Inline image generation & graphics**: pass `--image-gen` (or `--image-gen=<model>`) for built-in `generate_image` and `edit_image` tools across OpenAI/Codex, xAI, and Google. Images render inline via Kitty, Sixel, or halfcell graphics and scroll naturally with terminal history — verify anytime with `fast-agent check terminal --image`.
 
 <p align="center">
-  <img src="docs/docs/assets/readme/image-gen-terminal.png" alt="fast-agent go --image-gen generating and rendering an image inline in the terminal" width="840" />
+  <img src="docs/docs/assets/readme/image-gen-terminal.png" alt="fast-agent --image-gen generating and rendering a retro cartoon space cat inline in the terminal" width="840" />
 </p>
-
-Verify your terminal's graphics protocol anytime with `fast-agent check terminal --image`.
 
 ---
 
 ## Plugins & `/stats` Usage Analytics
 
-Extend `fast-agent` with reusable slash commands and post-turn displays via `fast-agent plugins add <name>` — including `usage-tracker` (`/stats`, `/cost`, `/performance`), `edit-assistant` (`/peek`, `/edit-last`), and `session-finder`:
+Extend `fast-agent` with lightweight Python plugins installed globally or per-project (`fast-agent plugins add <name>` or `/plugins add` inside a session):
+
+- **Composable extensions**: add custom slash commands, tab-completers, and post-turn hooks/displays without forking the harness.
+- **Ready-to-use plugins**: `usage-tracker` (`/stats`, `/cost`, `/performance` with per-turn cost/TTFT bars and a multi-machine SQLite ledger), `edit-assistant` (`/peek`, `/edit-last`), and `session-finder` (cross-workspace session search).
 
 <p align="center">
   <img src="docs/docs/assets/readme/stats-dashboard.png" alt="fast-agent /stats 7d output from the usage-tracker plugin showing tokens, cost, cache hit rate, model mix, and activity rhythm" width="760" />
