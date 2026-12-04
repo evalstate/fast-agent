@@ -27,20 +27,20 @@ uv tool install -U fast-agent-mcp
 fast-agent check
 
 # Start an interactive coding session with shell + programmatic tool calling
-fast-agent go -x
+fast-agent -x
 ```
 
 Common launch flags:
 
 ```bash
 # Pick a model and enable shell + built-in subagents
-fast-agent go --model opus -xx
+fast-agent --model opus -xx
 
 # Connect directly to a remote MCP server (Streamable HTTP with OAuth)
-fast-agent go --url https://huggingface.co/mcp
+fast-agent --url https://huggingface.co/mcp
 
 # Enable built-in image generation and inline terminal rendering
-fast-agent go --image-gen
+fast-agent --image-gen
 
 # Auto-configure local models via llama.cpp
 fast-agent model llamacpp
@@ -64,11 +64,11 @@ See **[CLI Reference (`fast-agent go`)](https://fast-agent.ai/ref/go_command/)**
 
 ## Pareto-Optimal Performance with Published Traces
 
-Every harness decision in `fast-agent` is validated on **Terminal-Bench** and **DeepSWE** across both open-weights and proprietary models — with **published ATIF traces, per-trial cost breakdowns, and `atif-scan` audits** for every run.
+Every harness decision in `fast-agent` is validated on **Terminal-Bench** and **DeepSWE** across open-weights and proprietary models — benchmarked directly against leading harnesses (`Codex`, `Claude Code`, `Grok Build`, `mini-SWE-agent`) with **published ATIF traces, per-trial costs, and `atif-scan` audits**. On the Terminal-Bench 4.1 subset, `fast-agent` with GPT-6.1 Sol reaches **62.1% at $95** — outscoring Codex on the same model and approaching top Claude Code runs at ~10× lower cost.
 
 <p align="center">
   <a href="https://fast-agent.ai/benchmarks/">
-    <img src="docs/docs/assets/benchmarks/tb4-subset/cost.webp" alt="fast-agent Pareto frontier: accuracy vs cost on Terminal-Bench" width="820" />
+    <img src="docs/docs/assets/readme/pareto-harnesses.png" alt="Terminal-Bench 4.1 Pareto frontier comparing fast-agent against Codex, Claude Code, and Grok Build" width="880" />
   </a>
 </p>
 
