@@ -132,14 +132,14 @@ def test_shared_resources_single_source_of_truth() -> None:
 
 
 def test_update_exceptions_referenced_paths_exist() -> None:
-    """Keep update-exceptions.md aligned with real source files."""
-    exceptions_doc = REPO_ROOT / "update-exceptions.md"
+    """Keep docs/update-exceptions.md aligned with real source files."""
+    exceptions_doc = REPO_ROOT / "docs" / "update-exceptions.md"
     if not exceptions_doc.exists():
         return
     referenced = sorted(set(_SRC_PATH_RE.findall(exceptions_doc.read_text(encoding="utf-8"))))
-    assert referenced, "Expected update-exceptions.md to reference src/fast_agent/*.py paths"
+    assert referenced, "Expected docs/update-exceptions.md to reference src/fast_agent/*.py paths"
     missing = [p for p in referenced if not (REPO_ROOT / p).exists()]
     assert not missing, (
-        "update-exceptions.md references missing source files (update or remove stale entries):\n"
+        "docs/update-exceptions.md references missing source files (update or remove stale entries):\n"
         + "\n".join(missing)
     )

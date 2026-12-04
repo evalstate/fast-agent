@@ -1,7 +1,7 @@
 ## fast-agent contributor notes
 
 - Use `uv run` for repo scripts and examples.
-- Update `update-exceptions.md` when adding, changing, or removing private third-party SDK workarounds.
+- Update `docs/update-exceptions.md` when adding, changing, or removing private third-party SDK workarounds.
 - Validate at boundaries; avoid defensive boilerplate inside trusted internal code.
 - Prefer contract/behavior tests over symbiotic tests that restate implementation tables.
 - Prefer small, focused diffs without reformatting unrelated code.
