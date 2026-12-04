@@ -13,12 +13,16 @@ from fast_agent.cli.commands import plugins as plugins_command
 from fast_agent.cli.plugin_offer import offer_recommended_plugins
 from fast_agent.cli.update_check import check_for_update_notice, fetch_marketplace_payload
 from fast_agent.config import get_settings, update_global_settings
+from fast_agent.marketplace.source_urls import resolve_tracking_marketplace_url
 from fast_agent.marketplace.update_status import is_update_applicable
 from fast_agent.plugins.marketplace import parse_marketplace_plugins
+from fast_agent.plugins.models import InstalledPluginSource
 from fast_agent.plugins.operations import (
     check_plugin_updates_in_roots,
     install_marketplace_plugin_sync,
 )
+from fast_agent.plugins.provenance import write_installed_plugin_source
+from fast_agent.plugins.updates import find_plugin_updates
 from fast_agent.utils.versions import requirement_satisfied
 
 if TYPE_CHECKING:
@@ -174,6 +178,133 @@ def test_update_notice_agrees_with_plugins_update_and_respects_requirements(
     assert notice is not None
     assert "needs fast-agent >=0.11.0" in notice
     assert "fast-agent plugins update" not in notice
+
+
+def test_update_notice_skips_older_published_version(repo: Path, tmp_path: Path) -> None:
+    _write_plugin(repo, "alpha", version="0.4.2", reply="new")
+    _commit(repo)
+    marketplace = _publish(repo, tmp_path / "marketplace.json")
+    home = tmp_path / "home"
+    root = home / "plugins"
+    (alpha,) = [
+        p
+        for p in parse_marketplace_plugins(
+            json.loads(marketplace.read_text()), source_url=marketplace.as_posix()
+        )
+        if p.name == "alpha"
+    ]
+    install_marketplace_plugin_sync(alpha, destination_root=root)
+
+    # Simulate a stale/cached marketplace advertising an older version with a different path_oid.
+    stale_payload = json.loads(marketplace.read_text())
+    for entry in stale_payload["command_plugins"]:
+        if entry["name"] == "alpha":
+            entry["version"] = "0.4.0"
+            entry["path_oid"] = "1" * 40
+    marketplace.write_text(json.dumps(stale_payload), encoding="utf-8")
+
+    notice = check_for_update_notice(
+        home=home,
+        current_version="0.10.75",
+        fetch_latest_version=lambda: "0.10.75",
+        interval_seconds=0,
+        plugin_roots=[root],
+    )
+    assert notice is None
+
+
+def test_find_plugin_updates_unpins_commit_sha_marketplace_url_for_branch_ref(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "plugins"
+    plugin_dir = root / "session-finder"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "plugin.yaml").write_text(
+        "schema_version: 3\nname: session-finder\nversion: 0.4.2\ndescription: finder\n"
+        "commands:\n  sessions:\n    description: Run\n    handler: ./commands.py:run\n",
+        encoding="utf-8",
+    )
+    (plugin_dir / "commands.py").write_text("async def run(ctx):\n    return 'ok'\n", "utf-8")
+    pinned_sha = "8671bab1e33273e60b5f5931ea83da92de00a6dd"
+    write_installed_plugin_source(
+        plugin_dir,
+        InstalledPluginSource(
+            schema_version=1,
+            installed_via="marketplace",
+            source_origin="remote",
+            repo_url="https://github.com/fast-agent-ai/card-packs",
+            repo_ref="main",
+            repo_path="plugins/session-finder",
+            source_url=f"https://raw.githubusercontent.com/fast-agent-ai/card-packs/{pinned_sha}/marketplace.json",
+            installed_commit="0539077e08c294588db9646a6f05757453203fa9",
+            installed_path_oid="087e6e364bcab47d1b5d7aad64c35f4a8986eb6b",
+            installed_revision="0539077e08c294588db9646a6f05757453203fa9",
+            installed_at="2026-12-02T17:46:23Z",
+            content_fingerprint="sha256:" + "0" * 64,
+        ),
+    )
+
+    fetched_urls: list[str] = []
+
+    def fake_fetch(url: str) -> dict[str, object]:
+        fetched_urls.append(url)
+        return {
+            "command_plugins": [
+                {
+                    "name": "session-finder",
+                    "description": "finder",
+                    "repo_url": "https://github.com/fast-agent-ai/card-packs",
+                    "repo_ref": "main",
+                    "repo_path": "plugins/session-finder",
+                    "version": "0.4.2",
+                    "path_oid": "087e6e364bcab47d1b5d7aad64c35f4a8986eb6b",
+                }
+            ]
+        }
+
+    updates = find_plugin_updates([root], fetch_payload=fake_fetch, fast_agent_version="0.10.75")
+    assert updates == []
+    assert fetched_urls == [
+        "https://raw.githubusercontent.com/fast-agent-ai/card-packs/main/marketplace.json"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source_url", "repo_url", "repo_ref", "expected"),
+    [
+        (
+            "https://raw.githubusercontent.com/fast-agent-ai/card-packs/8671bab1e33273e60b5f5931ea83da92de00a6dd/marketplace.json",
+            "https://github.com/fast-agent-ai/card-packs",
+            "main",
+            "https://raw.githubusercontent.com/fast-agent-ai/card-packs/main/marketplace.json",
+        ),
+        (
+            "https://github.com/fast-agent-ai/card-packs/blob/8671bab1e33273e60b5f5931ea83da92de00a6dd/marketplace.json",
+            "https://github.com/fast-agent-ai/card-packs",
+            "main",
+            "https://raw.githubusercontent.com/fast-agent-ai/card-packs/main/marketplace.json",
+        ),
+        (
+            "https://raw.githubusercontent.com/fast-agent-ai/card-packs/8671bab1e33273e60b5f5931ea83da92de00a6dd/marketplace.json",
+            "https://github.com/fast-agent-ai/card-packs",
+            "8671bab1e33273e60b5f5931ea83da92de00a6dd",
+            "https://raw.githubusercontent.com/fast-agent-ai/card-packs/8671bab1e33273e60b5f5931ea83da92de00a6dd/marketplace.json",
+        ),
+        (
+            "https://raw.githubusercontent.com/other/catalog/8671bab1e33273e60b5f5931ea83da92de00a6dd/marketplace.json",
+            "https://github.com/fast-agent-ai/card-packs",
+            "main",
+            "https://raw.githubusercontent.com/other/catalog/8671bab1e33273e60b5f5931ea83da92de00a6dd/marketplace.json",
+        ),
+    ],
+)
+def test_resolve_tracking_marketplace_url(
+    source_url: str, repo_url: str, repo_ref: str, expected: str
+) -> None:
+    assert (
+        resolve_tracking_marketplace_url(source_url, repo_url=repo_url, repo_ref=repo_ref)
+        == expected
+    )
 
 
 def test_recommended_offer_installs_once_and_retries_failed_fetch(

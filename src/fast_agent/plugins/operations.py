@@ -19,6 +19,7 @@ from fast_agent.marketplace.selection import (
     select_one_by_name_or_index,
     select_updates_by_name_or_index,
 )
+from fast_agent.marketplace.source_urls import resolve_tracking_marketplace_url
 from fast_agent.marketplace.update_status import (
     SKIPPED_DIRTY_DETAIL,
     format_applied_update_detail,
@@ -161,7 +162,11 @@ def install_marketplace_plugin_sync(
             repo_url=plugin.repo_url,
             repo_ref=plugin.repo_ref,
             repo_path=plugin.repo_path,
-            source_url=plugin.source_url,
+            source_url=resolve_tracking_marketplace_url(
+                plugin.source_url,
+                repo_url=plugin.repo_url,
+                repo_ref=plugin.repo_ref,
+            ),
             bundle_name=plugin.bundle_name,
         )
         fingerprint = compute_plugin_content_fingerprint(staged_dir)
