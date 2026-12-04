@@ -55,8 +55,12 @@ Inside a session, run shell commands with `!`, attach MCP servers with `/mcp con
 Instead of serializing dozens of tool round-trips through the context window, **`fast-agent`** lets models write concise async Python executed inside a fast [`pydantic-monty`](https://github.com/pydantic/monty) sandbox:
 
 - **Concurrent orchestration**: batch independent shell commands, file reads, and MCP calls with `asyncio.gather(...)`, then filter and aggregate before returning a compact summary.
-- **On-demand Tool Search (`search_tools`)**: large MCP tool catalogs stay deferred behind deterministic BM25F lexical search (`--ptc`), keeping prompts lean while preserving full static type-checking inside the sandbox. Use `--ptc-all` to expose all stubs upfront.
+- **On-demand Tool Search (`search_tools`) & `/tools select`**: large MCP tool catalogs stay deferred behind deterministic BM25F lexical search (`--ptc`), keeping prompts lean while preserving full static type-checking inside the sandbox. Connect to a server like `fast-agent -x --url https://huggingface.co/mcp` and run `/tools select` to inspect typed Python stubs, check token budgets, and attach specific functions (`^tool:<name>`) on demand.
 - **Persistent cell state**: keep structured intermediate values across sandbox turns via `store()` / `load()`.
+
+<p align="center">
+  <img src="docs/docs/assets/readme/ptc-tool-select.png" alt="fast-agent /tools select interactive picker connected to https://huggingface.co/mcp showing deferred PTC functions, token estimates, and typed Python stub preview" width="880" />
+</p>
 
 See **[CLI Reference (`fast-agent go`)](https://fast-agent.ai/ref/go_command/)** and **[Configuration](https://fast-agent.ai/ref/config_file/)**.
 
@@ -73,6 +77,16 @@ Every harness decision in `fast-agent` is validated on **Terminal-Bench** and **
 </p>
 
 Explore interactive leaderboards, model comparisons, and raw trial traces at **[fast-agent.ai/benchmarks](https://fast-agent.ai/benchmarks/)**.
+
+---
+
+## Built for Real Terminals
+
+`fast-agent` runs in your real primary terminal buffer — never trapping you in an alternate-screen TUI:
+
+- **Native scrollback & copy-paste**: full terminal scrollback, native mouse selection, true ANSI colors, and themeable syntax highlighting.
+- **Modern terminal protocols**: **OSC 133** prompt marks (jump between turns in Kitty, Ghostty, WezTerm, iTerm2), **OSC 7501** live lifecycle status, and **DEC Mode 2026** synchronized output for a flicker-free inline prompt and completion menu.
+- **Fast terminal diagnostics**: verify color depth, protocol support, and inline image capabilities anytime with `fast-agent check terminal`.
 
 ---
 
@@ -117,13 +131,9 @@ See **[MCP Transport Diagnostics](https://fast-agent.ai/mcp/mcp-inspect-transpor
 
 ---
 
-## Built for Real Terminals & Inline Image Generation
+## Inline Image Generation
 
-`fast-agent` runs in your real primary terminal buffer — never trapping you in an alternate-screen TUI:
-
-- **Native scrollback & copy-paste**: full terminal scrollback, native mouse selection, true ANSI colors, and themeable syntax highlighting.
-- **Modern terminal protocols**: **OSC 133** prompt marks (jump between turns in Kitty, Ghostty, WezTerm, iTerm2), **OSC 7501** live lifecycle status, and **DEC Mode 2026** synchronized output for a flicker-free inline prompt and completion menu.
-- **Inline image generation & graphics**: pass `--image-gen` (or `--image-gen=<model>`) for built-in `generate_image` and `edit_image` tools across OpenAI/Codex, xAI, and Google. Images render inline via Kitty, Sixel, or halfcell graphics and scroll naturally with terminal history — verify anytime with `fast-agent check terminal --image`.
+Pass `--image-gen` (or `--image-gen=<model>`) for built-in `generate_image` and `edit_image` tools across OpenAI/Codex, xAI, and Google. Generated images render inline via Kitty, Sixel, or halfcell graphics and scroll naturally with your terminal history — verify graphics support with `fast-agent check terminal --image`:
 
 <p align="center">
   <img src="docs/docs/assets/readme/image-gen-terminal.png" alt="fast-agent --image-gen generating and rendering a retro cartoon space cat inline in the terminal" width="840" />
@@ -131,19 +141,20 @@ See **[MCP Transport Diagnostics](https://fast-agent.ai/mcp/mcp-inspect-transpor
 
 ---
 
-## Plugins & `/stats` Usage Analytics
+## Plugins, Usage Analytics & Session Management
 
 Extend `fast-agent` with lightweight Python plugins installed globally or per-project (`fast-agent plugins add <name>` or `/plugins add` inside a session):
 
-- **Composable extensions**: add custom slash commands, tab-completers, and post-turn hooks/displays without forking the harness.
-- **Ready-to-use plugins**: `usage-tracker` (`/stats`, `/cost`, `/performance` with per-turn cost/TTFT bars and a multi-machine SQLite ledger), `edit-assistant` (`/peek`, `/edit-last`), and `session-finder` (cross-workspace session search).
+- **Composable extensions**: add custom slash commands, tab-completers, tools, and post-turn hooks/displays without forking the harness.
+- **Cross-workspace session management (`session-finder`)**: index and search past sessions across repositories and worktrees by text, directory, or time window, read structured transcript excerpts, and jump straight back into live or archived sessions in Herdr or via resume commands.
+- **Usage & cost analytics (`usage-tracker`)**: `/stats`, `/cost`, and `/performance` with per-turn cost/TTFT bars and a multi-machine SQLite ledger, plus `edit-assistant` (`/peek`, `/edit-last`).
 
 <p align="center">
   <img src="docs/docs/assets/readme/stats-dashboard.png" alt="fast-agent /stats 7d output from the usage-tracker plugin showing tokens, cost, cache hit rate, model mix, and activity rhythm" width="760" />
 </p>
 
 ```bash
-fast-agent plugins add usage-tracker
+fast-agent plugins add usage-tracker session-finder
 ```
 
 See the **[Plugins Guide](https://fast-agent.ai/agents/plugins/)**.
