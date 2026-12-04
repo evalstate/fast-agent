@@ -23,7 +23,7 @@ from fast_agent.agents.tool_call_planning import (
     execute_planned_tool_call,
     plan_tool_calls,
 )
-from fast_agent.agents.tool_loop_progress import ToolLoopProgressEmitter
+from fast_agent.agents.tool_loop_progress import ToolLoopProgressEmitter, notify_tool_start
 from fast_agent.agents.tool_result_channels import build_tool_result_message
 from fast_agent.agents.tool_runner import ToolRunner, ToolRunnerHooks, _ToolLoopAgent
 from fast_agent.constants import (
@@ -1226,14 +1226,11 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
             )
 
         tool_handler = self.tool_handler_for(request_params)
-        tool_call_id = None
-        if tool_handler:
-            try:
-                tool_call_id = await tool_handler.on_tool_start(
-                    name, "local", arguments, tool_use_id
-                )
-            except Exception:
-                tool_call_id = None
+        tool_call_id = (
+            await notify_tool_start(tool_handler, name, "local", arguments, tool_use_id)
+            if tool_handler
+            else None
+        )
 
         token = None
         if tool_handler and tool_call_id:

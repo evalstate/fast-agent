@@ -10,11 +10,11 @@ from PIL import Image, UnidentifiedImageError
 
 from fast_agent.core.exceptions import ModelConfigError, ProviderKeyError
 from fast_agent.core.logging.logger import get_logger
-from fast_agent.io.path_uri import local_file_url_path
 from fast_agent.llm.provider.openai.codex_oauth import parse_chatgpt_account_id
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
 from fast_agent.llm.provider.openai.responses_cache import is_tool_continuation
 from fast_agent.llm.provider.openai.responses_content import developer_message_item
+from fast_agent.llm.provider.openai.responses_files import read_local_response_image
 from fast_agent.llm.provider.openai.responses_websocket import (
     ManagedWebSocketConnection,
     ResponsesWebSocketError,
@@ -309,14 +309,10 @@ class CodexResponsesLLM(ResponsesLLM):
         part: dict[str, Any],
     ) -> tuple[dict[str, Any], bool]:
         del client
-        image_url = part.get("image_url")
-        if not isinstance(image_url, str):
+        local_image = read_local_response_image(part.get("image_url"))
+        if local_image is None:
             return part, False
-        local_path = local_file_url_path(image_url)
-        if local_path is None:
-            return part, False
-        raw_bytes = local_path.read_bytes()
-        mime_type = guess_mime_type(local_path.name)
+        raw_bytes, _, mime_type = local_image
         if not mime_type.startswith("image/"):
             try:
                 with Image.open(io.BytesIO(raw_bytes)) as opened:

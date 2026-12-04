@@ -862,6 +862,12 @@ class SessionManager:
                 continue
             break
 
+        return self._initialize_new_session(session_id, session_dir, session_metadata)
+
+    def _initialize_new_session(
+        self, session_id: str, session_dir: pathlib.Path, metadata: dict
+    ) -> Session:
+        """Write metadata for a freshly created (owned) session directory and activate it."""
         try:
             now = datetime.now()
             info = SessionInfo(
@@ -869,7 +875,7 @@ class SessionManager:
                 created_at=now,
                 last_activity=now,
                 history_files=[],
-                metadata=session_metadata,
+                metadata=metadata,
             )
             session = Session(info, session_dir, manager=self)
             session._save_metadata()
@@ -926,25 +932,7 @@ class SessionManager:
                 ) from None
             return loaded
 
-        try:
-            now = datetime.now()
-            info = SessionInfo(
-                name=requested_id,
-                created_at=now,
-                last_activity=now,
-                history_files=[],
-                metadata=session_metadata,
-            )
-            session = Session(info, session_dir, manager=self)
-            session._save_metadata()
-        except BaseException:
-            shutil.rmtree(session_dir, ignore_errors=True)
-            self.release_session(requested_id)
-            raise
-        self._activate(session)
-        self._prune_sessions()
-        logger.info(f"Created new session: {requested_id}")
-        return session
+        return self._initialize_new_session(requested_id, session_dir, session_metadata)
 
     def create_child_session(
         self,

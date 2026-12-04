@@ -686,7 +686,9 @@ class ToolDisplay:
             )
 
     @staticmethod
-    def _parallel_call_identity(request: ToolCallDisplayRequest) -> tuple[str | None, ...]:
+    def _parallel_request_identity(
+        request: ToolCallDisplayRequest | ToolResultDisplayRequest,
+    ) -> tuple[str | None, ...]:
         return (
             request.name,
             request.source_label,
@@ -694,14 +696,33 @@ class ToolDisplay:
             request.tool_name,
         )
 
-    @staticmethod
-    def _parallel_result_identity(request: ToolResultDisplayRequest) -> tuple[str | None, ...]:
-        return (
-            request.name,
-            request.source_label,
-            request.server_name,
-            request.tool_name,
-        )
+    @classmethod
+    def _render_parallel_batch(
+        cls,
+        requests: "Sequence[Any]",
+        *,
+        can_aggregate: Any,
+        render_group: Any,
+        render_single: Any,
+    ) -> None:
+        groups: dict[tuple[str | None, ...], list[Any]] = {}
+        for request in requests:
+            if can_aggregate(request):
+                groups.setdefault(cls._parallel_request_identity(request), []).append(request)
+
+        aggregated_ids = {
+            id(request) for group in groups.values() if len(group) > 1 for request in group
+        }
+        rendered_groups: set[tuple[str | None, ...]] = set()
+        for request in requests:
+            identity = cls._parallel_request_identity(request)
+            if id(request) in aggregated_ids:
+                if identity in rendered_groups:
+                    continue
+                rendered_groups.add(identity)
+                render_group(groups.get(identity) or [])
+                continue
+            render_single(request)
 
     @staticmethod
     def _is_generic_tool(tool_name: str | None, metadata: Mapping[str, Any] | None = None) -> bool:
@@ -725,52 +746,39 @@ class ToolDisplay:
             and self._is_generic_tool(request.tool_name, request.metadata)
         )
 
+    def _show_tool_call_request(
+        self,
+        request: ToolCallDisplayRequest,
+        *,
+        request_count: int = 1,
+        aggregated: bool = False,
+    ) -> None:
+        self.show_tool_call(
+            request.tool_name,
+            request.tool_args,
+            bottom_items=request.bottom_items,
+            highlight_indexes=request.highlight_indexes,
+            max_item_length=request.max_item_length,
+            name=request.name,
+            metadata=request.metadata,
+            tool_call_id=None if aggregated else request.tool_call_id,
+            type_label=request.type_label,
+            source_label=request.source_label,
+            server_name=request.server_name,
+            request_count=request_count,
+            show_hook_indicator=False if aggregated else request.show_hook_indicator,
+        )
+
     def show_parallel_tool_calls(self, requests: "Sequence[ToolCallDisplayRequest]") -> None:
         """Render a parallel call batch, compacting identical safe requests."""
-        groups: dict[tuple[str | None, ...], list[ToolCallDisplayRequest]] = {}
-        for request in requests:
-            if self._can_aggregate_parallel_call(request):
-                groups.setdefault(self._parallel_call_identity(request), []).append(request)
-
-        aggregated_ids = {
-            id(request) for group in groups.values() if len(group) > 1 for request in group
-        }
-        rendered_groups: set[tuple[str | None, ...]] = set()
-        for request in requests:
-            identity = self._parallel_call_identity(request)
-            group = groups.get(identity)
-            if id(request) in aggregated_ids:
-                if identity in rendered_groups:
-                    continue
-                rendered_groups.add(identity)
-                self.show_tool_call(
-                    request.tool_name,
-                    request.tool_args,
-                    bottom_items=request.bottom_items,
-                    highlight_indexes=request.highlight_indexes,
-                    max_item_length=request.max_item_length,
-                    name=request.name,
-                    metadata=request.metadata,
-                    type_label=request.type_label,
-                    source_label=request.source_label,
-                    server_name=request.server_name,
-                    request_count=len(group or []),
-                )
-                continue
-            self.show_tool_call(
-                request.tool_name,
-                request.tool_args,
-                bottom_items=request.bottom_items,
-                highlight_indexes=request.highlight_indexes,
-                max_item_length=request.max_item_length,
-                name=request.name,
-                metadata=request.metadata,
-                tool_call_id=request.tool_call_id,
-                type_label=request.type_label,
-                source_label=request.source_label,
-                server_name=request.server_name,
-                show_hook_indicator=request.show_hook_indicator,
-            )
+        self._render_parallel_batch(
+            requests,
+            can_aggregate=self._can_aggregate_parallel_call,
+            render_group=lambda group: self._show_tool_call_request(
+                group[0], request_count=len(group), aggregated=True
+            ),
+            render_single=self._show_tool_call_request,
+        )
 
     @staticmethod
     def _generic_text_result_char_count(result: "CallToolResult") -> int | None:
@@ -828,25 +836,11 @@ class ToolDisplay:
 
     def show_parallel_tool_results(self, requests: "Sequence[ToolResultDisplayRequest]") -> None:
         """Render a parallel result batch, compacting safe generic text results."""
-        groups: dict[tuple[str | None, ...], list[ToolResultDisplayRequest]] = {}
-        for request in requests:
-            if self._can_aggregate_parallel_result(request):
-                groups.setdefault(self._parallel_result_identity(request), []).append(request)
-
-        aggregated_ids = {
-            id(request) for group in groups.values() if len(group) > 1 for request in group
-        }
-        rendered_groups: set[tuple[str | None, ...]] = set()
-        for request in requests:
-            identity = self._parallel_result_identity(request)
-            group = groups.get(identity)
-            if id(request) in aggregated_ids:
-                if identity in rendered_groups:
-                    continue
-                rendered_groups.add(identity)
-                self._show_compact_parallel_result(group or [])
-                continue
-            self.show_tool_result(
+        self._render_parallel_batch(
+            requests,
+            can_aggregate=self._can_aggregate_parallel_result,
+            render_group=self._show_compact_parallel_result,
+            render_single=lambda request: self.show_tool_result(
                 request.result,
                 name=request.name,
                 tool_name=request.tool_name,
@@ -858,7 +852,8 @@ class ToolDisplay:
                 source_label=request.source_label,
                 server_name=request.server_name,
                 show_hook_indicator=request.show_hook_indicator,
-            )
+            ),
+        )
 
     def ptc_tool_display(self, name: str | None) -> PtcToolDisplay | None:
         settings = self._display.tool_display_settings
@@ -1283,18 +1278,22 @@ class ToolDisplay:
             output_lines.append(extraction.exit_code_line)
         return "\n".join(output_lines)
 
-    def _limit_shell_output_content(self, content, line_limit: int):
-        from mcp_types import TextContent
-
+    @staticmethod
+    def _single_text_block(content) -> str | None:
         from fast_agent.mcp.helpers.content_helpers import get_text, is_text_content
 
         if not content or len(content) != 1 or not is_text_content(content[0]):
+            return None
+        return get_text(content[0]) or ""
+
+    def _limit_shell_output_content(self, content, line_limit: int):
+        from mcp_types import TextContent
+
+        text = self._single_text_block(content)
+        if text is None:
             return content
-        text = get_text(content[0]) or ""
         limited = self._limit_shell_output_text(text, line_limit)
-        if limited == text:
-            return content
-        return [TextContent(type="text", text=limited)]
+        return content if limited == text else [TextContent(type="text", text=limited)]
 
     def _limit_read_text_output_text(self, text: str, line_limit: int) -> LimitedReadTextOutput:
         if line_limit < 0:
@@ -1325,11 +1324,9 @@ class ToolDisplay:
     def _limit_read_text_output_content(self, content, line_limit: int):
         from mcp_types import TextContent
 
-        from fast_agent.mcp.helpers.content_helpers import get_text, is_text_content
-
-        if not content or len(content) != 1 or not is_text_content(content[0]):
+        text = self._single_text_block(content)
+        if text is None:
             return content, 0
-        text = get_text(content[0]) or ""
         limited = self._limit_read_text_output_text(text, line_limit)
         if limited.text == text and limited.omitted_line_count == 0:
             return content, 0

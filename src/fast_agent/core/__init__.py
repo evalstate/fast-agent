@@ -18,6 +18,8 @@ Exports are resolved lazily to avoid circular imports during package init.
 
 from typing import TYPE_CHECKING
 
+from fast_agent import _lazy_export
+
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AgentApp": (".agent_app", "AgentApp"),
     "AgentRuntimeEnvironment": (".harness_app", "AgentRuntimeEnvironment"),
@@ -41,34 +43,30 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 
 
 def __getattr__(name: str):
-    try:
-        module_name, attr_name = _LAZY_EXPORTS[name]
-    except KeyError as exc:
-        raise AttributeError(f"module '{__name__}' has no attribute '{name}'") from exc
-    from importlib import import_module
-
-    return getattr(import_module(module_name, __name__), attr_name)
+    return _lazy_export(__name__, _LAZY_EXPORTS, name)
 
 
 if TYPE_CHECKING:  # pragma: no cover - typing aid only
-    from .agent_app import AgentApp as AgentApp
-    from .core_app import Core as Core
-    from .direct_decorators import DecoratorMixin as DecoratorMixin
-    from .fastagent import FastAgent as FastAgent
-    from .harness_app import AgentRuntimeEnvironment as AgentRuntimeEnvironment
-    from .harness_app import AppOpenRequest as AppOpenRequest
-    from .harness_app import DefaultHarnessApp as DefaultHarnessApp
-    from .harness_app import DefaultHarnessAppSession as DefaultHarnessAppSession
-    from .harness_app import HarnessApp as HarnessApp
-    from .harness_app import HarnessAppContext as HarnessAppContext
-    from .harness_app import HarnessAppFactory as HarnessAppFactory
-    from .harness_app import HarnessAppSession as HarnessAppSession
-    from .harness_app import HarnessSessionProvider as HarnessSessionProvider
-    from .harness_app import HarnessSessionsAppProvider as HarnessSessionsAppProvider
-    from .harness_app import RuntimeAgent as RuntimeAgent
-    from .harness_app import RuntimeSkills as RuntimeSkills
-    from .harness_app import RuntimeTools as RuntimeTools
-    from .harness_app import load_harness_app as load_harness_app
+    from .agent_app import AgentApp
+    from .core_app import Core
+    from .direct_decorators import DecoratorMixin
+    from .fastagent import FastAgent
+    from .harness_app import (
+        AgentRuntimeEnvironment,
+        AppOpenRequest,
+        DefaultHarnessApp,
+        DefaultHarnessAppSession,
+        HarnessApp,
+        HarnessAppContext,
+        HarnessAppFactory,
+        HarnessAppSession,
+        HarnessSessionProvider,
+        HarnessSessionsAppProvider,
+        RuntimeAgent,
+        RuntimeSkills,
+        RuntimeTools,
+        load_harness_app,
+    )
 
 
 __all__ = [

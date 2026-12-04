@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from functools import partial
@@ -47,7 +46,9 @@ from fast_agent.llm.provider.openai._stream_capture import (
 )
 from fast_agent.llm.provider.openai.provider_profiles import (
     OpenAIProviderProfile,
+    ProfiledOpenAIProvider,
     move_sampling_fields_to_extra_body,
+    resolve_openai_reasoning_effort,
     resolve_profile_base_url,
 )
 from fast_agent.llm.provider.openai.responses_files import ResponsesFileMixin
@@ -290,7 +291,35 @@ def build_async_openai_client(
     return client
 
 
+def _build_provider_client(
+    llm: FastAgentLLM,
+    make_http_client: Callable[[], Any],
+    client_cls: Callable[..., AsyncOpenAI] | None = None,
+) -> AsyncOpenAI:
+    from openai import AuthenticationError
+
+    try:
+        no_auth = llm._uses_explicit_no_auth()
+        return build_async_openai_client(
+            api_key="" if no_auth else llm._api_key(),
+            base_url=llm._base_url(),
+            default_headers=llm._default_headers(),
+            http_client=make_http_client(),
+            no_auth=no_auth,
+            isolate_ambient_headers=llm._should_isolate_origin_headers(),
+            strip_authorization_headers=llm._requires_serve_oauth_request_token(),
+            client_cls=client_cls,
+        )
+    except AuthenticationError as e:
+        raise ProviderKeyError(
+            "Invalid OpenAI API key",
+            "The configured OpenAI API key was rejected.\n"
+            "Please check that your API key is valid and not expired.",
+        ) from e
+
+
 class OpenAILLM(
+    ProfiledOpenAIProvider,
     OpenAIStructuredOutputMixin,
     OpenAIToolNotificationMixin,
     ResponsesFileMixin,
@@ -299,12 +328,6 @@ class OpenAILLM(
     # Config section name override (falls back to provider value)
     config_section: str | None = None
     provider_profile: ClassVar[OpenAIProviderProfile | None] = None
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-        profile = cls.__dict__.get("provider_profile")
-        if profile is not None and profile.config_section is not None:
-            cls.config_section = profile.config_section
 
     # OpenAI-specific parameter exclusions
     OPENAI_EXCLUDE_FIELDS: ClassVar[set[str]] = {
@@ -508,17 +531,9 @@ class OpenAILLM(
         return normalized
 
     def _resolve_reasoning_effort(self) -> str | None:
-        setting = self.reasoning_effort
-        if setting is None:
-            return DEFAULT_REASONING_EFFORT
-        if setting.kind == "effort":
-            return str(setting.value)
-        if setting.kind == "toggle":
-            return None if setting.value is False else DEFAULT_REASONING_EFFORT
-        if setting.kind == "budget":
-            self.logger.warning("Ignoring budget reasoning setting for OpenAI models.")
-            return DEFAULT_REASONING_EFFORT
-        return DEFAULT_REASONING_EFFORT
+        return resolve_openai_reasoning_effort(
+            self, self.reasoning_effort, DEFAULT_REASONING_EFFORT, "OpenAI"
+        )
 
     def _initialize_default_params(self, kwargs: dict) -> RequestParams:
         """Initialize OpenAI-specific default parameters"""
@@ -555,9 +570,6 @@ class OpenAILLM(
             return self.context.config.openai.base_url
         return None
 
-    def _default_provider_base_url(self) -> str | None:
-        return os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1"
-
     def _provider_default_headers(self) -> dict[str, str] | None:
         """
         Get custom headers from configuration.
@@ -574,25 +586,9 @@ class OpenAILLM(
         Note: The returned client should be used within an async context manager
         to ensure proper cleanup of aiohttp sessions.
         """
-        from openai import AuthenticationError, DefaultAioHttpClient
+        from openai import DefaultAioHttpClient
 
-        try:
-            no_auth = self._uses_explicit_no_auth()
-            return build_async_openai_client(
-                api_key="" if no_auth else self._api_key(),
-                base_url=self._base_url(),
-                default_headers=self._default_headers(),
-                http_client=DefaultAioHttpClient(),
-                no_auth=no_auth,
-                isolate_ambient_headers=self._should_isolate_origin_headers(),
-                strip_authorization_headers=self._requires_serve_oauth_request_token(),
-            )
-        except AuthenticationError as e:
-            raise ProviderKeyError(
-                "Invalid OpenAI API key",
-                "The configured OpenAI API key was rejected.\n"
-                "Please check that your API key is valid and not expired.",
-            ) from e
+        return _build_provider_client(self, DefaultAioHttpClient)
 
     def _emit_tool_notification_fallback(
         self,

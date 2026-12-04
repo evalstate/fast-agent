@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -362,24 +362,12 @@ def load_session_snapshot(payload: object) -> SessionSnapshot:
     raw_schema_version = payload_mapping.get("schema_version")
     if raw_schema_version is None:
         return synthesize_legacy_session_snapshot(payload_mapping)
-    if raw_schema_version == 2:
-        payload_mapping = _migrate_v2_session_snapshot(payload_mapping)
-        raw_schema_version = 3
-    if raw_schema_version == 3:
-        payload_mapping = _migrate_v3_session_snapshot(payload_mapping)
-        raw_schema_version = 4
-    if raw_schema_version == 4:
-        payload_mapping = _migrate_v4_session_snapshot(payload_mapping)
-        raw_schema_version = 5
-    if raw_schema_version == 5:
-        payload_mapping = _migrate_v5_session_snapshot(payload_mapping)
-        raw_schema_version = 6
-    if raw_schema_version == 6:
-        payload_mapping = _migrate_v6_session_snapshot(payload_mapping)
-        raw_schema_version = 7
-    if raw_schema_version == 7:
-        payload_mapping = _migrate_v7_session_snapshot(payload_mapping)
-        raw_schema_version = SESSION_SNAPSHOT_SCHEMA_VERSION
+    while (
+        isinstance(raw_schema_version, int | float) and raw_schema_version in _SNAPSHOT_MIGRATIONS
+    ):
+        migrate = _SNAPSHOT_MIGRATIONS[int(raw_schema_version)]
+        raw_schema_version = int(raw_schema_version) + 1
+        payload_mapping = {**migrate(payload_mapping), "schema_version": raw_schema_version}
     if raw_schema_version != SESSION_SNAPSHOT_SCHEMA_VERSION:
         raise ValueError(f"Unsupported session snapshot schema version: {raw_schema_version!r}")
     snapshot = SessionSnapshot.model_validate(payload_mapping)
@@ -423,39 +411,17 @@ def _migrate_v3_session_snapshot(payload: Mapping[str, object]) -> dict[str, obj
     return migrated
 
 
-def _migrate_v4_session_snapshot(payload: Mapping[str, object]) -> dict[str, object]:
-    """Add per-agent capability mode introduced with the v5 snapshot."""
-
-    migrated = dict(payload)
-    migrated["schema_version"] = 5
-    return migrated
-
-
-def _migrate_v5_session_snapshot(payload: Mapping[str, object]) -> dict[str, object]:
-    """Add the per-agent PTC store file introduced with the v6 snapshot."""
-
-    migrated = dict(payload)
-    migrated["schema_version"] = 6
-    return migrated
-
-
-def _migrate_v6_session_snapshot(payload: Mapping[str, object]) -> dict[str, object]:
-    """Add the per-agent PTC setting introduced with the v7 snapshot.
-
-    Older sessions have none, so they resume with the PTC setting resolved at startup.
-    """
-
-    migrated = dict(payload)
-    migrated["schema_version"] = 7
-    return migrated
-
-
-def _migrate_v7_session_snapshot(payload: Mapping[str, object]) -> dict[str, object]:
-    """Add terminal attachment, hc child links, and usage rollup fields in v8."""
-
-    migrated = dict(payload)
-    migrated["schema_version"] = SESSION_SNAPSHOT_SCHEMA_VERSION
-    return migrated
+# Steps that only bump the version: v5 per-agent capability mode, v6 PTC store files,
+# v7 PTC settings (older sessions resume with the startup PTC setting), and v8 terminal
+# attachment, hc child links, and usage rollups are all optional fields.
+_SNAPSHOT_MIGRATIONS: dict[int, Callable[[Mapping[str, object]], Mapping[str, object]]] = {
+    2: _migrate_v2_session_snapshot,
+    3: _migrate_v3_session_snapshot,
+    4: dict,
+    5: dict,
+    6: dict,
+    7: dict,
+}
 
 
 def synthesize_legacy_session_snapshot(payload: Mapping[str, object]) -> SessionSnapshot:

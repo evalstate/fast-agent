@@ -811,44 +811,26 @@ async def handle_model_task_budget(
 
 
 async def handle_model_web_search(
-    ctx: CommandContext,
-    *,
-    agent_name: str,
-    value: str | None,
+    ctx: CommandContext, *, agent_name: str, value: str | None
 ) -> CommandOutcome:
     return await _handle_model_web_tool(
-        ctx,
-        agent_name=agent_name,
-        value=value,
-        setting=WEB_SEARCH_SETTING,
+        ctx, agent_name=agent_name, value=value, setting=WEB_SEARCH_SETTING
     )
 
 
 async def handle_model_x_search(
-    ctx: CommandContext,
-    *,
-    agent_name: str,
-    value: str | None,
+    ctx: CommandContext, *, agent_name: str, value: str | None
 ) -> CommandOutcome:
     return await _handle_model_web_tool(
-        ctx,
-        agent_name=agent_name,
-        value=value,
-        setting=X_SEARCH_SETTING,
+        ctx, agent_name=agent_name, value=value, setting=X_SEARCH_SETTING
     )
 
 
 async def handle_model_web_fetch(
-    ctx: CommandContext,
-    *,
-    agent_name: str,
-    value: str | None,
+    ctx: CommandContext, *, agent_name: str, value: str | None
 ) -> CommandOutcome:
     return await _handle_model_web_tool(
-        ctx,
-        agent_name=agent_name,
-        value=value,
-        setting=WEB_FETCH_SETTING,
+        ctx, agent_name=agent_name, value=value, setting=WEB_FETCH_SETTING
     )
 
 

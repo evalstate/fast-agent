@@ -622,52 +622,35 @@ class AgentCompleter(Completer):
             values = ["adaptive" if value == "auto" else value for value in values]
         return values
 
-    def _supports_task_budget_setting(self) -> bool:
+    def _llm_supports(self, predicate: Callable[[FastAgentLLMProtocol], bool]) -> bool:
         llm = self._current_agent_llm()
-        if llm is None:
-            return False
-        return resolve_task_budget_supported(llm)
+        return llm is not None and predicate(llm)
+
+    def _supports_task_budget_setting(self) -> bool:
+        return self._llm_supports(resolve_task_budget_supported)
 
     def _resolve_task_budget_values(self) -> list[str]:
-        if not self._supports_task_budget_setting():
-            return []
-        return ["off", "20k", "64k", "128k", "256k"]
+        return ["off", "20k", "64k", "128k", "256k"] if self._supports_task_budget_setting() else []
 
     def _resolve_verbosity_values(self) -> list[str]:
         llm = self._current_agent_llm()
-        if not llm:
-            return []
-        return available_text_verbosity_values(resolve_text_verbosity_spec(llm))
+        return available_text_verbosity_values(resolve_text_verbosity_spec(llm)) if llm else []
 
     def _supports_web_search_setting(self) -> bool:
-        llm = self._current_agent_llm()
-        if llm is None:
-            return False
-        return model_handlers.model_supports_web_search(llm)
+        return self._llm_supports(model_handlers.model_supports_web_search)
 
     def _supports_x_search_setting(self) -> bool:
-        llm = self._current_agent_llm()
-        if llm is None:
-            return False
-        return model_handlers.model_supports_x_search(llm)
+        return self._llm_supports(model_handlers.model_supports_x_search)
 
     def _supports_service_tier_setting(self) -> bool:
-        llm = self._current_agent_llm()
-        if llm is None:
-            return False
-        return model_handlers.model_supports_service_tier(llm)
+        return self._llm_supports(model_handlers.model_supports_service_tier)
 
     def _resolve_service_tier_values(self) -> list[str]:
         llm = self._current_agent_llm()
-        if llm is None:
-            return []
-        return list(model_handlers.service_tier_command_values(llm))
+        return list(model_handlers.service_tier_command_values(llm)) if llm is not None else []
 
     def _supports_web_fetch_setting(self) -> bool:
-        llm = self._current_agent_llm()
-        if llm is None:
-            return False
-        return model_handlers.model_supports_web_fetch(llm)
+        return self._llm_supports(model_handlers.model_supports_web_fetch)
 
     def _complete_history_rewind(self, partial: str):
         user_turns = self._iter_user_turns()
@@ -1152,14 +1135,14 @@ class AgentCompleter(Completer):
             for completion in self._complete_shell_paths(partial, delete_len)
         ]
 
-    def _complete_shell_paths(self, partial: str, delete_len: int, max_results: int = 100):
-        """Complete file/directory paths for shell commands.
-
-        Args:
-            partial: The partial path to complete.
-            delete_len: Number of characters to delete for the completion.
-            max_results: Maximum number of completions to yield (default 100).
-        """
+    def _iter_directory_path_completions(
+        self,
+        partial: str,
+        *,
+        delete_len: int,
+        max_results: int | None = None,
+        transform_text: Callable[[str], str] | None = None,
+    ):
         resolved = self._resolve_completion_search(partial)
         if not resolved:
             return
@@ -1171,7 +1154,7 @@ class AgentCompleter(Completer):
         try:
             count = 0
             for entry in sorted(search_dir.iterdir()):
-                if count >= max_results:
+                if max_results is not None and count >= max_results:
                     break
                 name = entry.name
                 if name.startswith(".") and not prefix.startswith("."):
@@ -1179,25 +1162,26 @@ class AgentCompleter(Completer):
                 if not starts_with_casefold(name, prefix):
                     continue
 
-                completion_text = f"{completion_prefix}{name}" if completion_prefix else name
-
-                if entry.is_dir():
-                    yield Completion(
-                        completion_text + "/",
-                        start_position=-delete_len,
-                        display=name + "/",
-                        display_meta="directory",
-                    )
-                else:
-                    yield Completion(
-                        completion_text,
-                        start_position=-delete_len,
-                        display=name,
-                        display_meta="file",
-                    )
+                is_dir = entry.is_dir()
+                suffix = "/" if is_dir else ""
+                completion_text = (
+                    f"{completion_prefix}{name}" if completion_prefix else name
+                ) + suffix
+                yield Completion(
+                    transform_text(completion_text) if transform_text else completion_text,
+                    start_position=-delete_len,
+                    display=name + suffix,
+                    display_meta="directory" if is_dir else "file",
+                )
                 count += 1
         except (PermissionError, FileNotFoundError, NotADirectoryError):
             pass
+
+    def _complete_shell_paths(self, partial: str, delete_len: int, max_results: int = 100):
+        """Complete file/directory paths for shell commands."""
+        yield from self._iter_directory_path_completions(
+            partial, delete_len=delete_len, max_results=max_results
+        )
 
     def _complete_local_attachment_paths(self, partial: str) -> list[Completion]:
         decoded_partial = unquote(partial)
@@ -1211,38 +1195,13 @@ class AgentCompleter(Completer):
             except ValueError:
                 return []
 
-        resolved = self._resolve_completion_search(decoded_partial)
-        if not resolved:
-            return []
-
-        search_dir = resolved.search_dir
-        prefix = resolved.prefix
-        completion_prefix = resolved.completion_prefix
-        completions: list[Completion] = []
-        try:
-            for entry in sorted(search_dir.iterdir()):
-                name = entry.name
-                if name.startswith(".") and not prefix.startswith("."):
-                    continue
-                if not starts_with_casefold(name, prefix):
-                    continue
-
-                completion_text = f"{completion_prefix}{name}" if completion_prefix else name
-                if entry.is_dir():
-                    completion_text += "/"
-
-                completions.append(
-                    Completion(
-                        encode_local_attachment_reference(completion_text),
-                        start_position=-len(partial),
-                        display=name + ("/" if entry.is_dir() else ""),
-                        display_meta="directory" if entry.is_dir() else "file",
-                    )
-                )
-        except (PermissionError, FileNotFoundError, NotADirectoryError):
-            return []
-
-        return completions
+        return list(
+            self._iter_directory_path_completions(
+                decoded_partial,
+                delete_len=len(partial),
+                transform_text=encode_local_attachment_reference,
+            )
+        )
 
     def _complete_subcommands(
         self,

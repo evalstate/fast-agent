@@ -58,7 +58,9 @@ from fast_agent.llm.provider.openai._stream_capture import (
     stream_capture_filename as _stream_capture_filename,
 )
 from fast_agent.llm.provider.openai.provider_profiles import (
+    ProfiledOpenAIProvider,
     ResponsesProviderProfile,
+    resolve_openai_reasoning_effort,
     resolve_profile_base_url,
 )
 from fast_agent.llm.provider.openai.responses_cache import (
@@ -289,6 +291,7 @@ def _safe_websocket_error_code(code: str | None) -> str | None:
 
 
 class ResponsesLLM(
+    ProfiledOpenAIProvider,
     OpenAIStructuredOutputMixin,
     ResponsesContentMixin,
     ResponsesFileMixin,
@@ -300,12 +303,6 @@ class ResponsesLLM(
 
     config_section: str | None = None
     provider_profile: ClassVar[ResponsesProviderProfile | None] = None
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-        profile = cls.__dict__.get("provider_profile")
-        if profile is not None and profile.config_section is not None:
-            cls.config_section = profile.config_section
 
     NATIVE_COMPACTION_VENDOR: ClassVar[str] = "OpenAI"
     NATIVE_COMPACTION_REQUEST: ClassVar[str] = (
@@ -865,18 +862,9 @@ class ResponsesLLM(
             pass
 
     def _resolve_reasoning_effort(self) -> str | None:
-        setting = self.reasoning_effort
-        default = self._default_reasoning_effort()
-        if setting is None:
-            return default
-        if setting.kind == "effort":
-            return str(setting.value)
-        if setting.kind == "toggle":
-            return None if setting.value is False else default
-        if setting.kind == "budget":
-            self.logger.warning("Ignoring budget reasoning setting for Responses models.")
-            return default
-        return default
+        return resolve_openai_reasoning_effort(
+            self, self.reasoning_effort, self._default_reasoning_effort(), "Responses"
+        )
 
     def _default_reasoning_effort(self) -> str:
         """The model's route-specific default effort (shown by /model), else ``medium``."""
@@ -970,11 +958,6 @@ class ResponsesLLM(
         settings = self._openai_settings()
         return settings.base_url if settings else None
 
-    def _default_provider_base_url(self) -> str | None:
-        import os
-
-        return os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1"
-
     def _provider_default_headers(self) -> dict[str, str] | None:
         settings = self._openai_settings()
         return getattr(settings, "default_headers", None) if settings else None
@@ -985,26 +968,9 @@ class ResponsesLLM(
         """Resolve request-scoped provider routing before constructing a client."""
 
     def _responses_client(self) -> AsyncOpenAI:
-        try:
-            from fast_agent.llm.provider.openai.llm_openai import build_async_openai_client
+        from fast_agent.llm.provider.openai.llm_openai import _build_provider_client
 
-            no_auth = self._uses_explicit_no_auth()
-            return build_async_openai_client(
-                api_key="" if no_auth else self._api_key(),
-                base_url=self._base_url(),
-                default_headers=self._default_headers(),
-                http_client=DefaultAioHttpClient(),
-                no_auth=no_auth,
-                isolate_ambient_headers=self._should_isolate_origin_headers(),
-                strip_authorization_headers=self._requires_serve_oauth_request_token(),
-                client_cls=AsyncOpenAI,
-            )
-        except AuthenticationError as e:
-            raise ProviderKeyError(
-                "Invalid OpenAI API key",
-                "The configured OpenAI API key was rejected.\n"
-                "Please check that your API key is valid and not expired.",
-            ) from e
+        return _build_provider_client(self, DefaultAioHttpClient, AsyncOpenAI)
 
     def _adjust_schema(self, input_schema: dict[str, Any], model_name: str) -> dict[str, Any]:
         result = (

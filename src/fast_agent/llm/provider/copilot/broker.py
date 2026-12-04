@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
+from uuid import uuid4
 
 from fast_agent.config import CopilotSettings
 from fast_agent.core.exceptions import ProviderKeyError
@@ -111,3 +113,25 @@ class CopilotBroker:
 
 def get_copilot_broker(context: Context) -> CopilotBroker:
     return CopilotBroker(copilot_settings(context))
+
+
+class CopilotProviderMixin:
+    config_section = "copilot"
+
+    def _init_copilot_endpoint(self, variable: str) -> None:
+        self._copilot_owner_id = uuid4().hex
+        self._copilot_endpoint: ContextVar[CopilotEndpoint] = ContextVar(variable)
+
+    def _get_provider_config(self) -> None:
+        return None
+
+    def validate_provider_credentials(self) -> None:
+        # Credentials are resolved asynchronously by the endpoint broker.
+        return None
+
+    async def _resolve_copilot_endpoint(
+        self, context: Context, model: str, transport: Transport
+    ) -> CopilotEndpoint:
+        return await get_copilot_broker(context).resolve(
+            model, owner_id=self._copilot_owner_id, transport=transport
+        )
