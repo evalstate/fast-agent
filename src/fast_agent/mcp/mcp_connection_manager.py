@@ -896,6 +896,24 @@ async def _wait_for_initialized_with_startup_budget(
     await server_conn.wait_for_initialized()
 
 
+def bind_owner_loop(
+    owner_loop: asyncio.AbstractEventLoop | None, operation: str
+) -> asyncio.AbstractEventLoop:
+    """Return the loop owning active MCP connections, binding the running loop if unset."""
+    if owner_loop is None:
+        return asyncio.get_running_loop()
+    assert_owner_loop(owner_loop, operation)
+    return owner_loop
+
+
+def assert_owner_loop(owner_loop: asyncio.AbstractEventLoop | None, operation: str) -> None:
+    if owner_loop is not None and asyncio.get_running_loop() is not owner_loop:
+        raise RuntimeError(
+            f"{operation} called on a different event loop "
+            "than the one that owns its active MCP connections."
+        )
+
+
 class MCPConnectionManager(ContextDependent):
     """
     Manages the lifecycle of multiple MCP server connections.
@@ -918,23 +936,10 @@ class MCPConnectionManager(ContextDependent):
         self._server_oauth_active: dict[str, bool] = {}
 
     def _bind_or_assert_owner_loop(self, operation: str) -> None:
-        current_loop = asyncio.get_running_loop()
-        if self._owner_loop is None:
-            self._owner_loop = current_loop
-            return
-        if current_loop is not self._owner_loop:
-            raise RuntimeError(
-                f"MCPConnectionManager.{operation} called on a different event loop "
-                "than the one that owns its active MCP connections."
-            )
+        self._owner_loop = bind_owner_loop(self._owner_loop, f"MCPConnectionManager.{operation}")
 
     def _assert_owner_loop(self, operation: str) -> None:
-        owner_loop = self._owner_loop
-        if owner_loop is not None and asyncio.get_running_loop() is not owner_loop:
-            raise RuntimeError(
-                f"MCPConnectionManager.{operation} called on a different event loop "
-                "than the one that owns its active MCP connections."
-            )
+        assert_owner_loop(self._owner_loop, f"MCPConnectionManager.{operation}")
 
     async def __aenter__(self):
         self._bind_or_assert_owner_loop("__aenter__")

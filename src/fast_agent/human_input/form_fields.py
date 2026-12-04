@@ -4,6 +4,36 @@ from dataclasses import dataclass
 from typing import Any
 
 
+def _build_field_schema(
+    field_type: str,
+    *,
+    title: str | None,
+    description: str | None,
+    default: Any,
+    truthy: dict[str, Any] | None = None,
+    optional: dict[str, Any] | None = None,
+    base: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": field_type}
+    if base:
+        schema.update(base)
+    if title:
+        schema["title"] = title
+    if description:
+        schema["description"] = description
+    if default is not None:
+        schema["default"] = default
+    if optional:
+        for key, value in optional.items():
+            if value is not None:
+                schema[key] = value
+    if truthy:
+        for key, value in truthy.items():
+            if value:
+                schema[key] = value
+    return schema
+
+
 @dataclass
 class StringField:
     """String field with validation and default support."""
@@ -18,24 +48,18 @@ class StringField:
 
     def to_schema(self) -> dict[str, Any]:
         """Convert to MCP elicitation schema format."""
-        schema: dict[str, Any] = {"type": "string"}
-
-        if self.title:
-            schema["title"] = self.title
-        if self.description:
-            schema["description"] = self.description
-        if self.default is not None:
-            schema["default"] = self.default
-        if self.min_length is not None:
-            schema["minLength"] = self.min_length
-        if self.max_length is not None:
-            schema["maxLength"] = self.max_length
-        if self.pattern is not None:
-            schema["pattern"] = self.pattern
-        if self.format:
-            schema["format"] = self.format
-
-        return schema
+        return _build_field_schema(
+            "string",
+            title=self.title,
+            description=self.description,
+            default=self.default,
+            optional={
+                "minLength": self.min_length,
+                "maxLength": self.max_length,
+                "pattern": self.pattern,
+            },
+            truthy={"format": self.format},
+        )
 
 
 @dataclass
@@ -50,20 +74,13 @@ class IntegerField:
 
     def to_schema(self) -> dict[str, Any]:
         """Convert to MCP elicitation schema format."""
-        schema: dict[str, Any] = {"type": "integer"}
-
-        if self.title:
-            schema["title"] = self.title
-        if self.description:
-            schema["description"] = self.description
-        if self.default is not None:
-            schema["default"] = self.default
-        if self.minimum is not None:
-            schema["minimum"] = self.minimum
-        if self.maximum is not None:
-            schema["maximum"] = self.maximum
-
-        return schema
+        return _build_field_schema(
+            "integer",
+            title=self.title,
+            description=self.description,
+            default=self.default,
+            optional={"minimum": self.minimum, "maximum": self.maximum},
+        )
 
 
 @dataclass
@@ -78,20 +95,13 @@ class NumberField:
 
     def to_schema(self) -> dict[str, Any]:
         """Convert to MCP elicitation schema format."""
-        schema: dict[str, Any] = {"type": "number"}
-
-        if self.title:
-            schema["title"] = self.title
-        if self.description:
-            schema["description"] = self.description
-        if self.default is not None:
-            schema["default"] = self.default
-        if self.minimum is not None:
-            schema["minimum"] = self.minimum
-        if self.maximum is not None:
-            schema["maximum"] = self.maximum
-
-        return schema
+        return _build_field_schema(
+            "number",
+            title=self.title,
+            description=self.description,
+            default=self.default,
+            optional={"minimum": self.minimum, "maximum": self.maximum},
+        )
 
 
 @dataclass
@@ -104,16 +114,12 @@ class BooleanField:
 
     def to_schema(self) -> dict[str, Any]:
         """Convert to MCP elicitation schema format."""
-        schema: dict[str, Any] = {"type": "boolean"}
-
-        if self.title:
-            schema["title"] = self.title
-        if self.description:
-            schema["description"] = self.description
-        if self.default is not None:
-            schema["default"] = self.default
-
-        return schema
+        return _build_field_schema(
+            "boolean",
+            title=self.title,
+            description=self.description,
+            default=self.default,
+        )
 
 
 @dataclass
@@ -128,18 +134,14 @@ class EnumField:
 
     def to_schema(self) -> dict[str, Any]:
         """Convert to MCP elicitation schema format."""
-        schema: dict[str, Any] = {"type": "string", "enum": self.choices}
-
-        if self.title:
-            schema["title"] = self.title
-        if self.description:
-            schema["description"] = self.description
-        if self.default is not None:
-            schema["default"] = self.default
-        if self.choice_names:
-            schema["enumNames"] = self.choice_names
-
-        return schema
+        return _build_field_schema(
+            "string",
+            title=self.title,
+            description=self.description,
+            default=self.default,
+            base={"enum": self.choices},
+            truthy={"enumNames": self.choice_names},
+        )
 
 
 # Field type union

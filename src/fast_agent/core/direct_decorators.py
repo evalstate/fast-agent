@@ -191,55 +191,6 @@ def _validate_custom_function_tools(
         )
 
 
-def _agent_config_from_decorator(
-    *,
-    name: str,
-    instruction: str,
-    servers: list[str] | None,
-    tools: dict[str, list[str]] | None,
-    resources: dict[str, list[str]] | None,
-    prompts: dict[str, list[str]] | None,
-    skills: SkillConfig,
-    model: str | None,
-    use_history: bool,
-    save_trajectory: bool,
-    human_input: bool,
-    default: bool,
-    subagents: bool | None,
-    subagent_model: str | None,
-    harness_tools: bool,
-    shell: bool,
-    cwd: Path | None,
-    request_params: RequestParams | None,
-    extra_kwargs: dict[str, Any],
-) -> AgentConfig:
-    config = AgentConfig(
-        name=name,
-        instruction=instruction,
-        servers=list(servers or []),
-        tools=tools or {},
-        resources=resources or {},
-        prompts=prompts or {},
-        skills=skills,
-        model=model,
-        use_history=use_history,
-        save_trajectory=save_trajectory,
-        human_input=human_input,
-        default=default,
-        subagents=subagents,
-        subagent_model=subagent_model,
-        harness_tools=harness_tools,
-        shell=shell,
-        cwd=cwd,
-        elicitation_handler=extra_kwargs.get("elicitation_handler"),
-        api_key=extra_kwargs.get("api_key"),
-        function_tools=extra_kwargs.get("function_tools"),
-    )
-    if request_params:
-        config.default_request_params = request_params
-    return config
-
-
 def _agent_data_from_decorator(
     config: AgentConfig,
     agent_type: AgentType,
@@ -323,7 +274,7 @@ def _decorator_impl(
     self,
     agent_type: AgentType,
     name: str,
-    instruction: str,
+    instruction: str | Path | AnyUrl,
     *,
     servers: list[str] | None = None,
     model: str | None = None,
@@ -359,29 +310,34 @@ def _decorator_impl(
         **extra_kwargs: Additional agent/workflow-specific parameters
     """
 
+    resolved_instruction = _resolve_instruction(instruction)
+
     def decorator(func: Callable[P, Coroutine[Any, Any, R]]) -> Callable[P, Coroutine[Any, Any, R]]:
         _validate_custom_function_tools(agent_type, name, extra_kwargs)
-        config = _agent_config_from_decorator(
+        config = AgentConfig(
             name=name,
-            instruction=instruction,
-            servers=servers,
-            tools=tools,
-            resources=resources,
-            prompts=prompts,
+            instruction=resolved_instruction,
+            servers=list(servers or []),
+            tools=tools or {},
+            resources=resources or {},
+            prompts=prompts or {},
             skills=skills,
             model=model,
             use_history=use_history,
             save_trajectory=save_trajectory,
             human_input=human_input,
-            shell=shell,
-            cwd=cwd,
             default=default,
             subagents=subagents,
             subagent_model=subagent_model,
             harness_tools=harness_tools,
-            request_params=request_params,
-            extra_kwargs=extra_kwargs,
+            shell=shell,
+            cwd=cwd,
+            elicitation_handler=extra_kwargs.get("elicitation_handler"),
+            api_key=extra_kwargs.get("api_key"),
+            function_tools=extra_kwargs.get("function_tools"),
         )
+        if request_params:
+            config.default_request_params = request_params
 
         self.agents[name] = _agent_data_from_decorator(config, agent_type, func, extra_kwargs)
         _store_decorator_metadata(func, extra_kwargs)
@@ -519,18 +475,15 @@ class DecoratorMixin:
         local Python tool configuration. Custom agent constructors still use a
         runtime kwarg named ``tools=`` for the resolved function-tool objects.
         """
-        final_instruction_raw = (
-            instruction_or_kwarg if instruction_or_kwarg is not None else instruction
-        )
-        final_instruction = _resolve_instruction(final_instruction_raw)
-
         return cast(
             "Any",
             _decorator_impl(
                 self,
                 AgentType.BASIC,
                 name=name,
-                instruction=final_instruction,
+                instruction=instruction_or_kwarg
+                if instruction_or_kwarg is not None
+                else instruction,
                 child_agents=agents,
                 servers=servers,
                 model=model,
@@ -611,16 +564,11 @@ class DecoratorMixin:
         configured for a custom class, the resolved tool objects are passed to
         the class constructor as ``tools=`` for compatibility.
         """
-        final_instruction_raw = (
-            instruction_or_kwarg if instruction_or_kwarg is not None else instruction
-        )
-        final_instruction = _resolve_instruction(final_instruction_raw)
-
         return _decorator_impl(
             self,
             AgentType.CUSTOM,
             name=name,
-            instruction=final_instruction,
+            instruction=instruction_or_kwarg if instruction_or_kwarg is not None else instruction,
             child_agents=agents,
             servers=servers,
             model=model,
@@ -680,14 +628,11 @@ class DecoratorMixin:
             A decorator that registers the orchestrator with proper type annotations
         """
 
-        # Create final request params with plan_iterations
-        resolved_instruction = _resolve_instruction(instruction)
-
         return _decorator_impl(
             self,
             AgentType.ORCHESTRATOR,
             name=name,
-            instruction=resolved_instruction,
+            instruction=instruction,
             servers=[],  # Orchestrators don't connect to servers directly
             model=model,
             use_history=use_history,
@@ -730,14 +675,11 @@ class DecoratorMixin:
             A decorator that registers the orchestrator with proper type annotations
         """
 
-        # Create final request params with plan_iterations
-        resolved_instruction = _resolve_instruction(instruction)
-
         return _decorator_impl(
             self,
             AgentType.ITERATIVE_PLANNER,
             name=name,
-            instruction=resolved_instruction,
+            instruction=instruction,
             servers=[],  # Orchestrators don't connect to servers directly
             model=model,
             use_history=False,
@@ -785,13 +727,11 @@ class DecoratorMixin:
         Returns:
             A decorator that registers the router with proper type annotations
         """
-        resolved_instruction = _resolve_instruction(instruction or ROUTING_SYSTEM_INSTRUCTION)
-
         return _decorator_impl(
             self,
             AgentType.ROUTER,
             name=name,
-            instruction=resolved_instruction,
+            instruction=instruction or ROUTING_SYSTEM_INSTRUCTION,
             servers=servers,
             model=model,
             use_history=use_history,
@@ -836,13 +776,11 @@ class DecoratorMixin:
             raise AgentConfigError(f"Chain '{name}' requires at least one agent in the sequence")
 
         default_instruction = """Chain processes requests through a series of agents in sequence, the output of each agent is passed to the next."""
-        resolved_instruction = _resolve_instruction(instruction or default_instruction)
-
         return _decorator_impl(
             self,
             AgentType.CHAIN,
             name=name,
-            instruction=resolved_instruction,
+            instruction=instruction or default_instruction,
             sequence=sequence,
             cumulative=cumulative,
             default=default,
@@ -876,13 +814,11 @@ class DecoratorMixin:
         You are a parallel processor that executes multiple agents simultaneously
         and aggregates their results.
         """
-        resolved_instruction = _resolve_instruction(instruction or default_instruction)
-
         return _decorator_impl(
             self,
             AgentType.PARALLEL,
             name=name,
-            instruction=resolved_instruction,
+            instruction=instruction or default_instruction,
             servers=[],  # Parallel agents don't connect to servers directly
             fan_in=fan_in,
             fan_out=fan_out,
@@ -922,13 +858,11 @@ class DecoratorMixin:
         evaluated for quality, and then refined based on specific feedback until
         it reaches an acceptable quality standard.
         """
-        resolved_instruction = _resolve_instruction(instruction or default_instruction)
-
         return _decorator_impl(
             self,
             AgentType.EVALUATOR_OPTIMIZER,
             name=name,
-            instruction=resolved_instruction,
+            instruction=instruction or default_instruction,
             servers=[],  # Evaluator-optimizer doesn't connect to servers directly
             generator=generator,
             evaluator=evaluator,
@@ -996,13 +930,11 @@ class DecoratorMixin:
         Multiple samples are drawn and the first response to achieve a k-vote
         margin wins, ensuring high reliability even with cost-effective models.
         """
-        resolved_instruction = _resolve_instruction(instruction or default_instruction)
-
         return _decorator_impl(
             self,
             AgentType.MAKER,
             name=name,
-            instruction=resolved_instruction,
+            instruction=instruction or default_instruction,
             servers=[],  # MAKER doesn't connect to servers directly
             worker=worker,
             k=k,

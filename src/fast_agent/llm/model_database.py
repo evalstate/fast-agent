@@ -6,6 +6,7 @@ context windows, max output tokens, and supported tokenization types.
 """
 
 from dataclasses import replace
+from functools import partial
 from typing import ClassVar, Final, Literal
 
 from pydantic import BaseModel, Field
@@ -198,6 +199,22 @@ class ModelParameters(BaseModel):
     """Whether this model is recommended for fast/simple tasks."""
 
 
+def _effort_spec(
+    levels: list[ReasoningEffortLevel],
+    *,
+    default: ReasoningEffortLevel,
+    allow_toggle_disable: bool = False,
+    allow_auto: bool = False,
+) -> ReasoningEffortSpec:
+    return ReasoningEffortSpec(
+        kind="effort",
+        allowed_efforts=levels,
+        default=ReasoningEffortSetting(kind="effort", value=default),
+        allow_toggle_disable=allow_toggle_disable,
+        allow_auto=allow_auto,
+    )
+
+
 def _with_fast(params: ModelParameters) -> ModelParameters:
     """Return a model variant marked as fast."""
     return params.model_copy(update={"fast": True})
@@ -226,6 +243,10 @@ def _with_default_effort(
 def _with_long_context(params: ModelParameters, window: int) -> ModelParameters:
     """Return a model variant with an explicit long-context window override."""
     return params.model_copy(update={"long_context_window": window})
+
+
+def _model_variant(params: ModelParameters, **changes: object) -> ModelParameters:
+    return params.model_copy(update=changes)
 
 
 class ModelDatabase:
@@ -350,60 +371,39 @@ class ModelDatabase:
         "independent file-tool calls across turns when they can be issued together."
     )
 
-    OPENAI_O_CLASS_REASONING = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["low", "medium", "high"],
-        default=ReasoningEffortSetting(kind="effort", value="medium"),
+    OPENAI_O_CLASS_REASONING = _effort_spec(["low", "medium", "high"], default="medium")
+
+    OPENAI_GPT_5_CLASS_REASONING = _effort_spec(
+        ["minimal", "low", "medium", "high"], default="medium"
     )
 
-    OPENAI_GPT_5_CLASS_REASONING = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["minimal", "low", "medium", "high"],
-        default=ReasoningEffortSetting(kind="effort", value="medium"),
+    OPENAI_GPT_51_CLASS_REASONING = _effort_spec(
+        ["none", "low", "medium", "high", "xhigh"], default="medium"
     )
 
-    OPENAI_GPT_51_CLASS_REASONING = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["none", "low", "medium", "high", "xhigh"],
-        default=ReasoningEffortSetting(kind="effort", value="medium"),
+    OPENAI_GPT_56_CLASS_REASONING = _effort_spec(
+        ["none", "low", "medium", "high", "xhigh", "max"], default="high"
     )
 
-    OPENAI_GPT_56_CLASS_REASONING = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["none", "low", "medium", "high", "xhigh", "max"],
-        default=ReasoningEffortSetting(kind="effort", value="high"),
-    )
-
-    OPENAI_GPT_6_ASTRA_REASONING = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["low", "medium", "high", "xhigh", "max"],
-        default=ReasoningEffortSetting(kind="effort", value="medium"),
+    OPENAI_GPT_6_ASTRA_REASONING = _effort_spec(
+        ["low", "medium", "high", "xhigh", "max"], default="medium"
     )
 
     # Verified against Responses via Codex OAuth: `minimal` and `ultra` are rejected.
-    OPENAI_GPT_6_SOL_LUNA_REASONING = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["none", "low", "medium", "high", "xhigh", "max"],
-        default=ReasoningEffortSetting(kind="effort", value="medium"),
+    OPENAI_GPT_6_SOL_LUNA_REASONING = _effort_spec(
+        ["none", "low", "medium", "high", "xhigh", "max"], default="medium"
     )
 
-    OPENAI_GPT_5_CODEX_CLASS_REASONING = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["low", "medium", "high", "xhigh"],
-        default=ReasoningEffortSetting(kind="effort", value="medium"),
+    OPENAI_GPT_5_CODEX_CLASS_REASONING = _effort_spec(
+        ["low", "medium", "high", "xhigh"], default="medium"
     )
 
-    OPENAI_REASONING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["minimal", "low", "medium", "high", "xhigh"],
-        default=ReasoningEffortSetting(kind="effort", value="medium"),
+    OPENAI_REASONING_EFFORT_SPEC = _effort_spec(
+        ["minimal", "low", "medium", "high", "xhigh"], default="medium"
     )
 
-    QWEN38_REASONING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["low", "medium", "xhigh"],
-        allow_toggle_disable=True,
-        default=ReasoningEffortSetting(kind="effort", value="medium"),
+    QWEN38_REASONING_EFFORT_SPEC = _effort_spec(
+        ["low", "medium", "xhigh"], default="medium", allow_toggle_disable=True
     )
 
     OPENAI_TEXT_VERBOSITY_SPEC = TextVerbositySpec()
@@ -413,39 +413,25 @@ class ModelDatabase:
         default=ReasoningEffortSetting(kind="toggle", value=True),
     )
 
-    GLM_52_REASONING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+    GLM_52_REASONING_EFFORT_SPEC = _effort_spec(
+        ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        default="max",
         allow_toggle_disable=True,
-        default=ReasoningEffortSetting(kind="effort", value="max"),
     )
 
-    GLM_53_REASONING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["low", "high", "max"],
-        default=ReasoningEffortSetting(kind="effort", value="max"),
-    )
+    GLM_53_REASONING_EFFORT_SPEC = _effort_spec(["low", "high", "max"], default="max")
 
-    BEAM_1_REASONING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["minimal", "low", "medium", "high", "xhigh", "max"],
-        default=ReasoningEffortSetting(kind="effort", value="max"),
+    BEAM_1_REASONING_EFFORT_SPEC = _effort_spec(
+        ["minimal", "low", "medium", "high", "xhigh", "max"], default="max"
     )
 
     KIMI_REASONING_TOGGLE_SPEC = ReasoningEffortSpec(
         kind="toggle",
         default=ReasoningEffortSetting(kind="toggle", value=True),
     )
-    KIMI_K3_REASONING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["low", "high", "max"],
-        default=ReasoningEffortSetting(kind="effort", value="max"),
-    )
-    HY4_FLASH_REASONING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["none", "high"],
-        allow_toggle_disable=True,
-        default=ReasoningEffortSetting(kind="effort", value="high"),
+    KIMI_K3_REASONING_EFFORT_SPEC = _effort_spec(["low", "high", "max"], default="max")
+    HY4_FLASH_REASONING_EFFORT_SPEC = _effort_spec(
+        ["none", "high"], default="high", allow_toggle_disable=True
     )
 
     # Groq exposes reasoning as a binary toggle: `reasoning_effort="default"`
@@ -464,11 +450,8 @@ class ModelDatabase:
         default=ReasoningEffortSetting(kind="toggle", value=False),
     )
 
-    DEEPSEEK_REASONING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["none", "low", "high", "max"],
-        allow_toggle_disable=True,
-        default=ReasoningEffortSetting(kind="effort", value="max"),
+    DEEPSEEK_REASONING_EFFORT_SPEC = _effort_spec(
+        ["none", "low", "high", "max"], default="max", allow_toggle_disable=True
     )
 
     ANTHROPIC_THINKING_EFFORT_SPEC = ReasoningEffortSpec(
@@ -479,92 +462,62 @@ class ModelDatabase:
         default=ReasoningEffortSetting(kind="budget", value=1024),
     )
 
-    ANTHROPIC_ADAPTIVE_THINKING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["low", "medium", "high", "max"],
+    ANTHROPIC_ADAPTIVE_THINKING_EFFORT_SPEC = _effort_spec(
+        ["low", "medium", "high", "max"],
+        default=AUTO_REASONING,
         allow_toggle_disable=True,
         allow_auto=True,
-        default=ReasoningEffortSetting(kind="effort", value=AUTO_REASONING),
     )
 
-    ANTHROPIC_ADAPTIVE_THINKING_EFFORT_SPEC_OPUS47 = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["low", "medium", "high", "xhigh", "max"],
+    ANTHROPIC_ADAPTIVE_THINKING_EFFORT_SPEC_OPUS47 = _effort_spec(
+        ["low", "medium", "high", "xhigh", "max"],
+        default=AUTO_REASONING,
         allow_toggle_disable=True,
         allow_auto=True,
-        default=ReasoningEffortSetting(kind="effort", value=AUTO_REASONING),
     )
 
-    ANTHROPIC_ALWAYS_ON_ADAPTIVE_THINKING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["low", "medium", "high", "xhigh"],
-        allow_auto=True,
-        default=ReasoningEffortSetting(kind="effort", value=AUTO_REASONING),
+    ANTHROPIC_ALWAYS_ON_ADAPTIVE_THINKING_EFFORT_SPEC = _effort_spec(
+        ["low", "medium", "high", "xhigh"], default=AUTO_REASONING, allow_auto=True
     )
 
-    GOOGLE_THINKING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["minimal", "low", "medium", "high"],
+    GOOGLE_THINKING_EFFORT_SPEC = _effort_spec(
+        ["minimal", "low", "medium", "high"],
+        default=AUTO_REASONING,
         allow_toggle_disable=True,
         allow_auto=True,
-        default=ReasoningEffortSetting(kind="effort", value=AUTO_REASONING),
     )
 
-    GOOGLE_THINKING_LEVEL_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["minimal", "low", "medium", "high"],
-        default=ReasoningEffortSetting(kind="effort", value="medium"),
+    GOOGLE_THINKING_LEVEL_SPEC = _effort_spec(
+        ["minimal", "low", "medium", "high"], default="medium"
     )
 
-    GOOGLE_FLASH_37_THINKING_LEVEL_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["low", "medium", "high"],
-        default=ReasoningEffortSetting(kind="effort", value="medium"),
-    )
+    GOOGLE_FLASH_37_THINKING_LEVEL_SPEC = _effort_spec(["low", "medium", "high"], default="medium")
 
     # https://aistudio.google.com/docs/thinking
-    GOOGLE_GEMINI_4_THINKING_LEVEL_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["low", "medium", "high"],
-        default=ReasoningEffortSetting(kind="effort", value="medium"),
+    GOOGLE_GEMINI_4_THINKING_LEVEL_SPEC = _effort_spec(["low", "medium", "high"], default="medium")
+
+    GOOGLE_GEMINI_4_HYDROGEN_THINKING_LEVEL_SPEC = _effort_spec(
+        ["low", "medium", "high", "xhigh"], default="high"
     )
 
-    GOOGLE_GEMINI_4_HYDROGEN_THINKING_LEVEL_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["low", "medium", "high", "xhigh"],
-        default=ReasoningEffortSetting(kind="effort", value="high"),
-    )
+    XAI_GROK_43_REASONING_EFFORT_SPEC = _effort_spec(["low", "medium", "high"], default="high")
 
-    XAI_GROK_43_REASONING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["low", "medium", "high"],
-        default=ReasoningEffortSetting(kind="effort", value="high"),
-    )
-
-    XAI_GROK_46_REASONING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["low", "medium", "high", "xhigh"],
-        default=ReasoningEffortSetting(kind="effort", value="high"),
+    XAI_GROK_46_REASONING_EFFORT_SPEC = _effort_spec(
+        ["low", "medium", "high", "xhigh"], default="high"
     )
 
     # Muse Spark: Responses reasoning.effort; "none" is rejected by the API.
-    MUSE_SPARK_REASONING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["minimal", "low", "medium", "high", "xhigh"],
-        default=ReasoningEffortSetting(kind="effort", value="medium"),
+    MUSE_SPARK_REASONING_EFFORT_SPEC = _effort_spec(
+        ["minimal", "low", "medium", "high", "xhigh"], default="medium"
     )
 
-    MUSE_GLIMMER_REASONING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["low", "medium", "high", "xhigh"],
-        default=ReasoningEffortSetting(kind="effort", value="high"),
+    MUSE_GLIMMER_REASONING_EFFORT_SPEC = _effort_spec(
+        ["low", "medium", "high", "xhigh"], default="high"
     )
 
     # Inkling 2: reasoning is mandatory on the HF OpenRouter routes.
-    INKLING_2_REASONING_EFFORT_SPEC = ReasoningEffortSpec(
-        kind="effort",
-        allowed_efforts=["minimal", "low", "medium", "high", "xhigh", "max"],
-        default=ReasoningEffortSetting(kind="effort", value="high"),
+    INKLING_2_REASONING_EFFORT_SPEC = _effort_spec(
+        ["minimal", "low", "medium", "high", "xhigh", "max"], default="high"
     )
 
     ANTHROPIC_WEB_SEARCH_LEGACY = "web_search_20250305"
@@ -729,13 +682,12 @@ class ModelDatabase:
         process_poll_default_wait_seconds=OPENAI_LONG_CACHE_POLL_WAIT_SECONDS,
     )
 
-    OPENAI_GPT_56_LUNA = OPENAI_GPT_56.model_copy(
-        update={
-            "context_window": 400_000,
-            "codex_responses_lite": True,
-            "shell_tool_profile": "luna_exec",
-            "shell_edit_tool": "write_text_file",
-        }
+    OPENAI_GPT_56_LUNA = _model_variant(
+        OPENAI_GPT_56,
+        context_window=400_000,
+        codex_responses_lite=True,
+        shell_tool_profile="luna_exec",
+        shell_edit_tool="write_text_file",
     )
 
     OPENAI_GPT_6_ASTRA = ModelParameters(
@@ -766,15 +718,14 @@ class ModelDatabase:
         process_poll_default_wait_seconds=OPENAI_LONG_CACHE_POLL_WAIT_SECONDS,
     )
 
-    OPENAI_GPT_6_SOL_LUNA = OPENAI_GPT_6_ASTRA.model_copy(
-        update={
-            "reasoning_effort_spec": OPENAI_GPT_6_SOL_LUNA_REASONING,
-            "response_service_tiers": ("fast", "flex"),
-        }
+    OPENAI_GPT_6_SOL_LUNA = _model_variant(
+        OPENAI_GPT_6_ASTRA,
+        reasoning_effort_spec=OPENAI_GPT_6_SOL_LUNA_REASONING,
+        response_service_tiers=("fast", "flex"),
     )
 
     # Superseded by GPT-6.1 Sol, so it keeps PTC opt-in.
-    OPENAI_GPT_6_SOL = OPENAI_GPT_6_SOL_LUNA.model_copy(update={"ptc_enabled": False})
+    OPENAI_GPT_6_SOL = _model_variant(OPENAI_GPT_6_SOL_LUNA, ptc_enabled=False)
 
     # GPT-6.1 Sol keeps the GPT-6 Sol tool/transport layout but, like Astra, rejects
     # `none`/`minimal` effort (verified on Codex OAuth and Copilot Responses).
@@ -782,19 +733,17 @@ class ModelDatabase:
 
     # GPT-6.2 preserves the preceding tool/reasoning contracts, but Flex is unverified.
     # Keep sent tool results intact: 6.2 drops reasoning after prefix rewrites.
-    OPENAI_GPT_62_ASTRA = OPENAI_GPT_6_ASTRA.model_copy(
-        update={
-            "response_service_tiers": ("fast", "ultrafast"),
-            "managed_process_poll_folding": False,
-            "responses_turn_scoped_instructions": True,
-        }
+    OPENAI_GPT_62_ASTRA = _model_variant(
+        OPENAI_GPT_6_ASTRA,
+        response_service_tiers=("fast", "ultrafast"),
+        managed_process_poll_folding=False,
+        responses_turn_scoped_instructions=True,
     )
-    OPENAI_GPT_62_SOL = OPENAI_GPT_61_SOL.model_copy(
-        update={
-            "response_service_tiers": ("fast", "ultrafast"),
-            "managed_process_poll_folding": False,
-            "responses_turn_scoped_instructions": True,
-        }
+    OPENAI_GPT_62_SOL = _model_variant(
+        OPENAI_GPT_61_SOL,
+        response_service_tiers=("fast", "ultrafast"),
+        managed_process_poll_folding=False,
+        responses_turn_scoped_instructions=True,
     )
 
     # Terra supports none through max effort, with medium as the API default.
@@ -804,9 +753,7 @@ class ModelDatabase:
     # Freeform shell comes from Astra. The runaway-input limit is about 1.8x the
     # largest observed legitimate GPT-6 Luna tool input (35,438 tokens); observed
     # runaways streamed whitespace for 25-73 minutes.
-    OPENAI_GPT_6_LUNA = OPENAI_GPT_6_SOL_LUNA.model_copy(
-        update={"tool_input_stream_delta_limit": 64_000}
-    )
+    OPENAI_GPT_6_LUNA = _model_variant(OPENAI_GPT_6_SOL_LUNA, tool_input_stream_delta_limit=64_000)
 
     OPENAI_GPT_CODEX_SPARK = ModelParameters(
         context_window=128000,
@@ -833,191 +780,140 @@ class ModelDatabase:
         managed_process_poll_folding=True,
     )
 
-    ANTHROPIC_OPUS_4_VERSIONED = ModelParameters(
-        context_window=200000,
-        max_output_tokens=32000,
+    _anthropic_4 = partial(
+        ModelParameters,
         tokenizes=ANTHROPIC_MULTIMODAL,
         reasoning="anthropic_thinking",
-        reasoning_effort_spec=ANTHROPIC_THINKING_EFFORT_SPEC,
         cache_ttl="5m",
-        anthropic_web_search_version=ANTHROPIC_WEB_SEARCH_LEGACY,
-        anthropic_web_fetch_version=ANTHROPIC_WEB_FETCH_LEGACY,
         managed_process_poll_folding=True,
         process_poll_default_wait_seconds=250,
         default_provider=Provider.ANTHROPIC,
         model_specific=MODEL_PREFERS_HEREDOCS,
     )
-    ANTHROPIC_OPUS_46 = ModelParameters(
+    ANTHROPIC_OPUS_4_VERSIONED = _anthropic_4(
+        context_window=200000,
+        max_output_tokens=32000,
+        reasoning_effort_spec=ANTHROPIC_THINKING_EFFORT_SPEC,
+        anthropic_web_search_version=ANTHROPIC_WEB_SEARCH_LEGACY,
+        anthropic_web_fetch_version=ANTHROPIC_WEB_FETCH_LEGACY,
+    )
+    ANTHROPIC_OPUS_46 = _anthropic_4(
         context_window=ANTHROPIC_LONG_CONTEXT_WINDOW,
         max_output_tokens=128000,
-        tokenizes=ANTHROPIC_MULTIMODAL,
-        reasoning="anthropic_thinking",
         reasoning_effort_spec=ANTHROPIC_ADAPTIVE_THINKING_EFFORT_SPEC,
-        cache_ttl="5m",
         anthropic_web_search_version=ANTHROPIC_WEB_SEARCH_46,
         anthropic_web_fetch_version=ANTHROPIC_WEB_FETCH_46,
         anthropic_required_betas=(ANTHROPIC_WEB_TOOLS_BETA_46,),
-        managed_process_poll_folding=True,
-        process_poll_default_wait_seconds=250,
-        default_provider=Provider.ANTHROPIC,
-        model_specific=MODEL_PREFERS_HEREDOCS,
     )
-    ANTHROPIC_OPUS_47 = ANTHROPIC_OPUS_46.model_copy(
-        update={
-            "reasoning_effort_spec": ANTHROPIC_ADAPTIVE_THINKING_EFFORT_SPEC_OPUS47,
-            "anthropic_task_budget_supported": True,
-            "anthropic_thinking_display_supported": True,
-        }
+    ANTHROPIC_OPUS_47 = _model_variant(
+        ANTHROPIC_OPUS_46,
+        reasoning_effort_spec=ANTHROPIC_ADAPTIVE_THINKING_EFFORT_SPEC_OPUS47,
+        anthropic_task_budget_supported=True,
+        anthropic_thinking_display_supported=True,
     )
-    ANTHROPIC_OPUS_48 = ANTHROPIC_OPUS_47.model_copy(
-        update={
-            "max_output_tokens": 128_000,
-        }
-    )
-    ANTHROPIC_OPUS_5 = ANTHROPIC_OPUS_48.model_copy(
-        update={
-            "model_specific": None,
-            "anthropic_thinking_field_required": False,
-            "anthropic_thinking_disable_supported": True,
-            "anthropic_web_fetch_version": None,
-        }
+    ANTHROPIC_OPUS_48 = _model_variant(ANTHROPIC_OPUS_47, max_output_tokens=128_000)
+    ANTHROPIC_OPUS_5 = _model_variant(
+        ANTHROPIC_OPUS_48,
+        model_specific=None,
+        anthropic_thinking_field_required=False,
+        anthropic_thinking_disable_supported=True,
+        anthropic_web_fetch_version=None,
     )
     # https://platform.claude.com/docs/en/build-with-claude/effort
-    ANTHROPIC_OPUS_55 = ANTHROPIC_OPUS_5.model_copy(
-        update={
-            "json_mode": "schema",
-            "structured_tool_policy": "always",
-            "reasoning_effort_spec": ReasoningEffortSpec(
-                kind="effort",
-                allowed_efforts=["low", "medium", "high", "xhigh", "max"],
-                allow_auto=True,
-                default=ReasoningEffortSetting(kind="effort", value="medium"),
-            ),
-            "anthropic_thinking_disable_supported": False,
-            "anthropic_task_budget_supported": False,
-            "anthropic_thinking_prefix_binding": True,
-        }
+    ANTHROPIC_OPUS_55 = _model_variant(
+        ANTHROPIC_OPUS_5,
+        json_mode="schema",
+        structured_tool_policy="always",
+        reasoning_effort_spec=_effort_spec(
+            ["low", "medium", "high", "xhigh", "max"], default="medium", allow_auto=True
+        ),
+        anthropic_thinking_disable_supported=False,
+        anthropic_task_budget_supported=False,
+        anthropic_thinking_prefix_binding=True,
     )
 
-    ANTHROPIC_FABLE_5 = ANTHROPIC_OPUS_48.model_copy(
-        update={
-            "model_specific": None,
-            "reasoning_effort_spec": ANTHROPIC_ALWAYS_ON_ADAPTIVE_THINKING_EFFORT_SPEC,
-            "anthropic_thinking_field_required": False,
-        }
+    ANTHROPIC_FABLE_5 = _model_variant(
+        ANTHROPIC_OPUS_48,
+        model_specific=None,
+        reasoning_effort_spec=ANTHROPIC_ALWAYS_ON_ADAPTIVE_THINKING_EFFORT_SPEC,
+        anthropic_thinking_field_required=False,
     )
 
-    ANTHROPIC_FABLE_51 = ANTHROPIC_FABLE_5.model_copy(
-        update={
-            "reasoning_effort_spec": ReasoningEffortSpec(
-                kind="effort",
-                allowed_efforts=["low", "medium", "high", "xhigh", "max"],
-                allow_auto=True,
-                default=ReasoningEffortSetting(kind="effort", value=AUTO_REASONING),
-            ),
-            "anthropic_thinking_prefix_binding": True,
-        }
+    ANTHROPIC_FABLE_51 = _model_variant(
+        ANTHROPIC_FABLE_5,
+        reasoning_effort_spec=_effort_spec(
+            ["low", "medium", "high", "xhigh", "max"], default=AUTO_REASONING, allow_auto=True
+        ),
+        anthropic_thinking_prefix_binding=True,
     )
     # https://platform.claude.com/docs/en/models/fable-5-2/migration-guide
     # Same API surface as Fable 5.1; pricing and thinking-binding differences only.
     ANTHROPIC_FABLE_52 = ANTHROPIC_FABLE_51
 
-    ANTHROPIC_OPUS_4_LEGACY = ModelParameters(
+    ANTHROPIC_OPUS_4_LEGACY = _anthropic_4(
         context_window=200000,
         max_output_tokens=32000,
-        tokenizes=ANTHROPIC_MULTIMODAL,
-        reasoning="anthropic_thinking",
         reasoning_effort_spec=ANTHROPIC_THINKING_EFFORT_SPEC,
         json_mode=None,
         structured_tool_policy="defer",
-        cache_ttl="5m",
         anthropic_web_search_version=ANTHROPIC_WEB_SEARCH_LEGACY,
         anthropic_web_fetch_version=ANTHROPIC_WEB_FETCH_LEGACY,
-        managed_process_poll_folding=True,
-        process_poll_default_wait_seconds=250,
-        default_provider=Provider.ANTHROPIC,
-        model_specific=MODEL_PREFERS_HEREDOCS,
     )
-    ANTHROPIC_SONNET_4_VERSIONED = ModelParameters(
+    ANTHROPIC_SONNET_4_VERSIONED = _anthropic_4(
         context_window=200000,
         max_output_tokens=64000,
-        tokenizes=ANTHROPIC_MULTIMODAL,
-        reasoning="anthropic_thinking",
         reasoning_effort_spec=ANTHROPIC_THINKING_EFFORT_SPEC,
-        cache_ttl="5m",
         anthropic_web_search_version=ANTHROPIC_WEB_SEARCH_LEGACY,
         anthropic_web_fetch_version=ANTHROPIC_WEB_FETCH_LEGACY,
-        managed_process_poll_folding=True,
-        process_poll_default_wait_seconds=250,
-        default_provider=Provider.ANTHROPIC,
-        model_specific=MODEL_PREFERS_HEREDOCS,
     )
-    ANTHROPIC_SONNET_46 = ModelParameters(
+    ANTHROPIC_SONNET_46 = _anthropic_4(
         context_window=ANTHROPIC_LONG_CONTEXT_WINDOW,
         max_output_tokens=64000,
-        tokenizes=ANTHROPIC_MULTIMODAL,
-        reasoning="anthropic_thinking",
         reasoning_effort_spec=ANTHROPIC_ADAPTIVE_THINKING_EFFORT_SPEC,
-        cache_ttl="5m",
         anthropic_web_search_version=ANTHROPIC_WEB_SEARCH_46,
         anthropic_web_fetch_version=ANTHROPIC_WEB_FETCH_46,
         anthropic_required_betas=(ANTHROPIC_WEB_TOOLS_BETA_46,),
-        managed_process_poll_folding=True,
-        process_poll_default_wait_seconds=250,
-        default_provider=Provider.ANTHROPIC,
-        model_specific=MODEL_PREFERS_HEREDOCS,
     )
-    ANTHROPIC_SONNET_5 = ANTHROPIC_SONNET_46.model_copy(
-        update={
-            "model_specific": None,
-            "max_output_tokens": 128000,
-            "reasoning_effort_spec": ANTHROPIC_ADAPTIVE_THINKING_EFFORT_SPEC_OPUS47,
-            "anthropic_thinking_field_required": False,
-            "anthropic_thinking_disable_supported": True,
-            "anthropic_thinking_display_supported": True,
-        }
+    ANTHROPIC_SONNET_5 = _model_variant(
+        ANTHROPIC_SONNET_46,
+        model_specific=None,
+        max_output_tokens=128000,
+        reasoning_effort_spec=ANTHROPIC_ADAPTIVE_THINKING_EFFORT_SPEC_OPUS47,
+        anthropic_thinking_field_required=False,
+        anthropic_thinking_disable_supported=True,
+        anthropic_thinking_display_supported=True,
     )
 
     # https://platform.claude.com/docs/en/models/haiku-5-5/overview
-    ANTHROPIC_HAIKU_55 = ANTHROPIC_SONNET_5.model_copy(
-        update={
-            "anthropic_task_budget_supported": True,
-            "anthropic_thinking_prefix_binding": True,
-        }
+    ANTHROPIC_HAIKU_55 = _model_variant(
+        ANTHROPIC_SONNET_5,
+        anthropic_task_budget_supported=True,
+        anthropic_thinking_prefix_binding=True,
     )
 
-    ANTHROPIC_SONNET_55 = ANTHROPIC_SONNET_5.model_copy(
-        update={
-            "json_mode": "schema",
-            "structured_tool_policy": "always",
-            # reasoning=off uses between_tools, not the unsupported disabled mode.
-            "anthropic_thinking_disable_supported": False,
-            "anthropic_thinking_prefix_binding": True,
-            "reasoning_effort_spec": ReasoningEffortSpec(
-                kind="effort",
-                allowed_efforts=["low", "medium", "high", "xhigh", "max"],
-                allow_toggle_disable=True,
-                allow_auto=True,
-                default=ReasoningEffortSetting(kind="effort", value="high"),
-            ),
-        }
+    ANTHROPIC_SONNET_55 = _model_variant(
+        ANTHROPIC_SONNET_5,
+        json_mode="schema",
+        structured_tool_policy="always",
+        # reasoning=off uses between_tools, not the unsupported disabled mode.
+        anthropic_thinking_disable_supported=False,
+        anthropic_thinking_prefix_binding=True,
+        reasoning_effort_spec=_effort_spec(
+            ["low", "medium", "high", "xhigh", "max"],
+            default="high",
+            allow_toggle_disable=True,
+            allow_auto=True,
+        ),
     )
 
-    ANTHROPIC_SONNET_4_LEGACY = ModelParameters(
+    ANTHROPIC_SONNET_4_LEGACY = _anthropic_4(
         context_window=200000,
         max_output_tokens=64000,
-        tokenizes=ANTHROPIC_MULTIMODAL,
-        reasoning="anthropic_thinking",
         reasoning_effort_spec=ANTHROPIC_THINKING_EFFORT_SPEC,
         json_mode=None,
         structured_tool_policy="defer",
-        cache_ttl="5m",
         anthropic_web_search_version=ANTHROPIC_WEB_SEARCH_LEGACY,
         anthropic_web_fetch_version=ANTHROPIC_WEB_FETCH_LEGACY,
-        managed_process_poll_folding=True,
-        process_poll_default_wait_seconds=250,
-        default_provider=Provider.ANTHROPIC,
-        model_specific=MODEL_PREFERS_HEREDOCS,
     )
     DEEPSEEK_V4_FLASH = ModelParameters(
         context_window=1_048_576,
@@ -1035,32 +931,28 @@ class ModelDatabase:
         shell_edit_tool="write_text_file",
     )
     DEEPSEEK_V4_PRO = DEEPSEEK_V4_FLASH
-    DEEPSEEK_V41_FLASH = DEEPSEEK_V4_FLASH.model_copy(
-        update={"tokenizes": [*OPENAI_VISION, "image/gif"]}
-    )
+    DEEPSEEK_V41_FLASH = _model_variant(DEEPSEEK_V4_FLASH, tokenizes=[*OPENAI_VISION, "image/gif"])
 
     # Shared by the HF V4.1 Flash checkpoints (10 September and 1017). Combined schema+tools
     # requests intermittently failed validation on Novita, so structured output defers.
-    DEEPSEEK_V41_FLASH_HF = DEEPSEEK_V41_FLASH.model_copy(
-        update={
-            "reasoning": "reasoning_content",
-            "default_provider": Provider.HUGGINGFACE,
-            "structured_tool_policy": "defer",
-        }
+    DEEPSEEK_V41_FLASH_HF = _model_variant(
+        DEEPSEEK_V41_FLASH,
+        reasoning="reasoning_content",
+        default_provider=Provider.HUGGINGFACE,
+        structured_tool_policy="defer",
     )
     # The unlisted 0731 checkpoint shares the HF block; vision arrived with V4.1.
-    DEEPSEEK_V4_FLASH_HF = DEEPSEEK_V41_FLASH_HF.model_copy(update={"tokenizes": TEXT_ONLY})
+    DEEPSEEK_V4_FLASH_HF = _model_variant(DEEPSEEK_V41_FLASH_HF, tokenizes=TEXT_ONLY)
     # The 10 September checkpoint cannot disable reasoning on HF. Keep 1017 and
     # the unprobed 0731 checkpoint's specs separate. Efforts are accepted, but
     # showed no measurable effect in the 2026-11-15 probes.
-    DEEPSEEK_V41_FLASH_SEPT_HF = DEEPSEEK_V41_FLASH_HF.model_copy(
-        update={
-            "reasoning_effort_spec": replace(
-                DEEPSEEK_REASONING_EFFORT_SPEC,
-                allowed_efforts=["low", "high", "max"],
-                allow_toggle_disable=False,
-            )
-        }
+    DEEPSEEK_V41_FLASH_SEPT_HF = _model_variant(
+        DEEPSEEK_V41_FLASH_HF,
+        reasoning_effort_spec=replace(
+            DEEPSEEK_REASONING_EFFORT_SPEC,
+            allowed_efforts=["low", "high", "max"],
+            allow_toggle_disable=False,
+        ),
     )
 
     DEEPSEEK_V_32 = ModelParameters(
@@ -1071,14 +963,11 @@ class ModelDatabase:
         reasoning="gpt_oss",
     )
 
-    GEMINI_25_STANDARD = ModelParameters(
+    _gemini = partial(
+        ModelParameters,
         context_window=1_048_576,
-        max_output_tokens=65_536,
         tokenizes=GOOGLE_MULTIMODAL,
         json_mode="schema",
-        structured_tool_policy="no_tools",
-        reasoning="google_thinking",
-        reasoning_effort_spec=GOOGLE_THINKING_EFFORT_SPEC,
         default_provider=Provider.GOOGLE,
         google_search_supported=True,
         model_specific=(
@@ -1087,36 +976,30 @@ class ModelDatabase:
             "Gemini models are capable of handling YouTube video links when attached as video "
             "resource links."
         ),
+    )
+    GEMINI_25_STANDARD = _gemini(
+        max_output_tokens=65_536,
+        structured_tool_policy="no_tools",
+        reasoning="google_thinking",
+        reasoning_effort_spec=GOOGLE_THINKING_EFFORT_SPEC,
     )
 
     GEMINI_STANDARD = GEMINI_25_STANDARD.model_copy(
         update={"reasoning_effort_spec": GOOGLE_THINKING_LEVEL_SPEC}
     )
 
-    GEMINI_STANDARD_STRUCTURED = ModelParameters(
-        context_window=1_048_576,
+    GEMINI_STANDARD_STRUCTURED = _gemini(
         max_output_tokens=65_536,
-        tokenizes=GOOGLE_MULTIMODAL,
-        json_mode="schema",
         reasoning="google_thinking",
         reasoning_effort_spec=GOOGLE_THINKING_LEVEL_SPEC,
-        default_provider=Provider.GOOGLE,
-        google_search_supported=True,
-        model_specific=(
-            "You have multimodal capabilities. When attachment/resource tools are available, "
-            "you can inspect supported images, PDFs, audio, and video inputs. "
-            "Gemini models are capable of handling YouTube video links when attached as video "
-            "resource links."
-        ),
     )
 
-    GEMINI_37_FLASH = GEMINI_STANDARD_STRUCTURED.model_copy(
-        update={
-            "reasoning_effort_spec": GOOGLE_FLASH_37_THINKING_LEVEL_SPEC,
-            "google_service_tiers": ("flex",),
-            "shell_tool_profile": "minimal_process",
-            "shell_edit_tool": "write_text_file",
-        }
+    GEMINI_37_FLASH = _model_variant(
+        GEMINI_STANDARD_STRUCTURED,
+        reasoning_effort_spec=GOOGLE_FLASH_37_THINKING_LEVEL_SPEC,
+        google_service_tiers=("flex",),
+        shell_tool_profile="minimal_process",
+        shell_edit_tool="write_text_file",
     )
 
     # Gemini 3.8 retains the documented 3.7 limits, thinking levels, and Flex support.
@@ -1135,19 +1018,8 @@ class ModelDatabase:
     # https://aistudio.google.com/docs/models/gemini-4-neon
     GEMINI_4_NEON = GEMINI_4_HYDROGEN.model_copy()
 
-    GEMINI_2_FLASH = ModelParameters(
-        context_window=1_048_576,
+    GEMINI_2_FLASH = _gemini(
         max_output_tokens=8192,
-        tokenizes=GOOGLE_MULTIMODAL,
-        json_mode="schema",
-        default_provider=Provider.GOOGLE,
-        google_search_supported=True,
-        model_specific=(
-            "You have multimodal capabilities. When attachment/resource tools are available, "
-            "you can inspect supported images, PDFs, audio, and video inputs. "
-            "Gemini models are capable of handling YouTube video links when attached as video "
-            "resource links."
-        ),
     )
 
     KIMI_MOONSHOT_INSTRUCT = ModelParameters(
@@ -1215,17 +1087,16 @@ class ModelDatabase:
         model_specific="You have image and video understanding capabilities.",
         shell_output_byte_limit=16_000,
     )
-    KIMI_K3_HF = KIMI_K3.model_copy(
-        update={
-            "tokenizes": OPENAI_VISION,
-            "default_provider": Provider.HUGGINGFACE,
-            "model_specific": "You have image understanding capabilities.",
-        }
+    KIMI_K3_HF = _model_variant(
+        KIMI_K3,
+        tokenizes=OPENAI_VISION,
+        default_provider=Provider.HUGGINGFACE,
+        model_specific="You have image understanding capabilities.",
     )
 
     # K3.1 keeps K3's API limits and reasoning contract; PTC is validated on both routes.
-    KIMI_K31 = KIMI_K3.model_copy(update={"ptc_enabled": True})
-    KIMI_K31_HF = KIMI_K3_HF.model_copy(update={"ptc_enabled": True})
+    KIMI_K31 = _model_variant(KIMI_K3, ptc_enabled=True)
+    KIMI_K31_HF = _model_variant(KIMI_K3_HF, ptc_enabled=True)
 
     MUSE_GLIMMER_HF = ModelParameters(
         context_window=131_072,
@@ -1295,14 +1166,12 @@ class ModelDatabase:
         shell_tool_profile="grok_shell",
     )
 
-    GROK_46 = GROK_45.model_copy(
-        update={"reasoning_effort_spec": XAI_GROK_46_REASONING_EFFORT_SPEC}
-    )
+    GROK_46 = _model_variant(GROK_45, reasoning_effort_spec=XAI_GROK_46_REASONING_EFFORT_SPEC)
 
     # Grok 4.7 doubles its rates above 200k context: compact at 190k, leaving headroom
     # for the next message and tool results before the next request.
-    GROK_47 = GROK_46.model_copy(update={"compaction_trigger_tokens": 190_000})
-    GROK_47_FAST = GROK_47.model_copy(update={"fast": True})
+    GROK_47 = _model_variant(GROK_46, compaction_trigger_tokens=190_000)
+    GROK_47_FAST = _model_variant(GROK_47, fast=True)
 
     MUSE_SPARK = ModelParameters(
         context_window=1_048_576,
@@ -1406,7 +1275,7 @@ class ModelDatabase:
         default_provider=Provider.HUGGINGFACE,
     )
 
-    HY4_FLASH_HF = HY4_HF.model_copy(update={"fast": True})
+    HY4_FLASH_HF = _model_variant(HY4_HF, fast=True)
 
     AMAZON_ERGO_HF = ModelParameters(
         context_window=1_048_576,
@@ -1418,40 +1287,31 @@ class ModelDatabase:
         default_provider=Provider.HUGGINGFACE,
     )
 
-    MINIMAX_21 = ModelParameters(
-        context_window=202752,
+    _minimax = partial(
+        ModelParameters,
         max_output_tokens=131072,
-        tokenizes=TEXT_ONLY,
         json_mode="schema",
         reasoning="reasoning_content",
         stream_mode="manual",
     )
-    MINIMAX_25 = ModelParameters(
+    MINIMAX_21 = _minimax(
         context_window=202752,
-        max_output_tokens=131072,
         tokenizes=TEXT_ONLY,
-        json_mode="schema",
+    )
+    MINIMAX_25 = _minimax(
+        context_window=202752,
+        tokenizes=TEXT_ONLY,
         structured_tool_policy="no_tools",
-        reasoning="reasoning_content",
-        stream_mode="manual",
     )
-    MINIMAX_27 = ModelParameters(
+    MINIMAX_27 = _minimax(
         context_window=192200,
-        max_output_tokens=131072,
         tokenizes=TEXT_ONLY,
-        json_mode="schema",
         structured_tool_policy="no_tools",
-        reasoning="reasoning_content",
-        stream_mode="manual",
     )
-    MINIMAX_3 = ModelParameters(
+    MINIMAX_3 = _minimax(
         context_window=1_000_000,
-        max_output_tokens=131072,
         tokenizes=OPENAI_VISION,
-        json_mode="schema",
         structured_tool_policy="no_tools",
-        reasoning="reasoning_content",
-        stream_mode="manual",
     )
     HF_PROVIDER_DEEPSEEK31 = ModelParameters(
         context_window=163_800,
@@ -1851,11 +1711,10 @@ class ModelDatabase:
             _codex_params = _codex_params.model_copy(update={"response_service_tiers": ("fast",)})
         _PROVIDER_MODEL_OVERRIDES[(Provider.CODEX_RESPONSES, _model)] = _codex_params
     del _model, _window
-    _PROVIDER_MODEL_OVERRIDES[(Provider.ZAI, "glm-5.2")] = GLM_5_2.model_copy(
-        update={
-            "default_provider": Provider.ZAI,
-            "process_poll_default_wait_seconds": 240,
-        }
+    _PROVIDER_MODEL_OVERRIDES[Provider.ZAI, "glm-5.2"] = _model_variant(
+        GLM_5_2,
+        default_provider=Provider.ZAI,
+        process_poll_default_wait_seconds=240,
     )
     # On these HF routes combined schema+tools requests answered without calling the tool
     # (2026-11-15 sweep), so structured output defers: tools first, then a schema-only turn.
@@ -2185,9 +2044,7 @@ class ModelDatabase:
             return None
 
         params = cls.get_model_params(model, provider=provider)
-        if params:
-            return params.max_output_tokens
-        return None
+        return params.max_output_tokens if params else None
 
     @classmethod
     def get_default_temperature(
@@ -2276,9 +2133,7 @@ class ModelDatabase:
     ) -> bool | None:
         """Return service-tier support for a model, or None when unconstrained."""
         service_tiers = cls.get_response_service_tiers(model, provider=provider)
-        if service_tiers is None:
-            return None
-        return service_tier in service_tiers
+        return None if service_tiers is None else service_tier in service_tiers
 
     @classmethod
     def supports_google_service_tier(
@@ -2299,17 +2154,13 @@ class ModelDatabase:
         may apply provider-level defaults.
         """
         transports = cls.get_response_transports(model, provider=provider)
-        if transports is None:
-            return None
-        return transport in transports
+        return None if transports is None else transport in transports
 
     @classmethod
     def supports_response_websocket_provider(cls, model: str, provider: Provider) -> bool | None:
         """Return websocket provider support for a model, or None when unconstrained."""
         providers = cls.get_response_websocket_providers(model, provider=provider)
-        if providers is None:
-            return None
-        return provider in providers
+        return None if providers is None else provider in providers
 
     @classmethod
     def get_anthropic_web_search_version(
@@ -2625,11 +2476,7 @@ def _copilot_route_overrides(spec: CopilotModelSpec) -> dict[str, object]:
             max_output_tokens=64_000 if spec.model_id == "gemini-4-carbon" else 65_536,
             compaction_trigger_tokens=300_000,
             reasoning="openai",
-            reasoning_effort_spec=ReasoningEffortSpec(
-                kind="effort",
-                allowed_efforts=efforts,
-                default=ReasoningEffortSetting(kind="effort", value=default_effort),
-            ),
+            reasoning_effort_spec=_effort_spec(efforts, default=default_effort),
             google_service_tiers=(),
             google_search_supported=False,
             model_specific=None,

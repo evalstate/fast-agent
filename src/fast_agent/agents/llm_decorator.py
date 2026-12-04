@@ -771,6 +771,19 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         response = await self.generate(message, request_params)
         return response.last_text() or ""
 
+    def _normalize_request(
+        self,
+        messages: str
+        | PromptMessage
+        | PromptMessageExtended
+        | Sequence[str | PromptMessage | PromptMessageExtended],
+        request_params: RequestParams | None,
+    ) -> tuple[list[PromptMessageExtended], RequestParams | None]:
+        normalized = normalize_to_extended_list(messages)
+        return normalized, self.llm.get_request_params(
+            request_params
+        ) if self.llm else request_params
+
     async def generate(
         self,
         messages: str
@@ -798,11 +811,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Returns:
             The LLM's response as a PromptMessageExtended
         """
-        # Normalize all input types to a list of PromptMessageExtended
-        multipart_messages = normalize_to_extended_list(messages)
-        final_request_params = (
-            self.llm.get_request_params(request_params) if self.llm else request_params
-        )
+        multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
         with self._tracer.start_as_current_span(f"Agent: '{self._name}' generate"):
             return await self.generate_impl(multipart_messages, final_request_params, tools)
@@ -929,11 +938,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Returns:
             A tuple of (parsed model instance or None, assistant response message)
         """
-        # Normalize all input types to a list of PromptMessageExtended
-        multipart_messages = normalize_to_extended_list(messages)
-        final_request_params = (
-            self.llm.get_request_params(request_params) if self.llm else request_params
-        )
+        multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
         with self._tracer.start_as_current_span(f"Agent: '{self._name}' structured"):
             return await self.structured_impl(multipart_messages, model, final_request_params)
@@ -950,10 +955,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """
         Apply the prompt and return structured JSON validated against a raw schema.
         """
-        multipart_messages = normalize_to_extended_list(messages)
-        final_request_params = (
-            self.llm.get_request_params(request_params) if self.llm else request_params
-        )
+        multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
         with self._tracer.start_as_current_span(f"Agent: '{self._name}' structured_schema"):
             return await self.structured_schema_impl(

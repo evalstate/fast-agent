@@ -20,15 +20,12 @@ from fast_agent.marketplace.selection import (
     select_updates_by_name_or_index,
 )
 from fast_agent.marketplace.source_urls import resolve_tracking_marketplace_url
-from fast_agent.marketplace.update_status import (
-    SKIPPED_DIRTY_DETAIL,
-    format_applied_update_detail,
-    is_update_applicable,
-)
+from fast_agent.marketplace.update_engine import apply_source_updates
 from fast_agent.plugins.manifest import load_plugin_manifest
 from fast_agent.plugins.marketplace import parse_marketplace_plugins
 from fast_agent.plugins.models import (
     PLUGIN_MANIFEST_FILENAME,
+    InstalledPluginSource,
     LocalPlugin,
     MarketplacePlugin,
     PluginContributions,
@@ -377,95 +374,44 @@ def apply_plugin_updates(
     *,
     force: bool,
 ) -> list[PluginUpdateInfo]:
-    head_cache: marketplace_git_sources.SourceHeadCache = {}
-    path_cache: marketplace_git_sources.SourcePathCache = {}
-    results: list[PluginUpdateInfo] = []
-    for update in updates:
-        refreshed = _evaluate_plugin_update(
-            plugin_dir=update.plugin_dir,
-            index=update.index,
-            head_cache=head_cache,
-            path_cache=path_cache,
-        )
-        source = refreshed.managed_source
-        if not is_update_applicable(refreshed.status):
-            results.append(refreshed)
-            continue
-        if source is None:
-            results.append(
-                PluginUpdateInfo(
-                    index=refreshed.index,
-                    name=refreshed.name,
-                    plugin_dir=refreshed.plugin_dir,
-                    status="invalid_metadata",
-                    detail="missing source metadata",
-                )
-            )
-            continue
-
-        fingerprint = compute_plugin_content_fingerprint(refreshed.plugin_dir)
-        is_dirty = fingerprint != source.content_fingerprint
-        if is_dirty and not force:
-            results.append(
-                PluginUpdateInfo(
-                    index=refreshed.index,
-                    name=refreshed.name,
-                    plugin_dir=refreshed.plugin_dir,
-                    status="skipped_dirty",
-                    detail=SKIPPED_DIRTY_DETAIL,
-                    current_revision=refreshed.current_revision,
-                    available_revision=refreshed.available_revision,
-                    managed_source=source,
-                )
-            )
-            continue
+    def install(update: PluginUpdateInfo, source: InstalledPluginSource) -> dict[str, Any]:
         plugin = MarketplacePlugin(
-            name=refreshed.name,
+            name=update.name,
             description=None,
             repo_url=source.repo_url,
             repo_ref=source.repo_ref,
             repo_path=source.repo_path,
             source_url=source.source_url,
         )
-        try:
-            install_marketplace_plugin_sync(
-                plugin,
-                destination_root=refreshed.plugin_dir.parent,
-                replace_existing=True,
-                pinned_revision=refreshed.available_revision,
-            )
-            after_apply = _evaluate_plugin_update(
-                plugin_dir=refreshed.plugin_dir,
-                index=refreshed.index,
-                head_cache={},
-                path_cache={},
-            )
-            results.append(
-                PluginUpdateInfo(
-                    index=refreshed.index,
-                    name=refreshed.name,
-                    plugin_dir=refreshed.plugin_dir,
-                    status="updated",
-                    detail=format_applied_update_detail(is_dirty=is_dirty, force=force),
-                    current_revision=source.installed_revision,
-                    available_revision=after_apply.current_revision,
-                    managed_source=after_apply.managed_source,
-                )
-            )
-        except Exception as exc:
-            results.append(
-                PluginUpdateInfo(
-                    index=refreshed.index,
-                    name=refreshed.name,
-                    plugin_dir=refreshed.plugin_dir,
-                    status="source_unreachable",
-                    detail=str(exc),
-                    current_revision=refreshed.current_revision,
-                    available_revision=refreshed.available_revision,
-                    managed_source=source,
-                )
-            )
-    return results
+        install_marketplace_plugin_sync(
+            plugin,
+            destination_root=update.plugin_dir.parent,
+            replace_existing=True,
+            pinned_revision=update.available_revision,
+        )
+        after_apply = _evaluate_plugin_update(
+            plugin_dir=update.plugin_dir,
+            index=update.index,
+            head_cache={},
+            path_cache={},
+        )
+        return {
+            "available_revision": after_apply.current_revision,
+            "managed_source": after_apply.managed_source,
+        }
+
+    return apply_source_updates(
+        updates,
+        force=force,
+        evaluate=lambda update, head_cache, path_cache: _evaluate_plugin_update(
+            plugin_dir=update.plugin_dir,
+            index=update.index,
+            head_cache=head_cache,
+            path_cache=path_cache,
+        ),
+        fingerprint=lambda update, _source: compute_plugin_content_fingerprint(update.plugin_dir),
+        install=install,
+    )
 
 
 def _evaluate_plugin_update(

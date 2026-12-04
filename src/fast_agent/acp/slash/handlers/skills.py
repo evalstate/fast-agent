@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from fast_agent.acp.slash.command_runner import run_shared_command
 from fast_agent.acp.slash.tool_updates import (
     ToolCallStatus,
     send_fetch_tool_call_start,
@@ -85,16 +86,15 @@ async def _delegate_skills_command(
     argument: str,
     interactive: bool = False,
 ) -> str:
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await skills_handlers.handle_skills_command(
-        ctx,
+    return await run_shared_command(
+        handler,
+        f"skills {action}",
+        skills_handlers.handle_skills_command,
         agent_name=handler.current_agent_name,
         action=action,
         argument=argument or None,
         interactive=interactive,
     )
-    return handler._format_outcome_as_markdown(outcome, f"skills {action}", io=io)
 
 
 async def _handle_skills_help_action(_handler: "SlashCommandHandler", _remainder: str) -> str:
@@ -269,11 +269,11 @@ async def handle_skills_remove(handler: "SlashCommandHandler", argument: str) ->
             cwd=Path.cwd(),
         )
 
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
     try:
-        outcome = await skills_handlers.handle_remove_skill(
-            ctx,
+        return await run_shared_command(
+            handler,
+            "skills remove",
+            skills_handlers.handle_remove_skill,
             agent_name=handler.current_agent_name,
             argument=argument_value,
             interactive=False,
@@ -282,27 +282,23 @@ async def handle_skills_remove(handler: "SlashCommandHandler", argument: str) ->
     except Exception as exc:
         return f"# skills remove\n\nFailed to remove skill: {exc}"
 
-    return handler._format_outcome_as_markdown(outcome, "skills remove", io=io)
-
 
 async def handle_skills_update(handler: "SlashCommandHandler", argument: str) -> str:
     parsed = parse_skills_slash_options(argument)
     if parsed.error:
         return f"# skills update\n\n{parsed.error}"
 
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
     try:
-        outcome = await skills_handlers.handle_update_skill(
-            ctx,
+        return await run_shared_command(
+            handler,
+            "skills update",
+            skills_handlers.handle_update_skill,
             agent_name=handler.current_agent_name,
             argument=strip_to_none(parsed.argument),
             managed_directory_override=parsed.skills_dir,
         )
     except Exception as exc:
         return f"# skills update\n\nFailed to update skills: {exc}"
-
-    return handler._format_outcome_as_markdown(outcome, "skills update", io=io)
 
 
 _SKILLS_ACTION_HANDLERS: dict[str, SkillsActionHandler] = {

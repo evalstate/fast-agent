@@ -44,159 +44,71 @@ def __getattr__(name: str):
     return getattr(import_module(module_name), attr_name)
 
 
-def _lazy_call(module_name: str, attr_name: str, *args, **kwargs):
-    from importlib import import_module
+def _lazy_forwarder(module_name: str, attr_name: str):
+    def _forward(*args, **kwargs):
+        from importlib import import_module
 
-    return getattr(import_module(module_name), attr_name)(*args, **kwargs)
+        return getattr(import_module(module_name), attr_name)(*args, **kwargs)
 
-
-def _extract_alert_flags_from_alert(*args, **kwargs):
-    return _lazy_call(
-        "fast_agent.ui.prompt.status_bar.alert_flags",
-        "_extract_alert_flags_from_alert",
-        *args,
-        **kwargs,
-    )
+    _forward.__name__ = attr_name
+    _forward.__qualname__ = attr_name
+    return _forward
 
 
-def _extract_alert_flags_from_meta(*args, **kwargs):
-    return _lazy_call(
-        "fast_agent.ui.prompt.status_bar.alert_flags",
-        "_extract_alert_flags_from_meta",
-        *args,
-        **kwargs,
-    )
+_ALERT_FLAGS_MOD = "fast_agent.ui.prompt.status_bar.alert_flags"
+_FORMATTING_MOD = "fast_agent.ui.prompt.status_bar.formatting"
 
+_extract_alert_flags_from_alert = _lazy_forwarder(
+    _ALERT_FLAGS_MOD, "_extract_alert_flags_from_alert"
+)
+_extract_alert_flags_from_meta = _lazy_forwarder(_ALERT_FLAGS_MOD, "_extract_alert_flags_from_meta")
+_resolve_alert_flags_from_history = _lazy_forwarder(
+    _ALERT_FLAGS_MOD, "_resolve_alert_flags_from_history"
+)
+get_text_from_editor = _lazy_forwarder("fast_agent.ui.prompt.editor", "get_text_from_editor")
+create_keybindings = _lazy_forwarder("fast_agent.ui.prompt.keybindings", "create_keybindings")
+_can_fit_shell_path_and_version = _lazy_forwarder(
+    _FORMATTING_MOD, "_can_fit_shell_path_and_version"
+)
+_fit_shell_identity_for_toolbar = _lazy_forwarder(
+    _FORMATTING_MOD, "_fit_shell_identity_for_toolbar"
+)
+_fit_shell_path_for_toolbar = _lazy_forwarder(_FORMATTING_MOD, "_fit_shell_path_for_toolbar")
+_format_context_usage_percent_for_toolbar = _lazy_forwarder(
+    _FORMATTING_MOD, "_format_context_usage_percent_for_toolbar"
+)
+_format_parent_current_path = _lazy_forwarder(_FORMATTING_MOD, "_format_parent_current_path")
+_format_toolbar_agent_identity = _lazy_forwarder(_FORMATTING_MOD, "_format_toolbar_agent_identity")
+_left_truncate_with_ellipsis = _lazy_forwarder(_FORMATTING_MOD, "_left_truncate_with_ellipsis")
+_render_model_gauges = _lazy_forwarder(_FORMATTING_MOD, "_render_model_gauges")
 
-def _resolve_alert_flags_from_history(*args, **kwargs):
-    return _lazy_call(
-        "fast_agent.ui.prompt.status_bar.alert_flags",
-        "_resolve_alert_flags_from_history",
-        *args,
-        **kwargs,
-    )
-
-
-def get_text_from_editor(*args, **kwargs):
-    return _lazy_call(
-        "fast_agent.ui.prompt.editor",
-        "get_text_from_editor",
-        *args,
-        **kwargs,
-    )
-
-
-def create_keybindings(*args, **kwargs):
-    return _lazy_call(
-        "fast_agent.ui.prompt.keybindings",
-        "create_keybindings",
-        *args,
-        **kwargs,
-    )
-
-
-def _can_fit_shell_path_and_version(*args, **kwargs):
-    return _lazy_call(
-        "fast_agent.ui.prompt.status_bar.formatting",
-        "_can_fit_shell_path_and_version",
-        *args,
-        **kwargs,
-    )
-
-
-def _fit_shell_identity_for_toolbar(*args, **kwargs):
-    return _lazy_call(
-        "fast_agent.ui.prompt.status_bar.formatting",
-        "_fit_shell_identity_for_toolbar",
-        *args,
-        **kwargs,
-    )
-
-
-def _fit_shell_path_for_toolbar(*args, **kwargs):
-    return _lazy_call(
-        "fast_agent.ui.prompt.status_bar.formatting",
-        "_fit_shell_path_for_toolbar",
-        *args,
-        **kwargs,
-    )
-
-
-def _format_context_usage_percent_for_toolbar(*args, **kwargs):
-    return _lazy_call(
-        "fast_agent.ui.prompt.status_bar.formatting",
-        "_format_context_usage_percent_for_toolbar",
-        *args,
-        **kwargs,
-    )
-
-
-def _format_parent_current_path(*args, **kwargs):
-    return _lazy_call(
-        "fast_agent.ui.prompt.status_bar.formatting",
-        "_format_parent_current_path",
-        *args,
-        **kwargs,
-    )
-
-
-def _format_toolbar_agent_identity(*args, **kwargs):
-    return _lazy_call(
-        "fast_agent.ui.prompt.status_bar.formatting",
-        "_format_toolbar_agent_identity",
-        *args,
-        **kwargs,
-    )
-
-
-def _left_truncate_with_ellipsis(*args, **kwargs):
-    return _lazy_call(
-        "fast_agent.ui.prompt.status_bar.formatting",
-        "_left_truncate_with_ellipsis",
-        *args,
-        **kwargs,
-    )
-
-
-def _render_model_gauges(*args, **kwargs):
-    return _lazy_call(
-        "fast_agent.ui.prompt.status_bar.formatting",
-        "_render_model_gauges",
-        *args,
-        **kwargs,
-    )
+_SYNCED_GLOBALS = (
+    "agent_histories",
+    "available_agents",
+    "in_multiline_mode",
+    "_last_copyable_output",
+    "_copy_notice",
+    "_copy_notice_until",
+    "help_message_shown",
+    "_agent_info_shown",
+    "_startup_notices",
+)
 
 
 def _sync_to_input_module() -> None:
     from fast_agent.ui.prompt import input as _input
 
-    _input.agent_histories = agent_histories
-    _input.available_agents = available_agents
-    _input.in_multiline_mode = in_multiline_mode
-    _input._last_copyable_output = _last_copyable_output
-    _input._copy_notice = _copy_notice
-    _input._copy_notice_until = _copy_notice_until
-    _input.help_message_shown = help_message_shown
-    _input._agent_info_shown = _agent_info_shown
-    _input._startup_notices = _startup_notices
+    module_globals = globals()
+    for name in _SYNCED_GLOBALS:
+        setattr(_input, name, module_globals[name])
 
 
 def _sync_from_input_module() -> None:
-    global agent_histories, available_agents, in_multiline_mode
-    global _last_copyable_output, _copy_notice, _copy_notice_until
-    global help_message_shown, _agent_info_shown, _startup_notices
-
     from fast_agent.ui.prompt import input as _input
 
-    agent_histories = _input.agent_histories
-    available_agents = _input.available_agents
-    in_multiline_mode = _input.in_multiline_mode
-    _last_copyable_output = _input._last_copyable_output
-    _copy_notice = _input._copy_notice
-    _copy_notice_until = _input._copy_notice_until
-    help_message_shown = _input.help_message_shown
-    _agent_info_shown = _input._agent_info_shown
-    _startup_notices = _input._startup_notices
+    module_globals = globals()
+    for name in _SYNCED_GLOBALS:
+        module_globals[name] = getattr(_input, name)
 
 
 def set_last_copyable_output(output: str) -> None:

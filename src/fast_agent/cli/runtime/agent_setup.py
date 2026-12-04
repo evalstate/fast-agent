@@ -482,6 +482,50 @@ async def _live_atif_tool_definitions(agent_obj: Any) -> list[dict[str, object]]
     return definitions or None
 
 
+async def _build_live_atif_source(
+    agent_obj: Any,
+    agent_name: str,
+    request: AgentRunRequest,
+    *,
+    session_id: str,
+    session_dir: Path | None,
+    transient_messages: list[PromptMessageExtended] | None,
+    extra: dict[str, Any] | None = None,
+    include_child_trajectories: bool = False,
+) -> Any | None:
+    from fast_agent.agents.llm_agent import LlmAgent
+    from fast_agent.session.trace_export_atif import AtifRunSource, live_export_history
+
+    messages = live_export_history(
+        list(agent_obj.message_history),
+        transient_messages,
+        session_dir,
+        agent_name,
+    )
+    if not messages:
+        return None
+    model_name, provider = _live_atif_model_metadata(agent_obj, request)
+    reasoning = resolve_reasoning_effort(agent_obj.llm)
+    return AtifRunSource(
+        session_id=session_id,
+        agent_name=agent_name,
+        model_name=model_name,
+        provider=provider,
+        history=messages,
+        message_timestamps=tuple(message.timestamp for message in messages),
+        parent_session_dir=session_dir,
+        tool_definitions=await _live_atif_tool_definitions(agent_obj),
+        extra=extra,
+        system_prompt=agent_obj.instruction,
+        reasoning_effort=reasoning_setting_telemetry_value(reasoning),
+        transient_child_trajectories=(
+            agent_obj.subagent_trajectory_records
+            if include_child_trajectories and isinstance(agent_obj, LlmAgent)
+            else ()
+        ),
+    )
+
+
 async def _export_live_atif_trajectory(
     agent_app: Any,
     request: AgentRunRequest,
@@ -494,63 +538,44 @@ async def _export_live_atif_trajectory(
     if request.trajectory_output is None:
         return
 
-    from fast_agent.agents.llm_agent import LlmAgent
-    from fast_agent.session.trace_export_atif import (
-        AtifRunSource,
-        build_atif_trajectory,
-        live_export_history,
-        write_atif_trajectory,
-    )
+    from fast_agent.session.trace_export_atif import build_atif_trajectory, write_atif_trajectory
 
     agent_obj = agent_app._agent(request.target_agent_name)
-    messages = live_export_history(
-        list(agent_obj.message_history),
-        transient_messages_by_agent.get(agent_obj.name)
-        if transient_messages_by_agent is not None
-        else None,
-        _live_atif_session_dir(session_manager, harness_session),
+    extra = (
+        {
+            "termination": {
+                "status": (
+                    "cancelled"
+                    if isinstance(termination_error, (asyncio.CancelledError, KeyboardInterrupt))
+                    else "error"
+                ),
+                "error_type": type(termination_error).__name__,
+                "message": str(termination_error),
+            }
+        }
+        if termination_error is not None
+        else None
+    )
+    source = await _build_live_atif_source(
+        agent_obj,
         agent_obj.name,
+        request,
+        session_id=_live_atif_session_id(session_manager, harness_session),
+        session_dir=_live_atif_session_dir(session_manager, harness_session),
+        transient_messages=(
+            transient_messages_by_agent.get(agent_obj.name)
+            if transient_messages_by_agent is not None
+            else None
+        ),
+        extra=extra,
+        include_child_trajectories=True,
     )
-    if not messages:
+    if source is None:
         return
-    model_name, provider = _live_atif_model_metadata(agent_obj, request)
-    reasoning = resolve_reasoning_effort(agent_obj.llm)
-    trajectory = build_atif_trajectory(
-        AtifRunSource(
-            session_id=_live_atif_session_id(session_manager, harness_session),
-            agent_name=agent_obj.name,
-            model_name=model_name,
-            provider=provider,
-            history=messages,
-            message_timestamps=tuple(message.timestamp for message in messages),
-            parent_session_dir=_live_atif_session_dir(session_manager, harness_session),
-            tool_definitions=await _live_atif_tool_definitions(agent_obj),
-            extra=(
-                {
-                    "termination": {
-                        "status": (
-                            "cancelled"
-                            if isinstance(
-                                termination_error,
-                                (asyncio.CancelledError, KeyboardInterrupt),
-                            )
-                            else "error"
-                        ),
-                        "error_type": type(termination_error).__name__,
-                        "message": str(termination_error),
-                    }
-                }
-                if termination_error is not None
-                else None
-            ),
-            system_prompt=agent_obj.instruction,
-            reasoning_effort=(reasoning_setting_telemetry_value(reasoning)),
-            transient_child_trajectories=(
-                agent_obj.subagent_trajectory_records if isinstance(agent_obj, LlmAgent) else ()
-            ),
-        )
+    write_atif_trajectory(
+        build_atif_trajectory(source),
+        request.trajectory_output.expanduser().resolve(),
     )
-    write_atif_trajectory(trajectory, request.trajectory_output.expanduser().resolve())
 
 
 async def _export_parallel_atif_trajectory(
@@ -565,42 +590,28 @@ async def _export_parallel_atif_trajectory(
     if request.trajectory_output is None:
         return
     from fast_agent.session.trace_export_atif import (
-        AtifRunSource,
         build_atif_fanout_trajectory,
-        live_export_history,
         write_atif_trajectory,
     )
 
     session_id = _live_atif_session_id(session_manager, harness_session)
-    sources: list[AtifRunSource] = []
+    session_dir = _live_atif_session_dir(session_manager, harness_session)
+    sources = []
     for agent_name in fan_out_agent_names:
-        agent_obj = agent_app._agent(agent_name)
-        messages = live_export_history(
-            list(agent_obj.message_history),
-            transient_messages_by_agent.get(agent_name)
-            if transient_messages_by_agent is not None
-            else None,
-            _live_atif_session_dir(session_manager, harness_session),
+        source = await _build_live_atif_source(
+            agent_app._agent(agent_name),
             agent_name,
+            request,
+            session_id=session_id,
+            session_dir=session_dir,
+            transient_messages=(
+                transient_messages_by_agent.get(agent_name)
+                if transient_messages_by_agent is not None
+                else None
+            ),
         )
-        if not messages:
-            continue
-        model_name, provider = _live_atif_model_metadata(agent_obj, request)
-        reasoning = resolve_reasoning_effort(agent_obj.llm)
-        sources.append(
-            AtifRunSource(
-                session_id=session_id,
-                agent_name=agent_name,
-                model_name=model_name,
-                provider=provider,
-                history=messages,
-                message_timestamps=tuple(message.timestamp for message in messages),
-                parent_session_dir=_live_atif_session_dir(session_manager, harness_session),
-                tool_definitions=await _live_atif_tool_definitions(agent_obj),
-                system_prompt=agent_obj.instruction,
-                reasoning_effort=(reasoning_setting_telemetry_value(reasoning)),
-            )
-        )
+        if source is not None:
+            sources.append(source)
     if not sources:
         return
     trajectory = build_atif_fanout_trajectory(session_id=session_id, sources=sources)

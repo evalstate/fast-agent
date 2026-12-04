@@ -96,16 +96,8 @@ class ACPToolProgressManager:
     """
 
     def __init__(self, connection: AgentSideConnection, session_id: str) -> None:
-        """
-        Initialize the progress manager.
-
-        Args:
-            connection: The ACP connection to send notifications on
-            session_id: The ACP session ID for this manager
-        """
         self._connection = connection
         self._session_id = session_id
-        # Use SDK's ToolCallTracker for state management
         self._tracker = ToolCallTracker()
         # Persist tool_use_id → external_id for the full lifetime of a tool call.
         #
@@ -133,11 +125,8 @@ class ACPToolProgressManager:
         # This is intentionally separate from _tool_use_id_to_external_id so that
         # late/duplicate stream deltas do not mutate a tool call after execution begins.
         self._stream_tool_use_ids: dict[str, str] = {}  # tool_use_id → external_id
-        # Track pending stream notification tasks
         self._stream_tasks: dict[str, asyncio.Task[None]] = {}  # tool_use_id → task
-        # Track stream chunk counts for title updates
         self._stream_chunk_counts: dict[str, int] = {}  # tool_use_id → chunk count
-        # Track base titles for streaming tools (before chunk count suffix)
         self._stream_base_titles: dict[str, str] = {}  # tool_use_id → base title
         self._lock = asyncio.Lock()
 
@@ -149,56 +138,84 @@ class ACPToolProgressManager:
         if self._stream_tasks.get(tool_use_id) is task:
             self._stream_tasks.pop(tool_use_id, None)
 
+    def _link_tool_use(self, tool_use_id: str, external_id: str) -> None:
+        self._tool_use_id_to_external_id[tool_use_id] = external_id
+        self._external_id_to_tool_use_id[external_id] = tool_use_id
+
+    def _remember_call(
+        self, tool_call_id: str, external_id: str, title: str, raw_input: Any
+    ) -> None:
+        self._tool_call_id_to_external_id[tool_call_id] = external_id
+        self._simple_titles[tool_call_id] = title
+        self._full_titles[tool_call_id] = title
+        self._raw_inputs[tool_call_id] = raw_input
+
     def _forget_tool_call_state(self, tool_call_id: str) -> None:
         self._tool_call_id_to_external_id.pop(tool_call_id, None)
         self._simple_titles.pop(tool_call_id, None)
         self._full_titles.pop(tool_call_id, None)
         self._raw_inputs.pop(tool_call_id, None)
 
-    async def _await_stream_start_task(self, tool_use_id: str) -> None:
+    def _drop_stream_state(self, tool_use_id: str) -> None:
+        self._stream_tool_use_ids.pop(tool_use_id, None)
+        self._stream_chunk_counts.pop(tool_use_id, None)
+        self._stream_base_titles.pop(tool_use_id, None)
+
+    def _forget_call(self, external_id: str, tool_use_id: str | None = None) -> None:
+        """Drop tracker, id mappings and streaming state for a finished tool call."""
+        self._tracker.forget(external_id)
+        for tool_call_id, ext_id in list(self._tool_call_id_to_external_id.items()):
+            if ext_id == external_id:
+                self._forget_tool_call_state(tool_call_id)
+        tool_use_id = self._external_id_to_tool_use_id.pop(external_id, None) or tool_use_id
+        if tool_use_id:
+            self._tool_use_id_to_external_id.pop(tool_use_id, None)
+            self._drop_stream_state(tool_use_id)
+
+    async def _await_stream_start_task(
+        self, tool_use_id: str, *, propagate_cancel: bool = False
+    ) -> None:
         task = self._stream_tasks.get(tool_use_id)
-        if task and not task.done():
-            try:
-                await task
-            except asyncio.CancelledError:
-                return
-            except Exception as e:
-                logger.warning(
-                    f"Stream notification task failed: {e}",
-                    name="acp_stream_task_failed",
-                    tool_use_id=tool_use_id,
-                    exc_info=True,
-                )
+        if task is None or task.done():
+            return
+        try:
+            await task
+        except asyncio.CancelledError:
+            if propagate_cancel:
+                raise
+        except Exception as e:
+            logger.warning(
+                f"Stream notification task failed: {e}",
+                name="acp_stream_task_failed",
+                tool_use_id=tool_use_id,
+                exc_info=True,
+            )
+
+    async def _send(self, update: Any, *, what: str, error_name: str) -> None:
+        """Send a session update; notification failures must never break tool execution."""
+        try:
+            _attach_acp_meta(update)
+            await self._connection.session_update(session_id=self._session_id, update=update)
+        except Exception as e:
+            logger.error(f"Error sending {what}: {e}", name=error_name, exc_info=True)
 
     async def get_tool_call_id_for_tool_use(self, tool_use_id: str) -> str | None:
         """
-        Get the ACP toolCallId for a given LLM tool_use_id.
+        Get the ACP toolCallId for a given LLM tool_use_id, or None if no notification exists.
 
-        This is used by the permission handler to ensure the permission request
-        references the same toolCallId as any existing streaming notification.
-
-        Args:
-            tool_use_id: The LLM's tool use ID
-
-        Returns:
-            The ACP toolCallId if a streaming notification was already sent, None otherwise
+        Used by the permission handler so the permission request references the same
+        toolCallId as any existing streaming notification.
         """
-        # Check if there's a pending stream notification task for this tool_use_id
-        # If so, wait for it to complete so the toolCallId is available
+        # Wait for a pending stream notification so the toolCallId is available.
         await self._await_stream_start_task(tool_use_id)
 
-        # Now look up the toolCallId
         external_id = self._tool_use_id_to_external_id.get(tool_use_id)
         if external_id:
-            # Look up the toolCallId from the tracker
             async with self._lock:
                 try:
-                    model = self._tracker.tool_call_model(external_id)
-                    return model.tool_call_id
+                    return self._tracker.tool_call_model(external_id).tool_call_id
                 except Exception:
-                    # Swallow and fall back to local mapping
                     pass
-                # Fallback: check our own mapping
                 for tool_call_id, ext_id in self._tool_call_id_to_external_id.items():
                     if ext_id == external_id:
                         return tool_call_id
@@ -214,199 +231,103 @@ class ACPToolProgressManager:
         """
         Ensure a tool call notification exists for the given tool_use_id.
 
-        If a notification was already created via streaming events, returns that toolCallId.
-        Otherwise creates a new pending notification with the provided info.
-
-        This handles the non-streaming case where tool calls arrive in one chunk
-        and we need to ensure the notification exists before sending diffs.
-
-        Args:
-            tool_use_id: The LLM's tool use ID
-            tool_name: Name of the tool being called
-            server_name: Name of the server providing the tool
-            arguments: Tool arguments to preserve as raw input
-
-        Returns:
-            The ACP toolCallId (existing or newly created)
+        Returns the toolCallId of an existing (streamed) notification, or creates a new
+        pending notification for the non-streaming case (e.g. before sending diffs).
         """
-        # First check if a notification already exists (streaming case)
         existing = await self.get_tool_call_id_for_tool_use(tool_use_id)
         if existing:
             return existing
 
-        # No streaming notification exists - create one now (non-streaming case)
         external_id = str(uuid.uuid4())
-        self._tool_use_id_to_external_id[tool_use_id] = external_id
-        self._external_id_to_tool_use_id[external_id] = tool_use_id
-
-        kind = infer_tool_kind(tool_name, arguments)
+        self._link_tool_use(tool_use_id, external_id)
         title = build_tool_title(tool_name=tool_name, server_name=server_name)
 
         async with self._lock:
             tool_call_start = self._tracker.start(
                 external_id=external_id,
                 title=title,
-                kind=kind,
+                kind=infer_tool_kind(tool_name, arguments),
                 status="pending",
                 content=[],
                 raw_input=arguments,
             )
-            self._tool_call_id_to_external_id[tool_call_start.tool_call_id] = external_id
-            # Store titles for later updates
-            self._simple_titles[tool_call_start.tool_call_id] = title
-            self._full_titles[tool_call_start.tool_call_id] = title
-            self._raw_inputs[tool_call_start.tool_call_id] = arguments
+            self._remember_call(tool_call_start.tool_call_id, external_id, title, arguments)
 
-        # Send the notification
-        try:
-            _attach_acp_meta(tool_call_start)
-            await self._connection.session_update(
-                session_id=self._session_id, update=tool_call_start
-            )
-            logger.debug(
-                "Created tool call notification (non-streaming): "
-                f"{_display_tool_id(tool_call_start.tool_call_id)}",
-                name="acp_tool_call_ensure",
-                tool_call_id=tool_call_start.tool_call_id,
-                external_id=external_id,
-                tool_name=tool_name,
-                server_name=server_name,
-                tool_use_id=tool_use_id,
-            )
-        except Exception as e:
-            logger.error(
-                f"Error sending tool_call notification: {e}",
-                name="acp_tool_call_ensure_error",
-                exc_info=True,
-            )
-
+        await self._send(
+            tool_call_start,
+            what="tool_call notification",
+            error_name="acp_tool_call_ensure_error",
+        )
         return tool_call_start.tool_call_id
 
     def handle_tool_stream_event(self, event_type: str, info: dict[str, Any] | None = None) -> None:
         """
-        Handle tool stream events from the LLM during streaming.
+        Handle tool stream events ("start", "delta", "stop") from the LLM during streaming.
 
-        This gets called when the LLM streams tool use blocks, BEFORE tool execution.
-        Sends early ACP notifications so clients see tool calls immediately.
-
-        Args:
-            event_type: Type of stream event ("start", "delta", "text", "stop")
-            info: Event payload containing tool_name, tool_use_id, etc.
+        Called BEFORE tool execution so clients see tool calls immediately.
         """
-        if event_type == "start" and info:
+        if not info:
+            return
+        tool_use_id = info.get("tool_use_id")
+        if not tool_use_id:
+            return
+
+        if event_type == "start":
             tool_name = info.get("tool_name")
-            tool_use_id = info.get("tool_use_id")
+            # Dedupe: providers can emit fallback tool notifications or reconnections can
+            # replay events; never create a second ToolCallStart for a tool_use_id.
+            if not tool_name or tool_use_id in self._tool_use_id_to_external_id:
+                return
+            # Generate external_id SYNCHRONOUSLY to avoid race with delta events
+            external_id = str(uuid.uuid4())
+            self._link_tool_use(tool_use_id, external_id)
+            self._stream_tool_use_ids[tool_use_id] = external_id
+            task = asyncio.create_task(
+                self._send_stream_start_notification(tool_name, tool_use_id, external_id)
+            )
+            # Keep the task so on_tool_start/get_tool_call_id_for_tool_use can await it.
+            self._track_stream_task(tool_use_id, task)
 
-            if tool_name and tool_use_id:
-                # Dedupe: some providers can emit fallback tool notifications or
-                # reconnections can replay events. If we've already associated this
-                # tool_use_id with a tool call, do not create another ToolCallStart.
-                if tool_use_id in self._tool_use_id_to_external_id:
-                    logger.debug(
-                        "Ignoring duplicate tool stream start event",
-                        name="acp_tool_stream_start_dedup",
-                        tool_use_id=tool_use_id,
-                        tool_name=tool_name,
-                    )
-                    return
-
-                # Generate external_id SYNCHRONOUSLY to avoid race with delta events
-                external_id = str(uuid.uuid4())
-                self._tool_use_id_to_external_id[tool_use_id] = external_id
-                self._external_id_to_tool_use_id[external_id] = tool_use_id
-                # Mark this tool_use_id as actively streaming arguments/content.
-                self._stream_tool_use_ids[tool_use_id] = external_id
-
-                # Schedule async notification sending and store the task
-                task = asyncio.create_task(
-                    self._send_stream_start_notification(tool_name, tool_use_id, external_id)
-                )
-                # Store task reference so we can await it in on_tool_start if needed
-                self._track_stream_task(tool_use_id, task)
-
-        elif event_type == "delta" and info:
-            tool_use_id = info.get("tool_use_id")
+        elif event_type == "delta":
             chunk = info.get("chunk")
-
-            if tool_use_id and chunk:
-                # Only accept deltas for tools that are actively streaming.
-                # This prevents late/duplicate deltas from mutating a tool call after
-                # execution has started (or after we deduped a late start event).
-                if tool_use_id not in self._stream_tool_use_ids:
-                    return
-                # Delta notifications must not replace the tracked stream-start task.
-                # get_tool_call_id_for_tool_use() relies on that task to wait until
-                # the initial ToolCallStart has created the ACP tool_call_id.
+            # Only accept deltas for tools that are actively streaming, so late/duplicate
+            # deltas never mutate a tool call after execution has started. Delta tasks
+            # must not replace the tracked stream-start task.
+            if chunk and tool_use_id in self._stream_tool_use_ids:
                 asyncio.create_task(self._send_stream_delta_notification(tool_use_id, chunk))
 
-        elif event_type == "stop" and info:
-            tool_use_id = info.get("tool_use_id")
-            if tool_use_id:
-                # Streaming arguments are complete; stop accepting delta chunks.
-                self._stream_tool_use_ids.pop(tool_use_id, None)
+        elif event_type == "stop":
+            self._stream_tool_use_ids.pop(tool_use_id, None)
 
     async def _send_stream_start_notification(
         self, tool_name: str, tool_use_id: str, external_id: str
     ) -> None:
-        """
-        Send early ACP notification when tool stream starts.
-
-        Args:
-            tool_name: Name of the tool being called (may be namespaced like "server__tool")
-            tool_use_id: LLM's tool use ID
-            external_id: Pre-generated external ID for SDK tracker
-        """
-        logger.debug(
-            "_send_stream_start_notification called: "
-            f"tool={tool_name}, tool_use_id={_display_tool_id(tool_use_id)}",
-            name="acp_tool_stream_start_entry",
-        )
+        """Send early ACP notification when a tool stream starts (tool may be namespaced)."""
         try:
-            # Parse the tool name if it's namespaced (e.g., "acp_filesystem__write_text_file")
             if is_namespaced_name(tool_name):
                 server_name = get_server_name(tool_name)
                 base_tool_name = get_resource_name(tool_name)
             else:
                 server_name = None
                 base_tool_name = tool_name
-
-            # Infer tool kind (without arguments yet)
-            kind = infer_tool_kind(base_tool_name)
-
-            # Create title with server name if available
             title = build_tool_title(tool_name=base_tool_name, server_name=server_name)
 
-            # Use SDK tracker to create the tool call start notification
             async with self._lock:
                 tool_call_start = self._tracker.start(
                     external_id=external_id,
                     title=title,
-                    kind=kind,
+                    kind=infer_tool_kind(base_tool_name),
                     status="pending",
                     content=[],
                     raw_input=None,  # Don't have args yet
                 )
-                # Store mapping from ACP tool_call_id to external_id
                 self._tool_call_id_to_external_id[tool_call_start.tool_call_id] = external_id
-                # Initialize streaming state for this tool
                 self._stream_base_titles[tool_use_id] = title
                 self._stream_chunk_counts[tool_use_id] = 0
 
-            # Send initial notification
             _attach_acp_meta(tool_call_start)
             await self._connection.session_update(
                 session_id=self._session_id, update=tool_call_start
-            )
-
-            logger.debug(
-                "Sent early stream tool call notification: "
-                f"{_display_tool_id(tool_call_start.tool_call_id)}",
-                name="acp_tool_stream_start",
-                tool_call_id=tool_call_start.tool_call_id,
-                external_id=external_id,
-                base_tool_name=base_tool_name,
-                server_name=server_name,
-                tool_use_id=tool_use_id,
             )
         except Exception as e:
             logger.error(
@@ -416,47 +337,27 @@ class ACPToolProgressManager:
             )
 
     async def _send_stream_delta_notification(self, tool_use_id: str, chunk: str) -> None:
-        """
-        Send ACP notification with tool argument chunk as it streams.
-
-        Accumulates chunks into content and updates title with chunk count.
-
-        Args:
-            tool_use_id: LLM's tool use ID
-            chunk: JSON fragment chunk
-        """
+        """Accumulate a streamed argument chunk and update the title with the chunk count."""
         try:
             await self._await_stream_start_task(tool_use_id)
             async with self._lock:
-                # Only apply deltas for tools that are actively streaming.
                 external_id = self._stream_tool_use_ids.get(tool_use_id)
                 if not external_id:
-                    # No start notification sent yet, skip this chunk
                     return
-
-                # Increment chunk count and build title with count
-                self._stream_chunk_counts[tool_use_id] = (
-                    self._stream_chunk_counts.get(tool_use_id, 0) + 1
-                )
-                chunk_count = self._stream_chunk_counts[tool_use_id]
+                chunk_count = self._stream_chunk_counts.get(tool_use_id, 0) + 1
+                self._stream_chunk_counts[tool_use_id] = chunk_count
                 base_title = self._stream_base_titles.get(tool_use_id, "Tool")
-                title_with_count = f"{base_title} (streaming: {chunk_count})"
-
-                # Use SDK's append_stream_text to accumulate chunks into content
                 update = self._tracker.append_stream_text(
                     external_id=external_id,
                     text=chunk,
-                    title=title_with_count,
+                    title=f"{base_title} (streaming: {chunk_count})",
                 )
 
             # Only send notifications after 25 chunks to avoid UI noise for small calls
             if chunk_count < 25:
                 return
-
-            # Send notification outside the lock
             _attach_acp_meta(update)
             await self._connection.session_update(session_id=self._session_id, update=update)
-
         except Exception as e:
             logger.debug(
                 f"Error sending stream delta notification: {e}",
@@ -467,20 +368,11 @@ class ACPToolProgressManager:
     def _convert_mcp_content_to_tool_content(
         self, content: list[MCPContentBlock] | None
     ) -> list[Any] | None:
-        """
-        Convert MCP content blocks to ACP tool call content using SDK helpers.
-
-        Args:
-            content: List of MCP content blocks (TextContent, ImageContent, etc.)
-
-        Returns:
-            List of ContentToolCallContent blocks, or None if no content
-        """
+        """Convert MCP content blocks to ACP tool call content, or None if nothing converts."""
         if not content:
             return None
 
         acp_content: list[Any] = []
-
         for block in content:
             try:
                 converted = convert_mcp_content_to_acp(block)
@@ -491,17 +383,15 @@ class ACPToolProgressManager:
                     exc_info=True,
                 )
                 continue
-
             if converted is None:
                 logger.warning(
                     f"Unknown content type: {type(block).__name__}",
                     name="acp_unknown_content_type",
                 )
                 continue
-
             acp_content.append(ContentToolCallContent(content=converted))
 
-        return acp_content if acp_content else None
+        return acp_content or None
 
     async def on_tool_start(
         self,
@@ -510,114 +400,38 @@ class ACPToolProgressManager:
         arguments: dict[str, Any] | None = None,
         tool_use_id: str | None = None,
     ) -> str:
-        """
-        Called when a tool execution starts.
-
-        Implements ToolExecutionHandler.on_tool_start protocol method.
-
-        Args:
-            tool_name: Name of the tool being called
-            server_name: Name of the MCP server providing the tool
-            arguments: Tool arguments
-            tool_use_id: LLM's tool use ID (for matching with stream events)
-
-        Returns:
-            The tool call ID for tracking
-        """
-        # Check if we already created a tool call for this tool_use_id (streaming or not).
+        """Start (or upgrade a streamed) tool call notification; returns the ACP tool_call_id."""
         existing_external_id = None
         if tool_use_id:
-            # If there's a pending stream task, await it first
-            pending_task = self._stream_tasks.get(tool_use_id)
-            if pending_task and not pending_task.done():
-                logger.debug(
-                    "Waiting for pending stream notification task to complete: "
-                    f"{_display_tool_id(tool_use_id)}",
-                    name="acp_tool_await_stream_task",
-                    tool_use_id=tool_use_id,
-                )
-                try:
-                    await pending_task
-                except Exception as e:
-                    logger.warning(
-                        f"Stream notification task failed: {e}",
-                        name="acp_stream_task_failed",
-                        tool_use_id=tool_use_id,
-                        exc_info=True,
-                    )
-
+            await self._await_stream_start_task(tool_use_id, propagate_cancel=True)
             async with self._lock:
                 existing_external_id = self._tool_use_id_to_external_id.get(tool_use_id)
-                if existing_external_id:
-                    logger.debug(
-                        "Found existing stream notification for tool_use_id: "
-                        f"{_display_tool_id(tool_use_id)}",
-                        name="acp_tool_execution_match",
-                        tool_use_id=tool_use_id,
-                        external_id=existing_external_id,
-                    )
-                else:
-                    logger.debug(
-                        "No stream notification found for tool_use_id: "
-                        f"{_display_tool_id(tool_use_id)}",
-                        name="acp_tool_execution_no_match",
-                        tool_use_id=tool_use_id,
-                        available_ids=list(self._tool_use_id_to_external_id.keys()),
-                    )
 
-        # Infer tool kind
         kind = infer_tool_kind(tool_name, arguments)
-
         title = build_tool_title(tool_name=tool_name, server_name=server_name)
 
-        # Use SDK tracker to create or update the tool call notification
         async with self._lock:
             if existing_external_id:
-                # Update the existing stream notification with full details
-                # Clear streaming content by setting content=[] since we now have full rawInput
+                # Upgrade the streamed notification with full details; clear streaming
+                # content since we now have the complete rawInput.
                 tool_call_update = self._tracker.progress(
                     external_id=existing_external_id,
                     title=title,
-                    kind=kind,  # Re-infer with arguments
-                    status="in_progress",  # Move from pending to in_progress
-                    raw_input=arguments,  # Add complete arguments
-                    content=[],  # Clear streaming content
+                    kind=kind,
+                    status="in_progress",
+                    raw_input=arguments,
+                    content=[],
                 )
                 tool_call_id = tool_call_update.tool_call_id
-
-                # Ensure mapping exists. The stream start task stores the initial
-                # mapping, but we also set it here defensively so later progress/
-                # completion hooks can always resolve external_id.
-                self._tool_call_id_to_external_id[tool_call_id] = existing_external_id
-                self._simple_titles[tool_call_id] = title
-                self._full_titles[tool_call_id] = title
-                self._raw_inputs[tool_call_id] = arguments
-
-                # Clean up streaming state since we're now in execution
+                self._remember_call(tool_call_id, existing_external_id, title, arguments)
                 if tool_use_id:
-                    self._stream_chunk_counts.pop(tool_use_id, None)
-                    self._stream_base_titles.pop(tool_use_id, None)
-                    self._stream_tool_use_ids.pop(tool_use_id, None)
-
-                logger.debug(
-                    "Updated stream tool call with execution details: "
-                    f"{_display_tool_id(tool_call_id)}",
-                    name="acp_tool_execution_update",
-                    tool_call_id=tool_call_id,
-                    external_id=existing_external_id,
-                    tool_name=tool_name,
-                    server_name=server_name,
-                    tool_use_id=tool_use_id,
-                )
+                    self._drop_stream_state(tool_use_id)
             else:
-                # No stream notification - create new one (normal path)
                 external_id = str(uuid.uuid4())
                 if tool_use_id:
-                    # Persist mapping so that any late/fallback stream notifications
-                    # for the same tool_use_id can be deduped.
-                    self._tool_use_id_to_external_id[tool_use_id] = external_id
-                    self._external_id_to_tool_use_id[external_id] = tool_use_id
-                tool_call_start = self._tracker.start(
+                    # Persist mapping so late/fallback stream notifications are deduped.
+                    self._link_tool_use(tool_use_id, external_id)
+                tool_call_update = self._tracker.start(
                     external_id=external_id,
                     title=title,
                     kind=kind,
@@ -625,37 +439,12 @@ class ACPToolProgressManager:
                     content=[],
                     raw_input=arguments,
                 )
-                # Store mapping from ACP tool_call_id to external_id for later lookups
-                self._tool_call_id_to_external_id[tool_call_start.tool_call_id] = external_id
-                tool_call_id = tool_call_start.tool_call_id
-                tool_call_update = tool_call_start
-                self._simple_titles[tool_call_id] = title
-                self._full_titles[tool_call_id] = title
-                self._raw_inputs[tool_call_id] = arguments
+                tool_call_id = tool_call_update.tool_call_id
+                self._remember_call(tool_call_id, external_id, title, arguments)
 
-                logger.debug(
-                    f"Started tool call tracking: {_display_tool_id(tool_call_id)}",
-                    name="acp_tool_call_start",
-                    tool_call_id=tool_call_id,
-                    external_id=external_id,
-                    tool_name=tool_name,
-                    server_name=server_name,
-                )
-
-        # Send notification (either new start or update)
-        try:
-            _attach_acp_meta(tool_call_update)
-            await self._connection.session_update(
-                session_id=self._session_id, update=tool_call_update
-            )
-        except Exception as e:
-            logger.error(
-                f"Error sending tool_call notification: {e}",
-                name="acp_tool_call_error",
-                exc_info=True,
-            )
-
-        # Return the ACP tool_call_id for caller to track
+        await self._send(
+            tool_call_update, what="tool_call notification", error_name="acp_tool_call_error"
+        )
         return tool_call_id
 
     async def on_tool_permission_denied(
@@ -665,35 +454,16 @@ class ACPToolProgressManager:
         tool_use_id: str | None,
         error: str | None = None,
     ) -> None:
-        """
-        Called when tool execution is denied before it starts.
-
-        Uses any pending stream-start notification to mark the call as failed
-        so ACP clients see the cancellation/denial.
-        """
+        """Mark a denied tool call (any streamed notification) as failed for ACP clients."""
         if not tool_use_id:
             return
 
-        # Wait for any pending stream notification to finish
-        pending_task = self._stream_tasks.get(tool_use_id)
-        if pending_task and not pending_task.done():
-            try:
-                await pending_task
-            except Exception as e:
-                logger.warning(
-                    f"Stream notification task failed for denied tool: {e}",
-                    name="acp_permission_denied_stream_task_failed",
-                    tool_use_id=tool_use_id,
-                    exc_info=True,
-                )
+        await self._await_stream_start_task(tool_use_id, propagate_cancel=True)
 
         async with self._lock:
             external_id = self._tool_use_id_to_external_id.get(tool_use_id)
-
             if not external_id:
-                # No tool call; nothing to update
                 return
-
             try:
                 update_data = self._tracker.progress(
                     external_id=external_id,
@@ -710,30 +480,15 @@ class ACPToolProgressManager:
                 )
                 return
 
-        # Send the failure notification
         try:
-            _attach_acp_meta(update_data)
-            await self._connection.session_update(session_id=self._session_id, update=update_data)
-        except Exception as e:
-            logger.error(
-                f"Error sending permission-denied notification: {e}",
-                name="acp_permission_denied_notification_error",
-                exc_info=True,
+            await self._send(
+                update_data,
+                what="permission-denied notification",
+                error_name="acp_permission_denied_notification_error",
             )
         finally:
-            # Clean up tracker and mappings
             async with self._lock:
-                self._tracker.forget(external_id)
-                self._tool_use_id_to_external_id.pop(tool_use_id, None)
-                self._external_id_to_tool_use_id.pop(external_id, None)
-                # Remove any tool_call_id mappings for this call.
-                for tool_call_id, ext_id in list(self._tool_call_id_to_external_id.items()):
-                    if ext_id == external_id:
-                        self._forget_tool_call_state(tool_call_id)
-
-                self._stream_tool_use_ids.pop(tool_use_id, None)
-                self._stream_chunk_counts.pop(tool_use_id, None)
-                self._stream_base_titles.pop(tool_use_id, None)
+                self._forget_call(external_id, tool_use_id)
 
     async def on_tool_progress(
         self,
@@ -742,19 +497,7 @@ class ACPToolProgressManager:
         total: float | None = None,
         message: str | None = None,
     ) -> None:
-        """
-        Called when tool execution reports progress.
-
-        Implements ToolExecutionHandler.on_tool_progress protocol method.
-        Updates the title with progress percentage and/or message.
-
-        Args:
-            tool_call_id: The tool call ID
-            progress: Current progress value
-            total: Total value for progress calculation (optional)
-            message: Optional progress message
-        """
-        # Look up external_id from tool_call_id
+        """Update the tool call title with progress and/or message."""
         async with self._lock:
             external_id = self._tool_call_id_to_external_id.get(tool_call_id)
             if not external_id:
@@ -764,41 +507,29 @@ class ACPToolProgressManager:
                 )
                 return
 
-            # Build updated title with progress info (using simple title without args)
             simple_title = self._simple_titles.get(tool_call_id, "Tool")
             title_parts = [simple_title]
-
-            # Add progress indicator.
-            #
-            # For agent-as-tool titles (`agent/<name>`), we already use `[i]` for the
-            # instance suffix, so we avoid another bracketed counter which is easy to
-            # confuse with the instance index. Use "step N" instead.
+            # Agent-as-tool titles (`agent/<name>`) already use `[i]` for the instance
+            # suffix, so use "step N" instead of another easily confused bracketed counter.
             is_agent_task = simple_title.startswith("agent/")
             if total is not None and total > 0:
                 if is_agent_task:
                     title_parts.append(f"step {progress:.0f}/{total:.0f}")
                 else:
-                    # Show progress/total format (e.g., [50/100])
                     title_parts.append(f"[{progress:.0f}/{total:.0f}]")
             elif is_agent_task:
                 title_parts.append(f"step {progress:.0f}")
             else:
-                # Show just progress value (e.g., [50])
                 title_parts.append(f"[{progress:.0f}]")
-
-            # Add message if present
             if message:
                 title_parts.append(f"- {message}")
 
-            updated_title = " ".join(title_parts)
-
-            # Use SDK tracker to create progress update with updated title
-            # Note: We don't include content since the title now shows the progress message
+            # No content: the title now shows the progress message.
             try:
                 update_data = self._tracker.progress(
                     external_id=external_id,
                     status="in_progress",
-                    title=updated_title,
+                    title=" ".join(title_parts),
                 )
             except Exception as e:
                 logger.error(
@@ -808,25 +539,11 @@ class ACPToolProgressManager:
                 )
                 return
 
-        # Send progress update
-        try:
-            _attach_acp_meta(update_data)
-            await self._connection.session_update(session_id=self._session_id, update=update_data)
-
-            logger.debug(
-                f"Updated tool call progress: {_display_tool_id(tool_call_id)}",
-                name="acp_tool_progress_update",
-                progress=progress,
-                total=total,
-                progress_message=message,
-                title=updated_title,
-            )
-        except Exception as e:
-            logger.error(
-                f"Error sending tool_call_update notification: {e}",
-                name="acp_tool_progress_error",
-                exc_info=True,
-            )
+        await self._send(
+            update_data,
+            what="tool_call_update notification",
+            error_name="acp_tool_progress_error",
+        )
 
     async def on_tool_complete(
         self,
@@ -835,18 +552,7 @@ class ACPToolProgressManager:
         content: list[MCPContentBlock] | None = None,
         error: str | None = None,
     ) -> None:
-        """
-        Called when tool execution completes.
-
-        Implements ToolExecutionHandler.on_tool_complete protocol method.
-
-        Args:
-            tool_call_id: The tool call ID
-            success: Whether the tool execution succeeded
-            content: Optional content blocks (text, images, etc.) if successful
-            error: Optional error message if failed
-        """
-        # Look up external_id from tool_call_id
+        """Send the final completed/failed update for a tool call and forget its state."""
         async with self._lock:
             external_id = self._tool_call_id_to_external_id.get(tool_call_id)
             if not external_id:
@@ -856,47 +562,27 @@ class ACPToolProgressManager:
                 )
                 return
 
-        # Build content blocks
-        logger.debug(
-            f"on_tool_complete called: {_display_tool_id(tool_call_id)}",
-            name="acp_tool_complete_entry",
-            success=success,
-            has_content=content is not None,
-            content_types=[type(c).__name__ for c in (content or [])],
-            has_error=error is not None,
-        )
-
         if error:
-            # Error case: convert error string to text content using SDK helper
             content_blocks = [ContentToolCallContent(content=TextContentBlock(text=error))]
             raw_output = error
         elif content:
-            # Success case with structured content: convert MCP content to ACP using SDK helpers
             content_blocks = self._convert_mcp_content_to_tool_content(content)
-            # For rawOutput, extract just text content for backward compatibility
+            # rawOutput carries just the text content for backward compatibility
             text_parts = [c.text for c in content if isinstance(c, TextContent)]
             raw_output = "\n".join(text_parts) if text_parts else None
         else:
-            # No content or error
             content_blocks = None
             raw_output = None
 
-        # Determine status
-        status = "completed" if success else "failed"
-
-        # Use SDK tracker to create completion update
         try:
             async with self._lock:
-                # Restore stored title for completion.
-                full_title = self._full_titles.get(tool_call_id)
-                raw_input = self._raw_inputs.get(tool_call_id)
                 update_data = self._tracker.progress(
                     external_id=external_id,
-                    status=status,
-                    title=full_title,
+                    status="completed" if success else "failed",
+                    title=self._full_titles.get(tool_call_id),
                     content=content_blocks,
                     raw_output=raw_output,
-                    raw_input=raw_input,
+                    raw_input=self._raw_inputs.get(tool_call_id),
                 )
         except Exception as e:
             logger.error(
@@ -906,71 +592,39 @@ class ACPToolProgressManager:
             )
             return
 
-        # Send completion notification
         try:
-            _attach_acp_meta(update_data)
-            await self._connection.session_update(session_id=self._session_id, update=update_data)
-
-            logger.info(
-                f"Completed tool call: {_display_tool_id(tool_call_id)}",
-                name="acp_tool_call_complete",
-                status=status,
-                content_blocks=len(content_blocks) if content_blocks else 0,
-            )
-        except Exception as e:
-            logger.error(
-                f"Error sending tool_call completion notification: {e}",
-                name="acp_tool_complete_error",
-                exc_info=True,
+            await self._send(
+                update_data,
+                what="tool_call completion notification",
+                error_name="acp_tool_complete_error",
             )
         finally:
-            # Clean up tracker using SDK's forget method
             async with self._lock:
-                self._tracker.forget(external_id)
-                self._forget_tool_call_state(tool_call_id)
-                tool_use_id = self._external_id_to_tool_use_id.pop(external_id, None)
-                if tool_use_id:
-                    self._tool_use_id_to_external_id.pop(tool_use_id, None)
-                    # Defensive cleanup in case streaming state lingered.
-                    self._stream_tool_use_ids.pop(tool_use_id, None)
-                    self._stream_chunk_counts.pop(tool_use_id, None)
-                    self._stream_base_titles.pop(tool_use_id, None)
+                self._forget_call(external_id)
 
     async def cleanup_session_tools(self, session_id: str) -> None:
-        """
-        Clean up all tool trackers for a session.
-
-        Args:
-            session_id: The session ID to clean up
-        """
-        # The SDK tracker doesn't maintain session associations,
-        # so we just clear our mapping
-        stream_tasks: list[asyncio.Task[None]] = []
+        """Forget all tracked tool calls and cancel pending stream tasks for a session."""
         async with self._lock:
-            count = len(self._tool_call_id_to_external_id)
             stream_tasks = list(self._stream_tasks.values())
             for task in stream_tasks:
                 if not task.done():
                     task.cancel()
             self._stream_tasks.clear()
-            # Forget all tracked tools
-            tracker_calls = getattr(self._tracker, "_calls", {})
-            for external_id in list(tracker_calls.keys()):
+            # The SDK tracker doesn't maintain session associations; forget everything.
+            for external_id in list(getattr(self._tracker, "_calls", {})):
                 self._tracker.forget(external_id)
-            self._tool_call_id_to_external_id.clear()
-            self._simple_titles.clear()
-            self._full_titles.clear()
-            self._raw_inputs.clear()
-            self._tool_use_id_to_external_id.clear()
-            self._external_id_to_tool_use_id.clear()
-            self._stream_tool_use_ids.clear()
-            self._stream_chunk_counts.clear()
-            self._stream_base_titles.clear()
+            for mapping in (
+                self._tool_call_id_to_external_id,
+                self._simple_titles,
+                self._full_titles,
+                self._raw_inputs,
+                self._tool_use_id_to_external_id,
+                self._external_id_to_tool_use_id,
+                self._stream_tool_use_ids,
+                self._stream_chunk_counts,
+                self._stream_base_titles,
+            ):
+                mapping.clear()
 
         if stream_tasks:
             await asyncio.gather(*stream_tasks, return_exceptions=True)
-
-        logger.debug(
-            f"Cleaned up {count} tool trackers for session {session_id}",
-            name="acp_tool_cleanup",
-        )

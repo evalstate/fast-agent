@@ -231,27 +231,31 @@ class CodexResponsesLLM(ResponsesLLM):
             return settings.base_url
         return CODEX_BASE_URL
 
+    def _codex_credentials_and_headers(self) -> tuple[str, dict[str, str]]:
+        token = self._api_key()
+        account_id = parse_chatgpt_account_id(token)
+        if not account_id:
+            raise ProviderKeyError(
+                "Codex OAuth token invalid",
+                "The Codex access token did not contain a chatgpt_account_id. "
+                "Run `fast-agent auth provider login codex` to refresh your token.",
+            )
+        default_headers = dict(self._default_headers() or {})
+        default_headers["chatgpt-account-id"] = account_id
+        default_headers.setdefault("originator", "codex_cli_rs")
+        try:
+            app_version = version("fast-agent-mcp")
+        except Exception:
+            app_version = "unknown"
+        default_headers.setdefault(
+            "User-Agent",
+            f"codex_cli_rs/{CODEX_PROTOCOL_VERSION} fast-agent/{app_version}",
+        )
+        return token, default_headers
+
     def _responses_client(self) -> AsyncOpenAI:
         try:
-            token = self._api_key()
-            account_id = parse_chatgpt_account_id(token)
-            if not account_id:
-                raise ProviderKeyError(
-                    "Codex OAuth token invalid",
-                    "The Codex access token did not contain a chatgpt_account_id. "
-                    "Run `fast-agent auth provider login codex` to refresh your token.",
-                )
-            default_headers = dict(self._default_headers() or {})
-            default_headers["chatgpt-account-id"] = account_id
-            default_headers.setdefault("originator", "codex_cli_rs")
-            try:
-                app_version = version("fast-agent-mcp")
-            except Exception:
-                app_version = "unknown"
-            default_headers.setdefault(
-                "User-Agent",
-                f"codex_cli_rs/{CODEX_PROTOCOL_VERSION} fast-agent/{app_version}",
-            )
+            token, default_headers = self._codex_credentials_and_headers()
             return AsyncOpenAI(
                 api_key=token,
                 base_url=self._base_url(),
@@ -366,25 +370,7 @@ class CodexResponsesLLM(ResponsesLLM):
         return inline_part, True
 
     def _build_websocket_headers(self) -> dict[str, str]:
-        token = self._api_key()
-        account_id = parse_chatgpt_account_id(token)
-        if not account_id:
-            raise ProviderKeyError(
-                "Codex OAuth token invalid",
-                "The Codex access token did not contain a chatgpt_account_id. "
-                "Run `fast-agent auth provider login codex` to refresh your token.",
-            )
-        default_headers = dict(self._default_headers() or {})
-        default_headers["chatgpt-account-id"] = account_id
-        default_headers.setdefault("originator", "codex_cli_rs")
-        try:
-            app_version = version("fast-agent-mcp")
-        except Exception:
-            app_version = "unknown"
-        default_headers.setdefault(
-            "User-Agent",
-            f"codex_cli_rs/{CODEX_PROTOCOL_VERSION} fast-agent/{app_version}",
-        )
+        _, default_headers = self._codex_credentials_and_headers()
         return merge_headers_case_insensitive(
             default_headers,
             super()._build_websocket_headers(),

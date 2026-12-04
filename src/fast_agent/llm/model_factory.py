@@ -1,6 +1,6 @@
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from importlib import import_module
 from typing import Any, ClassVar, Literal, Protocol, Self
 from urllib.parse import parse_qsl
@@ -268,56 +268,21 @@ class ModelQueryOverrides:
     def with_defaults(self, defaults: Self) -> "ModelQueryOverrides":
         """Return a copy with unset values filled from defaults."""
 
-        def coalesce[T](value: T | None, default: T | None) -> T | None:
-            return value if value is not None else default
-
-        return ModelQueryOverrides(
-            reasoning_effort=coalesce(self.reasoning_effort, defaults.reasoning_effort),
-            instant=coalesce(self.instant, defaults.instant),
-            text_verbosity=coalesce(self.text_verbosity, defaults.text_verbosity),
-            structured_output_mode=coalesce(
-                self.structured_output_mode, defaults.structured_output_mode
-            ),
-            structured_tool_policy=coalesce(
-                self.structured_tool_policy, defaults.structured_tool_policy
-            ),
-            long_context=coalesce(self.long_context, defaults.long_context),
-            lite=coalesce(self.lite, defaults.lite),
-            ptc=coalesce(self.ptc, defaults.ptc),
-            ptc_names=coalesce(self.ptc_names, defaults.ptc_names),
-            compaction=coalesce(self.compaction, defaults.compaction),
-            compact_at=coalesce(self.compact_at, defaults.compact_at),
-            transport=coalesce(self.transport, defaults.transport),
-            service_tier=coalesce(self.service_tier, defaults.service_tier),
-            web_search=coalesce(self.web_search, defaults.web_search),
-            x_search=coalesce(self.x_search, defaults.x_search),
-            web_fetch=coalesce(self.web_fetch, defaults.web_fetch),
-            task_budget_tokens=(
-                self.task_budget_tokens
-                if self.task_budget_configured
-                else defaults.task_budget_tokens
-            ),
-            task_budget_configured=self.task_budget_configured or defaults.task_budget_configured,
-            max_tokens=coalesce(self.max_tokens, defaults.max_tokens),
-            temperature=coalesce(self.temperature, defaults.temperature),
-            top_p=coalesce(self.top_p, defaults.top_p),
-            top_k=coalesce(self.top_k, defaults.top_k),
-            min_p=coalesce(self.min_p, defaults.min_p),
-            presence_penalty=coalesce(self.presence_penalty, defaults.presence_penalty),
-            repetition_penalty=coalesce(self.repetition_penalty, defaults.repetition_penalty),
-            process_poll_default_wait_seconds=coalesce(
-                self.process_poll_default_wait_seconds,
-                defaults.process_poll_default_wait_seconds,
-            ),
-            streaming_timeout=(
-                self.streaming_timeout
-                if self.streaming_timeout_configured
-                else defaults.streaming_timeout
-            ),
-            streaming_timeout_configured=(
-                self.streaming_timeout_configured or defaults.streaming_timeout_configured
-            ),
-        )
+        values = {
+            field.name: getattr(defaults, field.name)
+            if (value := getattr(self, field.name)) is None
+            else value
+            for field in fields(ModelQueryOverrides)
+        }
+        # These settings can be explicitly cleared, so None alone is not a sentinel.
+        for name, flag in (
+            ("task_budget_tokens", "task_budget_configured"),
+            ("streaming_timeout", "streaming_timeout_configured"),
+        ):
+            configured = getattr(self, flag)
+            values[name] = getattr(self if configured else defaults, name)
+            values[flag] = configured or getattr(defaults, flag)
+        return ModelQueryOverrides(**values)
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,38 +298,19 @@ class ParsedModelSpec:
 
     def to_model_config(self) -> ModelConfig:
         """Convert the parsed spec into the public ModelConfig object."""
+        overrides = self.query_overrides
+        # instant is query syntax; its effect is already in the resolved reasoning setting.
+        values = {
+            field.name: getattr(overrides, field.name)
+            for field in fields(ModelQueryOverrides)
+            if field.name not in {"instant", "reasoning_effort", "long_context"}
+        }
         return ModelConfig(
             provider=self.provider,
             model_name=self.model_name,
             reasoning_effort=self.reasoning_effort,
-            text_verbosity=self.query_overrides.text_verbosity,
-            structured_output_mode=self.query_overrides.structured_output_mode,
-            structured_tool_policy=self.query_overrides.structured_tool_policy,
-            long_context=self.query_overrides.long_context or False,
-            lite=self.query_overrides.lite,
-            ptc=self.query_overrides.ptc,
-            ptc_names=self.query_overrides.ptc_names,
-            compaction=self.query_overrides.compaction,
-            compact_at=self.query_overrides.compact_at,
-            transport=self.query_overrides.transport,
-            service_tier=self.query_overrides.service_tier,
-            web_search=self.query_overrides.web_search,
-            x_search=self.query_overrides.x_search,
-            web_fetch=self.query_overrides.web_fetch,
-            task_budget_tokens=self.query_overrides.task_budget_tokens,
-            task_budget_configured=self.query_overrides.task_budget_configured,
-            max_tokens=self.query_overrides.max_tokens,
-            temperature=self.query_overrides.temperature,
-            top_p=self.query_overrides.top_p,
-            top_k=self.query_overrides.top_k,
-            min_p=self.query_overrides.min_p,
-            presence_penalty=self.query_overrides.presence_penalty,
-            repetition_penalty=self.query_overrides.repetition_penalty,
-            process_poll_default_wait_seconds=(
-                self.query_overrides.process_poll_default_wait_seconds
-            ),
-            streaming_timeout=self.query_overrides.streaming_timeout,
-            streaming_timeout_configured=self.query_overrides.streaming_timeout_configured,
+            long_context=overrides.long_context or False,
+            **values,
         )
 
 
@@ -725,6 +671,11 @@ def _parse_query_overrides(
     )
     web_tool_overrides = _parse_web_tool_queries(query_params, model_spec)
 
+    def floating(name: str) -> float | None:
+        return _parse_float_query(
+            query_params, model_spec, keys=_SAMPLING_QUERY_KEYS[name], label=name
+        )
+
     return ModelQueryOverrides(
         reasoning_effort=_parse_reasoning_query(query_params, model_spec),
         instant=_parse_instant_query(query_params, model_spec),
@@ -750,42 +701,14 @@ def _parse_query_overrides(
             keys=_MAX_TOKENS_QUERY_KEYS,
             label="max_tokens",
         ),
-        temperature=_parse_float_query(
-            query_params,
-            model_spec,
-            keys=_SAMPLING_QUERY_KEYS["temperature"],
-            label="temperature",
-        ),
-        top_p=_parse_float_query(
-            query_params,
-            model_spec,
-            keys=_SAMPLING_QUERY_KEYS["top_p"],
-            label="top_p",
-        ),
+        temperature=floating("temperature"),
+        top_p=floating("top_p"),
         top_k=_parse_int_query(
-            query_params,
-            model_spec,
-            keys=_SAMPLING_QUERY_KEYS["top_k"],
-            label="top_k",
+            query_params, model_spec, keys=_SAMPLING_QUERY_KEYS["top_k"], label="top_k"
         ),
-        min_p=_parse_float_query(
-            query_params,
-            model_spec,
-            keys=_SAMPLING_QUERY_KEYS["min_p"],
-            label="min_p",
-        ),
-        presence_penalty=_parse_float_query(
-            query_params,
-            model_spec,
-            keys=_SAMPLING_QUERY_KEYS["presence_penalty"],
-            label="presence_penalty",
-        ),
-        repetition_penalty=_parse_float_query(
-            query_params,
-            model_spec,
-            keys=_SAMPLING_QUERY_KEYS["repetition_penalty"],
-            label="repetition_penalty",
-        ),
+        min_p=floating("min_p"),
+        presence_penalty=floating("presence_penalty"),
+        repetition_penalty=floating("repetition_penalty"),
         process_poll_default_wait_seconds=_parse_poll_period_query(
             query_params,
             model_spec,
@@ -1108,6 +1031,16 @@ def _validate_max_tokens_constraints(
         )
 
 
+def _validate_query_constraints(
+    provider: Provider, model_name: str, overrides: ModelQueryOverrides
+) -> None:
+    _validate_transport_constraints(provider, model_name, overrides.transport)
+    _validate_service_tier_constraints(provider, model_name, overrides.service_tier)
+    _validate_lite_constraints(provider, model_name, overrides.lite)
+    _validate_compaction_constraints(provider, model_name, overrides.compaction)
+    _validate_max_tokens_constraints(provider, overrides.max_tokens)
+
+
 class ModelFactory:
     """Factory for creating LLM instances based on model specifications"""
 
@@ -1204,14 +1137,7 @@ class ModelFactory:
                 value=not merged_overrides.instant,
             )
 
-        _validate_transport_constraints(provider, model_name, merged_overrides.transport)
-        _validate_service_tier_constraints(provider, model_name, merged_overrides.service_tier)
-        _validate_lite_constraints(provider, model_name, merged_overrides.lite)
-        _validate_compaction_constraints(provider, model_name, merged_overrides.compaction)
-        _validate_max_tokens_constraints(
-            provider,
-            merged_overrides.max_tokens,
-        )
+        _validate_query_constraints(provider, model_name, merged_overrides)
         return ParsedModelSpec(
             raw_input=raw_input,
             expanded_input=expanded_model_spec,
@@ -1279,17 +1205,7 @@ class ModelFactory:
                         value=not merged_overrides.instant,
                     )
                 validation_model = profile_model or model_name
-                _validate_transport_constraints(
-                    provider, validation_model, merged_overrides.transport
-                )
-                _validate_service_tier_constraints(
-                    provider, validation_model, merged_overrides.service_tier
-                )
-                _validate_lite_constraints(provider, validation_model, merged_overrides.lite)
-                _validate_compaction_constraints(
-                    provider, validation_model, merged_overrides.compaction
-                )
-                _validate_max_tokens_constraints(provider, merged_overrides.max_tokens)
+                _validate_query_constraints(provider, validation_model, merged_overrides)
                 parsed = ParsedModelSpec(
                     raw_input=model_string,
                     expanded_input=selected_overlay.compiled_model_spec,

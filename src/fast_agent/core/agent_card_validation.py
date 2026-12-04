@@ -20,6 +20,7 @@ from fast_agent.core.agent_card_function_tool_validation import (
 )
 from fast_agent.core.agent_card_mcp_connect_validation import validate_mcp_connect_entries
 from fast_agent.core.agent_card_paths import (
+    has_frontmatter_marker,
     is_agent_card_path,
     is_markdown_agent_card_path,
     is_yaml_agent_card_path,
@@ -544,14 +545,7 @@ def _markdown_has_frontmatter(path: Path) -> bool:
         raw_text = path.read_text(encoding="utf-8")
     except Exception:
         return False
-    if raw_text.startswith("\ufeff"):
-        raw_text = raw_text.lstrip("\ufeff")
-    for line in raw_text.splitlines():
-        marker = strip_to_none(line)
-        if marker is None:
-            continue
-        return marker in ("---", "+++")
-    return False
+    return has_frontmatter_marker(raw_text)
 
 
 def _normalize_card_name(raw_name: Any, path: Path, errors: list[str]) -> str:
