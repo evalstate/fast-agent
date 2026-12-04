@@ -15,6 +15,7 @@ from fast_agent.mcp.tool_result_metadata import set_url_elicitation_required_pay
 from fast_agent.mcp.url_elicitation_required import URLElicitationRequiredDisplayPayload
 
 if TYPE_CHECKING:
+    from fast_agent.mcp.background_wake import BackgroundWake
     from fast_agent.mcp.tasks_manager import McpTaskManager, TaskEntry
 
 TASKS_TOOL_NAME: Final = "tasks"
@@ -72,6 +73,9 @@ class TasksAggregatorProtocol(Protocol):
 
     @property
     def tasks(self) -> McpTaskManager: ...
+
+    @property
+    def background_wake(self) -> BackgroundWake: ...
 
     def tasks_capable_servers(self) -> frozenset[str]: ...
 
@@ -217,11 +221,10 @@ def _attach_url_elicitations(
 
 
 def _interrupt_on_wake(
-    aggregator: object, status_event: asyncio.Event, interrupt: asyncio.Event
+    wake: BackgroundWake, status_event: asyncio.Event, interrupt: asyncio.Event
 ) -> asyncio.Task[None] | None:
     """Set ``interrupt`` and wake the wait when any background wake source has an update."""
-    wake = getattr(aggregator, "background_wake", None)
-    sources = tuple(wake.sources) if wake is not None else ()
+    sources = wake.sources
     if not sources:
         return None
 
@@ -232,6 +235,7 @@ def _interrupt_on_wake(
         finally:
             for task in waits:
                 task.cancel()
+            await asyncio.gather(*waits, return_exceptions=True)
         interrupt.set()
         status_event.set()
 
@@ -286,7 +290,7 @@ async def execute_tasks_tool(
                 raise ValueError("Parameter 'wait_sec' must be non-negative.")
             entry = manager.require_entry(task_id)
             interrupt = asyncio.Event()
-            watcher = _interrupt_on_wake(aggregator, entry.status_event, interrupt)
+            watcher = _interrupt_on_wake(aggregator.background_wake, entry.status_event, interrupt)
             try:
                 entry = await manager.wait_for_task(
                     task_id, wait_sec=float(raw_wait), interrupt=interrupt
@@ -294,6 +298,7 @@ async def execute_tasks_tool(
             finally:
                 if watcher is not None:
                     watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
             display_server = aggregator.server_display_name(entry.server_name)
             serialized = _serialize_entry(
                 entry, server_display_name=display_server, include_result=True

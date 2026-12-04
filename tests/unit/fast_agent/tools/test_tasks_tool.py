@@ -38,6 +38,7 @@ from fast_agent.tools.tasks_tool import TASKS_TOOL_NAME, build_tasks_tool, execu
 class _FakeTasksAggregator:
     def __init__(self) -> None:
         self._tasks = McpTaskManager(self)
+        self.background_wake = BackgroundWake()
         self.next_get: GetTaskResult | Exception | None = None
         self.get_queue: list[GetTaskResult | Exception] = []
         self.url_elicitations: list[URLElicitationDisplayItem] = []
@@ -419,12 +420,6 @@ async def test_tasks_tool_status_acknowledges_terminal_only(
         await agg.tasks.aclose()
 
 
-class _WakingTasksAggregator(_FakeTasksAggregator):
-    def __init__(self) -> None:
-        super().__init__()
-        self.background_wake = BackgroundWake()
-
-
 class _ScriptedWakeSource:
     def __init__(self) -> None:
         self.ready = asyncio.Event()
@@ -447,7 +442,7 @@ class _ScriptedWakeSource:
 
 @pytest.mark.asyncio
 async def test_tasks_tool_wait_returns_when_another_background_update_arrives() -> None:
-    agg = _WakingTasksAggregator()
+    agg = _FakeTasksAggregator()
     source = _ScriptedWakeSource()
     agg.background_wake.register_source(source)
     entry = agg.tasks.register_created(
@@ -491,7 +486,7 @@ async def test_tasks_tool_wait_returns_when_another_background_update_arrives() 
         await agg.tasks.aclose()
 
 
-class _SlowPollTasksAggregator(_WakingTasksAggregator):
+class _SlowPollTasksAggregator(_FakeTasksAggregator):
     async def get_task(
         self, server_name: str, task_id: str, *, interactive: bool = True
     ) -> GetTaskResult:

@@ -190,33 +190,6 @@ class _EventsWakeSource:
         await self._aggregator.start_configured_events()
 
 
-class _TasksWakeSource:
-    """WakeSource adapter exposing ``MCPAggregator.tasks`` to ``BackgroundWake``."""
-
-    def __init__(self, aggregator: "MCPAggregator") -> None:
-        self._aggregator = aggregator
-
-    def has_wake_ready(self) -> bool:
-        return self._aggregator._tasks is not None and self._aggregator._tasks.has_wake_ready()
-
-    async def wait_for_wake_ready(self) -> None:
-        await self._aggregator.tasks.wait_for_wake_ready()
-
-    def take_wake_messages(self) -> list[PromptMessageExtended]:
-        if self._aggregator._tasks is None:
-            return []
-        return self._aggregator._tasks.take_wake_messages()
-
-    def active_wait_items(self) -> tuple[BackgroundWaitItem, ...]:
-        if self._aggregator._tasks is None:
-            return ()
-        return tuple(self._aggregator._tasks.active_wait_items())
-
-    async def start_configured(self) -> None:
-        if self._aggregator._tasks is not None:
-            await self._aggregator._tasks.start_configured()
-
-
 def _display_tool_id(tool_id: str | None) -> str:
     return format_tool_call_id(tool_id) or "unknown"
 
@@ -627,7 +600,6 @@ class MCPAggregator(ContextDependent):
         self._configured_events_lock = Lock()
         self._background_wake = BackgroundWake()
         self._background_wake.register_source(_EventsWakeSource(self))
-        self._background_wake.register_source(_TasksWakeSource(self))
 
         # Cache for capabilities discovered by on-demand clients.
         self._capabilities_cache: dict[str, ServerCapabilities] = {}
@@ -3090,10 +3062,8 @@ class MCPAggregator(ContextDependent):
     def tasks(self) -> McpTaskManager:
         """Background MCP task manager for this aggregator's servers (SEP-2663)."""
         if self._tasks is None:
-            self._tasks = McpTaskManager(
-                self,
-                owner=f"tasks:{id(self)}",
-            )
+            self._tasks = McpTaskManager(self, owner=f"tasks:{id(self)}")
+            self._background_wake.register_source(self._tasks)
         return self._tasks
 
     def has_tracked_tasks(self) -> bool:

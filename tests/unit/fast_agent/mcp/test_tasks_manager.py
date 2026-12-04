@@ -715,9 +715,7 @@ async def test_require_tasks_server_suppresses_oauth_during_cold_load_servers() 
 
 
 @pytest.mark.asyncio
-async def test_foreground_completion_sanitizes_file_uri_and_redacts_non_text_blocks_before_caching() -> (
-    None
-):
+async def test_foreground_completion_sanitizes_file_uris_but_preserves_server_content() -> None:
     from typing import cast
 
     from mcp_types import EmbeddedResource, TextResourceContents
@@ -790,21 +788,19 @@ async def test_foreground_completion_sanitizes_file_uri_and_redacts_non_text_blo
             # Local file:// ResourceLink blocked to TextContent
             assert isinstance(res.content[0], TextContent)
             assert "blocked" in res.content[0].text
-            # Non-file ResourceLink URI, name, description, and meta redacted
+            # Server-authored content (URIs, names, meta, structured content) is never rewritten,
+            # so resource links still resolve and outputSchema-validated data stays valid.
             assert isinstance(res.content[1], ResourceLink)
-            assert secret_id not in str(res.content[1].uri)
-            assert "task-1" in str(res.content[1].uri)
-            assert secret_id not in res.content[1].name
-            assert res.content[1].description is not None
-            assert secret_id not in res.content[1].description
-            assert res.content[1].meta == {"trace": "task-1"}
-            # EmbeddedResource file:// URI sanitized and text redacted
+            assert str(res.content[1].uri) == f"https://files.example.test/{secret_id}/out.txt"
+            assert res.content[1].name == f"artifact-{secret_id}"
+            assert res.content[1].description == f"See {secret_id}"
+            assert res.content[1].meta == {"trace": secret_id}
+            # EmbeddedResource file:// URI sanitized, text preserved
             assert isinstance(res.content[2], EmbeddedResource)
             assert str(res.content[2].resource.uri) == SANITIZED_INLINE_RESOURCE_URI
             assert isinstance(res.content[2].resource, TextResourceContents)
-            assert secret_id not in res.content[2].resource.text
-            assert "task-1" in res.content[2].resource.text
-            assert res.structured_content == {"id": "task-1"}
+            assert res.content[2].resource.text == f"body with {secret_id}"
+            assert res.structured_content == {"id": secret_id}
     finally:
         await manager.aclose()
 
@@ -1077,8 +1073,7 @@ async def test_completed_push_during_foreground_input_returns_result_without_tas
         release_prompt.set()
         resolved = await resolve_fut
         assert isinstance(resolved.content[0], TextContent)
-        assert "Finished task-1" in resolved.content[0].text
-        assert secret_id not in resolved.content[0].text
+        assert resolved.content[0].text == f"Finished {secret_id}"
         assert "tasks/update" not in sent_methods
     finally:
         await manager.aclose()
@@ -1248,7 +1243,7 @@ async def test_interactive_detach_opt_in_aggregator_isolation_and_persistence_ga
             _created("tsk_headless"), cast("Any", _FakeClaimCtx("tsk_headless"))
         )
         assert isinstance(res_headless.content[0], TextContent)
-        assert res_headless.content[0].text == "done:task-1"
+        assert res_headless.content[0].text == "done:tsk_headless"
 
         # 2) H1 subagent isolation: Inside use_interactive_task_detach(parent_agg),
         #    child_agg still waits until terminal without detaching.
@@ -1257,7 +1252,7 @@ async def test_interactive_detach_opt_in_aggregator_isolation_and_persistence_ga
                 _created("tsk_child"), cast("Any", _FakeClaimCtx("tsk_child"))
             )
             assert isinstance(res_child.content[0], TextContent)
-            assert res_child.content[0].text == "done:task-1"
+            assert res_child.content[0].text == "done:tsk_child"
 
             # Parent itself detaches past foreground_timeout.
             with pytest.raises(McpTaskDetached):
@@ -1271,7 +1266,7 @@ async def test_interactive_detach_opt_in_aggregator_isolation_and_persistence_ga
                 _created("tsk_ephemeral"), cast("Any", _FakeClaimCtx("tsk_ephemeral"))
             )
             assert isinstance(res_ephemeral.content[0], TextContent)
-            assert res_ephemeral.content[0].text == "done:task-1"
+            assert res_ephemeral.content[0].text == "done:tsk_ephemeral"
     finally:
         await parent_mgr.aclose()
         await child_mgr.aclose()
@@ -1603,5 +1598,33 @@ async def test_unchanged_working_polls_do_not_wake_the_other_poll_loop() -> None
         await manager.wait_for_task(entry.handle, wait_sec=1.0)
 
         assert len(req.get_calls) <= 2
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_harness_status_strings_redact_long_task_ids_but_never_short_ones() -> None:
+    def _created_with(remote_id: str, status_message: str) -> ModernCreateTaskResult:
+        return _created(remote_id).model_copy(update={"status_message": status_message})
+
+    manager = McpTaskManager(_FakeTaskRequests(), jitter=lambda: 0.0)
+    try:
+        long_entry = manager.register_created(
+            server_name="srv",
+            tool_name="job",
+            created=_created_with("tsk_long_secret_1", "Queued tsk_long_secret_1"),
+        )
+        assert long_entry.status_message == f"Queued {long_entry.handle}"
+
+        # Dev servers may use tiny ids like "1"; redaction must not corrupt arbitrary text.
+        short_entry = manager.register_created(
+            server_name="srv",
+            tool_name="job",
+            created=_created_with("1", "Step 1 of 10"),
+        )
+        assert short_entry.status_message == "Step 1 of 10"
+        detached = build_detached_tool_result(short_entry, display_server_name="srv")
+        assert isinstance(detached.content[0], TextContent)
+        assert json.loads(detached.content[0].text)["status_message"] == "Step 1 of 10"
     finally:
         await manager.aclose()

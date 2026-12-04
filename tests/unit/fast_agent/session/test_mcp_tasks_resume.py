@@ -9,6 +9,7 @@ from mcp_types import CallToolResult, TextContent
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.context import Context
+from fast_agent.mcp.background_wake import BackgroundWake
 from fast_agent.mcp.client_connection import MCPClientConnection
 from fast_agent.mcp.tasks_extension import (
     CancelTaskResult,
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
 class _FakeResumeAggregator:
     def __init__(self) -> None:
         self._tasks = McpTaskManager(self)
+        self.background_wake = BackgroundWake()
         self.get_calls = 0
         self.identity_override: dict[str, str] = {}
 
