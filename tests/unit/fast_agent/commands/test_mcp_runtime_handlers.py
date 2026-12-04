@@ -1,4 +1,3 @@
-import os
 from typing import cast
 
 import pytest
@@ -85,15 +84,62 @@ class _Provider:
 
 
 class _Manager:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        already_attached: bool = False,
+        skills_total: int | None = None,
+        emit_oauth_events: bool = False,
+        attach_error: Exception | None = None,
+        always_404: bool = False,
+    ) -> None:
         self.attached = ["local"]
         self.last_config = None
         self.last_options = None
+        self.url_attempts: list[str] = []
+        self._already_attached = already_attached
+        self._skills_total = skills_total
+        self._emit_oauth_events = emit_oauth_events
+        self._attach_error = attach_error
+        self._always_404 = always_404
 
     async def attach_mcp_server(self, agent_name, server_name, server_config=None, options=None):
         del agent_name
         self.last_config = server_config
         self.last_options = options
+        if self._attach_error is not None:
+            raise self._attach_error
+        if self._always_404:
+            if server_config is not None and getattr(server_config, "url", None):
+                self.url_attempts.append(server_config.url)
+                raise RuntimeError(f"HTTP Error: 404 Not Found for URL: {server_config.url}")
+            raise RuntimeError("expected URL server config")
+        if self._emit_oauth_events and options and options.oauth_event_handler is not None:
+            await options.oauth_event_handler(
+                OAuthEvent(
+                    event_type="authorization_url",
+                    server_name=server_name,
+                    url="https://auth.example.com/authorize?code=demo",
+                )
+            )
+            await options.oauth_event_handler(
+                OAuthEvent(event_type="wait_start", server_name=server_name)
+            )
+            await options.oauth_event_handler(
+                OAuthEvent(event_type="wait_end", server_name=server_name)
+            )
+        if self._already_attached:
+            return MCPAttachResult(
+                server_name=server_name,
+                transport="stdio",
+                attached=True,
+                already_attached=True,
+                tools_added=[],
+                prompts_added=[],
+                warnings=[],
+                tools_total=2,
+                prompts_total=4,
+            )
         self.attached.append(server_name)
         return MCPAttachResult(
             server_name=server_name,
@@ -103,6 +149,7 @@ class _Manager:
             tools_added=[f"{server_name}.echo"],
             prompts_added=[f"{server_name}.prompt"],
             warnings=[],
+            skills_total=self._skills_total,
         )
 
     async def detach_mcp_server(self, agent_name, server_name):
@@ -116,10 +163,7 @@ class _Manager:
                 prompts_removed=[f"{server_name}.prompt"],
             )
         return MCPDetachResult(
-            server_name=server_name,
-            detached=False,
-            tools_removed=[],
-            prompts_removed=[],
+            server_name=server_name, detached=False, tools_removed=[], prompts_removed=[]
         )
 
     async def list_attached_mcp_servers(self, agent_name):
@@ -131,112 +175,21 @@ class _Manager:
         return ["docs"]
 
 
-class _AlreadyAttachedManager(_Manager):
-    async def attach_mcp_server(self, agent_name, server_name, server_config=None, options=None):
-        del agent_name
-        self.last_config = server_config
-        self.last_options = options
-        return MCPAttachResult(
-            server_name=server_name,
-            transport="stdio",
-            attached=True,
-            already_attached=True,
-            tools_added=[],
-            prompts_added=[],
-            warnings=[],
-            tools_total=2,
-            prompts_total=4,
-        )
+def _ctx(*, settings: Settings | None = None, io: _IO | None = None) -> CommandContext:
+    return CommandContext(
+        agent_provider=_Provider(),
+        current_agent_name="main",
+        io=io or _IO(),
+        settings=settings or Settings(),
+    )
 
 
-class _SkillsManager(_Manager):
-    async def attach_mcp_server(self, agent_name, server_name, server_config=None, options=None):
-        result = await super().attach_mcp_server(
-            agent_name,
-            server_name,
-            server_config=server_config,
-            options=options,
-        )
-        return MCPAttachResult(
-            server_name=result.server_name,
-            transport=result.transport,
-            attached=result.attached,
-            already_attached=result.already_attached,
-            tools_added=result.tools_added,
-            prompts_added=result.prompts_added,
-            warnings=result.warnings,
-            skills_total=25,
-        )
+def _as_manager(manager: object) -> mcp_runtime.McpRuntimeManager:
+    return cast("mcp_runtime.McpRuntimeManager", manager)
 
 
-class _OAuthEventManager(_Manager):
-    async def attach_mcp_server(self, agent_name, server_name, server_config=None, options=None):
-        if options and options.oauth_event_handler is not None:
-            await options.oauth_event_handler(
-                OAuthEvent(
-                    event_type="authorization_url",
-                    server_name=server_name,
-                    url="https://auth.example.com/authorize?code=demo",
-                )
-            )
-            await options.oauth_event_handler(
-                OAuthEvent(
-                    event_type="wait_start",
-                    server_name=server_name,
-                )
-            )
-            await options.oauth_event_handler(
-                OAuthEvent(
-                    event_type="wait_end",
-                    server_name=server_name,
-                )
-            )
-        return await super().attach_mcp_server(
-            agent_name,
-            server_name,
-            server_config=server_config,
-            options=options,
-        )
-
-
-class _OAuthFailureManager(_Manager):
-    async def attach_mcp_server(self, agent_name, server_name, server_config=None, options=None):
-        del agent_name, server_name, server_config, options
-        raise OAuthFlowError(
-            "OAuth local callback server unavailable and paste fallback is disabled "
-            "for this connection mode."
-        )
-
-
-class _OAuthRegistration404Manager(_Manager):
-    async def attach_mcp_server(self, agent_name, server_name, server_config=None, options=None):
-        del agent_name, server_name, server_config, options
-        raise OAuthRegistrationError(
-            "Registration failed: HTTP 404 for https://api.githubcopilot.com/mcp/"
-        )
-
-
-class _StartupTimeoutManager(_Manager):
-    async def attach_mcp_server(self, agent_name, server_name, server_config=None, options=None):
-        del agent_name, server_name, server_config, options
-        raise RuntimeError(
-            "MCP Server: 'desktop-commander': Startup timed out after 10.0s "
-            "(non-OAuth startup budget)\n\n"
-            "Try increasing --timeout or verify server/network startup."
-        )
-
-
-class _Always404Manager(_Manager):
-    def __init__(self) -> None:
-        super().__init__()
-        self.url_attempts: list[str] = []
-
-    async def attach_mcp_server(self, agent_name, server_name, server_config=None, options=None):
-        del agent_name, server_name, options
-        if server_config is not None and getattr(server_config, "url", None):
-            self.url_attempts.append(server_config.url)
-            raise RuntimeError(f"HTTP Error: 404 Not Found for URL: {server_config.url}")
-        raise RuntimeError("expected URL server config")
+def _outcome_text(outcome) -> str:
+    return "\n".join(str(message.text) for message in outcome.messages)
 
 
 @pytest.mark.parametrize("raw_timeout", ["nan", "inf", "-inf", "0", "-1"])
@@ -247,87 +200,81 @@ def test_parse_connect_request_rejects_non_finite_or_non_positive_timeout(
         parse_connect_command_text(f"--timeout {raw_timeout} npx demo-server")
 
 
-def test_runtime_resolves_auth_env_reference(monkeypatch) -> None:
-    monkeypatch.setenv("DEMO_TOKEN", "token-from-env")
-
-    parsed = mcp_runtime._resolve_request_auth(
-        parse_connect_command_text("https://example.com/api --auth ${DEMO_TOKEN}")
-    )
-
-    assert parsed.options.auth_token == "token-from-env"
-
-
-def test_runtime_resolves_simple_auth_env_reference(monkeypatch) -> None:
-    monkeypatch.setenv("DEMO_TOKEN", "token-from-env")
-
-    parsed = mcp_runtime._resolve_request_auth(
-        parse_connect_command_text("https://example.com/api --auth $DEMO_TOKEN")
-    )
-
-    assert parsed.options.auth_token == "token-from-env"
-
-
-def test_runtime_resolves_auth_env_reference_with_default(monkeypatch) -> None:
-    monkeypatch.delenv("MISSING_TOKEN", raising=False)
-
-    parsed = mcp_runtime._resolve_request_auth(
-        parse_connect_command_text("https://example.com/api --auth ${MISSING_TOKEN:default-token}")
-    )
-
-    assert parsed.options.auth_token == "default-token"
-
-
-def test_describe_server_config_source_normalizes_url_values() -> None:
-    assert (
-        mcp_runtime._describe_server_config_source({"url": " https://example.test/mcp "})
-        == "https://example.test/mcp"
-    )
-
-
-def test_describe_server_config_source_omits_blank_values() -> None:
-    assert mcp_runtime._describe_server_config_source({"url": "   ", "command": "   "}) is None
-
-
-def test_describe_server_config_source_falls_back_to_command() -> None:
-    assert (
-        mcp_runtime._describe_server_config_source(
-            {"url": "   ", "command": " python ", "args": ["server.py", "--root", "My Dir"]}
-        )
-        == "python server.py --root 'My Dir'"
-    )
-
-
-def test_runtime_normalizes_bearer_prefix() -> None:
-    parsed = mcp_runtime._resolve_request_auth(
-        parse_connect_command_text("https://example.com/api --auth 'Bearer token-from-cli'")
-    )
-
-    assert parsed.options.auth_token == "token-from-cli"
-    from fast_agent.mcp.connect_targets import resolve_connect_auth_token
-
-    assert resolve_connect_auth_token(" bEaReR token-from-cli ") == "token-from-cli"
-
-
-def test_runtime_normalizes_spaced_bearer_prefix() -> None:
-    from fast_agent.mcp.connect_targets import resolve_connect_auth_token
-
-    assert resolve_connect_auth_token(" Bearer   token-from-cli ") == "token-from-cli"
-
-
-def test_runtime_normalizes_bearer_prefix_before_env_resolution() -> None:
-    original_token = os.environ.get("DEMO_TOKEN")
-    os.environ["DEMO_TOKEN"] = "token-from-env"
-    try:
-        parsed = mcp_runtime._resolve_request_auth(
-            parse_connect_command_text("https://example.com/api --auth 'Bearer $DEMO_TOKEN'")
-        )
-    finally:
-        if original_token is None:
-            os.environ.pop("DEMO_TOKEN", None)
+@pytest.mark.parametrize(
+    ("env_setup", "command", "expected"),
+    [
+        pytest.param(
+            {"DEMO_TOKEN": "token-from-env"},
+            "https://example.com/api --auth ${DEMO_TOKEN}",
+            "token-from-env",
+            id="braced-env",
+        ),
+        pytest.param(
+            {"DEMO_TOKEN": "token-from-env"},
+            "https://example.com/api --auth $DEMO_TOKEN",
+            "token-from-env",
+            id="simple-env",
+        ),
+        pytest.param(
+            {"MISSING_TOKEN": None},
+            "https://example.com/api --auth ${MISSING_TOKEN:default-token}",
+            "default-token",
+            id="default-env",
+        ),
+        pytest.param(
+            {},
+            "https://example.com/api --auth 'Bearer token-from-cli'",
+            "token-from-cli",
+            id="bearer-cli",
+        ),
+        pytest.param(
+            {"DEMO_TOKEN": "token-from-env"},
+            "https://example.com/api --auth 'Bearer $DEMO_TOKEN'",
+            "token-from-env",
+            id="bearer-before-env",
+        ),
+    ],
+)
+def test_runtime_resolves_auth_token(
+    monkeypatch: pytest.MonkeyPatch, env_setup: dict[str, str | None], command: str, expected: str
+) -> None:
+    for key, val in env_setup.items():
+        if val is None:
+            monkeypatch.delenv(key, raising=False)
         else:
-            os.environ["DEMO_TOKEN"] = original_token
+            monkeypatch.setenv(key, val)
+    assert (
+        mcp_runtime._resolve_request_auth(parse_connect_command_text(command)).options.auth_token
+        == expected
+    )
 
-    assert parsed.options.auth_token == "token-from-env"
+
+@pytest.mark.parametrize(
+    ("raw_token", "expected"),
+    [
+        (" bEaReR token-from-cli ", "token-from-cli"),
+        (" Bearer   token-from-cli ", "token-from-cli"),
+    ],
+)
+def test_resolve_connect_auth_token_normalizes_bearer_prefix(raw_token: str, expected: str) -> None:
+    from fast_agent.mcp.connect_targets import resolve_connect_auth_token
+
+    assert resolve_connect_auth_token(raw_token) == expected
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ({"url": " https://example.test/mcp "}, "https://example.test/mcp"),
+        ({"url": "   ", "command": "   "}, None),
+        (
+            {"url": "   ", "command": " python ", "args": ["server.py", "--root", "My Dir"]},
+            "python server.py --root 'My Dir'",
+        ),
+    ],
+)
+def test_describe_server_config_source(config: dict[str, object], expected: str | None) -> None:
+    assert mcp_runtime._describe_server_config_source(config) == expected
 
 
 def test_runtime_rejects_missing_auth_env_reference(monkeypatch) -> None:
@@ -341,49 +288,49 @@ def test_runtime_rejects_missing_auth_env_reference(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_handle_mcp_attach_reports_transport_and_reconnect_recovery() -> None:
-    manager = _AlreadyAttachedManager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    manager = _Manager(already_attached=True)
+    ctx = _ctx()
 
     outcome = await mcp_runtime.handle_mcp_attach(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         server_name="docs server",
     )
 
-    message_text = "\n".join(str(message.text) for message in outcome.messages)
+    message_text = _outcome_text(outcome)
     assert "already attached via stdio" in message_text
     assert "/mcp reconnect 'docs server'" in message_text
 
 
 @pytest.mark.asyncio
 async def test_handle_mcp_attach_points_to_one_shot_skills_registry_browse() -> None:
-    manager = _SkillsManager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    manager = _Manager(skills_total=25)
+    ctx = _ctx()
 
     outcome = await mcp_runtime.handle_mcp_attach(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         server_name="docs server",
     )
 
-    message_text = "\n".join(str(message.text) for message in outcome.messages)
+    message_text = _outcome_text(outcome)
     assert "/skills available --registry 'mcp://docs server'" in message_text
 
 
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_and_disconnect() -> None:
     manager = _Manager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    ctx = _ctx()
 
     connect_outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("--name demo npx demo-server"),
     )
-    connect_text = "\n".join(str(message.text) for message in connect_outcome.messages)
+    connect_text = _outcome_text(connect_outcome)
     assert "Connected MCP server" in connect_text
     assert connect_outcome.messages[0].metadata["mcp_connect_status"] == "connected"
     assert (
@@ -396,11 +343,11 @@ async def test_handle_mcp_connect_and_disconnect() -> None:
 
     disconnect_outcome = await mcp_runtime.handle_mcp_disconnect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         server_name="demo",
     )
-    disconnect_text = "\n".join(str(message.text) for message in disconnect_outcome.messages)
+    disconnect_text = _outcome_text(disconnect_outcome)
     assert "Disconnected MCP server" in disconnect_text
     assert "Removed 1 tool and 1 prompt." in disconnect_text
     assert "demo.echo" not in disconnect_text
@@ -409,18 +356,18 @@ async def test_handle_mcp_connect_and_disconnect() -> None:
 
 @pytest.mark.asyncio
 async def test_handle_mcp_reconnect_attached_server() -> None:
-    manager = _AlreadyAttachedManager()
+    manager = _Manager(already_attached=True)
     manager.attached.append("demo")
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    ctx = _ctx()
 
     outcome = await mcp_runtime.handle_mcp_reconnect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         server_name="demo",
     )
 
-    message_text = "\n".join(str(message.text) for message in outcome.messages)
+    message_text = _outcome_text(outcome)
     assert "Reconnected MCP server 'demo' via stdio." in message_text
     assert outcome.messages[0].metadata["mcp_connect_status"] == "reconnected"
     assert "Refreshed 2 tools and 4 prompts (0 new)." in message_text
@@ -432,16 +379,16 @@ async def test_handle_mcp_reconnect_attached_server() -> None:
 @pytest.mark.asyncio
 async def test_handle_mcp_reconnect_requires_attached_server() -> None:
     manager = _Manager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    ctx = _ctx()
 
     outcome = await mcp_runtime.handle_mcp_reconnect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         server_name="missing",
     )
 
-    message_text = "\n".join(str(message.text) for message in outcome.messages)
+    message_text = _outcome_text(outcome)
     assert "is not currently attached" in message_text
     assert "/mcp connect --name <name> <target>" in message_text
 
@@ -449,16 +396,16 @@ async def test_handle_mcp_reconnect_requires_attached_server() -> None:
 @pytest.mark.asyncio
 async def test_handle_mcp_reconnect_guides_configured_detached_server_to_attach() -> None:
     manager = _Manager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    ctx = _ctx()
 
     outcome = await mcp_runtime.handle_mcp_reconnect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         server_name="docs",
     )
 
-    message_text = "\n".join(str(message.text) for message in outcome.messages)
+    message_text = _outcome_text(outcome)
     assert message_text == (
         "MCP server 'docs' is configured but not attached. Use `/mcp attach docs`."
     )
@@ -469,11 +416,11 @@ async def test_handle_mcp_list_reports_attached_and_detached() -> None:
     manager = _Manager()
 
     outcome = await mcp_runtime.handle_mcp_list(
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
     )
 
-    message_text = "\n".join(str(message.text) for message in outcome.messages)
+    message_text = _outcome_text(outcome)
     assert "Attached MCP servers" in message_text
     assert "Configured but detached" in message_text
 
@@ -481,11 +428,11 @@ async def test_handle_mcp_list_reports_attached_and_detached() -> None:
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_scoped_package_uses_npx_command() -> None:
     manager = _Manager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    ctx = _ctx()
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("@modelcontextprotocol/server-everything"),
     )
@@ -517,7 +464,7 @@ async def test_connect_alias_attaches_matching_central_config() -> None:
 
     attach_outcome = await mcp_runtime.handle_mcp_attach(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         server_name="docs",
     )
@@ -531,7 +478,7 @@ async def test_connect_alias_attaches_matching_central_config() -> None:
 
     connect_outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("docs"),
         resolve_configured_name=True,
@@ -548,7 +495,11 @@ async def test_connect_alias_attaches_matching_central_config() -> None:
 
 @pytest.mark.asyncio
 async def test_connect_alias_configured_oauth_failure_uses_server_login_guidance() -> None:
-    manager = _OAuthFailureManager()
+    manager = _Manager(
+        attach_error=OAuthFlowError(
+            "OAuth local callback server unavailable and paste fallback is disabled for this connection mode."
+        )
+    )
     ctx = CommandContext(
         agent_provider=_Provider(),
         current_agent_name="main",
@@ -567,13 +518,13 @@ async def test_connect_alias_configured_oauth_failure_uses_server_login_guidance
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("docs"),
         resolve_configured_name=True,
     )
 
-    message_text = "\n".join(str(message.text) for message in outcome.messages)
+    message_text = _outcome_text(outcome)
     assert "fast-agent auth mcp login docs" in message_text
     assert "auth mcp login --endpoint" not in message_text
 
@@ -599,7 +550,7 @@ async def test_mcp_connect_keeps_matching_central_name_ad_hoc() -> None:
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("docs"),
     )
@@ -631,7 +582,7 @@ async def test_connect_alias_explicit_name_keeps_target_ad_hoc() -> None:
 
     await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("--name docs-local docs"),
         resolve_configured_name=True,
@@ -664,7 +615,7 @@ async def test_connect_alias_attaches_configured_name_that_looks_like_target_syn
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=request,
         resolve_configured_name=True,
@@ -680,11 +631,11 @@ async def test_connect_alias_attaches_configured_name_that_looks_like_target_syn
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_scoped_package_with_args_infers_server_name() -> None:
     manager = _Manager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    ctx = _ctx()
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("@modelcontextprotocol/server-filesystem ."),
     )
@@ -699,11 +650,11 @@ async def test_handle_mcp_connect_scoped_package_with_args_infers_server_name() 
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_preserves_quoted_target_arguments() -> None:
     manager = _Manager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    ctx = _ctx()
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request('--name demo demo-server --root "My Folder"'),
     )
@@ -716,12 +667,12 @@ async def test_handle_mcp_connect_preserves_quoted_target_arguments() -> None:
 
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_reports_already_attached() -> None:
-    manager = _AlreadyAttachedManager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    manager = _Manager(already_attached=True)
+    ctx = _ctx()
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("@modelcontextprotocol/server-filesystem ."),
     )
@@ -733,12 +684,12 @@ async def test_handle_mcp_connect_reports_already_attached() -> None:
 
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_with_reconnect_reports_reconnected() -> None:
-    manager = _AlreadyAttachedManager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    manager = _Manager(already_attached=True)
+    ctx = _ctx()
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("--reconnect @modelcontextprotocol/server-filesystem ."),
     )
@@ -753,11 +704,11 @@ async def test_handle_mcp_connect_with_reconnect_reports_reconnected() -> None:
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_url_uses_cli_url_parsing_for_auth_headers() -> None:
     manager = _Manager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    ctx = _ctx()
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("https://example.com/api --auth token123"),
     )
@@ -772,11 +723,11 @@ async def test_handle_mcp_connect_url_uses_cli_url_parsing_for_auth_headers() ->
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_url_auto_appends_mcp_suffix() -> None:
     manager = _Manager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    ctx = _ctx()
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("https://example.com/api"),
     )
@@ -791,12 +742,12 @@ async def test_handle_mcp_connect_url_auto_appends_mcp_suffix() -> None:
 
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_url_with_query_preserves_explicit_endpoint() -> None:
-    manager = _Always404Manager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    manager = _Manager(always_404=True)
+    ctx = _ctx()
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("https://example.com/api?version=1"),
     )
@@ -808,12 +759,12 @@ async def test_handle_mcp_connect_url_with_query_preserves_explicit_endpoint() -
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_hf_url_adds_hf_auth_from_env(monkeypatch) -> None:
     manager = _Manager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    ctx = _ctx()
 
     monkeypatch.setenv("HF_TOKEN", "hf_test_token")
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("https://demo.hf.space"),
     )
@@ -827,8 +778,8 @@ async def test_handle_mcp_connect_hf_url_adds_hf_auth_from_env(monkeypatch) -> N
 
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_emits_oauth_progress_and_final_link() -> None:
-    manager = _OAuthEventManager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    manager = _Manager(emit_oauth_events=True)
+    ctx = _ctx()
     progress: list[str] = []
 
     async def _capture_progress(message: str) -> None:
@@ -836,7 +787,7 @@ async def test_handle_mcp_connect_emits_oauth_progress_and_final_link() -> None:
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("--name demo npx demo-server"),
         on_progress=_capture_progress,
@@ -852,11 +803,11 @@ async def test_handle_mcp_connect_emits_oauth_progress_and_final_link() -> None:
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_enables_oauth_paste_fallback_without_progress_hooks() -> None:
     manager = _Manager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    ctx = _ctx()
 
     await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("--name demo npx demo-server"),
     )
@@ -867,8 +818,12 @@ async def test_handle_mcp_connect_enables_oauth_paste_fallback_without_progress_
 
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_oauth_failure_adds_noninteractive_recovery_guidance() -> None:
-    manager = _OAuthFailureManager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    manager = _Manager(
+        attach_error=OAuthFlowError(
+            "OAuth local callback server unavailable and paste fallback is disabled for this connection mode."
+        )
+    )
+    ctx = _ctx()
 
     progress_updates: list[str] = []
 
@@ -877,7 +832,7 @@ async def test_handle_mcp_connect_oauth_failure_adds_noninteractive_recovery_gui
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("https://example.com"),
         on_progress=_capture_progress,
@@ -911,12 +866,16 @@ async def test_emit_connect_progress_ignores_callback_failures() -> None:
 
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_oauth_registration_404_adds_guidance() -> None:
-    manager = _OAuthRegistration404Manager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    manager = _Manager(
+        attach_error=OAuthRegistrationError(
+            "Registration failed: HTTP 404 for https://api.githubcopilot.com/mcp/"
+        )
+    )
+    ctx = _ctx()
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("https://api.githubcopilot.com/mcp/"),
     )
@@ -931,15 +890,19 @@ async def test_handle_mcp_connect_oauth_registration_404_adds_guidance() -> None
 
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_non_oauth_timeout_does_not_add_oauth_guidance() -> None:
-    manager = _StartupTimeoutManager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    manager = _Manager(
+        attach_error=RuntimeError(
+            "MCP Server: 'desktop-commander': Startup timed out after 10.0s (non-OAuth startup budget)\n\nTry increasing --timeout or verify server/network startup."
+        )
+    )
+    ctx = _ctx()
 
     async def _capture_progress(_message: str) -> None:
         return None
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("@wonderwhy-er/desktop-commander@latest"),
         on_progress=_capture_progress,
@@ -954,11 +917,11 @@ async def test_handle_mcp_connect_non_oauth_timeout_does_not_add_oauth_guidance(
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_defaults_url_oauth_timeout_to_30_seconds() -> None:
     manager = _Manager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    ctx = _ctx()
 
     await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("https://example.com"),
     )
@@ -970,11 +933,11 @@ async def test_handle_mcp_connect_defaults_url_oauth_timeout_to_30_seconds() -> 
 @pytest.mark.asyncio
 async def test_handle_mcp_connect_defaults_url_no_oauth_timeout_to_10_seconds() -> None:
     manager = _Manager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    ctx = _ctx()
 
     await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("https://example.com --no-oauth"),
     )
@@ -1007,11 +970,11 @@ async def test_handle_mcp_connect_emits_events_hint_when_supported() -> None:
             )
 
     manager = _EventsManager()
-    ctx = CommandContext(agent_provider=_Provider(), current_agent_name="main", io=_IO())
+    ctx = _ctx()
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
-        manager=cast("mcp_runtime.McpRuntimeManager", manager),
+        manager=_as_manager(manager),
         agent_name="main",
         request=_request("--name jobs https://example.com --no-oauth"),
     )

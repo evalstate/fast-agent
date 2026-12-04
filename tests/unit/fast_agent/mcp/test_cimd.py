@@ -4,7 +4,7 @@ import socket
 import threading
 import urllib.request
 from collections.abc import Awaitable, Callable, Mapping
-from typing import TypeAlias, cast
+from typing import Any, Literal, TypeAlias, cast
 
 import pytest
 from mcp.client.auth import AuthorizationCodeResult, OAuthFlowError
@@ -30,38 +30,52 @@ def _callback_handler(captured_kwargs: Mapping[str, object]) -> AsyncCallbackHan
     return cast("AsyncCallbackHandler", callback_handler)
 
 
+def _capture_provider_kwargs(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    """Replace OAuthClientProvider and return the kwargs it gets constructed with."""
+    captured_kwargs: dict[str, object] = {}
+
+    class MockOAuthClientProvider:
+        def __init__(self, **kwargs):
+            captured_kwargs.update(kwargs)
+
+    monkeypatch.setattr("fast_agent.mcp.oauth_client.OAuthClientProvider", MockOAuthClientProvider)
+    return captured_kwargs
+
+
+def _http_config(**kwargs) -> MCPServerSettings:
+    return MCPServerSettings(name="test", transport="http", url="https://example.com/mcp", **kwargs)
+
+
+def _redirect_uris(captured_kwargs: Mapping[str, object]) -> list[str]:
+    client_metadata = captured_kwargs.get("client_metadata")
+    assert client_metadata is not None
+    return [str(uri) for uri in cast("Any", client_metadata).redirect_uris]
+
+
 class TestCIMDConfigValidation:
     """Test CIMD URL validation in MCPServerAuthSettings."""
 
-    def test_valid_cimd_url(self):
-        """A valid HTTPS URL with non-root path should be accepted."""
-        auth = MCPServerAuthSettings(client_metadata_url="https://example.com/client.json")
-        assert auth.client_metadata_url == "https://example.com/client.json"
+    @pytest.mark.parametrize(
+        "url",
+        ["https://example.com/client.json", "https://example.com/oauth/client-metadata.json"],
+    )
+    def test_valid_cimd_url(self, url: str):
+        """HTTPS URLs with a non-root path are accepted."""
+        assert MCPServerAuthSettings(client_metadata_url=url).client_metadata_url == url
 
-    def test_valid_cimd_url_with_path(self):
-        """A valid HTTPS URL with a deep path should be accepted."""
-        auth = MCPServerAuthSettings(
-            client_metadata_url="https://example.com/oauth/client-metadata.json"
-        )
-        assert auth.client_metadata_url == "https://example.com/oauth/client-metadata.json"
-
-    def test_cimd_url_rejects_http(self):
-        """HTTP URLs should be rejected (must be HTTPS)."""
+    @pytest.mark.parametrize(
+        ("url", "message"),
+        [
+            ("http://example.com/client.json", "client_metadata_url must use HTTPS scheme"),
+            ("https://example.com/", "client_metadata_url must have a non-root pathname"),
+            ("https://example.com", "client_metadata_url must have a non-root pathname"),
+        ],
+        ids=["rejects-http", "rejects-root-path", "rejects-no-path"],
+    )
+    def test_invalid_cimd_url(self, url: str, message: str):
         with pytest.raises(ValidationError) as exc_info:
-            MCPServerAuthSettings(client_metadata_url="http://example.com/client.json")
-        assert "client_metadata_url must use HTTPS scheme" in str(exc_info.value)
-
-    def test_cimd_url_rejects_root_path(self):
-        """URLs with root path (/) should be rejected."""
-        with pytest.raises(ValidationError) as exc_info:
-            MCPServerAuthSettings(client_metadata_url="https://example.com/")
-        assert "client_metadata_url must have a non-root pathname" in str(exc_info.value)
-
-    def test_cimd_url_rejects_no_path(self):
-        """URLs with no path should be rejected."""
-        with pytest.raises(ValidationError) as exc_info:
-            MCPServerAuthSettings(client_metadata_url="https://example.com")
-        assert "client_metadata_url must have a non-root pathname" in str(exc_info.value)
+            MCPServerAuthSettings(client_metadata_url=url)
+        assert message in str(exc_info.value)
 
     def test_cimd_url_none_by_default(self):
         """client_metadata_url should be None by default."""
@@ -72,51 +86,28 @@ class TestCIMDConfigValidation:
 class TestCIMDOAuthProvider:
     """Test that CIMD URL is passed to OAuthClientProvider."""
 
-    def test_build_oauth_provider_with_cimd_url(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("transport", "url"),
+        [("http", "https://example.com/mcp"), ("sse", "https://example.com/sse")],
+    )
+    def test_build_oauth_provider_with_cimd_url(
+        self, monkeypatch, transport: Literal["http", "sse"], url: str
+    ):
         """build_oauth_provider should pass client_metadata_url to OAuthClientProvider."""
-        captured_kwargs = {}
-
-        class MockOAuthClientProvider:
-            def __init__(self, **kwargs):
-                captured_kwargs.update(kwargs)
-
-        monkeypatch.setattr(
-            "fast_agent.mcp.oauth_client.OAuthClientProvider",
-            MockOAuthClientProvider,
-        )
-
+        captured_kwargs = _capture_provider_kwargs(monkeypatch)
         auth = MCPServerAuthSettings(client_metadata_url="https://example.com/client.json")
-        config = MCPServerSettings(
-            name="test",
-            transport="http",
-            url="https://example.com/mcp",
-            auth=auth,
-        )
 
-        build_oauth_provider(config)
+        build_oauth_provider(
+            MCPServerSettings(name="test", transport=transport, url=url, auth=auth)
+        )
 
         assert captured_kwargs.get("client_metadata_url") == "https://example.com/client.json"
 
     def test_build_oauth_provider_without_cimd_url(self, monkeypatch):
         """build_oauth_provider should use the default CIMD URL when not configured."""
-        captured_kwargs = {}
+        captured_kwargs = _capture_provider_kwargs(monkeypatch)
 
-        class MockOAuthClientProvider:
-            def __init__(self, **kwargs):
-                captured_kwargs.update(kwargs)
-
-        monkeypatch.setattr(
-            "fast_agent.mcp.oauth_client.OAuthClientProvider",
-            MockOAuthClientProvider,
-        )
-
-        config = MCPServerSettings(
-            name="test",
-            transport="http",
-            url="https://example.com/mcp",
-        )
-
-        build_oauth_provider(config)
+        build_oauth_provider(_http_config())
 
         assert (
             captured_kwargs.get("client_metadata_url")
@@ -126,135 +117,55 @@ class TestCIMDOAuthProvider:
     @pytest.mark.parametrize("env_value", ["", "   "])
     def test_build_oauth_provider_can_disable_default_cimd_with_env(self, monkeypatch, env_value):
         """Setting FAST_AGENT_OAUTH_CLIENT_METADATA_URL to empty should disable default CIMD."""
-        captured_kwargs = {}
-
-        class MockOAuthClientProvider:
-            def __init__(self, **kwargs):
-                captured_kwargs.update(kwargs)
-
-        monkeypatch.setattr(
-            "fast_agent.mcp.oauth_client.OAuthClientProvider",
-            MockOAuthClientProvider,
-        )
+        captured_kwargs = _capture_provider_kwargs(monkeypatch)
         monkeypatch.setenv("FAST_AGENT_OAUTH_CLIENT_METADATA_URL", env_value)
 
-        config = MCPServerSettings(
-            name="test",
-            transport="http",
-            url="https://example.com/mcp",
-        )
-
-        build_oauth_provider(config)
+        build_oauth_provider(_http_config())
 
         assert captured_kwargs.get("client_metadata_url") is None
 
-    def test_build_oauth_provider_cimd_with_sse_transport(self, monkeypatch):
-        """build_oauth_provider should work with SSE transport and CIMD."""
-        captured_kwargs = {}
-
-        class MockOAuthClientProvider:
-            def __init__(self, **kwargs):
-                captured_kwargs.update(kwargs)
-
-        monkeypatch.setattr(
-            "fast_agent.mcp.oauth_client.OAuthClientProvider",
-            MockOAuthClientProvider,
-        )
-
-        auth = MCPServerAuthSettings(client_metadata_url="https://example.com/client.json")
-        config = MCPServerSettings(
-            name="test",
-            transport="sse",
-            url="https://example.com/sse",
-            auth=auth,
-        )
-
-        build_oauth_provider(config)
-
-        assert captured_kwargs.get("client_metadata_url") == "https://example.com/client.json"
-
-    def test_build_oauth_provider_stdio_ignores_cimd(self):
-        """build_oauth_provider should return None for stdio transport (no OAuth)."""
-        auth = MCPServerAuthSettings(client_metadata_url="https://example.com/client.json")
-        config = MCPServerSettings(
-            name="test",
-            transport="stdio",
-            command="echo",
-            auth=auth,
-        )
-
-        result = build_oauth_provider(config)
-
-        assert result is None
-
-    def test_build_oauth_provider_oauth_disabled_ignores_cimd(self):
-        """build_oauth_provider should return None when OAuth is disabled."""
-        auth = MCPServerAuthSettings(
-            oauth=False, client_metadata_url="https://example.com/client.json"
-        )
-        config = MCPServerSettings(
-            name="test",
-            transport="http",
-            url="https://example.com/mcp",
-            auth=auth,
-        )
-
-        result = build_oauth_provider(config)
-
-        assert result is None
+    @pytest.mark.parametrize(
+        "config",
+        [
+            MCPServerSettings(
+                name="test",
+                transport="stdio",
+                command="echo",
+                auth=MCPServerAuthSettings(client_metadata_url="https://example.com/client.json"),
+            ),
+            MCPServerSettings(
+                name="test",
+                transport="http",
+                url="https://example.com/mcp",
+                auth=MCPServerAuthSettings(
+                    oauth=False, client_metadata_url="https://example.com/client.json"
+                ),
+            ),
+        ],
+        ids=["stdio-transport", "oauth-disabled"],
+    )
+    def test_build_oauth_provider_ignores_cimd_without_oauth(self, config: MCPServerSettings):
+        """build_oauth_provider returns None when the server does not use OAuth."""
+        assert build_oauth_provider(config) is None
 
     def test_build_oauth_provider_uses_loopback_ip(self, monkeypatch):
         """build_oauth_provider should use 127.0.0.1 (loopback IP) for RFC 8252 compliance."""
-        captured_kwargs = {}
+        captured_kwargs = _capture_provider_kwargs(monkeypatch)
 
-        class MockOAuthClientProvider:
-            def __init__(self, **kwargs):
-                captured_kwargs.update(kwargs)
-
-        monkeypatch.setattr(
-            "fast_agent.mcp.oauth_client.OAuthClientProvider",
-            MockOAuthClientProvider,
-        )
-
-        config = MCPServerSettings(
-            name="test",
-            transport="http",
-            url="https://example.com/mcp",
-        )
-
-        build_oauth_provider(config)
+        build_oauth_provider(_http_config())
 
         # Check that redirect_uris use 127.0.0.1 instead of localhost
-        client_metadata = captured_kwargs.get("client_metadata")
-        assert client_metadata is not None
-        redirect_uris = [str(uri) for uri in client_metadata.redirect_uris]
+        redirect_uris = _redirect_uris(captured_kwargs)
         assert all("127.0.0.1" in uri for uri in redirect_uris)
         assert not any("localhost" in uri for uri in redirect_uris)
 
     def test_build_oauth_provider_registers_fallback_ports(self, monkeypatch):
         """build_oauth_provider should register multiple ports for fallback support."""
-        captured_kwargs = {}
+        captured_kwargs = _capture_provider_kwargs(monkeypatch)
 
-        class MockOAuthClientProvider:
-            def __init__(self, **kwargs):
-                captured_kwargs.update(kwargs)
+        build_oauth_provider(_http_config())
 
-        monkeypatch.setattr(
-            "fast_agent.mcp.oauth_client.OAuthClientProvider",
-            MockOAuthClientProvider,
-        )
-
-        config = MCPServerSettings(
-            name="test",
-            transport="http",
-            url="https://example.com/mcp",
-        )
-
-        build_oauth_provider(config)
-
-        client_metadata = captured_kwargs.get("client_metadata")
-        assert client_metadata is not None
-        redirect_uris = [str(uri) for uri in client_metadata.redirect_uris]
+        redirect_uris = _redirect_uris(captured_kwargs)
         # Should have multiple redirect URIs for port fallback
         assert len(redirect_uris) >= 3
         # Should include default port 3030
@@ -262,32 +173,15 @@ class TestCIMDOAuthProvider:
 
     def test_build_oauth_provider_uses_selected_primary_redirect_port(self, monkeypatch):
         """Primary redirect URI should use the pre-selected callback port."""
-        captured_kwargs = {}
-
-        class MockOAuthClientProvider:
-            def __init__(self, **kwargs):
-                captured_kwargs.update(kwargs)
-
-        monkeypatch.setattr(
-            "fast_agent.mcp.oauth_client.OAuthClientProvider",
-            MockOAuthClientProvider,
-        )
+        captured_kwargs = _capture_provider_kwargs(monkeypatch)
         monkeypatch.setattr(
             "fast_agent.mcp.oauth_client._select_preferred_redirect_port",
             lambda _preferred: 31337,
         )
 
-        config = MCPServerSettings(
-            name="test",
-            transport="http",
-            url="https://example.com/mcp",
-        )
+        build_oauth_provider(_http_config())
 
-        build_oauth_provider(config)
-
-        client_metadata = captured_kwargs.get("client_metadata")
-        assert client_metadata is not None
-        redirect_uris = [str(uri) for uri in client_metadata.redirect_uris]
+        redirect_uris = _redirect_uris(captured_kwargs)
         assert redirect_uris[0].startswith("http://127.0.0.1:31337/")
 
 
@@ -295,24 +189,13 @@ class TestCallbackServerPortFallback:
     """Test RFC 8252 compliant port fallback in _CallbackServer."""
 
     def test_callback_server_uses_loopback_ip(self):
-        """_CallbackServer should bind to 127.0.0.1 for RFC 8252 compliance."""
+        """_CallbackServer binds an ephemeral port on 127.0.0.1 (RFC 8252)."""
         server = _CallbackServer(port=0, path="/callback")  # Use ephemeral port
         try:
             server.start()
             # The server is bound to 127.0.0.1
             assert server._server is not None
             assert server._server.server_address[0] == "127.0.0.1"
-            assert server._server.server_address[1] > 0
-        finally:
-            server.stop()
-
-    def test_callback_server_ephemeral_port(self):
-        """_CallbackServer should work with ephemeral port (0)."""
-        server = _CallbackServer(port=0, path="/callback")
-        try:
-            server.start()
-            # Should get a real port assigned
-            assert server._server is not None
             assert server._server.server_address[1] > 0
         finally:
             server.stop()
@@ -441,22 +324,9 @@ def test_read_callback_url_with_abort_event() -> None:
 
 @pytest.mark.asyncio
 async def test_callback_handler_does_not_fallback_to_paste_flow_on_cancel(monkeypatch) -> None:
-    captured_kwargs: dict[str, object] = {}
+    captured_kwargs = _capture_provider_kwargs(monkeypatch)
 
-    class MockOAuthClientProvider:
-        def __init__(self, **kwargs):
-            captured_kwargs.update(kwargs)
-
-    monkeypatch.setattr(
-        "fast_agent.mcp.oauth_client.OAuthClientProvider",
-        MockOAuthClientProvider,
-    )
-
-    config = MCPServerSettings(
-        name="test",
-        transport="http",
-        url="https://example.com/mcp",
-    )
+    config = _http_config()
     provider = build_oauth_provider(config)
     assert provider is not None
 
@@ -487,22 +357,9 @@ async def test_callback_handler_does_not_fallback_to_paste_flow_on_cancel(monkey
 
 @pytest.mark.asyncio
 async def test_callback_handler_disables_paste_fallback_when_configured(monkeypatch) -> None:
-    captured_kwargs: dict[str, object] = {}
+    captured_kwargs = _capture_provider_kwargs(monkeypatch)
 
-    class MockOAuthClientProvider:
-        def __init__(self, **kwargs):
-            captured_kwargs.update(kwargs)
-
-    monkeypatch.setattr(
-        "fast_agent.mcp.oauth_client.OAuthClientProvider",
-        MockOAuthClientProvider,
-    )
-
-    config = MCPServerSettings(
-        name="test",
-        transport="http",
-        url="https://example.com/mcp",
-    )
+    config = _http_config()
     provider = build_oauth_provider(config, allow_paste_fallback=False)
     assert provider is not None
 
