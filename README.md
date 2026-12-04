@@ -1,15 +1,7 @@
 <p align="center">
   <a href="https://fast-agent.ai">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/docs/assets/brand/fast-agent-lockup-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="docs/docs/assets/brand/fast-agent-lockup-light.svg" />
-      <img alt="fast-agent" src="docs/docs/assets/brand/fast-agent-lockup-dark.svg" width="420" />
-    </picture>
+    <img alt="fast-agent — The harness your model deserves." src="docs/docs/assets/readme/hero-banner.png" width="900" />
   </a>
-</p>
-
-<p align="center">
-  <strong>Fast, high-signal coding agent, MCP workstation, and multi-agent harness for the terminal.</strong>
 </p>
 
 <p align="center">
