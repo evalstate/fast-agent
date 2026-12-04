@@ -23,7 +23,9 @@ from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
 from fast_agent.mcp.client_connection import MCPClientConnection
 from fast_agent.mcp.oauth_client import is_interactive_oauth_allowed
 from fast_agent.mcp.tasks_extension import (
+    MISSING_REQUIRED_CLIENT_CAPABILITY,
     TASK_STATUS_NOTIFICATION_ADAPTER,
+    CancelledTaskResult,
     CancelTaskResult,
     CompletedTaskResult,
     GetTaskResult,
@@ -33,14 +35,17 @@ from fast_agent.mcp.tasks_extension import (
     WorkingTaskResult,
 )
 from fast_agent.mcp.tasks_manager import (
+    MAX_INBOX_ITEMS,
     MAX_POLL_INTERVAL_MS,
     MAX_TERMINAL_ENTRIES,
     McpTaskDetached,
     McpTaskExecutionError,
     McpTaskManager,
     McpTaskPollError,
+    McpTaskResultValidationError,
     TasksClientExtension,
     _clamp_poll_interval_seconds,
+    _is_ttl_expired,
     build_detached_tool_result,
     use_interactive_task_detach,
     use_mcp_task_call_mode,
@@ -377,7 +382,7 @@ async def test_output_schema_validation_enforced_on_foreground_get_and_push() ->
         ) -> CallToolResult:
             del server_name, tool_name, interactive
             if not result.is_error and result.structured_content != {"ok": True}:
-                raise RuntimeError("Invalid structured content: expected ok=True")
+                raise McpTaskResultValidationError("Invalid structured content: expected ok=True")
             return result
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -1511,56 +1516,67 @@ async def test_prune_consumed_terminal_entries_caps_retained_history_and_keeps_h
 
 
 @pytest.mark.asyncio
-async def test_undetached_non_persistent_poll_failure_removes_entry_before_start_configured() -> (
-    None
-):
+async def test_interrupted_or_failed_foreground_observation_keeps_live_handle() -> None:
     from typing import cast
 
-    class _FailingPollSession:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    polled = asyncio.Event()
+
+    class _Session:
+        def __init__(self, *, fail: bool) -> None:
+            self._fail = fail
+
         async def send_request(self, request: Any, adapter: Any) -> Any:
             del request, adapter
-            raise MCPError(-32001, "transient transport failure for tsk_ephemeral_fail")
+            if self._fail:
+                raise MCPError(-32001, "transient transport failure for tsk_keep_fail")
+            polled.set()
+            return WorkingTaskResult(
+                taskId="tsk_keep_cancel",
+                status="working",
+                createdAt=now_iso,
+                lastUpdatedAt=now_iso,
+                ttlMs=600_000,
+                pollIntervalMs=60_000,
+            )
 
     class _FakeClaimCtx:
-        def __init__(self) -> None:
-            self.session = _FailingPollSession()
-            self.tool_name = "ephemeral_job"
+        def __init__(self, *, fail: bool) -> None:
+            self.session = _Session(fail=fail)
+            self.tool_name = "long_job"
 
-    class _NonPersistentAgg:
+    class _FakeAgg:
         def __init__(self, mgr: McpTaskManager) -> None:
             self.tasks = mgr
 
-        def holds_persistent_connection(self, server_name: str) -> bool:
-            del server_name
-            return False
-
-    req = _FakeTaskRequests()
-    manager = McpTaskManager(req, jitter=lambda: 0.0)
-    agg = _NonPersistentAgg(manager)
+    manager = McpTaskManager(_FakeTaskRequests(), jitter=lambda: 0.0)
     ext = TasksClientExtension(
         MCPClientCallbackRuntime(
-            server_name="srv",
-            server_config=None,
-            aggregator=cast("Any", agg),
+            server_name="srv", server_config=None, aggregator=cast("Any", _FakeAgg(manager))
         )
     )
     try:
-        with use_interactive_task_detach(agg):
-            with pytest.raises(McpTaskPollError):
-                await ext._resolve_task(
-                    _created("tsk_ephemeral_fail"),
-                    cast("Any", _FakeClaimCtx()),
-                )
+        # 1) Ctrl-C / coroutine cancellation of a wait-to-terminal call is not tasks/cancel.
+        call = asyncio.create_task(
+            ext._resolve_task(_created("tsk_keep_cancel"), cast("Any", _FakeClaimCtx(fail=False)))
+        )
+        await polled.wait()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        kept = manager.require_entry("task-1")
+        assert kept.status == "working" and not kept.is_terminal
+        assert manager.persistable_entries() == [kept]
 
-        # Un-detached foreground failure must remove the working entry so nothing persists or watches it.
-        assert manager.entries() == []
-        assert manager.persistable_entries() == []
-
-        await manager.start_configured()
-        await asyncio.sleep(0.02)
-        assert all(entry.watcher_task is None for entry in manager.entries())
-        assert req.get_calls == []
-        assert manager.persistable_entries() == []
+        # 2) A non-detachable poll failure still raises, but the accepted task stays tracked.
+        with pytest.raises(McpTaskPollError):
+            await ext._resolve_task(
+                _created("tsk_keep_fail"), cast("Any", _FakeClaimCtx(fail=True))
+            )
+        failed_poll = manager.require_entry("task-2")
+        assert failed_poll.is_terminal is False
+        assert failed_poll.last_poll_error == "transient transport failure for task-2"
+        assert {entry.handle for entry in manager.entries()} == {"task-1", "task-2"}
     finally:
         await manager.aclose()
 
@@ -1626,5 +1642,480 @@ async def test_harness_status_strings_redact_long_task_ids_but_never_short_ones(
         detached = build_detached_tool_result(short_entry, display_server_name="srv")
         assert isinstance(detached.content[0], TextContent)
         assert json.loads(detached.content[0].text)["status_message"] == "Step 1 of 10"
+    finally:
+        await manager.aclose()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _completed(remote_id: str, text: str = "done", **result: Any) -> CompletedTaskResult:
+    return CompletedTaskResult(
+        taskId=remote_id,
+        status="completed",
+        createdAt=_now(),
+        lastUpdatedAt=_now(),
+        ttlMs=600_000,
+        result={
+            **CallToolResult(content=[TextContent(type="text", text=text)]).model_dump(
+                by_alias=True, exclude_none=True
+            ),
+            **result,
+        },
+    )
+
+
+def _input_required(remote_id: str, message: str, *, ttl_ms: int | None = 600_000) -> Any:
+    return InputRequiredTaskResult(
+        taskId=remote_id,
+        status="input_required",
+        createdAt=_now(),
+        lastUpdatedAt=_now(),
+        ttlMs=ttl_ms,
+        pollIntervalMs=100,
+        inputRequests={
+            "approval": ElicitRequest(
+                params=ElicitRequestFormParams(
+                    message=message,
+                    requested_schema={"type": "object", "properties": {}},
+                )
+            )
+        },
+    )
+
+
+def _status_notification(remote_id: str, status: str, **fields: Any) -> Any:
+    return TASK_STATUS_NOTIFICATION_ADAPTER.validate_python(
+        {
+            "taskId": remote_id,
+            "status": status,
+            "createdAt": _now(),
+            "lastUpdatedAt": _now(),
+            "ttlMs": 600_000,
+            **fields,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_foreground_wait_is_the_single_poll_owner_while_watcher_is_paused() -> None:
+    in_flight = 0
+    max_in_flight = 0
+
+    class _SlowChangingWork(_FakeTaskRequests):
+        async def get_task(
+            self, server_name: str, task_id: str, *, interactive: bool = True
+        ) -> GetTaskResult:
+            nonlocal in_flight, max_in_flight
+            self.get_calls.append((server_name, task_id, interactive))
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.02)
+            finally:
+                in_flight -= 1
+            # A changing status message wakes waiters on every poll: the worst case for ping-pong.
+            return WorkingTaskResult(
+                taskId=task_id,
+                status="working",
+                statusMessage=f"step {len(self.get_calls)}",
+                createdAt=_now(),
+                lastUpdatedAt=_now(),
+                ttlMs=600_000,
+                pollIntervalMs=10_000,
+            )
+
+    req = _SlowChangingWork()
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="srv", tool_name="long_job", created=_created("tsk_single_owner")
+        )
+        manager.start_background_watcher(entry.handle)
+        while not req.get_calls:
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.05)
+        req.get_calls.clear()
+
+        waiter = asyncio.create_task(manager.wait_for_task(entry.handle, wait_sec=0.4))
+        await asyncio.sleep(0.1)
+        assert entry.watcher_task is None
+        await waiter
+
+        assert max_in_flight == 1
+        # One foreground poll, plus at most the restarted watcher's first poll.
+        assert len(req.get_calls) <= 2
+        assert entry.watcher_task is not None
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_watcher_keeps_polling_input_required_and_observes_out_of_band_cancel() -> None:
+    req = _FakeTaskRequests()
+    req.responses.extend(
+        [
+            _input_required("tsk_oob_cancel", "Approve?", ttl_ms=None),
+            CancelledTaskResult(
+                taskId="tsk_oob_cancel",
+                status="cancelled",
+                statusMessage="Cancelled by operator",
+                createdAt=_now(),
+                lastUpdatedAt=_now(),
+                ttlMs=None,
+            ),
+        ]
+    )
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="ops", tool_name="deploy", created=_created("tsk_oob_cancel")
+        )
+        manager.start_background_watcher(entry.handle)
+        await asyncio.wait_for(manager.wait_for_wake_ready(), timeout=2.0)
+        assert "requires foreground client input" in manager.take_wake_messages()[0].all_text()
+
+        # No push and no user interaction: ordinary polling observes the server's cancellation.
+        await asyncio.wait_for(manager.wait_for_wake_ready(), timeout=2.0)
+        assert 'status="cancelled"' in manager.take_wake_messages()[0].all_text()
+        assert entry.status == "cancelled"
+        assert req.fulfill_calls == []
+        assert len(req.get_calls) == 2
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wait_to_terminal_task_shows_url_elicitation_before_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import cast
+
+    from mcp_types import ElicitRequestURLParams
+
+    from fast_agent.config import Settings
+    from fast_agent.context import Context
+    from fast_agent.ui.console_display import ConsoleDisplay
+
+    shown: list[str] = []
+
+    def _show(self: ConsoleDisplay, message: str, url: str, **kwargs: Any) -> None:
+        del self, message, kwargs
+        shown.append(url)
+
+    monkeypatch.setattr(ConsoleDisplay, "show_url_elicitation", _show)
+    callbacks = MCPClientCallbackRuntime(
+        server_name="srv", server_config=None, context=Context(config=Settings())
+    )
+    elicit = callbacks.elicitation_callback
+    assert elicit is not None
+    url = "https://approve.example.test/deploy/42"
+    secret_id = "tsk_url_approval"
+
+    class _ApprovalSession:
+        async def send_request(self, request: Any, adapter: Any) -> Any:
+            del adapter
+            if request.method == "tasks/update":
+                return UpdateTaskResult()
+            # Like a real server, only finish once the human has seen and visited the URL.
+            if shown:
+                return _completed(secret_id, "deployed")
+            return InputRequiredTaskResult(
+                taskId=secret_id,
+                status="input_required",
+                createdAt=_now(),
+                lastUpdatedAt=_now(),
+                ttlMs=600_000,
+                pollIntervalMs=100,
+                inputRequests={
+                    "browser": ElicitRequest(
+                        params=ElicitRequestURLParams(
+                            message="Approve in browser", url=url, elicitation_id="e-1"
+                        )
+                    )
+                },
+            )
+
+        async def dispatch_input_request(self, ctx: Any, req: Any) -> Any:
+            return await elicit(ctx, req.params)
+
+        async def validate_tool_result(self, tool_name: str, result: CallToolResult) -> None:
+            del tool_name, result
+
+    class _FakeClaimCtx:
+        session = _ApprovalSession()
+        tool_name = "deploy"
+
+    ext = TasksClientExtension(callbacks)
+    with callbacks.url_elicitation_scope() as scope, use_mcp_task_call_mode("wait_until_terminal"):
+        resolved = await asyncio.wait_for(
+            ext._resolve_task(_created(secret_id), cast("Any", _FakeClaimCtx())), timeout=5.0
+        )
+        # Shown during the wait, so never deferred (or duplicated) onto the tool result.
+        assert callbacks.consume_url_elicitations(scope) == []
+    assert shown == [url]
+    assert isinstance(resolved.content[0], TextContent)
+    assert resolved.content[0].text == "deployed"
+
+
+@pytest.mark.asyncio
+async def test_reused_remote_task_ids_get_fresh_handles_after_terminal_and_detach() -> None:
+    manager = McpTaskManager(_FakeTaskRequests(), jitter=lambda: 0.0)
+    try:
+        first = manager.register_created(server_name="srv", tool_name="job", created=_created("1"))
+        await manager._apply_task_state(first, _completed("1"))
+        assert first.is_terminal
+
+        # A restarted dev server reusing sequential ids must never collide with the old entry.
+        second = manager.register_created(server_name="srv", tool_name="job", created=_created("1"))
+        assert second is not first and second.status == "working"
+
+        await manager.stop_for_server("srv")
+        assert second.expired
+        third = manager.register_created(server_name="srv", tool_name="job", created=_created("1"))
+        assert third.handle not in {first.handle, second.handle}
+
+        # Pruning older entries for the same remote id must not unroute the live one.
+        manager.clear_terminal()
+        manager.handle_status_notification("srv", _status_notification("1", "cancelled"))
+        assert third.status == "cancelled"
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_transient_validation_error_stays_retryable_but_schema_errors_fail() -> None:
+    class _FlakyValidation(_FakeTaskRequests):
+        fail_with: Exception | None = ConnectionError("validator connection dropped")
+
+        async def validate_and_sanitize_task_tool_result(
+            self,
+            server_name: str,
+            tool_name: str,
+            result: CallToolResult,
+            *,
+            interactive: bool = False,
+        ) -> CallToolResult:
+            if self.fail_with is not None:
+                exc, self.fail_with = self.fail_with, None
+                raise exc
+            return result
+
+    req = _FlakyValidation()
+    req.responses.extend([_completed("tsk_flaky", "ok"), _completed("tsk_flaky", "ok")])
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="srv", tool_name="job", created=_created("tsk_flaky")
+        )
+        with pytest.raises(ConnectionError):
+            await manager.refresh_task(entry.handle)
+        assert entry.is_terminal is False and entry.error is None
+
+        await manager.refresh_task(entry.handle)
+        assert entry.status == "completed" and entry.result is not None
+
+        # A nested result that is not a final ``complete`` result is a genuine envelope failure.
+        bad = manager.register_created(
+            server_name="srv", tool_name="job", created=_created("tsk_nested_type")
+        )
+        await manager._apply_task_state(
+            bad, _completed("tsk_nested_type", resultType="input_required")
+        )
+        assert bad.status == "failed"
+        assert bad.error is not None and bad.error.code == INVALID_PARAMS
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_rejected_update_refreshes_instead_of_expiring_live_task() -> None:
+    class _RejectingUpdate(_FakeTaskRequests):
+        async def update_task(
+            self, server_name: str, task_id: str, input_responses: InputResponses
+        ) -> UpdateTaskResult:
+            self.update_calls.append((server_name, task_id, input_responses))
+            raise MCPError(INVALID_PARAMS, "invalid input: approval must be true")
+
+    async def _no_sleep(_sec: float) -> None:
+        await asyncio.sleep(60)
+
+    req = _RejectingUpdate()
+    req.responses.extend(
+        [_input_required("tsk_reject", "Approve?"), _input_required("tsk_reject", "Approve?")]
+    )
+    manager = McpTaskManager(req, sleep=_no_sleep, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="srv", tool_name="job", created=_created("tsk_reject")
+        )
+        with pytest.raises(RuntimeError, match="invalid input"):
+            await manager.fulfill_input(entry.handle)
+        assert len(req.get_calls) == 2  # refreshed after the rejected tasks/update
+        assert entry.expired is False and entry.status == "input_required"
+        assert manager.get_entry(entry.handle) is entry
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_missing_client_capability_stops_background_polling_with_actionable_notice() -> None:
+    req = _FakeTaskRequests()
+    req.responses.append(MCPError(MISSING_REQUIRED_CLIENT_CAPABILITY, "sampling is required"))
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="srv", tool_name="job", created=_created("tsk_needs_sampling")
+        )
+        manager.start_background_watcher(entry.handle)
+        await asyncio.wait_for(manager.wait_for_wake_ready(), timeout=2.0)
+        await asyncio.sleep(0.05)
+
+        assert len(req.get_calls) == 1
+        assert entry.watcher_task is None and entry.is_terminal is False
+        text = manager.take_wake_messages()[0].all_text()
+        assert "client capability that is not enabled" in text
+        assert "sampling is required" in text
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ttl_null_is_unlimited_and_non_positive_ttl_expires_foreground_wait() -> None:
+    assert _is_ttl_expired(_now(), None) is False
+    assert _is_ttl_expired(_now(), 0) is True
+
+    req = _FakeTaskRequests()
+    req.responses.append(
+        WorkingTaskResult(
+            taskId="tsk_zero_ttl",
+            status="working",
+            createdAt=_now(),
+            lastUpdatedAt=_now(),
+            ttlMs=0,
+            pollIntervalMs=100,
+        )
+    )
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="srv", tool_name="job", created=_created("tsk_zero_ttl")
+        )
+        # The server's latest TTL (0) has elapsed while it still reports working: give up.
+        await asyncio.wait_for(manager.wait_for_task(entry.handle, wait_sec=5.0), timeout=1.0)
+        assert entry.expired is True
+        assert len(req.get_calls) == 1
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_reusing_an_answered_input_key_for_a_different_request_is_rejected() -> None:
+    req = _FakeTaskRequests()
+    req.responses.extend(
+        [
+            _input_required("tsk_key_reuse", "Approve deploy?"),
+            _input_required("tsk_key_reuse", "Approve deploy?"),  # eventual-consistency repeat
+            _input_required("tsk_key_reuse", "Delete production?"),  # same key, new request
+        ]
+    )
+    manager = McpTaskManager(req, sleep=lambda _sec: asyncio.sleep(60), jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="srv", tool_name="job", created=_created("tsk_key_reuse")
+        )
+        await manager.fulfill_input(entry.handle)
+        assert entry.answered_input_keys == {"approval"}
+        assert entry.unanswered_input_requests() == {}
+
+        with pytest.raises(McpTaskPollError, match="reused answered input request key"):
+            await manager.refresh_task(entry.handle)
+        assert len(req.fulfill_calls) == 1
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_late_non_terminal_push_cannot_clobber_pending_completed_push() -> None:
+    req = _FakeTaskRequests()
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="srv", tool_name="job", created=_created("tsk_push_order")
+        )
+        completed = CallToolResult(content=[TextContent(type="text", text="pushed")])
+        manager.handle_status_notification(
+            "srv",
+            _status_notification(
+                "tsk_push_order",
+                "completed",
+                result=completed.model_dump(by_alias=True, exclude_none=True),
+            ),
+        )
+        manager.handle_status_notification(
+            "srv", _status_notification("tsk_push_order", "working", statusMessage="late")
+        )
+        assert entry.status_message != "late"
+
+        await manager.refresh_task(entry.handle)
+        assert entry.status == "completed"
+        assert req.get_calls == []
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_inbox_eviction_marks_evicted_terminal_entry_consumed() -> None:
+    manager = McpTaskManager(_FakeTaskRequests(), jitter=lambda: 0.0)
+    try:
+        entries = []
+        for idx in range(MAX_INBOX_ITEMS + 1):
+            entry = manager.register_created(
+                server_name="srv", tool_name="job", created=_created(f"tsk_evict_{idx}")
+            )
+            await manager._apply_task_state(entry, _completed(f"tsk_evict_{idx}"))
+            manager._deliver_terminal_update(entry)
+            entries.append(entry)
+
+        assert manager.pending_inbox_item(entries[0].handle) is None
+        assert entries[0].consumed is True
+        assert entries[1].consumed is False
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_consume_false_keeps_terminal_updates_queued_for_model_wake() -> None:
+    req = _FakeTaskRequests()
+    req.responses.extend(
+        [
+            _completed("tsk_slash_wait", "finished"),
+            CancelledTaskResult(
+                taskId="tsk_slash_cancel",
+                status="cancelled",
+                createdAt=_now(),
+                lastUpdatedAt=_now(),
+                ttlMs=600_000,
+            ),
+        ]
+    )
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        waited = manager.register_created(
+            server_name="srv", tool_name="job", created=_created("tsk_slash_wait")
+        )
+        await manager.wait_for_task(waited.handle, wait_sec=5.0, consume=False)
+        assert waited.status == "completed" and waited.consumed is False
+
+        cancelled = manager.register_created(
+            server_name="srv", tool_name="job", created=_created("tsk_slash_cancel")
+        )
+        await manager.cancel_task(cancelled.handle, consume=False)
+        assert cancelled.status == "cancelled" and cancelled.consumed is False
+
+        assert manager.has_wake_ready() is True
+        text = manager.take_wake_messages()[0].all_text()
+        assert waited.handle in text and cancelled.handle in text
     finally:
         await manager.aclose()

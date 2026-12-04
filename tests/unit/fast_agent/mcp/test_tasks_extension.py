@@ -14,11 +14,13 @@ from mcp_types import (
 from pydantic import ValidationError
 
 from fast_agent.mcp.tasks_extension import (
+    CANCEL_TASK_RESULT_ADAPTER,
     DETAILED_TASK_ADAPTER,
     GET_TASK_RESULT_ADAPTER,
     TASK_STATUS_NOTIFICATION_ADAPTER,
     TASKS_EXTENSION,
     TERMINAL_TASK_STATUSES,
+    UPDATE_TASK_RESULT_ADAPTER,
     CancelledTask,
     CancelledTaskResult,
     CancelTaskRequest,
@@ -226,3 +228,28 @@ def test_task_requests_declare_wire_alias_name_param_for_mcp_name_header() -> No
         assert key in params
         assert params[key] == "tsk_1"
         assert {MCP_NAME_HEADER: encode_header_value(params[key])} == {MCP_NAME_HEADER: "tsk_1"}
+
+
+def test_inbound_task_rpc_results_require_complete_result_type() -> None:
+    working = {**BASE_WIRE, "status": "working"}
+    for payload in (working, {**working, "resultType": "task"}):
+        with pytest.raises(ValidationError):
+            GET_TASK_RESULT_ADAPTER.validate_python(payload, by_name=False)
+    for adapter in (UPDATE_TASK_RESULT_ADAPTER, CANCEL_TASK_RESULT_ADAPTER):
+        for payload in ({}, {"resultType": "task"}):
+            with pytest.raises(ValidationError):
+                adapter.validate_python(payload, by_name=False)
+        assert adapter.validate_python({"resultType": "complete"}, by_name=False)
+
+    # notifications/tasks carries no resultType, but must use the wire aliases.
+    with pytest.raises(ValidationError):
+        TASK_STATUS_NOTIFICATION_ADAPTER.validate_python(
+            {
+                "task_id": "tsk_abc123",
+                "status": "working",
+                "created_at": "2026-11-29T12:00:00Z",
+                "last_updated_at": "2026-11-29T12:00:01Z",
+                "ttl_ms": None,
+            },
+            by_name=False,
+        )

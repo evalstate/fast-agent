@@ -578,3 +578,100 @@ async def test_handle_fork_session_clears_live_mcp_tasks_and_preserves_handle_hi
         assert agent.aggregator.task_next_handle_num() >= 2
     finally:
         await agg.tasks.aclose()
+
+
+def test_server_identity_covers_stdio_cwd_and_routing_headers_but_not_credentials(
+    tmp_path: Any,
+) -> None:
+    from fast_agent.config import MCPServerSettings, MCPSettings, Settings
+    from fast_agent.mcp.mcp_aggregator import MCPAggregator
+    from fast_agent.mcp_server_registry import ServerRegistry
+
+    def _identity(cfg: MCPServerSettings) -> str | None:
+        settings = Settings(mcp=MCPSettings(servers={"srv": cfg}))
+        ctx = Context(config=settings, server_registry=ServerRegistry(config=settings))
+        agg = MCPAggregator(server_names=["srv"], connection_persistence=False, context=ctx)
+        return agg.server_identity("srv")
+
+    def _stdio(cwd: str) -> MCPServerSettings:
+        return MCPServerSettings(
+            name="srv", transport="stdio", command="python", args=["server.py"], cwd=cwd
+        )
+
+    def _http(headers: dict[str, str]) -> MCPServerSettings:
+        return MCPServerSettings(
+            name="srv", transport="http", url="https://tasks.example.test/mcp", headers=headers
+        )
+
+    # `python server.py` in two directories is two different programs.
+    assert _identity(_stdio(str(tmp_path / "a"))) != _identity(_stdio(str(tmp_path / "b")))
+    assert _identity(_stdio(str(tmp_path / "a"))) == _identity(_stdio(str(tmp_path / "a")))
+
+    # Tenant-routing headers select the endpoint; rotating credentials do not.
+    acme = _identity(_http({"X-Tenant": "acme", "Authorization": "Bearer one"}))
+    assert acme == _identity(_http({"X-Tenant": "acme", "Authorization": "Bearer two"}))
+    assert acme != _identity(_http({"X-Tenant": "globex", "Authorization": "Bearer one"}))
+
+
+@pytest.mark.asyncio
+async def test_bulk_force_reconnect_reconciles_tasks_against_server_identity() -> None:
+    from mcp_types import ServerCapabilities
+
+    from fast_agent.config import MCPServerSettings
+    from fast_agent.mcp.app_integrations import AppServerConfig
+    from fast_agent.mcp.mcp_aggregator import MCPAggregator, _AttachmentDiscovery
+    from fast_agent.mcp_server_registry import ServerRegistry
+
+    class _OfflineAggregator(MCPAggregator):
+        async def _discover_server_attachment(
+            self, server_name: str, **kwargs: Any
+        ) -> _AttachmentDiscovery:
+            del kwargs
+            return _AttachmentDiscovery(
+                tools=[],
+                prompts=[],
+                skill_registry=None,
+                app_integration_config=AppServerConfig(server_name=server_name),
+                capabilities=ServerCapabilities(),
+            )
+
+    registry = ServerRegistry()
+    registry.register_central(
+        "jobs", MCPServerSettings(name="jobs", transport="http", url="https://jobs-a.example/mcp")
+    )
+    agg = _OfflineAggregator(
+        server_names=["jobs"],
+        connection_persistence=False,
+        context=Context(server_registry=registry),
+    )
+    try:
+        await agg.load_servers()
+        entry = agg.tasks.register_created(
+            server_name="jobs",
+            tool_name="run_job",
+            created=ModernCreateTaskResult(
+                resultType="task",
+                taskId="tsk_bulk_reload",
+                status="working",
+                createdAt=datetime.now(timezone.utc).isoformat(),
+                lastUpdatedAt=datetime.now(timezone.utc).isoformat(),
+                ttlMs=600_000,
+                pollIntervalMs=60_000,
+            ),
+        )
+        agg.tasks.start_background_watcher(entry.handle)
+
+        # Same endpoint: the task survives and its watcher resumes.
+        await agg.load_servers(force_connect=True)
+        assert entry.expired is False
+        assert entry.watcher_task is not None
+
+        # Endpoint changed underneath a bulk reconnect: fail closed instead of polling it.
+        registry.registry["jobs"] = MCPServerSettings(
+            name="jobs", transport="http", url="https://jobs-b.example/mcp"
+        )
+        await agg.load_servers(force_connect=True)
+        assert entry.expired is True
+        assert entry.watcher_task is None
+    finally:
+        await agg.tasks.aclose()

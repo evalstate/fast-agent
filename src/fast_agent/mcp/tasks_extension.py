@@ -22,7 +22,7 @@ from mcp_types import (
     Result,
     ServerCapabilities,
 )
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter
 
 __all__ = [
     "TASKS_EXTENSION",
@@ -51,9 +51,11 @@ __all__ = [
     "UpdateTaskRequestParams",
     "UpdateTaskRequest",
     "UpdateTaskResult",
+    "UPDATE_TASK_RESULT_ADAPTER",
     "CancelTaskRequestParams",
     "CancelTaskRequest",
     "CancelTaskResult",
+    "CANCEL_TASK_RESULT_ADAPTER",
     "WorkingTaskNotificationParams",
     "InputRequiredTaskNotificationParams",
     "CompletedTaskNotificationParams",
@@ -199,7 +201,18 @@ type GetTaskResult = Annotated[
     Field(discriminator="status"),
 ]
 
-GET_TASK_RESULT_ADAPTER: TypeAdapter[GetTaskResult] = TypeAdapter(GetTaskResult)
+
+def _require_complete_result_type(value: Any) -> Any:
+    """Reject inbound task RPC results that omit ``resultType: "complete"`` (no silent default)."""
+    if isinstance(value, Mapping) and value.get("resultType") != "complete":
+        raise ValueError('Task RPC results MUST set resultType to "complete"')
+    return value
+
+
+# Inbound wire adapters require the discriminator; model defaults only ease local construction.
+GET_TASK_RESULT_ADAPTER: TypeAdapter[GetTaskResult] = TypeAdapter(
+    Annotated[GetTaskResult, BeforeValidator(_require_complete_result_type)]
+)
 
 
 class UpdateTaskRequestParams(RequestParams):
@@ -241,6 +254,14 @@ class CancelTaskResult(Result):
     """Empty acknowledgement for ``tasks/cancel``."""
 
     result_type: Literal["complete"] = Field(default="complete", alias="resultType")
+
+
+UPDATE_TASK_RESULT_ADAPTER: TypeAdapter[UpdateTaskResult] = TypeAdapter(
+    Annotated[UpdateTaskResult, BeforeValidator(_require_complete_result_type)]
+)
+CANCEL_TASK_RESULT_ADAPTER: TypeAdapter[CancelTaskResult] = TypeAdapter(
+    Annotated[CancelTaskResult, BeforeValidator(_require_complete_result_type)]
+)
 
 
 class WorkingTaskNotificationParams(NotificationParams, WorkingTask):

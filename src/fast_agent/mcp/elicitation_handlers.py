@@ -5,6 +5,8 @@ Predefined elicitation handlers for different use cases.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -20,7 +22,7 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.utils.text import strip_casefold
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
     from mcp.client.session import ClientRequestContext, ElicitationFnT
 
@@ -42,6 +44,26 @@ class URLElicitationQueue(Protocol):
 
 
 logger = get_logger(__name__)
+
+_display_url_elicitations_now: ContextVar[bool] = ContextVar(
+    "fast_agent_display_url_elicitations_now", default=False
+)
+
+
+@contextmanager
+def display_url_elicitations_now() -> Generator[None]:
+    """Show URL elicitations immediately instead of deferring them to the request result.
+
+    Used while a long-running request (e.g. an MCP task waiting to terminal) is still in
+    flight, where the server may block on the user visiting the URL before it can finish.
+    """
+    token = _display_url_elicitations_now.set(True)
+    try:
+        yield
+    finally:
+        _display_url_elicitations_now.reset(token)
+
+
 _BOOLEAN_RESPONSE_VALUES = {
     "yes": True,
     "y": True,
@@ -199,7 +221,7 @@ def _handle_url_elicitation(
     )
 
     queued = False
-    if context_info.queue_url_elicitation is not None:
+    if context_info.queue_url_elicitation is not None and not _display_url_elicitations_now.get():
         queued = context_info.queue_url_elicitation(
             message=params.message,
             url=url,

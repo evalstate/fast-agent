@@ -485,3 +485,54 @@ async def test_post_creation_tasks_get_auth_error_never_replays_tools_call(
             assert "no-replay-job" in (waited_payload["result"]["text"] or "")
         finally:
             real_session.send_request = original_send  # type: ignore[method-assign]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_wait_to_terminal_url_approval_shown_during_task_with_default_handler(
+    playground_server: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_agent.ui.console_display import ConsoleDisplay
+
+    room = _new_room()
+    ctx = _build_context(f"{playground_server}/r/{room}/mcp", foreground_timeout_seconds=10.0)
+    shown: list[str] = []
+    approvals: list[asyncio.Task[None]] = []
+
+    async def _approve(url: str) -> None:
+        async with httpx.AsyncClient() as http:
+            await http.post(url, data={"decision": "approve", "note": "ok"}, timeout=5.0)
+
+    def _show(self: ConsoleDisplay, message: str, url: str, **kwargs: Any) -> None:
+        del self, message, kwargs
+        # The human sees the link while the call is still waiting, then approves in a browser.
+        shown.append(url)
+        approvals.append(asyncio.get_running_loop().create_task(_approve(url)))
+
+    monkeypatch.setattr(ConsoleDisplay, "show_url_elicitation", _show)
+    agg = MCPAggregator(
+        server_names=["playground"],
+        connection_persistence=True,
+        context=ctx,
+        config=AgentConfig(name="ops", instruction="test", servers=["playground"]),
+    )
+    async with agg:
+        with use_mcp_task_call_mode("wait_until_terminal"):
+            res = await asyncio.wait_for(
+                agg.call_tool(
+                    "playground__deploy_release",
+                    {
+                        "service": "billing",
+                        "environment": "staging",
+                        "approval_mode": "url",
+                        "poll_interval_ms": 150,
+                    },
+                ),
+                timeout=15.0,
+            )
+        await asyncio.gather(*approvals)
+    assert len(shown) == 1
+    assert res.is_error is not True
+    assert isinstance(res.content[0], TextContent)
+    assert "billing" in res.content[0].text

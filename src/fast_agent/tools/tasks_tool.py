@@ -166,10 +166,6 @@ def _serialize_entry(
         data["cancellation_requested"] = True
     if entry.last_poll_error is not None:
         data["last_error"] = entry.last_poll_error
-    if entry.last_url_elicitations:
-        data["url_elicitations"] = [
-            {"url": item.url, "message": item.message} for item in entry.last_url_elicitations
-        ]
     if include_result:
         if entry.result is not None:
             texts = [

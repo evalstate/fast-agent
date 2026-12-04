@@ -143,6 +143,9 @@ logger = get_logger(__name__)  # This will be replaced per-instance when agent_n
 
 type MCPOperationClient = MCPClientConnection
 
+# Rotating credentials must not change a server's task identity; routing headers should.
+_CREDENTIAL_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie"})
+
 _CONNECTION_ERROR_REPLAY_SAFE_METHODS = frozenset(
     {
         "complete",
@@ -822,6 +825,34 @@ class MCPAggregator(ContextDependent):
             logger.debug("MCPAggregator already initialized.")
             return
 
+        tasks = self._tasks if force_connect else None
+        if tasks is None:
+            await self._load_configured_servers(force_connect=force_connect)
+            return
+        # A bulk reconnect bypasses per-server identity checks, so pause polling until reconciled.
+        await tasks.stop_watchers()
+        try:
+            await self._load_configured_servers(force_connect=force_connect)
+        finally:
+            await self._reconcile_tasks_after_reload(tasks)
+
+    async def _reconcile_tasks_after_reload(self, tasks: McpTaskManager) -> None:
+        """Expire tasks whose server is gone or changed identity, then resume the rest."""
+        attached = set(self._attached_server_names)
+        stale = {
+            entry.server_name
+            for entry in tasks.entries()
+            if not entry.is_terminal
+            and (
+                entry.server_name not in attached
+                or entry.server_identity != self.server_identity(entry.server_name)
+            )
+        }
+        for server_name in stale:
+            await tasks.stop_for_server(server_name)
+        await tasks.start_configured()
+
+    async def _load_configured_servers(self, *, force_connect: bool) -> None:
         await self._reset_runtime_indexes()
 
         skipped_servers: list[str] = []
@@ -3082,9 +3113,14 @@ class MCPAggregator(ContextDependent):
         return self._tasks.next_handle_num if self._tasks is not None else 1
 
     def server_identity(self, server_name: str) -> str | None:
-        """Return an opaque SHA-256 fingerprint of ``server_name``'s effective attachment config."""
+        """Return an opaque SHA-256 fingerprint of ``server_name``'s effective attachment config.
+
+        Covers what selects the server program/endpoint: the stdio command, args and resolved
+        working directory, or the HTTP URL plus non-credential (e.g. tenant routing) headers.
+        """
         import hashlib
         import json
+        import os
         from urllib.parse import urlsplit
 
         canonical = self._resolve_server_key(server_name)
@@ -3106,12 +3142,18 @@ class MCPAggregator(ContextDependent):
                 "port": parsed.port,
                 "path": parsed.path or "/",
                 "query": parsed.query,
+                "headers": sorted(
+                    (name.lower(), value)
+                    for name, value in (cfg.headers or {}).items()
+                    if name.lower() not in _CREDENTIAL_HEADERS
+                ),
             }
         elif cfg.transport == "stdio" and cfg.command:
             payload = {
                 "transport": "stdio",
                 "command": cfg.command,
                 "args": list(cfg.args or ()),
+                "cwd": os.path.realpath(cfg.cwd or os.getcwd()),
             }
         else:
             return None

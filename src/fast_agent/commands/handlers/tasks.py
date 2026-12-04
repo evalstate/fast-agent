@@ -208,7 +208,7 @@ async def handle_tasks(
                     wait_sec = float(rest[1])
                     if wait_sec < 0:
                         raise ValueError("Wait seconds must be non-negative.")
-                entry = await manager.wait_for_task(handle, wait_sec=wait_sec)
+                entry = await manager.wait_for_task(handle, wait_sec=wait_sec, consume=False)
                 _add_markdown(
                     outcome,
                     _format_task_detail(
@@ -230,7 +230,7 @@ async def handle_tasks(
                 return outcome
 
             if action == "cancel":
-                entry = await manager.cancel_task(handle)
+                entry = await manager.cancel_task(handle, consume=False)
                 if entry.status == "cancelled":
                     msg = f"Cancelled MCP task {entry.handle} (status: {entry.status})."
                 elif entry.is_terminal:

@@ -55,7 +55,9 @@ from fast_agent.mcp.skills_extension import (
     ReadResourceDirectoryResult,
 )
 from fast_agent.mcp.tasks_extension import (
+    CANCEL_TASK_RESULT_ADAPTER,
     GET_TASK_RESULT_ADAPTER,
+    UPDATE_TASK_RESULT_ADAPTER,
     CancelTaskRequest,
     CancelTaskRequestParams,
     CancelTaskResult,
@@ -76,6 +78,7 @@ from fast_agent.mcp.tasks_manager import (
     TasksClientExtension,
     build_detached_tool_result,
     fulfill_input_requests_with_callbacks,
+    validate_task_tool_result,
 )
 from fast_agent.mcp.tool_result_metadata import set_url_elicitation_required_payload
 from fast_agent.mcp.uri_security import (
@@ -526,14 +529,14 @@ class MCPClientConnection:
             UpdateTaskRequest(
                 params=UpdateTaskRequestParams(taskId=task_id, inputResponses=input_responses)
             ),
-            UpdateTaskResult,
+            UPDATE_TASK_RESULT_ADAPTER,
         )
 
     async def cancel_task(self, task_id: str) -> CancelTaskResult:
         """Request cooperative cancellation of one SEP-2663 task."""
         return await self.request(
             CancelTaskRequest(params=CancelTaskRequestParams(taskId=task_id)),
-            CancelTaskResult,
+            CANCEL_TASK_RESULT_ADAPTER,
         )
 
     async def fulfill_input_requests(
@@ -552,9 +555,7 @@ class MCPClientConnection:
         self, tool_name: str, result: CallToolResult
     ) -> CallToolResult:
         """Validate non-error tool outputSchema and sanitize inline file:// URIs."""
-        if not result.is_error:
-            await self.session.validate_tool_result(tool_name, result)
-        return self._sanitize_call_tool_result(result)
+        return await validate_task_tool_result(self.session, tool_name, result)
 
     async def _interactive_operation(
         self,

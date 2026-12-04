@@ -121,7 +121,7 @@ async def test_tasks_tool_list_status_wait_wake_cancel_never_leaks_remote_id() -
             statusMessage="Running step 1",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:00Z",
-            ttlMs=60_000,
+            ttlMs=None,
         ),
     )
 
@@ -143,7 +143,7 @@ async def test_tasks_tool_list_status_wait_wake_cancel_never_leaks_remote_id() -
         status="completed",
         createdAt="2026-11-29T00:00:00Z",
         lastUpdatedAt="2026-11-29T00:00:01Z",
-        ttlMs=60_000,
+        ttlMs=None,
         result=CallToolResult(content=[TextContent(type="text", text="All done")]).model_dump(
             by_alias=True, exclude_none=True
         ),
@@ -168,7 +168,7 @@ async def test_tasks_tool_list_status_wait_wake_cancel_never_leaks_remote_id() -
             status="working",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:00Z",
-            ttlMs=60_000,
+            ttlMs=None,
         ),
     )
     # Cooperative cancel: server still working -> reported as cancellation requested
@@ -177,7 +177,7 @@ async def test_tasks_tool_list_status_wait_wake_cancel_never_leaks_remote_id() -
         status="working",
         createdAt="2026-11-29T00:00:00Z",
         lastUpdatedAt="2026-11-29T00:00:01Z",
-        ttlMs=60_000,
+        ttlMs=None,
     )
     cancel_req = await execute_tasks_tool(agg, {"action": "cancel", "task_id": entry2.handle})
     assert cancel_req.is_error is False
@@ -194,7 +194,7 @@ async def test_tasks_tool_list_status_wait_wake_cancel_never_leaks_remote_id() -
         status="cancelled",
         createdAt="2026-11-29T00:00:00Z",
         lastUpdatedAt="2026-11-29T00:00:02Z",
-        ttlMs=60_000,
+        ttlMs=None,
     )
     cancelled = await execute_tasks_tool(agg, {"action": "cancel", "task_id": entry2.handle})
     assert cancelled.is_error is False
@@ -218,7 +218,7 @@ async def test_tasks_tool_redacts_playground_unknown_task_id() -> None:
             status="working",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:00Z",
-            ttlMs=60_000,
+            ttlMs=None,
         ),
     )
     agg.next_get = MCPError(INVALID_PARAMS, f"Unknown taskId: {secret_id}")
@@ -243,12 +243,14 @@ async def test_tasks_tool_preserves_image_content_and_surfaces_url_elicitation()
             status="input_required",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:00Z",
-            ttlMs=60_000,
+            ttlMs=None,
         ),
     )
+    approval_token = "one-time-approval-token"
+    approval_url = f"https://auth.example.test/approve?token={approval_token}"
     agg.url_elicitations = [
         URLElicitationDisplayItem(
-            url="https://auth.example.test/approve?req=1",
+            url=approval_url,
             message="Approve chart export",
             elicitation_id="elicit-1",
         )
@@ -260,14 +262,14 @@ async def test_tasks_tool_preserves_image_content_and_surfaces_url_elicitation()
             status="input_required",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:01Z",
-            ttlMs=60_000,
+            ttlMs=None,
             inputRequests={
                 "auth": ElicitRequest(
                     params=ElicitRequestURLParams(
                         mode="url",
                         elicitation_id="elicit-1",
                         message="Approve chart export",
-                        url="https://auth.example.test/approve?req=1",
+                        url=approval_url,
                     )
                 )
             },
@@ -277,7 +279,7 @@ async def test_tasks_tool_preserves_image_content_and_surfaces_url_elicitation()
             status="completed",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:02Z",
-            ttlMs=60_000,
+            ttlMs=None,
             result=CallToolResult(content=[image_block]).model_dump(
                 by_alias=True, exclude_none=True
             ),
@@ -292,20 +294,25 @@ async def test_tasks_tool_preserves_image_content_and_surfaces_url_elicitation()
     payload = json.loads(waited.content[0].text)
     assert payload["status"] == "completed"
     assert payload["result"]["non_text_content_count"] == 1
-    assert payload["url_elicitations"][0]["url"] == "https://auth.example.test/approve?req=1"
-    # Non-text ImageContent block preserved alongside JSON summary!
+    # Non-text ImageContent is preserved alongside the JSON summary.
     assert len(waited.content) == 2
     assert isinstance(waited.content[1], ImageContent)
     assert waited.content[1].data == "iVBORw0KGgo="
-    # URL elicitation metadata attached for TUI/ACP display!
+    # Approval URLs are available to the human UI but not in model-visible JSON.
     url_payload = url_elicitation_required_payload(waited)
     assert url_payload is not None
-    assert url_payload.elicitations[0].url == "https://auth.example.test/approve?req=1"
+    assert url_payload.elicitations[0].url == approval_url
 
-    # Subsequent status call also preserves the ImageContent block
+    listed = await execute_tasks_tool(agg, {"action": "list"})
     status_res = await execute_tasks_tool(agg, {"action": "status", "task_id": entry.handle})
     assert len(status_res.content) == 2
     assert isinstance(status_res.content[1], ImageContent)
+
+    for response in (waited, listed, status_res):
+        assert response.is_error is False
+        assert isinstance(response.content[0], TextContent)
+        assert approval_url not in response.content[0].text
+        assert approval_token not in response.content[0].text
 
     # Input-required keys containing remote_task_id are redacted in tasks(status)
     secret_id = "tsk_key_leak_99"
@@ -318,7 +325,7 @@ async def test_tasks_tool_preserves_image_content_and_surfaces_url_elicitation()
             status="input_required",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:00Z",
-            ttlMs=60_000,
+            ttlMs=None,
         ),
     )
     agg.next_get = InputRequiredTaskResult(
@@ -326,7 +333,7 @@ async def test_tasks_tool_preserves_image_content_and_surfaces_url_elicitation()
         status="input_required",
         createdAt="2026-11-29T00:00:00Z",
         lastUpdatedAt="2026-11-29T00:00:01Z",
-        ttlMs=60_000,
+        ttlMs=None,
         inputRequests={
             f"prompt-{secret_id}": ElicitRequest(
                 params=ElicitRequestURLParams(
@@ -368,7 +375,7 @@ async def test_tasks_tool_status_acknowledges_terminal_only(
             status="working",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:00Z",
-            ttlMs=60_000,
+            ttlMs=None,
         ),
     )
 
@@ -378,7 +385,7 @@ async def test_tasks_tool_status_acknowledges_terminal_only(
             status="working",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:01Z",
-            ttlMs=60_000,
+            ttlMs=None,
         )
         working_res = await execute_tasks_tool(agg, {"action": "status", "task_id": entry.handle})
         assert working_res.is_error is False
@@ -389,7 +396,7 @@ async def test_tasks_tool_status_acknowledges_terminal_only(
             status="completed",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:02Z",
-            ttlMs=60_000,
+            ttlMs=None,
             result=CallToolResult(content=[TextContent(type="text", text="Done")]).model_dump(
                 by_alias=True, exclude_none=True
             ),
@@ -407,7 +414,7 @@ async def test_tasks_tool_status_acknowledges_terminal_only(
                 status="working",
                 createdAt="2026-11-29T00:00:00Z",
                 lastUpdatedAt="2026-11-29T00:00:00Z",
-                ttlMs=60_000,
+                ttlMs=None,
             ),
         )
         agg.next_get = MCPError(INVALID_PARAMS, "Unknown taskId: tsk_ack_expired")
@@ -455,7 +462,7 @@ async def test_tasks_tool_wait_returns_when_another_background_update_arrives() 
             statusMessage="RUNNING",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:00Z",
-            ttlMs=600_000,
+            ttlMs=None,
             pollIntervalMs=10_000,
         ),
     )
@@ -465,7 +472,7 @@ async def test_tasks_tool_wait_returns_when_another_background_update_arrives() 
         statusMessage="RUNNING",
         createdAt="2026-11-29T00:00:00Z",
         lastUpdatedAt="2026-11-29T00:00:00Z",
-        ttlMs=600_000,
+        ttlMs=None,
         pollIntervalMs=10_000,
     )
     try:
@@ -510,7 +517,7 @@ async def test_tasks_tool_wait_returns_at_once_when_an_update_is_already_queued(
             statusMessage="RUNNING",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:00Z",
-            ttlMs=600_000,
+            ttlMs=None,
             pollIntervalMs=10_000,
         ),
     )
@@ -520,7 +527,7 @@ async def test_tasks_tool_wait_returns_at_once_when_an_update_is_already_queued(
         statusMessage="RUNNING",
         createdAt="2026-11-29T00:00:00Z",
         lastUpdatedAt="2026-11-29T00:00:00Z",
-        ttlMs=600_000,
+        ttlMs=None,
         pollIntervalMs=10_000,
     )
     try:

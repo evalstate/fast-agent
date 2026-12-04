@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 from mcp.shared.exceptions import MCPError
@@ -139,7 +140,7 @@ async def test_tasks_slash_handler_and_completer() -> None:
             statusMessage="Needs approval",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:00Z",
-            ttlMs=60_000,
+            ttlMs=None,
         ),
     )
     elicit_req = ElicitRequest(
@@ -156,7 +157,7 @@ async def test_tasks_slash_handler_and_completer() -> None:
                 statusMessage="Needs approval",
                 createdAt="2026-11-29T00:00:00Z",
                 lastUpdatedAt="2026-11-29T00:00:01Z",
-                ttlMs=60_000,
+                ttlMs=None,
                 inputRequests={"approval": elicit_req},
             ),
             CompletedTaskResult(
@@ -164,7 +165,7 @@ async def test_tasks_slash_handler_and_completer() -> None:
                 status="completed",
                 createdAt="2026-11-29T00:00:00Z",
                 lastUpdatedAt="2026-11-29T00:00:02Z",
-                ttlMs=60_000,
+                ttlMs=None,
                 result=CallToolResult(
                     content=[TextContent(type="text", text="Released v1")]
                 ).model_dump(by_alias=True, exclude_none=True),
@@ -210,10 +211,12 @@ async def test_tasks_slash_handler_and_completer() -> None:
     assert "off" in str(wake_outcome.messages[0].text)
     assert entry.wake is False
 
-    # /tasks input task-1 fulfills and completes
-    input_outcome = await handle_tasks(ctx, agent_name="main", argument=f"input {entry.handle}")
+    # /tasks wait fulfills input without consuming the terminal model wake.
+    with patch.object(agg.tasks, "wait_for_task", wraps=agg.tasks.wait_for_task) as wait:
+        wait_outcome = await handle_tasks(ctx, agent_name="main", argument=f"wait {entry.handle} 5")
+        wait.assert_awaited_once_with(entry.handle, wait_sec=5.0, consume=False)
     assert agg.fulfilled == 1
-    assert "completed" in str(input_outcome.messages[0].text)
+    assert "completed" in str(wait_outcome.messages[0].text)
 
     # /tasks clear removes finished task
     clear_outcome = await handle_tasks(ctx, agent_name="main", argument="clear")
@@ -234,7 +237,7 @@ async def test_tasks_handler_redacts_unknown_task_surfaces_url_and_honest_cancel
             status="input_required",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:00Z",
-            ttlMs=60_000,
+            ttlMs=None,
         ),
     )
     agg.url_elicitations = [
@@ -251,7 +254,7 @@ async def test_tasks_handler_redacts_unknown_task_surfaces_url_and_honest_cancel
                 status="input_required",
                 createdAt="2026-11-29T00:00:00Z",
                 lastUpdatedAt="2026-11-29T00:00:01Z",
-                ttlMs=60_000,
+                ttlMs=None,
                 inputRequests={
                     "login": ElicitRequest(
                         params=ElicitRequestURLParams(
@@ -268,7 +271,7 @@ async def test_tasks_handler_redacts_unknown_task_surfaces_url_and_honest_cancel
                 status="working",
                 createdAt="2026-11-29T00:00:00Z",
                 lastUpdatedAt="2026-11-29T00:00:02Z",
-                ttlMs=60_000,
+                ttlMs=None,
             ),
             # Cooperative cancel refresh still shows working
             WorkingTaskResult(
@@ -276,7 +279,7 @@ async def test_tasks_handler_redacts_unknown_task_surfaces_url_and_honest_cancel
                 status="working",
                 createdAt="2026-11-29T00:00:00Z",
                 lastUpdatedAt="2026-11-29T00:00:03Z",
-                ttlMs=60_000,
+                ttlMs=None,
             ),
             # Playground unknown taskId error
             MCPError(INVALID_PARAMS, f"Unknown taskId: {secret_id}"),
@@ -296,7 +299,11 @@ async def test_tasks_handler_redacts_unknown_task_surfaces_url_and_honest_cancel
     assert "Complete sign-in" in input_text
     assert secret_id not in input_text
 
-    cancel_outcome = await handle_tasks(ctx, agent_name="main", argument=f"cancel {entry.handle}")
+    with patch.object(agg.tasks, "cancel_task", wraps=agg.tasks.cancel_task) as cancel:
+        cancel_outcome = await handle_tasks(
+            ctx, agent_name="main", argument=f"cancel {entry.handle}"
+        )
+        cancel.assert_awaited_once_with(entry.handle, consume=False)
     cancel_text = str(cancel_outcome.messages[0].text)
     assert "Cancellation requested" in cancel_text
     assert entry.status == "working"
@@ -316,7 +323,7 @@ async def test_tasks_handler_redacts_unknown_task_surfaces_url_and_honest_cancel
             status="input_required",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:00Z",
-            ttlMs=60_000,
+            ttlMs=None,
         ),
     )
     agg.responses.append(
@@ -325,7 +332,7 @@ async def test_tasks_handler_redacts_unknown_task_surfaces_url_and_honest_cancel
             status="input_required",
             createdAt="2026-11-29T00:00:00Z",
             lastUpdatedAt="2026-11-29T00:00:01Z",
-            ttlMs=60_000,
+            ttlMs=None,
             inputRequests={
                 "step-tsk_cmd_key_secret": ElicitRequest(
                     params=ElicitRequestFormParams(
