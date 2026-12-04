@@ -3,6 +3,7 @@ import pytest
 from fast_agent.commands.context import CommandContext
 from fast_agent.commands.handlers import prompts as prompt_handlers
 from fast_agent.mcp.mcp_aggregator import SEP
+from tests.support.command_stubs import StubCommandIO as _BaseStubCommandIO
 
 
 class StubPromptArgument:
@@ -93,64 +94,9 @@ class StubAgentProvider:
         return self._prompts
 
 
-class StubCommandIO:
+class StubCommandIO(_BaseStubCommandIO):
     def __init__(self, arg_values: dict[str, str]) -> None:
-        self._arg_values = arg_values
-        self.prompted_args: list[tuple[str, str | None, bool]] = []
-        self.emitted: list[object] = []
-
-    async def emit(self, message):
-        self.emitted.append(message)
-
-    async def prompt_text(
-        self,
-        prompt: str,
-        *,
-        default: str | None = None,
-        allow_empty: bool = True,
-    ) -> str | None:
-        return default
-
-    async def prompt_selection(
-        self,
-        prompt: str,
-        *,
-        options,
-        allow_cancel: bool = False,
-        default: str | None = None,
-    ) -> str | None:
-        return default
-
-    async def prompt_model_selection(
-        self,
-        *,
-        initial_provider: str | None = None,
-        default_model: str | None = None,
-    ) -> str | None:
-        del initial_provider, default_model
-        return None
-
-    async def prompt_argument(
-        self,
-        arg_name: str,
-        *,
-        description: str | None = None,
-        required: bool = True,
-    ) -> str | None:
-        self.prompted_args.append((arg_name, description, required))
-        return self._arg_values.get(arg_name)
-
-    async def display_history_turn(self, *args, **kwargs):
-        return None
-
-    async def display_history_overview(self, *args, **kwargs):
-        return None
-
-    async def display_usage_report(self, *args, **kwargs):
-        return None
-
-    async def display_system_prompt(self, *args, **kwargs):
-        return None
+        super().__init__(arg_values=arg_values)
 
 
 @pytest.mark.asyncio

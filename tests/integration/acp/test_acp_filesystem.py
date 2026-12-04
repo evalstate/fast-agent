@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
 from pathlib import Path
-from typing import Protocol
 
 import pytest
 from acp.schema import (
     ClientCapabilities,
     FileSystemCapabilities,
     Implementation,
-    PromptResponse,
     StopReason,
     TextContentBlock,
+)
+
+from tests.support.acp_helpers import (
+    get_session_id as _get_session_id,
+)
+from tests.support.acp_helpers import (
+    get_stop_reason as _get_stop_reason,
+)
+from tests.support.acp_helpers import (
+    wait_for_notifications as _wait_for_notifications,
 )
 
 TEST_DIR = Path(__file__).parent
@@ -25,18 +32,6 @@ from test_client import TestClient  # noqa: E402
 
 CONFIG_PATH = TEST_DIR / "fastagent.config.yaml"
 END_TURN: StopReason = "end_turn"
-
-
-class _SessionResponse(Protocol):
-    session_id: str
-
-
-def _get_session_id(response: _SessionResponse) -> str:
-    return response.session_id
-
-
-def _get_stop_reason(response: PromptResponse) -> StopReason:
-    return response.stop_reason
 
 
 def get_fast_agent_cmd(*, acp_client_tools: bool = True) -> tuple[str, ...]:
@@ -292,14 +287,3 @@ async def test_acp_filesystem_disabled_by_default_without_client_tools_flag() ->
         notifications_text = str(client.notifications)
         assert "should not be read" not in notifications_text
         assert "acp_filesystem" not in notifications_text
-
-
-async def _wait_for_notifications(client: TestClient, timeout: float = 2.0) -> None:
-    """Wait for the ACP client to receive at least one sessionUpdate."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while loop.time() < deadline:
-        if client.notifications:
-            return
-        await asyncio.sleep(0.05)
-    # Don't raise error - some tests may not produce notifications

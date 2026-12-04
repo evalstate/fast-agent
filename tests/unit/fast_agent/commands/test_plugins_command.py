@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from typing import TYPE_CHECKING
 
 import pytest
@@ -24,6 +23,15 @@ from fast_agent.paths import resolve_home_paths
 from fast_agent.plugins.operations import (
     fetch_marketplace_plugins_with_source,
     install_marketplace_plugin_sync,
+)
+from tests.support.git_fixtures import (
+    commit_all as _commit_all,
+)
+from tests.support.git_fixtures import (
+    git_run as _git,
+)
+from tests.support.git_fixtures import (
+    init_git_repo as _init_repo,
 )
 
 if TYPE_CHECKING:
@@ -94,27 +102,6 @@ class _Provider:
     async def list_prompts(self, namespace: str | None, agent_name: str | None = None):
         del namespace, agent_name
         return {}
-
-
-def _git(repo: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
-
-
-def _init_repo(repo: Path) -> None:
-    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True, text=True)
-    _git(repo, "config", "user.email", "tests@example.com")
-    _git(repo, "config", "user.name", "Test User")
-
-
-def _commit_all(repo: Path, message: str) -> None:
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", message)
 
 
 def _write_plugin(

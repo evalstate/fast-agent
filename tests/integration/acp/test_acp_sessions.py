@@ -18,6 +18,7 @@ from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.session import SessionManager
 from fast_agent.session import session_manager as session_manager_module
 from fast_agent.session.snapshot import SESSION_SNAPSHOT_SCHEMA_VERSION
+from tests.support.acp_helpers import get_session_update_type as _get_session_update_type
 
 TEST_DIR = Path(__file__).parent
 if str(TEST_DIR) not in sys.path:
@@ -833,16 +834,6 @@ async def test_acp_load_session_missing_returns_resource_not_found(
     assert data["reason"] == "Session not found"
     assert data["uri"] == missing_session_id
     assert data["details"] == f"Session {missing_session_id} could not be resolved from {tmp_path}"
-
-
-def _get_session_update_type(update: Any) -> str | None:
-    if hasattr(update, "session_update"):
-        return update.session_update
-    if hasattr(update, "sessionUpdate"):
-        return update.sessionUpdate
-    if isinstance(update, dict):
-        return update.get("session_update") or update.get("sessionUpdate")
-    return None
 
 
 def _get_update_text(update: Any) -> str | None:

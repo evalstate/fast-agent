@@ -14,6 +14,7 @@ from fast_agent.commands.handlers import models_manager
 from fast_agent.config import Settings
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.provider_types import Provider
+from tests.support.command_stubs import StubCommandIO
 
 
 class _StubAgentProvider:
@@ -57,7 +58,7 @@ class _HasText(Protocol):
     text: object
 
 
-class _StubCommandIO:
+class _StubCommandIO(StubCommandIO):
     def __init__(
         self,
         *,
@@ -65,75 +66,16 @@ class _StubCommandIO:
         selection_responses: list[str | None] | None = None,
         model_selection_responses: list[str | None] | None = None,
     ) -> None:
-        self._text_responses = list(text_responses or [])
-        self._selection_responses = list(selection_responses or [])
-        self._model_selection_responses = list(model_selection_responses or [])
+        super().__init__(
+            text_responses=text_responses or (),
+            selection_responses=selection_responses or (),
+            model_selection_responses=model_selection_responses or (),
+        )
         self.emitted_messages: list[_HasText] = []
-        self.last_initial_provider: str | None = None
-        self.last_default_model: str | None = None
 
     async def emit(self, message: object) -> None:
         assert isinstance(message, _HasText)
         self.emitted_messages.append(message)
-
-    async def prompt_text(
-        self,
-        prompt: str,
-        *,
-        default: str | None = None,
-        allow_empty: bool = True,
-    ) -> str | None:
-        del prompt, allow_empty
-        if self._text_responses:
-            return self._text_responses.pop(0)
-        return default
-
-    async def prompt_selection(
-        self,
-        prompt: str,
-        *,
-        options,
-        allow_cancel: bool = False,
-        default: str | None = None,
-    ) -> str | None:
-        del prompt, options, allow_cancel
-        if self._selection_responses:
-            return self._selection_responses.pop(0)
-        return default
-
-    async def prompt_model_selection(
-        self,
-        *,
-        initial_provider: str | None = None,
-        default_model: str | None = None,
-    ) -> str | None:
-        self.last_initial_provider = initial_provider
-        self.last_default_model = default_model
-        if self._model_selection_responses:
-            return self._model_selection_responses.pop(0)
-        return None
-
-    async def prompt_argument(
-        self,
-        arg_name: str,
-        *,
-        description: str | None = None,
-        required: bool = True,
-    ) -> str | None:
-        del arg_name, description, required
-        return None
-
-    async def display_history_turn(self, *args, **kwargs) -> None:
-        del args, kwargs
-
-    async def display_history_overview(self, *args, **kwargs) -> None:
-        del args, kwargs
-
-    async def display_usage_report(self, *args, **kwargs) -> None:
-        del args, kwargs
-
-    async def display_system_prompt(self, *args, **kwargs) -> None:
-        del args, kwargs
 
 
 @dataclass

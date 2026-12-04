@@ -24,17 +24,12 @@ from fast_agent.plugins.operations import (
 from fast_agent.plugins.provenance import write_installed_plugin_source
 from fast_agent.plugins.updates import find_plugin_updates
 from fast_agent.utils.versions import requirement_satisfied
+from tests.support.git_fixtures import git_run as _git
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 DAY = 24 * 3600
-
-
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
-    ).stdout.strip()
 
 
 def _write_plugin(repo: Path, name: str, *, version: str = "0.1.0", reply: str = "ok") -> None:

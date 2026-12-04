@@ -41,6 +41,7 @@ from fast_agent.mcp.provider_management import ProviderManagedMCPAttachment, Pro
 from fast_agent.mcp_server_registry import ServerRegistry
 from fast_agent.ptc import PTC_BATCHING_INSTRUCTION, PTC_TOOL_NAME
 from fast_agent.session import SessionManager
+from tests.support.command_stubs import StubCommandIO as _StubIO
 
 
 def _build_overlay(
@@ -60,49 +61,6 @@ def _build_overlay(
         ),
         manifest_path=Path(f"/tmp/{name}.yaml"),
     )
-
-
-class _StubIO:
-    def __init__(self, *, model_selection_response: str | None = None) -> None:
-        self._model_selection_response = model_selection_response
-        self.last_initial_provider: str | None = None
-        self.last_default_model: str | None = None
-
-    async def emit(self, message):
-        return None
-
-    async def prompt_text(self, prompt: str, *, default=None, allow_empty=True):
-        return default
-
-    async def prompt_selection(self, prompt: str, *, options, allow_cancel=False, default=None):
-        return default
-
-    async def prompt_model_selection(
-        self,
-        *,
-        initial_provider=None,
-        default_model=None,
-    ):
-        self.last_initial_provider = initial_provider
-        self.last_default_model = default_model
-        return self._model_selection_response
-
-    async def prompt_argument(self, arg_name: str, *, description=None, required=True):
-        return None
-
-    async def display_history_turn(
-        self, agent_name: str, turn, *, turn_index=None, total_turns=None
-    ):
-        return None
-
-    async def display_history_overview(self, agent_name: str, history, usage=None):
-        return None
-
-    async def display_usage_report(self, agents):
-        return None
-
-    async def display_system_prompt(self, agent_name: str, system_prompt: str, *, server_count=0):
-        return None
 
 
 class _StubLLM:

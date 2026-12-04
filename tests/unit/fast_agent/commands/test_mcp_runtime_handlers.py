@@ -6,50 +6,17 @@ from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
 
 from fast_agent.commands.context import CommandContext
 from fast_agent.commands.handlers import mcp_runtime
-from fast_agent.commands.results import CommandMessage
 from fast_agent.config import MCPServerSettings, MCPSettings, Settings
 from fast_agent.mcp.connect_targets import parse_connect_command_text
 from fast_agent.mcp.failures import MCPFailure
 from fast_agent.mcp.mcp_aggregator import MCPAttachResult, MCPDetachResult
 from fast_agent.mcp.oauth_client import OAuthEvent
+from tests.support.command_stubs import StubCommandIO
 
 
-class _IO:
-    async def emit(self, message: CommandMessage) -> None:
-        del message
-
-    async def prompt_text(self, prompt: str, *, default=None, allow_empty=True):
-        del prompt, default, allow_empty
-        return None
-
-    async def prompt_selection(self, prompt: str, *, options, allow_cancel=False, default=None):
-        del prompt, options, allow_cancel, default
-        return None
-
-    async def prompt_model_selection(
-        self,
-        *,
-        initial_provider=None,
-        default_model=None,
-    ):
-        del initial_provider, default_model
-        return None
-
-    async def prompt_argument(self, arg_name: str, *, description=None, required=True):
-        del arg_name, description, required
-        return None
-
-    async def display_history_turn(self, agent_name, turn, *, turn_index=None, total_turns=None):
-        del agent_name, turn, turn_index, total_turns
-
-    async def display_history_overview(self, agent_name, history, usage=None):
-        del agent_name, history, usage
-
-    async def display_usage_report(self, agents):
-        del agents
-
-    async def display_system_prompt(self, agent_name, system_prompt, *, server_count=0):
-        del agent_name, system_prompt, server_count
+class _IO(StubCommandIO):
+    def __init__(self) -> None:
+        super().__init__(return_none_on_default=True)
 
 
 def _request(text: str):
