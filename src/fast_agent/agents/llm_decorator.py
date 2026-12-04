@@ -28,19 +28,20 @@ if TYPE_CHECKING:
     from fast_agent.hooks.lifecycle_hook_types import LifecycleHookType
     from fast_agent.session.trajectory import TrajectoryRecord
 
-from mcp import ListToolsResult, Tool
 from mcp_types import (
     CallToolResult,
     ContentBlock,
     EmbeddedResource,
     GetPromptResult,
     ImageContent,
+    ListToolsResult,
     Prompt,
     PromptMessage,
     ReadResourceResult,
     ResourceLink,
     TextContent,
     TextResourceContents,
+    Tool,
 )
 from opentelemetry import trace
 from pydantic import BaseModel
@@ -1064,6 +1065,9 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
                 pass
         return structured_result, call_ctx.summary
 
+    async def _list_cached_tools(self) -> ListToolsResult:
+        return await self.list_tools()
+
     async def warm_prompt_cache(
         self,
         request_params: RequestParams | None = None,
@@ -1078,7 +1082,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         if not any(message.role == "assistant" for message in call_ctx.full_history):
             raise PromptCacheWarmError("Nothing to keep warm: the conversation is empty.")
         if tools is None:
-            tools = (await self.list_tools()).tools
+            tools = (await self._list_cached_tools()).tools
         return await self._require_llm().warm_cache(
             call_ctx.full_history, call_ctx.call_params, tools
         )

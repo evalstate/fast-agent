@@ -32,6 +32,7 @@ from fast_agent.utils.text import strip_casefold
 
 if TYPE_CHECKING:
     from markdown_it.token import Token
+    from pygments.lexer import Lexer
 
     from fast_agent.command_actions.models import MarkdownTextStyle
 
@@ -610,7 +611,7 @@ class CursorSyntax(_ReflowSafeSyntax):
     def __init__(
         self,
         code: str,
-        lexer: str,
+        lexer: str | Lexer,
         *,
         theme: str,
         word_wrap: bool,

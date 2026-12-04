@@ -1,9 +1,10 @@
 """Simplified, robust elicitation form dialog."""
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any, Callable, ClassVar
+from typing import Any, ClassVar
 
 from mcp_types import ElicitRequestedSchema
 from prompt_toolkit import Application

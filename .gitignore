@@ -163,7 +163,9 @@ examples/**/*.secrets.yaml
 !examples/**/*.secrets.yaml.example
 
 # Build-generated resources (copied from examples/ during build)
-src/fast_agent/resources/
+src/fast_agent/resources/examples/
+src/fast_agent/resources/setup/
+src/fast_agent/resources/manifest.txt
 
 # Test data files
 examples/mcp_root_test/test_data/*.png
@@ -236,3 +238,6 @@ examples/experimental/mcp_sessions/demo/mcp-cookie.json
 # Local social card design previews (absolute file:// paths)
 docs/social_cards/previews/
 inf.token
+
+# Editor config
+.vscode/

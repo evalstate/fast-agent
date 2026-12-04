@@ -46,6 +46,7 @@ from fast_agent.commands.model_capabilities import (
 )
 from fast_agent.commands.renderers.tools_markdown import PTC_QUERY
 from fast_agent.config import get_settings
+from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.reasoning_effort import available_reasoning_values
 from fast_agent.llm.text_verbosity import available_text_verbosity_values
 from fast_agent.mcp.connect_targets import (
@@ -78,6 +79,7 @@ from fast_agent.utils.text import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterator
 
+    from fast_agent.command_actions.models import PluginCommandCompletionFunction
     from fast_agent.core.agent_app import AgentApp
     from fast_agent.interfaces import FastAgentLLMProtocol, LlmCapableProtocol
     from fast_agent.mcp.events_extension import EventDescriptor
@@ -87,6 +89,7 @@ if TYPE_CHECKING:
     from fast_agent.types import PromptMessageExtended
 
 
+logger = get_logger(__name__)
 CompletionResultT = TypeVar("CompletionResultT")
 McpConnectCompletionContext = Literal["target", "flag", "flag_value", "new_token"]
 JSON_FILE_SUFFIXES = frozenset({".json"})
@@ -252,6 +255,7 @@ class AgentCompleter(Completer):
         no_home_mode: bool = False,
         cwd: Path | None = None,
         session_manager: "SessionManager | None" = None,
+        owner_loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         self.agents = agents
         self.current_agent = current_agent
@@ -304,11 +308,17 @@ class AgentCompleter(Completer):
         self._mention_cache: dict[tuple[Any, ...], AgentCompleter._CacheEntry] = {}
         self._mention_cache_ttl_seconds = 3.0
         self._completion_wait_timeout_seconds = 1.5
+        self._plugin_completer_cache: dict[
+            tuple[str, Path | None], PluginCommandCompletionFunction
+        ] = {}
         self._event_descriptor_fetches: set[tuple[str | None, str]] = set()
-        try:
-            self._owner_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self._owner_loop = None
+        if owner_loop is not None:
+            self._owner_loop: asyncio.AbstractEventLoop | None = owner_loop
+        else:
+            try:
+                self._owner_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._owner_loop = None
 
     def _add_plugin_commands(self) -> None:
         if self.agent_provider is None or self.current_agent is None:
@@ -358,6 +368,19 @@ class AgentCompleter(Completer):
 
         return None
 
+    def _get_plugin_command_completer(
+        self,
+        completer_spec: str,
+        base_path: Path | None,
+    ) -> PluginCommandCompletionFunction:
+        cache_key = (completer_spec, base_path)
+        cached = self._plugin_completer_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        loaded = load_plugin_command_completion_function(completer_spec, base_path=base_path)
+        self._plugin_completer_cache[cache_key] = loaded
+        return loaded
+
     def _plugin_command_argument_completions(self, text: str) -> list[Completion] | None:
         if not text.startswith("/") or " " not in text or self.current_agent is None:
             return None
@@ -386,7 +409,7 @@ class AgentCompleter(Completer):
 
         try:
             plugin_agent = cast("PluginCommandAgentProtocol", agent)
-            completer = load_plugin_command_completion_function(spec.completer, base_path=base_path)
+            completer = self._get_plugin_command_completer(spec.completer, base_path)
             values = self._run_plugin_command_completion(
                 lambda: cast(
                     "Coroutine[Any, Any, list[PluginCommandCompletion | str]]",
@@ -404,6 +427,7 @@ class AgentCompleter(Completer):
                 ),
             )
         except Exception:
+            logger.debug(f"Plugin command completion failed for /{command_token}", exc_info=True)
             return []
         if values is None:
             return []
@@ -1430,15 +1454,8 @@ class AgentCompleter(Completer):
         agent = self._current_agent_object()
         if not callable(getattr(agent, "list_tools", None)):
             return []
-        surface = await resolve_tool_surface(cast("ToolLister", agent))
-        attached_servers = list(
-            dict.fromkeys(
-                [
-                    *_attached_mcp_servers_for_completion(self),
-                    *(await self._list_connected_resource_servers()),
-                ]
-            )
-        )
+        surface = await resolve_tool_surface(cast("ToolLister", agent), refresh=False)
+        attached_servers = _attached_mcp_servers_for_completion(self)
         ptc = surface.programmatic
 
         entries: list[ToolCompletionEntry] = []
@@ -1598,7 +1615,9 @@ class AgentCompleter(Completer):
         self, create_awaitable: Callable[[], Coroutine[Any, Any, CompletionResultT]]
     ) -> CompletionResultT | None:
         owner_loop = self._owner_loop
-        if owner_loop is not None and owner_loop.is_running():
+        if owner_loop is not None:
+            if not owner_loop.is_running():
+                return None
             try:
                 current_loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -1607,20 +1626,21 @@ class AgentCompleter(Completer):
             if current_loop is owner_loop:
                 return None
 
-            if current_loop is not owner_loop:
-                awaitable = create_awaitable()
-                future = asyncio.run_coroutine_threadsafe(awaitable, owner_loop)
-                try:
-                    return future.result(timeout=self._completion_wait_timeout_seconds)
-                except FuturesTimeoutError:
-                    future.cancel()
-                    return None
-                except Exception:
-                    return None
+            awaitable = create_awaitable()
+            future = asyncio.run_coroutine_threadsafe(awaitable, owner_loop)
+            try:
+                return future.result(timeout=self._completion_wait_timeout_seconds)
+            except FuturesTimeoutError:
+                future.cancel()
+                return None
+            except Exception:
+                return None
 
         try:
             awaitable = create_awaitable()
-            return run_coroutine(awaitable)
+            return run_coroutine(
+                asyncio.wait_for(awaitable, timeout=self._completion_wait_timeout_seconds)
+            )
         except Exception:
             return None
 
@@ -1636,20 +1656,31 @@ class AgentCompleter(Completer):
         except RuntimeError:
             current_loop = None
 
+        owner_loop = self._owner_loop
+        if owner_loop is not None and current_loop is not owner_loop:
+            return self._run_async_completion(create_awaitable)
+
+        timeout = self._completion_wait_timeout_seconds
         if current_loop is None or not current_loop.is_running():
             try:
-                return run_coroutine(create_awaitable())
+                return run_coroutine(asyncio.wait_for(create_awaitable(), timeout=timeout))
             except Exception:
+                logger.debug("Plugin command completion coroutine failed", exc_info=True)
                 return None
 
+        # Synchronous callers on the active loop fall back to a bounded worker thread.
+        # Hooks invoked on this compatibility path must not touch loop-bound MCP transports.
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fast-agent-completer")
-        future = executor.submit(lambda: run_coroutine(create_awaitable()))
+        future = executor.submit(
+            lambda: run_coroutine(asyncio.wait_for(create_awaitable(), timeout=timeout))
+        )
         try:
-            return future.result(timeout=self._completion_wait_timeout_seconds)
+            return future.result(timeout=timeout)
         except FuturesTimeoutError:
             future.cancel()
             return None
         except Exception:
+            logger.debug("Plugin command completion worker failed", exc_info=True)
             return None
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
@@ -1939,18 +1970,11 @@ class AgentCompleter(Completer):
 
     async def _list_tool_mention_entries(self) -> tuple[bool, list[Completion]]:
         """Whether the current agent uses PTC, and completions for its functions."""
-        surface = await resolve_tool_mention_surface(self._current_agent_object())
+        surface = await resolve_tool_mention_surface(self._current_agent_object(), refresh=False)
         if surface.programmatic is None:
             return False, []
 
-        attached_servers = list(
-            dict.fromkeys(
-                [
-                    *_attached_mcp_servers_for_completion(self),
-                    *(await self._list_connected_resource_servers()),
-                ]
-            )
-        )
+        attached_servers = _attached_mcp_servers_for_completion(self)
         entries: list[Completion] = []
         for function in sorted(
             surface.programmatic_functions(), key=lambda tool: not tool.deferred

@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from opentelemetry import trace
-from rich.json import JSON
 from rich.text import Text
 
 from fast_agent.config import LoggerSettings
@@ -122,6 +121,8 @@ class ConsoleTransport(FilteredEventTransport):
 
         # Print additional data as JSON if available
         if event.data:
+            from rich.json import JSON
+
             serialized_data = self._serializer(flatten_event_data(event.data))
             output_console.print(JSON.from_data(serialized_data))
 

@@ -11,6 +11,8 @@
 {% endblock %}
 
 {% block extrahead %} {{ super() }}
+<link rel="ai-catalog" type="application/ai-catalog+json" href="/.well-known/ai-catalog.json" />
+<link rel="ard" type="application/json" href="/.well-known/ard.json" />
 {# Open Graph + Twitter metadata for committed per-page social cards. #} {% set
 social_meta = page.meta.social if page and page.meta and page.meta.social else
 {} %} {% set social_title = social_meta.title if social_meta and

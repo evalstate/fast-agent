@@ -6,6 +6,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from pygments.lexer import Lexer, bygroups, inherit, using
+from pygments.lexers.python import PythonLexer
+from pygments.lexers.shell import PowerShellLexer
+from pygments.token import String
+
 from fast_agent.tools.shell_command import shell_heredoc_bodies, shell_inline_code_spans
 
 _LANGUAGE_BY_EXTENSION: dict[str, str] = {
@@ -46,6 +51,50 @@ _INTERPRETER_LANGUAGE: dict[str, str] = {
     "ruby": "ruby",
     "tsx": "typescript",
 }
+
+
+_PYTHON_STDIN = (
+    r"(?:python(?:\d+(?:\.\d+)*)?(?:\.exe)?|py(?:\.exe)?(?:[ \t]+-\d+(?:\.\d+)*)?)[ \t]+-"
+)
+_POWERSHELL_STDIN = (
+    r"(?:pwsh|powershell)(?:\.exe)?(?:[ \t]+-(?:NoLogo|NoProfile|NonInteractive|Sta|Mta))*"
+    r"[ \t]+-(?:Command|File|c|f)[ \t]+-"
+)
+
+
+def _powershell_here_string_pattern(quote: str, stdin_command: str) -> str:
+    # The body ends at the first matching closing marker, even if it isn't piped to stdin.
+    return (
+        rf"(@{quote}[ \t]*\r?\n)((?:(?!{quote}@)[^\n]*\n)*+)(^{quote}@)"
+        rf"(?=[ \t]*\|[ \t]*{stdin_command}(?:[ \t]+#|[ \t]*(?:[|;)\r\n]|\Z)))"
+    )
+
+
+class _PowerShellPreviewLexer(PowerShellLexer):
+    # Keep the delimiters and pipeline in the outer lexer; highlight only the payload
+    # with the stdin consumer's lexer. This also preserves the original line layout.
+    tokens = {  # noqa: RUF012 - Pygments defines lexer rules as a class-level dict.
+        "root": [
+            *(
+                (
+                    _powershell_here_string_pattern(quote, stdin_command),
+                    bygroups(String.Heredoc, using(lexer), String.Heredoc),
+                )
+                for quote in ("'", '"')
+                for stdin_command, lexer in (
+                    (_PYTHON_STDIN, PythonLexer),
+                    (_POWERSHELL_STDIN, PowerShellLexer),
+                )
+            ),
+            inherit,
+        ],
+    }
+
+
+def shell_syntax_lexer(language: str) -> str | Lexer:
+    if language == "powershell":
+        return _PowerShellPreviewLexer(stripnl=False, ensurenl=False)
+    return language
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +159,10 @@ def shell_syntax_blocks(
     shell_language: str,
     include_incomplete: bool = False,
 ) -> list[SyntaxBlock]:
+    if shell_language == "powershell" and re.search(r"""@['"][ \t]*\r?\n""", command):
+        # Leave here-strings intact for the PowerShell lexer instead of splitting their
+        # contents on POSIX shell syntax.
+        return [SyntaxBlock(command.rstrip(), shell_language)]
     language_spans = _language_spans(command, include_incomplete=include_incomplete)
     if not language_spans:
         return [SyntaxBlock(command.rstrip(), shell_language)]

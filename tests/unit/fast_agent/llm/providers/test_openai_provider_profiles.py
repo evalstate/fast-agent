@@ -20,7 +20,6 @@ from fast_agent.llm.provider.openai.llm_generic import (
     DEFAULT_OLLAMA_BASE_URL,
     GenericLLM,
 )
-from fast_agent.llm.provider.openai.llm_google_oai import GoogleOaiLLM
 from fast_agent.llm.provider.openai.llm_groq import GroqLLM
 from fast_agent.llm.provider.openai.llm_moonshot import MoonshotLLM
 from fast_agent.llm.provider.openai.llm_openai import DEFAULT_OPENAI_MODEL
@@ -63,7 +62,6 @@ def test_aliyun_preserves_groq_mro_and_profile_defaults() -> None:
 
 
 def test_config_section_exposed_on_profiled_classes() -> None:
-    assert GoogleOaiLLM.config_section == "google"
     assert TencentEvalLLM.config_section == "tencent_eval"
     assert MetaAIResponsesLLM.config_section == "metaai"
     assert DeepSeekResponsesLLM.config_section == "deepseek"
@@ -71,7 +69,6 @@ def test_config_section_exposed_on_profiled_classes() -> None:
 
 def test_parallel_tool_calls_defaults_from_profiles() -> None:
     context = Context(config=Settings())
-    assert GoogleOaiLLM(context=context).default_request_params.parallel_tool_calls is False
     assert GroqLLM(context=context).default_request_params.parallel_tool_calls is False
     assert GenericLLM(context=context).default_request_params.parallel_tool_calls is True
     assert AliyunLLM(context=context).default_request_params.parallel_tool_calls is True

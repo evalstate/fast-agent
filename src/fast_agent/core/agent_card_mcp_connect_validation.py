@@ -175,6 +175,9 @@ def _parse_entry(
         ),
         auth=_auth(raw_entry.get("auth"), field_path, errors),
         protocol_mode=_protocol_mode(raw_entry.get("protocol_mode"), field_path, errors),
+        definition_cache=_optional_bool(
+            raw_entry.get("definition_cache"), field_path, "definition_cache", errors
+        ),
         events=_events(raw_entry.get("events"), field_path, errors),
     )
     return entry if len(errors) == error_count else None

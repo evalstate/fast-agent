@@ -21,6 +21,8 @@ if TYPE_CHECKING:
         PluginCommandActionImage,
         PluginCommandActionSpec,
     )
+    from fast_agent.command_actions.runtime import PluginRuntime
+    from fast_agent.config import Settings
     from fast_agent.llm.usage_tracking import TurnUsage
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
@@ -41,6 +43,26 @@ PluginUpdateStatus = CommonMarketplaceUpdateStatus | Literal["invalid_local_plug
 
 
 @dataclass(frozen=True)
+class PluginToolSpec:
+    plugin_name: str
+    name: str
+    description: str | None
+    handler: str
+
+
+@dataclass(frozen=True, slots=True)
+class PluginToolContext:
+    """Live runtime context injected into plugin tools that declare a ``ctx`` parameter."""
+
+    plugin_name: str
+    agent_name: str
+    settings: Settings
+    config: Mapping[str, object]
+    session_cwd: Path
+    runtime: PluginRuntime
+
+
+@dataclass(frozen=True)
 class PluginManifest:
     schema_version: int
     name: str
@@ -50,6 +72,8 @@ class PluginManifest:
     post_user_turn: PluginPostUserTurnSpec | None
     path: Path
     tool_call_review: PluginToolCallReviewSpec | None = None
+    tools: dict[str, PluginToolSpec] = field(default_factory=dict)
+    tools_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -152,6 +176,7 @@ class PluginContributions:
     commands: dict[str, PluginCommandActionSpec]
     post_user_turn: dict[str, PluginPostUserTurnSpec]
     tool_call_review: dict[str, PluginToolCallReviewSpec] = field(default_factory=dict)
+    tools: dict[str, PluginToolSpec] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

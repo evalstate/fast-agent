@@ -50,6 +50,15 @@ def sorted(iterable, /, *, key=None, reverse=False):
     return _builtin_sorted(items, key=key, reverse=reverse)
 
 
+_builtin_next = next
+
+
+def next(iterator, *default):
+    if isinstance(iterator, list):
+        iterator = iter(iterator)
+    return _builtin_next(iterator, *default)
+
+
 async def settle(awaitable):
     try:
         return await awaitable

@@ -110,6 +110,29 @@ def disable_plugin_in_config(path: Path, name: str) -> None:
     _write_config(path, data)
 
 
+def has_plugin_tools_enabled_override_in_config(path: Path, name: str) -> bool:
+    data = _read_config(path)
+    plugins = data.get("plugins")
+    if not isinstance(plugins, dict):
+        return False
+    tools_enabled = plugins.get("tools_enabled")
+    return isinstance(tools_enabled, dict) and name in tools_enabled
+
+
+def set_plugin_tools_enabled_in_config(path: Path, name: str, enabled: bool) -> None:
+    data = _read_config(path)
+    plugins = data.get("plugins")
+    if not isinstance(plugins, dict):
+        plugins = {}
+    tools_enabled = plugins.get("tools_enabled")
+    if not isinstance(tools_enabled, dict):
+        tools_enabled = {}
+    tools_enabled[name] = bool(enabled)
+    plugins["tools_enabled"] = tools_enabled
+    data["plugins"] = plugins
+    _write_config(path, data)
+
+
 def _read_config(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}

@@ -1,0 +1,8 @@
+/.well-known/ai-catalog.json
+  Content-Type: application/ai-catalog+json; charset=utf-8
+
+/.well-known/ard.json
+  Content-Type: application/json; charset=utf-8
+
+/mcp/server-cards/*
+  Content-Type: application/mcp-server-card+json; charset=utf-8

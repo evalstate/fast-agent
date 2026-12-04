@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -22,6 +24,7 @@ from fast_agent.mcp.tool_result_metadata import (
 )
 from fast_agent.tools.apply_patch_tool import extract_apply_patch_input, is_apply_patch_tool_name
 from fast_agent.tools.edit_file_tool import EDIT_FILE_TOOL_NAME
+from fast_agent.tools.invocation_context import outer_tool_call_id
 from fast_agent.tools.tool_sources import FAST_AGENT_TOOL_SOURCE_META, TOOL_SOURCE_LABELS
 from fast_agent.ui import console
 from fast_agent.ui.apply_patch_preview import (
@@ -37,7 +40,6 @@ from fast_agent.ui.apply_patch_preview import (
 from fast_agent.ui.edit_file_preview import build_edit_file_preview, format_edit_file_preview
 from fast_agent.ui.message_primitives import MESSAGE_CONFIGS, MessageType
 from fast_agent.ui.message_styles import build_code_rule, format_code_tool_pill_label
-from fast_agent.ui.ptc_tool_display import PtcToolDisplay, compact_ptc_width, print_compact_ptc_rows
 from fast_agent.ui.shell_output_truncation import (
     format_shell_output_line_count,
     truncate_shell_output_lines,
@@ -46,6 +48,7 @@ from fast_agent.ui.streaming.json_prefix import format_json_prefix
 from fast_agent.ui.syntax_highlighting import (
     python_syntax_blocks,
     shell_syntax_blocks,
+    shell_syntax_lexer,
     syntax_language_for_path,
 )
 from fast_agent.ui.tool_call_ids import format_tool_call_id
@@ -72,6 +75,7 @@ if TYPE_CHECKING:
     from fast_agent.mcp.app_integrations import AppServerConfig
     from fast_agent.ptc.search import ToolSearchResult
     from fast_agent.ui.console_display import ConsoleDisplay
+    from fast_agent.ui.ptc_tool_display import PtcToolDisplay
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,10 +197,51 @@ class ToolDisplay:
 
     def __init__(self, display: "ConsoleDisplay") -> None:
         self._display = display
+        self._ptc_rendered_image_digests: dict[str, set[bytes]] = {}
 
     @property
     def _markup(self) -> bool:
         return self._display._markup
+
+    def _render_tool_result_images(
+        self,
+        image_content: Sequence[object] | None,
+        tool_call_id: str | None,
+    ) -> RenderableType | None:
+        parent_id = outer_tool_call_id(tool_call_id) if tool_call_id else None
+        is_nested_ptc = bool(tool_call_id and parent_id and parent_id != tool_call_id)
+        already_rendered = (
+            self._ptc_rendered_image_digests.pop(tool_call_id, None)
+            if tool_call_id and not is_nested_ptc
+            else None
+        )
+
+        settings = self._display.terminal_image_settings
+        if not image_content or not settings.enabled or settings.backend == "none":
+            return None
+
+        from fast_agent.ui.terminal_images import extract_image_render_items, render_image_items
+
+        items = extract_image_render_items(image_content)
+        if not items:
+            return None
+
+        if is_nested_ptc and parent_id is not None:
+            digests = self._ptc_rendered_image_digests.setdefault(parent_id, set())
+            for item in items:
+                digests.add(hashlib.sha256(item.artifact.data).digest())
+            if len(self._ptc_rendered_image_digests) > 64:
+                self._ptc_rendered_image_digests.pop(next(iter(self._ptc_rendered_image_digests)))
+        elif already_rendered:
+            items = [
+                item
+                for item in items
+                if hashlib.sha256(item.artifact.data).digest() not in already_rendered
+            ]
+            if not items:
+                return None
+
+        return render_image_items(settings, items)
 
     def _read_text_file_summary(self, tool_args: Mapping[str, Any]) -> str | None:
         path_value = tool_args.get("path")
@@ -823,6 +868,8 @@ class ToolDisplay:
             or "all" in (settings.arguments, settings.results)
         ):
             return None
+        from fast_agent.ui.ptc_tool_display import PtcToolDisplay
+
         return PtcToolDisplay(
             settings,
             lambda pending, error: self._compact_event_prefix(
@@ -867,6 +914,8 @@ class ToolDisplay:
                 source_label="PTC",
             )
             return
+
+        from fast_agent.ui.ptc_tool_display import compact_ptc_width, print_compact_ptc_rows
 
         width = compact_ptc_width()
         header = self._compact_event_line(
@@ -2024,15 +2073,8 @@ class ToolDisplay:
                 shell_exit_additional_message,
                 read_text_display.additional_message,
             )
-            post_content: RenderableType | None = None
             image_content = get_tool_result_media_preview(result) or result.content
-            if image_content:
-                from fast_agent.ui.terminal_images import render_tool_result_images_for_settings
-
-                post_content = render_tool_result_images_for_settings(
-                    self._display.terminal_image_settings,
-                    image_content,
-                )
+            post_content = self._render_tool_result_images(image_content, tool_call_id)
 
             if self._display.tool_display_layout == "compact":
                 successful_read = is_read_text_file_tool_name(tool_name) and not result.is_error
@@ -2146,7 +2188,7 @@ class ToolDisplay:
     def _shell_syntax(self, code: str, language: str) -> Syntax:
         return Syntax(
             code,
-            language,
+            shell_syntax_lexer(language),
             theme=self._display.code_style,
             line_numbers=False,
             word_wrap=self._display.code_word_wrap,
@@ -2575,6 +2617,8 @@ class ToolDisplay:
             return
 
         try:
+            if "prompt_toolkit.application.current" not in sys.modules:
+                raise RuntimeError("prompt_toolkit not active")
             from prompt_toolkit.application.current import get_app
 
             app = get_app()

@@ -13,7 +13,12 @@ from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
 from mcp_types import TextContent
 
-from fast_agent.tools.tool_surface import SurfaceTool, ToolSurface, ToolSurfaceProvider
+from fast_agent.tools.tool_surface import (
+    CachedToolSurfaceProvider,
+    SurfaceTool,
+    ToolSurface,
+    ToolSurfaceProvider,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
@@ -101,8 +106,10 @@ def tool_mention_names(text: str) -> list[str]:
     return [mention_name(match) for match in iter_tool_mentions(text)]
 
 
-async def resolve_tool_mention_surface(agent: object) -> ToolSurface:
+async def resolve_tool_mention_surface(agent: object, *, refresh: bool = True) -> ToolSurface:
     """The agent's tool surface; empty for agents without programmatic functions."""
+    if not refresh and isinstance(agent, CachedToolSurfaceProvider):
+        return await agent.cached_tool_surface()
     if isinstance(agent, ToolSurfaceProvider):
         return await agent.tool_surface()
     return ToolSurface(tools=())

@@ -3,6 +3,7 @@ Enhanced notification tracker for prompt_toolkit toolbar display.
 Tracks both active events (sampling/elicitation) and completed notifications.
 """
 
+import sys
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -147,6 +148,8 @@ def remove_startup_warnings_containing(fragment: str) -> int:
 
 def _invalidate_prompt() -> None:
     """Ask prompt_toolkit to redraw when an interactive app is active."""
+    if "prompt_toolkit.application.current" not in sys.modules:
+        return
     try:
         from prompt_toolkit.application.current import get_app
 

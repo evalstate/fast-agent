@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Literal, Mapping, NotRequired, TypedDict
+from collections.abc import Mapping
+from typing import Literal, NotRequired, TypedDict
 
 from fast_agent.core.logging.json_serializer import snapshot_json_value
 

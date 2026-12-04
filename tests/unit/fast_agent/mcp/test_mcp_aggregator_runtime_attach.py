@@ -1072,6 +1072,7 @@ async def test_force_reconnect_stops_tasks_only_when_server_identity_changes() -
             server_name: str,
             *,
             cache_mode: CacheMode = "use",
+            allow_disk_hydration: bool = False,
         ) -> _AttachmentDiscovery:
             del cache_mode
             if tracked_entry:

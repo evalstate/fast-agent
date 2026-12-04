@@ -57,6 +57,8 @@ FunctionToolConfig: TypeAlias = (
 def _set_signature(wrapper: Callable[..., Any], source: Callable[..., Any]) -> None:
     signature_wrapper = cast("Any", wrapper)
     signature_wrapper.__signature__ = inspect.signature(source)
+    if getattr(source, "__annotate__", None) is None and source.__annotations__:
+        wrapper.__annotations__ = dict(source.__annotations__)
 
 
 _NOT_JSON: Final = object()

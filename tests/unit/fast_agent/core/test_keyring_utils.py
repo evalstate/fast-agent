@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import sys
 from types import ModuleType
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
 from fast_agent.core import keyring_utils
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import pytest
 
 

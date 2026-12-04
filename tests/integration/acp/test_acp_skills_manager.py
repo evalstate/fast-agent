@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Sequence, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -18,6 +18,8 @@ from fast_agent.tools.file_read_access import SKILL_READER_FILE_READS, FileReadA
 from fast_agent.utils.markdown import escape_markdown_text
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from fast_agent.core.fastagent import AgentInstance
     from fast_agent.skills.registry import SkillManifest, SkillRegistry
 

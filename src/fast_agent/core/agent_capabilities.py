@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
+import sys
 from enum import StrEnum
 from typing import TypeGuard
 
-from fast_agent.agents.subagent_tool import (
-    set_subagent_tool_enabled,
-    subagent_tool_enabled,
-)
 from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.core.exceptions import AgentConfigError
-from fast_agent.core.harness_tools import harness_tools_enabled, set_harness_tools
 
 
 class AgentCapabilityMode(StrEnum):
@@ -29,9 +25,25 @@ def agent_capability_mode_supported(agent: object) -> TypeGuard[ToolAgent]:
     )
 
 
+def _subagents_enabled(agent: object) -> bool:
+    if "fast_agent.agents.subagent_tool" not in sys.modules:
+        return False
+    from fast_agent.agents.subagent_tool import subagent_tool_enabled
+
+    return subagent_tool_enabled(agent)
+
+
+def _harness_enabled(agent: object) -> bool:
+    if "fast_agent.core.harness_tools" not in sys.modules:
+        return False
+    from fast_agent.core.harness_tools import harness_tools_enabled
+
+    return harness_tools_enabled(agent)
+
+
 def resolve_agent_capability_mode(agent: object) -> AgentCapabilityMode:
-    subagents = subagent_tool_enabled(agent)
-    harness = harness_tools_enabled(agent)
+    subagents = _subagents_enabled(agent)
+    harness = _harness_enabled(agent)
     if subagents and harness:
         return AgentCapabilityMode.ORCHESTRATE
     if subagents:
@@ -72,21 +84,25 @@ def set_agent_capability_mode(
     }
     if subagents_enabled:
         _enable_subagents(agent)
-    else:
+    elif "fast_agent.agents.subagent_tool" in sys.modules:
+        from fast_agent.agents.subagent_tool import set_subagent_tool_enabled
+
         set_subagent_tool_enabled(agent, False)
 
-    set_harness_tools(
-        agent,
-        mode
-        in {
-            AgentCapabilityMode.ORCHESTRATE,
-            AgentCapabilityMode.HARNESS_ONLY,
-        },
-    )
+    harness_enabled = mode in {
+        AgentCapabilityMode.ORCHESTRATE,
+        AgentCapabilityMode.HARNESS_ONLY,
+    }
+    if harness_enabled or "fast_agent.core.harness_tools" in sys.modules:
+        from fast_agent.core.harness_tools import set_harness_tools
+
+        set_harness_tools(agent, harness_enabled)
     return resolve_agent_capability_mode(agent)
 
 
 def _enable_subagents(agent: ToolAgent) -> None:
+    from fast_agent.agents.subagent_tool import set_subagent_tool_enabled
+
     if set_subagent_tool_enabled(agent, True):
         return
     source = agent.config.subagent_activation_source

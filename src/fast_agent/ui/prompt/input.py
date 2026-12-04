@@ -4,6 +4,7 @@ Enhanced prompt functionality with advanced prompt_toolkit features.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 import time
@@ -131,6 +132,11 @@ ModelSettingT = TypeVar("ModelSettingT")
 
 class _LazyAgentCompleter(Completer):
     def __init__(self, **kwargs: Any) -> None:
+        if "owner_loop" not in kwargs:
+            try:
+                kwargs["owner_loop"] = asyncio.get_running_loop()
+            except RuntimeError:
+                kwargs["owner_loop"] = None
         self._kwargs = kwargs
         self._delegate: Completer | None = None
         self._lock = threading.Lock()

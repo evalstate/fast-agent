@@ -10,13 +10,12 @@ from typing import TYPE_CHECKING, Any, Final, Protocol
 from mcp.shared.exceptions import MCPError
 from mcp_types import CallToolResult, TextContent, Tool
 
+from fast_agent.constants import EVENTS_TOOL_NAME as EVENTS_TOOL_NAME
 from fast_agent.mcp.events_subscriptions import format_poll_interval, parse_poll_interval_ms
 
 if TYPE_CHECKING:
     from fast_agent.mcp.events_extension import EventDescriptor
     from fast_agent.mcp.events_subscriptions import EventSubscription, EventSubscriptionManager
-
-EVENTS_TOOL_NAME: Final = "events"
 EVENTS_TOOL_METADATA: Final[dict[str, Any]] = {"fast_agent": {"builtin": "harness"}}
 
 _VALID_ACTIONS: Final = frozenset({"list", "status", "subscribe", "unsubscribe"})

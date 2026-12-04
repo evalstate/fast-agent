@@ -195,7 +195,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Literal, assert_never
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Literal, assert_never
 
 from mcp import ListToolsResult, Tool
 from mcp_types import CallToolResult
@@ -241,12 +242,13 @@ from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.utils.async_utils import gather_with_cancel
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping
+    from collections.abc import Callable, Generator, Mapping
 
     from fast_agent.agents.agent_types import AgentConfig
     from fast_agent.agents.llm_agent import LlmAgent
     from fast_agent.agents.tool_runner import ToolRunner
     from fast_agent.llm.request_params import ToolResultMode
+    from fast_agent.mcp.definition_tags import PreparedToolTagContext
     from fast_agent.session.session_manager import Session, SessionManager
 
 logger = get_logger(__name__)
@@ -547,10 +549,7 @@ class AgentsAsToolsAgent(McpAgent):
 
         return child_request_params(request_params)
 
-    async def list_tools(self) -> ListToolsResult:
-        """List MCP tools plus child agents exposed as tools."""
-
-        base = await super().list_tools()
+    def _with_child_agent_tools(self, base: ListToolsResult) -> ListToolsResult:
         tools = list(base.tools)
         existing_names = {tool.name for tool in tools}
 
@@ -573,6 +572,26 @@ class AgentsAsToolsAgent(McpAgent):
             existing_names.add(tool_name)
 
         return ListToolsResult(tools=tools)
+
+    async def list_tools_with_prepared_tags(
+        self,
+    ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
+        """List MCP tools plus child agents exposed as tools, with prepared-tag sidecar."""
+
+        if getattr(McpAgent.list_tools, "__qualname__", None) == "McpAgent.list_tools":
+            base, prepared_tags = await super().list_tools_with_prepared_tags()
+        else:
+            base = await super().list_tools()
+            prepared_tags = MappingProxyType({})
+        return self._with_child_agent_tools(base), prepared_tags
+
+    async def _list_cached_tools(self) -> ListToolsResult:
+        return self._with_child_agent_tools(await super()._list_cached_tools())
+
+    async def list_tools(self) -> ListToolsResult:
+        """List MCP tools plus child agents exposed as tools."""
+        result, _ = await self.list_tools_with_prepared_tags()
+        return result
 
     @contextmanager
     def _child_display_suppressed(self, child: LlmAgent) -> Generator[None]:

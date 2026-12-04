@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any
 
 from anthropic.lib.streaming import ParsedBetaMessageStopEvent
 from anthropic.lib.streaming._beta_messages import ParsedBetaMessageStreamEvent
@@ -12,6 +12,9 @@ from openai.types.responses import Response
 from pydantic import TypeAdapter
 
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TRACE_FIXTURE_ROOT = REPO_ROOT / "tests" / "fixtures" / "llm_traces"

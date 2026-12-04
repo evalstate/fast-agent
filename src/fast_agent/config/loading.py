@@ -4,7 +4,7 @@ import os
 import re
 import sys
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -21,6 +21,7 @@ from fast_agent.plugins.models import (
     PluginContributions,
     PluginPostUserTurnSpec,
     PluginToolCallReviewSpec,
+    PluginToolSpec,
     unloadable_tool_call_review,
 )
 
@@ -480,6 +481,7 @@ def _settings_from_sources(
     settings.commands = plugin_contributions.commands or None
     settings._plugin_post_user_turn = tuple(plugin_contributions.post_user_turn.values())
     settings._plugin_tool_call_review = tuple(plugin_contributions.tool_call_review.values())
+    settings._plugin_tools = tuple(plugin_contributions.tools.values())
     return settings
 
 
@@ -547,27 +549,49 @@ def _merge_enabled_plugin_contributions(settings: Settings) -> PluginContributio
     plugin_commands: dict[str, PluginCommandActionSpec] = {}
     post_user_turn: dict[str, PluginPostUserTurnSpec] = {}
     tool_call_review: dict[str, PluginToolCallReviewSpec] = {}
+    plugin_tools: dict[str, PluginToolSpec] = {}
     if enabled_sources.home and settings._fast_agent_global_plugin_home:
         contributions = _load_enabled_plugin_contributions_from_root(
             destination_root=Path(settings._fast_agent_global_plugin_home) / "plugins",
             enabled=enabled_sources.home,
             scope="global",
+            tools_enabled=settings.plugins.tools_enabled,
             load_enabled_plugin_contributions=load_enabled_plugin_contributions,
         )
         plugin_commands.update(contributions.commands)
         post_user_turn.update(contributions.post_user_turn)
         tool_call_review.update(contributions.tool_call_review)
+        plugin_tools.update(contributions.tools)
 
     if enabled_sources.project:
         contributions = _load_enabled_plugin_contributions_from_root(
             destination_root=resolve_home_paths(settings).plugins,
             enabled=enabled_sources.project,
             scope="project",
+            tools_enabled=settings.plugins.tools_enabled,
             load_enabled_plugin_contributions=load_enabled_plugin_contributions,
         )
         plugin_commands.update(contributions.commands)
         post_user_turn.update(contributions.post_user_turn)
         tool_call_review.update(contributions.tool_call_review)
+        # Project-enabled plugins shadow global plugins of the same name, including tools_enabled: false.
+        shadowed_plugins = set(enabled_sources.project)
+        plugin_tools = {
+            name: spec
+            for name, spec in plugin_tools.items()
+            if spec.plugin_name not in shadowed_plugins
+        }
+        for tool_name, tool_spec in contributions.tools.items():
+            existing = plugin_tools.get(tool_name)
+            if existing is not None and existing.plugin_name != tool_spec.plugin_name:
+                warnings.warn(
+                    f"Project plugin tool '{tool_name}' from '{tool_spec.plugin_name}' conflicts with "
+                    f"global plugin '{existing.plugin_name}'; keeping '{existing.plugin_name}'.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                continue
+            plugin_tools[tool_name] = tool_spec
 
     merged = dict(plugin_commands)
     merged.update(inline_commands)
@@ -575,6 +599,7 @@ def _merge_enabled_plugin_contributions(settings: Settings) -> PluginContributio
         commands=merged,
         post_user_turn=post_user_turn,
         tool_call_review=tool_call_review,
+        tools=plugin_tools,
     )
 
 
@@ -583,12 +608,14 @@ def _load_enabled_plugin_contributions_from_root(
     destination_root: Path,
     enabled: list[str],
     scope: str,
+    tools_enabled: Mapping[str, bool] | None = None,
     load_enabled_plugin_contributions: Callable[..., PluginContributions],
 ) -> PluginContributions:
     try:
         return load_enabled_plugin_contributions(
             destination_root=destination_root,
             enabled=enabled,
+            tools_enabled=tools_enabled,
         )
     except Exception as exc:
         warnings.warn(
@@ -688,6 +715,8 @@ def apply_isolation(settings: Settings) -> None:
     settings.plugins.enabled = []
     settings.commands = None
     settings._plugin_post_user_turn = ()
+    settings._plugin_tools = ()
+    settings._plugin_tool_call_review = ()
 
 
 def update_global_settings(settings: Settings) -> None:

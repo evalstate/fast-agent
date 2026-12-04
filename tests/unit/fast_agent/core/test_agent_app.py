@@ -176,4 +176,5 @@ async def test_prompt_records_and_reports_user_text_before_sending(monkeypatch) 
         ("prompt", " latest\nprompt "),
         ("report", (session, agent)),
         ("send", "latest prompt"),
+        ("report", (session, agent)),
     ]

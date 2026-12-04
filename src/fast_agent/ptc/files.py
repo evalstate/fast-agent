@@ -58,7 +58,12 @@ class SandboxFilesystem(AbstractOS):
         is_async: bool,
         **_future_kwargs: Any,
     ) -> Any:
-        # Do not expose host environment variables, clocks or other OS functionality.
+        # Do not expose arbitrary host environment variables, clocks or other OS functionality.
+        # Allow read-only HOME lookup so os.path.expanduser("~") works when file reading is enabled.
+        if name == "os.getenv":
+            if self._read and args and args[0] == "HOME":
+                return self._run(name, args, kwargs)
+            return NOT_HANDLED
         if name != "open" and not name.startswith("Path."):
             return NOT_HANDLED
         return self._run(name, args, kwargs)
@@ -165,11 +170,13 @@ class SandboxFilesystem(AbstractOS):
     def path_rename(self, path: PurePosixPath, target: PurePosixPath) -> None:
         Path(path).rename(target)
 
-    def path_resolve(self, path: PurePosixPath) -> str:
-        return str(Path(path).resolve())
+    def path_resolve(self, path: PurePosixPath) -> Any:
+        # Return PurePosixPath so Monty preserves PosixPath instead of returning str.
+        return PurePosixPath(Path(path).resolve().as_posix())
 
-    def path_absolute(self, path: PurePosixPath) -> str:
-        return str(Path(path).absolute())
+    def path_absolute(self, path: PurePosixPath) -> Any:
+        # Return PurePosixPath so Monty preserves PosixPath instead of returning str.
+        return PurePosixPath(Path(path).absolute().as_posix())
 
     def path_stat(self, path: PurePosixPath) -> StatResult:
         result = Path(path).stat()
@@ -203,6 +210,8 @@ class SandboxFilesystem(AbstractOS):
 
     # AbstractOS supplies Monty's bounded walk/glob implementation using the methods above.
     def getenv(self, key: str, default: str | None = None) -> str | None:
+        if key == "HOME":
+            return Path.home().as_posix()
         raise NotImplementedError
 
     def get_environ(self) -> dict[str, str]:

@@ -11,6 +11,7 @@ from fast_agent.command_actions import PluginCommandActionSpec, parse_plugin_com
 from fast_agent.plugins.models import (
     PluginPostUserTurnSpec,
     PluginToolCallReviewSpec,
+    PluginToolSpec,
 )
 from fast_agent.tools.environment_config import EnvironmentSpec
 
@@ -72,6 +73,7 @@ class PluginsSettings(BaseModel):
     marketplace_url: str | None = None
     marketplace_urls: list[str] | None = None
     config: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    tools_enabled: dict[str, bool] = Field(default_factory=dict)
 
     model_config = ConfigDict(extra="ignore")
 
@@ -349,6 +351,7 @@ class Settings(BaseSettings):
     _logger_path_explicit: bool = PrivateAttr(default=False)
     _plugin_post_user_turn: tuple[PluginPostUserTurnSpec, ...] = PrivateAttr(default=())
     _plugin_tool_call_review: tuple[PluginToolCallReviewSpec, ...] = PrivateAttr(default=())
+    _plugin_tools: tuple[PluginToolSpec, ...] = PrivateAttr(default=())
 
     def __init__(self, **values: Any) -> None:
         raw_mcp = values.get("mcp")

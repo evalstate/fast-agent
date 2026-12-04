@@ -13,7 +13,7 @@ import uuid
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from fast_agent.core.exceptions import EnvironmentStartupError
 from fast_agent.tools.execution_environment import (
@@ -38,6 +38,7 @@ from fast_agent.tools.transient_artifacts import (
 from fast_agent.utils.huggingface_hub import get_huggingface_hub_token
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from concurrent.futures import Future
 
 DEFAULT_HF_SANDBOX_IDLE_TIMEOUT = 10 * 60

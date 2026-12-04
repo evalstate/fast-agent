@@ -137,6 +137,7 @@ class MCPDefaultsSettings(BaseModel):
     protocol_mode: Literal["auto", "modern", "legacy"] = "auto"
     reconnect_on_disconnect: bool = True
     include_instructions: bool = True
+    definition_cache: bool = True
 
     model_config = ConfigDict(extra="forbid")
 
@@ -276,6 +277,12 @@ class MCPServerSettings(BaseModel):
     url: str | None = None
     """The URL for the server (e.g. for SSE/SHTTP transport)."""
 
+    disallow_private_networks: bool = False
+    """When True, enforce public HTTPS and block private/loopback DNS answers (unless allowed_local_origins)."""
+
+    allowed_local_origins: list[str] | None = None
+    """Optional normalized loopback origins (e.g. 'http://127.0.0.1:8080') permitted when disallow_private_networks is True."""
+
     connector_id: str | None = None
     """OpenAI Responses provider-managed connector identifier."""
 
@@ -308,6 +315,9 @@ class MCPServerSettings(BaseModel):
 
     include_instructions: bool = True
     """Whether to include this server's instructions in the system prompt (default: True)."""
+
+    definition_cache: bool = True
+    """Whether to cache tagged MCP tool definitions in memory and on disk (default: True)."""
 
     reconnect_on_disconnect: bool = True
     """Whether to automatically reconnect when the server session is terminated (e.g., 404).
@@ -537,6 +547,7 @@ class MCPSettings(BaseModel):
                 "protocol_mode",
                 "reconnect_on_disconnect",
                 "include_instructions",
+                "definition_cache",
             ):
                 if field not in raw_entry:
                     payload.pop(field, None)

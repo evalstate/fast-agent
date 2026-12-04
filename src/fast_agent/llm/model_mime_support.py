@@ -1,4 +1,5 @@
-from typing import Literal, Sequence
+from collections.abc import Sequence
+from typing import Literal
 
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.mime_utils import DOCUMENT_MIME_TYPES, normalize_mime_type
@@ -30,7 +31,6 @@ def provider_document_mime_override(
         Provider.OPENAI,
         Provider.AZURE,
         Provider.ALIYUN,
-        Provider.GOOGLE_OAI,
     }:
         return normalized_mime_type == "application/pdf"
 

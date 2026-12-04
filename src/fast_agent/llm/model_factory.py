@@ -159,7 +159,6 @@ _PROVIDER_CLASS_PATHS: dict[Provider, tuple[str, str]] = {
         "TencentEvalLLM",
     ),
     Provider.GENERIC: ("fast_agent.llm.provider.openai.llm_generic", "GenericLLM"),
-    Provider.GOOGLE_OAI: ("fast_agent.llm.provider.openai.llm_google_oai", "GoogleOaiLLM"),
     Provider.GOOGLE: ("fast_agent.llm.provider.google.llm_google_native", "GoogleNativeLLM"),
     Provider.HUGGINGFACE: (
         "fast_agent.llm.provider.openai.llm_huggingface",

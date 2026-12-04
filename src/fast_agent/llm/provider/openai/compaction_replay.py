@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Literal, Mapping, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
 from fast_agent.core.logging.json_serializer import snapshot_json_value
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 COMPACTION_REPLAY_SCHEMA = "fast-agent.openai-responses.compaction-replay"
 COMPACTION_REPLAY_VERSION = 1

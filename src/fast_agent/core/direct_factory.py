@@ -30,15 +30,12 @@ from fast_agent.core.validation import (
     normalize_agent_type_value,
 )
 from fast_agent.event_progress import ProgressAction
-from fast_agent.hooks.hook_messages import show_hook_failure
 from fast_agent.interfaces import (
     AgentProtocol,
     LLMFactoryProtocol,
     ModelFactoryFunctionProtocol,
 )
 from fast_agent.llm.model_factory import ModelFactory
-from fast_agent.tools.function_tool_loader import load_function_tools
-from fast_agent.tools.hook_loader import load_tool_runner_hooks
 from fast_agent.types import RequestParams
 
 if TYPE_CHECKING:
@@ -145,6 +142,8 @@ def _load_configured_function_tools(
 
     if not tools_config:
         return []
+
+    from fast_agent.tools.function_tool_loader import load_function_tools
 
     source_path = agent_data.get("source_path")
     base_path = Path(source_path).parent if source_path else None
@@ -405,6 +404,8 @@ def _tool_hook_context(agent: LlmAgent, runner: Any, message: Any) -> Any:
 
 
 def _after_turn_failure(ctx: Any, hook_name: str, error: Exception) -> None:
+    from fast_agent.hooks.hook_messages import show_hook_failure
+
     show_hook_failure(
         ctx,
         hook_name=hook_name,
@@ -472,6 +473,8 @@ def _apply_configured_tool_hooks(
 ) -> None:
     if not hooks_config:
         return
+    from fast_agent.tools.hook_loader import load_tool_runner_hooks
+
     base_path = Path(source_path).parent if source_path else None
     loaded_hooks = load_tool_runner_hooks(hooks_config, base_path)
     if loaded_hooks:

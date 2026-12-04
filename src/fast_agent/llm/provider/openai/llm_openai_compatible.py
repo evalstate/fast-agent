@@ -1,6 +1,6 @@
 from typing import Any
 
-from mcp import Tool
+from mcp_types import Tool
 
 from fast_agent.interfaces import ModelT
 from fast_agent.llm.fastagent_llm import FastAgentLLM

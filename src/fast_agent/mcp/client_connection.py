@@ -25,6 +25,7 @@ from mcp_types import (
     RequestParamsMeta,
     ResourceTemplateReference,
     TextContent,
+    Tool,
 )
 from mcp_types.version import LATEST_MODERN_VERSION, MODERN_PROTOCOL_VERSIONS
 
@@ -94,7 +95,7 @@ from fast_agent.mcp.url_elicitation_required import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from types import TracebackType
 
     from mcp.client.session import ClientSession
@@ -285,6 +286,18 @@ class MCPClientConnection:
         """Send a legacy health ping; modern runtimes never call this."""
         del read_timeout_seconds
         return await self.client.session.send_ping()
+
+    def seed_tool_listing(
+        self,
+        tools: Sequence[Tool],
+        *,
+        complete: bool = True,
+    ) -> None:
+        """Seed the SDK session's derived tool state from a persisted listing."""
+        self.client.session._absorb_tool_listing(
+            ListToolsResult(tools=list(tools)),
+            complete=complete,
+        )
 
     async def list_tools(
         self,

@@ -14,6 +14,7 @@ from abc import ABC
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -61,6 +62,7 @@ from fast_agent.agents.mcp_tool_presentation import (
 from fast_agent.agents.subagent_directive import resolve_subagent_directive
 from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.agents.tool_call_planning import PlannedToolCall, plan_tool_calls
+from fast_agent.command_actions.runtime import PluginRuntime, PluginRuntimeFacade
 from fast_agent.constants import (
     HUMAN_INPUT_TOOL_NAME,
     should_parallelize_tool_calls,
@@ -100,13 +102,14 @@ from fast_agent.mcp.tool_result_truncation import (
     bound_tool_result_for_llm,
     page_read_text_file_result,
 )
+from fast_agent.plugins.models import PluginToolContext, PluginToolSpec
 from fast_agent.ptc.catalog import (
     PtcBindings,
     ToolRoute,
     unavailable_tool_message,
 )
 from fast_agent.ptc.store import SandboxStore  # noqa: TC001 - runtime type hints
-from fast_agent.ptc.vocabulary import is_builtin_function_metadata
+from fast_agent.ptc.vocabulary import is_builtin_function_metadata, is_builtin_tool
 from fast_agent.skills import SKILLS_DEFAULT, SkillManifest
 from fast_agent.skills.registry import SkillRegistry
 from fast_agent.tools.codex_web_search import CodexWebSearchAdapter
@@ -167,6 +170,7 @@ if TYPE_CHECKING:
     from fast_agent.context import Context
     from fast_agent.mcp.app_integrations import AppServerConfig
     from fast_agent.mcp.background_wake import BackgroundWake
+    from fast_agent.mcp.definition_tags import PreparedToolTagContext
     from fast_agent.tools.execution_environment import (
         EnvironmentTemporaryArtifacts,
         ShellEnvironment,
@@ -306,6 +310,15 @@ class McpAgent(ABC, ToolAgent):
         # Register the interactive elicitation handler so local tools can call it
         # without importing MCP types. This avoids circular imports and ensures the callback is ready.
         self._register_mcp_elicitation_adapter()
+
+        self._plugin_tools_override: tuple[PluginToolSpec, ...] | None = None
+        self._plugin_config_override: dict[str, dict[str, Any]] | None = None
+        self._plugin_tool_sources: dict[str, str] = {}
+        # declared manifest tool name -> (currently installed tool name, FunctionTool)
+        self._owned_plugin_tools: dict[str, tuple[str, FunctionTool]] = {}
+        self._owned_plugin_specs: dict[str, PluginToolSpec] = {}
+        self._plugin_tool_runtime: PluginRuntime = self._build_plugin_tool_runtime()
+        self._sync_plugin_tools()
 
     def _managed_mcp_setup(
         self,
@@ -606,6 +619,10 @@ class McpAgent(ABC, ToolAgent):
         for server_name in self.list_attached_mcp_servers():
             if server_name not in attached:
                 await mcp_clone.attach_mcp_server(server_name=server_name)
+        mcp_clone.set_plugin_tools(
+            self._active_plugin_tool_specs(),
+            config=self._active_plugin_config(),
+        )
 
     @property
     def instruction_context(self) -> dict[str, str]:
@@ -2296,14 +2313,17 @@ class McpAgent(ABC, ToolAgent):
         tools: list[Tool] | None = None,
         *,
         refresh_tools: bool = False,
+        prepared_tool_tags: Mapping[str, PreparedToolTagContext] | None = None,
     ) -> PromptMessageExtended:
         with self._codex_web_search.turn(request_params):
             ptc_runtime = self._ptc.runtime()
             refresh_tools = refresh_tools or tools is None
             if ptc_runtime is not None:
                 if tools is None:
-                    # Refresh the catalogue so the source roster reflects this turn's tools.
-                    tools = (await self.list_tools()).tools
+                    # Refresh the catalogue so the source roster reflects this turn's tools,
+                    # and keep the matching prepared-tag sidecar from the same read.
+                    list_result, prepared_tool_tags = await self.list_tools_with_prepared_tags()
+                    tools = list_result.tools
                 # Only point the model at search when this request exposes the sandbox.
                 if any(tool.name == ptc_runtime.tool_name for tool in tools):
                     messages = self._ptc.with_tool_sources_notice(
@@ -2313,7 +2333,11 @@ class McpAgent(ABC, ToolAgent):
                         history=self.message_history,
                     )
             return await super()._generate_tool_turn_impl(
-                messages, request_params, tools, refresh_tools=refresh_tools
+                messages,
+                request_params,
+                tools,
+                refresh_tools=refresh_tools,
+                prepared_tool_tags=prepared_tool_tags,
             )
 
     def clear(self, *, clear_prompts: bool = False) -> None:
@@ -2333,17 +2357,60 @@ class McpAgent(ABC, ToolAgent):
 
     async def list_tools(self) -> ListToolsResult:
         """List all tools available to this agent, filtered by configuration."""
-        return await self._list_tools(discover_mcp=True)
+        result, _ = await self._list_tools_with_prepared_tags(discover_mcp=True)
+        return result
 
-    async def _list_tools(self, *, discover_mcp: bool) -> ListToolsResult:
+    async def list_tools_with_prepared_tags(
+        self,
+    ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
+        """List tools and capture an immutable prepared-tag sidecar from the same catalog read."""
+        return await self._list_tools_with_prepared_tags(discover_mcp=True)
+
+    async def _list_tools(self, *, discover_mcp: bool, refresh_mcp: bool = True) -> ListToolsResult:
+        result, _ = await self._list_tools_with_prepared_tags(
+            discover_mcp=discover_mcp,
+            refresh_mcp=refresh_mcp,
+        )
+        return result
+
+    async def _list_tools_with_prepared_tags(
+        self,
+        *,
+        discover_mcp: bool,
+        refresh_mcp: bool = True,
+    ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
         self._codex_web_search.sync()
         ptc_runtime = self._ptc.runtime()
-        mcp_tools = (
-            await self._get_filtered_mcp_tools()
-            if discover_mcp or self._aggregator.initialized
-            else []
+        use_aggregator_prepared_tags = (
+            "_get_filtered_mcp_tools" not in self.__dict__
+            and type(self)._get_filtered_mcp_tools is McpAgent._get_filtered_mcp_tools
+            and "list_tools" not in self._aggregator.__dict__
+            and type(self._aggregator).list_tools is MCPAggregator.list_tools
         )
-        # Resolve listed names to destinations before any await lets a refresh replace them.
+        if not refresh_mcp:
+            if use_aggregator_prepared_tags:
+                (
+                    aggregator_result,
+                    raw_prepared_tags,
+                ) = await self._aggregator.list_tools_with_prepared_tags(refresh=False)
+                mcp_tools = self._filter_namespaced_tools(aggregator_result.tools)
+            else:
+                raw_prepared_tags = MappingProxyType({})
+                mcp_tools = []
+        elif discover_mcp or self._aggregator.initialized:
+            if use_aggregator_prepared_tags:
+                (
+                    aggregator_result,
+                    raw_prepared_tags,
+                ) = await self._aggregator.list_tools_with_prepared_tags()
+                mcp_tools = self._filter_namespaced_tools(aggregator_result.tools)
+            else:
+                raw_prepared_tags = MappingProxyType({})
+                mcp_tools = await self._get_filtered_mcp_tools()
+        else:
+            raw_prepared_tags = MappingProxyType({})
+            mcp_tools = []
+        # Resolve listed names to destinations and prepared tags before any await lets a refresh replace them.
         mcp_catalog = self._aggregator.tool_catalog()
         mcp_routes = [
             ToolRoute(
@@ -2353,13 +2420,20 @@ class McpAgent(ABC, ToolAgent):
             )
             for tool in mcp_tools
         ]
+        prepared_tags: dict[str, PreparedToolTagContext] = {
+            tool.name: raw_prepared_tags[tool.name]
+            for tool in mcp_tools
+            if tool.name in raw_prepared_tags
+        }
         local_tools = await self._additional_runtime_tools()
         if ptc_runtime is None:
+            builtin_by_name = {tool.name: tool for tool in local_tools if is_builtin_tool(tool)}
+            effective_local_tools = [builtin_by_name.get(tool.name, tool) for tool in local_tools]
             merged_tools = list(mcp_tools)
             self._append_unique_tools(
-                merged_tools, {tool.name for tool in merged_tools}, local_tools
+                merged_tools, {tool.name for tool in merged_tools}, effective_local_tools
             )
-            return ListToolsResult(tools=merged_tools)
+            return ListToolsResult(tools=merged_tools), MappingProxyType(prepared_tags)
 
         tools = self._ptc.build_model_tools(
             ptc_runtime,
@@ -2370,24 +2444,50 @@ class McpAgent(ABC, ToolAgent):
             card_tool_names=self.card_tool_names,
             agent_tool_names=self.agent_backed_tools.keys(),
             events_sources=self.events_capable_servers(),
+            plugin_tool_sources=self._plugin_tool_sources,
             model_params=self._shell.resolve_shell_model_params(self._llm),
             shell_runtime_enabled=self._shell.shell_runtime_enabled,
             filesystem_tools=self._shell.filesystem_tool_names(),
             has_read_text_file_tool=self.has_filesystem_read_text_file_tool,
         )
-        return ListToolsResult(tools=tools)
+        for tool in tools:
+            route = self._ptc.alias_route(tool.name)
+            if route is not None and route.origin == "mcp" and route.name in raw_prepared_tags:
+                prepared_tags[tool.name] = raw_prepared_tags[route.name]
+        return ListToolsResult(tools=tools), MappingProxyType(prepared_tags)
+
+    async def _list_cached_tools(self) -> ListToolsResult:
+        return await self._list_tools(discover_mcp=False, refresh_mcp=False)
 
     async def tool_surface(self) -> ToolSurface:
         """Describe every tool the model can reach, including those only callable from PTC code."""
         model_tools = (await self.list_tools()).tools
         return self._ptc.tool_surface(model_tools, history=self.message_history)
 
+    async def cached_tool_surface(self) -> ToolSurface:
+        """Describe reachable tools from the in-memory catalog without triggering MCP refreshes."""
+        model_tools = (await self._list_cached_tools()).tools
+        return self._ptc.tool_surface(model_tools, history=self.message_history)
+
     def _displace_local_tool(self, original_name: str, displaced: FunctionTool) -> None:
         card_tool = original_name in self._card_tool_names
+        plugin_source = self._plugin_tool_sources.pop(original_name, None)
+        declared_name = next(
+            (
+                declared
+                for declared, (installed_name, _tool) in self._owned_plugin_tools.items()
+                if installed_name == original_name
+            ),
+            None,
+        )
         self.remove_tool(original_name)
         self.add_tool(displaced)
         if card_tool:
             self._card_tool_names.add(displaced.name)
+        if plugin_source is not None:
+            self._plugin_tool_sources[displaced.name] = plugin_source
+        if declared_name is not None:
+            self._owned_plugin_tools[declared_name] = (displaced.name, displaced)
 
     def reserve_ptc_builtin_name(self, name: str) -> bool:
         """Move an installed user function aside before installing a canonical PTC built-in."""
@@ -2405,7 +2505,229 @@ class McpAgent(ABC, ToolAgent):
             merged_tools.append(tool)
             existing_names.add(tool.name)
 
+    def set_plugin_tools(
+        self,
+        specs: Sequence[PluginToolSpec],
+        *,
+        config: Mapping[str, Mapping[str, Any]] | None = None,
+        force_reload: bool = False,
+    ) -> None:
+        """Update the active plugin tool specifications and config snapshot for this agent."""
+        self._plugin_tools_override = tuple(specs)
+        if config is not None:
+            self._plugin_config_override = {
+                plugin_name: dict(values) for plugin_name, values in config.items()
+            }
+        self._sync_plugin_tools(force_reload=force_reload)
+
+    def _active_plugin_tool_specs(self) -> tuple[PluginToolSpec, ...]:
+        if self._plugin_tools_override is not None:
+            return self._plugin_tools_override
+        settings = self.context.config if self.context is not None else None
+        if settings is None:
+            return ()
+        return settings._plugin_tools
+
+    def _active_plugin_config(self) -> dict[str, dict[str, Any]]:
+        if self._plugin_config_override is not None:
+            return {k: dict(v) for k, v in self._plugin_config_override.items()}
+        settings = self.context.config if self.context is not None else None
+        if settings is None:
+            return {}
+        return {k: dict(v) for k, v in settings.plugins.config.items()}
+
+    def _plugin_tool_session_cwd(self) -> Path:
+        if (
+            self._context is not None
+            and self._context.acp is not None
+            and self._context.acp.session_cwd
+        ):
+            return Path(self._context.acp.session_cwd).expanduser().resolve()
+        if self._shell.shell_environment is not None:
+            from fast_agent.tools.local_shell_executor import LocalEnvironment
+
+            if isinstance(self._shell.shell_environment, LocalEnvironment):
+                return self._shell.shell_environment.working_directory()
+        return (self.config.cwd or Path.cwd()).resolve()
+
+    def _ensure_plugin_runtime_target(self, target_agent_name: str) -> None:
+        if target_agent_name != self.name:
+            raise RuntimeError(
+                f"Plugin tool runtime is scoped to agent '{self.name}' "
+                f"and cannot target '{target_agent_name}'."
+            )
+
+    def _build_plugin_tool_runtime(self) -> PluginRuntime:
+        from fast_agent.core.instruction_refresh import rebuild_agent_instruction
+
+        async def _attach(
+            target_agent_name: str,
+            server_name: str,
+            server_config: MCPServerSettings | None,
+            options: MCPAttachOptions | None,
+        ) -> MCPAttachResult:
+            self._ensure_plugin_runtime_target(target_agent_name)
+            result = await self.attach_mcp_server(
+                server_name=server_name,
+                server_config=server_config,
+                options=options,
+            )
+            await rebuild_agent_instruction(self)
+            return result
+
+        async def _detach(target_agent_name: str, server_name: str) -> MCPDetachResult:
+            self._ensure_plugin_runtime_target(target_agent_name)
+            result = await self.detach_mcp_server(server_name)
+            await rebuild_agent_instruction(self)
+            return result
+
+        async def _list_attached(target_agent_name: str) -> list[str]:
+            self._ensure_plugin_runtime_target(target_agent_name)
+            return self.list_attached_mcp_servers()
+
+        async def _list_detached(target_agent_name: str) -> list[str]:
+            self._ensure_plugin_runtime_target(target_agent_name)
+            return self._aggregator.list_configured_detached_servers()
+
+        return PluginRuntimeFacade(
+            current_agent_name=self.name,
+            attach_mcp_server_callback=_attach,
+            detach_mcp_server_callback=_detach,
+            list_attached_mcp_servers_callback=_list_attached,
+            list_configured_detached_mcp_servers_callback=_list_detached,
+        )
+
+    def _make_plugin_tool_context_factory(
+        self, plugin_name: str
+    ) -> Callable[[], PluginToolContext]:
+        def _factory() -> PluginToolContext:
+            from fast_agent.config import get_settings
+
+            settings = (
+                self.context.config
+                if self.context is not None and self.context.config is not None
+                else get_settings()
+            )
+            plugin_config = self._active_plugin_config().get(plugin_name, {})
+            return PluginToolContext(
+                plugin_name=plugin_name,
+                agent_name=self.name,
+                settings=settings,
+                config=plugin_config,
+                session_cwd=self._plugin_tool_session_cwd(),
+                runtime=self._plugin_tool_runtime,
+            )
+
+        return _factory
+
+    def _reserved_runtime_tool_names(self) -> set[str]:
+        names = {
+            tool.name
+            for tool in (
+                *self._terminal_runtime_tools(),
+                *self._filesystem_runtime_tools(),
+                *self._image_gen_runtime_tools(),
+            )
+        }
+        skill_tool = self._skill_reader_fallback_tool()
+        if skill_tool is not None:
+            names.add(skill_tool.name)
+        elif self._skill_reader is not None:
+            names.add(READ_SKILL_TOOL_NAME)
+        human_tool = self._human_input_runtime_tool()
+        if human_tool is not None:
+            names.add(human_tool.name)
+        return names
+
+    def _sync_plugin_tools(self, *, force_reload: bool = False) -> None:
+        desired = {spec.name: spec for spec in self._active_plugin_tool_specs()}
+        reserved_runtime_names = self._reserved_runtime_tool_names()
+
+        reloaded_aliases: dict[str, str] = {}
+
+        # Tear down only plugin tools whose declared spec was removed/changed, force-reloaded, or lost ownership.
+        for declared_name, (installed_name, owned_tool) in list(self._owned_plugin_tools.items()):
+            current_spec = self._owned_plugin_specs.get(declared_name)
+            desired_spec = desired.get(declared_name)
+            still_installed = self._execution_tools.get(installed_name) is owned_tool
+            if (
+                force_reload
+                or desired_spec is None
+                or current_spec != desired_spec
+                or not still_installed
+                or installed_name in reserved_runtime_names
+            ):
+                if (
+                    installed_name != declared_name
+                    and desired_spec is not None
+                    and declared_name in self._execution_tools
+                ):
+                    reloaded_aliases[declared_name] = installed_name
+                if still_installed:
+                    self.remove_tool(installed_name)
+                if (
+                    installed_name != declared_name
+                    and self._ptc._displaced_functions.get(declared_name) is owned_tool
+                ):
+                    self._ptc._displaced_functions.pop(declared_name, None)
+                self._owned_plugin_tools.pop(declared_name, None)
+                self._owned_plugin_specs.pop(declared_name, None)
+                self._plugin_tool_sources.pop(installed_name, None)
+
+        if not desired:
+            return
+
+        from fast_agent.plugins.tools import (
+            build_plugin_function_tool,
+            invalidate_plugin_tool_modules,
+        )
+
+        if force_reload:
+            invalidate_plugin_tool_modules(desired.values())
+
+        for spec in desired.values():
+            owned_entry = self._owned_plugin_tools.get(spec.name)
+            if owned_entry is not None:
+                installed_name, owned_tool = owned_entry
+                if (
+                    not force_reload
+                    and self._owned_plugin_specs.get(spec.name) == spec
+                    and self._execution_tools.get(installed_name) is owned_tool
+                ):
+                    continue
+            target_name = reloaded_aliases.get(spec.name, spec.name)
+            if target_name in self._execution_tools or target_name in reserved_runtime_names:
+                self.logger.warning(
+                    "Skipping plugin tool due to name collision with existing tool",
+                    plugin_name=spec.plugin_name,
+                    tool_name=target_name,
+                )
+                continue
+            try:
+                fast_tool = build_plugin_function_tool(
+                    spec,
+                    context_factory=self._make_plugin_tool_context_factory(spec.plugin_name),
+                    force_reload=False,
+                )
+            except Exception as exc:
+                self.logger.warning(
+                    "Failed to load plugin tool",
+                    plugin_name=spec.plugin_name,
+                    tool_name=spec.name,
+                    handler=spec.handler,
+                    error=str(exc),
+                )
+                continue
+            if target_name != fast_tool.name:
+                fast_tool = fast_tool.model_copy(update={"name": target_name})
+                self._ptc._displaced_functions[spec.name] = fast_tool
+            self.add_tool(fast_tool, replace=False)
+            self._owned_plugin_tools[spec.name] = (fast_tool.name, fast_tool)
+            self._owned_plugin_specs[spec.name] = spec
+            self._plugin_tool_sources[fast_tool.name] = spec.plugin_name
+
     async def _additional_runtime_tools(self) -> list[Tool]:
+        self._sync_plugin_tools()
         tools = list((await super().list_tools()).tools)
         tools.extend(self._terminal_runtime_tools())
         tools.extend(self._filesystem_runtime_tools())

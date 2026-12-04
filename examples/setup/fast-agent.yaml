@@ -229,6 +229,7 @@ mcp:
     protocol_mode: auto # auto, modern, or legacy
     reconnect_on_disconnect: true
     include_instructions: true
+    definition_cache: true
 
   client:
     auto_sampling: true

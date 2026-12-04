@@ -328,13 +328,13 @@ async def _handle_mcp_list_command(
     manager,
     tokens: list[str] | None = None,
 ) -> str:
-    del ctx
     usage_error = _parse_mcp_list_arguments(tokens or ["list"], heading=heading)
     if usage_error:
         return usage_error
     if handler._list_attached_mcp_servers_callback is None:
         return "mcp\n\nRuntime MCP server listing is not available."
     outcome = await mcp_runtime_handlers.handle_mcp_list(
+        ctx,
         manager=manager,
         agent_name=handler.current_agent_name,
     )
