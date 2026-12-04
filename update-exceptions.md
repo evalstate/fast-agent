@@ -167,14 +167,57 @@ When upgrading any dependency listed below:
 
 ## `pydantic-monty`
 
-- **`sorted()` shim for `pathlib.Path` ordering (`src/fast_agent/ptc/runtime.py`)**
-  - `_PRELUDE` wraps builtin `sorted()` so `sorted(paths)` (e.g.
+- **`sorted()` shim for `pathlib.Path` ordering (`src/fast_agent/ptc/prompt.py`)**
+  - `BASE_PRELUDE` wraps builtin `sorted()` so `sorted(paths)` (e.g.
     `sorted(p.iterdir())`, `sorted(p.glob(...))`, `sorted(p.rglob(...))`) falls
     back to `key=lambda p: p.parts` when `key is None` and all elements are
     `pathlib.Path` instances.
   - Why: `pydantic-monty 1.7.0` does not implement rich ordering comparisons
-    (`<`, `<=`, `>`, `>=`) on `PosixPath`.
+    (`<`, `<=`, `>`, `>=`) on `PosixPath` (upstream PRs `#1471`, `#1543`).
   - Check on upgrade: test `pathlib.Path("a") < pathlib.Path("b")` inside Monty;
-    remove the `_PRELUDE` `sorted` wrapper once upstream supports `PosixPath`
+    remove the `BASE_PRELUDE` `sorted` wrapper once upstream supports `PosixPath`
     ordering.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
+
+- **`next()` shim for eager generator expressions (`src/fast_agent/ptc/prompt.py`)**
+  - `BASE_PRELUDE` wraps builtin `next()` so `next(iterator, *default)` wraps a
+    `list` in `iter(...)` before calling `_builtin_next`.
+  - Why: `pydantic-monty 1.7.0` evaluates generator expressions eagerly as `list`,
+    causing `next(x for x in ... if ...)` to fail with
+    `TypeError: 'list' object is not an iterator`.
+  - Check on upgrade: test `next(x for x in [1, 2] if x > 1)` inside Monty
+    without the `BASE_PRELUDE` wrapper; remove the `next` shim once generator
+    expressions evaluate to lazy iterators.
+  - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
+
+- **`PurePosixPath` return from `path_resolve()` / `path_absolute()` (`src/fast_agent/ptc/files.py`)**
+  - `SandboxFilesystem.path_resolve()` and `path_absolute()` return
+    `PurePosixPath` (typed `-> Any` over `AbstractOS`'s `-> str` annotation)
+    rather than `str`.
+  - Why: in `pydantic-monty 1.7.0`, returning `str` from `path_resolve` /
+    `path_absolute` hands a Python `str` back to sandbox code instead of a
+    `PosixPath`, breaking `Path(...).resolve().exists()`.
+  - Check on upgrade: check whether Monty wraps `str` returns from
+    `path_resolve` / `path_absolute` into `PosixPath` (or updates
+    `AbstractOS`'s return annotation to `PurePosixPath`); simplify when aligned.
+  - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
+
+- **Read-only `HOME` passthrough for `os.path.expanduser("~")` (`src/fast_agent/ptc/files.py`)**
+  - `SandboxFilesystem.__call__` allows `os.getenv("HOME")` (only `"HOME"`,
+    returning `Path.home().as_posix()` when `read=True`) while keeping all other
+    `os.getenv` / `os.environ` access blocked (`NOT_HANDLED`).
+  - Why: `pydantic-monty 1.7.0` implements `os.path.expanduser("~")` via
+    `os.getenv("HOME")` and lacks `Path.home()`.
+  - Check on upgrade: if Monty adds a dedicated home-dir OS callback or
+    `Path.home()` support, switch to that and remove the `os.getenv("HOME")`
+    special case.
+  - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
+
+- **Targeted Monty gap hints (`src/fast_agent/ptc/runtime.py`)**
+  - `_sandbox_gap_hint()` and `_syntax_error_result()` emit targeted hints for
+    `Path.home()`, `open(..., "x")` exclusive creation mode, and
+    `Source is too deeply nested`.
+  - Check on upgrade: remove individual hints as upstream Monty adds `Path.home()`,
+    exclusive file creation mode, or raises the parser nesting limit.
+  - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`,
+    `tests/unit/fast_agent/ptc/test_ptc_runtime.py`.

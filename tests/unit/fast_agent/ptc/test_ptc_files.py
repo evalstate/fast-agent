@@ -760,6 +760,81 @@ async def test_sorted_pathlib_paths_matches_cpython_ordering(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_path_resolve_and_absolute_return_path_objects(tmp_path: Path) -> None:
+    (tmp_path / "hello.txt").write_text("hi", encoding="utf-8")
+
+    async with _agent(tmp_path) as (agent, _):
+        result = await _run(
+            agent,
+            "r = pathlib.Path('hello.txt').resolve()\n"
+            "a = pathlib.Path('hello.txt').absolute()\n"
+            "print(json.dumps({\n"
+            "    'r_type': type(r).__name__,\n"
+            "    'r_exists': r.exists(),\n"
+            "    'a_type': type(a).__name__,\n"
+            "    'a_exists': a.exists(),\n"
+            "}))\n",
+        )
+        assert not result.is_error, _text(result)
+        payload = json.loads(_text(result).split("Output:\n", 1)[1])
+        assert payload == {
+            "r_type": "PosixPath",
+            "r_exists": True,
+            "a_type": "PosixPath",
+            "a_exists": True,
+        }
+
+
+@pytest.mark.asyncio
+async def test_expanduser_works_without_exposing_other_env_vars(tmp_path: Path) -> None:
+    expected_home = Path.home().as_posix()
+
+    async with _agent(tmp_path) as (agent, _):
+        expanded = await _run(agent, "os.path.expanduser('~/.fast-agent')")
+        assert not expanded.is_error, _text(expanded)
+        assert _value_text(expanded) == f"{expected_home}/.fast-agent"
+
+        blocked = await _run(agent, "os.getenv('PATH')")
+        assert blocked.is_error
+        assert "not supported" in _text(blocked)
+
+
+@pytest.mark.asyncio
+async def test_next_accepts_eager_generator_expressions(tmp_path: Path) -> None:
+    async with _agent(tmp_path) as (agent, _):
+        result = await _run(
+            agent,
+            "first = next(x for x in [1, 2, 3] if x > 1)\n"
+            "fallback = next((x for x in [1, 2, 3] if x > 9), 'none')\n"
+            "from_iter = next(iter(['a', 'b']))\n"
+            "print(json.dumps([first, fallback, from_iter]))\n",
+        )
+        assert not result.is_error, _text(result)
+        payload = json.loads(_text(result).split("Output:\n", 1)[1])
+        assert payload == [2, "none", "a"]
+
+        empty = await _run(agent, "next(x for x in [] if x)")
+        assert empty.is_error
+        assert "StopIteration" in _text(empty)
+
+
+@pytest.mark.asyncio
+async def test_targeted_monty_gap_hints(tmp_path: Path) -> None:
+    async with _agent(tmp_path) as (agent, _):
+        home_err = await _run(agent, "pathlib.Path.home()")
+        assert home_err.is_error
+        assert "os.path.expanduser" in _text(home_err)
+
+        glob_err = await _run(agent, "import glob\nglob.glob('*.py')")
+        assert glob_err.is_error
+        assert "Path.glob" in _text(glob_err)
+
+        excl_err = await _run(agent, "open('exclusive.txt', 'x')")
+        assert excl_err.is_error
+        assert "not os.path.exists" in _text(excl_err)
+
+
+@pytest.mark.asyncio
 async def test_slice_file_helper_reads_ranges_paths_and_non_utf8(tmp_path: Path) -> None:
     (tmp_path / "sample.py").write_text("alpha\nbeta\ngamma\ndelta\n", encoding="utf-8")
     (tmp_path / "empty.txt").write_text("", encoding="utf-8")
