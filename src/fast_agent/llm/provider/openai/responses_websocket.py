@@ -157,7 +157,7 @@ def _non_empty_string(value: Any) -> str | None:
     return strip_str_to_none(value)
 
 
-def _websocket_handshake_error_detail(body: bytes) -> str:
+def _websocket_handshake_error_detail(body: bytes | bytearray) -> str:
     text = body.decode("utf-8", errors="replace")
     try:
         payload = json.loads(text)

@@ -15,7 +15,7 @@ from pydantic_core import PydanticUndefined
 
 DOCS_ROOT = Path(__file__).resolve().parent
 GENERATED_DIR = DOCS_ROOT / "docs" / "_generated"
-SHARED_RESOURCES_DIR = DOCS_ROOT.parent / "resources" / "shared"
+SHARED_RESOURCES_DIR = DOCS_ROOT.parent / "src" / "fast_agent" / "resources" / "shared"
 SIGNATURE_MAX_WIDTH = 88
 
 
