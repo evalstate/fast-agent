@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import ast
 import re
-import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -93,53 +92,25 @@ def test_supporting_runtime_packages_do_not_import_ui() -> None:
 
 
 def test_shared_resources_single_source_of_truth() -> None:
-    """`resources/shared/` is the sole tracked source of truth; do not edit or track copies in src/."""
+    """`src/fast_agent/resources/shared/` is the sole source of truth for bundled shared resources."""
     src_shared = SRC_ROOT / "resources" / "shared"
     repo_shared = REPO_ROOT / "resources" / "shared"
-    assert repo_shared.is_dir(), "Expected resources/shared/ directory to exist"
-
-    # If a local editable build copied resources into src/fast_agent/resources/shared/,
-    # ensure they match resources/shared/ byte-for-byte with no extra files.
-    if src_shared.exists():
-        repo_files = {p.relative_to(repo_shared) for p in repo_shared.rglob("*") if p.is_file()}
-        src_files = {p.relative_to(src_shared) for p in src_shared.rglob("*") if p.is_file()}
-        assert src_files == repo_files, (
-            f"src/fast_agent/resources/shared/ diverged from resources/shared/: "
-            f"extra={src_files - repo_files}, missing={repo_files - src_files}"
-        )
-        for rel in sorted(repo_files):
-            assert (src_shared / rel).read_bytes() == (repo_shared / rel).read_bytes(), (
-                f"Duplicate manual edit detected in src/fast_agent/resources/shared/{rel}; "
-                "edit resources/shared/ instead."
-            )
-
-    # Ensure nothing under src/fast_agent/resources/shared/ is tracked in git.
-    git_dir = REPO_ROOT / ".git"
-    if git_dir.exists():
-        result = subprocess.run(
-            ["git", "ls-files", "src/fast_agent/resources/shared"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode == 0:
-            tracked = [line for line in result.stdout.splitlines() if line.strip()]
-            assert not tracked, (
-                "Do not track generated copies under src/fast_agent/resources/shared/:\n"
-                + "\n".join(tracked)
-            )
+    assert src_shared.is_dir(), "Expected src/fast_agent/resources/shared/ directory to exist"
+    assert not repo_shared.exists(), (
+        "Do not duplicate shared resources under root resources/shared/; "
+        "edit src/fast_agent/resources/shared/ directly."
+    )
 
 
 def test_update_exceptions_referenced_paths_exist() -> None:
-    """Keep update-exceptions.md aligned with real source files."""
-    exceptions_doc = REPO_ROOT / "update-exceptions.md"
+    """Keep docs/update-exceptions.md aligned with real source files."""
+    exceptions_doc = REPO_ROOT / "docs" / "update-exceptions.md"
     if not exceptions_doc.exists():
         return
     referenced = sorted(set(_SRC_PATH_RE.findall(exceptions_doc.read_text(encoding="utf-8"))))
-    assert referenced, "Expected update-exceptions.md to reference src/fast_agent/*.py paths"
+    assert referenced, "Expected docs/update-exceptions.md to reference src/fast_agent/*.py paths"
     missing = [p for p in referenced if not (REPO_ROOT / p).exists()]
     assert not missing, (
-        "update-exceptions.md references missing source files (update or remove stale entries):\n"
+        "docs/update-exceptions.md references missing source files (update or remove stale entries):\n"
         + "\n".join(missing)
     )
