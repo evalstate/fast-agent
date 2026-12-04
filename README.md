@@ -134,7 +134,7 @@ Verify your terminal's graphics protocol anytime with `fast-agent check terminal
 Extend `fast-agent` with reusable slash commands and post-turn displays via `fast-agent plugins add <name>` — including `usage-tracker` (`/stats`, `/cost`, `/performance`), `edit-assistant` (`/peek`, `/edit-last`), and `session-finder`:
 
 <p align="center">
-  <img src="docs/docs/assets/readme/stats-dashboard.png" alt="fast-agent /stats 30d output from the usage-tracker plugin showing tokens, cost, cache hit rate, model mix, and activity rhythm" width="760" />
+  <img src="docs/docs/assets/readme/stats-dashboard.png" alt="fast-agent /stats 7d output from the usage-tracker plugin showing tokens, cost, cache hit rate, model mix, and activity rhythm" width="760" />
 </p>
 
 ```bash
