@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import shlex
 from dataclasses import dataclass
-from typing import Iterable
+from typing import TYPE_CHECKING
 
 from fast_agent.command_actions import (
     PluginCommandActionImage,
@@ -11,6 +11,9 @@ from fast_agent.command_actions import (
     PluginCommandCompletion,
 )
 from fast_agent.mcp.helpers.content_helpers import get_text
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff")
 _MARKDOWN_IMAGE_RE = re.compile(r"!\[(?P<label>[^\]]*)\]\((?P<source>[^)\s]+)(?:\s+\"[^\"]*\")?\)")

@@ -196,7 +196,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Callable, Literal, assert_never
+from typing import TYPE_CHECKING, Any, Literal, assert_never
 
 from mcp import ListToolsResult, Tool
 from mcp_types import CallToolResult
@@ -242,7 +242,7 @@ from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.utils.async_utils import gather_with_cancel
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping
+    from collections.abc import Callable, Generator, Mapping
 
     from fast_agent.agents.agent_types import AgentConfig
     from fast_agent.agents.llm_agent import LlmAgent

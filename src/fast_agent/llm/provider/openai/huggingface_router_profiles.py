@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Literal, Mapping, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from fast_agent.llm.router_profiles import RouterProfileRegistry, RouterProfileRule
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from fast_agent.llm.reasoning_effort import ReasoningEffortSetting, ReasoningEffortSpec
 
 

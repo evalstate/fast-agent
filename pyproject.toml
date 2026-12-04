@@ -194,12 +194,17 @@ extend-select = [
     "SIM115",  # file context management
     "ASYNC230", # blocking file access in async functions
     "PLW1510", # explicit subprocess error policy
+    "UP006",   # builtin generics (list[str], dict[str, int])
+    "UP007",   # PEP 604 union syntax (X | None)
+    "UP035",   # collections.abc imports instead of deprecated typing aliases
 ]
 ignore=["E501"]
 
 # More lenient settings for existing code
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["ANN"]  # Don't require type annotations in tests
+# Intentionally exercises legacy typing.List / typing.Dict stub generation
+"tests/unit/fast_agent/ptc/test_ptc_function_values.py" = ["UP006", "UP035"]
 
 [tool.uv.workspace]
 members = [
