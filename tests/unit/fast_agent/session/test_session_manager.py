@@ -1020,7 +1020,7 @@ def test_resume_session_includes_hydrator_warnings_in_notices(tmp_path) -> None:
     )
     session = manager.create_session()
     payload = {
-        "schema_version": 2,
+        "schema_version": 8,
         "session_id": session.info.name,
         "created_at": session.info.created_at.isoformat(),
         "last_activity": session.info.last_activity.isoformat(),
