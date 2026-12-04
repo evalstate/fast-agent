@@ -948,7 +948,6 @@ class OpenAILLM(
         provider_requires_manual = self.provider in [
             Provider.GENERIC,
             Provider.OPENROUTER,
-            Provider.GOOGLE_OAI,
         ]
         if stream_mode == "manual" or provider_requires_manual:
             return await self._process_stream_manual(stream, model, capture_filename)

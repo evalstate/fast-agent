@@ -31,7 +31,6 @@ def provider_document_mime_override(
         Provider.OPENAI,
         Provider.AZURE,
         Provider.ALIYUN,
-        Provider.GOOGLE_OAI,
     }:
         return normalized_mime_type == "application/pdf"
 
