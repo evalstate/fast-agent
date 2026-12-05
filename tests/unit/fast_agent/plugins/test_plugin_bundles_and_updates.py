@@ -16,13 +16,16 @@ from fast_agent.config import get_settings, update_global_settings
 from fast_agent.marketplace.source_urls import resolve_tracking_marketplace_url
 from fast_agent.marketplace.update_status import is_update_applicable
 from fast_agent.plugins.marketplace import parse_marketplace_plugins
-from fast_agent.plugins.models import InstalledPluginSource
+from fast_agent.plugins.models import InstalledPluginSource, MarketplacePlugin
 from fast_agent.plugins.operations import (
     check_plugin_updates_in_roots,
     install_marketplace_plugin_sync,
 )
-from fast_agent.plugins.provenance import write_installed_plugin_source
-from fast_agent.plugins.updates import find_plugin_updates
+from fast_agent.plugins.provenance import (
+    read_installed_plugin_source,
+    write_installed_plugin_source,
+)
+from fast_agent.plugins.updates import _is_downgrade, find_plugin_updates
 from fast_agent.utils.versions import requirement_satisfied
 from tests.support.git_fixtures import git_run as _git
 
@@ -286,6 +289,12 @@ def test_find_plugin_updates_unpins_commit_sha_marketplace_url_for_branch_ref(
             "https://raw.githubusercontent.com/fast-agent-ai/card-packs/8671bab1e33273e60b5f5931ea83da92de00a6dd/marketplace.json",
         ),
         (
+            "https://raw.githubusercontent.com/fast-agent-ai/card-packs/8671bab1e33273e60b5f5931ea83da92de00a6dd/catalog/marketplace.json",
+            "https://github.com/fast-agent-ai/card-packs",
+            "main",
+            "https://raw.githubusercontent.com/fast-agent-ai/card-packs/main/catalog/marketplace.json",
+        ),
+        (
             "https://raw.githubusercontent.com/other/catalog/8671bab1e33273e60b5f5931ea83da92de00a6dd/marketplace.json",
             "https://github.com/fast-agent-ai/card-packs",
             "main",
@@ -367,3 +376,133 @@ def test_declined_offer_is_not_repeated(repo: Path, tmp_path: Path) -> None:
 )
 def test_requirement_satisfied(requirement: str, version: str, expected: bool) -> None:
     assert requirement_satisfied(requirement, version) is expected
+
+
+def test_install_keeps_marketplace_ref_separate_from_plugin_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fast_agent.marketplace.source_models import SourceCopyResult
+    from fast_agent.plugins import operations as plugin_operations
+
+    pinned_sha = "8671bab1e33273e60b5f5931ea83da92de00a6dd"
+    pinned_source_url = (
+        f"https://raw.githubusercontent.com/fast-agent-ai/card-packs/{pinned_sha}/marketplace.json"
+    )
+    plugin = MarketplacePlugin(
+        name="alpha",
+        description="alpha plugin",
+        repo_url="https://github.com/fast-agent-ai/card-packs",
+        repo_ref="release/v2",
+        repo_path="plugins/alpha",
+        source_url=pinned_source_url,
+    )
+
+    def fake_copy(
+        _plugin: MarketplacePlugin,
+        *,
+        destination_dir: Path,
+        pinned_revision: str | None = None,
+    ) -> SourceCopyResult[str]:
+        destination_dir.mkdir(parents=True, exist_ok=True)
+        (destination_dir / "plugin.yaml").write_text(
+            "schema_version: 1\nname: alpha\nversion: 1.0.0\ndescription: alpha\n"
+            "commands:\n  alpha:\n    description: Run\n    handler: ./commands.py:run\n",
+            encoding="utf-8",
+        )
+        (destination_dir / "commands.py").write_text(
+            "async def run(ctx):\n    return 'ok'\n", "utf-8"
+        )
+        return SourceCopyResult(
+            origin="remote",
+            commit="a" * 40,
+            path_oid="b" * 40,
+        )
+
+    monkeypatch.setattr(plugin_operations, "_copy_plugin_from_source", fake_copy)
+
+    # Without an explicit marketplace_ref, retain the working commit-pinned source_url
+    # rather than rewriting it to the plugin's release/v2 branch.
+    install_dir = install_marketplace_plugin_sync(plugin, destination_root=tmp_path / "default")
+    recorded = read_installed_plugin_source(install_dir)
+    assert recorded.source is not None
+    assert recorded.source.repo_ref == "release/v2"
+    assert recorded.source.source_url == pinned_source_url
+
+    # When the marketplace's own tracking ref is known, unpin to that ref, not plugin.repo_ref.
+    tracked_dir = install_marketplace_plugin_sync(
+        plugin,
+        destination_root=tmp_path / "tracked",
+        marketplace_ref="main",
+    )
+    tracked = read_installed_plugin_source(tracked_dir)
+    assert tracked.source is not None
+    assert tracked.source.repo_ref == "release/v2"
+    assert (
+        tracked.source.source_url
+        == "https://raw.githubusercontent.com/fast-agent-ai/card-packs/main/marketplace.json"
+    )
+
+
+@pytest.mark.parametrize(
+    ("installed", "available", "expected"),
+    [
+        ("1.2.0", "1.2.0-rc.1", True),
+        ("1.2.0-rc.2", "1.2.0-rc.1", True),
+        ("1.2.0-rc.1", "1.2.0", False),
+        ("1.2.0-rc.1", "1.2.0-rc.2", False),
+        ("1.2.0", "1.2.1-rc.1", False),
+        ("1.2.0-custom", "1.1.0-custom", True),
+        ("1.1.0-custom", "1.2.0-custom", False),
+    ],
+)
+def test_is_downgrade_handles_prereleases_and_fallback(
+    installed: str, available: str, expected: bool
+) -> None:
+    assert _is_downgrade(installed, available) is expected
+
+
+def test_find_plugin_updates_suppresses_prerelease_downgrade(tmp_path: Path) -> None:
+    root = tmp_path / "plugins"
+    plugin_dir = root / "alpha"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "plugin.yaml").write_text(
+        "schema_version: 1\nname: alpha\nversion: 1.2.0\ndescription: alpha\n"
+        "commands:\n  alpha:\n    description: Run\n    handler: ./commands.py:run\n",
+        encoding="utf-8",
+    )
+    (plugin_dir / "commands.py").write_text("async def run(ctx):\n    return 'ok'\n", "utf-8")
+    source_url = "https://raw.githubusercontent.com/fast-agent-ai/card-packs/main/marketplace.json"
+    write_installed_plugin_source(
+        plugin_dir,
+        InstalledPluginSource(
+            schema_version=1,
+            installed_via="marketplace",
+            source_origin="remote",
+            repo_url="https://github.com/fast-agent-ai/card-packs",
+            repo_ref="main",
+            repo_path="plugins/alpha",
+            source_url=source_url,
+            installed_commit="a" * 40,
+            installed_path_oid="b" * 40,
+            installed_revision="a" * 40,
+            installed_at="2026-12-02T17:46:23Z",
+            content_fingerprint="sha256:" + "0" * 64,
+        ),
+    )
+
+    def fetch_rc(_url: str) -> dict[str, object]:
+        return {
+            "command_plugins": [
+                {
+                    "name": "alpha",
+                    "description": "alpha",
+                    "repo_url": "https://github.com/fast-agent-ai/card-packs",
+                    "repo_ref": "main",
+                    "repo_path": "plugins/alpha",
+                    "version": "1.2.0-rc.1",
+                    "path_oid": "c" * 40,
+                }
+            ]
+        }
+
+    assert find_plugin_updates([root], fetch_payload=fetch_rc, fast_agent_version="0.10.79") == []

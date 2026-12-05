@@ -131,6 +131,7 @@ def install_marketplace_plugin_sync(
     destination_root: Path,
     replace_existing: bool = False,
     pinned_revision: str | None = None,
+    marketplace_ref: str | None = None,
 ) -> Path:
     destination_root = destination_root.resolve()
     destination_root.mkdir(parents=True, exist_ok=True)
@@ -153,17 +154,21 @@ def install_marketplace_plugin_sync(
             pinned_revision=pinned_revision,
         )
         manifest = load_plugin_manifest(staged_dir)
+        source_url = (
+            resolve_tracking_marketplace_url(
+                plugin.source_url,
+                repo_ref=marketplace_ref,
+            )
+            if marketplace_ref is not None
+            else plugin.source_url
+        )
         plugin = MarketplacePlugin(
             name=manifest.name,
             description=plugin.description,
             repo_url=plugin.repo_url,
             repo_ref=plugin.repo_ref,
             repo_path=plugin.repo_path,
-            source_url=resolve_tracking_marketplace_url(
-                plugin.source_url,
-                repo_url=plugin.repo_url,
-                repo_ref=plugin.repo_ref,
-            ),
+            source_url=source_url,
             bundle_name=plugin.bundle_name,
         )
         fingerprint = compute_plugin_content_fingerprint(staged_dir)

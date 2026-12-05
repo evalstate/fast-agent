@@ -193,6 +193,20 @@ def test_normalize_marketplace_url(url: str, expected: str) -> None:
             ".claude-plugin/marketplace.json",
             id="raw_preserves_slash_branch_for_marketplace_path",
         ),
+        pytest.param(
+            f"{_RAW}/example/skills/8671bab1e33273e60b5f5931ea83da92de00a6dd/catalog/marketplace.json",
+            "https://github.com/example/skills",
+            "8671bab1e33273e60b5f5931ea83da92de00a6dd",
+            "catalog/marketplace.json",
+            id="raw_splits_commit_sha_before_nested_marketplace_path",
+        ),
+        pytest.param(
+            "https://github.com/example/skills/blob/8671bab1e33273e60b5f5931ea83da92de00a6dd/catalog/marketplace.json",
+            "https://github.com/example/skills",
+            "8671bab1e33273e60b5f5931ea83da92de00a6dd",
+            "catalog/marketplace.json",
+            id="blob_splits_commit_sha_before_nested_marketplace_path",
+        ),
     ],
 )
 def test_parse_github_url(url: str, repo_url: str, repo_ref: str, repo_path: str) -> None:

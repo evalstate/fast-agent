@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://fast-agent.ai">
-    <img alt="fast-agent — The harness your model deserves." src="docs/docs/assets/readme/hero-banner.png" width="900" />
+    <img alt="fast-agent — The harness your model deserves." src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/hero-banner.png" width="900" />
   </a>
 </p>
 
@@ -59,7 +59,7 @@ Instead of serializing dozens of tool round-trips through the context window, **
 - **Persistent cell state**: keep structured intermediate values across sandbox turns via `store()` / `load()`.
 
 <p align="center">
-  <img src="docs/docs/assets/readme/ptc-tool-select.png" alt="fast-agent /tools select interactive picker connected to https://huggingface.co/mcp showing deferred PTC functions, token estimates, and typed Python stub preview" width="880" />
+  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/ptc-tool-select.png" alt="fast-agent /tools select interactive picker connected to https://huggingface.co/mcp showing deferred PTC functions, token estimates, and typed Python stub preview" width="880" />
 </p>
 
 See **[CLI Reference (`fast-agent go`)](https://fast-agent.ai/ref/go_command/)** and **[Configuration](https://fast-agent.ai/ref/config_file/)**.
@@ -72,7 +72,7 @@ Every harness decision in `fast-agent` is validated on **Terminal-Bench** and **
 
 <p align="center">
   <a href="https://fast-agent.ai/benchmarks/">
-    <img src="docs/docs/assets/readme/pareto-harnesses.png" alt="Terminal-Bench 4.1 Pareto frontier comparing fast-agent against Codex, Claude Code, and Grok Build" width="880" />
+    <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/pareto-harnesses.png" alt="Terminal-Bench 4.1 Pareto frontier comparing fast-agent against Codex, Claude Code, and Grok Build" width="880" />
   </a>
 </p>
 
@@ -99,7 +99,7 @@ Run `fast-agent -x` inside [Herdr](https://herdr.dev) / [`herdr-core`](https://g
 - **Prompt-cache keep-warm**: automatically keeps your provider prompt cache warm while waiting on long-running workers without mutating conversation history.
 
 <p align="center">
-  <img src="docs/docs/guides/herdr-coordination.png" alt="fast-agent coordinating child workers inside Herdr with PTC sandbox and live cache warming" width="880" />
+  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/guides/herdr-coordination.png" alt="fast-agent coordinating child workers inside Herdr with PTC sandbox and live cache warming" width="880" />
 </p>
 
 Read the **[Herdr Guide](https://fast-agent.ai/guides/herdr/)** and **[Prompt-Cache Keep-Warm Guide](https://fast-agent.ai/guides/cache_warming/)**.
@@ -113,7 +113,7 @@ Read the **[Herdr Guide](https://fast-agent.ai/guides/herdr/)** and **[Prompt-Ca
 Run `/mcp status` to inspect negotiated protocol era (`modern` / `legacy`), live `POST (JSON)` & `POST (SSE)` activity timelines, capability badges, and extension availability:
 
 <p align="center">
-  <img src="docs/docs/assets/readme/mcp-transport.png" alt="fast-agent /mcp status transport diagnostics showing Streamable HTTP JSON/SSE timelines, Skills over MCP, and MCP Events" width="880" />
+  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/mcp-transport.png" alt="fast-agent /mcp status transport diagnostics showing Streamable HTTP JSON/SSE timelines, Skills over MCP, and MCP Events" width="880" />
 </p>
 
 ### Live MCP Demonstration Servers
@@ -136,7 +136,7 @@ See **[MCP Transport Diagnostics](https://fast-agent.ai/mcp/mcp-inspect-transpor
 Pass `--image-gen` (or `--image-gen=<model>`) for built-in `generate_image` and `edit_image` tools across OpenAI/Codex, xAI, and Google. Generated images render inline via Kitty, Sixel, or halfcell graphics and scroll naturally with your terminal history — verify graphics support with `fast-agent check terminal --image`:
 
 <p align="center">
-  <img src="docs/docs/assets/readme/image-gen-terminal.png" alt="fast-agent --image-gen generating and rendering a retro cartoon space cat inline in the terminal" width="840" />
+  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/image-gen-terminal.png" alt="fast-agent --image-gen generating and rendering a retro cartoon space cat inline in the terminal" width="840" />
 </p>
 
 ---
@@ -150,7 +150,7 @@ Extend `fast-agent` with lightweight Python plugins installed globally or per-pr
 - **Usage & cost analytics (`usage-tracker`)**: `/stats`, `/cost`, and `/performance` with per-turn cost/TTFT bars and a multi-machine SQLite ledger, plus `edit-assistant` (`/peek`, `/edit-last`).
 
 <p align="center">
-  <img src="docs/docs/assets/readme/stats-dashboard.png" alt="fast-agent /stats 7d output from the usage-tracker plugin showing tokens, cost, cache hit rate, model mix, and activity rhythm" width="760" />
+  <img src="https://raw.githubusercontent.com/evalstate/fast-agent/main/docs/docs/assets/readme/stats-dashboard.png" alt="fast-agent /stats 7d output from the usage-tracker plugin showing tokens, cost, cache hit rate, model mix, and activity rhythm" width="760" />
 </p>
 
 ```bash

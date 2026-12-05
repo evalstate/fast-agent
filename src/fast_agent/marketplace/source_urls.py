@@ -213,6 +213,9 @@ def _split_github_ref_and_path(parts: "Sequence[str]") -> tuple[str, str] | None
     if len(parts) < 2:
         return None
 
+    if _COMMIT_SHA_RE.fullmatch(parts[0]):
+        return _github_ref_path_split(parts, repo_path_index=1)
+
     if parts[0] in _GITHUB_COMMON_SINGLE_SEGMENT_REFS:
         return _github_ref_path_split(parts, repo_path_index=1)
 
@@ -300,23 +303,21 @@ def parse_github_url(url: str | None) -> ParsedGitHubUrl | None:
 def resolve_tracking_marketplace_url(
     source_url: str | None,
     *,
-    repo_url: str,
+    repo_url: str | None = None,
     repo_ref: str | None,
 ) -> str | None:
-    """Unpin a commit-SHA GitHub marketplace URL when the entry tracks a moving ref."""
+    """Unpin a commit-SHA GitHub marketplace URL when a moving tracking ref is known."""
     if source_url is None or not repo_ref or _COMMIT_SHA_RE.fullmatch(repo_ref):
         return source_url
     parsed = parse_github_url(source_url)
-    normalized_repo_url = repo_url.rstrip("/")
-    if normalized_repo_url.endswith(".git"):
-        normalized_repo_url = normalized_repo_url[:-4]
-    if (
-        parsed is None
-        or parsed.repo_ref is None
-        or parsed.repo_url.casefold() != normalized_repo_url.casefold()
-        or not _COMMIT_SHA_RE.fullmatch(parsed.repo_ref)
-    ):
+    if parsed is None or parsed.repo_ref is None or not _COMMIT_SHA_RE.fullmatch(parsed.repo_ref):
         return source_url
+    if repo_url is not None:
+        normalized_repo_url = repo_url.rstrip("/")
+        if normalized_repo_url.endswith(".git"):
+            normalized_repo_url = normalized_repo_url[:-4]
+        if parsed.repo_url.casefold() != normalized_repo_url.casefold():
+            return source_url
     org_repo = parsed.repo_url.removeprefix("https://github.com/")
     encoded_path = "/".join(quote(part, safe="") for part in parsed.repo_path.split("/"))
     return f"https://{GITHUB_RAW_HOST}/{org_repo}/{quote(repo_ref, safe='/')}/{encoded_path}"
