@@ -1236,6 +1236,7 @@ class RichProgressDisplay:
             ProgressAction.READY,
             ProgressAction.LOADED,
             ProgressAction.RESOURCE_READ,
+            ProgressAction.UPDATED,
         }:
             # Keep lifecycle transitions visible very briefly, then clear them.
             # This prevents idle/inactive agents from permanently cluttering the board.

@@ -97,6 +97,12 @@ _interactive_detach_aggregator: ContextVar[object | None] = ContextVar(
     "fast_agent_interactive_task_detach_aggregator", default=None
 )
 
+type TaskProgressCallback = Callable[[float, float | None, str | None], Awaitable[None]]
+
+_mcp_task_progress_callback: ContextVar[TaskProgressCallback | None] = ContextVar(
+    "fast_agent_mcp_task_progress_callback", default=None
+)
+
 
 @contextmanager
 def use_interactive_task_detach(aggregator: object | None) -> Generator[None]:
@@ -116,6 +122,31 @@ def use_mcp_task_call_mode(mode: TaskCallMode) -> Generator[None]:
         yield
     finally:
         mcp_task_call_mode.reset(token)
+
+
+@contextmanager
+def use_mcp_task_progress_callback(
+    callback: TaskProgressCallback | None,
+) -> Generator[None]:
+    """Bind a tool progress callback to receive foreground MCP task status updates."""
+    token = _mcp_task_progress_callback.set(callback)
+    try:
+        yield
+    finally:
+        _mcp_task_progress_callback.reset(token)
+
+
+def _format_task_progress_message(entry: TaskEntry) -> str:
+    """Format a redacted single-line progress message for a foreground MCP task."""
+    if entry.status_message:
+        safe = redact_task_id(
+            entry.status_message,
+            remote_task_id=entry.remote_task_id,
+            handle=entry.handle,
+        ).strip()
+        if safe:
+            return f"{entry.handle} · {entry.status}: {safe}"
+    return f"{entry.handle} · {entry.status}"
 
 
 class McpTaskDetached(Exception):
@@ -1242,13 +1273,29 @@ class McpTaskManager(WakeSource):
         propagate to the caller.
         """
         deadline = time.monotonic() + max(0.0, budget)
+        progress_cb = _mcp_task_progress_callback.get()
+        last_reported: str | None = None
+
+        async def emit_progress() -> None:
+            nonlocal last_reported
+            if progress_cb is None:
+                return
+            msg = _format_task_progress_message(entry)
+            if msg == last_reported:
+                return
+            last_reported = msg
+            with suppress(Exception):
+                await progress_cb(0.0, None, msg)
 
         def interrupted() -> bool:
             return interrupt is not None and interrupt.is_set() and entry.status == "working"
 
+        await emit_progress()
+
         while True:
             if entry.pending_push_state is not None:
                 await self._drain_pending_push(entry, interactive=True, requests=requests)
+                await emit_progress()
             if entry.is_terminal:
                 return True
 
@@ -1261,6 +1308,7 @@ class McpTaskManager(WakeSource):
             )
             if not finished:
                 return False
+            await emit_progress()
             if entry.is_terminal or self._expire_if_ttl_elapsed(entry):
                 return True
 
@@ -1271,6 +1319,7 @@ class McpTaskManager(WakeSource):
                     await self._fulfill_entry_input_locked(entry, requests)
                 finally:
                     deadline += time.monotonic() - input_started
+                await emit_progress()
                 continue
 
             remaining = deadline - time.monotonic()

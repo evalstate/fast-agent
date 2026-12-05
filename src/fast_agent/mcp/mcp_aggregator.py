@@ -139,7 +139,11 @@ from fast_agent.mcp.tasks_extension import (
     UpdateTaskResult,
     server_supports_tasks,
 )
-from fast_agent.mcp.tasks_manager import McpTaskManager, TaskServerSnapshot
+from fast_agent.mcp.tasks_manager import (
+    McpTaskManager,
+    TaskServerSnapshot,
+    use_mcp_task_progress_callback,
+)
 from fast_agent.mcp.tool_execution_handler import NoOpToolExecutionHandler, ToolExecutionHandler
 from fast_agent.mcp.tool_permission_handler import (
     NoOpToolPermissionHandler,
@@ -2597,10 +2601,11 @@ class MCPAggregator(ContextDependent):
                                 content=[TextContent(type="text", text=mismatch)],
                             ),
                         )
-                result = await client.call_tool(
-                    progress_callback=progress_callback,
-                    **kwargs,
-                )
+                with use_mcp_task_progress_callback(progress_callback):
+                    result = await client.call_tool(
+                        progress_callback=progress_callback,
+                        **kwargs,
+                    )
             elif method_name == "read_resource":
                 result = await client.read_resource(**kwargs)
             else:

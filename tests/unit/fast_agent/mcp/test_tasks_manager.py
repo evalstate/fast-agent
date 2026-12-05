@@ -2119,3 +2119,56 @@ async def test_consume_false_keeps_terminal_updates_queued_for_model_wake() -> N
         assert waited.handle in text and cancelled.handle in text
     finally:
         await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_drive_foreground_emits_deduplicated_redacted_progress() -> None:
+    from fast_agent.mcp.tasks_manager import use_mcp_task_progress_callback
+
+    remote_id = "secret-remote-task-id-999"
+    req = _FakeTaskRequests()
+    req.responses.extend(
+        [
+            WorkingTaskResult(
+                taskId=remote_id,
+                status="working",
+                statusMessage=f"Step 1/2 for {remote_id}",
+                createdAt=_now(),
+                lastUpdatedAt=_now(),
+                ttlMs=600_000,
+                pollIntervalMs=10,
+            ),
+            WorkingTaskResult(
+                taskId=remote_id,
+                status="working",
+                statusMessage=f"Step 1/2 for {remote_id}",
+                createdAt=_now(),
+                lastUpdatedAt=_now(),
+                ttlMs=600_000,
+                pollIntervalMs=10,
+            ),
+            _completed(remote_id, "ok").model_copy(update={"status_message": "Done"}),
+        ]
+    )
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    reported: list[str | None] = []
+
+    async def on_progress(progress: float, total: float | None, message: str | None) -> None:
+        assert progress == 0.0 and total is None
+        reported.append(message)
+
+    try:
+        entry = manager.register_created(
+            server_name="srv", tool_name="run_job", created=_created(remote_id)
+        )
+        with use_mcp_task_progress_callback(on_progress):
+            finished = await manager._drive_foreground(entry, budget=5.0)
+        assert finished is True
+        assert reported == [
+            f"{entry.handle} · working: Building...",
+            f"{entry.handle} · working: Step 1/2 for {entry.handle}",
+            f"{entry.handle} · completed: Done",
+        ]
+        assert all(remote_id not in (msg or "") for msg in reported)
+    finally:
+        await manager.aclose()
