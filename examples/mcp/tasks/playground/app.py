@@ -136,6 +136,15 @@ def _get_room() -> RoomState:
     return registry.get_or_create(current_room_id.get())
 
 
+def _room_dashboard_url() -> str:
+    """Return the clickable browser dashboard URL for the active playground room."""
+    base = _trusted_base_url(current_request_origin.get()).rstrip("/")
+    room_id = current_room_id.get()
+    if room_id == PUBLIC_ROOM_ID:
+        return f"{base}/"
+    return f"{base}/?room={room_id}"
+
+
 def _extract_client_identity(ctx: ServerRequestContext[Any, Any]) -> dict[str, str | None]:
     client_params = ctx.session.client_params
     client_info = client_params.client_info if client_params is not None else None
@@ -995,9 +1004,11 @@ async def open_manual_task(
 )
 def tasks_test_plan() -> str:
     """Walk the user and agent through the full MCP Tasks interactive test plan."""
+    dashboard_url = _room_dashboard_url()
     return (
         "Let's walk through the MCP Tasks (SEP-2663) test plan one step at a time, "
-        "pausing after each step so I can observe the TUI and lab dashboard:\n"
+        "pausing after each step so I can observe the TUI and lab dashboard.\n"
+        f"Lab dashboard for this room (inspect/drive tasks live): {dashboard_url}\n"
         "1. Fast foreground completion: call run_job(name='quick-check', mode='task', steps=2, step_ms=200) "
         "and confirm it completes inline without detaching.\n"
         "2. Long-running task (detach & idle wake, or PTC inline progress): call run_job(name='nightly-eval', mode='task', steps=12, step_ms=1500). "
@@ -1020,8 +1031,10 @@ def tasks_test_plan() -> str:
 )
 def input_required_walkthrough() -> str:
     """Exercise form, URL, and detached manual input_required flows."""
+    dashboard_url = _room_dashboard_url()
     return (
-        "Let's test SEP-2663 input_required flows in order, pausing for my confirmation between each:\n"
+        "Let's test SEP-2663 input_required flows in order, pausing for my confirmation between each.\n"
+        f"Lab dashboard for this room (click Request form / Request URL for manual tasks): {dashboard_url}\n"
         "1. Form elicitation: call deploy_release(service='checkout-api', environment='prod', approval_mode='form').\n"
         "2. Out-of-band URL approval: call deploy_release(service='checkout-api', environment='prod', approval_mode='url').\n"
         "3. Detached manual input_required: call open_manual_task(title='operator-gate') and stop once detached "

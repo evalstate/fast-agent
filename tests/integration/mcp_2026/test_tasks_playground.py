@@ -1019,3 +1019,35 @@ def test_trusted_base_url_prefers_custom_domain_over_hf_space(
 
     monkeypatch.setenv("SPACE_HOST", "evalstate-mcp-tasks-playground.hf.space")
     assert mod._trusted_base_url() == "https://evalstate-mcp-tasks-playground.hf.space"
+
+
+def test_playground_prompts_include_room_dashboard_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prompt templates include the browser lab dashboard URL for public and private rooms."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "tasks_playground_app_url", PLAYGROUND_DIR / "app.py"
+    )
+    assert spec is not None and spec.loader is not None
+    sys.path.insert(0, str(PLAYGROUND_DIR))
+    try:
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        if str(PLAYGROUND_DIR) in sys.path:
+            sys.path.remove(str(PLAYGROUND_DIR))
+
+    monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
+    monkeypatch.setenv("SPACE_HOST", "mcp-tasks.fast-agent.ai")
+
+    assert "https://mcp-tasks.fast-agent.ai/" in mod.tasks_test_plan()
+    assert "https://mcp-tasks.fast-agent.ai/" in mod.input_required_walkthrough()
+
+    token = mod.current_room_id.set("demo-room-42")
+    try:
+        assert "https://mcp-tasks.fast-agent.ai/?room=demo-room-42" in mod.tasks_test_plan()
+        assert (
+            "https://mcp-tasks.fast-agent.ai/?room=demo-room-42" in mod.input_required_walkthrough()
+        )
+    finally:
+        mod.current_room_id.reset(token)

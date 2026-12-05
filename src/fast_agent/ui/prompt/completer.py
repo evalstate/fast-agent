@@ -1659,6 +1659,94 @@ class AgentCompleter(Completer):
         uris = self._server_result_list(result, server_name)
         return [str(uri) for uri in uris]
 
+    def _list_mcp_prompt_entries(self) -> list[tuple[str, str, str]]:
+        """Return cached (server_name, prompt_name, description) tuples for the active agent."""
+        cache_key = ("mcp_prompts", self.current_agent)
+        cached = self._completion_cache_get(cache_key)
+        if cached is not None:
+            return [
+                (
+                    str(c.display_text),
+                    c.text,
+                    str(c.display_meta_text),
+                )
+                for c in cached
+            ]
+
+        agent = self._current_agent_object()
+        if agent is None:
+            return []
+
+        from typing import Protocol, runtime_checkable
+
+        @runtime_checkable
+        class _PromptLister(Protocol):
+            async def list_prompts(self) -> Mapping[str, list[Any]]: ...
+
+        if not isinstance(agent, _PromptLister):
+            return []
+
+        raw = self._run_async_completion(agent.list_prompts)
+        if not isinstance(raw, Mapping):
+            return []
+
+        entries: list[tuple[str, str, str]] = []
+        cache_items: list[Completion] = []
+        for server_name, prompts in raw.items():
+            if not isinstance(prompts, list):
+                continue
+            for prompt in prompts:
+                if not prompt.name:
+                    continue
+                desc = " ".join(prompt.description.split()) if prompt.description else ""
+                entries.append((str(server_name), prompt.name, desc))
+                cache_items.append(
+                    Completion(prompt.name, display=str(server_name), display_meta=desc)
+                )
+
+        self._completion_cache_put(cache_key, cache_items)
+        return entries
+
+    def _complete_mcp_prompts(self, partial: str) -> list[Completion]:
+        """Complete attached MCP server prompts for `/prompt <name>`."""
+        entries = self._list_mcp_prompt_entries()
+        if not entries:
+            return []
+
+        reserved = {"list", "load"}
+        name_counts: dict[str, int] = {}
+        for _, prompt_name, _ in entries:
+            name_counts[prompt_name] = name_counts.get(prompt_name, 0) + 1
+
+        completions: list[Completion] = []
+        for server_name, prompt_name, desc in entries:
+            namespaced = f"{server_name}-{prompt_name}"
+            value = (
+                namespaced
+                if name_counts[prompt_name] > 1 or prompt_name.lower() in reserved
+                else prompt_name
+            )
+            if partial and not (
+                starts_with_casefold(value, partial)
+                or starts_with_casefold(prompt_name, partial)
+                or starts_with_casefold(namespaced, partial)
+            ):
+                continue
+            if desc:
+                short_desc = f"{desc[:61]}…" if len(desc) > 62 else desc
+                meta = f"{server_name} · {short_desc}"
+            else:
+                meta = f"MCP prompt ({server_name})"
+            completions.append(
+                Completion(
+                    value,
+                    start_position=-len(partial),
+                    display=value,
+                    display_meta=meta,
+                )
+            )
+        return completions
+
     def _list_mcp_skill_registry_choices(self) -> list[tuple[str, str, int]]:
         agent = self._current_agent_object()
         if agent is None:
