@@ -11,7 +11,10 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from token_accounting_validation import validate_artifacts, validate_atif
+try:
+    from scripts.token_accounting_validation import validate_artifacts, validate_atif
+except ModuleNotFoundError:
+    from token_accounting_validation import validate_artifacts, validate_atif
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_HARBOR_ROOT = Path("~/source/harbor").expanduser()

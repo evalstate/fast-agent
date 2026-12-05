@@ -26,8 +26,8 @@ uv tool install -U fast-agent-mcp
 # Verify providers, OAuth, and terminal capabilities
 fast-agent check
 
-# Start an interactive coding session with shell + programmatic tool calling (force PTC on)
-fast-agent -x --ptc
+# Start an interactive coding session with shell + programmatic tool calling
+fast-agent -x
 ```
 
 Common launch flags:
@@ -55,7 +55,7 @@ Inside a session, run shell commands with `!`, attach MCP servers with `/mcp con
 Instead of serializing dozens of tool round-trips through the context window, **`fast-agent`** lets models write concise async Python executed inside a fast [`pydantic-monty`](https://github.com/pydantic/monty) sandbox:
 
 - **Concurrent orchestration**: batch independent shell commands, file reads, and MCP calls with `asyncio.gather(...)`, then filter and aggregate before returning a compact summary.
-- **On-demand Tool Search (`search_tools`) & `/tools select`**: large MCP tool catalogs stay deferred behind deterministic BM25F lexical search (`--ptc`), keeping prompts lean while preserving full static type-checking inside the sandbox. Connect to a server like `fast-agent -x --ptc --url https://huggingface.co/mcp` (forcing PTC on) and run `/tools select` to inspect typed Python stubs, check token budgets, and attach specific functions (`^tool:<name>`) on demand.
+- **On-demand Tool Search (`search_tools`) & `/tools select`**: large MCP tool catalogs stay deferred behind deterministic BM25F lexical search (`--ptc`), keeping prompts lean while preserving full static type-checking inside the sandbox. Connect to a server like `fast-agent -x --url https://huggingface.co/mcp` and run `/tools select` to inspect typed Python stubs, check token budgets, and attach specific functions (`^tool:<name>`) on demand.
 - **Persistent cell state**: keep structured intermediate values across sandbox turns via `store()` / `load()`.
 
 <p align="center">
