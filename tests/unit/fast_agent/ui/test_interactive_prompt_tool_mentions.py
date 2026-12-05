@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from mcp_types import Tool
 
-from fast_agent.agents.agent_types import AgentType
-from fast_agent.core.agent_app import AgentRefreshResult
 from fast_agent.ptc.mentions import TOOL_DEFINITIONS_META
 from fast_agent.tools.tool_surface import (
     ProgrammaticSurface,
@@ -21,16 +19,22 @@ from fast_agent.ui.interactive_prompt import (
     PendingCommandExecution,
     PromptLoopRuntimeState,
 )
+from tests.unit.fast_agent.ui._interactive_prompt_stubs import (
+    StubAgent,
+    StubAgentApp,
+    patch_prompt_inputs,
+    run_prompt_loop,
+)
 
 if TYPE_CHECKING:
     from fast_agent.core.agent_app import AgentApp
     from fast_agent.ui.console_display import ConsoleDisplay
 
 
-class _Agent:
+class _ProgrammaticAgent(StubAgent):
     def __init__(self, *, programmatic: bool) -> None:
+        super().__init__()
         self.programmatic = programmatic
-        self.message_history: list[PromptMessageExtended] = []
 
     async def tool_surface(self) -> ToolSurface:
         if not self.programmatic:
@@ -57,40 +61,15 @@ class _Agent:
         )
 
 
-class _App:
+def _make_app() -> StubAgentApp:
     """Minimal prompt provider: ``main`` has no PTC, ``worker`` does."""
-
-    no_home_mode = False
-    missing_shell_cwd_policy_override = None
-
-    def __init__(self) -> None:
-        self.agents = {"main": _Agent(programmatic=False), "worker": _Agent(programmatic=True)}
-
-    async def refresh_if_needed(self) -> bool:
-        return False
-
-    def latest_refresh_result(self) -> AgentRefreshResult:
-        return AgentRefreshResult(changed=False)
-
-    def _agent(self, name: str) -> _Agent:
-        return self.agents[name]
-
-    def visible_agent_names(self, *, force_include: str | None = None) -> list[str]:
-        del force_include
-        return list(self.agents)
-
-    def visible_agent_types(self, *, force_include: str | None = None) -> dict[str, AgentType]:
-        del force_include
-        return dict.fromkeys(self.agents, AgentType.BASIC)
-
-    def registered_agent_names(self) -> list[str]:
-        return list(self.agents)
-
-    def registered_agents(self) -> dict[str, _Agent]:
-        return self.agents
-
-    def resolve_target_agent_name(self, agent_name: str | None = None) -> str | None:
-        return agent_name or "main"
+    return StubAgentApp(
+        {
+            "main": _ProgrammaticAgent(programmatic=False),
+            "worker": _ProgrammaticAgent(programmatic=True),
+        },
+        default_agent_name="main",
+    )
 
 
 @pytest.mark.asyncio
@@ -98,15 +77,8 @@ async def test_failed_mention_keeps_the_draft_and_sends_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     draft = "Use ^tool:typo to list jobs"
-    prefills: list[str] = []
-    inputs = iter([draft, "STOP"])
-
-    async def fake_get_enhanced_input(*_args: Any, **kwargs: Any) -> str:
-        prefills.append(kwargs.get("pre_populate_buffer", ""))
-        return next(inputs)
-
+    prompt_calls = patch_prompt_inputs(monkeypatch, [draft, "STOP"])
     printed: list[object] = []
-    monkeypatch.setattr(interactive_prompt, "get_enhanced_input", fake_get_enhanced_input)
     monkeypatch.setattr(interactive_prompt, "rich_print", printed.append)
     sent: list[object] = []
 
@@ -114,15 +86,15 @@ async def test_failed_mention_keeps_the_draft_and_sends_nothing(
         sent.append(payload)
         return "ok"
 
-    await InteractivePrompt().prompt_loop(
-        send_func=send,
+    await run_prompt_loop(
+        _make_app(),
         default_agent="worker",
         available_agents=["worker"],
-        prompt_provider=cast("Any", _App()),
+        send_func=send,
     )
 
     assert sent == []
-    assert prefills == ["", draft]
+    assert [call.get("pre_populate_buffer", "") for call in prompt_calls] == ["", draft]
     assert any("^tool:typo" in str(getattr(item, "plain", item)) for item in printed)
 
 
@@ -137,7 +109,7 @@ async def _hash_send(message: str) -> tuple[list[tuple[object, str]], str | None
         pending=PendingCommandExecution(hash_send_target="worker", hash_send_message=message),
         send_func=send,
         quiet_send_func=None,
-        prompt_provider=cast("AgentApp", _App()),
+        prompt_provider=cast("AgentApp", _make_app()),
         agent_name="main",
         display=cast("ConsoleDisplay", object()),
         current_result="",

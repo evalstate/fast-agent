@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from types import UnionType
@@ -1784,24 +1785,14 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
         self.tool_name_mapping = tool_name_mapping
 
         if schema_choice == ToolSchemaType.ANTHROPIC:
-            return (
-                self._convert_tools_anthropic_format(tool_list, tool_name_mapping),
-                tool_name_mapping,
-                name_policy,
-            )
-        if schema_choice == ToolSchemaType.DEFAULT:
-            return (
-                self._convert_tools_nova_format(tool_list, tool_name_mapping),
-                tool_name_mapping,
-                name_policy,
-            )
-        if schema_choice == ToolSchemaType.SYSTEM_PROMPT:
-            return (
-                self._convert_tools_system_prompt_format(tool_list, tool_name_mapping),
-                tool_name_mapping,
-                name_policy,
-            )
-        return None, tool_name_mapping, name_policy
+            payload = self._convert_tools_anthropic_format(tool_list, tool_name_mapping)
+        elif schema_choice == ToolSchemaType.DEFAULT:
+            payload = self._convert_tools_nova_format(tool_list, tool_name_mapping)
+        elif schema_choice == ToolSchemaType.SYSTEM_PROMPT:
+            payload = self._convert_tools_system_prompt_format(tool_list, tool_name_mapping)
+        else:
+            payload = None
+        return payload, tool_name_mapping, name_policy
 
     @staticmethod
     def _append_system_text(base_text: str | None, addition: str) -> str:
@@ -1965,17 +1956,13 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
         reasoning_effort: BedrockReasoningEffort | None,
         use_streaming: bool,
     ) -> tuple[BedrockMessage, bool]:
-        try:
-            return (
-                await self._invoke_bedrock_api(
-                    client,
-                    converse_args,
-                    model,
-                    schema_choice,
-                    use_streaming=use_streaming,
-                ),
-                reasoning_effort is not None,
+        def invoke():
+            return self._invoke_bedrock_api(
+                client, converse_args, model, schema_choice, use_streaming=use_streaming
             )
+
+        try:
+            return await invoke(), reasoning_effort is not None
         except _BOTOCORE_ERRORS as exc:
             if reasoning_effort is None or not _is_reasoning_effort_error(exc):
                 raise
@@ -1996,16 +1983,7 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
                     converse_args["inferenceConfig"] = retry_inference_config
                 retry_inference_config["temperature"] = params.temperature
 
-            return (
-                await self._invoke_bedrock_api(
-                    client,
-                    converse_args,
-                    model,
-                    schema_choice,
-                    use_streaming=use_streaming,
-                ),
-                False,
-            )
+            return await invoke(), False
 
     def _cache_successful_bedrock_attempt(
         self,
@@ -2493,58 +2471,26 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
         temp_last = self._copy_message_with_text(multipart_messages[-1], prompt_text)
         return [*multipart_messages[:-1], temp_last]
 
-    def _existing_assistant_structured_model(
-        self,
-        multipart_messages: list[PromptMessageExtended],
-        model: type[ModelT],
-    ) -> tuple[ModelT, PromptMessageExtended] | None:
+    @staticmethod
+    def _existing_assistant_structured[T](
+        messages: list[PromptMessageExtended],
+        parse: Callable[[PromptMessageExtended], tuple[T | None, PromptMessageExtended]],
+    ) -> tuple[T, PromptMessageExtended] | None:
         try:
-            if not multipart_messages or multipart_messages[-1].role != "assistant":
-                return None
-            parsed_model, parsed_mp = self._structured_from_multipart(multipart_messages[-1], model)
-            if parsed_model is None:
-                return None
-            return parsed_model, parsed_mp
+            if messages and messages[-1].role == "assistant":
+                value, message = parse(messages[-1])
+                if value is not None:
+                    return value, message
         except Exception:
-            return None
+            pass
+        return None
 
-    def _parse_required_structured_model(
-        self,
-        result: PromptMessageExtended,
-        model: type[ModelT],
-    ) -> tuple[ModelT, PromptMessageExtended]:
-        parsed_model, parsed_message = self._structured_from_multipart(result, model)
-        if parsed_model is None:
+    @staticmethod
+    def _require_structured[T](parsed: tuple[T | None, PromptMessageExtended]) -> T:
+        value, _ = parsed
+        if value is None:
             raise ValueError("structured parse returned None; triggering retry")
-        return parsed_model, parsed_message
-
-    def _existing_assistant_structured_schema(
-        self,
-        multipart_messages: list[PromptMessageExtended],
-        schema: dict[str, Any],
-    ) -> tuple[Any, PromptMessageExtended] | None:
-        try:
-            if not multipart_messages or multipart_messages[-1].role != "assistant":
-                return None
-            parsed_data, parsed_mp = self._structured_schema_from_multipart(
-                multipart_messages[-1],
-                schema,
-            )
-            if parsed_data is None:
-                return None
-            return parsed_data, parsed_mp
-        except Exception:
-            return None
-
-    def _parse_required_structured_schema(
-        self,
-        result: PromptMessageExtended,
-        schema: dict[str, Any],
-    ) -> tuple[Any, PromptMessageExtended]:
-        parsed, parsed_message = self._structured_schema_from_multipart(result, schema)
-        if parsed is None:
-            raise ValueError("structured parse returned None; triggering retry")
-        return parsed, parsed_message
+        return value
 
     async def _apply_prompt_provider_specific_structured(
         self,
@@ -2553,7 +2499,9 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
         request_params: RequestParams | None = None,
     ) -> tuple[ModelT | None, PromptMessageExtended]:
         """Apply structured output for Bedrock using prompt engineering with a simplified schema."""
-        existing = self._existing_assistant_structured_model(multipart_messages, model)
+        existing = self._existing_assistant_structured(
+            multipart_messages, lambda message: self._structured_from_multipart(message, model)
+        )
         if existing is not None:
             return existing
 
@@ -2579,8 +2527,9 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
                 structured_messages, request_params
             )
             try:
-                parsed_model, _ = self._parse_required_structured_model(result, model)
-                return parsed_model, result
+                return self._require_structured(
+                    self._structured_from_multipart(result, model)
+                ), result
             except Exception:
                 # One retry with stricter JSON-only guidance and simplified schema
                 try:
@@ -2609,7 +2558,10 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
         request_params: RequestParams | None = None,
         tools: list[Tool] | None = None,
     ) -> tuple[Any | None, PromptMessageExtended]:
-        existing = self._existing_assistant_structured_schema(multipart_messages, schema)
+        existing = self._existing_assistant_structured(
+            multipart_messages,
+            lambda message: self._structured_schema_from_multipart(message, schema),
+        )
         if existing is not None:
             return existing
 
@@ -2631,8 +2583,9 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
             )
             if result.tool_calls:
                 return None, result
-            parsed, _ = self._parse_required_structured_schema(result, schema)
-            return parsed, result
+            return self._require_structured(
+                self._structured_schema_from_multipart(result, schema)
+            ), result
         except Exception:
             retry_messages = self._structured_messages_with_prompt(
                 multipart_messages,

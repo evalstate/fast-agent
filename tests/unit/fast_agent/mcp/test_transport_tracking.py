@@ -327,3 +327,33 @@ def test_ping_request_variants_are_classified_as_ping(method: str) -> None:
     assert snapshot.stdio.last_message_summary == "ping"
     assert snapshot.stdio.activity_buckets[-1] == "ping"
     assert snapshot.stdio.request_count == 0
+
+
+def test_snapshot_builds_activity_buckets_only_for_active_channels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metrics = TransportChannelMetrics(bucket_seconds=60, bucket_count=2)
+    metrics.record_event(ChannelEvent(channel="stdio", event_type="error", detail="boom"))
+
+    built: list[str] = []
+    merged: list[tuple[str, ...]] = []
+    build = metrics._build_activity_buckets
+    merge = metrics._merge_activity_buckets
+
+    def spy_build(key, now):
+        built.append(key)
+        return build(key, now)
+
+    def spy_merge(keys, now):
+        merged.append(keys)
+        return merge(keys, now)
+
+    monkeypatch.setattr(metrics, "_build_activity_buckets", spy_build)
+    monkeypatch.setattr(metrics, "_merge_activity_buckets", spy_merge)
+
+    snapshot = metrics.snapshot()
+
+    assert snapshot.stdio is not None
+    assert snapshot.stdio.activity_buckets == ["none", "error"]
+    assert built == ["stdio"]
+    assert merged == []

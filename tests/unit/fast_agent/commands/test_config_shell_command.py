@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -17,9 +18,7 @@ from fast_agent.human_input.form_fields import FormSchema, IntegerField, StringF
 
 
 def test_build_shell_form_uses_minus_one_sentinel_for_show_all_lines() -> None:
-    current = ShellSettings(output_display_lines=None)
-    schema = _build_shell_form(current)
-
+    schema = _build_shell_form(ShellSettings(output_display_lines=None))
     field = schema.fields["output_display_lines"]
     assert isinstance(field, IntegerField)
     assert field.title == "Output Display Lines"
@@ -31,9 +30,7 @@ def test_build_shell_form_uses_minus_one_sentinel_for_show_all_lines() -> None:
 
 
 def test_build_shell_form_includes_write_text_file_mode_field() -> None:
-    current = ShellSettings(write_text_file_mode="off")
-    schema = _build_shell_form(current)
-
+    schema = _build_shell_form(ShellSettings(write_text_file_mode="off"))
     mode_field = schema.fields["write_text_file_mode"]
     assert isinstance(mode_field, StringField)
     assert mode_field.title == "Write Text File Mode"
@@ -43,40 +40,36 @@ def test_build_shell_form_includes_write_text_file_mode_field() -> None:
 
 
 @pytest.mark.parametrize(
-    ("field_name", "expected_default"),
+    ("field_name", "expected_default", "exact_maximum"),
     [
-        ("retained_output_max_bytes", 2 * 1024 * 1024),
-        ("durable_output_max_bytes", 2 * 1024 * 1024),
+        pytest.param("retained_output_max_bytes", 2 * 1024 * 1024, None, id="retained-quota"),
+        pytest.param("durable_output_max_bytes", 2 * 1024 * 1024, None, id="durable-quota"),
+        pytest.param(
+            "process_poll_max_wait_seconds",
+            DEFAULT_PROCESS_POLL_MAX_WAIT_SECONDS,
+            MAX_PROCESS_POLL_WAIT_SECONDS,
+            id="process-poll-wait-ceiling",
+        ),
     ],
 )
-def test_build_shell_form_allows_default_retained_output_quota(
+def test_build_shell_form_integer_field_bounds(
     field_name: str,
     expected_default: int,
+    exact_maximum: int | None,
 ) -> None:
-    current = ShellSettings()
-    schema = _build_shell_form(current)
-
+    schema = _build_shell_form(ShellSettings())
     field = schema.fields[field_name]
     assert isinstance(field, IntegerField)
     assert field.default == expected_default
     assert field.maximum is not None
-    assert field.maximum >= expected_default
-
-
-def test_build_shell_form_uses_managed_process_wait_ceiling() -> None:
-    current = ShellSettings()
-    schema = _build_shell_form(current)
-
-    field = schema.fields["process_poll_max_wait_seconds"]
-    assert isinstance(field, IntegerField)
-    assert field.default == DEFAULT_PROCESS_POLL_MAX_WAIT_SECONDS
-    assert field.maximum == MAX_PROCESS_POLL_WAIT_SECONDS
+    if exact_maximum is not None:
+        assert field.maximum == exact_maximum
+    else:
+        assert field.maximum >= expected_default
 
 
 def test_foreground_auto_await_setting_has_bounded_zero_opt_out() -> None:
-    current = ShellSettings()
-    schema = _build_shell_form(current)
-
+    schema = _build_shell_form(ShellSettings())
     field = schema.fields["foreground_auto_await_max_seconds"]
     assert isinstance(field, IntegerField)
     assert field.default == 30
@@ -98,17 +91,12 @@ def test_foreground_auto_await_setting_has_bounded_zero_opt_out() -> None:
     )
     with pytest.raises(ValueError):
         ShellSettings(foreground_auto_await_max_seconds=MAX_FOREGROUND_AUTO_AWAIT_SECONDS + 1)
-    with pytest.raises(
-        TypeError,
-        match="foreground_auto_await_max_seconds must be an integer",
-    ):
-        ShellSettings.model_validate({"foreground_auto_await_max_seconds": True})
-    for value in (-0.1, 0.9, 1.1):
+    for bad_value in (True, -0.1, 0.9, 1.1):
         with pytest.raises(
             TypeError,
             match="foreground_auto_await_max_seconds must be an integer",
         ):
-            ShellSettings.model_validate({"foreground_auto_await_max_seconds": value})
+            ShellSettings.model_validate({"foreground_auto_await_max_seconds": bad_value})
 
 
 def test_shell_settings_rejects_managed_process_wait_above_ceiling() -> None:
@@ -122,95 +110,103 @@ def test_shell_settings_rejects_managed_process_wait_above_ceiling() -> None:
         ShellSettings(process_poll_max_wait_seconds=MAX_PROCESS_POLL_WAIT_SECONDS + 1)
 
 
-def test_normalize_shell_updates_supports_none_zero_and_positive_line_modes() -> None:
-    updates_show_all = _normalize_shell_updates(
-        {
-            "timeout_seconds": 90,
-            "warning_interval_seconds": 30,
-            "output_display_lines": -1,
-            "output_byte_limit": 0,
-            "show_bash": True,
-        }
-    )
-    assert updates_show_all["output_display_lines"] is None
-
-    updates_show_none = _normalize_shell_updates(
-        {
-            "output_display_lines": 0,
-            "output_byte_limit": 0,
-            "show_bash": True,
-        }
-    )
-    assert updates_show_none["output_display_lines"] == 0
-
-    updates_show_some = _normalize_shell_updates(
-        {
-            "output_display_lines": 12,
-            "output_byte_limit": 0,
-            "show_bash": True,
-        }
-    )
-    assert updates_show_some["output_display_lines"] == 12
-
-
-def test_normalize_shell_updates_rejects_boolean_timeout_values() -> None:
-    updates = _normalize_shell_updates(
-        {
-            "timeout_seconds": True,
-            "warning_interval_seconds": False,
-            "output_display_lines": -1,
-            "output_byte_limit": 0,
-            "show_bash": True,
-        }
-    )
-
-    assert "timeout_seconds" not in updates
-    assert "warning_interval_seconds" not in updates
-
-
-def test_normalize_shell_updates_preserves_foreground_auto_await_opt_out() -> None:
-    updates = _normalize_shell_updates(
-        {
-            "output_display_lines": -1,
-            "output_byte_limit": 0,
-            "foreground_auto_await_max_seconds": 0,
-        }
-    )
-
-    assert updates["foreground_auto_await_max_seconds"] == 0
-
-
-def test_normalize_shell_updates_persists_filesystem_toggles() -> None:
-    updates = _normalize_shell_updates(
-        {
-            "output_display_lines": -1,
-            "output_byte_limit": 0,
-            "show_bash": True,
-            "enable_read_text_file": False,
-            "write_text_file_mode": "off",
-        }
-    )
-
-    assert updates["enable_read_text_file"] is False
-    assert updates["write_text_file_mode"] == "off"
-
-
-def test_normalize_shell_updates_persists_retained_output_settings() -> None:
-    updates = _normalize_shell_updates(
-        {
-            "output_display_lines": -1,
-            "output_byte_limit": 0,
-            "retain_truncated_output": False,
-            "retained_output_max_bytes": 4 * 1024 * 1024,
-            "durable_output_max_bytes": 8 * 1024 * 1024,
-            "prefer_local_shell": True,
-        }
-    )
-
-    assert updates["retain_truncated_output"] is False
-    assert updates["retained_output_max_bytes"] == 4 * 1024 * 1024
-    assert updates["durable_output_max_bytes"] == 8 * 1024 * 1024
-    assert updates["prefer_local_shell"] is True
+@pytest.mark.parametrize(
+    ("raw_input", "expected_present", "expected_absent"),
+    [
+        pytest.param(
+            {"timeout_seconds": 90, "warning_interval_seconds": 30, "output_display_lines": -1},
+            {"output_display_lines": None},
+            (),
+            id="show-all-lines-sentinel",
+        ),
+        pytest.param(
+            {"output_display_lines": 0},
+            {"output_display_lines": 0},
+            (),
+            id="show-no-lines",
+        ),
+        pytest.param(
+            {"output_display_lines": 12},
+            {"output_display_lines": 12},
+            (),
+            id="show-positive-lines",
+        ),
+        pytest.param(
+            {"timeout_seconds": True, "warning_interval_seconds": False},
+            {},
+            ("timeout_seconds", "warning_interval_seconds"),
+            id="rejects-boolean-timeouts",
+        ),
+        pytest.param(
+            {"foreground_auto_await_max_seconds": 0},
+            {"foreground_auto_await_max_seconds": 0},
+            (),
+            id="preserves-foreground-auto-await-opt-out",
+        ),
+        pytest.param(
+            {"enable_read_text_file": False, "write_text_file_mode": "off"},
+            {"enable_read_text_file": False, "write_text_file_mode": "off"},
+            (),
+            id="persists-filesystem-toggles",
+        ),
+        pytest.param(
+            {
+                "retain_truncated_output": False,
+                "retained_output_max_bytes": 4 * 1024 * 1024,
+                "durable_output_max_bytes": 8 * 1024 * 1024,
+                "prefer_local_shell": True,
+            },
+            {
+                "retain_truncated_output": False,
+                "retained_output_max_bytes": 4 * 1024 * 1024,
+                "durable_output_max_bytes": 8 * 1024 * 1024,
+                "prefer_local_shell": True,
+            },
+            (),
+            id="persists-retained-output-settings",
+        ),
+        pytest.param(
+            {"enable_read_text_file": True, "write_text_file_mode": "ON"},
+            {"write_text_file_mode": "on"},
+            (),
+            id="normalizes-uppercase-write-mode",
+        ),
+        pytest.param(
+            {"enable_read_text_file": True, "write_text_file_mode": "apply_patch"},
+            {"write_text_file_mode": "apply_patch"},
+            (),
+            id="accepts-apply-patch-mode",
+        ),
+        pytest.param(
+            {"enable_read_text_file": True, "write_text_file_mode": "yes"},
+            {"write_text_file_mode": "on"},
+            (),
+            id="uses-shared-write-mode-aliases",
+        ),
+        pytest.param(
+            {"enable_read_text_file": True, "write_text_file_mode": "sometimes"},
+            {"write_text_file_mode": "auto"},
+            (),
+            id="defaults-invalid-write-mode-to-auto",
+        ),
+    ],
+)
+def test_normalize_shell_updates(
+    raw_input: dict[str, Any],
+    expected_present: dict[str, Any],
+    expected_absent: tuple[str, ...],
+) -> None:
+    payload: dict[str, Any] = {
+        "output_display_lines": -1,
+        "output_byte_limit": 0,
+        "show_bash": True,
+        **raw_input,
+    }
+    updates = _normalize_shell_updates(payload)
+    for key, expected_value in expected_present.items():
+        assert updates[key] == expected_value
+    for key in expected_absent:
+        assert key not in updates
 
 
 def test_shell_config_save_preserves_fields_omitted_from_form(
@@ -243,82 +239,19 @@ shell_execution:
     assert shell["show_bash"] is False
 
 
-def test_normalize_shell_updates_uses_write_text_file_mode() -> None:
-    updates = _normalize_shell_updates(
-        {
-            "output_display_lines": -1,
-            "output_byte_limit": 0,
-            "show_bash": True,
-            "enable_read_text_file": True,
-            "write_text_file_mode": "ON",
-        }
-    )
-
-    assert updates["write_text_file_mode"] == "on"
-
-
-def test_shell_settings_write_text_file_mode_accepts_yaml_boolean_values() -> None:
-    assert (
-        ShellSettings.model_validate({"write_text_file_mode": False}).write_text_file_mode == "off"
-    )
-    assert ShellSettings.model_validate({"write_text_file_mode": True}).write_text_file_mode == "on"
-    assert (
-        ShellSettings.model_validate({"write_text_file_mode": "enable"}).write_text_file_mode
-        == "on"
-    )
-    assert (
-        ShellSettings.model_validate({"write_text_file_mode": "disable"}).write_text_file_mode
-        == "off"
-    )
-
-
-def test_normalize_shell_updates_accepts_apply_patch_mode() -> None:
-    updates = _normalize_shell_updates(
-        {
-            "output_display_lines": -1,
-            "output_byte_limit": 0,
-            "show_bash": True,
-            "enable_read_text_file": True,
-            "write_text_file_mode": "apply_patch",
-        }
-    )
-
-    assert updates["write_text_file_mode"] == "apply_patch"
-
-
-def test_normalize_shell_updates_uses_shared_write_text_file_mode_aliases() -> None:
-    updates = _normalize_shell_updates(
-        {
-            "output_display_lines": -1,
-            "output_byte_limit": 0,
-            "show_bash": True,
-            "enable_read_text_file": True,
-            "write_text_file_mode": "yes",
-        }
-    )
-
-    assert updates["write_text_file_mode"] == "on"
-
-
-def test_normalize_shell_updates_defaults_invalid_write_text_file_mode() -> None:
-    updates = _normalize_shell_updates(
-        {
-            "output_display_lines": -1,
-            "output_byte_limit": 0,
-            "show_bash": True,
-            "enable_read_text_file": True,
-            "write_text_file_mode": "sometimes",
-        }
-    )
-
-    assert updates["write_text_file_mode"] == "auto"
-
-
-def test_shell_settings_write_text_file_mode_accepts_apply_patch_string() -> None:
-    settings = ShellSettings.model_validate({"write_text_file_mode": "apply_patch"})
-    assert settings.write_text_file_mode == "apply_patch"
-
-
-def test_shell_settings_write_text_file_mode_accepts_edit_file_string() -> None:
-    settings = ShellSettings.model_validate({"write_text_file_mode": "edit_file"})
-    assert settings.write_text_file_mode == "edit_file"
+@pytest.mark.parametrize(
+    ("raw_mode", "expected_mode"),
+    [
+        pytest.param(False, "off", id="yaml-false"),
+        pytest.param(True, "on", id="yaml-true"),
+        pytest.param("enable", "on", id="alias-enable"),
+        pytest.param("disable", "off", id="alias-disable"),
+        pytest.param("apply_patch", "apply_patch", id="apply-patch"),
+        pytest.param("edit_file", "edit_file", id="edit-file"),
+    ],
+)
+def test_shell_settings_write_text_file_mode_validation(
+    raw_mode: object, expected_mode: str
+) -> None:
+    settings = ShellSettings.model_validate({"write_text_file_mode": raw_mode})
+    assert settings.write_text_file_mode == expected_mode

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence  # noqa: TC003 - runtime type hints on public exports
 from pathlib import Path  # noqa: TC003 - runtime type hints
+from typing import Any
 
 from fast_agent.cards.install import install_marketplace_card_pack_sync, validate_pack_source_dir
 from fast_agent.cards.models import (
     CARD_PACK_MANIFEST_FILENAME,
     CardPackUpdateInfo,
+    InstalledCardPackSource,
     MarketplaceCardPack,
     OwnershipConflictError,
 )
@@ -18,11 +20,7 @@ from fast_agent.cards.provenance import (
     read_installed_card_pack_source,
 )
 from fast_agent.marketplace import git_sources as marketplace_git_sources
-from fast_agent.marketplace.update_status import (
-    SKIPPED_DIRTY_DETAIL,
-    format_applied_update_detail,
-    is_update_applicable,
-)
+from fast_agent.marketplace.update_engine import apply_source_updates
 from fast_agent.paths import HomePaths  # noqa: TC001 - runtime type hints on public exports
 
 
@@ -63,58 +61,9 @@ def apply_card_pack_updates(
     home_paths: HomePaths,
     force: bool,
 ) -> list[CardPackUpdateInfo]:
-    destination_root = home_paths.card_packs.resolve()
-    owners = collect_installed_file_owners(destination_root)
-    head_cache: marketplace_git_sources.SourceHeadCache = {}
-    path_cache: marketplace_git_sources.SourcePathCache = {}
-    results: list[CardPackUpdateInfo] = []
+    owners = collect_installed_file_owners(home_paths.card_packs.resolve())
 
-    for update in updates:
-        refreshed = _evaluate_card_pack_update(
-            pack_dir=update.pack_dir,
-            index=update.index,
-            owners=owners,
-            head_cache=head_cache,
-            path_cache=path_cache,
-        )
-
-        if not is_update_applicable(refreshed.status):
-            results.append(refreshed)
-            continue
-
-        source = refreshed.managed_source
-        if source is None:
-            results.append(
-                CardPackUpdateInfo(
-                    index=refreshed.index,
-                    name=refreshed.name,
-                    pack_dir=refreshed.pack_dir,
-                    status="invalid_metadata",
-                    detail="missing source metadata",
-                )
-            )
-            continue
-
-        current_fingerprint = compute_card_pack_content_fingerprint(
-            home_paths.root,
-            source.installed_files,
-        )
-        is_dirty = current_fingerprint != source.content_fingerprint
-        if is_dirty and not force:
-            results.append(
-                CardPackUpdateInfo(
-                    index=refreshed.index,
-                    name=refreshed.name,
-                    pack_dir=refreshed.pack_dir,
-                    status="skipped_dirty",
-                    detail=SKIPPED_DIRTY_DETAIL,
-                    current_revision=refreshed.current_revision,
-                    available_revision=refreshed.available_revision,
-                    managed_source=source,
-                )
-            )
-            continue
-
+    def install(update: CardPackUpdateInfo, source: InstalledCardPackSource) -> dict[str, Any]:
         pack = MarketplaceCardPack(
             name=source.name,
             description=None,
@@ -125,72 +74,38 @@ def apply_card_pack_updates(
             source_url=source.source_url,
             bundle_name=None,
         )
-
-        try:
-            install_result = install_marketplace_card_pack_sync(
-                pack,
-                home_paths,
-                force,
-                True,
-                refreshed.available_revision,
-            )
-        except OwnershipConflictError as exc:
-            results.append(
-                CardPackUpdateInfo(
-                    index=refreshed.index,
-                    name=refreshed.name,
-                    pack_dir=refreshed.pack_dir,
-                    status="ownership_conflict",
-                    detail=str(exc),
-                    current_revision=refreshed.current_revision,
-                    available_revision=refreshed.available_revision,
-                    managed_source=source,
-                )
-            )
-            continue
-        except FileNotFoundError as exc:
-            results.append(
-                CardPackUpdateInfo(
-                    index=refreshed.index,
-                    name=refreshed.name,
-                    pack_dir=refreshed.pack_dir,
-                    status="source_path_missing",
-                    detail=str(exc),
-                    current_revision=refreshed.current_revision,
-                    available_revision=refreshed.available_revision,
-                    managed_source=source,
-                )
-            )
-            continue
-        except Exception as exc:
-            results.append(
-                CardPackUpdateInfo(
-                    index=refreshed.index,
-                    name=refreshed.name,
-                    pack_dir=refreshed.pack_dir,
-                    status="source_unreachable",
-                    detail=str(exc),
-                    current_revision=refreshed.current_revision,
-                    available_revision=refreshed.available_revision,
-                    managed_source=source,
-                )
-            )
-            continue
-
-        results.append(
-            CardPackUpdateInfo(
-                index=refreshed.index,
-                name=refreshed.name,
-                pack_dir=install_result.pack_dir,
-                status="updated",
-                detail=format_applied_update_detail(is_dirty=is_dirty, force=force),
-                current_revision=source.installed_revision,
-                available_revision=install_result.source.installed_revision,
-                managed_source=install_result.source,
-            )
+        install_result = install_marketplace_card_pack_sync(
+            pack,
+            home_paths,
+            force,
+            True,
+            update.available_revision,
         )
+        return {
+            "pack_dir": install_result.pack_dir,
+            "available_revision": install_result.source.installed_revision,
+            "managed_source": install_result.source,
+        }
 
-    return results
+    return apply_source_updates(
+        updates,
+        force=force,
+        evaluate=lambda update, head_cache, path_cache: _evaluate_card_pack_update(
+            pack_dir=update.pack_dir,
+            index=update.index,
+            owners=owners,
+            head_cache=head_cache,
+            path_cache=path_cache,
+        ),
+        fingerprint=lambda _update, source: compute_card_pack_content_fingerprint(
+            home_paths.root, source.installed_files
+        ),
+        install=install,
+        error_statuses=(
+            (OwnershipConflictError, "ownership_conflict"),
+            (FileNotFoundError, "source_path_missing"),
+        ),
+    )
 
 
 def _evaluate_card_pack_update(

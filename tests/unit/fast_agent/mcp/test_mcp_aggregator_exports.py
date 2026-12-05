@@ -1,6 +1,6 @@
 """Export, MRO, and runtime-annotation parity tests for MCPAggregator decomposition."""
 
-from typing import Any, get_type_hints
+from typing import Any
 
 import pytest
 from mcp import ReadResourceResult
@@ -46,20 +46,6 @@ def test_mcp_aggregator_reexports_match_extracted_modules() -> None:
 
 def test_mcp_aggregator_mro_is_preserved() -> None:
     assert MCPAggregator.__mro__ == (MCPAggregator, ContextDependent, object)
-
-
-def test_moved_models_preserve_runtime_type_hints() -> None:
-    status_hints = get_type_hints(ServerStatus)
-    assert "server_name" in status_hints
-    assert "transport_channels" in status_hints
-    assert "app_integration_config" in status_hints
-
-    stats_hints = get_type_hints(ServerStats)
-    assert "call_counts" in stats_hints
-    assert "last_call_at" in stats_hints
-
-    status = ServerStatus(server_name="demo")
-    assert status.server_name == "demo"
 
 
 @pytest.mark.asyncio

@@ -26,6 +26,7 @@ from fast_agent.agents.mcp_agent import (
     _effective_configured_servers,
 )
 from fast_agent.config import Settings, ShellSettings
+from fast_agent.config.shell import ShellWriteTextFileMode
 from fast_agent.constants import DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT
 from fast_agent.context import Context
 from fast_agent.core.exceptions import ModelConfigError
@@ -147,6 +148,10 @@ def test_shell_edit_tool_flags_follow_mode_contract() -> None:
         apply_patch=False,
         edit_file=False,
     )
+
+
+def _shell_agent_config(model: str) -> AgentConfig:
+    return AgentConfig(name="test", instruction="Instruction", servers=[], shell=True, model=model)
 
 
 def _make_agent_config() -> AgentConfig:
@@ -273,13 +278,7 @@ def _process_wait_maximum(agent: McpAgent) -> int:
 )
 async def test_default_process_wait_ceiling_is_cache_warm(model: str, ceiling: int) -> None:
     agent = McpAgent(
-        AgentConfig(
-            name="test",
-            instruction="Instruction",
-            servers=[],
-            shell=True,
-            model=model,
-        ),
+        _shell_agent_config(model),
         context=Context(),
     )
     try:
@@ -291,13 +290,7 @@ async def test_default_process_wait_ceiling_is_cache_warm(model: str, ceiling: i
 @pytest.mark.asyncio
 async def test_longer_model_poll_period_raises_default_wait_ceiling() -> None:
     agent = McpAgent(
-        AgentConfig(
-            name="test",
-            instruction="Instruction",
-            servers=[],
-            shell=True,
-            model="silent?poll_period=30",
-        ),
+        _shell_agent_config("silent?poll_period=30"),
         context=Context(),
     )
     await agent.attach_llm(ModelFactory.create_factory("silent?poll_period=30"))
@@ -315,13 +308,7 @@ async def test_longer_model_poll_period_raises_default_wait_ceiling() -> None:
 @pytest.mark.asyncio
 async def test_explicit_process_wait_ceiling_is_authoritative() -> None:
     agent = McpAgent(
-        AgentConfig(
-            name="test",
-            instruction="Instruction",
-            servers=[],
-            shell=True,
-            model="codexresponses.gpt-6-luna",
-        ),
+        _shell_agent_config("codexresponses.gpt-6-luna"),
         context=Context(
             config=Settings(shell_execution=ShellSettings(process_poll_max_wait_seconds=3600))
         ),
@@ -721,13 +708,7 @@ async def test_process_stream_metadata_is_not_rendered_as_shell_code() -> None:
 
 @pytest.mark.asyncio
 async def test_attach_media_auto_enables_after_anthropic_llm_attach() -> None:
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model="sonnet",
-    )
+    config = _shell_agent_config("sonnet")
     agent = McpAgent(config=config, context=Context())
 
     initial_tool_names = {tool.name for tool in (await agent.list_tools()).tools}
@@ -1060,32 +1041,35 @@ async def test_local_read_text_file_option_is_enabled_by_default() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "model_name",
+    ("model_name", "edit_tools"),
     [
-        "gpt-5.2",
-        "gpt-5.4",
-        "responses.gpt-5.4",
+        ("gpt-5.2", {"apply_patch"}),
+        ("gpt-5.4", {"apply_patch"}),
+        ("responses.gpt-5.4", {"apply_patch"}),
+        ("gpt-5", {"edit_file", "write_text_file"}),
+        ("gpt-5.0", {"edit_file", "write_text_file"}),
+        ("gpt-5.1", {"edit_file", "write_text_file"}),
+        ("sonnet", {"edit_file"}),
+        ("claude-3-5-haiku", {"edit_file"}),
+        ("claude-haiku-4-5", {"edit_file"}),
+        ("claude-sonnet-5", {"edit_file"}),
+        ("claude-opus-4-8", {"edit_file"}),
+        ("claude-fable-5", {"edit_file"}),
+        ("anthropic-vertex.claude-sonnet-4-6", {"edit_file"}),
+        ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", {"edit_file"}),
     ],
 )
-async def test_write_text_file_auto_mode_prefers_apply_patch_for_codex_family_models(
-    model_name: str,
+async def test_auto_mode_selects_file_tools_for_model(
+    model_name: str, edit_tools: set[str]
 ) -> None:
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model=model_name,
-    )
+    config = _shell_agent_config(model_name)
     agent = McpAgent(config=config, context=Context())
-
-    tool_names = {tool.name for tool in (await agent.list_tools()).tools}
-    assert "read_text_file" in tool_names
-    assert "write_text_file" not in tool_names
-    assert "apply_patch" in tool_names
-    assert "edit_file" not in tool_names
-
-    await agent._aggregator.close()
+    try:
+        tool_names = {tool.name for tool in (await agent.list_tools()).tools}
+        assert "read_text_file" in tool_names
+        assert tool_names & {"write_text_file", "edit_file", "apply_patch"} == edit_tools
+    finally:
+        await agent._aggregator.close()
 
 
 @pytest.mark.asyncio
@@ -1108,9 +1092,7 @@ async def test_write_text_file_auto_mode_prefers_apply_patch_for_codex_family_mo
     ],
 )
 async def test_gpt6_defaults_to_writer_editor_pair_with_shell_name(model_name: str) -> None:
-    config = AgentConfig(
-        name="test", instruction="Instruction", servers=[], shell=True, model=model_name
-    )
+    config = _shell_agent_config(model_name)
     agent = McpAgent(config=config, context=Context())
 
     tool_names = {tool.name for tool in (await agent.list_tools()).tools}
@@ -1129,9 +1111,7 @@ async def test_gpt6_defaults_to_writer_editor_pair_with_shell_name(model_name: s
 async def test_gpt6_sol_astra_use_freeform_shell_with_folding_capability(gpt6_model: str) -> None:
     agents = [
         McpAgent(
-            config=AgentConfig(
-                name="test", instruction="Instruction", servers=[], shell=True, model=model
-            ),
+            config=_shell_agent_config(model),
             context=Context(),
         )
         for model in (gpt6_model, "codexresponses.gpt-5.5")
@@ -1163,9 +1143,7 @@ async def test_gpt6_sol_astra_use_freeform_shell_with_folding_capability(gpt6_mo
 )
 async def test_gpt6_luna_selected_luna_exec_contract_is_named_shell(model_name: str) -> None:
     default_agent = McpAgent(
-        config=AgentConfig(
-            name="test", instruction="Instruction", servers=[], shell=True, model=model_name
-        ),
+        config=_shell_agent_config(model_name),
         context=Context(ptc_enabled=False),
     )
     try:
@@ -1178,9 +1156,7 @@ async def test_gpt6_luna_selected_luna_exec_contract_is_named_shell(model_name: 
         await default_agent._aggregator.close()
 
     agent = McpAgent(
-        config=AgentConfig(
-            name="test", instruction="Instruction", servers=[], shell=True, model=model_name
-        ),
+        config=_shell_agent_config(model_name),
         context=Context(
             config=Settings(shell_execution=ShellSettings(tool_profile="luna_exec")),
             ptc_enabled=False,
@@ -1208,9 +1184,7 @@ async def test_gpt6_luna_selected_luna_exec_contract_is_named_shell(model_name: 
 @pytest.mark.parametrize("model_name", ["codexresponses.gpt-6-astra", "responses.gpt-6-astra"])
 async def test_astra_explicit_apply_patch_overrides_writer_editor_default(model_name: str) -> None:
     settings = Settings(shell_execution=ShellSettings(write_text_file_mode="apply_patch"))
-    config = AgentConfig(
-        name="test", instruction="Instruction", servers=[], shell=True, model=model_name
-    )
+    config = _shell_agent_config(model_name)
     agent = McpAgent(config=config, context=Context(config=settings, ptc_enabled=False))
 
     tool_names = {tool.name for tool in (await agent.list_tools()).tools}
@@ -1234,9 +1208,7 @@ async def test_astra_explicit_apply_patch_overrides_writer_editor_default(model_
     ],
 )
 async def test_luna_defaults_to_writer_editor_pair_with_native_exec(model_name: str) -> None:
-    config = AgentConfig(
-        name="test", instruction="Instruction", servers=[], shell=True, model=model_name
-    )
+    config = _shell_agent_config(model_name)
     agent = McpAgent(config=config, context=Context())
 
     tool_names = {tool.name for tool in (await agent.list_tools()).tools}
@@ -1257,73 +1229,13 @@ async def test_luna_defaults_to_writer_editor_pair_with_native_exec(model_name: 
 @pytest.mark.parametrize("model_name", ["codexresponses.gpt-5.6-luna", "responses.gpt-5.6-luna"])
 async def test_luna_explicit_apply_patch_overrides_writer_editor_default(model_name: str) -> None:
     settings = Settings(shell_execution=ShellSettings(write_text_file_mode="apply_patch"))
-    config = AgentConfig(
-        name="test", instruction="Instruction", servers=[], shell=True, model=model_name
-    )
+    config = _shell_agent_config(model_name)
     agent = McpAgent(config=config, context=Context(config=settings))
 
     tool_names = {tool.name for tool in (await agent.list_tools()).tools}
     assert {LUNA_EXEC_TOOL_NAME, "process", "read_text_file", "apply_patch"} <= tool_names
     assert "write_text_file" not in tool_names
     assert "edit_file" not in tool_names
-
-    await agent._aggregator.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("model_name", ["gpt-5", "gpt-5.0", "gpt-5.1"])
-async def test_write_text_file_auto_mode_keeps_write_and_edit_for_pre_52_gpt5_models(
-    model_name: str,
-) -> None:
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model=model_name,
-    )
-    agent = McpAgent(config=config, context=Context())
-
-    tool_names = {tool.name for tool in (await agent.list_tools()).tools}
-    assert "read_text_file" in tool_names
-    assert "write_text_file" in tool_names
-    assert "edit_file" in tool_names
-    assert "apply_patch" not in tool_names
-
-    await agent._aggregator.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "model_name",
-    [
-        "sonnet",
-        "claude-3-5-haiku",
-        "claude-haiku-4-5",
-        "claude-sonnet-5",
-        "claude-opus-4-8",
-        "claude-fable-5",
-        "anthropic-vertex.claude-sonnet-4-6",
-        "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-    ],
-)
-async def test_write_text_file_auto_mode_uses_edit_only_for_anthropic_series_models(
-    model_name: str,
-) -> None:
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model=model_name,
-    )
-    agent = McpAgent(config=config, context=Context())
-
-    tool_names = {tool.name for tool in (await agent.list_tools()).tools}
-    assert "read_text_file" in tool_names
-    assert "write_text_file" not in tool_names
-    assert "edit_file" in tool_names
-    assert "apply_patch" not in tool_names
 
     await agent._aggregator.close()
 
@@ -1340,13 +1252,7 @@ async def test_write_text_file_auto_mode_uses_edit_only_for_anthropic_series_mod
 async def test_deepseek_uses_catalog_driven_shell_and_writer_editor_contract(
     model_name: str,
 ) -> None:
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model=model_name,
-    )
+    config = _shell_agent_config(model_name)
     agent = McpAgent(config=config, context=Context())
 
     tools = {tool.name: tool for tool in (await agent.list_tools()).tools}
@@ -1367,13 +1273,7 @@ async def test_deepseek_uses_catalog_driven_shell_and_writer_editor_contract(
 @pytest.mark.asyncio
 async def test_explicit_edit_mode_overrides_deepseek_writer_editor_default() -> None:
     settings = Settings(shell_execution=ShellSettings(write_text_file_mode="edit_file"))
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model="deepseek.deepseek-v4-flash",
-    )
+    config = _shell_agent_config("deepseek.deepseek-v4-flash")
     agent = McpAgent(config=config, context=Context(config=settings))
 
     tool_names = {tool.name for tool in (await agent.list_tools()).tools}
@@ -1385,13 +1285,7 @@ async def test_explicit_edit_mode_overrides_deepseek_writer_editor_default() -> 
 
 @pytest.mark.asyncio
 async def test_attaching_deepseek_rebuilds_shell_and_file_tool_contract() -> None:
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model="qwen35",
-    )
+    config = _shell_agent_config("qwen35")
     agent = McpAgent(config=config, context=Context())
 
     initial = {tool.name for tool in (await agent.list_tools()).tools}
@@ -1410,34 +1304,31 @@ async def test_attaching_deepseek_rebuilds_shell_and_file_tool_contract() -> Non
 
 
 @pytest.mark.asyncio
-async def test_explicit_edit_file_mode_hides_writer_for_other_models() -> None:
-    settings = Settings(shell_execution=ShellSettings(write_text_file_mode="edit_file"))
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model="qwen35",
-    )
+@pytest.mark.parametrize(
+    ("model", "mode", "expected_tools"),
+    [
+        ("qwen35", "edit_file", {"edit_file"}),
+        ("qwen35", "apply_patch", {"apply_patch"}),
+        ("sonnet", "on", {"write_text_file", "edit_file"}),
+        ("qwen35", "off", set()),
+    ],
+)
+async def test_explicit_file_tool_mode_overrides_model_defaults(
+    model: str, mode: ShellWriteTextFileMode, expected_tools: set[str]
+) -> None:
+    settings = Settings(shell_execution=ShellSettings(write_text_file_mode=mode))
+    config = _shell_agent_config(model)
     agent = McpAgent(config=config, context=Context(config=settings))
-
-    tool_names = {tool.name for tool in (await agent.list_tools()).tools}
-    assert "write_text_file" not in tool_names
-    assert "edit_file" in tool_names
-    assert "apply_patch" not in tool_names
-
-    await agent._aggregator.close()
+    try:
+        tool_names = {tool.name for tool in (await agent.list_tools()).tools}
+        assert tool_names & {"write_text_file", "edit_file", "apply_patch"} == expected_tools
+    finally:
+        await agent._aggregator.close()
 
 
 @pytest.mark.asyncio
 async def test_write_text_file_auto_mode_remains_enabled_for_qwen35() -> None:
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model="qwen35",
-    )
+    config = _shell_agent_config("qwen35")
     agent = McpAgent(config=config, context=Context())
 
     tool_names = {tool.name for tool in (await agent.list_tools()).tools}
@@ -1465,56 +1356,10 @@ async def test_write_text_file_auto_mode_uses_context_default_model_when_agent_m
 
 
 @pytest.mark.asyncio
-async def test_apply_patch_mode_explicitly_enables_tool() -> None:
-    settings = Settings(shell_execution=ShellSettings(write_text_file_mode="apply_patch"))
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model="qwen35",
-    )
-    agent = McpAgent(config=config, context=Context(config=settings))
-
-    tool_names = {tool.name for tool in (await agent.list_tools()).tools}
-    assert "apply_patch" in tool_names
-    assert "write_text_file" not in tool_names
-    assert "edit_file" not in tool_names
-
-    await agent._aggregator.close()
-
-
-@pytest.mark.asyncio
 async def test_write_text_file_mode_on_enables_tool_for_codex_models() -> None:
     settings = Settings(shell_execution=ShellSettings(write_text_file_mode="on"))
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model="codexplan",
-    )
+    config = _shell_agent_config("codexplan")
     agent = McpAgent(config=config, context=Context(config=settings, ptc_enabled=False))
-
-    tool_names = {tool.name for tool in (await agent.list_tools()).tools}
-    assert "write_text_file" in tool_names
-    assert "edit_file" in tool_names
-    assert "apply_patch" not in tool_names
-
-    await agent._aggregator.close()
-
-
-@pytest.mark.asyncio
-async def test_write_text_file_mode_on_restores_tool_for_anthropic_models() -> None:
-    settings = Settings(shell_execution=ShellSettings(write_text_file_mode="on"))
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model="sonnet",
-    )
-    agent = McpAgent(config=config, context=Context(config=settings))
 
     tool_names = {tool.name for tool in (await agent.list_tools()).tools}
     assert "write_text_file" in tool_names
@@ -1527,13 +1372,7 @@ async def test_write_text_file_mode_on_restores_tool_for_anthropic_models() -> N
 @pytest.mark.asyncio
 async def test_default_shell_profile_exposes_facades_with_file_tools() -> None:
     settings = Settings()
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model="sonnet",
-    )
+    config = _shell_agent_config("sonnet")
     agent = McpAgent(config=config, context=Context(config=settings))
 
     tool_names = {tool.name for tool in (await agent.list_tools()).tools}
@@ -1561,13 +1400,7 @@ async def test_minimal_shell_extended_guidance_is_gpt56_specific(
     model: str,
     expects_extended_guidance: bool,
 ) -> None:
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model=model,
-    )
+    config = _shell_agent_config(model)
     agent = McpAgent(config=config, context=Context(config=Settings()))
 
     tools = {tool.name: tool for tool in (await agent.list_tools()).tools}
@@ -1633,26 +1466,6 @@ async def test_minimal_process_planned_metadata_matches_runtime_dispatch() -> No
 
 
 @pytest.mark.asyncio
-async def test_write_text_file_mode_off_disables_tool_even_for_non_codex_models() -> None:
-    settings = Settings(shell_execution=ShellSettings(write_text_file_mode="off"))
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model="qwen35",
-    )
-    agent = McpAgent(config=config, context=Context(config=settings))
-
-    tool_names = {tool.name for tool in (await agent.list_tools()).tools}
-    assert "write_text_file" not in tool_names
-    assert "edit_file" not in tool_names
-    assert "apply_patch" not in tool_names
-
-    await agent._aggregator.close()
-
-
-@pytest.mark.asyncio
 async def test_local_write_text_file_option_can_be_disabled() -> None:
     settings = Settings(shell_execution=ShellSettings(write_text_file_mode="off"))
     config = AgentConfig(name="test", instruction="Instruction", servers=[], shell=True)
@@ -1697,75 +1510,71 @@ async def test_skills_fallback_to_read_skill_when_local_read_text_file_disabled(
     await agent._aggregator.close()
 
 
+def _filesystem_tool(name: str, description: str) -> Tool:
+    properties = {"path": {"type": "string"}}
+    if name == "write_text_file":
+        properties["content"] = {"type": "string"}
+    return Tool(
+        name=name,
+        description=description,
+        input_schema={"type": "object", "properties": properties},
+    )
+
+
+class _ACPFilesystemRuntime:
+    def __init__(self) -> None:
+        self.tools = [
+            _filesystem_tool("read_text_file", "ACP read tool"),
+            _filesystem_tool("write_text_file", "ACP write tool"),
+        ]
+
+    async def read_text_file(
+        self,
+        arguments: dict[str, object] | None = None,
+        tool_use_id: str | None = None,
+    ) -> CallToolResult:
+        del arguments, tool_use_id
+        return CallToolResult(content=[TextContent(type="text", text="acp")], is_error=False)
+
+    async def write_text_file(
+        self,
+        arguments: dict[str, object] | None = None,
+        tool_use_id: str | None = None,
+    ) -> CallToolResult:
+        del tool_use_id
+        assert arguments is not None
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"acp-write:{arguments['path']}")],
+            is_error=False,
+        )
+
+    def metadata(self) -> dict[str, object]:
+        return {
+            "variant": "acp_filesystem",
+            "tools": ["read_text_file", "write_text_file"],
+        }
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, object] | None = None,
+        tool_use_id: str | None = None,
+        *,
+        request_params: object | None = None,
+    ) -> CallToolResult:
+        del request_params
+        if name == "read_text_file":
+            return await self.read_text_file(arguments, tool_use_id)
+        if name == "write_text_file":
+            return await self.write_text_file(arguments, tool_use_id)
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"unsupported: {name}")],
+            is_error=True,
+        )
+
+
 @pytest.mark.asyncio
 async def test_acp_filesystem_runtime_injection_augments_local_shell_edit_tools() -> None:
-    class ACPFilesystemRuntime:
-        def __init__(self) -> None:
-            self.tools = [
-                Tool(
-                    name="read_text_file",
-                    description="ACP read tool",
-                    input_schema={
-                        "type": "object",
-                        "properties": {"path": {"type": "string"}},
-                    },
-                ),
-                Tool(
-                    name="write_text_file",
-                    description="ACP write tool",
-                    input_schema={
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string"},
-                            "content": {"type": "string"},
-                        },
-                    },
-                ),
-            ]
-
-        async def read_text_file(
-            self,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-        ) -> CallToolResult:
-            del arguments, tool_use_id
-            return CallToolResult(content=[TextContent(type="text", text="acp")], is_error=False)
-
-        async def write_text_file(
-            self,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-        ) -> CallToolResult:
-            del tool_use_id
-            assert arguments is not None
-            return CallToolResult(
-                content=[TextContent(type="text", text=f"acp-write:{arguments['path']}")],
-                is_error=False,
-            )
-
-        def metadata(self) -> dict[str, object]:
-            return {
-                "variant": "acp_filesystem",
-                "tools": ["read_text_file", "write_text_file"],
-            }
-
-        async def call_tool(
-            self,
-            name: str,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-            *,
-            request_params: object | None = None,
-        ) -> CallToolResult:
-            del request_params
-            if name == "read_text_file":
-                return await self.read_text_file(arguments, tool_use_id)
-            if name == "write_text_file":
-                return await self.write_text_file(arguments, tool_use_id)
-            return CallToolResult(
-                content=[TextContent(type="text", text=f"unsupported: {name}")],
-                is_error=True,
-            )
 
     config = AgentConfig(name="test", instruction="Instruction", servers=[], shell=True)
     agent = McpAgent(config=config, context=Context())
@@ -1775,7 +1584,7 @@ async def test_acp_filesystem_runtime_injection_augments_local_shell_edit_tools(
     assert "write_text_file" in initial_tool_names
     assert "edit_file" in initial_tool_names
 
-    acp_runtime = ACPFilesystemRuntime()
+    acp_runtime = _ACPFilesystemRuntime()
     agent.set_filesystem_runtime(cast("Any", acp_runtime))
 
     replaced_tool_names = {tool.name for tool in (await agent.list_tools()).tools}
@@ -1821,30 +1630,7 @@ async def test_acp_filesystem_runtime_injection_augments_local_shell_edit_tools(
 async def test_acp_filesystem_runtime_injection_preserves_local_apply_patch_for_codex_models(
     tmp_path: Path,
 ) -> None:
-    class ACPReadWriteRuntime:
-        def __init__(self) -> None:
-            self.tools = [
-                Tool(
-                    name="read_text_file",
-                    description="ACP read tool",
-                    input_schema={
-                        "type": "object",
-                        "properties": {"path": {"type": "string"}},
-                    },
-                ),
-                Tool(
-                    name="write_text_file",
-                    description="ACP write tool",
-                    input_schema={
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string"},
-                            "content": {"type": "string"},
-                        },
-                    },
-                ),
-            ]
-
+    class ACPReadWriteRuntime(_ACPFilesystemRuntime):
         async def read_text_file(
             self,
             arguments: dict[str, object] | None = None,
@@ -1863,30 +1649,6 @@ async def test_acp_filesystem_runtime_injection_preserves_local_apply_patch_for_
             del arguments, tool_use_id
             return CallToolResult(
                 content=[TextContent(type="text", text="acp-write")], is_error=False
-            )
-
-        def metadata(self) -> dict[str, object]:
-            return {
-                "variant": "acp_filesystem",
-                "tools": ["read_text_file", "write_text_file"],
-            }
-
-        async def call_tool(
-            self,
-            name: str,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-            *,
-            request_params: object | None = None,
-        ) -> CallToolResult:
-            del request_params
-            if name == "read_text_file":
-                return await self.read_text_file(arguments, tool_use_id)
-            if name == "write_text_file":
-                return await self.write_text_file(arguments, tool_use_id)
-            return CallToolResult(
-                content=[TextContent(type="text", text=f"unsupported: {name}")],
-                is_error=True,
             )
 
     target_file = tmp_path / "notes.txt"
@@ -1919,76 +1681,66 @@ async def test_acp_filesystem_runtime_injection_preserves_local_apply_patch_for_
     await agent._aggregator.close()
 
 
+class _LocalFileRecorder:
+    def __init__(self, tool: Tool, result_text: str = "local") -> None:
+        self.tools = [tool]
+        self.result_text = result_text
+        self.calls: list[dict[str, object] | None] = []
+
+    def metadata(self) -> dict[str, object]:
+        return {"variant": "local_filesystem"}
+
+    async def read_text_file(
+        self, arguments: dict[str, object] | None = None, tool_use_id: str | None = None
+    ) -> CallToolResult:
+        return await self.call_tool("read_text_file", arguments, tool_use_id)
+
+    async def write_text_file(
+        self, arguments: dict[str, object] | None = None, tool_use_id: str | None = None
+    ) -> CallToolResult:
+        return await self.call_tool("write_text_file", arguments, tool_use_id)
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, object] | None = None,
+        tool_use_id: str | None = None,
+        *,
+        request_params: object | None = None,
+    ) -> CallToolResult:
+        if name != self.tools[0].name:
+            return CallToolResult(
+                content=[TextContent(type="text", text=f"unsupported: {name}")], is_error=True
+            )
+        self.calls.append(arguments)
+        return CallToolResult(
+            content=[TextContent(type="text", text=self.result_text)], is_error=False
+        )
+
+
 @pytest.mark.asyncio
-async def test_unprefixed_read_text_file_routes_to_namespaced_mcp_when_local_fs_available() -> None:
-    class RecordingFilesystemRuntime:
-        def __init__(self) -> None:
-            self.tools = [
-                Tool(
-                    name="read_text_file",
-                    description="Local read tool",
-                    input_schema={
-                        "type": "object",
-                        "properties": {"path": {"type": "string"}},
-                    },
-                )
-            ]
-            self.read_calls: list[dict[str, object] | None] = []
-
-        async def read_text_file(
-            self,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-        ) -> CallToolResult:
-            del tool_use_id
-            self.read_calls.append(arguments)
-            return CallToolResult(content=[TextContent(type="text", text="local")], is_error=False)
-
-        async def write_text_file(
-            self,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-        ) -> CallToolResult:
-            del arguments, tool_use_id
-            return CallToolResult(
-                content=[TextContent(type="text", text="write unsupported")],
-                is_error=True,
-            )
-
-        def metadata(self) -> dict[str, object]:
-            return {"variant": "local_filesystem"}
-
-        async def call_tool(
-            self,
-            name: str,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-            *,
-            request_params: object | None = None,
-        ) -> CallToolResult:
-            del request_params
-            if name == "read_text_file":
-                return await self.read_text_file(arguments, tool_use_id)
-            if name == "write_text_file":
-                return await self.write_text_file(arguments, tool_use_id)
-            return CallToolResult(
-                content=[TextContent(type="text", text=f"unsupported: {name}")],
-                is_error=True,
-            )
-
+@pytest.mark.parametrize(
+    ("operation", "arguments"),
+    [
+        ("read", {"path": "/tmp/example.txt"}),
+        ("write", {"path": "/tmp/example.txt", "content": "hello"}),
+    ],
+    ids=["read", "write"],
+)
+async def test_unprefixed_file_tool_routes_to_namespaced_mcp_when_local_fs_available(
+    operation: str, arguments: dict[str, str]
+) -> None:
+    tool_name = f"{operation}_text_file"
     config = AgentConfig(name="test", instruction="Instruction", servers=[], shell=False)
     agent = McpAgent(config=config, context=Context())
-    agent._filesystem_runtime = cast("Any", RecordingFilesystemRuntime())
+    runtime = _LocalFileRecorder(_filesystem_tool(tool_name, f"Local {operation} tool"))
+    agent._filesystem_runtime = cast("Any", runtime)
 
-    mcp_tool = Tool(
-        name="read_text_file",
-        description="MCP read tool",
-        input_schema={"type": "object", "properties": {"path": {"type": "string"}}},
-    )
+    mcp_tool = _filesystem_tool(tool_name, f"MCP {operation} tool")
     namespaced_tool = NamespacedTool(
         tool=mcp_tool,
         server_name="docs",
-        namespaced_tool_name="docs__read_text_file",
+        namespaced_tool_name=f"docs__{tool_name}",
     )
     agent._aggregator._namespaced_tool_map = {namespaced_tool.namespaced_tool_name: namespaced_tool}
     agent._aggregator._server_to_tool_map = {namespaced_tool.server_name: [namespaced_tool]}
@@ -2029,159 +1781,16 @@ async def test_unprefixed_read_text_file_routes_to_namespaced_mcp_when_local_fs_
         tool_calls={
             "call-1": CallToolRequest(
                 params=CallToolRequestParams(
-                    name="read_text_file",
-                    arguments={"path": "/tmp/example.txt"},
+                    name=tool_name,
+                    arguments=arguments,
                 )
             )
         },
     )
     result = await agent.run_tools(request)
 
-    assert mcp_calls == ["docs__read_text_file"]
-    filesystem_runtime = cast("RecordingFilesystemRuntime", agent._filesystem_runtime)
-    assert filesystem_runtime.read_calls == []
-    assert result.tool_results is not None
-    assert "call-1" in result.tool_results
-    tool_result = result.tool_results["call-1"]
-    assert tool_result.content is not None
-    assert isinstance(tool_result.content[0], TextContent)
-    assert tool_result.content[0].text == "mcp"
-
-    await agent._aggregator.close()
-
-
-@pytest.mark.asyncio
-async def test_unprefixed_write_text_file_routes_to_namespaced_mcp_when_local_fs_available() -> (
-    None
-):
-    class RecordingFilesystemRuntime:
-        def __init__(self) -> None:
-            self.tools = [
-                Tool(
-                    name="write_text_file",
-                    description="Local write tool",
-                    input_schema={
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string"},
-                            "content": {"type": "string"},
-                        },
-                    },
-                )
-            ]
-            self.write_calls: list[dict[str, object] | None] = []
-
-        async def read_text_file(
-            self,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-        ) -> CallToolResult:
-            del arguments, tool_use_id
-            return CallToolResult(
-                content=[TextContent(type="text", text="read unsupported")],
-                is_error=True,
-            )
-
-        async def write_text_file(
-            self,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-        ) -> CallToolResult:
-            del tool_use_id
-            self.write_calls.append(arguments)
-            return CallToolResult(content=[TextContent(type="text", text="local")], is_error=False)
-
-        def metadata(self) -> dict[str, object]:
-            return {"variant": "local_filesystem"}
-
-        async def call_tool(
-            self,
-            name: str,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-            *,
-            request_params: object | None = None,
-        ) -> CallToolResult:
-            del request_params
-            if name == "read_text_file":
-                return await self.read_text_file(arguments, tool_use_id)
-            if name == "write_text_file":
-                return await self.write_text_file(arguments, tool_use_id)
-            return CallToolResult(
-                content=[TextContent(type="text", text=f"unsupported: {name}")],
-                is_error=True,
-            )
-
-    config = AgentConfig(name="test", instruction="Instruction", servers=[], shell=False)
-    agent = McpAgent(config=config, context=Context())
-    agent._filesystem_runtime = cast("Any", RecordingFilesystemRuntime())
-
-    mcp_tool = Tool(
-        name="write_text_file",
-        description="MCP write tool",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "content": {"type": "string"},
-            },
-        },
-    )
-    namespaced_tool = NamespacedTool(
-        tool=mcp_tool,
-        server_name="docs",
-        namespaced_tool_name="docs__write_text_file",
-    )
-    agent._aggregator._namespaced_tool_map = {namespaced_tool.namespaced_tool_name: namespaced_tool}
-    agent._aggregator._server_to_tool_map = {namespaced_tool.server_name: [namespaced_tool]}
-
-    mcp_calls: list[str] = []
-
-    async def fake_list_tools() -> ListToolsResult:
-        return ListToolsResult(
-            tools=[
-                mcp_tool.model_copy(
-                    deep=True, update={"name": namespaced_tool.namespaced_tool_name}
-                )
-            ]
-        )
-
-    async def fake_call_tool(
-        name: str,
-        arguments: dict[str, object] | None = None,
-        tool_use_id: str | None = None,
-        *,
-        request_tool_handler: object | None = None,
-    ) -> CallToolResult:
-        del arguments, tool_use_id, request_tool_handler
-        mcp_calls.append(name)
-        return CallToolResult(content=[TextContent(type="text", text="mcp")], is_error=False)
-
-    async def fake_get_app_integration_config(server_name: str) -> None:
-        del server_name
-        return None
-
-    agent._aggregator.list_tools = cast("Any", fake_list_tools)
-    agent._aggregator.call_tool = cast("Any", fake_call_tool)
-    agent._aggregator.get_app_integration_config = cast("Any", fake_get_app_integration_config)
-
-    request = PromptMessageExtended(
-        role="assistant",
-        content=[TextContent(type="text", text="use the tool")],
-        tool_calls={
-            "call-1": CallToolRequest(
-                params=CallToolRequestParams(
-                    name="write_text_file",
-                    arguments={"path": "/tmp/example.txt", "content": "hello"},
-                )
-            )
-        },
-    )
-    result = await agent.run_tools(request)
-
-    assert mcp_calls == ["docs__write_text_file"]
-    filesystem_runtime = cast("RecordingFilesystemRuntime", agent._filesystem_runtime)
-    assert filesystem_runtime.write_calls == []
+    assert mcp_calls == [f"docs__{tool_name}"]
+    assert runtime.calls == []
     assert result.tool_results is not None
     assert "call-1" in result.tool_results
     tool_result = result.tool_results["call-1"]
@@ -2263,13 +1872,7 @@ async def test_read_text_file_tool_use_turn_hides_bottom_bar_without_extra_messa
 @pytest.mark.asyncio
 async def test_grok_catalog_shell_output_limit_applies_when_setting_is_omitted() -> None:
     settings = Settings(shell_execution=ShellSettings())
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model="xai/grok-4.5?reasoning=high",
-    )
+    config = _shell_agent_config("xai/grok-4.5?reasoning=high")
     agent = McpAgent(config=config, context=Context(config=settings))
 
     shell_runtime = agent.shell_runtime
@@ -2334,13 +1937,7 @@ async def test_grok_uses_aligned_shell_default_and_preserves_native_override(
 @pytest.mark.asyncio
 async def test_default_shell_output_limit_returns_after_switching_away_from_grok() -> None:
     settings = Settings(shell_execution=ShellSettings())
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model="xai/grok-4.5",
-    )
+    config = _shell_agent_config("xai/grok-4.5")
     agent = McpAgent(config=config, context=Context(config=settings))
 
     shell_runtime = agent.shell_runtime
@@ -2372,13 +1969,7 @@ async def test_auto_shell_profile_switches_with_llm(
 ) -> None:
     settings = Settings(shell_execution=ShellSettings())
     agent = McpAgent(
-        config=AgentConfig(
-            name="test",
-            instruction="Instruction",
-            servers=[],
-            shell=True,
-            model="claude-opus-4-6",
-        ),
+        config=_shell_agent_config("claude-opus-4-6"),
         context=Context(config=settings),
     )
     shell_runtime = agent.shell_runtime
@@ -2401,13 +1992,7 @@ async def test_auto_shell_profile_switches_with_llm(
 @pytest.mark.asyncio
 async def test_explicit_null_shell_output_limit_uses_automatic_model_sizing() -> None:
     settings = Settings(shell_execution=ShellSettings(output_byte_limit=None))
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model="claude-opus-4-6",
-    )
+    config = _shell_agent_config("claude-opus-4-6")
     agent = McpAgent(config=config, context=Context(config=settings))
 
     shell_runtime = agent.shell_runtime
@@ -2425,13 +2010,7 @@ async def test_explicit_shell_output_limit_overrides_grok_catalog(
     configured_limit: int,
 ) -> None:
     settings = Settings(shell_execution=ShellSettings(output_byte_limit=configured_limit))
-    config = AgentConfig(
-        name="test",
-        instruction="Instruction",
-        servers=[],
-        shell=True,
-        model="xai/grok-4.5",
-    )
+    config = _shell_agent_config("xai/grok-4.5")
     agent = McpAgent(config=config, context=Context(config=settings))
 
     shell_runtime = agent.shell_runtime
@@ -2539,67 +2118,69 @@ async def test_shell_startup_warns_when_configured_cwd_is_file(tmp_path: Path) -
     await agent._aggregator.close()
 
 
+class _RecordingShellRuntime:
+    def __init__(self) -> None:
+        self.tool = Tool(
+            name="execute",
+            description="Run shell command",
+            input_schema={"type": "object", "properties": {}},
+        )
+        self.calls: list[dict[str, object]] = []
+        self.tools = [self.tool]
+
+    def owns_tool(self, name: str) -> bool:
+        return name == self.tool.name
+
+    def metadata(self, command: str | None) -> dict[str, object]:
+        return {
+            "variant": "shell",
+            "command": command,
+            "shell_name": "shell",
+            "shell_path": "/bin/bash",
+        }
+
+    async def execute(
+        self,
+        arguments: dict[str, object] | None = None,
+        tool_use_id: str | None = None,
+        *,
+        show_tool_call_id: bool = False,
+        defer_display_to_tool_result: bool = False,
+    ):
+        self.calls.append(
+            {
+                "arguments": arguments,
+                "tool_use_id": tool_use_id,
+                "show_tool_call_id": show_tool_call_id,
+                "defer_display_to_tool_result": defer_display_to_tool_result,
+            }
+        )
+        return CallToolResult(content=[TextContent(type="text", text="ok")], is_error=False)
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, object] | None = None,
+        tool_use_id: str | None = None,
+        *,
+        show_tool_call_id: bool = False,
+        defer_display_to_tool_result: bool = False,
+    ) -> CallToolResult:
+        assert name == self.tool.name
+        return await self.execute(
+            arguments,
+            tool_use_id,
+            show_tool_call_id=show_tool_call_id,
+            defer_display_to_tool_result=defer_display_to_tool_result,
+        )
+
+
 @pytest.mark.asyncio
 async def test_shell_call_forwards_parallel_display_flags() -> None:
-    class RecordingShellRuntime:
-        def __init__(self) -> None:
-            self.tool = Tool(
-                name="execute",
-                description="Run shell command",
-                input_schema={"type": "object", "properties": {}},
-            )
-            self.calls: list[dict[str, object]] = []
-            self.tools = [self.tool]
-
-        def owns_tool(self, name: str) -> bool:
-            return name == self.tool.name
-
-        def metadata(self, command: str | None) -> dict[str, object]:
-            return {
-                "variant": "shell",
-                "command": command,
-                "shell_name": "shell",
-                "shell_path": "/bin/bash",
-            }
-
-        async def execute(
-            self,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-            *,
-            show_tool_call_id: bool = False,
-            defer_display_to_tool_result: bool = False,
-        ):
-            self.calls.append(
-                {
-                    "arguments": arguments,
-                    "tool_use_id": tool_use_id,
-                    "show_tool_call_id": show_tool_call_id,
-                    "defer_display_to_tool_result": defer_display_to_tool_result,
-                }
-            )
-            return CallToolResult(content=[TextContent(type="text", text="ok")], is_error=False)
-
-        async def call_tool(
-            self,
-            name: str,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-            *,
-            show_tool_call_id: bool = False,
-            defer_display_to_tool_result: bool = False,
-        ) -> CallToolResult:
-            assert name == self.tool.name
-            return await self.execute(
-                arguments,
-                tool_use_id,
-                show_tool_call_id=show_tool_call_id,
-                defer_display_to_tool_result=defer_display_to_tool_result,
-            )
 
     config = AgentConfig(name="test", instruction="Instruction", servers=[], shell=True)
     agent = McpAgent(config=config, context=Context())
-    shell_runtime = RecordingShellRuntime()
+    shell_runtime = _RecordingShellRuntime()
     agent._shell_runtime = cast("Any", shell_runtime)
     agent._shell_runtime_enabled = True
 
@@ -2618,26 +2199,7 @@ async def test_shell_call_forwards_parallel_display_flags() -> None:
 
 @pytest.mark.asyncio
 async def test_parallel_shell_results_display_in_tool_call_order() -> None:
-    class RecordingShellRuntime:
-        def __init__(self) -> None:
-            self.tool = Tool(
-                name="execute",
-                description="Run shell command",
-                input_schema={"type": "object", "properties": {}},
-            )
-            self.tools = [self.tool]
-
-        def owns_tool(self, name: str) -> bool:
-            return name == self.tool.name
-
-        def metadata(self, command: str | None) -> dict[str, object]:
-            return {
-                "variant": "shell",
-                "command": command,
-                "shell_name": "shell",
-                "shell_path": "/bin/bash",
-            }
-
+    class DelayedShellRuntime(_RecordingShellRuntime):
         async def execute(
             self,
             arguments: dict[str, object] | None = None,
@@ -2661,23 +2223,6 @@ async def test_parallel_shell_results_display_in_tool_call_order() -> None:
                 {"suppress_display": not defer_display_to_tool_result},
             )
             return result
-
-        async def call_tool(
-            self,
-            name: str,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-            *,
-            show_tool_call_id: bool = False,
-            defer_display_to_tool_result: bool = False,
-        ) -> CallToolResult:
-            assert name == self.tool.name
-            return await self.execute(
-                arguments,
-                tool_use_id,
-                show_tool_call_id=show_tool_call_id,
-                defer_display_to_tool_result=defer_display_to_tool_result,
-            )
 
     class RecordingDisplay:
         def __init__(self) -> None:
@@ -2719,7 +2264,7 @@ async def test_parallel_shell_results_display_in_tool_call_order() -> None:
 
     config = AgentConfig(name="test", instruction="Instruction", servers=[], shell=True)
     agent = McpAgent(config=config, context=Context())
-    agent._shell_runtime = cast("Any", RecordingShellRuntime())
+    agent._shell_runtime = cast("Any", DelayedShellRuntime())
     agent._shell_runtime_enabled = True
     recording_display = RecordingDisplay()
     agent.display = cast("Any", recording_display)
@@ -2750,61 +2295,6 @@ async def test_parallel_shell_results_display_in_tool_call_order() -> None:
 
 @pytest.mark.asyncio
 async def test_read_text_file_tool_call_header_is_suppressed() -> None:
-    class RecordingFilesystemRuntime:
-        def __init__(self) -> None:
-            self.tools = [
-                Tool(
-                    name="read_text_file",
-                    description="Read file",
-                    input_schema={
-                        "type": "object",
-                        "properties": {"path": {"type": "string"}},
-                    },
-                )
-            ]
-
-        async def read_text_file(
-            self,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-        ) -> CallToolResult:
-            del arguments, tool_use_id
-            return CallToolResult(
-                content=[TextContent(type="text", text="line-1\nline-2")],
-                is_error=False,
-            )
-
-        async def write_text_file(
-            self,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-        ) -> CallToolResult:
-            del arguments, tool_use_id
-            return CallToolResult(
-                content=[TextContent(type="text", text="unsupported")],
-                is_error=True,
-            )
-
-        def metadata(self) -> dict[str, object]:
-            return {"variant": "local_filesystem"}
-
-        async def call_tool(
-            self,
-            name: str,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-            *,
-            request_params: object | None = None,
-        ) -> CallToolResult:
-            del request_params
-            if name == "read_text_file":
-                return await self.read_text_file(arguments, tool_use_id)
-            if name == "write_text_file":
-                return await self.write_text_file(arguments, tool_use_id)
-            return CallToolResult(
-                content=[TextContent(type="text", text=f"unsupported: {name}")],
-                is_error=True,
-            )
 
     class RecordingDisplay:
         def __init__(self) -> None:
@@ -2821,7 +2311,9 @@ async def test_read_text_file_tool_call_header_is_suppressed() -> None:
 
     config = AgentConfig(name="test", instruction="Instruction", servers=[], shell=False)
     agent = McpAgent(config=config, context=Context())
-    agent._filesystem_runtime = cast("Any", RecordingFilesystemRuntime())
+    agent._filesystem_runtime = cast(
+        "Any", _LocalFileRecorder(_filesystem_tool("read_text_file", "Read file"), "line-1\nline-2")
+    )
     recording_display = RecordingDisplay()
     agent.display = cast("Any", recording_display)
 
@@ -2848,61 +2340,6 @@ async def test_read_text_file_tool_call_header_is_suppressed() -> None:
 
 @pytest.mark.asyncio
 async def test_parallel_read_text_file_results_use_file_read_label_without_ids() -> None:
-    class RecordingFilesystemRuntime:
-        def __init__(self) -> None:
-            self.tools = [
-                Tool(
-                    name="read_text_file",
-                    description="Read file",
-                    input_schema={
-                        "type": "object",
-                        "properties": {"path": {"type": "string"}},
-                    },
-                )
-            ]
-
-        async def read_text_file(
-            self,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-        ) -> CallToolResult:
-            del arguments, tool_use_id
-            return CallToolResult(
-                content=[TextContent(type="text", text="line-1\nline-2")],
-                is_error=False,
-            )
-
-        async def write_text_file(
-            self,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-        ) -> CallToolResult:
-            del arguments, tool_use_id
-            return CallToolResult(
-                content=[TextContent(type="text", text="unsupported")],
-                is_error=True,
-            )
-
-        def metadata(self) -> dict[str, object]:
-            return {"variant": "local_filesystem"}
-
-        async def call_tool(
-            self,
-            name: str,
-            arguments: dict[str, object] | None = None,
-            tool_use_id: str | None = None,
-            *,
-            request_params: object | None = None,
-        ) -> CallToolResult:
-            del request_params
-            if name == "read_text_file":
-                return await self.read_text_file(arguments, tool_use_id)
-            if name == "write_text_file":
-                return await self.write_text_file(arguments, tool_use_id)
-            return CallToolResult(
-                content=[TextContent(type="text", text=f"unsupported: {name}")],
-                is_error=True,
-            )
 
     class RecordingDisplay:
         def __init__(self) -> None:
@@ -2933,7 +2370,9 @@ async def test_parallel_read_text_file_results_use_file_read_label_without_ids()
 
     config = AgentConfig(name="test", instruction="Instruction", servers=[], shell=False)
     agent = McpAgent(config=config, context=Context())
-    agent._filesystem_runtime = cast("Any", RecordingFilesystemRuntime())
+    agent._filesystem_runtime = cast(
+        "Any", _LocalFileRecorder(_filesystem_tool("read_text_file", "Read file"), "line-1\nline-2")
+    )
     recording_display = RecordingDisplay()
     agent.display = cast("Any", recording_display)
 

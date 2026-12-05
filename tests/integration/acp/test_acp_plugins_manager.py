@@ -4,13 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from fast_agent.acp.slash_commands import SlashCommandHandler
-from fast_agent.commands.context import StaticAgentProvider
-from fast_agent.config import get_settings, update_global_settings
+from tests.support.acp_slash import make_provider_slash_handler, settings_from
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -20,24 +18,6 @@ if TYPE_CHECKING:
 class StubAgent:
     name: str
     config: Any = field(default_factory=lambda: SimpleNamespace(model=None))
-
-
-class _StubAppProvider(StaticAgentProvider):
-    pass
-
-
-@dataclass
-class StubAgentInstance:
-    agents: dict[str, Any] = field(default_factory=dict)
-    app: Any = None
-
-    def __post_init__(self) -> None:
-        if self.app is None:
-            self.app = _StubAppProvider(self.agents)
-
-
-def _handler(instance: StubAgentInstance, agent_name: str) -> SlashCommandHandler:
-    return SlashCommandHandler("test-session", cast("Any", instance), agent_name)
 
 
 def _write_plugin(plugins_root: Path, name: str) -> None:
@@ -80,11 +60,8 @@ async def test_acp_plugins_lists_project_and_global_plugins(
     )
     monkeypatch.setenv("FAST_AGENT_HOME", global_home.as_posix())
 
-    old_settings = get_settings()
-    get_settings(config_path=str(config_path))
-    try:
-        agent = StubAgent("dev")
-        handler = _handler(StubAgentInstance(agents={"dev": agent}), "dev")
+    with settings_from(config_path):
+        handler = make_provider_slash_handler({"dev": StubAgent("dev")}, "dev")
 
         response = await handler.execute_command("plugins", "")
 
@@ -92,5 +69,3 @@ async def test_acp_plugins_lists_project_and_global_plugins(
         assert "global plugins directory" in response
         assert "images" in response
         assert "discover" in response
-    finally:
-        update_global_settings(old_settings)

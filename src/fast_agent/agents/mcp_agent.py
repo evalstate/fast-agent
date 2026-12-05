@@ -167,6 +167,7 @@ if TYPE_CHECKING:
     from fast_agent.agents.llm_decorator import LlmDecorator
     from fast_agent.config import MCPServerSettings
     from fast_agent.context import Context
+    from fast_agent.core.logging.logger import Logger
     from fast_agent.mcp.app_integrations import AppServerConfig
     from fast_agent.mcp.definition_tags import PreparedToolTagContext
     from fast_agent.mcp.events_subscriptions import (
@@ -1674,7 +1675,9 @@ class McpAgent(ABC, ToolAgent):
 
         tool_call_items = list(request.tool_calls.items())
         should_parallel = should_parallelize_tool_calls(len(tool_call_items))
-        self._maybe_close_display_for_parallel_subagent_tools(tool_call_items, should_parallel)
+        self._close_streaming_for_parallel_subagents(
+            tool_call_items, should_parallel=should_parallel
+        )
         resolved_calls = self._plan_tool_calls(
             tool_call_items,
             known_tool_names=known_tool_names,
@@ -1823,26 +1826,8 @@ class McpAgent(ABC, ToolAgent):
             or name in self._execution_tools
         )
 
-    def _maybe_close_display_for_parallel_subagent_tools(
-        self,
-        tool_call_items: list[tuple[str, Any]],
-        should_parallel: bool,
-    ) -> None:
-        if not should_parallel or not tool_call_items:
-            return
-
-        subagent_calls = self._count_agent_tool_calls(tool_call_items)
-        if subagent_calls <= 1:
-            return
-
-        did_close = self.close_active_streaming_display(reason="parallel subagent tool calls")
-        if did_close:
-            self.logger.info(
-                "Closing streaming display due to parallel subagent tool calls",
-                agent_name=self._name,
-                tool_call_count=len(tool_call_items),
-                subagent_call_count=subagent_calls,
-            )
+    def _parallel_subagent_log_context(self) -> tuple[Logger, str]:
+        return self.logger, self._name
 
     async def _run_parallel_planned_tool_calls(
         self,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -12,8 +11,6 @@ from rich.text import Text
 from fast_agent.command_actions.runtime import PluginToolsState
 from fast_agent.commands.command_catalog import (
     command_usage_lines,
-    format_unknown_command_action,
-    normalize_command_action,
 )
 from fast_agent.commands.handlers._marketplace_argument_parsing import (
     PluginScope,
@@ -23,18 +20,19 @@ from fast_agent.commands.handlers._marketplace_argument_parsing import (
     parse_update_argument,
     resolve_registry_argument,
 )
+from fast_agent.commands.handlers._marketplace_common import (
+    dispatch_marketplace_command,
+    format_marketplace_updates,
+)
 from fast_agent.commands.handlers._text_formatting import (
     append_detail_line,
     append_heading,
     append_indexed_current_line,
     append_indexed_name_line,
-    append_revision_line,
-    append_status_line,
     append_warning_line,
     append_wrapped_text,
     format_display_path,
     indexed_row,
-    update_status_text,
 )
 from fast_agent.commands.handlers.shared import (
     add_info_messages,
@@ -74,7 +72,6 @@ from fast_agent.plugins.operations import (
     select_plugin_updates,
 )
 from fast_agent.plugins.provenance import format_revision_short
-from fast_agent.utils.action_normalization import is_help_flag
 from fast_agent.utils.async_utils import run_in_thread
 from fast_agent.utils.text import strip_to_none
 
@@ -606,38 +603,13 @@ def _add_plugin_install_guidance(
 
 
 def _format_update_results(updates: Sequence[PluginUpdateInfo], *, title: str) -> Text:
-    content = Text()
-    append_heading(content, title)
-    if not updates:
-        append_warning_line(content, "No managed plugins found.")
-        return content
-
-    for update in updates:
-        append_indexed_name_line(content, update.index, update.name)
-
-        append_detail_line(
-            content,
-            "source",
-            format_display_path(update.plugin_dir),
-            value_style="dim green",
-        )
-
-        append_revision_line(
-            content,
-            update.current_revision,
-            update.available_revision,
-            format_revision=format_revision_short,
-        )
-
-        status = update_status_text(
-            update.status,
-            detail=update.detail,
-        )
-
-        append_status_line(content, status)
-        content.append("\n")
-
-    return content
+    return format_marketplace_updates(
+        updates,
+        title=title,
+        empty_message="No managed plugins found.",
+        dir_attr="plugin_dir",
+        format_revision=format_revision_short,
+    )
 
 
 def _plugin_updates_for_scope(
@@ -1234,56 +1206,6 @@ async def handle_set_plugins_registry(
     return outcome
 
 
-type _PluginsActionHandler = Callable[
-    ["CommandContext", str, str | None],
-    Awaitable[CommandOutcome],
-]
-
-
-async def _handle_plugins_list_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    _argument: str | None,
-) -> CommandOutcome:
-    return await handle_list_plugins(ctx, agent_name=agent_name)
-
-
-async def _handle_plugins_available_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    _argument: str | None,
-) -> CommandOutcome:
-    return await handle_list_marketplace_plugins(ctx, agent_name=agent_name)
-
-
-async def _handle_plugins_update_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    argument: str | None,
-) -> CommandOutcome:
-    return await handle_update_plugin(ctx, agent_name=agent_name, argument=argument)
-
-
-async def _handle_plugins_registry_action(
-    ctx: "CommandContext",
-    agent_name: str,
-    argument: str | None,
-) -> CommandOutcome:
-    return await handle_set_plugins_registry(
-        ctx,
-        argument=argument,
-        agent_name=agent_name,
-    )
-
-
-_PLUGINS_ACTION_HANDLERS: dict[str, _PluginsActionHandler] = {
-    "list": _handle_plugins_list_action,
-    "available": _handle_plugins_available_action,
-    "update": _handle_plugins_update_action,
-    "registry": _handle_plugins_registry_action,
-}
-
-
 async def handle_plugins_command(
     ctx: CommandContext,
     *,
@@ -1292,42 +1214,25 @@ async def handle_plugins_command(
     argument: str | None,
     interactive: bool = True,
 ) -> CommandOutcome:
-    normalized = normalize_command_action("plugins", action)
-
-    if is_help_flag(action) or is_help_flag(argument):
-        return handle_plugins_help(agent_name=agent_name)
-
-    if normalized == "add":
-        return await handle_add_plugin(
-            ctx,
-            agent_name=agent_name,
-            argument=argument,
-            interactive=interactive,
-        )
-
-    if normalized == "remove":
-        return await handle_remove_plugin(
-            ctx,
-            agent_name=agent_name,
-            argument=argument,
-            interactive=interactive,
-        )
-
-    handler = _PLUGINS_ACTION_HANDLERS.get(normalized)
-    if handler is not None:
-        return await handler(ctx, agent_name, argument)
-
-    outcome = CommandOutcome()
-    outcome.add_message(
-        format_unknown_command_action("plugins", normalized),
-        channel="warning",
-        right_info="plugins",
+    return await dispatch_marketplace_command(
+        ctx,
+        command_name="plugins",
+        action=action,
+        argument=argument,
+        help_handler=lambda: handle_plugins_help(agent_name=agent_name),
         agent_name=agent_name,
+        handlers={
+            "list": lambda: handle_list_plugins(ctx, agent_name=agent_name),
+            "available": lambda: handle_list_marketplace_plugins(ctx, agent_name=agent_name),
+            "add": lambda: handle_add_plugin(
+                ctx, agent_name=agent_name, argument=argument, interactive=interactive
+            ),
+            "remove": lambda: handle_remove_plugin(
+                ctx, agent_name=agent_name, argument=argument, interactive=interactive
+            ),
+            "update": lambda: handle_update_plugin(ctx, agent_name=agent_name, argument=argument),
+            "registry": lambda: handle_set_plugins_registry(
+                ctx, argument=argument, agent_name=agent_name
+            ),
+        },
     )
-    add_info_messages(
-        outcome,
-        ("\n".join(command_usage_lines("plugins")),),
-        right_info="plugins",
-        agent_name=agent_name,
-    )
-    return outcome

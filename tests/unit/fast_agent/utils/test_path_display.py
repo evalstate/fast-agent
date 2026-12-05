@@ -76,50 +76,47 @@ def test_path_display_falls_back_to_absolute_path_when_process_cwd_is_deleted(
         os.chdir(previous_cwd)
 
 
-def test_left_truncate_with_ellipsis_truncates_from_left() -> None:
-    assert left_truncate_with_ellipsis("superlongcurrent", 8) == "…current"
-    assert left_truncate_with_ellipsis("superlongcurrent", 1) == "…"
-    assert left_truncate_with_ellipsis("current", 10) == "current"
+@pytest.mark.parametrize(
+    ("value", "width", "ellipsis", "expected"),
+    [
+        ("superlongcurrent", 8, "…", "…current"),
+        ("superlongcurrent", 1, "…", "…"),
+        ("current", 10, "…", "current"),
+        ("superlongcurrent", 8, "...", "...rrent"),
+        ("superlongcurrent", 2, "...", ".."),
+    ],
+)
+def test_left_truncate_with_ellipsis(value: str, width: int, ellipsis: str, expected: str) -> None:
+    assert left_truncate_with_ellipsis(value, width, ellipsis=ellipsis) == expected
 
 
-def test_left_truncate_with_ellipsis_respects_custom_ellipsis_width() -> None:
-    assert left_truncate_with_ellipsis("superlongcurrent", 8, ellipsis="...") == "...rrent"
-    assert left_truncate_with_ellipsis("superlongcurrent", 2, ellipsis="...") == ".."
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("parent/current", "parent/current"),
+        ("current", "current"),
+        ("", ""),
+        ("  parent/current  ", "parent/current"),
+        ("   ", ""),
+        (r"C:\Users\me\file.txt", "me/file.txt"),
+    ],
+)
+def test_format_parent_current_path(value: str, expected: str) -> None:
+    assert format_parent_current_path(value) == expected
 
 
-def test_format_parent_current_path_prefers_parent_and_current() -> None:
-    assert format_parent_current_path("parent/current") == "parent/current"
-    assert format_parent_current_path("current") == "current"
-
-
-def test_format_parent_current_path_preserves_empty_path() -> None:
-    assert format_parent_current_path("") == ""
-
-
-def test_format_parent_current_path_strips_outer_whitespace() -> None:
-    assert format_parent_current_path("  parent/current  ") == "parent/current"
-    assert format_parent_current_path("   ") == ""
-
-
-def test_format_parent_current_path_handles_windows_separators() -> None:
-    assert format_parent_current_path(r"C:\Users\me\file.txt") == "me/file.txt"
-
-
-def test_fit_path_for_display_prefers_compact_then_current_name() -> None:
-    assert fit_path_for_display("parent/current", 20) == "parent/current"
-    assert fit_path_for_display("very-long-parent/current", 7) == "current"
-    assert fit_path_for_display("parent/superlongcurrent", 8) == "…current"
-
-
-def test_fit_path_for_display_preserves_empty_path() -> None:
-    assert fit_path_for_display("", 10) == ""
-
-
-def test_fit_path_for_display_strips_outer_whitespace() -> None:
-    assert fit_path_for_display("  parent/current  ", 20) == "parent/current"
-    assert fit_path_for_display("   ", 10) == ""
-
-
-def test_fit_path_for_display_uses_windows_basename_for_fallback() -> None:
-    assert fit_path_for_display(r"C:\very-long-parent\current", 7) == "current"
-    assert fit_path_for_display(r"C:\parent\superlongcurrent", 8) == "…current"
+@pytest.mark.parametrize(
+    ("value", "width", "expected"),
+    [
+        ("parent/current", 20, "parent/current"),
+        ("very-long-parent/current", 7, "current"),
+        ("parent/superlongcurrent", 8, "…current"),
+        ("", 10, ""),
+        ("  parent/current  ", 20, "parent/current"),
+        ("   ", 10, ""),
+        (r"C:\very-long-parent\current", 7, "current"),
+        (r"C:\parent\superlongcurrent", 8, "…current"),
+    ],
+)
+def test_fit_path_for_display(value: str, width: int, expected: str) -> None:
+    assert fit_path_for_display(value, width) == expected

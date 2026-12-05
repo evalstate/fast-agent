@@ -11,16 +11,13 @@ import typer
 from fast_agent.cli.command_support import (
     ensure_context_object,
     get_settings_or_exit,
-    resolve_context_string_option,
 )
 from fast_agent.cli.display import (
     DetailDisplayRow,
-    UpdateDisplayRow,
     format_display_path,
     indexed_table,
     print_detail_section,
     print_hint,
-    print_update_table,
     print_warning,
 )
 from fast_agent.config import find_config_in_directory, resolve_global_plugin_home_path
@@ -60,10 +57,13 @@ app = typer.Typer(help="Manage command plugins (list/add/remove/update).", add_c
 
 
 def _resolve_registry_input(ctx: typer.Context, command_registry: str | None = None) -> str:
-    registry = resolve_context_string_option(ctx, key="registry", command_value=command_registry)
-    if registry:
-        return registry
-    return get_marketplace_url(_settings(ctx))
+    from fast_agent.cli.commands._marketplace_cli import resolve_marketplace_registry
+
+    return resolve_marketplace_registry(
+        ctx,
+        command_registry,
+        default_url=lambda: get_marketplace_url(_settings(ctx)),
+    )
 
 
 def _context_home(ctx: typer.Context) -> Path | None:
@@ -247,20 +247,12 @@ def _print_marketplace_plugins(plugins) -> None:
 
 
 def _print_updates(updates) -> None:
-    print_update_table(
+    from fast_agent.cli.commands._marketplace_cli import print_marketplace_updates
+
+    print_marketplace_updates(
         console,
-        [
-            UpdateDisplayRow(
-                index=update.index,
-                name=update.name,
-                source_path=update.plugin_dir,
-                current_revision=update.current_revision,
-                available_revision=update.available_revision,
-                status=update.status,
-                detail=update.detail,
-            )
-            for update in updates
-        ],
+        updates,
+        dir_attr="plugin_dir",
         format_revision_short=format_revision_short,
     )
 

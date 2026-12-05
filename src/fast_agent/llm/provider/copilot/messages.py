@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-from contextvars import ContextVar
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
-from uuid import uuid4
 
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient, omit
 
@@ -15,7 +13,7 @@ from fast_agent.event_progress import ProgressAction
 from fast_agent.llm.compaction_support import CompactionSupport
 from fast_agent.llm.provider.anthropic.llm_anthropic import AnthropicLLM, CacheTTL
 from fast_agent.llm.provider.copilot import broker
-from fast_agent.llm.provider.copilot.broker import CopilotEndpoint, copilot_settings
+from fast_agent.llm.provider.copilot.broker import copilot_settings
 from fast_agent.llm.provider.copilot.images import MAX_MESSAGES_URL_IMAGES, CopilotImageUploads
 from fast_agent.llm.provider.copilot.models import get_copilot_model
 from fast_agent.llm.provider.copilot.policy import apply_policy, contains_type, reject_overrides
@@ -29,20 +27,15 @@ if TYPE_CHECKING:
     from fast_agent.types import RequestParams
 
 
-class CopilotMessagesLLM(AnthropicLLM):
-    config_section = "copilot"
-
+class CopilotMessagesLLM(broker.CopilotProviderMixin, AnthropicLLM):
     def __init__(self, **kwargs: Any) -> None:
         reject_overrides(kwargs)
         if kwargs.get("web_search") or kwargs.get("web_fetch"):
             raise ValueError("Copilot provider web tools are not supported.")
         if kwargs.get("transport") not in (None, "sse"):
             raise ValueError("Copilot Messages only supports SSE.")
-        self._copilot_owner_id = uuid4().hex
+        self._init_copilot_endpoint("copilot_messages_endpoint")
         self._image_uploads = CopilotImageUploads()
-        self._copilot_endpoint: ContextVar[CopilotEndpoint] = ContextVar(
-            "copilot_messages_endpoint"
-        )
         super().__init__(**kwargs)
         spec = get_copilot_model(self.default_request_params.model or "")
         if spec.wire_api != "messages":
@@ -52,25 +45,16 @@ class CopilotMessagesLLM(AnthropicLLM):
     def provider_identity(cls) -> Provider:
         return Provider.COPILOT
 
-    def _get_provider_config(self) -> None:
-        return None
-
     def _anthropic_settings(self) -> None:
         return None
 
     def _provider_config_fallback_sections(self) -> tuple[str, ...]:
         return ()
 
-    def validate_provider_credentials(self) -> None:
-        # Credentials exist only after an asynchronous broker resolution.
-        return None
-
     async def _prepare_anthropic_client(self, model: str) -> None:
         if self.provider_managed_mcp_state.has_servers():
             raise ValueError("Copilot native MCP is not supported.")
-        endpoint = await broker.get_copilot_broker(self.context).resolve(
-            model, owner_id=self._copilot_owner_id, transport="sse"
-        )
+        endpoint = await self._resolve_copilot_endpoint(self.context, model, "sse")
         self._copilot_endpoint.set(endpoint)
 
     def _provider_base_url(self) -> str:

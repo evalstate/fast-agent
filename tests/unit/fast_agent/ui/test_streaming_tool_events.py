@@ -21,6 +21,35 @@ def _make_assembler(
     )
 
 
+def _joined_text(assembler: StreamSegmentAssembler) -> str:
+    return "".join(segment.text for segment in assembler.segments)
+
+
+def _shell_assembler(*, apply_patch_preview_max_lines=None) -> StreamSegmentAssembler:
+    metadata = {"variant": "shell", "shell_name": "bash"}
+    return _make_assembler(
+        tool_metadata_resolver=lambda tool_name: metadata if tool_name == "execute" else None,
+        apply_patch_preview_max_lines=apply_patch_preview_max_lines,
+    )
+
+
+def _remote_tool_payload(
+    tool_use_id: str = "mcp-1",
+    *,
+    tool_name: str = "huggingface/hf_whoami",
+    tool_display_name: str = "remote tool: hf_whoami",
+    **extra: object,
+) -> dict[str, object]:
+    return {
+        "tool_name": tool_name,
+        "presentation_family": "remote_tool",
+        "preserve_details": True,
+        "tool_display_name": tool_display_name,
+        "tool_use_id": tool_use_id,
+        **extra,
+    }
+
+
 def test_tool_stream_delta_bootstraps_mode() -> None:
     assembler = _make_assembler()
 
@@ -28,12 +57,12 @@ def test_tool_stream_delta_bootstraps_mode() -> None:
         "delta", {"tool_name": "search", "tool_use_id": "tool-1", "chunk": '{"q":1}'}
     )
 
-    text = "".join(segment.text for segment in assembler.segments)
+    text = _joined_text(assembler)
     assert "-> search" in text
     assert '"q": 1' in text
 
     assembler.handle_tool_event("stop", {"tool_name": "search", "tool_use_id": "tool-1"})
-    text = "".join(segment.text for segment in assembler.segments)
+    text = _joined_text(assembler)
     assert '"q": 1' in text
 
 
@@ -274,7 +303,7 @@ def test_tool_stream_status_updates_visible_text() -> None:
     )
     assembler.handle_tool_event("stop", {"tool_name": "web_search", "tool_use_id": "ws-1"})
 
-    text = "".join(segment.text for segment in assembler.segments)
+    text = _joined_text(assembler)
     assert "Searching the web" in text
     assert "search complete" in text
     assert "starting search..." not in text
@@ -293,7 +322,7 @@ def test_tool_stream_status_uses_fallback_chunk_when_missing() -> None:
     )
     assembler.handle_tool_event("stop", {"tool_name": "web_search_call", "tool_use_id": "ws-2"})
 
-    text = "".join(segment.text for segment in assembler.segments)
+    text = _joined_text(assembler)
     assert "Searching the web" in text
     assert "searching..." in text
 
@@ -321,7 +350,7 @@ def test_tool_stream_status_for_mcp_does_not_use_search_copy() -> None:
         },
     )
 
-    text = "".join(segment.text for segment in assembler.segments)
+    text = _joined_text(assembler)
     assert "Loading remote tools" in text
     assert "remote tools loaded" in text
     assert "search complete" not in text
@@ -351,7 +380,7 @@ def test_tool_stream_replace_resets_snapshot_content() -> None:
         {"tool_name": "search", "tool_use_id": "mcp-1"},
     )
 
-    text = "".join(segment.text for segment in assembler.segments)
+    text = _joined_text(assembler)
     assert "{}{}" not in text
     assert text.count("{}") == 1
 
@@ -361,35 +390,17 @@ def test_tool_stream_remote_labels_are_explicit() -> None:
 
     assembler.handle_tool_event(
         "start",
-        {
-            "tool_name": "huggingface_mcp/hf_whoami",
-            "presentation_family": "remote_tool",
-            "preserve_details": True,
-            "tool_display_name": "remote tool: hf_whoami",
-            "tool_use_id": "mcp-1",
-            "chunk": "{}",
-        },
+        _remote_tool_payload(tool_name="huggingface_mcp/hf_whoami", chunk="{}"),
     )
     assembler.handle_tool_event(
         "replace",
-        {
-            "tool_name": "huggingface_mcp/hf_whoami",
-            "presentation_family": "remote_tool",
-            "preserve_details": True,
-            "tool_display_name": "remote tool: hf_whoami",
-            "tool_use_id": "mcp-1:result",
-            "chunk": "evalstate",
-        },
+        _remote_tool_payload(
+            "mcp-1:result", tool_name="huggingface_mcp/hf_whoami", chunk="evalstate"
+        ),
     )
     assembler.handle_tool_event(
         "stop",
-        {
-            "tool_name": "huggingface_mcp/hf_whoami",
-            "presentation_family": "remote_tool",
-            "preserve_details": True,
-            "tool_display_name": "remote tool: hf_whoami",
-            "tool_use_id": "mcp-1:result",
-        },
+        _remote_tool_payload("mcp-1:result", tool_name="huggingface_mcp/hf_whoami"),
     )
 
     text = "\n".join(segment.text for segment in assembler.segments)
@@ -401,39 +412,18 @@ def test_remote_tool_stream_preserves_args_status_and_result() -> None:
 
     assembler.handle_tool_event(
         "delta",
-        {
-            "tool_name": "huggingface/hf_whoami",
-            "presentation_family": "remote_tool",
-            "preserve_details": True,
-            "tool_display_name": "remote tool: hf_whoami",
-            "tool_use_id": "mcp-1",
-            "chunk": "{}",
-        },
+        _remote_tool_payload(chunk="{}"),
     )
     assembler.handle_tool_event(
         "status",
-        {
-            "tool_name": "huggingface/hf_whoami",
-            "presentation_family": "remote_tool",
-            "preserve_details": True,
-            "tool_display_name": "remote tool: hf_whoami",
-            "tool_use_id": "mcp-1",
-            "chunk": "calling remote tool...",
-        },
+        _remote_tool_payload(chunk="calling remote tool..."),
     )
     assembler.handle_tool_event(
         "replace",
-        {
-            "tool_name": "huggingface/hf_whoami",
-            "presentation_family": "remote_tool",
-            "preserve_details": True,
-            "tool_display_name": "remote tool: hf_whoami",
-            "tool_use_id": "mcp-1",
-            "chunk": "You are authenticated as evalstate.",
-        },
+        _remote_tool_payload(chunk="You are authenticated as evalstate."),
     )
 
-    in_progress_text = "".join(segment.text for segment in assembler.segments)
+    in_progress_text = _joined_text(assembler)
     assert "remote tool: hf_whoami" in in_progress_text
     assert "status: calling remote tool..." in in_progress_text
     assert "result: You are authenticated as evalstate." in in_progress_text
@@ -441,16 +431,10 @@ def test_remote_tool_stream_preserves_args_status_and_result() -> None:
 
     assembler.handle_tool_event(
         "stop",
-        {
-            "tool_name": "huggingface/hf_whoami",
-            "presentation_family": "remote_tool",
-            "preserve_details": True,
-            "tool_display_name": "remote tool: hf_whoami",
-            "tool_use_id": "mcp-1",
-        },
+        _remote_tool_payload(),
     )
 
-    text = "".join(segment.text for segment in assembler.segments)
+    text = _joined_text(assembler)
     assert "remote tool: hf_whoami" in text
     assert "{}" in text
     assert "{}\n\nYou are authenticated as evalstate." in text
@@ -465,37 +449,18 @@ def test_remote_tool_stream_result_only_does_not_duplicate_completed_output() ->
 
     assembler.handle_tool_event(
         "start",
-        {
-            "tool_name": "huggingface/hf_whoami",
-            "presentation_family": "remote_tool",
-            "preserve_details": True,
-            "tool_display_name": "remote tool: hf_whoami",
-            "tool_use_id": "mcp-1",
-        },
+        _remote_tool_payload(),
     )
     assembler.handle_tool_event(
         "replace",
-        {
-            "tool_name": "huggingface/hf_whoami",
-            "presentation_family": "remote_tool",
-            "preserve_details": True,
-            "tool_display_name": "remote tool: hf_whoami",
-            "tool_use_id": "mcp-1",
-            "chunk": "You are authenticated as evalstate.",
-        },
+        _remote_tool_payload(chunk="You are authenticated as evalstate."),
     )
     assembler.handle_tool_event(
         "stop",
-        {
-            "tool_name": "huggingface/hf_whoami",
-            "presentation_family": "remote_tool",
-            "preserve_details": True,
-            "tool_display_name": "remote tool: hf_whoami",
-            "tool_use_id": "mcp-1",
-        },
+        _remote_tool_payload(),
     )
 
-    text = "".join(segment.text for segment in assembler.segments)
+    text = _joined_text(assembler)
     assert text.count("You are authenticated as evalstate.") == 1
 
 
@@ -504,27 +469,14 @@ def test_remote_tool_stream_failed_blob_does_not_duplicate_completed_output() ->
 
     assembler.handle_tool_event(
         "replace",
-        {
-            "tool_name": "huggingface/hf_whoami",
-            "presentation_family": "remote_tool",
-            "preserve_details": True,
-            "tool_display_name": "remote tool: hf_whoami",
-            "tool_use_id": "mcp-1",
-            "chunk": "status: FAILED\nresult: forbidden",
-        },
+        _remote_tool_payload(chunk="status: FAILED\nresult: forbidden"),
     )
     assembler.handle_tool_event(
         "stop",
-        {
-            "tool_name": "huggingface/hf_whoami",
-            "presentation_family": "remote_tool",
-            "preserve_details": True,
-            "tool_display_name": "remote tool: hf_whoami",
-            "tool_use_id": "mcp-1",
-        },
+        _remote_tool_payload(),
     )
 
-    text = "".join(segment.text for segment in assembler.segments)
+    text = _joined_text(assembler)
     assert text.count("status: FAILED\nresult: forbidden") == 1
 
 
@@ -564,7 +516,7 @@ def test_remote_tool_search_collapses_to_compact_completed_status() -> None:
         },
     )
 
-    text = "".join(segment.text for segment in assembler.segments)
+    text = _joined_text(assembler)
     assert "Deferred tool search" in text
     assert "deferred tool search complete" in text
     assert "args:" not in text
@@ -586,7 +538,7 @@ def test_tool_stream_apply_patch_preview_keeps_other_args() -> None:
     )
     assembler.handle_tool_event("stop", {"tool_name": "execute", "tool_use_id": "tool-apply-1"})
 
-    text = "".join(segment.text for segment in assembler.segments)
+    text = _joined_text(assembler)
     assert "apply_patch preview:" in text
     assert "*** Begin Patch" in text
     assert "other args:" in text
@@ -607,7 +559,7 @@ def test_tool_stream_apply_patch_preview_supports_shell_aliases() -> None:
     )
     assembler.handle_tool_event("stop", {"tool_name": "bash", "tool_use_id": "tool-apply-2"})
 
-    text = "".join(segment.text for segment in assembler.segments)
+    text = _joined_text(assembler)
     assert "apply_patch preview:" in text
     assert "*** Delete File: a.txt" in text
 
@@ -730,13 +682,7 @@ def test_write_text_file_stream_rehighlights_content_after_late_path() -> None:
 
 
 def test_tool_stream_shell_preview_tracks_partial_command() -> None:
-    metadata = {
-        "variant": "shell",
-        "shell_name": "bash",
-    }
-    assembler = _make_assembler(
-        tool_metadata_resolver=lambda tool_name: metadata if tool_name == "execute" else None
-    )
+    assembler = _shell_assembler()
 
     assembler.handle_tool_event(
         "delta",
@@ -757,13 +703,7 @@ def test_tool_stream_shell_preview_tracks_partial_command() -> None:
 
 
 def test_tool_stream_shell_preview_skips_apply_patch_commands() -> None:
-    metadata = {
-        "variant": "shell",
-        "shell_name": "bash",
-    }
-    assembler = _make_assembler(
-        tool_metadata_resolver=lambda tool_name: metadata if tool_name == "execute" else None
-    )
+    assembler = _shell_assembler()
     command = (
         "apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch\nPATCH"
     )
@@ -783,13 +723,7 @@ def test_tool_stream_shell_preview_skips_apply_patch_commands() -> None:
 
 
 def test_tool_stream_apply_patch_preview_appears_before_stop() -> None:
-    metadata = {
-        "variant": "shell",
-        "shell_name": "bash",
-    }
-    assembler = _make_assembler(
-        tool_metadata_resolver=lambda tool_name: metadata if tool_name == "execute" else None
-    )
+    assembler = _shell_assembler()
     command = (
         "apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch\nPATCH"
     )
@@ -812,13 +746,7 @@ def test_tool_stream_apply_patch_preview_appears_before_stop() -> None:
 
 
 def test_tool_stream_apply_patch_preview_colours_partial_patch_lines() -> None:
-    metadata = {
-        "variant": "shell",
-        "shell_name": "bash",
-    }
-    assembler = _make_assembler(
-        tool_metadata_resolver=lambda tool_name: metadata if tool_name == "execute" else None
-    )
+    assembler = _shell_assembler()
     command = "apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new"
     partial_chunk = '{"command":"' + command.replace("\\", "\\\\").replace('"', '\\"').replace(
         "\n", "\\n"
@@ -842,14 +770,7 @@ def test_tool_stream_apply_patch_preview_colours_partial_patch_lines() -> None:
 
 
 def test_tool_stream_apply_patch_preview_respects_line_limit() -> None:
-    metadata = {
-        "variant": "shell",
-        "shell_name": "bash",
-    }
-    assembler = _make_assembler(
-        tool_metadata_resolver=lambda tool_name: metadata if tool_name == "execute" else None,
-        apply_patch_preview_max_lines=4,
-    )
+    assembler = _shell_assembler(apply_patch_preview_max_lines=4)
     command = (
         "apply_patch <<'PATCH'\n"
         "*** Begin Patch\n"
@@ -970,14 +891,12 @@ def test_tool_stream_code_preview_uses_namespaced_tool_metadata() -> None:
 
     assembler.handle_tool_event(
         "delta",
-        {
-            "tool_name": "huggingface_mcp/hf_hub_query_raw",
-            "presentation_family": "remote_tool",
-            "preserve_details": True,
-            "tool_display_name": "remote tool: hf_hub_query_raw",
-            "tool_use_id": "tool-code-2",
-            "chunk": '{"query":"count","code":"resp = await hf_trending()\\nprin',
-        },
+        _remote_tool_payload(
+            "tool-code-2",
+            tool_name="huggingface_mcp/hf_hub_query_raw",
+            tool_display_name="remote tool: hf_hub_query_raw",
+            chunk='{"query":"count","code":"resp = await hf_trending()\\nprin',
+        ),
     )
 
     assert len(assembler.segments) == 1

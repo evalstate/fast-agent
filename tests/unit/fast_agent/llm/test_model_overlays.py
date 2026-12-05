@@ -91,15 +91,35 @@ def _isolated_overlay_environment(
                 os.environ[key] = value
 
 
+def _generic_overlay_llm(model: str) -> GenericLLM:
+    llm = ModelFactory.create_factory(model)(LlmAgent(AgentConfig(name="reasoning")))
+    assert isinstance(llm, GenericLLM)
+    return llm
+
+
 def _overlay_group(snapshot):
     return next(option for option in snapshot.providers if option.overlay_group)
 
 
-def test_export_preserves_explicit_provider_for_namespaced_model() -> None:
-    manifest = build_model_overlay_manifest_from_database("openrouter.moonshotai/kimi-k2")
-
-    assert manifest.provider == Provider.OPENROUTER
-    assert manifest.model == "moonshotai/kimi-k2"
+@pytest.mark.parametrize(
+    "model, provider, wire_model",
+    [
+        ("openrouter.moonshotai/kimi-k2", Provider.OPENROUTER, "moonshotai/kimi-k2"),
+        ("openrouter.gpt-4o", Provider.OPENROUTER, "gpt-4o"),
+        ("anthropic/claude-sonnet-4-5", Provider.ANTHROPIC, "claude-sonnet-4-5"),
+        ("openai/gpt-oss-120b", Provider.HUGGINGFACE, "openai/gpt-oss-120b"),
+    ],
+    ids=[
+        "namespaced-model",
+        "override-catalog-default",
+        "slash-provider-prefix",
+        "bare-hf-namespace",
+    ],
+)
+def test_export_resolves_provider_and_model(model, provider, wire_model) -> None:
+    manifest = build_model_overlay_manifest_from_database(model)
+    assert manifest.provider == provider
+    assert manifest.model == wire_model
 
 
 def test_export_preserves_managed_process_poll_folding_policy() -> None:
@@ -115,13 +135,6 @@ def test_export_preserves_deepseek_shell_contract() -> None:
     assert manifest.metadata.shell_tool_requires_description is False
     assert manifest.metadata.shell_edit_tool == "write_text_file"
     assert manifest.metadata.model_specific == ModelDatabase.MODEL_PREFERS_WRITER_EDITOR
-
-
-def test_export_preserves_explicit_provider_over_catalog_default() -> None:
-    manifest = build_model_overlay_manifest_from_database("openrouter.gpt-4o")
-
-    assert manifest.provider == Provider.OPENROUTER
-    assert manifest.model == "gpt-4o"
 
 
 def test_export_preserves_hf_namespace_before_database_lookup() -> None:
@@ -145,13 +158,6 @@ def test_export_strips_hf_route_suffix_when_provider_changes() -> None:
     assert manifest.model == "zai-org/GLM-5.2?reasoning=high"
 
 
-def test_export_accepts_slash_prefixed_provider_model() -> None:
-    manifest = build_model_overlay_manifest_from_database("anthropic/claude-sonnet-4-5")
-
-    assert manifest.provider == Provider.ANTHROPIC
-    assert manifest.model == "claude-sonnet-4-5"
-
-
 def test_export_default_name_strips_model_query_params() -> None:
     manifest = build_model_overlay_manifest_from_database(
         "hf.Qwen/Qwen3.5-397B-A17B:novita?"
@@ -165,13 +171,6 @@ def test_export_default_name_strips_model_query_params() -> None:
         "temperature=0.6&top_p=0.95&top_k=20&min_p=0.0&presence_penalty=0.0"
         "&repetition_penalty=1.0&reasoning=on"
     )
-
-
-def test_export_preserves_bare_hf_namespace_that_matches_provider() -> None:
-    manifest = build_model_overlay_manifest_from_database("openai/gpt-oss-120b")
-
-    assert manifest.provider == Provider.HUGGINGFACE
-    assert manifest.model == "openai/gpt-oss-120b"
 
 
 def test_overlay_configures_process_poll_default_wait(tmp_path: Path) -> None:
@@ -385,6 +384,7 @@ defaults:
 )
 def test_generic_overlay_configures_reasoning_field(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     reasoning_yaml: str,
     expected: str | bool | int,
     model: str,
@@ -418,25 +418,16 @@ metadata:
 """.strip(),
     )
 
-    previous_token = os.environ.get(api_key_env)
-    os.environ[api_key_env] = "test-token"
-    try:
+    with monkeypatch.context() as env:
+        env.setenv(api_key_env, "test-token")
         with _isolated_overlay_environment(home, cleanup_base=tmp_path):
             resolved = ModelFactory.resolve_model_spec("generic-reasoning")
-            llm = ModelFactory.create_factory("generic-reasoning")(
-                LlmAgent(AgentConfig(name="reasoning"))
-            )
-            assert isinstance(llm, GenericLLM)
+            llm = _generic_overlay_llm("generic-reasoning")
             request = llm._prepare_api_request(
                 [{"role": "user", "content": "hi"}],
                 None,
                 llm.default_request_params,
             )
-    finally:
-        if previous_token is None:
-            os.environ.pop(api_key_env, None)
-        else:
-            os.environ[api_key_env] = previous_token
 
     assert resolved.provider is Provider.GENERIC
     assert resolved.wire_model_name == model
@@ -466,13 +457,13 @@ metadata:
         assert llm._extract_reasoning_text(reasoning_content=["reasoning"]) == "reasoning"
 
 
-def test_generic_reasoning_field_uses_explicit_reasoning_override(tmp_path: Path) -> None:
+def _write_reasoning_level_overlay(tmp_path: Path, name: str) -> Path:
     home = tmp_path / ".fast-agent"
     _write_overlay(
         home,
-        "generic-reasoning.yaml",
-        """
-name: generic-reasoning
+        f"{name}.yaml",
+        f"""
+name: {name}
 provider: generic
 model: overlay-tests/Reasoning
 connection:
@@ -486,12 +477,14 @@ metadata:
   max_output_tokens: 4096
 """.strip(),
     )
+    return home
+
+
+def test_generic_reasoning_field_uses_explicit_reasoning_override(tmp_path: Path) -> None:
+    home = _write_reasoning_level_overlay(tmp_path, "generic-reasoning")
 
     with _isolated_overlay_environment(home, cleanup_base=tmp_path):
-        llm = ModelFactory.create_factory("generic-reasoning?reasoning=high")(
-            LlmAgent(AgentConfig(name="reasoning"))
-        )
-        assert isinstance(llm, GenericLLM)
+        llm = _generic_overlay_llm("generic-reasoning?reasoning=high")
         request = llm._prepare_api_request(
             [{"role": "user", "content": "hi"}],
             None,
@@ -521,10 +514,7 @@ metadata:
     )
 
     with _isolated_overlay_environment(home, cleanup_base=tmp_path):
-        llm = ModelFactory.create_factory("generic-no-reasoning")(
-            LlmAgent(AgentConfig(name="reasoning"))
-        )
-        assert isinstance(llm, GenericLLM)
+        llm = _generic_overlay_llm("generic-no-reasoning")
         llm.set_reasoning_effort(None)
         request = llm._prepare_api_request(
             [{"role": "user", "content": "hi"}],
@@ -570,10 +560,7 @@ metadata:
     ]
 
     with _isolated_overlay_environment(home, cleanup_base=tmp_path):
-        llm = ModelFactory.create_factory("generic-default")(
-            LlmAgent(AgentConfig(name="reasoning"))
-        )
-        assert isinstance(llm, GenericLLM)
+        llm = _generic_overlay_llm("generic-default")
         request = llm._prepare_api_request(
             [{"role": "user", "content": "hi"}],
             tools,
@@ -591,31 +578,10 @@ metadata:
 
 
 def test_generic_reasoning_field_replaces_conflicting_request_fields(tmp_path: Path) -> None:
-    home = tmp_path / ".fast-agent"
-    _write_overlay(
-        home,
-        "generic-conflict.yaml",
-        """
-name: generic-conflict
-provider: generic
-model: overlay-tests/Reasoning
-connection:
-  base_url: https://endpoint.example/v1
-  auth: none
-  reasoning_field: reasoning_level
-defaults:
-  reasoning: max
-metadata:
-  context_window: 65536
-  max_output_tokens: 4096
-""".strip(),
-    )
+    home = _write_reasoning_level_overlay(tmp_path, "generic-conflict")
 
     with _isolated_overlay_environment(home, cleanup_base=tmp_path):
-        llm = ModelFactory.create_factory("generic-conflict")(
-            LlmAgent(AgentConfig(name="reasoning"))
-        )
-        assert isinstance(llm, GenericLLM)
+        llm = _generic_overlay_llm("generic-conflict")
         request_params = llm.default_request_params.model_copy(
             update={
                 "metadata": {
@@ -854,7 +820,7 @@ def test_overlay_rejects_invalid_streaming_timeout(value: object) -> None:
         ModelOverlayDefaults.model_validate({"streaming_timeout": value})
 
 
-def test_same_wire_model_overlays_keep_distinct_resolved_metadata(tmp_path: Path) -> None:
+def _write_same_wire_overlays(tmp_path: Path) -> Path:
     home = tmp_path / ".fast-agent"
     _write_overlay(
         home,
@@ -890,6 +856,11 @@ metadata:
   max_output_tokens: 8192
 """.strip(),
     )
+    return home
+
+
+def test_same_wire_model_overlays_keep_distinct_resolved_metadata(tmp_path: Path) -> None:
+    home = _write_same_wire_overlays(tmp_path)
 
     with _isolated_overlay_environment(home, cleanup_base=tmp_path):
         tiny_resolved = ModelFactory.resolve_model_spec("tiny-local")
@@ -1076,7 +1047,11 @@ metadata:
         assert llm.usage_accumulator.context_window_size == 8192
 
 
+@pytest.mark.parametrize(
+    "configured_home", [".fast-agent", None], ids=["explicit-home", "default-home"]
+)
 def test_overlay_resolution_uses_config_relative_home_when_cwd_differs(
+    configured_home: str | None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1100,50 +1075,7 @@ metadata:
     )
 
     previous_settings = get_settings()
-    settings = Settings(home=".fast-agent")
-    settings._config_file = str(project_dir / "fastagent.config.yaml")
-    update_global_settings(settings)
-
-    work_dir = tmp_path / "work"
-    work_dir.mkdir()
-    monkeypatch.chdir(work_dir)
-
-    with _isolated_overlay_environment(None, cleanup_base=tmp_path):
-        try:
-            resolved = ModelFactory.resolve_model_spec("picker-local")
-        finally:
-            update_global_settings(previous_settings)
-
-    assert resolved.source == "overlay"
-    assert resolved.overlay_name == "picker-local"
-    assert resolved.wire_model_name == "overlay-tests/Qwen-Picker"
-
-
-def test_overlay_resolution_uses_config_relative_default_home_when_cwd_differs(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    project_dir = tmp_path / "project"
-    project_dir.mkdir()
-    home = project_dir / ".fast-agent"
-    _write_overlay(
-        home,
-        "picker-overlay.yaml",
-        """
-name: picker-local
-provider: openresponses
-model: overlay-tests/Qwen-Picker
-connection:
-  base_url: http://localhost:8081/v1
-  auth: none
-metadata:
-  context_window: 65536
-  max_output_tokens: 2048
-""".strip(),
-    )
-
-    previous_settings = get_settings()
-    settings = Settings(home=None)
+    settings = Settings(home=configured_home)
     settings._config_file = str(project_dir / "fastagent.config.yaml")
     update_global_settings(settings)
 
@@ -1166,41 +1098,7 @@ metadata:
 async def test_overlay_model_switch_reapplies_destination_defaults_and_endpoint(
     tmp_path: Path,
 ) -> None:
-    home = tmp_path / ".fast-agent"
-    _write_overlay(
-        home,
-        "tiny-local.yaml",
-        """
-name: tiny-local
-provider: openresponses
-model: overlay-tests/Llama-Local
-connection:
-  base_url: http://localhost:8080/v1
-  auth: none
-defaults:
-  max_tokens: 1024
-metadata:
-  context_window: 8192
-  max_output_tokens: 1024
-""".strip(),
-    )
-    _write_overlay(
-        home,
-        "big-local.yaml",
-        """
-name: big-local
-provider: openresponses
-model: overlay-tests/Llama-Local
-connection:
-  base_url: http://localhost:8081/v1
-  auth: none
-defaults:
-  max_tokens: 8192
-metadata:
-  context_window: 131072
-  max_output_tokens: 8192
-""".strip(),
-    )
+    home = _write_same_wire_overlays(tmp_path)
 
     with _isolated_overlay_environment(home, cleanup_base=tmp_path):
         agent = LlmAgent(AgentConfig(name="switcher"))

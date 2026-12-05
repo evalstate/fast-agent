@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -523,7 +524,34 @@ def test_structured_schema_with_tools_is_deferred_until_tool_result() -> None:
     assert prepared_params.structured_schema is None
 
 
-@pytest.mark.asyncio
+def _recording_google_client(parts: list[dict[str, object]], captured: dict[str, object]):
+    class FakeModels:
+        async def generate_content(self, **kwargs):
+            captured.update(kwargs)
+            return google_types.GenerateContentResponse.model_validate(
+                {
+                    "candidates": [
+                        {
+                            "content": {"role": "model", "parts": parts},
+                            "finish_reason": "STOP",
+                        }
+                    ]
+                }
+            )
+
+    class FakeAio:
+        def __init__(self):
+            self.models = FakeModels()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            return None
+
+    return SimpleNamespace(aio=FakeAio())
+
+
 @pytest.mark.parametrize(
     ("policy", "expected_tools"),
     [
@@ -543,41 +571,9 @@ async def test_structured_schema_in_generate_path_can_keep_google_tools(
     }
     captured: dict[str, object] = {}
 
-    class FakeModels:
-        async def generate_content(self, **kwargs):
-            captured.update(kwargs)
-            return google_types.GenerateContentResponse.model_validate(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "role": "model",
-                                "parts": [{"text": '{"answer":"ok"}'}],
-                            },
-                            "finish_reason": "STOP",
-                        }
-                    ]
-                }
-            )
-
-    class FakeAio:
-        def __init__(self) -> None:
-            self.models = FakeModels()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc_val, exc_tb):
-            return None
-
-    class FakeClient:
-        def __init__(self) -> None:
-            self.aio = FakeAio()
-
     class Harness(GoogleNativeLLM):
         def _initialize_google_client(self, **kwargs):
-            del kwargs
-            return FakeClient()
+            return _recording_google_client([{"text": '{"answer":"ok"}'}], captured)
 
     llm = Harness(context=Context(config=Settings()), model="gemini-2.0-flash")
     response = await llm._google_completion(
@@ -608,47 +604,11 @@ async def test_structured_schema_in_generate_path_can_keep_google_tools(
 async def test_structured_model_path_passes_pydantic_model_to_google_sdk() -> None:
     captured: dict[str, object] = {}
 
-    class FakeModels:
-        async def generate_content(self, **kwargs):
-            captured.update(kwargs)
-            return google_types.GenerateContentResponse.model_validate(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "role": "model",
-                                "parts": [
-                                    {
-                                        "text": (
-                                            '{"name":"Ada","count":3,"tags":{"role":"engineer"}}'
-                                        )
-                                    }
-                                ],
-                            },
-                            "finish_reason": "STOP",
-                        }
-                    ]
-                }
-            )
-
-    class FakeAio:
-        def __init__(self) -> None:
-            self.models = FakeModels()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc_val, exc_tb):
-            return None
-
-    class FakeClient:
-        def __init__(self) -> None:
-            self.aio = FakeAio()
-
     class Harness(GoogleNativeLLM):
         def _initialize_google_client(self, **kwargs):
-            del kwargs
-            return FakeClient()
+            return _recording_google_client(
+                [{"text": '{"name":"Ada","count":3,"tags":{"role":"engineer"}}'}], captured
+            )
 
     llm = Harness(context=Context(config=Settings()), model="gemini-2.0-flash")
 
@@ -674,48 +634,20 @@ async def test_structured_schema_in_generate_path_returns_google_tool_calls() ->
         "required": ["answer"],
     }
 
-    class FakeModels:
-        async def generate_content(self, **kwargs):
-            return google_types.GenerateContentResponse.model_validate(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "role": "model",
-                                "parts": [
-                                    {
-                                        "function_call": {
-                                            "id": "call_lookup",
-                                            "name": "lookup_probe_payload",
-                                            "args": {},
-                                        }
-                                    }
-                                ],
-                            },
-                            "finish_reason": "STOP",
-                        }
-                    ]
-                }
-            )
-
-    class FakeAio:
-        def __init__(self) -> None:
-            self.models = FakeModels()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc_val, exc_tb):
-            return None
-
-    class FakeClient:
-        def __init__(self) -> None:
-            self.aio = FakeAio()
-
     class Harness(GoogleNativeLLM):
         def _initialize_google_client(self, **kwargs):
-            del kwargs
-            return FakeClient()
+            return _recording_google_client(
+                [
+                    {
+                        "function_call": {
+                            "id": "call_lookup",
+                            "name": "lookup_probe_payload",
+                            "args": {},
+                        }
+                    }
+                ],
+                {},
+            )
 
     llm = Harness(context=Context(config=Settings()), model="gemini-2.0-flash")
     response = await llm._google_completion(
@@ -745,44 +677,12 @@ async def test_structured_schema_in_generate_path_returns_google_tool_calls() ->
 async def test_tool_result_request_preserves_google_function_call_id_and_history() -> None:
     captured: dict[str, object] = {}
 
-    class FakeModels:
-        async def generate_content(self, **kwargs):
-            captured.update(kwargs)
-            return google_types.GenerateContentResponse.model_validate(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "role": "model",
-                                "parts": [{"text": "The weather is sunny."}],
-                            },
-                            "finish_reason": "STOP",
-                        }
-                    ]
-                }
-            )
-
-    class FakeAio:
-        def __init__(self) -> None:
-            self.models = FakeModels()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc_val, exc_tb):
-            return None
-
-    class FakeClient:
-        def __init__(self) -> None:
-            self.aio = FakeAio()
-
     class Harness(GoogleNativeLLM):
         async def _stream_generate_content(self, **kwargs):
             return None
 
         def _initialize_google_client(self, **kwargs):
-            del kwargs
-            return FakeClient()
+            return _recording_google_client([{"text": "The weather is sunny."}], captured)
 
     llm = Harness(context=Context(config=Settings()), model="gemini-3.5-flash")
     llm.history.set(
@@ -863,46 +763,14 @@ async def test_tool_result_request_preserves_google_function_call_id_and_history
 
 @pytest.mark.asyncio
 async def test_google_thought_parts_are_preserved_as_reasoning_channel() -> None:
-    class FakeModels:
-        async def generate_content(self, **kwargs):
-            return google_types.GenerateContentResponse.model_validate(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "role": "model",
-                                "parts": [
-                                    {"text": "private analysis", "thought": True},
-                                    {"text": "final answer"},
-                                ],
-                            },
-                            "finish_reason": "STOP",
-                        }
-                    ]
-                }
-            )
-
-    class FakeAio:
-        def __init__(self) -> None:
-            self.models = FakeModels()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc_val, exc_tb):
-            return None
-
-    class FakeClient:
-        def __init__(self) -> None:
-            self.aio = FakeAio()
-
     class Harness(GoogleNativeLLM):
         async def _stream_generate_content(self, **kwargs):
             return None
 
         def _initialize_google_client(self, **kwargs):
-            del kwargs
-            return FakeClient()
+            return _recording_google_client(
+                [{"text": "private analysis", "thought": True}, {"text": "final answer"}], {}
+            )
 
     llm = Harness(context=Context(config=Settings()), model="gemini-3.5-flash")
     response = await llm._google_completion(

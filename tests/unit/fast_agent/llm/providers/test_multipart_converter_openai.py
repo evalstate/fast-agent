@@ -12,9 +12,11 @@ from mcp_types import (
     CallToolRequest,
     CallToolRequestParams,
     CallToolResult,
+    ContentBlock,
     EmbeddedResource,
     ImageContent,
     ResourceLink,
+    Role,
     TextContent,
     TextResourceContents,
 )
@@ -50,20 +52,6 @@ def text_part(message: Mapping[str, object], index: int = 0) -> str:
     text = part.get("text")
     assert isinstance(text, str)
     return text
-
-
-def image_url_part(message: Mapping[str, object], index: int = 0) -> dict[str, object]:
-    part = content_parts(message)[index]
-    image_url = part.get("image_url")
-    assert isinstance(image_url, dict)
-    return cast("dict[str, object]", image_url)
-
-
-def video_url_part(message: Mapping[str, object], index: int = 0) -> dict[str, object]:
-    part = content_parts(message)[index]
-    video_url = part.get("video_url")
-    assert isinstance(video_url, dict)
-    return cast("dict[str, object]", video_url)
 
 
 def file_part(message: Mapping[str, object], index: int = 0) -> dict[str, object]:
@@ -116,160 +104,185 @@ async def test_download_remote_file_normalizes_content_type(
     assert content_type == expected_content_type
 
 
+IMAGE_BASE64 = base64.b64encode(b"fake_image_data").decode("utf-8")
+VIDEO_BASE64 = base64.b64encode(b"fake_video_data").decode("utf-8")
+PDF_BASE64 = base64.b64encode(b"fake_pdf_data").decode("utf-8")
+
+
+def jpeg(annotations: Annotations | None = None) -> ImageContent:
+    return ImageContent(
+        type="image", data=IMAGE_BASE64, mime_type="image/jpeg", annotations=annotations
+    )
+
+
+def embedded_blob(uri: str, mime_type: str, blob: str) -> EmbeddedResource:
+    return EmbeddedResource(
+        type="resource",
+        resource=BlobResourceContents(
+            uri=uri,
+            mime_type=mime_type,
+            blob=blob,
+        ),
+    )
+
+
+def resource_link(filename: str, mime_type: str) -> ResourceLink:
+    return ResourceLink(
+        type="resource_link",
+        uri=f"https://example.com/{filename}",
+        name=filename,
+        mime_type=mime_type,
+    )
+
+
+def single_message(role: Role, content: list[ContentBlock]) -> Mapping[str, object]:
+    [message] = OpenAIConverter.convert_to_openai(PromptMessageExtended(role=role, content=content))
+    assert message["role"] == role
+    return message
+
+
+def single_user_part(item: ContentBlock) -> dict[str, object]:
+    message = single_message("user", [item])
+    assert isinstance(message["content"], list)
+    [part] = content_parts(message)
+    return part
+
+
+@pytest.mark.parametrize(
+    ("role", "content", "expected"),
+    [
+        ("user", [], ""),
+        ("assistant", [], ""),
+        ("user", [TextContent(type="text", text="User message")], "User message"),
+        (
+            "user",
+            [TextContent(type="text", text="This is a test message")],
+            "This is a test message",
+        ),
+        (
+            "assistant",
+            [TextContent(type="text", text="This is a response from the assistant")],
+            "This is a response from the assistant",
+        ),
+        (
+            "assistant",
+            [TextContent(type="text", text="Assistant summary"), jpeg()],
+            "Assistant summary",
+        ),
+        ("assistant", [jpeg()], "[Complex content converted to text]"),
+        (
+            "assistant",
+            [AudioContent(type="audio", data="ZmFrZV9hdWRpbw==", mime_type="audio/wav")],
+            "[Unsupported audio content: audio/wav]",
+        ),
+    ],
+    ids=[
+        "empty-user",
+        "empty-assistant",
+        "user-text",
+        "user-sample-text",
+        "assistant-text",
+        "assistant-text-and-image",
+        "assistant-image-only",
+        "assistant-audio",
+    ],
+)
+def test_message_with_string_content(role: Role, content: list[ContentBlock], expected: str):
+    message = single_message(role, content)
+    assert message["content"] == expected
+    assert content_parts(message) == []
+
+
+@pytest.mark.parametrize(
+    ("item", "expected_url"),
+    [
+        (jpeg(), f"data:image/jpeg;base64,{IMAGE_BASE64}"),
+        (
+            jpeg(Annotations(audience=["user"], priority=0.5)),
+            f"data:image/jpeg;base64,{IMAGE_BASE64}",
+        ),
+        (
+            embedded_blob("https://example.com/image.jpg", "image/jpeg", IMAGE_BASE64),
+            "https://example.com/image.jpg",
+        ),
+        (resource_link("image.jpg", "image/jpeg"), "https://example.com/image.jpg"),
+    ],
+    ids=["jpeg", "annotated-jpeg-without-detail", "embedded-image-url", "linked-image"],
+)
+def test_user_image_part(item: ContentBlock, expected_url: str):
+    assert single_user_part(item) == {"type": "image_url", "image_url": {"url": expected_url}}
+
+
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        (
+            embedded_blob("test://example.com/document.pdf", "application/pdf", PDF_BASE64),
+            {
+                "type": "file",
+                "file": {
+                    "filename": "document.pdf",
+                    "file_data": f"data:application/pdf;base64,{PDF_BASE64}",
+                },
+            },
+        ),
+        (
+            resource_link("report.pdf", "application/pdf"),
+            {
+                "type": "file",
+                "file": {"filename": "report.pdf", "file_url": "https://example.com/report.pdf"},
+            },
+        ),
+        (
+            embedded_blob("file:///tmp/clip.mp4", "video/mp4", VIDEO_BASE64),
+            {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{VIDEO_BASE64}"}},
+        ),
+    ],
+    ids=["embedded-pdf", "linked-pdf", "embedded-video"],
+)
+def test_user_file_or_video_part(item: ContentBlock, expected: dict[str, object]):
+    assert single_user_part(item) == expected
+
+
+@pytest.mark.parametrize(
+    ("filename", "mime_type", "text"),
+    [
+        ("document.txt", "text/plain", "This is a test message"),
+        ("document.txt", "text/plain", "This is a text resource"),
+        (
+            "image.svg",
+            "image/svg+xml",
+            '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"></svg>',
+        ),
+        ("example.py", "text/x-python", "def hello_world():\n    print('Hello, world!')"),
+    ],
+    ids=["plain-text", "plain-text-resource", "svg", "python"],
+)
+def test_user_text_resource_file_tags(filename: str, mime_type: str, text: str):
+    item = EmbeddedResource(
+        type="resource",
+        resource=TextResourceContents(
+            uri=f"test://example.com/{filename}",
+            mime_type=mime_type,
+            text=text,
+        ),
+    )
+    part = single_user_part(item)
+    assert part["type"] == "text"
+    tagged = part["text"]
+    assert isinstance(tagged, str)
+    assert "<fastagent:file" in tagged
+    assert f'title="{filename}"' in tagged
+    assert f'mimetype="{mime_type}"' in tagged
+    assert text in tagged
+    assert "</fastagent:file>" in tagged
+
+
 class TestOpenAIUserConverter(unittest.TestCase):
     """Test cases for conversion from user role MCP message types to OpenAI API."""
 
-    def setUp(self):
-        """Set up test data."""
-        self.sample_text = "This is a test message"
-        self.sample_image_base64 = base64.b64encode(b"fake_image_data").decode("utf-8")
-
-    def test_text_content_conversion(self):
-        """Test conversion of TextContent to OpenAI text content."""
-        # Create a text content message
-        text_content = TextContent(type="text", text=self.sample_text)
-        multipart = PromptMessageExtended(role="user", content=[text_content])
-
-        # Convert to OpenAI format
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-        self.assertEqual(len(openai_msgs), 1)
-        openai_msg = openai_msgs[0]
-
-        # Assertions
-        self.assertEqual(openai_msg["role"], "user")
-        self.assertEqual(openai_msg["content"], self.sample_text)
-
-    def test_image_content_conversion(self):
-        """Test conversion of ImageContent to OpenAI image block."""
-        # Create an image content message
-        image_content = ImageContent(
-            type="image",
-            data=self.sample_image_base64,
-            mime_type="image/jpeg",
-            annotations=Annotations(audience=["user"], priority=0.5),
-        )
-        multipart = PromptMessageExtended(role="user", content=[image_content])
-
-        # Convert to OpenAI format
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-        self.assertEqual(len(openai_msgs), 1)
-        openai_msg = openai_msgs[0]
-
-        # Assertions
-        self.assertEqual(openai_msg["role"], "user")
-        self.assertEqual(len(content_parts(openai_msg)), 1)
-        self.assertEqual(content_parts(openai_msg)[0]["type"], "image_url")
-        self.assertEqual(
-            image_url_part(openai_msg)["url"],
-            f"data:image/jpeg;base64,{self.sample_image_base64}",
-        )
-        self.assertNotIn("detail", image_url_part(openai_msg))
-
-    def test_embedded_resource_text_conversion(self):
-        """Test conversion of text-based EmbeddedResource to OpenAI text content with fastagent:file tags."""
-        # Create a text resource
-        text_resource = TextResourceContents(
-            uri="test://example.com/document.txt",
-            mime_type="text/plain",
-            text=self.sample_text,
-        )
-        embedded_resource = EmbeddedResource(type="resource", resource=text_resource)
-        multipart = PromptMessageExtended(role="user", content=[embedded_resource])
-
-        # Convert to OpenAI format
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-        self.assertEqual(len(openai_msgs), 1)
-        openai_msg = openai_msgs[0]
-
-        # Assertions
-        self.assertEqual(openai_msg["role"], "user")
-        self.assertEqual(len(content_parts(openai_msg)), 1)
-        self.assertEqual(content_parts(openai_msg)[0]["type"], "text")
-        self.assertIn("<fastagent:file", text_part(openai_msg))
-        self.assertIn('title="document.txt"', text_part(openai_msg))
-        self.assertIn('mimetype="text/plain"', text_part(openai_msg))
-        self.assertIn(self.sample_text, text_part(openai_msg))
-        self.assertIn("</fastagent:file>", text_part(openai_msg))
-
-    def test_embedded_resource_pdf_conversion(self):
-        """Test conversion of PDF EmbeddedResource to OpenAI file part."""
-        # Create a PDF resource
-        pdf_base64 = base64.b64encode(b"fake_pdf_data").decode("utf-8")
-        pdf_resource = BlobResourceContents(
-            uri="test://example.com/document.pdf",
-            mime_type="application/pdf",
-            blob=pdf_base64,
-        )
-        embedded_resource = EmbeddedResource(type="resource", resource=pdf_resource)
-        multipart = PromptMessageExtended(role="user", content=[embedded_resource])
-
-        # Convert to OpenAI format
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-        self.assertEqual(len(openai_msgs), 1)
-        openai_msg = openai_msgs[0]
-
-        # Assertions
-        self.assertEqual(openai_msg["role"], "user")
-        self.assertEqual(len(content_parts(openai_msg)), 1)
-        self.assertEqual(content_parts(openai_msg)[0]["type"], "file")
-        self.assertEqual(file_part(openai_msg)["filename"], "document.pdf")
-        self.assertEqual(
-            file_part(openai_msg)["file_data"],
-            f"data:application/pdf;base64,{pdf_base64}",
-        )
-
-    def test_embedded_resource_image_url_conversion(self):
-        """Test conversion of image URL in EmbeddedResource to OpenAI image block."""
-        # Create an image resource with URL
-        image_resource = BlobResourceContents(
-            uri="https://example.com/image.jpg",
-            mime_type="image/jpeg",
-            blob=self.sample_image_base64,  # This would be ignored for URL in OpenAI
-        )
-        embedded_resource = EmbeddedResource(type="resource", resource=image_resource)
-        multipart = PromptMessageExtended(role="user", content=[embedded_resource])
-
-        # Convert to OpenAI format
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-        self.assertEqual(len(openai_msgs), 1)
-        openai_msg = openai_msgs[0]
-
-        # Assertions
-        self.assertEqual(openai_msg["role"], "user")
-        self.assertEqual(len(content_parts(openai_msg)), 1)
-        self.assertEqual(content_parts(openai_msg)[0]["type"], "image_url")
-        self.assertEqual(
-            image_url_part(openai_msg)["url"],
-            "https://example.com/image.jpg",
-        )
-
-    def test_embedded_video_resource_conversion(self):
-        video_base64 = base64.b64encode(b"fake_video_data").decode("utf-8")
-        video_resource = BlobResourceContents(
-            uri="file:///tmp/clip.mp4",
-            mime_type="video/mp4",
-            blob=video_base64,
-        )
-        embedded_resource = EmbeddedResource(type="resource", resource=video_resource)
-        multipart = PromptMessageExtended(role="user", content=[embedded_resource])
-
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-        openai_msg = openai_msgs[0]
-
-        self.assertEqual(content_parts(openai_msg)[0]["type"], "video_url")
-        self.assertEqual(
-            video_url_part(openai_msg)["url"],
-            f"data:video/mp4;base64,{video_base64}",
-        )
-
     def test_unsupported_video_mime_remains_a_binary_placeholder(self):
-        video_base64 = base64.b64encode(b"fake_video_data").decode("utf-8")
-        video_resource = BlobResourceContents(
-            uri="file:///tmp/clip.custom",
-            mime_type="video/x-custom",
-            blob=video_base64,
-        )
-        embedded_resource = EmbeddedResource(type="resource", resource=video_resource)
+        embedded_resource = embedded_blob("file:///tmp/clip.custom", "video/x-custom", VIDEO_BASE64)
         multipart = PromptMessageExtended(role="user", content=[embedded_resource])
 
         openai_msg = OpenAIConverter.convert_to_openai(multipart)[0]
@@ -303,52 +316,11 @@ class TestOpenAIUserConverter(unittest.TestCase):
         self.assertIn("text/plain", text_part(openai_msg))
         self.assertIn("test://example.com/document.txt", text_part(openai_msg))
 
-    def test_image_resource_link_conversion(self):
-        """Test conversion of image ResourceLink to OpenAI image_url content."""
-        resource_link = ResourceLink(
-            uri="https://example.com/image.jpg",
-            type="resource_link",
-            mime_type="image/jpeg",
-            name="image.jpg",
-        )
-        multipart = PromptMessageExtended(role="user", content=[resource_link])
-
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-        self.assertEqual(len(openai_msgs), 1)
-        openai_msg = openai_msgs[0]
-
-        self.assertEqual(openai_msg["role"], "user")
-        self.assertEqual(len(content_parts(openai_msg)), 1)
-        self.assertEqual(content_parts(openai_msg)[0]["type"], "image_url")
-        self.assertEqual(image_url_part(openai_msg)["url"], "https://example.com/image.jpg")
-
-    def test_document_resource_link_conversion(self):
-        """Test conversion of document ResourceLink to OpenAI file content."""
-        resource_link = ResourceLink(
-            uri="https://example.com/report.pdf",
-            type="resource_link",
-            mime_type="application/pdf",
-            name="report.pdf",
-        )
-        multipart = PromptMessageExtended(role="user", content=[resource_link])
-
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-        self.assertEqual(len(openai_msgs), 1)
-        openai_msg = openai_msgs[0]
-
-        self.assertEqual(openai_msg["role"], "user")
-        self.assertEqual(len(content_parts(openai_msg)), 1)
-        self.assertEqual(content_parts(openai_msg)[0]["type"], "file")
-        self.assertEqual(file_part(openai_msg)["filename"], "report.pdf")
-        self.assertEqual(file_part(openai_msg)["file_url"], "https://example.com/report.pdf")
-
     def test_multiple_content_blocks(self):
         """Test conversion of messages with multiple content blocks."""
         # Create multiple content blocks
         text_content1 = TextContent(type="text", text="First text")
-        image_content = ImageContent(
-            type="image", data=self.sample_image_base64, mime_type="image/jpeg"
-        )
+        image_content = ImageContent(type="image", data=IMAGE_BASE64, mime_type="image/jpeg")
         text_content2 = TextContent(type="text", text="Second text")
 
         multipart = PromptMessageExtended(
@@ -382,225 +354,9 @@ class TestOpenAIUserConverter(unittest.TestCase):
         self.assertEqual(content_parts(openai_msg)[0]["type"], "text")
         self.assertEqual(text_part(openai_msg), "[Unsupported audio content: audio/wav]")
 
-    def test_svg_resource_conversion(self):
-        """Test handling of SVG resources - should convert to text with fastagent:file tags for OpenAI."""
-        # Create an embedded SVG resource
-        svg_content = '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"></svg>'
-        svg_resource = TextResourceContents(
-            uri="test://example.com/image.svg",
-            mime_type="image/svg+xml",
-            text=svg_content,
-        )
-        embedded_resource = EmbeddedResource(type="resource", resource=svg_resource)
-        multipart = PromptMessageExtended(role="user", content=[embedded_resource])
-
-        # Convert to OpenAI format
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-        self.assertEqual(len(openai_msgs), 1)
-        openai_msg = openai_msgs[0]
-
-        # Should be converted to a text block with the SVG in fastagent:file tags
-        self.assertEqual(len(content_parts(openai_msg)), 1)
-        self.assertEqual(content_parts(openai_msg)[0]["type"], "text")
-        self.assertIn("<fastagent:file", text_part(openai_msg))
-        self.assertIn('title="image.svg"', text_part(openai_msg))
-        self.assertIn('mimetype="image/svg+xml"', text_part(openai_msg))
-        self.assertIn(svg_content, text_part(openai_msg))
-        self.assertIn("</fastagent:file>", text_part(openai_msg))
-
-    def test_empty_content_list(self):
-        """Test conversion with empty content list."""
-        multipart = PromptMessageExtended(role="user", content=[])
-
-        # Convert to OpenAI format
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-        self.assertEqual(len(openai_msgs), 1)
-        openai_msg = openai_msgs[0]
-
-        # Should have empty content
-        self.assertEqual(openai_msg["role"], "user")
-        self.assertEqual(openai_msg["content"], "")
-
-    def test_code_file_conversion(self):
-        """Test handling of code files as text with fastagent:file tags."""
-        code_text = "def hello_world():\n    print('Hello, world!')"
-
-        # Create a code resource
-        code_resource = TextResourceContents(
-            uri="test://example.com/example.py",
-            mime_type="text/x-python",
-            text=code_text,
-        )
-        embedded_resource = EmbeddedResource(type="resource", resource=code_resource)
-
-        multipart = PromptMessageExtended(role="user", content=[embedded_resource])
-
-        # Convert to OpenAI format (now returns a list)
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-        self.assertEqual(len(openai_msgs), 1)
-        openai_msg = openai_msgs[0]
-
-        # Check that proper fastagent:file tags are used
-        self.assertEqual(len(content_parts(openai_msg)), 1)
-        self.assertEqual(content_parts(openai_msg)[0]["type"], "text")
-        self.assertIn("<fastagent:file", text_part(openai_msg))
-        self.assertIn('title="example.py"', text_part(openai_msg))
-        self.assertIn('mimetype="text/x-python"', text_part(openai_msg))
-        self.assertIn(code_text, text_part(openai_msg))
-        self.assertIn("</fastagent:file>", text_part(openai_msg))
-
 
 class TestOpenAIAssistantConverter(unittest.TestCase):
     """Test cases for conversion from assistant role MCP message types to OpenAI API."""
-
-    def setUp(self):
-        """Set up test data."""
-        self.sample_text = "This is a response from the assistant"
-
-    def test_assistant_text_content_conversion(self):
-        """Test conversion of assistant TextContent to OpenAI string content."""
-        # Create a text content message from assistant
-        text_content = TextContent(type="text", text=self.sample_text)
-        multipart = PromptMessageExtended(role="assistant", content=[text_content])
-
-        # Convert to OpenAI format
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-        self.assertEqual(len(openai_msgs), 1)
-        openai_msg = openai_msgs[0]
-
-        # Assertions - assistant should have string content in OpenAI
-        self.assertEqual(openai_msg["role"], "assistant")
-        self.assertEqual(openai_msg["content"], self.sample_text)
-
-    def test_convert_prompt_message_to_openai_assistant(self):
-        """Test conversion of a standard PromptMessage with assistant role to OpenAI format."""
-        # Create a PromptMessage with TextContent
-        text_content = TextContent(type="text", text=self.sample_text)
-        prompt_message = PromptMessageExtended(role="assistant", content=[text_content])
-
-        # Convert to OpenAI format
-        openai_msg = OpenAIConverter.convert_to_openai(prompt_message)[0]
-
-        # Assertions - assistant should have string content in OpenAI
-        self.assertEqual(openai_msg["role"], "assistant")
-        self.assertEqual(openai_msg["content"], self.sample_text)
-
-    def test_convert_prompt_message_to_openai_user_text(self):
-        """Test conversion of a standard PromptMessage with user role and text content."""
-        # Create a PromptMessage with TextContent
-        text_content = TextContent(type="text", text="User message")
-        prompt_message = PromptMessageExtended(role="user", content=[text_content])
-
-        # Convert to OpenAI format
-        openai_msg = OpenAIConverter.convert_to_openai(prompt_message)[0]
-
-        # Assertions - user should have array content in OpenAI
-        self.assertEqual(openai_msg["role"], "user")
-        self.assertEqual(openai_msg["content"], "User message")
-
-    def test_convert_prompt_message_to_openai_user_image(self):
-        """Test conversion of a PromptMessage with image content to OpenAI format."""
-        # Create a PromptMessage with ImageContent
-        image_base64 = base64.b64encode(b"fake_image_data").decode("utf-8")
-        image_content = ImageContent(type="image", data=image_base64, mime_type="image/jpeg")
-        prompt_message = PromptMessageExtended(role="user", content=[image_content])
-
-        # Convert to OpenAI format
-        openai_msg = OpenAIConverter.convert_to_openai(prompt_message)[0]
-
-        # Assertions
-        self.assertEqual(openai_msg["role"], "user")
-        self.assertIsInstance(openai_msg["content"], list)
-        self.assertEqual(len(content_parts(openai_msg)), 1)
-        self.assertEqual(content_parts(openai_msg)[0]["type"], "image_url")
-        self.assertEqual(
-            image_url_part(openai_msg)["url"],
-            f"data:image/jpeg;base64,{image_base64}",
-        )
-
-    def test_convert_prompt_message_embedded_resource_to_openai(self):
-        """Test conversion of a PromptMessage with embedded resource to OpenAI format."""
-        # Create a PromptMessage with embedded text resource
-        text_resource = TextResourceContents(
-            uri="test://example.com/document.txt",
-            mime_type="text/plain",
-            text="This is a text resource",
-        )
-        embedded_resource = EmbeddedResource(type="resource", resource=text_resource)
-        prompt_message = PromptMessageExtended(role="user", content=[embedded_resource])
-
-        # Convert to OpenAI format
-        openai_msg = OpenAIConverter.convert_to_openai(prompt_message)[0]
-
-        # Assertions
-        self.assertEqual(openai_msg["role"], "user")
-        self.assertIsInstance(openai_msg["content"], list)
-        self.assertEqual(len(content_parts(openai_msg)), 1)
-        self.assertEqual(content_parts(openai_msg)[0]["type"], "text")
-        self.assertIn("<fastagent:file", text_part(openai_msg))
-        self.assertIn("This is a text resource", text_part(openai_msg))
-
-    def test_empty_assistant_message(self):
-        """Test conversion of empty assistant message."""
-        # Create an assistant message with empty content
-        multipart = PromptMessageExtended(role="assistant", content=[])
-
-        # Convert to OpenAI format
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-        self.assertEqual(len(openai_msgs), 1)
-        openai_msg = openai_msgs[0]
-
-        # Assertions - should have empty content
-        self.assertEqual(openai_msg["role"], "assistant")
-        self.assertEqual(openai_msg["content"], "")
-
-    def test_assistant_multimodal_content_is_converted_to_text(self):
-        """Assistant messages must not emit user-only image/file content arrays."""
-        image_base64 = base64.b64encode(b"fake_image_data").decode("utf-8")
-        multipart = PromptMessageExtended(
-            role="assistant",
-            content=[
-                TextContent(type="text", text="Assistant summary"),
-                ImageContent(type="image", data=image_base64, mime_type="image/jpeg"),
-            ],
-        )
-
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-
-        self.assertEqual(len(openai_msgs), 1)
-        openai_msg = openai_msgs[0]
-        self.assertEqual(openai_msg["role"], "assistant")
-        self.assertEqual(openai_msg["content"], "Assistant summary")
-        self.assertEqual(content_parts(openai_msg), [])
-
-    def test_assistant_image_only_content_gets_text_fallback(self):
-        image_base64 = base64.b64encode(b"fake_image_data").decode("utf-8")
-        multipart = PromptMessageExtended(
-            role="assistant",
-            content=[ImageContent(type="image", data=image_base64, mime_type="image/jpeg")],
-        )
-
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-
-        self.assertEqual(len(openai_msgs), 1)
-        openai_msg = openai_msgs[0]
-        self.assertEqual(openai_msg["role"], "assistant")
-        self.assertEqual(openai_msg["content"], "[Complex content converted to text]")
-        self.assertEqual(content_parts(openai_msg), [])
-
-    def test_assistant_audio_content_gets_text_fallback(self):
-        multipart = PromptMessageExtended(
-            role="assistant",
-            content=[AudioContent(type="audio", data="ZmFrZV9hdWRpbw==", mime_type="audio/wav")],
-        )
-
-        openai_msgs = OpenAIConverter.convert_to_openai(multipart)
-
-        self.assertEqual(len(openai_msgs), 1)
-        openai_msg = openai_msgs[0]
-        self.assertEqual(openai_msg["role"], "assistant")
-        self.assertEqual(openai_msg["content"], "[Unsupported audio content: audio/wav]")
-        self.assertEqual(content_parts(openai_msg), [])
 
     def test_assistant_tool_calls_preserve_text_content(self):
         """Assistant messages can carry text alongside OpenAI tool calls."""
@@ -784,14 +540,9 @@ class TestOpenAIToolConverter(unittest.TestCase):
 
     def test_tool_result_resource_link_pdf_becomes_user_file_message(self):
         """PDF ResourceLinks in tool results use OpenAI's internal file_url shape."""
-        resource_link = ResourceLink(
-            uri="https://example.com/report.pdf",
-            type="resource_link",
-            mime_type="application/pdf",
-            name="report.pdf",
-        )
+        pdf_link = resource_link("report.pdf", "application/pdf")
         tool_result = CallToolResult(
-            content=[TextContent(type="text", text="attached"), resource_link],
+            content=[TextContent(type="text", text="attached"), pdf_link],
             is_error=False,
         )
 

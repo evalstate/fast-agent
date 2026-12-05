@@ -112,7 +112,12 @@ from fast_agent.mcp.events_subscriptions import (
 from fast_agent.mcp.gen_client import gen_client
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.interfaces import ServerRegistryProtocol
-from fast_agent.mcp.mcp_connection_manager import MCPConnectionManager, ServerConnection
+from fast_agent.mcp.mcp_connection_manager import (
+    MCPConnectionManager,
+    ServerConnection,
+    assert_owner_loop,
+    bind_owner_loop,
+)
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.skills_extension import (
     GetSkillResult,
@@ -220,13 +225,12 @@ class _AttachedRegistryScanClient:
         server_name: str,
         cursor: str | None,
     ) -> ListSkillsResult:
-        return await self.aggregator._list_skills_from_server(
-            server_name,
-            cursor=cursor,
+        return await aggregator_resources.list_skills_from_server(
+            self.aggregator, server_name, cursor=cursor
         )
 
     async def get_skill(self, uri: str, server_name: str) -> GetSkillResult:
-        return await self.aggregator._get_skill_from_server(server_name, uri)
+        return await aggregator_resources.get_skill_from_server(self.aggregator, server_name, uri)
 
 
 METHOD_NOT_FOUND_ERROR_CODE = -32601
@@ -473,28 +477,11 @@ class MCPAggregator(ContextDependent):
 
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
-    @staticmethod
-    def _unique_preserving_order(items: Iterable[str]) -> list[str]:
-        return unique_preserve_order(items)
-
     def _bind_or_assert_owner_loop(self, operation: str) -> None:
-        current_loop = asyncio.get_running_loop()
-        if self._owner_loop is None:
-            self._owner_loop = current_loop
-            return
-        if current_loop is not self._owner_loop:
-            raise RuntimeError(
-                f"MCPAggregator.{operation} called on a different event loop "
-                "than the one that owns its active MCP connections."
-            )
+        self._owner_loop = bind_owner_loop(self._owner_loop, f"MCPAggregator.{operation}")
 
     def _assert_owner_loop(self, operation: str) -> None:
-        owner_loop = self._owner_loop
-        if owner_loop is not None and asyncio.get_running_loop() is not owner_loop:
-            raise RuntimeError(
-                f"MCPAggregator.{operation} called on a different event loop "
-                "than the one that owns its active MCP connections."
-            )
+        assert_owner_loop(self._owner_loop, f"MCPAggregator.{operation}")
 
     async def __aenter__(self):
         self._bind_or_assert_owner_loop("__aenter__")
@@ -1829,7 +1816,7 @@ class MCPAggregator(ContextDependent):
         )
 
     def list_attached_servers(self) -> list[str]:
-        return self._unique_preserving_order(
+        return unique_preserve_order(
             [
                 *(self.server_display_name(name) for name in self._attached_server_names),
                 *self._supplemental_attached_server_names,
@@ -1874,7 +1861,7 @@ class MCPAggregator(ContextDependent):
         return server_name
 
     def set_supplemental_attached_servers(self, server_names: Iterable[str]) -> None:
-        self._supplemental_attached_server_names = self._unique_preserving_order(server_names)
+        self._supplemental_attached_server_names = unique_preserve_order(server_names)
 
     def list_configured_detached_servers(self) -> list[str]:
         configured = set(self._configured_server_names)
@@ -2129,7 +2116,7 @@ class MCPAggregator(ContextDependent):
 
     def get_tool_cache_states(self) -> list[ServerToolCacheState]:
         """Return per-server tool cache states in attached server order."""
-        ordered = self._unique_preserving_order(
+        ordered = unique_preserve_order(
             [*self._attached_server_names, *self._server_cache_states.keys()]
         )
         return [
@@ -3452,10 +3439,6 @@ class MCPAggregator(ContextDependent):
                     event="tools/list_changed",
                 )
 
-    async def _refresh_server_resources(self, server_name: str) -> None:
-        _, app_integration_config = await self._evaluate_app_integrations_for_server(server_name)
-        self._app_integration_configs[server_name] = app_integration_config
-
     async def _refresh_server_tools(
         self,
         server_name: str,
@@ -3671,22 +3654,9 @@ class MCPAggregator(ContextDependent):
         """List skills from one server via the SEP-2640 extension."""
         return await aggregator_resources.list_skills(self, server_name, cursor=cursor)
 
-    async def _list_skills_from_server(
-        self,
-        server_name: str,
-        *,
-        cursor: str | None = None,
-    ) -> ListSkillsResult:
-        """Internal helper to call ``skills/list`` on a server."""
-        return await aggregator_resources.list_skills_from_server(self, server_name, cursor=cursor)
-
     async def get_skill(self, uri: str, server_name: str) -> GetSkillResult:
         """Get one skill entry from a specific server via SEP-2640."""
         return await aggregator_resources.get_skill(self, uri, server_name)
-
-    async def _get_skill_from_server(self, server_name: str, uri: str) -> GetSkillResult:
-        """Internal helper to call ``skills/get`` on a server."""
-        return await aggregator_resources.get_skill_from_server(self, server_name, uri)
 
     def _event_notification_owner(self) -> str:
         return f"aggregator:{id(self)}"
@@ -3961,17 +3931,6 @@ class MCPAggregator(ContextDependent):
             raise ValueError(f"Server '{server_name}' does not support the events extension")
         return server_name
 
-    async def _read_directory_from_server(
-        self, server_name: str, uri: str, *, cursor: str | None = None
-    ) -> ReadResourceDirectoryResult:
-        """Internal helper to call ``resources/directory/read`` on a server."""
-        return await aggregator_resources.read_directory_from_server(
-            self,
-            server_name,
-            uri,
-            cursor=cursor,
-        )
-
     async def _list_resources_from_server(
         self,
         server_name: str,
@@ -3985,16 +3944,6 @@ class MCPAggregator(ContextDependent):
             server_name,
             check_support=check_support,
             cache_mode=cache_mode,
-        )
-
-    async def _list_resource_templates_from_server(
-        self, server_name: str, *, check_support: bool = True
-    ) -> list[ResourceTemplate]:
-        """Internal helper to list resource templates from a specific server."""
-        return await aggregator_resources.list_resource_templates_from_server(
-            self,
-            server_name,
-            check_support=check_support,
         )
 
     async def list_resources(self, server_name: str | None = None) -> dict[str, list[str]]:
@@ -4028,56 +3977,18 @@ class MCPAggregator(ContextDependent):
         )
 
     async def list_mcp_tools(self, server_name: str | None = None) -> dict[str, list[Tool]]:
-        """
-        List available tools from one or all servers, grouped by server name.
+        """List tools (original, non-namespaced names) from one or all servers, by server."""
 
-        Args:
-            server_name: Optional server name to list tools from. If not provided,
-                        lists tools from all servers.
+        async def fetch(s_name: str) -> list[Tool]:
+            result: ListToolsResult = await self._execute_on_server(
+                server_name=s_name,
+                operation_type="tools/list",
+                operation_name="",
+                method_name="list_tools",
+                method_args={},
+            )
+            return result.tools
 
-        Returns:
-            Dictionary mapping server names to lists of Tool objects (with original names, not namespaced)
-        """
-        if not self.initialized:
-            await self.load_servers()
-
-        results: dict[str, list[Tool]] = {}
-
-        # Get the list of servers to check
-        servers_to_check = (
-            [self._resolve_server_key(server_name)] if server_name else self.server_names
+        return await aggregator_resources.collect_from_servers(
+            self, server_name, feature="tools", what="tools", fetch=fetch, log=logger
         )
-
-        # For each server, try to list its tools
-        for s_name in servers_to_check:
-            if s_name not in self.server_names:
-                logger.error(f"Server '{s_name}' not found")
-                continue
-
-            # Initialize empty list for this server
-            display_name = self.server_display_name(s_name)
-            results[display_name] = []
-
-            # Check if server supports tools capability
-            if not await self.server_supports_feature(s_name, "tools"):
-                logger.debug(f"Server '{s_name}' does not support tools")
-                continue
-
-            try:
-                # Use the _execute_on_server method to call list_tools on the server
-                result: ListToolsResult = await self._execute_on_server(
-                    server_name=s_name,
-                    operation_type="tools/list",
-                    operation_name="",
-                    method_name="list_tools",
-                    method_args={},
-                )
-
-                # Get tools from result (these have original names, not namespaced)
-                tools = result.tools
-                results[display_name] = tools
-
-            except Exception as e:
-                logger.error(f"Error fetching tools from {s_name}: {e}")
-
-        return results

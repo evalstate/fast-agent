@@ -162,6 +162,10 @@ When upgrading any dependency listed below:
   - Relies on the ACP Python SDK's `field_meta` attribute name when setting or
     reading `_meta` on update payloads.
   - Check on upgrade: verify `field_meta` naming/aliasing on ACP schema models.
+- **Removed private `ToolCallTracker._calls` access (`src/fast_agent/acp/tool_progress.py`)**
+  - `cleanup_session_tools()` previously inspected `ToolCallTracker._calls`; it
+    now forgets locally tracked external IDs via the public `tracker.forget()`
+    method, leaving `field_meta` as the only remaining ACP SDK dependency.
 
 ---
 

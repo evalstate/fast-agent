@@ -162,10 +162,15 @@ class StubAgentInstance:
 
 
 def _handler(
-    instance: StubAgentInstance,
+    instance: StubAgentInstance | None = None,
     agent_name: str = "test-agent",
+    *,
+    agent: object | None = None,
     **kwargs,
 ) -> SlashCommandHandler:
+    """Build a handler; pass ``agent`` to register a single agent as ``agent_name``."""
+    if instance is None:
+        instance = StubAgentInstance(agents={agent_name: agent} if agent is not None else {})
     return SlashCommandHandler(
         "test-session",
         cast("AgentInstance", instance),
@@ -178,7 +183,7 @@ def _handler(
 @pytest.mark.asyncio
 async def test_slash_command_parsing() -> None:
     """Test that slash commands are correctly parsed."""
-    handler = _handler(StubAgentInstance())
+    handler = _handler()
 
     # Test valid slash command
     assert handler.is_slash_command("/status")
@@ -210,7 +215,7 @@ async def test_slash_command_parsing() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_slash_command_execution_normalizes_command_name() -> None:
-    handler = _handler(StubAgentInstance())
+    handler = _handler()
 
     response = await handler.execute_command("Status", "")
 
@@ -221,7 +226,7 @@ async def test_slash_command_execution_normalizes_command_name() -> None:
 @pytest.mark.asyncio
 async def test_slash_command_exact_case_agent_command_wins_before_lowercase_builtin() -> None:
     stub_agent = CaseSensitiveACPAwareStubAgent()
-    handler = _handler(StubAgentInstance(agents={"test-agent": stub_agent}))
+    handler = _handler(agent=stub_agent)
 
     response = await handler.execute_command("Status", "")
 
@@ -232,7 +237,7 @@ async def test_slash_command_exact_case_agent_command_wins_before_lowercase_buil
 @pytest.mark.asyncio
 async def test_slash_command_available_commands() -> None:
     """Test that available commands are returned correctly."""
-    handler = _handler(StubAgentInstance())
+    handler = _handler()
 
     # Get available commands
     commands = handler.get_available_commands()
@@ -257,9 +262,7 @@ async def test_slash_command_available_commands() -> None:
 async def test_tools_view_requires_a_tool_name() -> None:
     from fast_agent.agents.llm_agent import LlmAgent
 
-    handler = _handler(
-        StubAgentInstance(agents={"test-agent": LlmAgent(AgentConfig("test-agent"))})
-    )
+    handler = _handler(agent=LlmAgent(AgentConfig("test-agent")))
 
     response = await handler.execute_command("tools", "view")
 
@@ -270,8 +273,7 @@ async def test_tools_view_requires_a_tool_name() -> None:
 @pytest.mark.asyncio
 async def test_slash_command_available_commands_hide_shadowed_agent_acp_commands() -> None:
     stub_agent = ACPAwareStubAgent()
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
-    handler = _handler(instance)
+    handler = _handler(agent=stub_agent)
 
     commands = handler.get_available_commands()
 
@@ -297,8 +299,7 @@ async def test_slash_command_available_commands_model_hint_is_dynamic() -> None:
         web_fetch_enabled = False
 
     stub_agent = StubAgent(message_history=[], llm=_LlmStub())
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
-    handler = _handler(instance)
+    handler = _handler(agent=stub_agent)
 
     commands = handler.get_available_commands()
     model_cmd = next(cmd for cmd in commands if cmd.name == "model")
@@ -316,7 +317,7 @@ async def test_slash_command_available_commands_model_hint_is_dynamic() -> None:
 @pytest.mark.asyncio
 async def test_slash_command_unknown_command() -> None:
     """Test that unknown commands are handled gracefully."""
-    handler = _handler(StubAgentInstance())
+    handler = _handler()
 
     # Execute unknown command
     response = await handler.execute_command("unknown_cmd", "")
@@ -328,7 +329,7 @@ async def test_slash_command_unknown_command() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_slash_command_session_reports_invalid_quoting() -> None:
-    handler = _handler(StubAgentInstance())
+    handler = _handler()
 
     response = await handler.execute_command("session", 'title "unterminated')
 
@@ -346,7 +347,7 @@ async def test_slash_command_does_not_mask_handler_keyerror(monkeypatch) -> None
         "fast_agent.acp.slash.handlers.status.handle_status",
         _raise_handler_keyerror,
     )
-    handler = _handler(StubAgentInstance())
+    handler = _handler()
 
     with pytest.raises(KeyError, match="stale-agent"):
         await handler.execute_command("status", "")
@@ -357,9 +358,8 @@ async def test_slash_command_does_not_mask_handler_keyerror(monkeypatch) -> None
 async def test_slash_command_status() -> None:
     """Test the /status command execution."""
     stub_agent = StubAgent(message_history=[], llm=None)
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
 
-    handler = _handler(instance)
+    handler = _handler(agent=stub_agent)
 
     # Execute status command
     response = await handler.execute_command("status", "")
@@ -384,9 +384,8 @@ async def test_slash_command_status_reports_error_channel_entries() -> None:
     )
 
     stub_agent = StubAgent(message_history=[mock_message], llm=None)
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
 
-    handler = _handler(instance)
+    handler = _handler(agent=stub_agent)
 
     response = await handler.execute_command("status", "")
 
@@ -401,9 +400,8 @@ async def test_slash_command_status_system() -> None:
 
     instruction = "You are a helpful assistant that provides excellent support."
     stub_agent = StubAgent(instruction=instruction)
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
 
-    handler = _handler(instance)
+    handler = _handler(agent=stub_agent)
 
     # Execute status system command
     response = await handler.execute_command("status", "system")
@@ -416,103 +414,66 @@ async def test_slash_command_status_system() -> None:
     assert instruction in response
 
 
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_slash_command_model_web_search() -> None:
-    class _LlmStub:
-        compaction_support = CompactionSupport.CLIENT
-        compact_at_override = None
-        default_compact_at = None
-        usage_accumulator = None
+class _WebToolsLlmStub:
+    """LLM stub that supports web_search but not web_fetch."""
 
-        def __init__(self) -> None:
-            self.model_name = "gpt-5"
-            self.provider = Provider.RESPONSES
-            self.resolved_model = None
-            self.reasoning_effort_spec = None
-            self.reasoning_effort = None
-            self.text_verbosity_spec = None
-            self.text_verbosity = None
-            self.default_request_params = None
-            self.service_tier_supported = False
-            self.available_service_tiers: tuple[str, ...] = ()
-            self.configured_transport = "sse"
-            self.active_transport = None
-            self.web_search_supported = True
-            self.web_fetch_supported = False
-            self._web_search_override: bool | None = None
+    compaction_support = CompactionSupport.CLIENT
+    compact_at_override = None
+    default_compact_at = None
+    usage_accumulator = None
 
-        @property
-        def web_search_enabled(self) -> bool:
-            return bool(self._web_search_override)
+    def __init__(self) -> None:
+        self.model_name = "gpt-5"
+        self.provider = Provider.RESPONSES
+        self.resolved_model = None
+        self.reasoning_effort_spec = None
+        self.reasoning_effort = None
+        self.text_verbosity_spec = None
+        self.text_verbosity = None
+        self.default_request_params = None
+        self.service_tier_supported = False
+        self.available_service_tiers: tuple[str, ...] = ()
+        self.configured_transport = "sse"
+        self.active_transport = None
+        self.web_search_supported = True
+        self.web_fetch_supported = False
+        self._web_search_override: bool | None = None
 
-        @property
-        def web_fetch_enabled(self) -> bool:
-            return False
+    @property
+    def web_search_enabled(self) -> bool:
+        return bool(self._web_search_override)
 
-        def set_web_search_enabled(self, value: bool | None) -> None:
-            self._web_search_override = value
+    @property
+    def web_fetch_enabled(self) -> bool:
+        return False
 
-        def set_web_fetch_enabled(self, value: bool | None) -> None:
-            if value is not None:
-                raise ValueError("Current model does not support web fetch configuration.")
+    def set_web_search_enabled(self, value: bool | None) -> None:
+        self._web_search_override = value
 
-    stub_agent = StubAgent(message_history=[], llm=_LlmStub())
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
-    handler = _handler(instance)
-
-    response = await handler.execute_command("model", "web_search on")
-
-    assert "Web search: set to enabled." in response
+    def set_web_fetch_enabled(self, value: bool | None) -> None:
+        if value is not None:
+            raise ValueError("Current model does not support web fetch configuration.")
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_slash_command_model_web_fetch_unsupported() -> None:
-    class _LlmStub:
-        compaction_support = CompactionSupport.CLIENT
-        compact_at_override = None
-        default_compact_at = None
-        usage_accumulator = None
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ("web_search on", "Web search: set to enabled."),
+        (
+            "web_fetch on",
+            escape_markdown_text("Current model does not support web_fetch configuration."),
+        ),
+    ],
+    ids=["web_search", "web_fetch_unsupported"],
+)
+async def test_slash_command_model_web_tools(arguments: str, expected: str) -> None:
+    handler = _handler(agent=StubAgent(message_history=[], llm=_WebToolsLlmStub()))
 
-        def __init__(self) -> None:
-            self.model_name = "gpt-5"
-            self.provider = Provider.RESPONSES
-            self.resolved_model = None
-            self.reasoning_effort_spec = None
-            self.reasoning_effort = None
-            self.text_verbosity_spec = None
-            self.text_verbosity = None
-            self.default_request_params = None
-            self.service_tier_supported = False
-            self.available_service_tiers: tuple[str, ...] = ()
-            self.web_search_supported = True
-            self.web_fetch_supported = False
+    response = await handler.execute_command("model", arguments)
 
-        @property
-        def web_search_enabled(self) -> bool:
-            return False
-
-        @property
-        def web_fetch_enabled(self) -> bool:
-            return False
-
-        def set_web_search_enabled(self, value: bool | None) -> None:
-            return None
-
-        def set_web_fetch_enabled(self, value: bool | None) -> None:
-            if value is not None:
-                raise ValueError("Current model does not support web fetch configuration.")
-
-    stub_agent = StubAgent(message_history=[], llm=_LlmStub())
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
-    handler = _handler(instance)
-
-    response = await handler.execute_command("model", "web_fetch on")
-
-    assert (
-        escape_markdown_text("Current model does not support web_fetch configuration.") in response
-    )
+    assert expected in response
 
 
 @pytest.mark.integration
@@ -576,10 +537,9 @@ async def test_slash_command_status_system_prefers_session_instruction() -> None
 
     instruction = "Template instruction with {{env}}."
     stub_agent = StubAgent(instruction=instruction)
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
 
     resolved_instruction = "Resolved instruction with env."
-    handler = _handler(instance, session_instructions={"test-agent": resolved_instruction})
+    handler = _handler(agent=stub_agent, session_instructions={"test-agent": resolved_instruction})
 
     response = await handler.execute_command("status", "system")
 
@@ -592,9 +552,8 @@ async def test_slash_command_status_system_prefers_session_instruction() -> None
 async def test_slash_command_status_system_without_instruction() -> None:
     """Test /status system when agent has no configured instruction."""
     stub_agent = StubAgent(message_history=[], llm=None, instruction="")
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
 
-    handler = _handler(instance)
+    handler = _handler(agent=stub_agent)
 
     # Execute status system command
     response = await handler.execute_command("status", "system")
@@ -620,10 +579,9 @@ async def test_slash_command_history_save_conversation() -> None:
             return filename or self.default_name
 
     stub_agent = StubAgent(message_history=[])
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
     exporter = RecordingHistoryExporter()
 
-    handler = _handler(instance, history_exporter=exporter)
+    handler = _handler(agent=stub_agent, history_exporter=exporter)
 
     response = await handler.execute_command("history", "save")
 
@@ -638,16 +596,85 @@ async def test_slash_command_history_save_conversation() -> None:
     assert exporter.calls[-1] == (stub_agent, "custom.md")
 
 
+def _assert_mentions(response: str, *fragments: str) -> None:
+    """Lower-case fragments match case-insensitively; mixed-case fragments match exactly."""
+    for fragment in fragments:
+        assert fragment in (response.lower() if fragment.islower() else response)
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_slash_command_history_save_without_agent() -> None:
-    """Test /history save error handling when the agent is missing."""
-    handler = _handler(StubAgentInstance(), agent_name="missing-agent")
+@pytest.mark.parametrize(
+    ("agent_name", "command", "arguments", "expected"),
+    [
+        pytest.param(
+            "missing-agent",
+            "history",
+            "save",
+            ("save conversation", "Unable to locate agent"),
+            id="history_save_without_agent",
+        ),
+        pytest.param(
+            "missing-agent",
+            "history",
+            "load somefile.json",
+            ("load conversation", "Unable to locate agent"),
+            id="history_load_without_agent",
+        ),
+        pytest.param(
+            "test-agent",
+            "history",
+            "load",
+            ("load conversation", "filename required"),
+            id="history_load_without_filename",
+        ),
+        pytest.param(
+            "test-agent",
+            "history",
+            "load nonexistent_file.json",
+            ("load conversation", "file not found"),
+            id="history_load_file_not_found",
+        ),
+        pytest.param(
+            "test-agent",
+            "history",
+            "rewind",
+            ("history rewind", "turn number required"),
+            id="history_rewind_reports_missing_turn",
+        ),
+        pytest.param(
+            "test-agent",
+            "history",
+            "show missing",
+            ("history show", "Unable to locate agent 'missing'"),
+            id="history_show_reports_missing_named_agent",
+        ),
+        pytest.param(
+            "test-agent",
+            "history",
+            "webclear",
+            ("unknown /history action: webclear", "clear [last]", "rewind <turn>", "fix"),
+            id="history_webclear_hidden_when_disabled",
+        ),
+        pytest.param(
+            "test-agent",
+            "clear",
+            "last",
+            ("clear last", "no messages"),
+            id="clear_last_when_empty",
+        ),
+    ],
+)
+async def test_slash_command_reports_usage_errors(
+    agent_name: str, command: str, arguments: str, expected: tuple[str, ...]
+) -> None:
+    """Commands report a diagnostic when their target agent or arguments are unusable."""
+    agent = StubAgent(message_history=[]) if agent_name == "test-agent" else None
+    handler = _handler(agent_name=agent_name, agent=agent)
 
-    response = await handler.execute_command("history", "save")
+    response = await handler.execute_command(command, arguments)
 
-    assert "save conversation" in response.lower()
-    assert "Unable to locate agent" in response
+    _assert_mentions(response, *expected)
 
 
 @pytest.mark.integration
@@ -659,9 +686,8 @@ async def test_slash_command_clear_history() -> None:
         PromptMessageExtended(role="assistant", content=[TextContent(type="text", text="hello")]),
     ]
     stub_agent = StubAgent(message_history=messages.copy())
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
 
-    handler = _handler(instance)
+    handler = _handler(agent=stub_agent)
 
     response = await handler.execute_command("clear", "")
 
@@ -673,68 +699,27 @@ async def test_slash_command_clear_history() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_slash_command_clear_last_entry() -> None:
+@pytest.mark.parametrize(
+    ("command", "arguments", "heading"),
+    [("clear", "last", "clear last"), ("history", "clear last", "history clear last")],
+    ids=["clear_last", "history_clear_last"],
+)
+async def test_slash_command_clear_last_entry(command: str, arguments: str, heading: str) -> None:
     """Test clearing only the last message."""
     messages = [
         PromptMessageExtended(role="user", content=[TextContent(type="text", text="hi")]),
         PromptMessageExtended(role="assistant", content=[TextContent(type="text", text="hello")]),
     ]
     stub_agent = StubAgent(message_history=messages.copy())
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
+    handler = _handler(agent=stub_agent)
 
-    handler = _handler(instance)
-
-    response = await handler.execute_command("clear", "last")
+    response = await handler.execute_command(command, arguments)
 
     assert stub_agent.popped is True
     assert len(stub_agent.message_history) == 1
     assert stub_agent.message_history[0].role == "user"
-    assert "clear last" in response.lower()
+    assert heading in response.lower()
     assert "removed last" in response.lower()
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_slash_command_history_clear_last_entry() -> None:
-    messages = [
-        PromptMessageExtended(role="user", content=[TextContent(type="text", text="hi")]),
-        PromptMessageExtended(role="assistant", content=[TextContent(type="text", text="hello")]),
-    ]
-    stub_agent = StubAgent(message_history=messages.copy())
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
-    handler = _handler(instance)
-
-    response = await handler.execute_command("history", "clear last")
-
-    assert stub_agent.popped is True
-    assert len(stub_agent.message_history) == 1
-    assert "history clear last" in response.lower()
-    assert "removed last" in response.lower()
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_slash_command_history_rewind_reports_missing_turn() -> None:
-    handler = _handler(StubAgentInstance(agents={"test-agent": StubAgent()}))
-
-    response = await handler.execute_command("history", "rewind")
-
-    assert "history rewind" in response.lower()
-    assert "turn number required" in response.lower()
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_slash_command_clear_last_when_empty() -> None:
-    """Test /clear last when no messages exist."""
-    stub_agent = StubAgent(message_history=[])
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
-    handler = _handler(instance)
-
-    response = await handler.execute_command("clear", "last")
-
-    assert "clear last" in response.lower()
-    assert "no messages" in response.lower()
 
 
 @pytest.mark.integration
@@ -744,7 +729,7 @@ async def test_slash_command_clear_unknown_argument_does_not_clear() -> None:
         PromptMessageExtended(role="user", content=[TextContent(type="text", text="hi")]),
     ]
     stub_agent = StubAgent(message_history=messages.copy())
-    handler = _handler(StubAgentInstance(agents={"test-agent": stub_agent}))
+    handler = _handler(agent=stub_agent)
 
     response = await handler.execute_command("clear", "lats")
 
@@ -758,7 +743,7 @@ async def test_slash_command_clear_unknown_argument_does_not_clear() -> None:
 @pytest.mark.asyncio
 async def test_slash_command_not_detected_for_comments() -> None:
     """Test that text starting with "//" (like comments) is detected as a slash command."""
-    handler = _handler(StubAgentInstance())
+    handler = _handler()
 
     # Double slash (comment-style) should still be detected as starting with "/"
     assert handler.is_slash_command("//hello, world!")
@@ -774,9 +759,8 @@ async def test_slash_command_not_detected_for_comments() -> None:
 async def test_slash_command_history_load() -> None:
     """Test that /history load loads history from a file."""
     stub_agent = StubAgent(message_history=[])
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
 
-    handler = _handler(instance)
+    handler = _handler(agent=stub_agent)
 
     # Create a temporary history file
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
@@ -801,62 +785,21 @@ async def test_slash_command_history_load() -> None:
         Path(temp_path).unlink()
 
 
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_slash_command_history_load_without_filename() -> None:
-    """Test /history load error handling when no filename is provided."""
-    stub_agent = StubAgent(message_history=[])
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
-
-    handler = _handler(instance)
-
-    response = await handler.execute_command("history", "load")
-
-    assert "load conversation" in response.lower()
-    assert "filename required" in response.lower()
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_slash_command_history_load_file_not_found() -> None:
-    """Test /history load error handling when file does not exist."""
-    stub_agent = StubAgent(message_history=[])
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
-
-    handler = _handler(instance)
-
-    response = await handler.execute_command("history", "load nonexistent_file.json")
-
-    assert "load conversation" in response.lower()
-    assert "file not found" in response.lower()
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_slash_command_history_load_without_agent() -> None:
-    """Test /history load error handling when the agent is missing."""
-    handler = _handler(StubAgentInstance(), agent_name="missing-agent")
-
-    response = await handler.execute_command("history", "load somefile.json")
-
-    assert "load conversation" in response.lower()
-    assert "Unable to locate agent" in response
+class _WebclearLlmStub:
+    web_tools_enabled = (True, False)
+    web_search_enabled = True
+    web_fetch_enabled = False
+    web_search_supported = True
+    web_fetch_supported = False
+    service_tier_supported = False
+    available_service_tiers: tuple[str, ...] = ()
+    text_verbosity_spec = None
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_slash_command_history_webclear() -> None:
     """Test that /history webclear strips web metadata channels."""
-
-    class _LlmStub:
-        web_tools_enabled = (True, False)
-        web_search_enabled = True
-        web_fetch_enabled = False
-        web_search_supported = True
-        web_fetch_supported = False
-        service_tier_supported = False
-        available_service_tiers: tuple[str, ...] = ()
-        text_verbosity_spec = None
 
     messages = [
         PromptMessageExtended(
@@ -882,10 +825,9 @@ async def test_slash_command_history_webclear() -> None:
         )
     ]
     stub_agent = StubAgent(message_history=messages)
-    stub_agent.llm = _LlmStub()
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
+    stub_agent.llm = _WebclearLlmStub()
 
-    handler = _handler(instance)
+    handler = _handler(agent=stub_agent)
     response = await handler.execute_command("history", "webclear")
 
     assert "history webclear" in response.lower()
@@ -896,16 +838,6 @@ async def test_slash_command_history_webclear() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_slash_command_history_webclear_targets_agent() -> None:
-    class _LlmStub:
-        web_tools_enabled = (True, False)
-        web_search_enabled = True
-        web_fetch_enabled = False
-        web_search_supported = True
-        web_fetch_supported = False
-        service_tier_supported = False
-        available_service_tiers: tuple[str, ...] = ()
-        text_verbosity_spec = None
-
     messages = [
         PromptMessageExtended(
             role="assistant",
@@ -919,7 +851,7 @@ async def test_slash_command_history_webclear_targets_agent() -> None:
     ]
     main_agent = StubAgent(message_history=[])
     target_agent = StubAgent(name="analyst", message_history=messages)
-    target_agent.llm = _LlmStub()
+    target_agent.llm = _WebclearLlmStub()
     instance = StubAgentInstance(agents={"test-agent": main_agent, "analyst": target_agent})
     handler = _handler(instance)
 
@@ -932,25 +864,9 @@ async def test_slash_command_history_webclear_targets_agent() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_slash_command_history_webclear_hidden_when_disabled() -> None:
-    """webclear should not be available when web tools are disabled."""
-    stub_agent = StubAgent(message_history=[])
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
-
-    handler = _handler(instance)
-    response = await handler.execute_command("history", "webclear")
-
-    assert "unknown /history action: webclear" in response.lower()
-    assert "clear [last]" in response
-    assert "rewind <turn>" in response
-    assert "fix" in response
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
 async def test_slash_command_history_available_in_commands() -> None:
     """Test that /history is in the available commands list."""
-    handler = _handler(StubAgentInstance())
+    handler = _handler()
 
     commands = handler.get_available_commands()
     command_names = {cmd.name for cmd in commands}
@@ -1032,9 +948,8 @@ async def test_slash_command_history_show_turn_summary() -> None:
         ),
     ]
     stub_agent = StubAgent(message_history=messages.copy())
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
 
-    handler = _handler(instance)
+    handler = _handler(agent=stub_agent)
 
     response = await handler.execute_command("history", "show")
 
@@ -1079,17 +994,6 @@ async def test_slash_command_history_show_targets_named_agent() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_slash_command_history_show_reports_missing_named_agent() -> None:
-    handler = _handler(StubAgentInstance(agents={"test-agent": StubAgent()}))
-
-    response = await handler.execute_command("history", "show missing")
-
-    assert "history show" in response.lower()
-    assert "Unable to locate agent 'missing'" in response
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
 async def test_slash_command_history_detail_turn() -> None:
     messages = [
         PromptMessageExtended(
@@ -1108,9 +1012,8 @@ async def test_slash_command_history_detail_turn() -> None:
         ),
     ]
     stub_agent = StubAgent(message_history=messages.copy())
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
 
-    handler = _handler(instance)
+    handler = _handler(agent=stub_agent)
 
     response = await handler.execute_command("history", "detail 2")
 
@@ -1135,7 +1038,7 @@ async def test_slash_command_session_list_no_sessions(tmp_path, monkeypatch) -> 
     try:
         manager = SessionManager(home_override=home)
         set_session_manager(manager)
-        handler = _handler(StubAgentInstance())
+        handler = _handler()
         response = await handler.execute_command("session", "list")
 
         assert "no sessions" in response.lower()
@@ -1155,7 +1058,7 @@ async def test_slash_command_session_disabled_in_no_home(tmp_path: Path) -> None
     reset_session_manager()
 
     try:
-        handler = _handler(StubAgentInstance(), no_home=True)
+        handler = _handler(no_home=True)
         response = await handler.execute_command("session", "list")
 
         assert "disabled in --no-home mode" in response.lower()
@@ -1181,9 +1084,7 @@ async def test_slash_command_session_pin_sets_metadata(tmp_path: Path) -> None:
         session = manager.create_session()
         agent = StubAgent(message_history=[])
         agent.context = SimpleNamespace(session_manager=manager)
-        handler = _handler(
-            StubAgentInstance(agents={"test-agent": agent}),
-        )
+        handler = _handler(agent=agent)
         response = await handler.execute_command(
             "session",
             "pin Research notes",
@@ -1327,7 +1228,7 @@ async def test_slash_command_card_loads_and_attaches() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_slash_command_card_rejects_unexpected_arguments() -> None:
-    handler = _handler(StubAgentInstance(agents={"test-agent": StubAgent()}))
+    handler = _handler(agent=StubAgent())
 
     response = await handler.execute_command("card", "load card.yml extra")
 
@@ -1336,22 +1237,25 @@ async def test_slash_command_card_rejects_unexpected_arguments() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_slash_command_card_show_named_agent() -> None:
-    stub_agent = StubAgent(message_history=[])
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
+@pytest.mark.parametrize(
+    ("arguments", "expected_agent"),
+    [("show alpha", "alpha"), ("show", "test-agent")],
+    ids=["named_agent", "defaults_to_current_agent"],
+)
+async def test_slash_command_card_show(arguments: str, expected_agent: str) -> None:
+    """Test /card show dumps the named agent, defaulting to the current agent."""
+    dumped: list[str] = []
 
     async def _dump_agent(agent_name: str) -> str:
-        assert agent_name == "alpha"
-        return "agent-card: alpha"
+        dumped.append(agent_name)
+        return f"agent-card: {agent_name}"
 
-    handler = _handler(
-        instance,
-        dump_agent_callback=_dump_agent,
-    )
+    handler = _handler(agent=StubAgent(message_history=[]), dump_agent_callback=_dump_agent)
 
-    response = await handler.execute_command("card", "show alpha")
+    response = await handler.execute_command("card", arguments)
 
-    assert "agent-card: alpha" in response
+    assert f"agent-card: {expected_agent}" in response
+    assert dumped == [expected_agent]
 
 
 @pytest.mark.integration
@@ -1411,38 +1315,21 @@ async def test_slash_command_agent_status_list_and_use() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_slash_command_card_show_defaults_to_current_agent() -> None:
-    """Test /card show returns current agent card output."""
-    stub_agent = StubAgent(message_history=[])
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
-
-    async def _dump_agent(agent_name: str) -> str:
-        return "agent-card: test-agent"
-
-    handler = _handler(instance, dump_agent_callback=_dump_agent)
-    response = await handler.execute_command("card", "show")
-
-    assert "agent-card: test-agent" in response
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
 async def test_slash_command_reload_agent_cards() -> None:
     """Test /reload reports changes and no-changes states."""
     stub_agent = StubAgent(message_history=[])
-    instance = StubAgentInstance(agents={"test-agent": stub_agent})
 
     async def _reload_changed() -> bool:
         return True
 
-    handler = _handler(instance, reload_callback=_reload_changed)
+    handler = _handler(agent=stub_agent, reload_callback=_reload_changed)
     response = await handler.execute_command("reload", "")
     assert "AgentCards reloaded" in response
 
     async def _reload_no_change() -> bool:
         return False
 
-    handler = _handler(instance, reload_callback=_reload_no_change)
+    handler = _handler(agent=stub_agent, reload_callback=_reload_no_change)
     response = await handler.execute_command("reload", "")
     assert "No AgentCard changes detected" in response
 

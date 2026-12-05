@@ -295,9 +295,16 @@ class SessionInfo:
 
     @classmethod
     def from_dict(cls, data: dict) -> SessionInfo:
-        """Create SessionInfo from dictionary."""
-        snapshot = load_session_snapshot(data)
-        return session_info_from_snapshot(snapshot)
+        """Create SessionInfo from a ``to_dict()`` payload or current session snapshot."""
+        if "schema_version" in data:
+            return session_info_from_snapshot(load_session_snapshot(data))
+        return cls(
+            name=data["name"],
+            created_at=datetime.fromisoformat(data["created_at"]),
+            last_activity=datetime.fromisoformat(data["last_activity"]),
+            history_files=list(data.get("history_files", [])),
+            metadata=dict(data.get("metadata", {})),
+        )
 
     def to_dict(self) -> dict:
         """Convert to dictionary."""
@@ -862,6 +869,12 @@ class SessionManager:
                 continue
             break
 
+        return self._initialize_new_session(session_id, session_dir, session_metadata)
+
+    def _initialize_new_session(
+        self, session_id: str, session_dir: pathlib.Path, metadata: dict
+    ) -> Session:
+        """Write metadata for a freshly created (owned) session directory and activate it."""
         try:
             now = datetime.now()
             info = SessionInfo(
@@ -869,7 +882,7 @@ class SessionManager:
                 created_at=now,
                 last_activity=now,
                 history_files=[],
-                metadata=session_metadata,
+                metadata=metadata,
             )
             session = Session(info, session_dir, manager=self)
             session._save_metadata()
@@ -926,25 +939,7 @@ class SessionManager:
                 ) from None
             return loaded
 
-        try:
-            now = datetime.now()
-            info = SessionInfo(
-                name=requested_id,
-                created_at=now,
-                last_activity=now,
-                history_files=[],
-                metadata=session_metadata,
-            )
-            session = Session(info, session_dir, manager=self)
-            session._save_metadata()
-        except BaseException:
-            shutil.rmtree(session_dir, ignore_errors=True)
-            self.release_session(requested_id)
-            raise
-        self._activate(session)
-        self._prune_sessions()
-        logger.info(f"Created new session: {requested_id}")
-        return session
+        return self._initialize_new_session(requested_id, session_dir, session_metadata)
 
     def create_child_session(
         self,
@@ -1551,7 +1546,7 @@ class SessionManager:
         try:
             with metadata_file.open(encoding="utf-8") as f:
                 data = json.load(f)
-                info = SessionInfo.from_dict(data)
+                info = session_info_from_snapshot(load_session_snapshot(data))
             return Session(info, session_dir, manager=self)
         except Exception as e:
             logger.error(f"Failed to get session {session_id}: {e}")

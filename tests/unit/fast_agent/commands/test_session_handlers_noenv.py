@@ -13,6 +13,7 @@ from fast_agent.commands.context import CommandContext
 from fast_agent.commands.handlers import sessions as session_handlers
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.session import ResumeSessionAgentsResult
+from tests.support.command_stubs import StubCommandIO as _StubIO
 
 REPO_ROOT = next(
     parent for parent in Path(__file__).resolve().parents if (parent / "tests" / "support").is_dir()
@@ -22,47 +23,6 @@ if str(REPO_ROOT) not in sys.path:
 
 _session_runtime = importlib.import_module("tests.support.session_runtime")
 StubSessionRuntime = _session_runtime.StubSessionRuntime
-
-
-class _StubIO:
-    def __init__(self) -> None:
-        self.history_overviews: list[tuple[str, list[PromptMessageExtended], object | None]] = []
-
-    async def emit(self, message):
-        return None
-
-    async def prompt_text(self, prompt: str, *, default=None, allow_empty=True):
-        return default
-
-    async def prompt_selection(self, prompt: str, *, options, allow_cancel=False, default=None):
-        return default
-
-    async def prompt_model_selection(
-        self,
-        *,
-        initial_provider=None,
-        default_model=None,
-    ):
-        del initial_provider, default_model
-        return None
-
-    async def prompt_argument(self, arg_name: str, *, description=None, required=True):
-        return None
-
-    async def display_history_turn(
-        self, agent_name: str, turn, *, turn_index=None, total_turns=None
-    ):
-        return None
-
-    async def display_history_overview(self, agent_name: str, history, usage=None):
-        self.history_overviews.append((agent_name, list(history), usage))
-        return None
-
-    async def display_usage_report(self, agents):
-        return None
-
-    async def display_system_prompt(self, agent_name: str, system_prompt: str, *, server_count=0):
-        return None
 
 
 class _StubAgentProvider:

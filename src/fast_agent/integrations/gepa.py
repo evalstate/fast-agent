@@ -515,6 +515,38 @@ class FastAgentReflectionLM:
         }
 
 
+async def _run_rows(
+    config: Any, input: str | Path, out_dir: Path, *, parallel: int | None, **extra: Any
+) -> BatchRunResult:
+    """Run rows through BatchRunner with an evaluator/adapter's shared configuration."""
+    runner = config.batch_runner_factory(config.home, backend=config.backend)
+    return await runner.run(
+        input=input,
+        output_path=out_dir / "results.jsonl",
+        agent_card=config.agent_card,
+        agent=config.agent,
+        template=config.template,
+        template_source=config.template_source,
+        json_schema=config.schema,
+        model=config.model,
+        parallel=parallel,
+        include_input=config.include_input,
+        summary_path=out_dir / "batch-summary.json",
+        telemetry_path=out_dir / "telemetry.jsonl",
+        overwrite=True,
+        **extra,
+    )
+
+
+class _PendingEvalMetrics:
+    _pending_gepa_eval_metrics: deque[dict[str, NumericMetric]]
+
+    def pop_pending_gepa_eval_metrics(self) -> dict[str, NumericMetric] | None:
+        if not self._pending_gepa_eval_metrics:
+            return None
+        return self._pending_gepa_eval_metrics.popleft()
+
+
 class FastAgentBatchEvaluator:
     """GEPA-style candidate -> (score, side_info) evaluator for row/batch tasks."""
 
@@ -550,6 +582,7 @@ class FastAgentBatchEvaluator:
         self.run = ArtifactRun(run_dir)
         self.backend = backend
         self.include_input = include_input
+        self.batch_runner_factory: BatchRunnerFactory = BatchRunner
 
     def __call__(self, candidate: Mapping[str, str]) -> tuple[float, Any]:
         candidate_run = self.run.candidate()
@@ -576,26 +609,12 @@ class FastAgentBatchEvaluator:
         candidate_run: CandidateRun,
         variables: dict[str, str],
     ) -> BatchRunResult:
-        runner = BatchRunner(home=self.home, backend=self.backend)
-        return await runner.run(
-            input=self.input,
-            output_path=candidate_run.path / "results.jsonl",
-            agent_card=self.agent_card,
-            agent=self.agent,
-            template=self.template,
-            template_source=self.template_source,
-            json_schema=self.schema,
-            model=self.model,
-            parallel=self.parallel,
-            include_input=self.include_input,
-            variables=variables,
-            summary_path=candidate_run.path / "batch-summary.json",
-            telemetry_path=candidate_run.path / "telemetry.jsonl",
-            overwrite=True,
+        return await _run_rows(
+            self, self.input, candidate_run.path, parallel=self.parallel, variables=variables
         )
 
 
-class FastAgentSingleTaskAdapter:
+class FastAgentSingleTaskAdapter(_PendingEvalMetrics):
     """Callable GEPA evaluator for one fast-agent task, treated as batch size 1.
 
     This is the simple ``optimize_anything``-friendly adapter: GEPA calls the
@@ -666,11 +685,6 @@ class FastAgentSingleTaskAdapter:
             batch_runner_factory=batch_runner_factory,
         )
 
-    def pop_pending_gepa_eval_metrics(self) -> dict[str, NumericMetric] | None:
-        if not self._pending_gepa_eval_metrics:
-            return None
-        return self._pending_gepa_eval_metrics.popleft()
-
     def __call__(
         self, candidate: Mapping[str, str], example: Any | None = None
     ) -> tuple[float, Any]:
@@ -719,25 +733,10 @@ class FastAgentSingleTaskAdapter:
         return parsed.score, side_info
 
     async def _run_batch(self, eval_dir: Path, input_path: Path) -> BatchRunResult:
-        runner = self.batch_runner_factory(self.home, backend=self.backend)
-        return await runner.run(
-            input=input_path,
-            output_path=eval_dir / "results.jsonl",
-            agent_card=self.agent_card,
-            agent=self.agent,
-            template=self.template,
-            template_source=self.template_source,
-            json_schema=self.schema,
-            model=self.model,
-            parallel=1,
-            include_input=self.include_input,
-            summary_path=eval_dir / "batch-summary.json",
-            telemetry_path=eval_dir / "telemetry.jsonl",
-            overwrite=True,
-        )
+        return await _run_rows(self, input_path, eval_dir, parallel=1)
 
 
-class FastAgentRowWiseBatchAdapter:
+class FastAgentRowWiseBatchAdapter(_PendingEvalMetrics):
     """GEPA adapter protocol implementation for row-wise fast-agent batch evaluation.
 
     ``FastAgentBatchEvaluator`` evaluates a full batch as one aggregate GEPA metric call.
@@ -786,11 +785,6 @@ class FastAgentRowWiseBatchAdapter:
         self.batch_runner_factory = batch_runner_factory or BatchRunner
         self._evaluations = 0
         self._pending_gepa_eval_metrics: deque[dict[str, NumericMetric]] = deque()
-
-    def pop_pending_gepa_eval_metrics(self) -> dict[str, NumericMetric] | None:
-        if not self._pending_gepa_eval_metrics:
-            return None
-        return self._pending_gepa_eval_metrics.popleft()
 
     def evaluate(
         self,
@@ -877,23 +871,13 @@ class FastAgentRowWiseBatchAdapter:
         variables: dict[str, str],
         batch_size: int,
     ) -> BatchRunResult:
-        runner = self.batch_runner_factory(self.home, backend=self.backend)
-        return await runner.run(
-            input=input_path,
-            output_path=eval_dir / "results.jsonl",
-            agent_card=self.agent_card,
-            agent=self.agent,
-            template=self.template,
-            template_source=self.template_source,
-            json_schema=self.schema,
-            model=self.model,
+        return await _run_rows(
+            self,
+            input_path,
+            eval_dir,
             parallel=min(self.parallel, batch_size) if self.parallel is not None else None,
-            include_input=self.include_input,
             variables=variables,
-            summary_path=eval_dir / "batch-summary.json",
-            telemetry_path=eval_dir / "telemetry.jsonl",
             id_field=self.id_field,
-            overwrite=True,
         )
 
 

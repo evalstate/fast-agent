@@ -6,6 +6,7 @@ by determining the best agent for a request and dispatching to it.
 """
 
 import json
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from mcp import Tool
@@ -265,38 +266,12 @@ class RouterAgent(LlmAgent):
             The parsed response from the selected agent, or None if parsing fails
         """
 
-        tracer = trace.get_tracer(__name__)
-        with tracer.start_as_current_span(f"Routing: '{self.name}' structured"):
-            route, warn = await self._route_request(messages[-1])
-
-            if not route:
-                return None, Prompt.assistant(
-                    warn or "No routing result or warning received (structured)"
-                )
-
-            # Get the selected agent
-            agent: LlmAgent = self.agent_map[route.agent]
-            forward_params = child_request_params(request_params)
-
-            # Dispatch the request to the selected agent
-            telemetry_arguments = {
-                "agent": route.agent,
-                "confidence": route.confidence,
-                "reasoning": route.reasoning,
-            }
-            async with self.workflow_telemetry.start_step(
-                "router.delegate_structured",
-                server_name=self.name,
-                arguments=telemetry_arguments,
-            ) as step:
-                if route.reasoning:
-                    await step.update(message=route.reasoning)
-                structured_response = await agent.structured(messages, model, forward_params)
-                await step.finish(
-                    True,
-                    text=f"{agent.name} produced structured output",
-                )
-                return structured_response
+        return await self._route_structured(
+            messages,
+            request_params,
+            "structured",
+            lambda target, items, params: target.structured(items, model, params),
+        )
 
     async def structured_schema_impl(
         self,
@@ -304,44 +279,48 @@ class RouterAgent(LlmAgent):
         schema: dict[str, Any],
         request_params: RequestParams | None = None,
     ) -> tuple[Any | None, PromptMessageExtended]:
-        """
-        Route the request to the most appropriate agent and validate against a raw schema.
-        """
+        """Route the request to the selected agent and validate against a raw schema."""
+        return await self._route_structured(
+            messages,
+            request_params,
+            "structured_schema",
+            lambda target, items, params: target.structured_schema(items, schema, params),
+        )
 
+    async def _route_structured[T](
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None,
+        operation: str,
+        call_target: Callable[
+            [LlmAgent, list[PromptMessageExtended], RequestParams | None],
+            Awaitable[tuple[T | None, PromptMessageExtended]],
+        ],
+    ) -> tuple[T | None, PromptMessageExtended]:
         tracer = trace.get_tracer(__name__)
-        with tracer.start_as_current_span(f"Routing: '{self.name}' structured_schema"):
+        with tracer.start_as_current_span(f"Routing: '{self.name}' {operation}"):
             route, warn = await self._route_request(messages[-1])
-
             if not route:
                 return None, Prompt.assistant(
-                    warn or "No routing result or warning received (structured_schema)"
+                    warn or f"No routing result or warning received ({operation})"
                 )
 
             agent = self.agent_map[route.agent]
             forward_params = child_request_params(request_params)
-
-            telemetry_arguments = {
-                "agent": route.agent,
-                "confidence": route.confidence,
-                "reasoning": route.reasoning,
-            }
             async with self.workflow_telemetry.start_step(
-                "router.delegate_structured_schema",
+                f"router.delegate_{operation}",
                 server_name=self.name,
-                arguments=telemetry_arguments,
+                arguments={
+                    "agent": route.agent,
+                    "confidence": route.confidence,
+                    "reasoning": route.reasoning,
+                },
             ) as step:
                 if route.reasoning:
                     await step.update(message=route.reasoning)
-                structured_response = await agent.structured_schema(
-                    messages,
-                    schema,
-                    forward_params,
-                )
-                await step.finish(
-                    True,
-                    text=f"{agent.name} produced structured output",
-                )
-                return structured_response
+                result = await call_target(agent, messages, forward_params)
+                await step.finish(True, text=f"{agent.name} produced structured output")
+                return result
 
     async def _route_request(
         self, message: PromptMessageExtended

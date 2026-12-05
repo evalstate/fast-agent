@@ -419,37 +419,23 @@ def _after_turn_failure(ctx: Any, hook_name: str, error: Exception) -> None:
     )
 
 
-def _trim_history_after_turn_hook(agent: LlmAgent) -> Callable[[Any, Any], Awaitable[None]]:
-    from fast_agent.hooks import trim_tool_loop_history
-
-    async def _trimmer_wrapper(runner: Any, message: Any) -> None:
-        ctx = _tool_hook_context(agent, runner, message)
-        try:
-            await trim_tool_loop_history(ctx)
-        except Exception as exc:
-            _after_turn_failure(ctx, "trim_tool_loop_history", exc)
-            raise
-
-    return _trimmer_wrapper
-
-
-def _session_history_after_turn_hook(
+def _after_turn_hook(
     agent: LlmAgent,
-    existing_after_turn: Callable[[Any, Any], Awaitable[None]] | None,
+    callback: Callable[[Any], Awaitable[None]],
+    name: str,
+    existing: Callable[[Any, Any], Awaitable[None]] | None = None,
 ) -> Callable[[Any, Any], Awaitable[None]]:
-    from fast_agent.hooks import save_session_history
-
-    async def _session_history_wrapper(runner: Any, message: Any) -> None:
-        if existing_after_turn is not None:
-            await existing_after_turn(runner, message)
+    async def run(runner: Any, message: Any) -> None:
+        if existing is not None:
+            await existing(runner, message)
         ctx = _tool_hook_context(agent, runner, message)
         try:
-            await save_session_history(ctx)
+            await callback(ctx)
         except Exception as exc:
-            _after_turn_failure(ctx, "save_session_history", exc)
+            _after_turn_failure(ctx, name, exc)
             raise
 
-    return _session_history_wrapper
+    return run
 
 
 def _apply_trim_history_hook(agent: LlmAgent, config: AgentConfig) -> dict[str, str] | None:
@@ -459,9 +445,11 @@ def _apply_trim_history_hook(agent: LlmAgent, config: AgentConfig) -> dict[str, 
 
     hooks_config = hooks_config or {}
     if "after_turn_complete" not in hooks_config:
+        from fast_agent.hooks import trim_tool_loop_history
+
         agent.tool_runner_hooks = _replace_after_turn_complete(
             agent.tool_runner_hooks,
-            _trim_history_after_turn_hook(agent),
+            _after_turn_hook(agent, trim_tool_loop_history, "trim_tool_loop_history"),
         )
     return hooks_config
 
@@ -486,11 +474,14 @@ def _apply_configured_tool_hooks(
 
 def _apply_session_history_hook(agent: LlmAgent) -> None:
     from fast_agent.agents.tool_runner import ToolRunnerHooks
+    from fast_agent.hooks import save_session_history
 
     existing_hooks = agent.tool_runner_hooks or ToolRunnerHooks()
     agent.tool_runner_hooks = _replace_after_turn_complete(
         existing_hooks,
-        _session_history_after_turn_hook(agent, existing_hooks.after_turn_complete),
+        _after_turn_hook(
+            agent, save_session_history, "save_session_history", existing_hooks.after_turn_complete
+        ),
     )
 
 

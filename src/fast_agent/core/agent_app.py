@@ -117,6 +117,12 @@ class _ContextBearing(Protocol):
     def context(self) -> "Context | None": ...
 
 
+def _require_callback[T](callback: T | None, capability: str) -> T:
+    if not callback:
+        raise RuntimeError(f"{capability} is not available.")
+    return callback
+
+
 class AgentApp:
     """
     Container for active agents that provides a simple API for interacting with them.
@@ -495,27 +501,23 @@ class AgentApp:
         self, source: str, parent_agent: str | None = None
     ) -> AgentCardLoadResult:
         """Load an AgentCard source and refresh active instances when available."""
-        if not self._load_card_callback:
-            raise RuntimeError("Agent card loading is not available.")
-        return await self._load_card_callback(source, parent_agent)
+        callback = _require_callback(self._load_card_callback, "Agent card loading")
+        return await callback(source, parent_agent)
 
     async def attach_agent_tools(self, parent_agent: str, child_agents: Sequence[str]) -> list[str]:
         """Attach agents as tools to a parent agent."""
-        if not self._attach_agent_tools_callback:
-            raise RuntimeError("Agent tool attachment is not available.")
-        return await self._attach_agent_tools_callback(parent_agent, child_agents)
+        callback = _require_callback(self._attach_agent_tools_callback, "Agent tool attachment")
+        return await callback(parent_agent, child_agents)
 
     async def detach_agent_tools(self, parent_agent: str, child_agents: Sequence[str]) -> list[str]:
         """Detach agents-as-tools from a parent agent."""
-        if not self._detach_agent_tools_callback:
-            raise RuntimeError("Agent tool detachment is not available.")
-        return await self._detach_agent_tools_callback(parent_agent, child_agents)
+        callback = _require_callback(self._detach_agent_tools_callback, "Agent tool detachment")
+        return await callback(parent_agent, child_agents)
 
     async def dump_agent_card(self, agent_name: str) -> str:
         """Dump an AgentCard for the requested agent."""
-        if not self._dump_agent_callback:
-            raise RuntimeError("Agent card dumping is not available.")
-        return await self._dump_agent_callback(agent_name)
+        callback = _require_callback(self._dump_agent_callback, "Agent card dumping")
+        return await callback(agent_name)
 
     async def attach_mcp_server(
         self,
@@ -525,29 +527,31 @@ class AgentApp:
         options: "MCPAttachOptions | None" = None,
     ) -> "MCPAttachResult":
         """Attach an MCP server to a running MCP agent."""
-        if not self._attach_mcp_server_callback:
-            raise RuntimeError("Runtime MCP server attachment is not available.")
-        return await self._attach_mcp_server_callback(
-            agent_name, server_name, server_config, options
+        callback = _require_callback(
+            self._attach_mcp_server_callback, "Runtime MCP server attachment"
         )
+        return await callback(agent_name, server_name, server_config, options)
 
     async def detach_mcp_server(self, agent_name: str, server_name: str) -> "MCPDetachResult":
         """Detach an MCP server from a running MCP agent."""
-        if not self._detach_mcp_server_callback:
-            raise RuntimeError("Runtime MCP server detachment is not available.")
-        return await self._detach_mcp_server_callback(agent_name, server_name)
+        callback = _require_callback(
+            self._detach_mcp_server_callback, "Runtime MCP server detachment"
+        )
+        return await callback(agent_name, server_name)
 
     async def list_attached_mcp_servers(self, agent_name: str) -> list[str]:
         """List MCP servers attached to a running MCP agent."""
-        if not self._list_attached_mcp_servers_callback:
-            raise RuntimeError("Runtime MCP server listing is not available.")
-        return await self._list_attached_mcp_servers_callback(agent_name)
+        callback = _require_callback(
+            self._list_attached_mcp_servers_callback, "Runtime MCP server listing"
+        )
+        return await callback(agent_name)
 
     async def list_configured_detached_mcp_servers(self, agent_name: str) -> list[str]:
         """List configured MCP servers that are not currently attached."""
-        if not self._list_configured_detached_mcp_servers_callback:
-            raise RuntimeError("Configured MCP server listing is not available.")
-        return await self._list_configured_detached_mcp_servers_callback(agent_name)
+        callback = _require_callback(
+            self._list_configured_detached_mcp_servers_callback, "Configured MCP server listing"
+        )
+        return await callback(agent_name)
 
     def set_agents(
         self,

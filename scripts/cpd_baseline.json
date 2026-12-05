@@ -46,15 +46,6 @@
       ],
       "code_hash": "c0307832b13397b0ddd1ffe7b812267d87adad10c63153bc774d88ccdb4e65f8",
       "rationale": "Public request-building boundaries intentionally retain explicit typed keyword signatures."
-    },
-    {
-      "tokens": 100,
-      "paths": [
-        "fast_agent/tools/docker_shell_environment.py",
-        "fast_agent/tools/local_shell_executor.py"
-      ],
-      "code_hash": "da6b65a264e8c74eab513a7313c2df608922d85ab53a739e1b662394052476a5",
-      "rationale": "Local and Docker executors intentionally adapt separate process lifecycles to the shared output tailer contract."
     }
   ]
 }

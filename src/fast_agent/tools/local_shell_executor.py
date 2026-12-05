@@ -12,6 +12,7 @@ import tempfile
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from shutil import rmtree
 from typing import TYPE_CHECKING, Any, BinaryIO
@@ -25,7 +26,6 @@ from fast_agent.tools.execution_environment import (
     ShellExecutionOptions,
     ShellExecutionRequest,
     ShellExecutionResult,
-    ShellOutputActivityCallbacks,
     ShellRuntimeInfo,
     TemporaryArtifact,
 )
@@ -35,6 +35,7 @@ from fast_agent.tools.shell_output_spool import (
     create_local_output_spool,
     delete_local_output_spool,
     open_local_output_spool,
+    output_activity_handlers,
     read_local_output_chunk,
 )
 from fast_agent.tools.transient_artifacts import (
@@ -330,39 +331,6 @@ class LocalShellExecutor:
         output = _ShellOutputCapture(retain_output=request.retain_output)
 
         if plan.output_spool is not None:
-            activity_callbacks = (
-                callbacks if isinstance(callbacks, ShellOutputActivityCallbacks) else None
-            )
-
-            async def on_stdout(text: str) -> None:
-                await self._record_stream_output(
-                    text,
-                    output=output,
-                    callbacks=callbacks,
-                    is_stderr=False,
-                )
-
-            async def on_stderr(text: str) -> None:
-                await self._record_stream_output(
-                    text,
-                    output=output,
-                    callbacks=callbacks,
-                    is_stderr=True,
-                )
-
-            async def on_stdout_activity(byte_count: int) -> None:
-                if activity_callbacks is not None:
-                    await activity_callbacks.on_output_activity(
-                        is_stderr=False,
-                        byte_count=byte_count,
-                    )
-
-            async def on_stderr_activity(byte_count: int) -> None:
-                if activity_callbacks is not None:
-                    await activity_callbacks.on_output_activity(
-                        is_stderr=True,
-                        byte_count=byte_count,
-                    )
 
             async def process_exited() -> bool:
                 return process.returncode is not None
@@ -371,10 +339,13 @@ class LocalShellExecutor:
                 plan.output_spool,
                 read_chunk=read_local_output_chunk,
                 errors=UTF8_LOCALE_FALLBACK_ERRORS,
-                on_stdout=on_stdout,
-                on_stderr=on_stderr,
-                on_stdout_activity=on_stdout_activity,
-                on_stderr_activity=on_stderr_activity,
+                on_stdout=partial(
+                    self._record_stream_output, output=output, callbacks=callbacks, is_stderr=False
+                ),
+                on_stderr=partial(
+                    self._record_stream_output, output=output, callbacks=callbacks, is_stderr=True
+                ),
+                **output_activity_handlers(callbacks),
             )
             output_tasks = [
                 asyncio.create_task(

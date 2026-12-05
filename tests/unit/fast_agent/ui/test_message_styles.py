@@ -1,5 +1,7 @@
 """Tests for message_styles bottom metadata formatting with highlight jump."""
 
+import pytest
+
 from fast_agent.ui.message_styles import (
     A3MessageStyle,
     _format_bottom_metadata_compact,
@@ -12,23 +14,95 @@ from fast_agent.ui.message_styles import (
 class TestFormatBottomMetadataCompact:
     """Tests for the compact (' • ' separator) formatter."""
 
-    def test_all_items_fit_no_highlight(self) -> None:
-        """When all items fit and no highlight, render normally."""
-        items = ["aaa", "bbb", "ccc"]
-        result = _format_bottom_metadata_compact(items, [], "bold", max_width=50)
-        assert result.plain == "aaa • bbb • ccc"
-
-    def test_all_items_fit_with_highlight(self) -> None:
-        """When all items fit with highlight, render normally with highlight applied."""
-        items = ["aaa", "bbb", "ccc"]
-        result = _format_bottom_metadata_compact(items, [1], "bold", max_width=50)
-        assert result.plain == "aaa • bbb • ccc"
+    @pytest.mark.parametrize(
+        ("items", "highlights", "max_width", "expected_plain", "must_contain", "must_omit"),
+        [
+            pytest.param(
+                ["aaa", "bbb", "ccc"],
+                [],
+                50,
+                "aaa • bbb • ccc",
+                (),
+                (),
+                id="all-items-fit-no-highlight",
+            ),
+            pytest.param(
+                ["aaa", "bbb", "ccc"],
+                [1],
+                50,
+                "aaa • bbb • ccc",
+                (),
+                (),
+                id="all-items-fit-with-highlight",
+            ),
+            pytest.param(
+                ["aaa", "bbb", "ccc"],
+                [],
+                10,
+                None,
+                ("…",),
+                ("ccc",),
+                id="truncation-no-highlight",
+            ),
+            pytest.param(
+                ["aaa", "bbb", "ccc"],
+                [0],
+                10,
+                None,
+                ("aaa",),
+                (),
+                id="truncation-highlight-visible",
+            ),
+            pytest.param(
+                ["aaa", "bbb", "ccc", "ddd", "eee"],
+                [4],
+                20,
+                None,
+                ("▶", "eee"),
+                (),
+                id="truncation-highlight-not-visible-shows-jump",
+            ),
+            pytest.param(
+                ["item1", "item2", "item3", "item4", "item5", "highlighted"],
+                [5],
+                30,
+                None,
+                ("▶", "highlighted"),
+                (),
+                id="highlight-at-end-of-long-list",
+            ),
+            pytest.param(
+                ["a", "🐍🐍", "bb", "cc"],
+                [2],
+                11,
+                None,
+                ("▶", "bb"),
+                (),
+                id="wide-chars-force-jump",
+            ),
+        ],
+    )
+    def test_compact_metadata_formatting(
+        self,
+        items: list[str],
+        highlights: list[int],
+        max_width: int,
+        expected_plain: str | None,
+        must_contain: tuple[str, ...],
+        must_omit: tuple[str, ...],
+    ) -> None:
+        result = _format_bottom_metadata_compact(items, highlights, "bold", max_width=max_width)
+        if expected_plain is not None:
+            assert result.plain == expected_plain
+        for text in must_contain:
+            assert text in result.plain
+        for text in must_omit:
+            assert text not in result.plain
 
     def test_all_items_fit_with_multiple_highlights(self) -> None:
-        items = ["bash", "skill", "card_tools"]
-
-        result = _format_bottom_metadata_compact(items, [0, 2], "bold", max_width=50)
-
+        result = _format_bottom_metadata_compact(
+            ["bash", "skill", "card_tools"], [0, 2], "bold", max_width=50
+        )
         assert [(span.start, span.end, span.style) for span in result.spans] == [
             (0, 4, "bold"),
             (4, 7, "dim"),
@@ -37,209 +111,169 @@ class TestFormatBottomMetadataCompact:
             (15, 25, "bold"),
         ]
 
-    def test_truncation_no_highlight(self) -> None:
-        """When items don't fit and no highlight, truncate with ellipsis."""
-        items = ["aaa", "bbb", "ccc"]
-        # Width 10: "aaa • bbb" = 9 chars, so ccc won't fit
-        result = _format_bottom_metadata_compact(items, [], "bold", max_width=10)
-        assert "…" in result.plain
-        assert "ccc" not in result.plain
 
-    def test_truncation_highlight_visible(self) -> None:
-        """When highlight is visible even with truncation, render normally."""
-        items = ["aaa", "bbb", "ccc"]
-        # Highlight index 0 (aaa) - it's visible
-        result = _format_bottom_metadata_compact(items, [0], "bold", max_width=10)
-        assert "aaa" in result.plain
-
-    def test_truncation_highlight_not_visible_shows_jump(self) -> None:
-        """When highlighted item would be truncated, show jump indicator and item."""
-        items = ["aaa", "bbb", "ccc", "ddd", "eee"]
-        # Highlight index 4 (eee) - won't be visible normally in width 15
-        result = _format_bottom_metadata_compact(items, [4], "bold", max_width=20)
-        # Should show jump indicator and the highlighted item
-        assert "▶" in result.plain
-        assert "eee" in result.plain
-
-    def test_highlight_at_end_of_long_list(self) -> None:
-        """Highlight at the end of a long list should show jump."""
-        items = ["item1", "item2", "item3", "item4", "item5", "highlighted"]
-        # Small width forces truncation
-        result = _format_bottom_metadata_compact(items, [5], "bold", max_width=30)
-        assert "▶" in result.plain
-        assert "highlighted" in result.plain
-
-    def test_truncation_with_wide_chars_forces_jump(self) -> None:
-        """Wide characters should be measured by display width, not len()."""
-        items = ["a", "🐍🐍", "bb", "cc"]
-        result = _format_bottom_metadata_compact(items, [2], "bold", max_width=11)
-        assert "▶" in result.plain
-        assert "bb" in result.plain
+@pytest.mark.parametrize(
+    ("budget", "expected"),
+    [
+        pytest.param(0, ["", ""], id="zero-length-budget"),
+        pytest.param(1, ["…", ""], id="single-char-budget"),
+    ],
+)
+def test_shorten_items(budget: int, expected: list[str]) -> None:
+    assert _shorten_items(["alpha", ""], budget) == expected
 
 
-class TestShortenItems:
-    """Tests for item length normalization before rendering."""
-
-    def test_zero_length_budget_returns_empty_items(self) -> None:
-        assert _shorten_items(["alpha", ""], 0) == ["", ""]
-
-    def test_single_character_budget_uses_ellipsis_for_non_empty_items(self) -> None:
-        assert _shorten_items(["alpha", ""], 1) == ["…", ""]
-
-
-class TestRenderItemsNormal:
-    """Tests for normal item rendering."""
-
-    def test_empty_list(self) -> None:
-        """Empty list returns empty Text."""
-        result = _render_items_normal([], [], "bold", "dim", " • ", max_width=50)
-        assert result.plain == ""
-
-    def test_single_item(self) -> None:
-        """Single item renders without separator."""
-        result = _render_items_normal(["single"], [], "bold", "dim", " • ", max_width=50)
-        assert result.plain == "single"
-
-    def test_ellipsis_when_nothing_fits(self) -> None:
-        """Very small width shows just ellipsis."""
-        result = _render_items_normal(["toolong"], [], "bold", "dim", " • ", max_width=3)
-        assert result.plain == "…"
+@pytest.mark.parametrize(
+    ("items", "max_width", "expected"),
+    [
+        pytest.param([], 50, "", id="empty-list"),
+        pytest.param(["single"], 50, "single", id="single-item"),
+        pytest.param(["toolong"], 3, "…", id="nothing-fits-ellipsis"),
+    ],
+)
+def test_render_items_normal(items: list[str], max_width: int, expected: str) -> None:
+    result = _render_items_normal(items, [], "bold", "dim", " • ", max_width=max_width)
+    assert result.plain == expected
 
 
-class TestRenderItemsWithJump:
-    """Tests for jump rendering."""
-
-    def test_jump_to_highlighted(self) -> None:
-        """Jump indicator shown before highlighted item."""
-        items = ["a", "b", "c", "d", "highlighted"]
-        result = _render_items_with_jump(items, [4], 4, "bold", "dim", " • ", max_width=30)
-        assert " ▶ " in result.plain
-        assert "highlighted" in result.plain
-
-    def test_jump_with_no_space_for_prefix(self) -> None:
-        """When no space for prefix, show just jump + highlight."""
-        items = ["a", "b", "c", "highlighted"]
-        # Very small width - just enough for jump + highlight
-        result = _render_items_with_jump(items, [3], 3, "bold", "dim", " • ", max_width=16)
-        assert "highlighted" in result.plain
-
-    def test_jump_preserves_some_prefix_items(self) -> None:
-        """Prefix items that fit before jump are shown."""
-        items = ["a", "b", "c", "d", "e", "highlighted"]
-        result = _render_items_with_jump(items, [5], 5, "bold", "dim", " • ", max_width=30)
-        # Should have some prefix, jump, then highlighted
-        assert "▶" in result.plain
-        assert "highlighted" in result.plain
-        # At least 'a' should be visible
-        assert "a" in result.plain
-
-    def test_jump_skips_indicator_for_first_item(self) -> None:
-        """Jump indicator is omitted when highlighting the first item."""
-        items = ["highlighted", "b", "c"]
-        result = _render_items_with_jump(items, [0], 0, "bold", "dim", " • ", max_width=20)
-        assert "▶" not in result.plain
-        assert "highlighted" in result.plain
+@pytest.mark.parametrize(
+    ("items", "highlight_index", "max_width", "must_contain", "must_omit"),
+    [
+        pytest.param(
+            ["a", "b", "c", "d", "highlighted"],
+            4,
+            30,
+            (" ▶ ", "highlighted"),
+            (),
+            id="jump-to-highlighted",
+        ),
+        pytest.param(
+            ["a", "b", "c", "highlighted"],
+            3,
+            16,
+            ("highlighted",),
+            (),
+            id="no-space-for-prefix",
+        ),
+        pytest.param(
+            ["a", "b", "c", "d", "e", "highlighted"],
+            5,
+            30,
+            ("▶", "highlighted", "a"),
+            (),
+            id="preserves-prefix-items",
+        ),
+        pytest.param(
+            ["highlighted", "b", "c"],
+            0,
+            20,
+            ("highlighted",),
+            ("▶",),
+            id="skips-indicator-for-first-item",
+        ),
+    ],
+)
+def test_render_items_with_jump(
+    items: list[str],
+    highlight_index: int,
+    max_width: int,
+    must_contain: tuple[str, ...],
+    must_omit: tuple[str, ...],
+) -> None:
+    result = _render_items_with_jump(
+        items, [highlight_index], highlight_index, "bold", "dim", " • ", max_width=max_width
+    )
+    for text in must_contain:
+        assert text in result.plain
+    for text in must_omit:
+        assert text not in result.plain
 
 
 class TestA3MessageStyle:
     """Tests for A3MessageStyle."""
 
-    def test_header_line_rule_fill_without_right_info(self) -> None:
-        """User headers cap their turn-boundary rule so resizes do not wrap."""
-        style = A3MessageStyle()
-        result = style.header_line(
-            "[blue]▎[/blue][dim blue]▶[/dim blue] [blue]dev[/blue]", "", 80, rule_fill=True
-        )
-        assert result.plain.startswith("▎▶ dev ")
-        assert "─" in result.plain
-        assert result.cell_len == 36
-
-    def test_header_line_rule_fill_with_right_info(self) -> None:
-        """Rule-fill caps turn metadata headers instead of padding to full width."""
-        style = A3MessageStyle()
-        result = style.header_line(
+    @pytest.mark.parametrize(
+        ("right_info", "must_contain", "expected_suffix"),
+        [
+            pytest.param("", "─", None, id="without-right-info"),
+            pytest.param("[dim]turn 3 (12)[/dim]", " ─", " turn 3 (12)", id="with-right-info"),
+        ],
+    )
+    def test_header_line_rule_fill(
+        self, right_info: str, must_contain: str, expected_suffix: str | None
+    ) -> None:
+        result = A3MessageStyle().header_line(
             "[blue]▎[/blue][dim blue]▶[/dim blue] [blue]dev[/blue]",
-            "[dim]turn 3 (12)[/dim]",
+            right_info,
             80,
             rule_fill=True,
         )
         assert result.plain.startswith("▎▶ dev ")
-        assert " ─" in result.plain
-        assert result.plain.endswith(" turn 3 (12)")
+        assert must_contain in result.plain
+        if expected_suffix is not None:
+            assert result.plain.endswith(expected_suffix)
         assert result.cell_len == 36
 
     def test_bottom_metadata_with_jump(self) -> None:
-        """A3 style integrates the jump functionality."""
-        style = A3MessageStyle()
-        items = ["tool1", "tool2", "tool3", "tool4", "highlighted"]
-        result = style.bottom_metadata_line(
-            items=items,
+        result = A3MessageStyle().bottom_metadata_line(
+            items=["tool1", "tool2", "tool3", "tool4", "highlighted"],
             highlight_indexes=[4],
             highlight_color="bold",
             max_item_length=None,
             width=40,
         )
         assert result is not None
-        # Should contain the prefix and highlighted item
         assert result.plain.startswith("▎ ")
         assert "highlighted" in result.plain
         assert "▎•" not in result.plain
 
     def test_shell_exit_line_with_detail(self) -> None:
-        """A3 shell exit lines include optional compact detail text."""
-        style = A3MessageStyle()
-        result = style.shell_exit_line(
+        result = A3MessageStyle().shell_exit_line(
             exit_code=0,
             detail="(no output) id: call_…123456",
         )
         assert result.plain == "▎· exit code 0 · (no output) id: call_…123456"
         assert "▎•" not in result.plain
 
-    def test_shell_exit_line_styles_success_warning_and_error(self) -> None:
-        """Exit code styling distinguishes clean, simple failure, and other failures."""
-        style = A3MessageStyle()
+    @pytest.mark.parametrize(
+        ("exit_code", "expected_plain", "expected_style"),
+        [
+            pytest.param(0, "▎· exit code 0", "white dim", id="success"),
+            pytest.param(1, "▎·  exit code 1 ", "red reverse dim", id="warning"),
+            pytest.param(2, "▎·  exit code 2 ", "red reverse bold", id="error"),
+        ],
+    )
+    def test_shell_exit_line_styles(
+        self, exit_code: int, expected_plain: str, expected_style: str
+    ) -> None:
+        result = A3MessageStyle().shell_exit_line(exit_code=exit_code)
+        assert result.plain == expected_plain
+        assert result.spans[0].style == "dim"
+        assert result.spans[1].style == expected_style
 
-        success = style.shell_exit_line(exit_code=0)
-        warning = style.shell_exit_line(exit_code=1)
-        error = style.shell_exit_line(exit_code=2)
-
-        assert success.plain == "▎· exit code 0"
-        assert warning.plain == "▎·  exit code 1 "
-        assert error.plain == "▎·  exit code 2 "
-        assert success.spans[0].style == "dim"
-        assert success.spans[1].style == "white dim"
-        assert warning.spans[1].style == "red reverse dim"
-        assert error.spans[1].style == "red reverse bold"
-
-    def test_stream_reprint_banner_moderates_width_on_wide_terminals(self) -> None:
-        """Stream reprint banner fits narrow widths and caps wide viewports to 60 cells."""
-        style = A3MessageStyle()
-
-        narrow_lines = style.stream_reprint_banner(40)
-        assert len(narrow_lines) == 3
-        assert all(line.cell_len == 40 for line in narrow_lines)
-        assert narrow_lines[0].plain == "━" * 40
-        assert "FINAL RESPONSE" in narrow_lines[1].plain
-        assert narrow_lines[2].plain == "━" * 40
-
-        wide_lines = style.stream_reprint_banner(120)
-        assert len(wide_lines) == 3
-        assert all(line.cell_len == 60 for line in wide_lines)
-        assert wide_lines[0].plain == "━" * 60
-        assert "FINAL RESPONSE" in wide_lines[1].plain
-        assert wide_lines[2].plain == "━" * 60
+    @pytest.mark.parametrize(
+        ("viewport_width", "expected_width"),
+        [
+            pytest.param(40, 40, id="narrow-fits-viewport"),
+            pytest.param(120, 60, id="wide-caps-at-60"),
+        ],
+    )
+    def test_stream_reprint_banner_width(self, viewport_width: int, expected_width: int) -> None:
+        lines = A3MessageStyle().stream_reprint_banner(viewport_width)
+        assert len(lines) == 3
+        assert all(line.cell_len == expected_width for line in lines)
+        assert lines[0].plain == "━" * expected_width
+        assert "FINAL RESPONSE" in lines[1].plain
+        assert lines[2].plain == "━" * expected_width
 
     def test_bottom_metadata_respects_zero_item_length(self) -> None:
-        style = A3MessageStyle()
-
-        result = style.bottom_metadata_line(
+        result = A3MessageStyle().bottom_metadata_line(
             items=["alpha", "beta"],
             highlight_indexes=[],
             highlight_color="bold",
             max_item_length=0,
             width=40,
         )
-
         assert result is not None
         assert "alpha" not in result.plain
         assert "beta" not in result.plain

@@ -7,15 +7,26 @@ sessionUpdate notifications with tool_call and tool_call_update types.
 
 from __future__ import annotations
 
-import asyncio
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING
 
 import pytest
 from acp.schema import TextContentBlock
 
 from fast_agent.mcp.common import create_namespaced_name
+from tests.support.acp_helpers import (
+    get_session_id as _get_session_id,
+)
+from tests.support.acp_helpers import (
+    get_session_update_type as _get_session_update_type,
+)
+from tests.support.acp_helpers import (
+    get_stop_reason as _get_stop_reason,
+)
+from tests.support.acp_helpers import (
+    wait_for_notifications as _wait_for_notifications,
+)
 
 TEST_DIR = Path(__file__).parent
 if str(TEST_DIR) not in sys.path:
@@ -24,34 +35,12 @@ if str(TEST_DIR) not in sys.path:
 
 if TYPE_CHECKING:
     from acp.client.connection import ClientSideConnection
-    from acp.schema import InitializeResponse, PromptResponse, StopReason
+    from acp.schema import InitializeResponse, StopReason
     from test_client import TestClient
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
 END_TURN: StopReason = "end_turn"
-
-
-class _SessionResponse(Protocol):
-    session_id: str
-
-
-def _get_session_id(response: _SessionResponse) -> str:
-    return response.session_id
-
-
-def _get_stop_reason(response: PromptResponse) -> StopReason:
-    return response.stop_reason
-
-
-def _get_session_update_type(update: Any) -> str | None:
-    session_update = getattr(update, "sessionUpdate", None)
-    if session_update is not None:
-        return str(session_update)
-    if isinstance(update, dict):
-        result = update.get("sessionUpdate")
-        return str(result) if result is not None else None
-    return None
 
 
 @pytest.mark.integration
@@ -182,15 +171,3 @@ async def test_acp_tool_kinds_inferred(
     assert hasattr(tool_call_notif["update"], "kind")
     # progress_task doesn't match any specific pattern, should be "other"
     assert tool_call_notif["update"].kind == "other"
-
-
-async def _wait_for_notifications(client: TestClient, count: int = 1, timeout: float = 2.0) -> None:
-    """Wait for the ACP client to receive specified number of notifications."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while loop.time() < deadline:
-        if len(client.notifications) >= count:
-            return
-        await asyncio.sleep(0.05)
-    # Don't raise error, just return - some tests may not reach the expected count
-    # and that's okay for progress-based tests where timing can vary

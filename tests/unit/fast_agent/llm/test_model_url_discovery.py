@@ -75,76 +75,137 @@ def _mock_transport(
     return httpx.MockTransport(handler), seen
 
 
-def test_normalize_model_url_and_hf_endpoint_detection() -> None:
-    bare = normalize_model_url("https://abc123.endpoints.huggingface.cloud")
-    with_v1 = normalize_model_url("https://abc123.endpoints.huggingface.cloud/v1/")
-    assert bare.server_url == "https://abc123.endpoints.huggingface.cloud"
-    assert bare.request_base_url == "https://abc123.endpoints.huggingface.cloud/v1"
-    assert with_v1.request_base_url == "https://abc123.endpoints.huggingface.cloud/v1"
-
-    assert is_huggingface_endpoint_url("https://abc123.endpoints.huggingface.cloud/v1") is True
-    assert is_huggingface_endpoint_url("https://ABC123.ENDPOINTS.HUGGINGFACE.CLOUD") is True
-    assert is_huggingface_endpoint_url("http://localhost:8000/v1") is False
-    assert is_huggingface_endpoint_url("https://router.huggingface.co/v1") is False
+def _vllm_transport(
+    model_id: str, *, max_model_len: int, root: str | None = None
+) -> httpx.MockTransport:
+    entry = {"id": model_id, "owned_by": "vllm", "max_model_len": max_model_len}
+    if root is not None:
+        entry["root"] = root
+    transport, _ = _mock_transport({"/v1/models": (200, {"data": [entry]})})
+    return transport
 
 
+@pytest.mark.parametrize(
+    ("url", "server_url"),
+    [
+        (
+            "https://abc123.endpoints.huggingface.cloud",
+            "https://abc123.endpoints.huggingface.cloud",
+        ),
+        (
+            "https://abc123.endpoints.huggingface.cloud/v1/",
+            "https://abc123.endpoints.huggingface.cloud",
+        ),
+        ("demo.endpoints.huggingface.cloud", "https://demo.endpoints.huggingface.cloud"),
+        ("demo.endpoints.huggingface.cloud.", "https://demo.endpoints.huggingface.cloud."),
+    ],
+    ids=["bare", "versioned", "schemeless", "schemeless-trailing-dot"],
+)
+def test_normalize_model_url(url: str, server_url: str) -> None:
+    endpoint = normalize_model_url(url)
+    assert endpoint.server_url == server_url
+    assert endpoint.request_base_url == f"{server_url}/v1"
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://abc123.endpoints.huggingface.cloud/v1", True),
+        ("https://ABC123.ENDPOINTS.HUGGINGFACE.CLOUD", True),
+        ("http://localhost:8000/v1", False),
+        ("https://router.huggingface.co/v1", False),
+        ("demo.endpoints.huggingface.cloud", True),
+        ("demo.endpoints.huggingface.cloud.", True),
+        ("https://demo.endpoints.huggingface.cloud./v1", True),
+        ("https://demo.endpoints.huggingface.cloud.evil.com/v1", False),
+    ],
+    ids=[
+        "dedicated",
+        "uppercase",
+        "localhost",
+        "router",
+        "schemeless",
+        "trailing-dot",
+        "trailing-dot-with-version",
+        "lookalike",
+    ],
+)
+def test_hf_endpoint_detection(url: str, expected: bool) -> None:
+    assert is_huggingface_endpoint_url(url) is expected
+
+
+@pytest.mark.parametrize(
+    ("cli_token", "key_env", "hf_token", "configured", "source", "token", "connection_auth"),
+    [
+        (
+            "Bearer hf_from_cli_flag",
+            "CUSTOM_EP_KEY",
+            "hf_from_env",
+            True,
+            "model_auth",
+            "hf_from_cli_flag",
+            (None, None, "hf_from_cli_flag"),
+        ),
+        (
+            None,
+            "CUSTOM_EP_KEY",
+            "hf_from_env",
+            True,
+            "api_key_env",
+            "hf_from_custom_env",
+            ("env", "CUSTOM_EP_KEY", None),
+        ),
+        (None, None, "hf_from_env", True, "hf_token_env", "hf_from_env", ("env", "HF_TOKEN", None)),
+        (
+            None,
+            None,
+            None,
+            True,
+            "hf_secrets_file",
+            "hf_from_secrets_yaml",
+            (None, None, "hf_from_secrets_yaml"),
+        ),
+        (None, None, None, False, "none", None, ("none", None, None)),
+    ],
+    ids=["explicit-bearer", "custom-env", "hf-token", "secrets-file", "never-use-hub-cache"],
+)
 def test_auth_precedence_for_hf_endpoints_is_fail_closed(
     monkeypatch: pytest.MonkeyPatch,
+    cli_token: str | None,
+    key_env: str | None,
+    hf_token: str | None,
+    configured: bool,
+    source: str,
+    token: str | None,
+    connection_auth: tuple[str | None, str | None, str | None],
 ) -> None:
-    url = "https://6b020222f37d8c631304ae17.endpoints.huggingface.cloud/v1"
-    settings = Settings(hf=HuggingFaceSettings(api_key="hf_from_secrets_yaml"))
-    monkeypatch.setenv("HF_TOKEN", "hf_from_env")
+    settings = (
+        Settings(hf=HuggingFaceSettings(api_key="hf_from_secrets_yaml"))
+        if configured
+        else Settings()
+    )
+    if hf_token is None:
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("HF_TOKEN", hf_token)
     monkeypatch.setenv("CUSTOM_EP_KEY", "hf_from_custom_env")
-
-    # 1. --model-auth wins and strips optional Bearer prefix.
-    auth_explicit = resolve_model_url_auth(
-        url,
-        model_auth="Bearer hf_from_cli_flag",
-        api_key_env="CUSTOM_EP_KEY",
-        config=settings,
-    )
-    assert auth_explicit.provider is Provider.HUGGINGFACE
-    assert auth_explicit.source == "model_auth"
-    assert auth_explicit.token == "hf_from_cli_flag"
-    assert auth_explicit.overlay_connection_auth() == (None, None, "hf_from_cli_flag")
-    assert "hf_from_cli_flag" not in repr(auth_explicit)
-
-    # 2. --model-api-key-env wins over HF_TOKEN and secrets file.
-    auth_env = resolve_model_url_auth(
-        url,
-        api_key_env="CUSTOM_EP_KEY",
-        config=settings,
-    )
-    assert auth_env.provider is Provider.HUGGINGFACE
-    assert auth_env.source == "api_key_env"
-    assert auth_env.token == "hf_from_custom_env"
-    assert auth_env.overlay_connection_auth() == ("env", "CUSTOM_EP_KEY", None)
-
-    # 3. HF_TOKEN wins over hf.api_key in fastagent.secrets.yaml.
-    auth_hf_env = resolve_model_url_auth(url, config=settings)
-    assert auth_hf_env.provider is Provider.HUGGINGFACE
-    assert auth_hf_env.source == "hf_token_env"
-    assert auth_hf_env.token == "hf_from_env"
-    assert auth_hf_env.overlay_connection_auth() == ("env", "HF_TOKEN", None)
-
-    # 4. hf.api_key in fastagent.secrets.yaml is used when HF_TOKEN is absent.
-    monkeypatch.delenv("HF_TOKEN")
-    auth_hf_file = resolve_model_url_auth(url, config=settings)
-    assert auth_hf_file.provider is Provider.HUGGINGFACE
-    assert auth_hf_file.source == "hf_secrets_file"
-    assert auth_hf_file.token == "hf_from_secrets_yaml"
-    assert auth_hf_file.overlay_connection_auth() == (None, None, "hf_from_secrets_yaml")
-
-    # 5. Never silently fall back to ~/.cache/huggingface/token.
     monkeypatch.setattr(
         "fast_agent.utils.huggingface_hub.get_huggingface_hub_token",
         lambda: "hf_from_cache_must_not_be_used",
     )
-    auth_none = resolve_model_url_auth(url, config=Settings())
-    assert auth_none.provider is Provider.HUGGINGFACE
-    assert auth_none.source == "none"
-    assert auth_none.token is None
-    assert auth_none.overlay_connection_auth() == ("none", None, None)
+
+    auth = resolve_model_url_auth(
+        "https://6b020222f37d8c631304ae17.endpoints.huggingface.cloud/v1",
+        model_auth=cli_token,
+        api_key_env=key_env,
+        config=settings,
+    )
+    assert auth.provider is Provider.HUGGINGFACE
+    assert auth.source == source
+    assert auth.token == token
+    assert auth.overlay_connection_auth() == connection_auth
+    if token is not None:
+        assert token not in repr(auth)
 
 
 def test_auth_precedence_for_non_hf_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -369,92 +430,91 @@ async def test_discover_generic_openai_compatible_fallback(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "auth", "expected_hints"),
+    [
+        (
+            "https://demo.endpoints.huggingface.cloud/v1",
+            "hf_super_secret_should_not_appear",
+            ["HF_TOKEN", "hf.api_key", "fastagent.secrets.yaml"],
+        ),
+        ("https://llm.example.test/v1", None, ["GENERIC_API_KEY"]),
+    ],
+    ids=["hf-explicit-secret", "generic-no-auth"],
+)
 async def test_discover_401_errors_are_actionable_and_never_leak_secrets(
     monkeypatch: pytest.MonkeyPatch,
+    url: str,
+    auth: str | None,
+    expected_hints: list[str],
 ) -> None:
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.delenv("GENERIC_API_KEY", raising=False)
     transport, _ = _mock_transport({"/v1/models": (401, {"error": "Unauthorized"})})
+    with pytest.raises(ModelUrlDiscoveryError) as exc:
+        await discover_model_url_catalog(url, model_auth=auth, transport=transport)
+    message = str(exc.value)
+    for hint in ["401", "--model-auth", "--model-api-key-env", *expected_hints]:
+        assert hint in message
+    assert "hf_super_secret_should_not_appear" not in message
 
-    with pytest.raises(ModelUrlDiscoveryError) as hf_exc:
-        await discover_model_url_catalog(
-            "https://demo.endpoints.huggingface.cloud/v1",
-            model_auth="hf_super_secret_should_not_appear",
-            transport=transport,
-        )
-    hf_msg = str(hf_exc.value)
-    assert "401" in hf_msg
-    assert "HF_TOKEN" in hf_msg
-    assert "hf.api_key" in hf_msg
-    assert "fastagent.secrets.yaml" in hf_msg
-    assert "--model-auth" in hf_msg
-    assert "--model-api-key-env" in hf_msg
-    assert "hf_super_secret_should_not_appear" not in hf_msg
 
-    with pytest.raises(ModelUrlDiscoveryError) as generic_exc:
-        await discover_model_url_catalog(
-            "https://llm.example.test/v1",
-            transport=transport,
+@pytest.mark.parametrize(
+    ("url", "auth", "key_env", "local", "base_url", "error"),
+    [
+        (None, "tok", None, False, None, "Requires --model-url"),
+        (None, None, "MY_KEY", False, None, "Requires --model-url"),
+        ("http://localhost:8000", None, None, True, None, "Cannot be combined with --local"),
+        (
+            "http://localhost:8000",
+            None,
+            None,
+            False,
+            "http://localhost:8000/v1",
+            "Cannot be combined with --base-url",
+        ),
+        (
+            "https://llm.example.com/v1",
+            "Bearer secret",
+            "MY_ENDPOINT_KEY",
+            False,
+            None,
+            "--model-api-key-env",
+        ),
+    ],
+    ids=[
+        "auth-needs-url",
+        "key-env-needs-url",
+        "local-conflict",
+        "base-url-conflict",
+        "auth-and-key-env",
+    ],
+)
+def test_invalid_model_url_options(
+    url: str | None,
+    auth: str | None,
+    key_env: str | None,
+    local: bool,
+    base_url: str | None,
+    error: str,
+) -> None:
+    with pytest.raises(typer.BadParameter, match=error):
+        _resolve_model_url_options(
+            url,
+            model_auth=auth,
+            model_api_key_env=key_env,
+            local=local,
+            base_url=base_url,
+            model=None,
+            force_model_picker=False,
+            resume=None,
         )
-    generic_msg = str(generic_exc.value)
-    assert "401" in generic_msg
-    assert "GENERIC_API_KEY" in generic_msg
-    assert "--model-auth" in generic_msg
-    assert "--model-api-key-env" in generic_msg
 
 
 def test_go_cli_model_url_option_validation_and_routing() -> None:
     assert "--model-url" in GO_SPECIFIC_OPTIONS
     assert "--model-auth" in GO_SPECIFIC_OPTIONS
     assert "--model-api-key-env" in GO_SPECIFIC_OPTIONS
-
-    with pytest.raises(typer.BadParameter, match="Requires --model-url"):
-        _resolve_model_url_options(
-            None,
-            model_auth="tok",
-            model_api_key_env=None,
-            local=False,
-            base_url=None,
-            model=None,
-            force_model_picker=False,
-            resume=None,
-        )
-
-    with pytest.raises(typer.BadParameter, match="Requires --model-url"):
-        _resolve_model_url_options(
-            None,
-            model_auth=None,
-            model_api_key_env="MY_KEY",
-            local=False,
-            base_url=None,
-            model=None,
-            force_model_picker=False,
-            resume=None,
-        )
-
-    with pytest.raises(typer.BadParameter, match="Cannot be combined with --local"):
-        _resolve_model_url_options(
-            "http://localhost:8000",
-            model_auth=None,
-            model_api_key_env=None,
-            local=True,
-            base_url=None,
-            model=None,
-            force_model_picker=False,
-            resume=None,
-        )
-
-    with pytest.raises(typer.BadParameter, match="Cannot be combined with --base-url"):
-        _resolve_model_url_options(
-            "http://localhost:8000",
-            model_auth=None,
-            model_api_key_env=None,
-            local=False,
-            base_url="http://localhost:8000/v1",
-            model=None,
-            force_model_picker=False,
-            resume=None,
-        )
 
     assert (
         _resolve_model_url_options(
@@ -542,15 +602,7 @@ async def test_no_auth_model_url_overlay_constructs_openai_client_without_api_ke
     for env_name in ("OPENAI_API_KEY", "GENERIC_API_KEY", "HF_TOKEN"):
         monkeypatch.delenv(env_name, raising=False)
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/models":
-            return httpx.Response(
-                200,
-                json={"data": [{"id": "local-qwen", "owned_by": "vllm", "max_model_len": 16384}]},
-            )
-        return httpx.Response(404)
-
-    transport = httpx.MockTransport(handler)
+    transport = _vllm_transport("local-qwen", max_model_len=16384)
     catalog = await discover_model_url_catalog(
         "http://localhost:8000",
         transport=transport,
@@ -585,31 +637,9 @@ async def test_no_auth_model_url_overlay_constructs_openai_client_without_api_ke
 
 
 @pytest.mark.asyncio
-async def test_model_url_overlay_suppresses_inherited_provider_and_sdk_ambient_headers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("GENERIC_API_KEY", raising=False)
-    monkeypatch.setenv("HF_TOKEN", "hf_test_token")
-    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "X-OpenAI-Gateway: sdk-leak, X-API-Key: sdk-key")
-    monkeypatch.setenv("OPENAI_ORG_ID", "org-leak")
-    monkeypatch.setenv("OPENAI_PROJECT_ID", "proj-leak")
-
-    settings = Settings(
-        generic=GenericSettings(default_headers={"X-API-Key": "generic-gateway-secret"}),
-        hf=HuggingFaceSettings(default_headers={"X-Gateway-Key": "hf-gateway-secret"}),
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/models":
-            return httpx.Response(
-                200,
-                json={"data": [{"id": "served-model", "owned_by": "vllm", "max_model_len": 32768}]},
-            )
-        return httpx.Response(404)
-
-    transport = httpx.MockTransport(handler)
-    cases: tuple[tuple[str, str | None, str, str | None], ...] = (
+@pytest.mark.parametrize(
+    ("url", "model_auth", "overlay_name", "expected_auth"),
+    [
         ("http://localhost:8000", None, "ephemeral-generic-no-auth", None),
         (
             "https://llm.example.com/v1",
@@ -623,62 +653,70 @@ async def test_model_url_overlay_suppresses_inherited_provider_and_sdk_ambient_h
             "ephemeral-hf-origin",
             "Bearer hf_test_token",
         ),
+    ],
+    ids=["generic-unauthenticated", "generic-explicit-auth", "hf-auth"],
+)
+async def test_model_url_overlay_suppresses_inherited_provider_and_sdk_ambient_headers(
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+    model_auth: str | None,
+    overlay_name: str,
+    expected_auth: str | None,
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GENERIC_API_KEY", raising=False)
+    monkeypatch.setenv("HF_TOKEN", "hf_test_token")
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "X-OpenAI-Gateway: sdk-leak, X-API-Key: sdk-key")
+    monkeypatch.setenv("OPENAI_ORG_ID", "org-leak")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "proj-leak")
+
+    settings = Settings(
+        generic=GenericSettings(default_headers={"X-API-Key": "generic-gateway-secret"}),
+        hf=HuggingFaceSettings(default_headers={"X-Gateway-Key": "hf-gateway-secret"}),
     )
-    for url, model_auth, overlay_name, expected_auth in cases:
-        catalog = await discover_model_url_catalog(
-            url,
-            model_auth=model_auth,
-            config=settings,
-            transport=transport,
+
+    transport = _vllm_transport("served-model", max_model_len=32768)
+    catalog = await discover_model_url_catalog(
+        url,
+        model_auth=model_auth,
+        config=settings,
+        transport=transport,
+    )
+    discovered = await interrogate_model_url_model(
+        catalog=catalog,
+        model_id="served-model",
+        transport=transport,
+    )
+    overlay = build_ephemeral_model_url_overlay(
+        discovered=discovered,
+        catalog=catalog,
+        overlay_name=overlay_name,
+    )
+    register_ephemeral_model_overlay(overlay)
+
+    context = Context(config=settings)
+    agent = LlmAgent(AgentConfig(f"agent-{overlay_name}"), context=context)
+    llm = ModelFactory.create_factory(overlay.name)(agent, context=context)
+    assert isinstance(llm, (GenericLLM, HuggingFaceLLM))
+    assert llm._default_headers() == {}
+    client = llm._openai_client()
+    built = client._build_request(
+        FinalRequestOptions(
+            method="post",
+            url="/chat/completions",
+            json_data={"model": "served-model", "messages": []},
         )
-        discovered = await interrogate_model_url_model(
-            catalog=catalog,
-            model_id="served-model",
-            transport=transport,
-        )
-        overlay = build_ephemeral_model_url_overlay(
-            discovered=discovered,
-            catalog=catalog,
-            overlay_name=overlay_name,
-        )
-        register_ephemeral_model_overlay(overlay)
-
-        context = Context(config=settings)
-        agent = LlmAgent(AgentConfig(f"agent-{overlay_name}"), context=context)
-        llm = ModelFactory.create_factory(overlay.name)(agent, context=context)
-        assert isinstance(llm, (GenericLLM, HuggingFaceLLM))
-        assert llm._default_headers() == {}
-        client = llm._openai_client()
-        built = client._build_request(
-            FinalRequestOptions(
-                method="post",
-                url="/chat/completions",
-                json_data={"model": "served-model", "messages": []},
-            )
-        )
-        lower_headers = {k.lower(): v for k, v in built.headers.items()}
-        assert "x-api-key" not in lower_headers
-        assert "x-gateway-key" not in lower_headers
-        assert "x-openai-gateway" not in lower_headers
-        assert "openai-organization" not in lower_headers
-        assert "openai-project" not in lower_headers
-        if expected_auth is None:
-            assert "authorization" not in lower_headers
-        else:
-            assert lower_headers.get("authorization") == expected_auth
-
-
-def test_schemeless_hf_endpoint_defaults_to_https_and_handles_trailing_dot() -> None:
-    assert is_huggingface_endpoint_url("demo.endpoints.huggingface.cloud")
-    assert is_huggingface_endpoint_url("demo.endpoints.huggingface.cloud.")
-    assert is_huggingface_endpoint_url("https://demo.endpoints.huggingface.cloud./v1")
-    assert not is_huggingface_endpoint_url("https://demo.endpoints.huggingface.cloud.evil.com/v1")
-
-    endpoints = normalize_model_url("demo.endpoints.huggingface.cloud")
-    assert endpoints.request_base_url == "https://demo.endpoints.huggingface.cloud/v1"
-
-    trailing = normalize_model_url("demo.endpoints.huggingface.cloud.")
-    assert trailing.request_base_url == "https://demo.endpoints.huggingface.cloud./v1"
+    )
+    lower_headers = {k.lower(): v for k, v in built.headers.items()}
+    assert "x-api-key" not in lower_headers
+    assert "x-gateway-key" not in lower_headers
+    assert "x-openai-gateway" not in lower_headers
+    assert "openai-organization" not in lower_headers
+    assert "openai-project" not in lower_headers
+    if expected_auth is None:
+        assert "authorization" not in lower_headers
+    else:
+        assert lower_headers.get("authorization") == expected_auth
 
 
 def test_explicit_http_hf_endpoint_refuses_cleartext_credentials(
@@ -689,22 +727,25 @@ def test_explicit_http_hf_endpoint_refuses_cleartext_credentials(
         resolve_model_url_auth("http://demo.endpoints.huggingface.cloud/v1")
 
 
-def test_remote_cleartext_http_does_not_attach_ambient_generic_api_key(
+@pytest.mark.parametrize(
+    ("url", "source", "token"),
+    [
+        ("http://gpu-box.internal:8000", "none", None),
+        ("http://localhost:8000", "generic_api_key_env", "generic_ambient_secret"),
+        ("https://gpu-box.internal:8000", "generic_api_key_env", "generic_ambient_secret"),
+    ],
+    ids=["remote-cleartext", "loopback", "remote-tls"],
+)
+def test_ambient_generic_api_key_requires_secure_transport_or_loopback(
     monkeypatch: pytest.MonkeyPatch,
+    url: str,
+    source: str,
+    token: str | None,
 ) -> None:
     monkeypatch.setenv("GENERIC_API_KEY", "generic_ambient_secret")
-
-    remote_http = resolve_model_url_auth("http://gpu-box.internal:8000")
-    assert remote_http.source == "none"
-    assert remote_http.token is None
-
-    local_http = resolve_model_url_auth("http://localhost:8000")
-    assert local_http.source == "generic_api_key_env"
-    assert local_http.token == "generic_ambient_secret"
-
-    remote_https = resolve_model_url_auth("https://gpu-box.internal:8000")
-    assert remote_https.source == "generic_api_key_env"
-    assert remote_https.token == "generic_ambient_secret"
+    auth = resolve_model_url_auth(url)
+    assert auth.source == source
+    assert auth.token == token
 
 
 def test_model_url_rejects_userinfo_without_leaking_credentials() -> None:
@@ -762,107 +803,46 @@ async def test_transport_error_does_not_leak_raw_exception_secret() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ephemeral_model_url_preserves_exact_wire_id_and_hf_profile_route() -> None:
-    # Case A: lowercase wire ID must NOT be rewritten to Inkling-2-Mini casing
-    def lowercase_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/models":
-            return httpx.Response(
-                200,
-                json={
-                    "data": [
-                        {
-                            "id": "thinkingmachines/inkling-2-mini",
-                            "owned_by": "vllm",
-                            "max_model_len": 131072,
-                        }
-                    ]
-                },
-            )
-        return httpx.Response(404)
-
-    transport_a = httpx.MockTransport(lowercase_handler)
-    catalog_a = await discover_model_url_catalog(
-        "https://demo.endpoints.huggingface.cloud",
-        model_auth="hf_test_token",
-        transport=transport_a,
+@pytest.mark.parametrize(
+    ("wire_id", "root"),
+    [
+        ("thinkingmachines/inkling-2-mini", None),
+        ("acme/custom-inkling-alias", "thinkingmachines/Inkling-2-Mini"),
+        ("acme/custom-inkling:fp8", "thinkingmachines/Inkling-2-Mini"),
+    ],
+    ids=["lowercase-wire-id", "renamed-via-root", "opaque-id-with-colon"],
+)
+async def test_ephemeral_hf_endpoint_retains_wire_id_and_inkling_profile(
+    wire_id: str,
+    root: str | None,
+) -> None:
+    transport = _vllm_transport(wire_id, max_model_len=131072, root=root)
+    catalog = await discover_model_url_catalog(
+        "https://demo.endpoints.huggingface.cloud", model_auth="hf_test_token", transport=transport
     )
-    discovered_a = await interrogate_model_url_model(
-        catalog=catalog_a,
-        model_id="thinkingmachines/inkling-2-mini",
-        transport=transport_a,
+    discovered = await interrogate_model_url_model(
+        catalog=catalog, model_id=wire_id, transport=transport
     )
-    overlay_a = build_ephemeral_model_url_overlay(
-        discovered=discovered_a,
-        catalog=catalog_a,
-        overlay_name="hf-lowercase-inkling",
+    assert discovered.matched_database_model == "thinkingmachines/inkling-2-mini"
+    overlay = build_ephemeral_model_url_overlay(
+        discovered=discovered, catalog=catalog, overlay_name="hf-inkling"
     )
-    register_ephemeral_model_overlay(overlay_a)
-
+    register_ephemeral_model_overlay(overlay)
     context = Context(config=Settings())
-    agent_a = LlmAgent(AgentConfig("hf-lowercase"), context=context)
-    llm_a = ModelFactory.create_factory(overlay_a.name)(agent_a)
-    assert isinstance(llm_a, HuggingFaceLLM)
-    args_a = llm_a._prepare_api_request(
-        [{"role": "user", "content": "hi"}],
-        None,
-        llm_a.default_request_params,
+    agent = LlmAgent(AgentConfig("inkling"), context=context)
+    llm = ModelFactory.create_factory(overlay.name)(agent)
+    assert isinstance(llm, HuggingFaceLLM)
+    assert llm._hf_provider_suffix is None
+    profile = llm._route_profile(llm.default_request_params.model)
+    assert profile is not None
+    assert profile.preserve_raw_reasoning is True
+    assert profile.omit_default_max_tokens is True
+    args = llm._prepare_api_request(
+        [{"role": "user", "content": "hi"}], None, llm.default_request_params
     )
-    assert args_a["model"] == "thinkingmachines/inkling-2-mini"
-    assert args_a["reasoning_effort"] == "high"
-    assert "max_tokens" not in args_a
-
-    # Case B: renamed HF endpoint matched via `root` retains Inkling custom-endpoint profile
-    def renamed_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/models":
-            return httpx.Response(
-                200,
-                json={
-                    "data": [
-                        {
-                            "id": "acme/custom-inkling-alias",
-                            "root": "thinkingmachines/Inkling-2-Mini",
-                            "owned_by": "vllm",
-                            "max_model_len": 131072,
-                        }
-                    ]
-                },
-            )
-        return httpx.Response(404)
-
-    transport_b = httpx.MockTransport(renamed_handler)
-    catalog_b = await discover_model_url_catalog(
-        "https://demo.endpoints.huggingface.cloud",
-        model_auth="hf_test_token",
-        transport=transport_b,
-    )
-    discovered_b = await interrogate_model_url_model(
-        catalog=catalog_b,
-        model_id="acme/custom-inkling-alias",
-        transport=transport_b,
-    )
-    assert discovered_b.matched_database_model == "thinkingmachines/inkling-2-mini"
-    overlay_b = build_ephemeral_model_url_overlay(
-        discovered=discovered_b,
-        catalog=catalog_b,
-        overlay_name="hf-renamed-inkling",
-    )
-    register_ephemeral_model_overlay(overlay_b)
-
-    agent_b = LlmAgent(AgentConfig("hf-renamed"), context=context)
-    llm_b = ModelFactory.create_factory(overlay_b.name)(agent_b)
-    assert isinstance(llm_b, HuggingFaceLLM)
-    route_profile_b = llm_b._route_profile(llm_b.default_request_params.model)
-    assert route_profile_b is not None
-    assert route_profile_b.preserve_raw_reasoning is True
-    assert route_profile_b.omit_default_max_tokens is True
-    args_b = llm_b._prepare_api_request(
-        [{"role": "user", "content": "hi"}],
-        None,
-        llm_b.default_request_params,
-    )
-    assert args_b["model"] == "acme/custom-inkling-alias"
-    assert args_b["reasoning_effort"] == "high"
-    assert "max_tokens" not in args_b
+    assert args["model"] == wire_id
+    assert args["reasoning_effort"] == "high"
+    assert "max_tokens" not in args
 
 
 @pytest.mark.asyncio
@@ -1058,6 +1038,7 @@ async def test_live_n_predict_is_clamped_to_context_window() -> None:
         "http://localhost:99999",
         "https://user:topsecret@example.com/v1",
     ],
+    ids=["invalid-ipv6", "port-out-of-range", "userinfo"],
 )
 def test_resolve_model_url_model_handles_malformed_url_and_userinfo_cleanly(
     bad_url: str,
@@ -1093,39 +1074,9 @@ def test_discover_model_url_catalog_does_not_expose_unvalidated_auth_override() 
     assert "auth" not in params
 
 
-def test_cli_rejects_combining_model_auth_and_model_api_key_env() -> None:
-    with pytest.raises(typer.BadParameter, match="--model-api-key-env"):
-        _resolve_model_url_options(
-            model_url="https://llm.example.com/v1",
-            model_auth="Bearer secret",
-            model_api_key_env="MY_ENDPOINT_KEY",
-            local=False,
-            base_url=None,
-            model=None,
-            force_model_picker=False,
-            resume=None,
-        )
-
-
 @pytest.mark.asyncio
 async def test_model_url_discovery_matches_google_gemma_4_without_validation_error() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/models":
-            return httpx.Response(
-                200,
-                json={
-                    "data": [
-                        {
-                            "id": "google/gemma-4-31b-it",
-                            "owned_by": "vllm",
-                            "max_model_len": 131072,
-                        }
-                    ]
-                },
-            )
-        return httpx.Response(404)
-
-    transport = httpx.MockTransport(handler)
+    transport = _vllm_transport("google/gemma-4-31b-it", max_model_len=131072)
     catalog = await discover_model_url_catalog("http://localhost:8000", transport=transport)
     discovered = await interrogate_model_url_model(
         catalog=catalog,
@@ -1147,17 +1098,10 @@ async def test_model_url_discovery_matches_google_gemma_4_without_validation_err
         "myalias.high",
         "model?v=2",
     ],
+    ids=["provider-slash", "provider-dot", "reasoning-suffix", "query"],
 )
 async def test_opaque_discovered_wire_model_ids_survive_spec_resolution(opaque_id: str) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/models":
-            return httpx.Response(
-                200,
-                json={"data": [{"id": opaque_id, "owned_by": "vllm", "max_model_len": 16384}]},
-            )
-        return httpx.Response(404)
-
-    transport = httpx.MockTransport(handler)
+    transport = _vllm_transport(opaque_id, max_model_len=16384)
     catalog = await discover_model_url_catalog("http://localhost:8000", transport=transport)
     discovered = await interrogate_model_url_model(
         catalog=catalog,
@@ -1185,63 +1129,6 @@ async def test_opaque_discovered_wire_model_ids_survive_spec_resolution(opaque_i
         llm.default_request_params,
     )
     assert args["model"] == opaque_id
-
-
-@pytest.mark.asyncio
-async def test_dedicated_hf_opaque_id_with_colon_retains_wire_id_and_custom_profile() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/models":
-            return httpx.Response(
-                200,
-                json={
-                    "data": [
-                        {
-                            "id": "acme/custom-inkling:fp8",
-                            "root": "thinkingmachines/Inkling-2-Mini",
-                            "owned_by": "vllm",
-                            "max_model_len": 131072,
-                        }
-                    ]
-                },
-            )
-        return httpx.Response(404)
-
-    transport = httpx.MockTransport(handler)
-    catalog = await discover_model_url_catalog(
-        "https://demo.endpoints.huggingface.cloud",
-        model_auth="hf_test_tok",
-        transport=transport,
-    )
-    discovered = await interrogate_model_url_model(
-        catalog=catalog,
-        model_id="acme/custom-inkling:fp8",
-        transport=transport,
-    )
-    assert discovered.matched_database_model == "thinkingmachines/inkling-2-mini"
-    overlay = build_ephemeral_model_url_overlay(
-        discovered=discovered,
-        catalog=catalog,
-        overlay_name="hf-colon-inkling",
-    )
-    register_ephemeral_model_overlay(overlay)
-
-    context = Context(config=Settings())
-    agent = LlmAgent(AgentConfig("hf-colon"), context=context)
-    llm = ModelFactory.create_factory(overlay.name)(agent)
-    assert isinstance(llm, HuggingFaceLLM)
-    assert llm._hf_provider_suffix is None
-    profile = llm._route_profile(llm.default_request_params.model)
-    assert profile is not None
-    assert profile.preserve_raw_reasoning is True
-    assert profile.omit_default_max_tokens is True
-    args = llm._prepare_api_request(
-        [{"role": "user", "content": "hi"}],
-        None,
-        llm.default_request_params,
-    )
-    assert args["model"] == "acme/custom-inkling:fp8"
-    assert args["reasoning_effort"] == "high"
-    assert "max_tokens" not in args
 
 
 def test_saved_overlay_preserves_same_origin_headers_and_isolates_different_origin(

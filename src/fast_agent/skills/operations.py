@@ -14,7 +14,7 @@ import shutil
 import subprocess  # noqa: TC003 - runtime type hints
 import tempfile
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from fast_agent.marketplace import fetch as marketplace_fetch
 from fast_agent.marketplace import git_sources as marketplace_git_sources
@@ -25,11 +25,7 @@ from fast_agent.marketplace.selection import (
     select_one_by_name_or_index,
     select_updates_by_name_or_index,
 )
-from fast_agent.marketplace.update_status import (
-    SKIPPED_DIRTY_DETAIL,
-    format_applied_update_detail,
-    is_update_applicable,
-)
+from fast_agent.marketplace.update_engine import apply_source_updates
 from fast_agent.skills.marketplace_parsing import (
     parse_marketplace_payload,
 )
@@ -218,116 +214,35 @@ def apply_skill_updates(
     *,
     force: bool,
 ) -> list[SkillUpdateInfo]:
-    head_cache: HeadCache = {}
-    path_cache: PathCache = {}
-    results: list[SkillUpdateInfo] = []
-    for update in updates:
-        refreshed = _evaluate_skill_update(
+    def install(update: SkillUpdateInfo, source: InstalledSkillSource) -> dict[str, Any]:
+        installed_source = _reinstall_skill_from_source(
+            skill_name=update.name,
+            skill_dir=update.skill_dir,
+            source=source,
+            revision=update.available_revision,
+        )
+        return {
+            "available_revision": installed_source.installed_revision,
+            "managed_source": installed_source,
+        }
+
+    return apply_source_updates(
+        updates,
+        force=force,
+        evaluate=lambda update, head_cache, path_cache: _evaluate_skill_update(
             name=update.name,
             skill_dir=update.skill_dir,
             index=update.index,
             head_cache=head_cache,
             path_cache=path_cache,
-        )
-
-        if not is_update_applicable(refreshed.status):
-            results.append(refreshed)
-            continue
-
-        source = refreshed.managed_source
-        if source is None:
-            results.append(
-                SkillUpdateInfo(
-                    index=refreshed.index,
-                    name=refreshed.name,
-                    skill_dir=refreshed.skill_dir,
-                    status="invalid_metadata",
-                    detail="missing source metadata",
-                )
-            )
-            continue
-
-        fingerprint = compute_skill_content_fingerprint(refreshed.skill_dir)
-        is_dirty = fingerprint != source.content_fingerprint
-        if is_dirty and not force:
-            results.append(
-                SkillUpdateInfo(
-                    index=refreshed.index,
-                    name=refreshed.name,
-                    skill_dir=refreshed.skill_dir,
-                    status="skipped_dirty",
-                    detail=SKIPPED_DIRTY_DETAIL,
-                    current_revision=refreshed.current_revision,
-                    available_revision=refreshed.available_revision,
-                    managed_source=source,
-                )
-            )
-            continue
-
-        try:
-            installed_source = _reinstall_skill_from_source(
-                skill_name=refreshed.name,
-                skill_dir=refreshed.skill_dir,
-                source=source,
-                revision=refreshed.available_revision,
-            )
-        except InvalidSkillManifestError as exc:
-            results.append(
-                SkillUpdateInfo(
-                    index=refreshed.index,
-                    name=refreshed.name,
-                    skill_dir=refreshed.skill_dir,
-                    status="invalid_local_skill",
-                    detail=str(exc),
-                    current_revision=refreshed.current_revision,
-                    available_revision=refreshed.available_revision,
-                    managed_source=source,
-                )
-            )
-            continue
-        except FileNotFoundError as exc:
-            results.append(
-                SkillUpdateInfo(
-                    index=refreshed.index,
-                    name=refreshed.name,
-                    skill_dir=refreshed.skill_dir,
-                    status="source_path_missing",
-                    detail=str(exc),
-                    current_revision=refreshed.current_revision,
-                    available_revision=refreshed.available_revision,
-                    managed_source=source,
-                )
-            )
-            continue
-        except Exception as exc:
-            results.append(
-                SkillUpdateInfo(
-                    index=refreshed.index,
-                    name=refreshed.name,
-                    skill_dir=refreshed.skill_dir,
-                    status="source_unreachable",
-                    detail=str(exc),
-                    current_revision=refreshed.current_revision,
-                    available_revision=refreshed.available_revision,
-                    managed_source=source,
-                )
-            )
-            continue
-
-        results.append(
-            SkillUpdateInfo(
-                index=refreshed.index,
-                name=refreshed.name,
-                skill_dir=refreshed.skill_dir,
-                status="updated",
-                detail=format_applied_update_detail(is_dirty=is_dirty, force=force),
-                current_revision=source.installed_revision,
-                available_revision=installed_source.installed_revision,
-                managed_source=installed_source,
-            )
-        )
-
-    return results
+        ),
+        fingerprint=lambda update, _source: compute_skill_content_fingerprint(update.skill_dir),
+        install=install,
+        error_statuses=(
+            (InvalidSkillManifestError, "invalid_local_skill"),
+            (FileNotFoundError, "source_path_missing"),
+        ),
+    )
 
 
 def _check_skill_updates(*, destination_root: Path) -> list[SkillUpdateInfo]:
