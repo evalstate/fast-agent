@@ -138,8 +138,11 @@ def use_mcp_task_progress_callback(
         _mcp_task_progress_callback.reset(token)
 
 
-def _format_task_progress_message(entry: TaskEntry) -> str:
+def _format_task_progress_message(entry: TaskEntry, *, awaiting_input: bool = False) -> str:
     """Format a redacted single-line progress message for a foreground MCP task."""
+    status_label = (
+        "awaiting browser input" if awaiting_input and not entry.is_terminal else entry.status
+    )
     if entry.status_message:
         safe = redact_task_id(
             entry.status_message,
@@ -147,8 +150,8 @@ def _format_task_progress_message(entry: TaskEntry) -> str:
             handle=entry.handle,
         ).strip()
         if safe:
-            return f"{entry.handle} · {entry.status}: {safe}"
-    return f"{entry.handle} · {entry.status}"
+            return f"{entry.handle} · {status_label}: {safe}"
+    return f"{entry.handle} · {status_label}"
 
 
 class McpTaskDetached(Exception):
@@ -1279,11 +1282,13 @@ class McpTaskManager(WakeSource):
         last_reported: str | None = None
         update_count = 0
 
+        url_elicitation_blocked = False
+
         async def emit_progress() -> None:
             nonlocal last_reported, update_count
             if progress_cb is None:
                 return
-            msg = _format_task_progress_message(entry)
+            msg = _format_task_progress_message(entry, awaiting_input=url_elicitation_blocked)
             if msg == last_reported:
                 return
             last_reported = msg
@@ -1295,7 +1300,6 @@ class McpTaskManager(WakeSource):
             return interrupt is not None and interrupt.is_set() and entry.status == "working"
 
         await emit_progress()
-        url_elicitation_blocked = False
 
         with ExitStack() as blocked_stack:
             while True:
