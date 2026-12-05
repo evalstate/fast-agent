@@ -189,6 +189,38 @@ class ChatTemplateReasoningToggle:
 
 
 @dataclass(frozen=True, slots=True)
+class ChatTemplateReasoningEffort:
+    default_effort: str
+    allowed_efforts: frozenset[str]
+    disabled_effort: str = "off"
+    chat_template_kwargs: Mapping[str, object] | None = None
+
+    def apply(
+        self,
+        arguments: dict[str, Any],
+        *,
+        setting: ReasoningEffortSetting | None,
+        spec: ReasoningEffortSpec | None,
+    ) -> None:
+        effective = _effective_setting(setting, spec)
+        effort = self.default_effort
+        if effective is not None:
+            if effective.kind == "toggle":
+                if effective.value is False:
+                    effort = self.disabled_effort
+            elif effective.kind == "effort" and isinstance(effective.value, str):
+                if effective.value in self.allowed_efforts:
+                    effort = effective.value
+        extra_body = _extra_body(arguments)
+        if self.chat_template_kwargs:
+            for key, value in self.chat_template_kwargs.items():
+                _set_chat_template_kwarg(extra_body, key, value)
+        _set_chat_template_kwarg(extra_body, "reasoning_effort", effort)
+        arguments.pop("reasoning_effort", None)
+        _commit_extra_body(arguments, extra_body)
+
+
+@dataclass(frozen=True, slots=True)
 class GenericDisableReasoningToggle:
     def apply(
         self,
@@ -235,6 +267,8 @@ _GEMMA_4 = "google/gemma-4-31b-it"
 _MUSE_GLIMMER = "meta-models/muse-glimmer-30b"
 _QWEN_38 = "qwen/qwen3.8-27b"
 _QWEN_38_2_4T = "qwen/qwen3.8-2.4t-a95b"
+_QWEN_4_35B = "qwen/qwen4-35b-a3b"
+_QWEN_4_35B_FP8 = "qwen/qwen4-35b-a3b-fp8"
 _INKLING_2_MINI = "thinkingmachines/inkling-2-mini"
 _INKLING_2_SMALL = "thinkingmachines/inkling-2-small"
 _BEAM_1 = "reflection/beam-1.0-501b-a23b"
@@ -323,6 +357,11 @@ _QWEN_38_REASONING = TopLevelReasoningEffort(
     allowed_efforts=frozenset({"low", "medium", "xhigh"}),
     toggle_disable=False,
     chat_template_toggle_field="enable_thinking",
+)
+_QWEN_4_REASONING = ChatTemplateReasoningEffort(
+    default_effort="high",
+    allowed_efforts=frozenset({"low", "high", "xhigh"}),
+    chat_template_kwargs={"preserve_thinking": True},
 )
 _HY4_REASONING = TopLevelReasoningEffort(
     default_effort="high",
@@ -555,6 +594,17 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
                 profile=HuggingFaceRouteProfile(reasoning=_QWEN_38_REASONING),
             )
             for model in (_QWEN_38, _QWEN_38_2_4T)
+        ),
+        *(
+            RouterProfileRule(
+                model=model,
+                profile=HuggingFaceRouteProfile(
+                    reasoning=_QWEN_4_REASONING,
+                    preserve_raw_reasoning=True,
+                    omit_default_max_tokens=True,
+                ),
+            )
+            for model in (_QWEN_4_35B, _QWEN_4_35B_FP8)
         ),
         RouterProfileRule(
             model=_GEMMA_4,

@@ -107,6 +107,8 @@
 | `kimi` | `hf` | Text, Vision | `json` (schema) | effort: `low`, `high`, `max`<br>Example: `kimi?reasoning=max` | — | — |
 | `minimax2.5` | `hf` | Text | `json` (schema) | — | — | — |
 | `moonshotai/kimi-k2.7-code` | `hf` | Text, Vision | `json` (schema) | — | — | — |
+| `qwen/qwen4-35b-a3b-fp8` | `hf` | Text, Vision, Video | `json` (object) | effort: `low`, `high`, `xhigh`, `off`<br>Example: `qwen/qwen4-35b-a3b-fp8?reasoning=high` | — | — |
+| `qwen/qwen4-35b-a3b` | `hf` | Text, Vision, Video | `json` (object) | effort: `low`, `high`, `xhigh`, `off`<br>Example: `qwen/qwen4-35b-a3b?reasoning=high` | — | — |
 | `qwen35` | `hf` | Text, Vision | `json` (object) | toggle: `on`, `off`<br>Example: `qwen35?reasoning=off` | — | — |
 | `qwen36` | `hf` | Text | — | toggle: `on`, `off`<br>Example: `qwen36?reasoning=off` | — | — |
 | `qwen38-27b` | `hf` | Text, Vision, Video | `json` (object) | effort: `low`, `medium`, `xhigh`, `off`<br>Example: `qwen38-27b?reasoning=medium` | — | — |

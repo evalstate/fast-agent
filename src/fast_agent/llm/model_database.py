@@ -406,6 +406,13 @@ class ModelDatabase:
         ["low", "medium", "xhigh"], default="medium", allow_toggle_disable=True
     )
 
+    QWEN4_REASONING_EFFORT_SPEC = ReasoningEffortSpec(
+        kind="effort",
+        allowed_efforts=["low", "high", "xhigh"],
+        allow_toggle_disable=True,
+        default=ReasoningEffortSetting(kind="effort", value="high"),
+    )
+
     OPENAI_TEXT_VERBOSITY_SPEC = TextVerbositySpec()
 
     GLM_REASONING_TOGGLE_SPEC = ReasoningEffortSpec(
@@ -1395,6 +1402,18 @@ class ModelDatabase:
         default_temperature=1.0,
     )
 
+    HF_PROVIDER_QWEN4_35B = ModelParameters(
+        context_window=1_048_576,
+        max_output_tokens=131_072,
+        tokenizes=QWEN38_MULTIMODAL,
+        json_mode="object",
+        structured_tool_policy="defer",
+        reasoning="reasoning_content",
+        reasoning_effort_spec=QWEN4_REASONING_EFFORT_SPEC,
+        default_provider=Provider.HUGGINGFACE,
+        default_temperature=1.0,
+    )
+
     # Groq-hosted Qwen3.6-27B. Groq's OpenAI-compatible API returns reasoning in
     # a separate `reasoning` delta field when `reasoning_format=parsed`, which
     # fast-agent extracts and streams via the "stream" reasoning mode. Capability
@@ -1654,6 +1673,8 @@ class ModelDatabase:
         "qwen/qwen3.6-27b": GROQ_QWEN36_27B,
         "qwen/qwen3.8-27b": HF_PROVIDER_QWEN38,
         "qwen/qwen3.8-2.4t-a95b": HF_PROVIDER_QWEN38_2_4T,
+        "qwen/qwen4-35b-a3b": HF_PROVIDER_QWEN4_35B,
+        "qwen/qwen4-35b-a3b-fp8": HF_PROVIDER_QWEN4_35B,
         "google/gemma-4-31b-it": HF_PROVIDER_GEMMA4_31B,
         "google/gemma-4-26b-a4b-it": HF_PROVIDER_GEMMA4_31B,
         "deepseek-ai/deepseek-v3.1": HF_PROVIDER_DEEPSEEK31,
@@ -1749,6 +1770,8 @@ class ModelDatabase:
         ),
         (Provider.HUGGINGFACE, "qwen/qwen3.8-27b"): "Qwen/Qwen3.8-27B",
         (Provider.HUGGINGFACE, "qwen/qwen3.8-2.4t-a95b"): "Qwen/Qwen3.8-2.4T-A95B",
+        (Provider.HUGGINGFACE, "qwen/qwen4-35b-a3b"): "Qwen/Qwen4-35B-A3B",
+        (Provider.HUGGINGFACE, "qwen/qwen4-35b-a3b-fp8"): "Qwen/Qwen4-35B-A3B-FP8",
         (Provider.HUGGINGFACE, "thinkingmachines/inkling-2-mini"): (
             "thinkingmachines/Inkling-2-Mini"
         ),
