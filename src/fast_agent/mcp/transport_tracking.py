@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
+from functools import partial
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -554,7 +555,7 @@ class TransportChannelMetrics:
     def _channel_snapshot(
         self,
         channel: _ChannelState,
-        activity_buckets: list[str] | None,
+        build_activity_buckets: Callable[[], list[str] | None],
         *,
         connection: bool = False,
         status_code: bool = False,
@@ -564,6 +565,8 @@ class TransportChannelMetrics:
     ) -> ChannelSnapshot | None:
         if not channel.has_activity:
             return None
+        # Buckets are built lazily so inactive channels skip history work under the lock.
+        activity_buckets = build_activity_buckets()
         fields: dict[str, Any] = {
             "message_count": channel.count,
             "last_message_summary": channel.last_summary,
@@ -607,7 +610,7 @@ class TransportChannelMetrics:
                 discovery=self._build_discovery_snapshot(),
                 post=self._channel_snapshot(
                     self._post,
-                    self._merge_activity_buckets(POST_CHANNEL_NAMES, now),
+                    partial(self._merge_activity_buckets, POST_CHANNEL_NAMES, now),
                     mode=self._post_mode(),
                     mode_counts=post_mode_counts or None,
                 ),
@@ -615,23 +618,25 @@ class TransportChannelMetrics:
                 post_sse=self._post_mode_snapshot("sse", now),
                 listen=self._channel_snapshot(
                     self._listen,
-                    self._build_activity_buckets("listen", now),
+                    partial(self._build_activity_buckets, "listen", now),
                     connection=True,
                     status_code=True,
                 ),
                 get=self._channel_snapshot(
                     self._get,
-                    self._build_activity_buckets("get", now),
+                    partial(self._build_activity_buckets, "get", now),
                     connection=True,
                     status_code=True,
                     pings=True,
                     disabled_on_405=True,
                 ),
                 resumption=self._channel_snapshot(
-                    self._resumption, self._build_activity_buckets("resumption", now)
+                    self._resumption, partial(self._build_activity_buckets, "resumption", now)
                 ),
                 stdio=self._channel_snapshot(
-                    self._stdio, self._build_activity_buckets("stdio", now), connection=True
+                    self._stdio,
+                    partial(self._build_activity_buckets, "stdio", now),
+                    connection=True,
                 ),
                 activity_bucket_seconds=self._history_bucket_seconds,
                 activity_bucket_count=self._history_bucket_count,
@@ -640,7 +645,7 @@ class TransportChannelMetrics:
     def _post_mode_snapshot(self, mode: PostMode, now: datetime) -> ChannelSnapshot | None:
         return self._channel_snapshot(
             self._post_mode_stats[mode],
-            self._build_activity_buckets(POST_CHANNEL_NAME_BY_MODE[mode], now),
+            partial(self._build_activity_buckets, POST_CHANNEL_NAME_BY_MODE[mode], now),
             mode=mode,
         )
 

@@ -161,12 +161,25 @@ class ACPToolProgressManager:
         self._stream_chunk_counts.pop(tool_use_id, None)
         self._stream_base_titles.pop(tool_use_id, None)
 
-    def _forget_call(self, external_id: str, tool_use_id: str | None = None) -> None:
-        """Drop tracker, id mappings and streaming state for a finished tool call."""
+    def _forget_call(
+        self,
+        external_id: str,
+        tool_use_id: str | None = None,
+        *,
+        tool_call_id: str | None = None,
+    ) -> None:
+        """Drop tracker, id mappings and streaming state for a finished tool call.
+
+        Callers that know the ACP ``tool_call_id`` should pass it to avoid a
+        reverse scan of ``_tool_call_id_to_external_id``.
+        """
         self._tracker.forget(external_id)
-        for tool_call_id, ext_id in list(self._tool_call_id_to_external_id.items()):
-            if ext_id == external_id:
-                self._forget_tool_call_state(tool_call_id)
+        if tool_call_id is not None:
+            self._forget_tool_call_state(tool_call_id)
+        else:
+            for known_id, ext_id in list(self._tool_call_id_to_external_id.items()):
+                if ext_id == external_id:
+                    self._forget_tool_call_state(known_id)
         tool_use_id = self._external_id_to_tool_use_id.pop(external_id, None) or tool_use_id
         if tool_use_id:
             self._tool_use_id_to_external_id.pop(tool_use_id, None)
@@ -600,7 +613,7 @@ class ACPToolProgressManager:
             )
         finally:
             async with self._lock:
-                self._forget_call(external_id)
+                self._forget_call(external_id, tool_call_id=tool_call_id)
 
     async def cleanup_session_tools(self, session_id: str) -> None:
         """Forget all tracked tool calls and cancel pending stream tasks for a session."""
@@ -610,8 +623,14 @@ class ACPToolProgressManager:
                 if not task.done():
                     task.cancel()
             self._stream_tasks.clear()
-            # The SDK tracker doesn't maintain session associations; forget everything.
-            for external_id in list(getattr(self._tracker, "_calls", {})):
+            # The SDK tracker doesn't maintain session associations; forget every
+            # external id we started (each tracker.start() records its tool_call_id).
+            tracked_external_ids = {
+                *self._tool_call_id_to_external_id.values(),
+                *self._tool_use_id_to_external_id.values(),
+                *self._stream_tool_use_ids.values(),
+            }
+            for external_id in tracked_external_ids:
                 self._tracker.forget(external_id)
             for mapping in (
                 self._tool_call_id_to_external_id,

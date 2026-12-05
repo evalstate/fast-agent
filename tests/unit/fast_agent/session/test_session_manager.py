@@ -1116,3 +1116,33 @@ async def test_fork_current_session_clones_typed_snapshot_state(tmp_path) -> Non
     assert bar_history is not None
     assert (forked.directory / foo_history).exists()
     assert (forked.directory / bar_history).exists()
+
+
+def test_session_info_dict_round_trip() -> None:
+    from fast_agent.session.session_manager import SessionInfo
+
+    info = SessionInfo(
+        name="2601010101-abc123",
+        created_at=datetime(2026, 1, 1, 1, 1, 1),
+        last_activity=datetime(2026, 1, 1, 2, 2, 2),
+        history_files=["history_dev.json"],
+        metadata={"title": "Round trip", "agent_name": "dev"},
+    )
+
+    assert SessionInfo.from_dict(info.to_dict()) == info
+
+
+def test_get_session_rejects_unversioned_session_json(tmp_path: pathlib.Path) -> None:
+    from fast_agent.session.session_manager import SessionInfo
+
+    manager = _registered_manager(tmp_path)
+    session = manager.create_session()
+    assert manager.get_session(session.info.name) is not None
+    legacy = SessionInfo(
+        name=session.info.name,
+        created_at=session.info.created_at,
+        last_activity=session.info.last_activity,
+    ).to_dict()
+    (session.directory / "session.json").write_text(json.dumps(legacy), encoding="utf-8")
+
+    assert manager.get_session(session.info.name) is None

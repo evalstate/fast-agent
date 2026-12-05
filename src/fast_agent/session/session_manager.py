@@ -295,9 +295,18 @@ class SessionInfo:
 
     @classmethod
     def from_dict(cls, data: dict) -> SessionInfo:
-        """Create SessionInfo from dictionary."""
-        snapshot = load_session_snapshot(data)
-        return session_info_from_snapshot(snapshot)
+        """Create SessionInfo from a dictionary produced by ``to_dict()``.
+
+        Persisted ``session.json`` payloads are snapshots; load those with
+        ``load_session_snapshot()`` and ``session_info_from_snapshot()``.
+        """
+        return cls(
+            name=data["name"],
+            created_at=datetime.fromisoformat(data["created_at"]),
+            last_activity=datetime.fromisoformat(data["last_activity"]),
+            history_files=list(data.get("history_files", [])),
+            metadata=dict(data.get("metadata", {})),
+        )
 
     def to_dict(self) -> dict:
         """Convert to dictionary."""
@@ -1539,7 +1548,7 @@ class SessionManager:
         try:
             with metadata_file.open(encoding="utf-8") as f:
                 data = json.load(f)
-                info = SessionInfo.from_dict(data)
+                info = session_info_from_snapshot(load_session_snapshot(data))
             return Session(info, session_dir, manager=self)
         except Exception as e:
             logger.error(f"Failed to get session {session_id}: {e}")
