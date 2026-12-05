@@ -692,3 +692,36 @@ def test_ptc_shell_respects_parallel_aggregation_preference() -> None:
     transcript = _display(ToolDisplaySettings(aggregate_parallel=False)).ptc_tool_display(None)
     assert transcript is not None
     assert not transcript.start_shell("call_parent:ptc-1")
+
+
+@pytest.mark.asyncio
+async def test_ptc_slow_running_announcement_suppressed_while_modal_paused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_agent.ui.progress_display import progress_display
+
+    terminal = Console(width=120)
+    monkeypatch.setattr(console, "console", terminal)
+    monkeypatch.setattr("fast_agent.ui.ptc_tool_display._SLOW_CALL_SECONDS", 0)
+    transcript = _display().ptc_tool_display(None)
+    assert transcript is not None
+
+    with terminal.capture() as pending:
+        with progress_display.paused():
+            assert progress_display.is_modal_paused is True
+            transcript.start(_ROUTE, _tool(), {"repo": "owner/a"}, "call_parent:ptc-1")
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+    assert pending.get() == ""
+
+    with terminal.capture() as completed:
+        transcript.finish(
+            "call_parent:ptc-1",
+            result=CallToolResult(content=[TextContent(type="text", text="done")]),
+            timing_ms=250,
+        )
+
+    rendered = completed.get()
+    assert "running…" not in rendered
+    assert "250ms" in rendered

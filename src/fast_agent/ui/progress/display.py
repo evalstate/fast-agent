@@ -625,6 +625,12 @@ class RichProgressDisplay:
                 return
             self._progress.refresh()
 
+    @property
+    def is_modal_paused(self) -> bool:
+        """True while the display is fully paused without a live dock (e.g., modal dialog active)."""
+        with self._lock:
+            return self._paused and not self._progress.dock_active
+
     def print_transcript(self, output: Console, renderable: RenderableType) -> None:
         """Print above live progress without racing its cursor reset and redraw."""
         if output is not self.console:
