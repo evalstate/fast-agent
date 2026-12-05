@@ -1406,24 +1406,6 @@ class InteractivePrompt:
                         task.cancel()
                 await asyncio.gather(*list(concurrent_tasks), return_exceptions=True)
                 concurrent_tasks.clear()
-            was_cancelled = exit_code == 130 or (
-                target_agent is not None
-                and isinstance(target_agent, TurnCancellationStateCapable)
-                and target_agent.last_turn_cancelled
-            )
-            if (
-                was_cancelled
-                and target_agent is not None
-                and detach_agg is not None
-                and detach_agg.has_tracked_tasks()
-            ):
-                try:
-                    from fast_agent.session import get_session_manager
-
-                    mgr = runtime_state.session_manager or get_session_manager()
-                    await mgr.save_current_session(target_agent)
-                except Exception:
-                    pass
             write_interactive_trace("prompt.send.finally_pause", agent=agent_name)
             progress_display.pause(cancel_deferred_on_noop=True)
             emit_prompt_mark(f"D;{exit_code}")

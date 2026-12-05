@@ -2233,3 +2233,79 @@ async def test_drive_foreground_emits_herdr_blocked_during_url_elicitation(
         assert events == ["enter:auth", "exit:auth"]
     finally:
         await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_resolve_task_cancelled_starts_background_watcher_on_interactive_connection() -> None:
+    from typing import cast
+
+    from fast_agent.mcp.mcp_aggregator import MCPClientCallbackRuntime
+
+    started = asyncio.Event()
+    blocker = asyncio.Event()
+
+    def _working_result(msg: str = "still waiting") -> WorkingTaskResult:
+        return WorkingTaskResult(
+            taskId="tsk_cancel_bg",
+            status="working",
+            statusMessage=msg,
+            createdAt=_now(),
+            lastUpdatedAt=_now(),
+            ttlMs=600_000,
+            pollIntervalMs=10,
+        )
+
+    class _FakeSession:
+        async def send_request(self, request: Any, adapter: Any) -> Any:
+            del request, adapter
+            started.set()
+            await blocker.wait()
+            return _working_result()
+
+    class _FakeClaimCtx:
+        def __init__(self) -> None:
+            self.session = _FakeSession()
+            self.tool_name = "open_manual_task"
+
+    req = _FakeTaskRequests()
+    req.responses.append(_working_result())
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+
+    class _FakeAggregator:
+        def __init__(self) -> None:
+            self.tasks = manager
+
+        def holds_persistent_connection(self, server_name: str) -> bool:
+            return server_name == "srv"
+
+        def server_identity(self, server_name: str) -> str | None:
+            del server_name
+            return "sha256:test"
+
+    agg = _FakeAggregator()
+    callbacks = MCPClientCallbackRuntime(
+        server_name="srv",
+        server_config=None,
+        aggregator=cast("Any", agg),
+    )
+    ext = TasksClientExtension(callbacks)
+
+    try:
+        with (
+            use_interactive_task_detach(cast("Any", agg)),
+            use_mcp_task_call_mode("wait_until_terminal"),
+        ):
+            task = asyncio.create_task(
+                ext._resolve_task(_created("tsk_cancel_bg"), cast("Any", _FakeClaimCtx()))
+            )
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        entry = manager.get_entry("task-1")
+        assert entry is not None
+        assert not entry.is_terminal
+        assert entry.watcher_task is not None
+    finally:
+        await manager.aclose()
