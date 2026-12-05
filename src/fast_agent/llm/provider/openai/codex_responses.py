@@ -418,6 +418,12 @@ class CodexResponsesLLM(ResponsesLLM):
         request_params: RequestParams,
         tools: list[Tool] | None,
     ) -> dict[str, Any]:
+        if (
+            request_params.sampling_tool_choice is not None
+            and request_params.max_tokens is not None
+        ):
+            # MCP sampling/createMessage requires maxTokens on the wire; Codex ignores it.
+            request_params = request_params.model_copy(update={"max_tokens": None})
         self._validate_codex_max_tokens(request_params)
         args = super()._build_response_args(input_items, request_params, tools)
         model = args["model"]

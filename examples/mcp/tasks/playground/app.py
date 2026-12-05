@@ -1003,7 +1003,7 @@ def tasks_test_plan() -> str:
         "2. Auto-detach & idle wake: call run_job(name='nightly-eval', mode='task', steps=12, step_ms=1500) "
         "and stop immediately once it detaches so I can inspect /tasks, /tasks status, and watch the automatic <mcp-task> wake.\n"
         "3. Human-in-the-loop input_required: test deploy_release(service='checkout-api', environment='prod') "
-        "across approval_mode='form', 'url', 'sampling', and 'multi'.\n"
+        "with approval_mode='form' and approval_mode='url'.\n"
         "4. Manual state machine, cancellation & wake=off: call open_manual_task(title='operator-gate'), "
         "let me drive progress/form/URL/complete/fail from the dashboard, test /tasks cancel, and test /tasks wake <handle> off.\n"
         "5. Restart persistence (--resume): leave a detached open_manual_task running so I can exit (Ctrl-D), "
@@ -1014,17 +1014,15 @@ def tasks_test_plan() -> str:
 
 @mcp_server.prompt(
     name="input_required_walkthrough",
-    description="Test all four MRTR input_required approval modes (form, url, sampling, multi) plus detached /tasks input",
+    description="Test SEP-2663 input_required approval flows (form, url, and detached /tasks input)",
 )
 def input_required_walkthrough() -> str:
-    """Exercise form, URL, sampling, multi, and detached input_required flows."""
+    """Exercise form, URL, and detached manual input_required flows."""
     return (
-        "Let's test all SEP-2663 input_required flows in order, pausing for my confirmation between each:\n"
+        "Let's test SEP-2663 input_required flows in order, pausing for my confirmation between each:\n"
         "1. Form elicitation: call deploy_release(service='checkout-api', environment='prod', approval_mode='form').\n"
         "2. Out-of-band URL approval: call deploy_release(service='checkout-api', environment='prod', approval_mode='url').\n"
-        "3. Sampling callback: call deploy_release(service='checkout-api', environment='staging', approval_mode='sampling').\n"
-        "4. Combined multi-step (form + sampling): call deploy_release(service='billing', environment='staging', approval_mode='multi').\n"
-        "5. Detached manual input_required: call open_manual_task(title='operator-gate') and stop once detached "
+        "3. Detached manual input_required: call open_manual_task(title='operator-gate') and stop once detached "
         "so I can click Request form / Request URL in the dashboard and answer via /tasks input <handle>.\n"
         "Start with Step 1 now."
     )

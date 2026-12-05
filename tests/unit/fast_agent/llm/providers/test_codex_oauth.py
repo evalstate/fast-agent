@@ -594,3 +594,38 @@ def test_expired_codex_cli_token_is_used_when_no_fast_agent_login(
     assert source == "auth.json"
     assert tokens is not None
     assert tokens.refresh_token == "cli-refresh"
+
+
+def test_codex_responses_drops_max_tokens_for_mcp_sampling() -> None:
+    """MCP sampling/createMessage requires maxTokens on the wire; Codex ignores it at the provider boundary."""
+    from fast_agent.core.exceptions import ModelConfigError
+    from fast_agent.llm.provider.openai.codex_responses import CodexResponsesLLM
+    from fast_agent.llm.request_params import RequestParams
+
+    llm = CodexResponsesLLM(model="gpt-5.3-codex")
+
+    # Sampling requests carry sampling_tool_choice and protocol-mandated max_tokens: drop silently.
+    sampling_params = llm.get_request_params(
+        RequestParams(max_tokens=256, sampling_tool_choice="auto")
+    )
+    args = llm._build_response_args(
+        [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+        sampling_params,
+        tools=None,
+    )
+    assert "max_output_tokens" not in args
+
+    # Direct non-sampling requests with explicit max_tokens still fail fast.
+    direct_params = llm.get_request_params(RequestParams(max_tokens=256))
+    with pytest.raises(ModelConfigError, match="does not support max_tokens"):
+        llm._build_response_args(
+            [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hi"}],
+                }
+            ],
+            direct_params,
+            tools=None,
+        )
