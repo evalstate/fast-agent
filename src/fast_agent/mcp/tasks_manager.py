@@ -1850,6 +1850,16 @@ class TasksClientExtension(ClientExtension):
                 finished = await task_manager._drive_foreground(
                     entry, budget=budget, requests=session_requests
                 )
+        except asyncio.CancelledError:
+            if (
+                not entry.is_terminal
+                and aggregator is not None
+                and _interactive_detach_aggregator.get() is aggregator
+                and raw_server_name is not None
+                and aggregator.holds_persistent_connection(raw_server_name)
+            ):
+                task_manager.start_background_watcher(entry.handle)
+            raise
         except Exception as exc:
             raise self._post_create_error(
                 entry=entry, task_manager=task_manager, can_detach=can_detach, exc=exc

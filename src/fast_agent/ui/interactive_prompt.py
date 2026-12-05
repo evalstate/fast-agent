@@ -1406,6 +1406,16 @@ class InteractivePrompt:
                         task.cancel()
                 await asyncio.gather(*list(concurrent_tasks), return_exceptions=True)
                 concurrent_tasks.clear()
+            if exit_code == 130 and runtime_state.session_manager is not None:
+                try:
+                    cancelled_agent = prompt_provider._agent(agent_name)
+                    if (
+                        isinstance(cancelled_agent, McpAgentProtocol)
+                        and cancelled_agent.aggregator.has_tracked_tasks()
+                    ):
+                        await runtime_state.session_manager.save_current_session(cancelled_agent)
+                except Exception:
+                    pass
             write_interactive_trace("prompt.send.finally_pause", agent=agent_name)
             progress_display.pause(cancel_deferred_on_noop=True)
             emit_prompt_mark(f"D;{exit_code}")
