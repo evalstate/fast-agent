@@ -1040,14 +1040,12 @@ def test_playground_prompts_include_room_dashboard_url(monkeypatch: pytest.Monke
     monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
     monkeypatch.setenv("SPACE_HOST", "mcp-tasks.fast-agent.ai")
 
-    assert "https://mcp-tasks.fast-agent.ai/" in mod.tasks_test_plan()
-    assert "https://mcp-tasks.fast-agent.ai/" in mod.input_required_walkthrough()
+    assert "https://mcp-tasks.fast-agent.ai/r/public" in mod.tasks_test_plan()
+    assert "https://mcp-tasks.fast-agent.ai/r/public" in mod.input_required_walkthrough()
 
     token = mod.current_room_id.set("demo-room-42")
     try:
-        assert "https://mcp-tasks.fast-agent.ai/?room=demo-room-42" in mod.tasks_test_plan()
-        assert (
-            "https://mcp-tasks.fast-agent.ai/?room=demo-room-42" in mod.input_required_walkthrough()
-        )
+        assert "https://mcp-tasks.fast-agent.ai/r/demo-room-42" in mod.tasks_test_plan()
+        assert "https://mcp-tasks.fast-agent.ai/r/demo-room-42" in mod.input_required_walkthrough()
     finally:
         mod.current_room_id.reset(token)

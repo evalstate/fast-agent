@@ -140,9 +140,7 @@ def _room_dashboard_url() -> str:
     """Return the clickable browser dashboard URL for the active playground room."""
     base = _trusted_base_url(current_request_origin.get()).rstrip("/")
     room_id = current_room_id.get()
-    if room_id == PUBLIC_ROOM_ID:
-        return f"{base}/"
-    return f"{base}/?room={room_id}"
+    return f"{base}/r/{room_id}"
 
 
 def _extract_client_identity(ctx: ServerRequestContext[Any, Any]) -> dict[str, str | None]:
