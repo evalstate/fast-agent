@@ -783,3 +783,57 @@ async def test_render_mcp_status_displays_sep3415_subscriptions_distinct_from_li
     assert "LISTEN (SSE)" in output and "unavailable (not advertised)" in output
     for fragment in expected_fragments:
         assert fragment in output
+
+
+@pytest.mark.asyncio
+async def test_render_mcp_status_shows_tasks_hint_and_live_summary() -> None:
+    from fast_agent.mcp.tasks_manager import TaskServerSnapshot
+    from fast_agent.ui.mcp_display import _format_capability_shorthand
+
+    idle_status = ServerStatus(
+        server_name="jobs-idle",
+        is_connected=True,
+        staleness_seconds=5,
+        transport="stdio",
+        mcp_tasks_enabled=True,
+    )
+    _, idle_secondary = _format_capability_shorthand(idle_status, template_expected=False)
+    assert ("Tk", Colours.CAP_TOKEN_ENABLED) in idle_secondary
+
+    active_status = ServerStatus(
+        server_name="jobs-active",
+        is_connected=True,
+        staleness_seconds=5,
+        transport="stdio",
+        mcp_tasks_enabled=True,
+        mcp_tasks_summary=TaskServerSnapshot(
+            working_count=1,
+            input_required_count=1,
+            completed_count=2,
+            queued_count=1,
+            last_error="502 Bad Gateway",
+        ),
+    )
+    _, active_secondary = _format_capability_shorthand(active_status, template_expected=False)
+    assert ("Tk", Colours.CAP_TOKEN_HIGHLIGHTED) in active_secondary
+
+    agent = _FakeAgent(
+        {
+            "jobs-idle": idle_status,
+            "jobs-active": active_status,
+        },
+        "",
+    )
+    original_console = _set_console_size(120)
+    try:
+        with console.console.capture() as capture:
+            await render_mcp_status(agent, indent="  ")
+        output = strip_ansi(capture.get())
+    finally:
+        _restore_console_size(original_console)
+
+    assert "Tasks are available: use `/tasks` to inspect background tasks" in output
+    assert (
+        "mcp tasks: 2 active (1 working, 1 input_required)  |  completed: 2  |  queued: 1" in output
+    )
+    assert "mcp tasks error: 502 Bad Gateway" in output

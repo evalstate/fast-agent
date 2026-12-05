@@ -146,6 +146,7 @@ class MCPClientSettings(BaseModel):
     """MCP client behavior."""
 
     auto_sampling: bool = True
+    task_foreground_timeout_seconds: float = Field(default=30.0, gt=0.0)
 
     model_config = ConfigDict(extra="forbid")
 

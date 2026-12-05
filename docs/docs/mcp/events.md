@@ -152,13 +152,13 @@ async with fast.run() as app:
     await manager.subscribe("jobs", "job.status_changed", {"job_id": "abc123"}, wake=True)
 
     while True:
-        await agent.wait_for_event_wake()
+        await agent.background_wake.wait_for_wake()
         await agent.send("Events arrived. Act on them, then end your turn.")
 ```
 
-`wait_for_event_wake()` returns while an event from a subscription with wake set
+`background_wake.wait_for_wake()` returns while an event from a subscription with wake set
 is still in the inbox, and the turn drains it. It also starts the declared
-subscriptions, as `agent.start_configured_events()` does for a host that needs
+subscriptions, as `agent.background_wake.start_configured()` does for a host that needs
 them before its first turn. `subscribe` takes `delivery="poll"` or
 `delivery="push"` to pick the mode. `manager.poll_now(key)` polls a
 subscription immediately and keeps its cursor. A provider failure comes back

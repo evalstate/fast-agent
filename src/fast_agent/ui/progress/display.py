@@ -385,7 +385,10 @@ class SpinnerDescriptionColumn(ProgressColumn):
         return Text.assemble(description_text, spinner_text)
 
     def _render_activity_glyph(self, task: "Task") -> Text:
-        """Pulse spinner, or a depleting braille track while a process poll waits."""
+        """Pulse spinner, pause glyph when awaiting task input, or braille track for process poll."""
+        if bool(task.fields.get("is_task_input")):
+            return Text("⏸", style="bright_yellow bold")
+
         if bool(task.fields.get("is_compacting")):
             return Text(_format_compacting_track(task.elapsed or 0.0), style="cyan")
 
@@ -624,6 +627,12 @@ class RichProgressDisplay:
             if getattr(self._progress.live, "_nested", False):
                 return
             self._progress.refresh()
+
+    @property
+    def is_modal_paused(self) -> bool:
+        """True while the display is fully paused without a live dock (e.g., modal dialog active)."""
+        with self._lock:
+            return self._paused and not self._progress.dock_active
 
     def print_transcript(self, output: Console, renderable: RenderableType) -> None:
         """Print above live progress without racing its cursor reset and redraw."""
@@ -1082,6 +1091,14 @@ class RichProgressDisplay:
                 formatted_tokens = f"▎[dim]◀[/dim] {escape_markup(tokens.strip())}".ljust(17 + 11)
                 return f"[{action_style}]{formatted_tokens}"
 
+        if event.action == ProgressAction.TOOL_PROGRESS and event.tool_event == "mcp_task":
+            if self._is_mcp_task_awaiting_input(event):
+                formatted_text = "▎[reverse] TASK INPUT [/reverse]".ljust(17 + 19)
+                return f"[bright_yellow bold]{formatted_text}"
+            tick = f" {int(event.progress)}" if event.progress is not None else ""
+            formatted_text = f"▎[reverse] MCP TASK [/reverse]{tick}".ljust(17 + 19)
+            return f"[{action_style}]{formatted_text}"
+
         icon = _ACTION_DESCRIPTION_ICONS.get(event.action, "•")
         label = (
             self._tool_progress_label(event)
@@ -1092,6 +1109,13 @@ class RichProgressDisplay:
             return f"[{action_style}]▎[dim]{icon}[/dim] {label} "
         formatted_text = f"▎[dim]{icon}[/dim] {label}".ljust(17 + 11)
         return f"[{action_style}]{formatted_text}"
+
+    @staticmethod
+    def _is_mcp_task_awaiting_input(event: ProgressEvent) -> bool:
+        if event.action != ProgressAction.TOOL_PROGRESS or event.tool_event != "mcp_task":
+            return False
+        details = event.details or ""
+        return "awaiting browser input" in details or "input_required" in details
 
     @staticmethod
     def _is_process_poll_event(event: ProgressEvent) -> bool:
@@ -1159,6 +1183,7 @@ class RichProgressDisplay:
             ),
             "task_name": task_name,
             "is_process_poll": is_process_poll,
+            "is_task_input": self._is_mcp_task_awaiting_input(event),
             "is_subagent_monitor": event.tool_event == "subagent_monitor",
             "agent_name": event.agent_name,
             "is_compacting": event.action
@@ -1236,6 +1261,7 @@ class RichProgressDisplay:
             ProgressAction.READY,
             ProgressAction.LOADED,
             ProgressAction.RESOURCE_READ,
+            ProgressAction.UPDATED,
         }:
             # Keep lifecycle transitions visible very briefly, then clear them.
             # This prevents idle/inactive agents from permanently cluttering the board.

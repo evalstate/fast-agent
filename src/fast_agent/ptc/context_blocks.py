@@ -10,6 +10,7 @@ from fast_agent.constants import (
     FAST_AGENT_COMPACTION_CHANNEL,
     FAST_AGENT_PROVIDER_CHECKPOINT,
     MCP_EVENTS_BLOCK_META,
+    MCP_TASKS_BLOCK_META,
     OPENAI_COMPACTION_ITEMS,
 )
 from fast_agent.mcp.helpers.content_helpers import get_text
@@ -74,6 +75,7 @@ def is_generated_ptc_context_block(block: ContentBlock) -> bool:
         TOOL_SOURCES_FINGERPRINT_META in meta
         or TOOL_DEFINITIONS_META in meta
         or MCP_EVENTS_BLOCK_META in meta
+        or MCP_TASKS_BLOCK_META in meta
     )
 
 

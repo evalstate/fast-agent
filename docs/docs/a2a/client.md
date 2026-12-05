@@ -156,7 +156,7 @@ Useful diagnostics:
 ```text
 /a2a list
 /a2a status [agent]
-/tasks [agent]
+/a2a tasks [agent]
 /a2a card [agent]
 /a2a transport [agent]
 /a2a reset [agent]
@@ -166,10 +166,10 @@ After an A2A turn starts a remote context, fast-agent shows a compact status
 line above the input:
 
 ```text
-(a2a) - Context ID: 7b7c...8d9e. Tasks: 4 finished, 3 pending. /tasks for info
+(a2a) - Context ID: 7b7c...8d9e. Tasks: 4 finished, 3 pending. /a2a tasks for info
 ```
 
-`/tasks` shows the current A2A `context_id`, pending `task_id`, last event type,
+`/a2a tasks` shows the current A2A `context_id`, pending `task_id`, last event type,
 last task state, finished/pending task counts, outstanding task ids, and selected
 client transport. `/a2a status` remains available for the same connection
 diagnostics.
@@ -182,7 +182,7 @@ keeps the returned `context_id` after a refinement message, and keeps both the
 
 For research-style A2A agents, this means a refinement reply can return a plain
 A2A `Message` first. The TUI still shows the context id, and the next user turn
-is sent in that context. Once the server starts a research task, `/tasks` lists
+is sent in that context. Once the server starts a research task, `/a2a tasks` lists
 any outstanding task ids for monitoring.
 
 ## Task Updates

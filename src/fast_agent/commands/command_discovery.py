@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 SCHEMA_VERSION = "1"
 _DISCOVERY_USAGE = "Usage: /commands [<command> [<action>]] [--json]"
 _INDEX_STRUCTURED_ACTION_COMMANDS: frozenset[str] = frozenset(
-    {"compact", "warm", "process", "events", "tools", "prompt"}
+    {"compact", "warm", "process", "events", "tasks", "tools", "prompt"}
 )
 
 

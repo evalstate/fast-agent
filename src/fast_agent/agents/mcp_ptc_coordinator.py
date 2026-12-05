@@ -31,6 +31,7 @@ from fast_agent.llm.model_database import ModelParameters
 from fast_agent.llm.resolved_model import ResolvedModelSpec
 from fast_agent.mcp.common import get_server_name, is_namespaced_name
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
+from fast_agent.mcp.tasks_manager import use_mcp_task_call_mode
 from fast_agent.mcp.tool_execution_handler import ToolExecutionHandler
 from fast_agent.mcp.tool_result_spool import store_tool_result
 from fast_agent.ptc import PTC_TOOL_NAME, ProgrammaticToolRuntime
@@ -56,6 +57,7 @@ from fast_agent.tools.filesystem_tool_definitions import (
     READ_TEXT_FILE_TOOL_NAME,
     WRITE_TEXT_FILE_TOOL_NAME,
 )
+from fast_agent.tools.tasks_tool import TASKS_TOOL_NAME
 from fast_agent.tools.tool_sources import SHELL_TOOL_SOURCE, tool_source
 from fast_agent.tools.tool_surface import ToolSurface
 from fast_agent.types import PromptMessageExtended, RequestParams
@@ -790,11 +792,17 @@ class McpPtcCoordinator:
         ) -> CallToolResult:
             route = catalog.routes.get(nested_name)
             tool = catalog.tools.get(nested_name)
-            with acp_tool_call_context(parent_tool_call_id=acp_call_id):
+            with (
+                acp_tool_call_context(parent_tool_call_id=acp_call_id),
+                use_mcp_task_call_mode("wait_until_terminal"),
+            ):
                 if (
                     transcript is not None
                     and route is not None
-                    and (route.origin != "builtin" or route.name == EVENTS_TOOL_NAME)
+                    and (
+                        route.origin != "builtin"
+                        or route.name in (EVENTS_TOOL_NAME, TASKS_TOOL_NAME)
+                    )
                     and tool is not None
                     and (tool.meta or {}).get("variant") not in ("code", "shell", "shell_process")
                 ):

@@ -58,6 +58,7 @@ from fast_agent.commands.context import CommandContext, StaticAgentProvider
 from fast_agent.commands.handlers import display as display_handlers
 from fast_agent.commands.handlers import model as model_handlers
 from fast_agent.commands.handlers import plugins as plugins_handlers
+from fast_agent.commands.handlers import tasks as tasks_handlers
 from fast_agent.commands.protocols import ACPCommandAllowlistProvider
 from fast_agent.commands.renderers.command_markdown import render_command_outcome_markdown
 from fast_agent.commands.renderers.history_markdown import render_history_overview_markdown
@@ -401,6 +402,15 @@ class SlashCommandHandler:
                 "List subagent runs or control the built-in tool",
                 run(subagents_slash_handlers, "handle_subagents"),
                 "[list|status|on|off|toggle|help]",
+            ),
+            _BuiltinSlashCommandSpec(
+                "tasks",
+                "Inspect, wait on, answer input for, or cancel MCP background tasks",
+                self._handle_tasks,
+                (
+                    "list | status <handle> | wait <handle> [seconds] | "
+                    "input <handle> | cancel <handle> | wake <handle> [on|off] | clear"
+                ),
             ),
             _BuiltinSlashCommandSpec(
                 "mcp",
@@ -956,3 +966,11 @@ class SlashCommandHandler:
 
     def _build_tool_call_id(self) -> str:
         return skills_slash_handlers.build_tool_call_id()
+
+    async def _handle_tasks(self, arguments: str | None = None) -> str:
+        outcome = await tasks_handlers.handle_tasks(
+            self._build_command_context(),
+            agent_name=self.current_agent_name,
+            argument=arguments,
+        )
+        return self._format_outcome_as_markdown(outcome, "/tasks")

@@ -1633,8 +1633,8 @@ class ConsoleDisplay:
 
         # Line 1: prominent requirement indicator
         header = Text()
-        header.append("● ", style="bright_yellow bold")
-        header.append("URL elicitation required", style="bright_yellow bold")
+        header.append(" URL elicitation required ", style="bright_yellow bold reverse")
+        header.append("  waiting for browser action", style="yellow")
         console.console.print(header, markup=self._markup)
 
         # Line 2: server + message

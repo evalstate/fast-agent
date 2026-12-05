@@ -827,7 +827,7 @@ async def test_events_extension_requests_and_parses_results(
             meta = params["_meta"]
             assert isinstance(meta, dict)
             capabilities = meta["io.modelcontextprotocol/clientCapabilities"]
-            assert capabilities["extensions"] == {EVENTS_EXTENSION: {}}
+            assert capabilities["extensions"][EVENTS_EXTENSION] == {}
     else:
         assert simulator.initialize_capabilities is not None
         assert simulator.initialize_capabilities["extensions"] == {EVENTS_EXTENSION: {}}

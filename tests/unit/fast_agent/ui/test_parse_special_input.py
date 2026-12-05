@@ -30,6 +30,7 @@ from fast_agent.ui.command_payloads import (
     SaveHistoryCommand,
     ShowMcpStatusCommand,
     SubagentsCommand,
+    TasksCommand,
     UnknownCommand,
     WarmCommand,
 )
@@ -44,7 +45,7 @@ from fast_agent.ui.enhanced_prompt import parse_special_input
             "/a2a status remote", A2ACommand(action="status", argument="remote"), id="status-target"
         ),
         pytest.param(
-            "/tasks remote", A2ACommand(action="tasks", argument="remote"), id="tasks-alias"
+            "/tasks status task-1", TasksCommand(argument="status task-1"), id="tasks-command"
         ),
         pytest.param(
             "/a2a tasks remote", A2ACommand(action="tasks", argument="remote"), id="tasks-target"

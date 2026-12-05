@@ -178,6 +178,32 @@ class SessionEventSubscriptionSnapshot(BaseModel):
     delivery: Literal["poll", "push"] | None = None
 
 
+class SessionMcpTaskSnapshot(BaseModel):
+    """Persisted state for an in-flight or unconsumed SEP-2663 MCP task."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    handle: str
+    remote_task_id: str
+    server: str
+    server_identity: str | None = None
+    tool_name: str
+    status: Literal["working", "input_required", "completed", "failed", "cancelled"] = "working"
+    status_message: str | None = None
+    created_at: str
+    last_updated_at: str
+    ttl_ms: int | None = None
+    poll_interval_ms: int | None = None
+    wake: bool = True
+    answered_input_keys: list[str] = Field(default_factory=list)
+    expired: bool = False
+    terminal_detail: str | None = None
+    terminal_is_error: bool = False
+    terminal_result: dict[str, Any] | None = None
+    terminal_error: dict[str, Any] | None = None
+    pending_wake: bool = False
+
+
 class SessionAgentSnapshot(BaseModel):
     """Persisted continuation state for a single agent."""
 
@@ -200,6 +226,8 @@ class SessionAgentSnapshot(BaseModel):
     attachment_refs: list[SessionAttachmentRef] = Field(default_factory=list)
     http_mcp_servers: list[SessionHttpMcpServerSnapshot] = Field(default_factory=list)
     event_subscriptions: list[SessionEventSubscriptionSnapshot] = Field(default_factory=list)
+    mcp_tasks: list[SessionMcpTaskSnapshot] = Field(default_factory=list)
+    mcp_task_next_handle: int = 1
     model_overlay_refs: list[SessionModelOverlayRef] = Field(default_factory=list)
 
 
@@ -544,6 +572,8 @@ def clone_session_snapshot_for_fork(
     cloned.execution = SessionExecutionSnapshot()
 
     for agent_snapshot in cloned.continuation.agents.values():
+        # Never share live bearer MCP task IDs across forked sessions.
+        agent_snapshot.mcp_tasks = []
         history_file = agent_snapshot.history_file
         if history_file is None:
             continue
@@ -813,6 +843,10 @@ def _capture_agent_snapshot(
         attachment_refs=_capture_attachment_refs(agent),
         http_mcp_servers=_capture_http_mcp_servers(agent),
         event_subscriptions=_capture_event_subscriptions(agent),
+        mcp_tasks=_capture_mcp_tasks(agent),
+        mcp_task_next_handle=_capture_mcp_task_next_handle(
+            agent, existing_snapshot=existing_snapshot
+        ),
         model_overlay_refs=_capture_model_overlay_refs(agent),
     )
 
@@ -1001,8 +1035,15 @@ def _has_non_ambient_headers(url: str, headers: Mapping[str, str] | None) -> boo
     return ambient is None or dict(headers) != ambient
 
 
+def _unwrap_history_agent(agent: "AgentProtocol") -> "AgentProtocol":
+    from fast_agent.session.history_agent import HistoryAgent
+
+    return agent.agent if isinstance(agent, HistoryAgent) else agent
+
+
 def _capture_http_mcp_servers(agent: "AgentProtocol") -> list[SessionHttpMcpServerSnapshot]:
-    list_configs = getattr(agent, "list_attached_mcp_server_configs", None)
+    source_agent = _unwrap_history_agent(agent)
+    list_configs = getattr(source_agent, "list_attached_mcp_server_configs", None)
     if not callable(list_configs):
         return []
     configs = list_configs()
@@ -1037,12 +1078,12 @@ def _capture_http_mcp_servers(agent: "AgentProtocol") -> list[SessionHttpMcpServ
 def _capture_event_subscriptions(
     agent: "AgentProtocol",
 ) -> list[SessionEventSubscriptionSnapshot]:
-    list_subscriptions = getattr(agent, "list_active_event_subscriptions", None)
-    if not callable(list_subscriptions):
+    from fast_agent.mcp.types import McpAgentProtocol
+
+    source_agent = _unwrap_history_agent(agent)
+    if not isinstance(source_agent, McpAgentProtocol):
         return []
-    subscriptions = list_subscriptions()
-    if not isinstance(subscriptions, Sequence) or isinstance(subscriptions, (str, bytes)):
-        return []
+    subscriptions = source_agent.aggregator.list_active_event_subscriptions()
 
     snapshots: list[SessionEventSubscriptionSnapshot] = []
     for subscription in subscriptions:
@@ -1057,6 +1098,77 @@ def _capture_event_subscriptions(
                 origin=subscription.origin,
                 cursor=subscription.consumed_cursor,
                 delivery=subscription.delivery,
+            )
+        )
+    return snapshots
+
+
+def _capture_mcp_task_next_handle(
+    agent: "AgentProtocol",
+    *,
+    existing_snapshot: SessionAgentSnapshot | None = None,
+) -> int:
+    from fast_agent.mcp.types import McpAgentProtocol
+
+    existing = existing_snapshot.mcp_task_next_handle if existing_snapshot is not None else 1
+    source_agent = _unwrap_history_agent(agent)
+    if not isinstance(source_agent, McpAgentProtocol):
+        return existing
+    return max(existing, source_agent.aggregator.task_next_handle_num())
+
+
+def _capture_mcp_tasks(
+    agent: "AgentProtocol",
+) -> list[SessionMcpTaskSnapshot]:
+    from fast_agent.mcp.types import McpAgentProtocol
+
+    source_agent = _unwrap_history_agent(agent)
+    if not isinstance(source_agent, McpAgentProtocol):
+        return []
+    if not source_agent.aggregator.has_tracked_tasks():
+        return []
+
+    manager = source_agent.aggregator.tasks
+    snapshots: list[SessionMcpTaskSnapshot] = []
+    for entry in manager.persistable_entries():
+        pending_item = manager.pending_inbox_item(entry.handle)
+        is_pending_terminal = entry.is_terminal and pending_item is not None
+        snapshots.append(
+            SessionMcpTaskSnapshot(
+                handle=entry.handle,
+                remote_task_id=entry.remote_task_id,
+                server=source_agent.aggregator.server_display_name(entry.server_name),
+                server_identity=entry.server_identity
+                or source_agent.aggregator.server_identity(entry.server_name),
+                tool_name=entry.tool_name,
+                status=entry.status,
+                status_message=entry.status_message,
+                created_at=entry.created_at,
+                last_updated_at=entry.last_updated_at,
+                ttl_ms=entry.ttl_ms,
+                poll_interval_ms=entry.poll_interval_ms,
+                wake=entry.wake,
+                answered_input_keys=sorted(entry.answered_input_keys),
+                expired=entry.expired if is_pending_terminal else False,
+                terminal_detail=pending_item.detail
+                if is_pending_terminal and pending_item is not None
+                else None,
+                terminal_is_error=(
+                    bool(entry.result.is_error)
+                    if is_pending_terminal and entry.result is not None
+                    else False
+                ),
+                terminal_result=(
+                    entry.result.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    if is_pending_terminal and entry.result is not None
+                    else None
+                ),
+                terminal_error=(
+                    entry.error.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    if is_pending_terminal and entry.error is not None
+                    else None
+                ),
+                pending_wake=is_pending_terminal,
             )
         )
     return snapshots

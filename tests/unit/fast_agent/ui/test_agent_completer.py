@@ -3089,3 +3089,42 @@ async def test_events_command_completions_subcommands_servers_events_args_and_id
     assert _complete("/events poll ") == [sub.key]
     assert _complete("/events unsubscribe ") == [sub.key, "all"]
     await aggregator.events.aclose()
+
+
+def test_prompt_command_completes_mcp_prompts_alongside_subcommands() -> None:
+    from mcp_types import Prompt
+
+    class _PromptAgent:
+        async def list_prompts(self, namespace: str | None = None):
+            del namespace
+            return {
+                "tasks": [
+                    Prompt(name="tasks_test_plan", description="Walk through MCP Tasks"),
+                    Prompt(name="list", description="Server prompt colliding with subcommand"),
+                ],
+                "other": [
+                    Prompt(name="shared", description="From other"),
+                ],
+                "extra": [
+                    Prompt(name="shared", description="From extra"),
+                ],
+            }
+
+    completer = AgentCompleter(
+        agents=["agent"],
+        current_agent="agent",
+        agent_provider=cast("Any", _ProviderStub(_PromptAgent())),
+    )
+    all_completions = list(completer.get_completions(Document("/prompt "), CompleteEvent()))
+    assert [c.text for c in all_completions] == [
+        "tasks_test_plan",
+        "tasks-list",
+        "other-shared",
+        "extra-shared",
+        "list",
+        "load",
+    ]
+    assert "tasks · Walk through MCP Tasks" in str(all_completions[0].display_meta_text)
+
+    filtered = list(completer.get_completions(Document("/prompt tas"), CompleteEvent()))
+    assert [c.text for c in filtered] == ["tasks_test_plan", "tasks-list"]

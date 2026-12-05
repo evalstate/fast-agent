@@ -538,13 +538,17 @@ def _prompt_command_completions(
     if text_lower.startswith("/prompt load "):
         return list(completer._complete_prompt_files(text[len("/prompt load ") :]))
 
-    return _subcommand_completions(
-        partial,
-        {
-            "list": "List or select MCP prompts (default: bare /prompt)",
-            "load": "Load prompt template by file",
-        },
+    completions = completer._complete_mcp_prompts(partial)
+    completions.extend(
+        _subcommand_completions(
+            partial,
+            {
+                "list": "List or select MCP prompts (default: bare /prompt)",
+                "load": "Load prompt template by file",
+            },
+        )
     )
+    return completions
 
 
 def _attach_command_completions(
