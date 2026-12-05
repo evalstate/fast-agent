@@ -22,11 +22,11 @@ from fast_agent.session import (
     SessionTraceExporter,
 )
 from fast_agent.session.session_manager import SessionManager
-from fast_agent.session.token_accounting_validation import (
+from fast_agent.session.trace_export_models import ExportRequest
+from scripts.token_accounting_validation import (
     ArtifactValidationError,
     validate_artifacts,
 )
-from fast_agent.session.trace_export_models import ExportRequest
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -311,7 +311,7 @@ def _metric_trajectory(
 def test_validate_atif_counts_embedded_subagent_metrics(
     tmp_path: Path, child_prompt: int | None, total_prompt: int | None, valid: bool
 ) -> None:
-    from fast_agent.session.token_accounting_validation import validate_atif
+    from scripts.token_accounting_validation import validate_atif
 
     path = tmp_path / "trajectory.json"
     path.write_text(
@@ -337,7 +337,7 @@ def test_raw_anthropic_signature_includes_compaction_iterations(provider: str) -
 
     from fast_agent.llm.provider_types import Provider
     from fast_agent.llm.usage_tracking import usage_from_anthropic
-    from fast_agent.session.token_accounting_validation import _raw_usage_signature
+    from scripts.token_accounting_validation import _raw_usage_signature
 
     iteration = {"cache_read_input_tokens": 40, "cache_creation_input_tokens": 0}
     usage = BetaUsage.model_validate(

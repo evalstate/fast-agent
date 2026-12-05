@@ -257,7 +257,7 @@ def check_wire(workspace: Path, astra: bool, checks: Checks) -> None:
 
 def check_atif(workspace: Path, env: dict[str, str], checks: Checks) -> None:
     compactions = sum(is_compaction_request(*r) for r in captured_requests(workspace))
-    from fast_agent.session.token_accounting_validation import validate_atif
+    from token_accounting_validation import validate_atif
 
     output = workspace / "trajectory.atif.json"
     completed = subprocess.run(
