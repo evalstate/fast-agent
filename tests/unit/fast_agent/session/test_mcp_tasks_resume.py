@@ -675,3 +675,32 @@ async def test_bulk_force_reconnect_reconciles_tasks_against_server_identity() -
         assert entry.watcher_task is None
     finally:
         await agg.tasks.aclose()
+
+
+@pytest.mark.unit
+def test_capture_mcp_tasks_unwraps_history_agent() -> None:
+    """save_session_history wraps agents in HistoryAgent; snapshot capture must unwrap it."""
+    from fast_agent.session.history_agent import HistoryAgent
+    from fast_agent.session.snapshot import _capture_mcp_task_next_handle, _capture_mcp_tasks
+
+    agg = _FakeResumeAggregator()
+    agg.tasks.register_created(
+        server_name="jobs",
+        tool_name="run_job",
+        created=ModernCreateTaskResult(
+            resultType="task",
+            taskId="tsk_history_wrap",
+            status="working",
+            createdAt=datetime.now(timezone.utc).isoformat(),
+            lastUpdatedAt=datetime.now(timezone.utc).isoformat(),
+            ttlMs=600_000,
+            pollIntervalMs=5_000,
+        ),
+    )
+    agent = _StubMcpAgent(agg, attached=["jobs"])
+    wrapped = cast("Any", HistoryAgent(agent=agent, message_history=[]))
+    captured = _capture_mcp_tasks(wrapped)
+    assert len(captured) == 1
+    assert captured[0].handle == "task-1"
+    assert captured[0].remote_task_id == "tsk_history_wrap"
+    assert _capture_mcp_task_next_handle(wrapped) == 2

@@ -1319,8 +1319,15 @@ def _has_non_ambient_headers(url: str, headers: Mapping[str, str] | None) -> boo
     return ambient is None or dict(headers) != ambient
 
 
+def _unwrap_history_agent(agent: "AgentProtocol") -> "AgentProtocol":
+    from fast_agent.session.history_agent import HistoryAgent
+
+    return agent.agent if isinstance(agent, HistoryAgent) else agent
+
+
 def _capture_http_mcp_servers(agent: "AgentProtocol") -> list[SessionHttpMcpServerSnapshot]:
-    list_configs = getattr(agent, "list_attached_mcp_server_configs", None)
+    source_agent = _unwrap_history_agent(agent)
+    list_configs = getattr(source_agent, "list_attached_mcp_server_configs", None)
     if not callable(list_configs):
         return []
     configs = list_configs()
@@ -1357,9 +1364,10 @@ def _capture_event_subscriptions(
 ) -> list[SessionEventSubscriptionSnapshot]:
     from fast_agent.mcp.types import McpAgentProtocol
 
-    if not isinstance(agent, McpAgentProtocol):
+    source_agent = _unwrap_history_agent(agent)
+    if not isinstance(source_agent, McpAgentProtocol):
         return []
-    subscriptions = agent.aggregator.list_active_event_subscriptions()
+    subscriptions = source_agent.aggregator.list_active_event_subscriptions()
 
     snapshots: list[SessionEventSubscriptionSnapshot] = []
     for subscription in subscriptions:
@@ -1387,9 +1395,10 @@ def _capture_mcp_task_next_handle(
     from fast_agent.mcp.types import McpAgentProtocol
 
     existing = existing_snapshot.mcp_task_next_handle if existing_snapshot is not None else 1
-    if not isinstance(agent, McpAgentProtocol):
+    source_agent = _unwrap_history_agent(agent)
+    if not isinstance(source_agent, McpAgentProtocol):
         return existing
-    return max(existing, agent.aggregator.task_next_handle_num())
+    return max(existing, source_agent.aggregator.task_next_handle_num())
 
 
 def _capture_mcp_tasks(
@@ -1397,12 +1406,13 @@ def _capture_mcp_tasks(
 ) -> list[SessionMcpTaskSnapshot]:
     from fast_agent.mcp.types import McpAgentProtocol
 
-    if not isinstance(agent, McpAgentProtocol):
+    source_agent = _unwrap_history_agent(agent)
+    if not isinstance(source_agent, McpAgentProtocol):
         return []
-    if not agent.aggregator.has_tracked_tasks():
+    if not source_agent.aggregator.has_tracked_tasks():
         return []
 
-    manager = agent.aggregator.tasks
+    manager = source_agent.aggregator.tasks
     snapshots: list[SessionMcpTaskSnapshot] = []
     for entry in manager.persistable_entries():
         pending_item = manager.pending_inbox_item(entry.handle)
@@ -1411,9 +1421,9 @@ def _capture_mcp_tasks(
             SessionMcpTaskSnapshot(
                 handle=entry.handle,
                 remote_task_id=entry.remote_task_id,
-                server=agent.aggregator.server_display_name(entry.server_name),
+                server=source_agent.aggregator.server_display_name(entry.server_name),
                 server_identity=entry.server_identity
-                or agent.aggregator.server_identity(entry.server_name),
+                or source_agent.aggregator.server_identity(entry.server_name),
                 tool_name=entry.tool_name,
                 status=entry.status,
                 status_message=entry.status_message,
