@@ -102,9 +102,15 @@ def _trusted_base_url(fallback_origin: str | None = None) -> str:
         return configured.rstrip("/")
     space_host = os.environ.get("SPACE_HOST", "").strip()
     if space_host:
-        if space_host.startswith(("http://", "https://")):
-            return space_host.rstrip("/")
-        return f"https://{space_host.rstrip('/')}"
+        candidates = [h.strip().rstrip("/") for h in space_host.split(",") if h.strip()]
+        preferred = next(
+            (h for h in candidates if not h.endswith(".hf.space")),
+            candidates[0] if candidates else "",
+        )
+        if preferred:
+            if preferred.startswith(("http://", "https://")):
+                return preferred
+            return f"https://{preferred}"
     if fallback_origin:
         return fallback_origin.rstrip("/")
     return current_request_origin.get().rstrip("/")
@@ -981,6 +987,47 @@ async def open_manual_task(
 ) -> list[TextContent]:
     """Create a live task driven manually from the browser dashboard."""
     return [TextContent(type="text", text=f"Manual task opened: {title}")]
+
+
+@mcp_server.prompt(
+    name="tasks_test_plan",
+    description="Step-by-step SEP-2663 MCP Tasks interactive test plan (foreground, detach/wake, input_required, cancel, wake=off, resume)",
+)
+def tasks_test_plan() -> str:
+    """Walk the user and agent through the full MCP Tasks interactive test plan."""
+    return (
+        "Let's walk through the MCP Tasks (SEP-2663) test plan one step at a time, "
+        "pausing after each step so I can observe the TUI and lab dashboard:\n"
+        "1. Fast foreground completion: call run_job(name='quick-check', mode='task', steps=2, step_ms=200) "
+        "and confirm it completes inline without detaching.\n"
+        "2. Auto-detach & idle wake: call run_job(name='nightly-eval', mode='task', steps=12, step_ms=1500) "
+        "and stop immediately once it detaches so I can inspect /tasks, /tasks status, and watch the automatic <mcp-task> wake.\n"
+        "3. Human-in-the-loop input_required: test deploy_release(service='checkout-api', environment='prod') "
+        "across approval_mode='form', 'url', 'sampling', and 'multi'.\n"
+        "4. Manual state machine, cancellation & wake=off: call open_manual_task(title='operator-gate'), "
+        "let me drive progress/form/URL/complete/fail from the dashboard, test /tasks cancel, and test /tasks wake <handle> off.\n"
+        "5. Restart persistence (--resume): leave a detached open_manual_task running so I can exit (Ctrl-D), "
+        "restart with --resume latest, verify /tasks restores the handle, and complete it from the dashboard to see the wake.\n"
+        "Start with Step 1 now."
+    )
+
+
+@mcp_server.prompt(
+    name="input_required_walkthrough",
+    description="Test all four MRTR input_required approval modes (form, url, sampling, multi) plus detached /tasks input",
+)
+def input_required_walkthrough() -> str:
+    """Exercise form, URL, sampling, multi, and detached input_required flows."""
+    return (
+        "Let's test all SEP-2663 input_required flows in order, pausing for my confirmation between each:\n"
+        "1. Form elicitation: call deploy_release(service='checkout-api', environment='prod', approval_mode='form').\n"
+        "2. Out-of-band URL approval: call deploy_release(service='checkout-api', environment='prod', approval_mode='url').\n"
+        "3. Sampling callback: call deploy_release(service='checkout-api', environment='staging', approval_mode='sampling').\n"
+        "4. Combined multi-step (form + sampling): call deploy_release(service='billing', environment='staging', approval_mode='multi').\n"
+        "5. Detached manual input_required: call open_manual_task(title='operator-gate') and stop once detached "
+        "so I can click Request form / Request URL in the dashboard and answer via /tasks input <handle>.\n"
+        "Start with Step 1 now."
+    )
 
 
 _mcp_asgi = mcp_server.streamable_http_app(

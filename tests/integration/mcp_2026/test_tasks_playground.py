@@ -993,3 +993,29 @@ async def test_room_slugs_client_identity_config_toggle_and_sse_pulses(
         sse_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await sse_task
+
+
+def test_trusted_base_url_prefers_custom_domain_over_hf_space(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HF Spaces sets SPACE_HOST to comma-separated hosts when a custom domain is attached."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("tasks_playground_app", PLAYGROUND_DIR / "app.py")
+    assert spec is not None and spec.loader is not None
+    sys.path.insert(0, str(PLAYGROUND_DIR))
+    try:
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        if str(PLAYGROUND_DIR) in sys.path:
+            sys.path.remove(str(PLAYGROUND_DIR))
+
+    monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
+    monkeypatch.setenv(
+        "SPACE_HOST", "evalstate-mcp-tasks-playground.hf.space,mcp-tasks.fast-agent.ai"
+    )
+    assert mod._trusted_base_url() == "https://mcp-tasks.fast-agent.ai"
+
+    monkeypatch.setenv("SPACE_HOST", "evalstate-mcp-tasks-playground.hf.space")
+    assert mod._trusted_base_url() == "https://evalstate-mcp-tasks-playground.hf.space"
