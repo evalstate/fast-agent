@@ -8,14 +8,13 @@ import pytest
 
 from fast_agent.acp.acp_aware_mixin import ACPCommand
 from fast_agent.acp.slash.handlers import status as status_slash_handlers
-from fast_agent.acp.slash_commands import SlashCommandHandler
 from fast_agent.config import Settings, get_settings, update_global_settings
-from fast_agent.core.fastagent import AgentInstance
 from fast_agent.tools.environment_config import LocalEnvironmentSpec
 from fast_agent.tools.execution_environment import ShellRuntimeInfo
+from tests.support.acp_slash import make_slash_handler
 
 if TYPE_CHECKING:
-    from fast_agent.core.agent_app import AgentApp
+    from fast_agent.acp.slash_commands import SlashCommandHandler
     from fast_agent.interfaces import AgentProtocol
 
 
@@ -103,14 +102,9 @@ def _handler(*, reload_enabled: bool = False) -> SlashCommandHandler:
         return True
 
     agent = cast("AgentProtocol", SimpleNamespace(acp_commands={}))
-    return SlashCommandHandler(
-        session_id="s1",
-        instance=AgentInstance(
-            app=cast("AgentApp", _App()),
-            agents={"main": agent},
-            registry_version=0,
-        ),
-        primary_agent_name="main",
+    return make_slash_handler(
+        _App(),
+        agent,
         reload_callback=_reload if reload_enabled else None,
     )
 
@@ -132,15 +126,7 @@ async def test_environment_session_command_lists_configured_environments() -> No
         default_environment="workspace",
     )
     old_settings = get_settings()
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=AgentInstance(
-            app=cast("AgentApp", _App()),
-            agents={"main": cast("AgentProtocol", _EnvironmentAgent())},
-            registry_version=0,
-        ),
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), _EnvironmentAgent())
 
     try:
         update_global_settings(settings)
@@ -155,15 +141,7 @@ async def test_environment_session_command_lists_configured_environments() -> No
 
 @pytest.mark.asyncio
 async def test_acp_session_command_allowlist_filters_advertisement_and_execution() -> None:
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=AgentInstance(
-            app=cast("AgentApp", _App()),
-            agents={"main": cast("AgentProtocol", _AllowlistAgent())},
-            registry_version=0,
-        ),
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), _AllowlistAgent())
 
     command_names = {command.name for command in handler.get_available_commands()}
 
@@ -176,15 +154,7 @@ async def test_exact_case_agent_status_takes_precedence_over_mixed_case_builtin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent = _ShadowingAgent()
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=AgentInstance(
-            app=cast("AgentApp", _App()),
-            agents={"main": cast("AgentProtocol", agent)},
-            registry_version=0,
-        ),
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), agent)
 
     async def fake_status(_handler: SlashCommandHandler, arguments: str | None = None) -> str:
         assert arguments == ""

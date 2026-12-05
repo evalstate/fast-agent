@@ -1,12 +1,20 @@
 from __future__ import annotations
 
-import subprocess
 from dataclasses import replace
 
 import yaml
 
 from fast_agent.cards import manager
 from fast_agent.paths import resolve_home_paths
+from tests.support.git_fixtures import (
+    commit_all as _commit_all,
+)
+from tests.support.git_fixtures import (
+    git_run as _git,
+)
+from tests.support.git_fixtures import (
+    init_git_repo as _init_repo,
+)
 
 
 def test_format_card_pack_publish_status_normalizes_detail(tmp_path) -> None:
@@ -35,28 +43,6 @@ def test_format_card_pack_publish_status_ignores_blank_detail(tmp_path) -> None:
 
     assert text == "publish failed"
     assert style == "yellow"
-
-
-def _git(repo, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
-
-
-def _init_repo(repo) -> None:
-    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True, text=True)
-    _git(repo, "config", "user.email", "tests@example.com")
-    _git(repo, "config", "user.name", "Test User")
-
-
-def _commit_all(repo, message: str) -> str:
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", message)
-    return _git(repo, "rev-parse", "HEAD")
 
 
 def _write_pack(repo, *, body: str) -> None:

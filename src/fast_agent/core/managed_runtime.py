@@ -587,27 +587,19 @@ class ManagedRuntimeMixin:
             await self._refresh_shared_instance(state)
         return AgentCardLoadResult(loaded_names=loaded_names, attached_names=attached_names)
 
-    async def _attach_agent_tools_and_refresh(
+    async def _update_agent_tools(
         self,
-        state: "ManagedRunState",
+        state: ManagedRunState | None,
         parent_name: str,
-        child_names: "Sequence[str]",
+        child_names: Sequence[str],
+        *,
+        attach: bool,
     ) -> list[str]:
-        added = self.attach_agent_tools(parent_name, child_names)
-        if added:
+        update = self.attach_agent_tools if attach else self.detach_agent_tools
+        changed = update(parent_name, child_names)
+        if state is not None and changed:
             await self._refresh_shared_instance(state)
-        return added
-
-    async def _detach_agent_tools_and_refresh(
-        self,
-        state: "ManagedRunState",
-        parent_name: str,
-        child_names: "Sequence[str]",
-    ) -> list[str]:
-        removed = self.detach_agent_tools(parent_name, child_names)
-        if removed:
-            await self._refresh_shared_instance(state)
-        return removed
+        return changed
 
     @staticmethod
     def _resolve_runtime_mcp_agent(
@@ -690,16 +682,10 @@ class ManagedRuntimeMixin:
             reload_source=self.reload_agents if settings.reload_enabled else None,
             load_card_and_refresh=partial(self._load_card_core, state, should_refresh=True),
             load_card_source=partial(self._load_card_core, state, should_refresh=False),
-            attach_agent_tools_and_refresh=partial(
-                self._attach_agent_tools_and_refresh,
-                state,
-            ),
-            detach_agent_tools_and_refresh=partial(
-                self._detach_agent_tools_and_refresh,
-                state,
-            ),
-            attach_agent_tools_source=self._attach_agent_tools_source,
-            detach_agent_tools_source=self._detach_agent_tools_source,
+            attach_agent_tools_and_refresh=partial(self._update_agent_tools, state, attach=True),
+            detach_agent_tools_and_refresh=partial(self._update_agent_tools, state, attach=False),
+            attach_agent_tools_source=partial(self._update_agent_tools, None, attach=True),
+            detach_agent_tools_source=partial(self._update_agent_tools, None, attach=False),
             attach_mcp_server=partial(
                 self._attach_mcp_server_and_refresh,
                 state.active_agents,
@@ -718,20 +704,6 @@ class ManagedRuntimeMixin:
             ),
             dump_agent_card=self._dump_agent_card_callback,
         )
-
-    async def _attach_agent_tools_source(
-        self,
-        parent_name: str,
-        child_names: "Sequence[str]",
-    ) -> list[str]:
-        return self.attach_agent_tools(parent_name, child_names)
-
-    async def _detach_agent_tools_source(
-        self,
-        parent_name: str,
-        child_names: "Sequence[str]",
-    ) -> list[str]:
-        return self.detach_agent_tools(parent_name, child_names)
 
     def _configure_runtime_mcp_callbacks(self, app: AgentApp) -> None:
         def active_agents() -> dict[str, AgentProtocol]:

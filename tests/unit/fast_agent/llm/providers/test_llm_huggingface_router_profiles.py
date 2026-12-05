@@ -99,51 +99,30 @@ def test_muse_glimmer_together_applies_top_level_effort(
     assert extra_body == {"top_k": 64}
 
 
-def test_muse_glimmer_together_uses_effective_prompt_context_window() -> None:
+@pytest.mark.parametrize("model", ["glimmer", "hf.meta-models/Muse-Glimmer-30B:novita"])
+@pytest.mark.parametrize(
+    "query, window", [("", 98_304), ("?max_tokens=4096", 126_976)], ids=["default", "explicit-cap"]
+)
+def test_muse_glimmer_effective_prompt_context_window(model: str, query: str, window: int) -> None:
     agent = LlmAgent(AgentConfig(name="router-profile-test"))
-    llm = ModelFactory.create_factory("glimmer")(agent=agent)
-
+    llm = ModelFactory.create_factory(model + query)(agent=agent)
     assert isinstance(llm, HuggingFaceLLM)
-    assert llm.usage_accumulator.context_window_size == 98_304
-
-
-def test_muse_glimmer_other_backend_uses_effective_prompt_context_window() -> None:
-    agent = LlmAgent(AgentConfig(name="router-profile-test"))
-    llm = ModelFactory.create_factory("hf.meta-models/Muse-Glimmer-30B:novita")(agent=agent)
-
-    assert isinstance(llm, HuggingFaceLLM)
-    assert llm.usage_accumulator.context_window_size == 98_304
-
-
-def test_muse_glimmer_explicit_output_cap_adjusts_prompt_context_window() -> None:
-    agent = LlmAgent(AgentConfig(name="router-profile-test"))
-    llm = ModelFactory.create_factory("glimmer?max_tokens=4096")(agent=agent)
-
-    assert isinstance(llm, HuggingFaceLLM)
-    assert llm.usage_accumulator.context_window_size == 126_976
-
-
-def test_muse_glimmer_other_backend_explicit_output_cap_adjusts_prompt_window() -> None:
-    agent = LlmAgent(AgentConfig(name="router-profile-test"))
-    llm = ModelFactory.create_factory("hf.meta-models/Muse-Glimmer-30B:novita?max_tokens=4096")(
-        agent=agent
-    )
-
-    assert isinstance(llm, HuggingFaceLLM)
-    assert llm.usage_accumulator.context_window_size == 126_976
+    assert llm.usage_accumulator.context_window_size == window
 
 
 @pytest.mark.parametrize(
     "model",
-    (
-        "glimmer?max_tokens=4096",
-        "hf.meta-models/Muse-Glimmer-30B:novita?max_tokens=4096",
-    ),
+    [
+        "glimmer",
+        "hf.meta-models/Muse-Glimmer-30B:novita",
+        "Inkling 2 Small (together)",
+        "inkling",
+        "hf.thinkingmachines/Inkling-2-Small:deepinfra",
+        "hf.thinkingmachines/Inkling-2-Small",
+    ],
 )
-def test_muse_glimmer_preserves_explicit_max_tokens(model: str) -> None:
-    request = _factory_request(model)
-
-    assert request["max_tokens"] == 4096
+def test_route_preserves_explicit_max_tokens(model: str) -> None:
+    assert _factory_request(f"{model}?max_tokens=4096")["max_tokens"] == 4096
 
 
 def test_muse_glimmer_other_backend_omits_default_max_tokens() -> None:
@@ -178,12 +157,6 @@ _INKLING_SCHEMA = {
     "required": ["answer"],
     "additionalProperties": False,
 }
-
-
-def test_inkling_together_preserves_explicit_max_tokens() -> None:
-    request = _factory_request("Inkling 2 Small (together)?max_tokens=4096")
-
-    assert request["max_tokens"] == 4096
 
 
 def test_inkling_together_uses_legacy_schema_envelope() -> None:
@@ -244,20 +217,6 @@ def test_inkling_deepinfra_and_unpinned_request_contract(
     assert "max_tokens" not in request
     assert request["reasoning_effort"] == reasoning_effort
     assert "extra_body" not in request
-
-
-@pytest.mark.parametrize(
-    "model",
-    (
-        "inkling?max_tokens=4096",
-        "hf.thinkingmachines/Inkling-2-Small:deepinfra?max_tokens=4096",
-        "hf.thinkingmachines/Inkling-2-Small?max_tokens=4096",
-    ),
-)
-def test_inkling_deepinfra_and_unpinned_preserve_explicit_max_tokens(model: str) -> None:
-    request = _factory_request(model)
-
-    assert request["max_tokens"] == 4096
 
 
 def test_inkling_deepinfra_clamps_max_tokens_to_the_backend_output_cap() -> None:

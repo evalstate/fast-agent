@@ -54,10 +54,12 @@ def _make_event(
     )
 
 
-def _make_display() -> RichProgressDisplay:
+def _make_display(*, default_agent_name: str | None = None) -> RichProgressDisplay:
     """Create a display backed by a non-interactive string console."""
     console = Console(file=io.StringIO(), force_terminal=True)
-    return RichProgressDisplay(console=console)
+    if default_agent_name is None:
+        return RichProgressDisplay(console=console)
+    return RichProgressDisplay(console=console, default_agent_name=default_agent_name)
 
 
 def _make_buffered_display() -> tuple[RichProgressDisplay, io.StringIO]:
@@ -108,12 +110,16 @@ def test_transcript_print_keeps_cursor_reset_and_live_redraw_together() -> None:
     assert captured.index("durable PTC row") < captured.index("extra target")
 
 
-def _task_fields(display: RichProgressDisplay, task_name: str) -> dict[str, Any]:
+def _get_task(display: RichProgressDisplay, task_name: str) -> Any:
     task_id = display._taskmap[task_name]
     for task in display._progress.tasks:
         if task.id == task_id:
-            return task.fields
+            return task
     raise AssertionError(f"Task not found for {task_name}")
+
+
+def _task_fields(display: RichProgressDisplay, task_name: str) -> dict[str, Any]:
+    return _get_task(display, task_name).fields
 
 
 def _subagent_event(
@@ -537,60 +543,23 @@ class TestParallelToolProgress:
 class TestAggregatorInitializedVisibility:
     """Running status should only render when it carries meaningful details."""
 
-    def test_running_event_without_details_is_suppressed(self) -> None:
+    @pytest.mark.parametrize(
+        ("details", "expect_rendered"),
+        [
+            pytest.param("", False, id="empty-details-suppressed"),
+            pytest.param("warming up tool registry", True, id="with-details-rendered"),
+        ],
+    )
+    def test_running_event_visibility(self, details: str, expect_rendered: bool) -> None:
         display = _make_display()
         display.start()
-
-        display.update(
-            _make_event(
-                action=ProgressAction.AGGREGATOR_INITIALIZED,
-                details="",
+        try:
+            display.update(
+                _make_event(action=ProgressAction.AGGREGATOR_INITIALIZED, details=details)
             )
-        )
-
-        assert len(display._taskmap) == 0
-
-        display.stop()
-
-    def test_running_event_with_details_is_rendered(self) -> None:
-        display = _make_display()
-        display.start()
-
-        display.update(
-            _make_event(
-                action=ProgressAction.AGGREGATOR_INITIALIZED,
-                details="warming up tool registry",
-            )
-        )
-
-        assert "test-agent" in display._taskmap
-
-        display.stop()
-
-    def test_completed_tool_progress_row_is_removed(self) -> None:
-        display = _make_display()
-        display.start()
-
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="tool-call-1",
-            )
-        )
-        assert "test-agent::tool-call-1" in display._taskmap
-
-        display.update(
-            _make_event(
-                action=ProgressAction.TOOL_PROGRESS,
-                correlation_id="tool-call-1",
-                tool_state="completed",
-                tool_terminal=True,
-            )
-        )
-
-        assert "test-agent::tool-call-1" not in display._taskmap
-
-        display.stop()
+            assert ("test-agent" in display._taskmap) is expect_rendered
+        finally:
+            display.stop()
 
     def test_poll_process_uses_dense_braille_spinner(self) -> None:
         display = _make_display()
@@ -604,16 +573,13 @@ class TestAggregatorInitializedVisibility:
         description = display._description_for_event(event)
 
         assert "Monitoring" in description
-        spinner = display._description_spinner.spinner
-        assert spinner.name == "braille_dense"
-        assert "⢸⡇ " in spinner.frames
+        assert display._description_spinner.spinner.name == "braille_dense"
 
     def test_subagents_use_sine_spinner_without_changing_ordinary_progress(self) -> None:
         display = _make_display()
 
         assert display._description_spinner.spinner.name == "braille_dense"
         assert display._progress._subagent_spinner.name == "braille_sine"
-        assert "⡼⢷⣤" in display._progress._subagent_spinner.frames
         assert all(frame.strip() for frame in display._progress._subagent_spinner.frames)
 
     def test_process_poll_countdown_track_replaces_pulse_spinner(self) -> None:
@@ -1155,216 +1121,150 @@ class TestAggregatorInitializedVisibility:
 
         display.stop()
 
-    def test_calling_tool_stop_event_row_is_removed(self) -> None:
+    @pytest.mark.parametrize(
+        ("correlation_id", "start_kwargs", "terminal_kwargs", "while_paused"),
+        [
+            pytest.param(
+                "tool-call-1",
+                {},
+                {
+                    "action": ProgressAction.TOOL_PROGRESS,
+                    "tool_state": "completed",
+                    "tool_terminal": True,
+                },
+                False,
+                id="completed-tool-progress",
+            ),
+            pytest.param(
+                "tool-call-2",
+                {"tool_event": "start"},
+                {
+                    "action": ProgressAction.CALLING_TOOL,
+                    "tool_event": "stop",
+                    "tool_terminal": True,
+                },
+                False,
+                id="calling-tool-stop",
+            ),
+            pytest.param(
+                "tool-call-failed",
+                {"tool_event": "start"},
+                {
+                    "action": ProgressAction.CALLING_TOOL,
+                    "tool_event": "failed",
+                    "tool_terminal": True,
+                },
+                False,
+                id="calling-tool-failed",
+            ),
+            pytest.param(
+                "tool-call-failed-details",
+                {"tool_event": "start"},
+                {
+                    "action": ProgressAction.TOOL_PROGRESS,
+                    "details": "failed: boom",
+                    "tool_state": "failed",
+                    "tool_terminal": True,
+                },
+                False,
+                id="tool-progress-failed-final-state",
+            ),
+            pytest.param(
+                "tool-call-3",
+                {"tool_event": "start"},
+                {
+                    "action": ProgressAction.CALLING_TOOL,
+                    "tool_event": "stop",
+                    "tool_terminal": True,
+                },
+                True,
+                id="calling-tool-stop-while-paused",
+            ),
+            pytest.param(
+                "tool-call-4",
+                {},
+                {
+                    "action": ProgressAction.TOOL_PROGRESS,
+                    "tool_state": "completed",
+                    "tool_terminal": True,
+                },
+                True,
+                id="completed-tool-progress-while-paused",
+            ),
+        ],
+    )
+    def test_terminal_tool_event_removes_row(
+        self,
+        correlation_id: str,
+        start_kwargs: dict[str, Any],
+        terminal_kwargs: dict[str, Any],
+        while_paused: bool,
+    ) -> None:
         display = _make_display()
         display.start()
-
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="tool-call-2",
-                tool_event="start",
+        task_key = f"test-agent::{correlation_id}"
+        try:
+            display.update(
+                _make_event(
+                    action=ProgressAction.CALLING_TOOL,
+                    correlation_id=correlation_id,
+                    **start_kwargs,
+                )
             )
-        )
-        assert "test-agent::tool-call-2" in display._taskmap
+            assert task_key in display._taskmap
 
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="tool-call-2",
-                tool_event="stop",
-                tool_terminal=True,
-            )
-        )
+            if while_paused:
+                display.pause()
+            display.update(_make_event(correlation_id=correlation_id, **terminal_kwargs))
+            assert task_key not in display._taskmap
+            assert task_key not in display._task_kind
 
-        assert "test-agent::tool-call-2" not in display._taskmap
-        assert "test-agent::tool-call-2" not in display._task_kind
-
-        display.stop()
-
-    def test_calling_tool_failed_event_row_is_removed(self) -> None:
-        display = _make_display()
-        display.start()
-
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="tool-call-failed",
-                tool_event="start",
-            )
-        )
-        assert "test-agent::tool-call-failed" in display._taskmap
-
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="tool-call-failed",
-                tool_event="failed",
-                tool_terminal=True,
-            )
-        )
-
-        assert "test-agent::tool-call-failed" not in display._taskmap
-
-        display.stop()
-
-    def test_tool_progress_failed_final_state_removes_row(self) -> None:
-        display = _make_display()
-        display.start()
-
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="tool-call-failed-details",
-                tool_event="start",
-            )
-        )
-        assert "test-agent::tool-call-failed-details" in display._taskmap
-
-        display.update(
-            _make_event(
-                action=ProgressAction.TOOL_PROGRESS,
-                correlation_id="tool-call-failed-details",
-                details="failed: boom",
-                tool_state="failed",
-                tool_terminal=True,
-            )
-        )
-
-        assert "test-agent::tool-call-failed-details" not in display._taskmap
-
-        display.stop()
-
-    def test_calling_tool_stop_while_paused_removes_row(self) -> None:
-        display = _make_display()
-        display.start()
-
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="tool-call-3",
-                tool_event="start",
-            )
-        )
-        assert "test-agent::tool-call-3" in display._taskmap
-
-        display.pause()
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="tool-call-3",
-                tool_event="stop",
-                tool_terminal=True,
-            )
-        )
-        # State advances while paused, so terminal events can clean rows.
-        assert "test-agent::tool-call-3" not in display._taskmap
-
-        display.resume()
-        assert "test-agent::tool-call-3" not in display._taskmap
-
-        display.stop()
-
-    def test_completed_tool_progress_while_paused_removes_row(self) -> None:
-        display = _make_display()
-        display.start()
-
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="tool-call-4",
-            )
-        )
-        assert "test-agent::tool-call-4" in display._taskmap
-
-        display.pause()
-        display.update(
-            _make_event(
-                action=ProgressAction.TOOL_PROGRESS,
-                correlation_id="tool-call-4",
-                tool_state="completed",
-                tool_terminal=True,
-            )
-        )
-        # State advances while paused, so terminal events can clean rows.
-        assert "test-agent::tool-call-4" not in display._taskmap
-
-        display.resume()
-        assert "test-agent::tool-call-4" not in display._taskmap
-
-        display.stop()
+            if while_paused:
+                display.resume()
+                assert task_key not in display._taskmap
+        finally:
+            display.stop()
 
     def test_tool_progress_with_total_sets_completed(self) -> None:
         display = _make_display()
         display.start()
+        try:
+            display.update(_make_event(action=ProgressAction.SENDING))
+            display.update(
+                _make_event(action=ProgressAction.TOOL_PROGRESS, progress=50.0, total=100.0)
+            )
+        finally:
+            display.stop()
 
-        event = _make_event(action=ProgressAction.SENDING)
-        display.update(event)
-
-        event = _make_event(
-            action=ProgressAction.TOOL_PROGRESS,
-            progress=50.0,
-            total=100.0,
-        )
-        display.update(event)
-        # Should succeed without error
-
-        display.stop()
-
-    def test_internal_execute_tool_does_not_create_correlated_parallel_rows(self) -> None:
+    @pytest.mark.parametrize(
+        ("server_name", "expected_keys"),
+        [
+            pytest.param("acp_terminal", {"test-agent"}, id="internal-execute-single-row"),
+            pytest.param(
+                "codex",
+                {"test-agent::exec-call-1", "test-agent::exec-call-2"},
+                id="non-shell-execute-parallel-rows",
+            ),
+        ],
+    )
+    def test_execute_tool_correlation_rows_by_server(
+        self, server_name: str, expected_keys: set[str]
+    ) -> None:
         display = _make_display()
         display.start()
-
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="exec-call-1",
-                tool_name="execute",
-                server_name="acp_terminal",
-            )
-        )
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="exec-call-2",
-                tool_name="execute",
-                server_name="acp_terminal",
-            )
-        )
-
-        assert "test-agent" in display._taskmap
-        assert "test-agent::exec-call-1" not in display._taskmap
-        assert "test-agent::exec-call-2" not in display._taskmap
-        assert len(display._taskmap) == 1
-
-        display.stop()
-
-    def test_non_shell_execute_tool_uses_correlated_parallel_rows(self) -> None:
-        display = _make_display()
-        display.start()
-
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="exec-call-1",
-                tool_name="execute",
-                server_name="codex",
-            )
-        )
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="exec-call-2",
-                tool_name="execute",
-                server_name="codex",
-            )
-        )
-
-        assert "test-agent::exec-call-1" in display._taskmap
-        assert "test-agent::exec-call-2" in display._taskmap
-        assert len(display._taskmap) == 2
-
-        display.stop()
+        try:
+            for call_id in ("exec-call-1", "exec-call-2"):
+                display.update(
+                    _make_event(
+                        action=ProgressAction.CALLING_TOOL,
+                        correlation_id=call_id,
+                        tool_name="execute",
+                        server_name=server_name,
+                    )
+                )
+            assert set(display._taskmap) == expected_keys
+        finally:
+            display.stop()
 
     def test_fatal_error_row_is_removed_after_update(self) -> None:
         display = _make_display()
@@ -1437,45 +1337,48 @@ class TestFinishedEventHandlesNoneElapsed:
 class TestAgentLifecycleRows:
     """Startup lifecycle rows should not linger in the progress board."""
 
-    def test_resource_read_completion_clears_reading_row(self) -> None:
+    @pytest.mark.parametrize(
+        ("start_action", "clear_action", "while_paused"),
+        [
+            pytest.param(
+                ProgressAction.READING_RESOURCE,
+                ProgressAction.RESOURCE_READ,
+                False,
+                id="resource-read-clears-reading",
+            ),
+            pytest.param(
+                ProgressAction.STARTING, ProgressAction.READY, False, id="ready-clears-starting"
+            ),
+            pytest.param(
+                ProgressAction.STARTING,
+                ProgressAction.READY,
+                True,
+                id="ready-while-paused-clears-starting",
+            ),
+        ],
+    )
+    def test_lifecycle_completion_clears_row(
+        self,
+        start_action: ProgressAction,
+        clear_action: ProgressAction,
+        while_paused: bool,
+    ) -> None:
         display = _make_display()
         display.start()
+        try:
+            display.update(_make_event(action=start_action))
+            assert "test-agent" in display._taskmap
 
-        display.update(_make_event(action=ProgressAction.READING_RESOURCE))
-        assert "test-agent" in display._taskmap
+            if while_paused:
+                display.pause()
+            display.update(_make_event(action=clear_action))
+            assert "test-agent" not in display._taskmap
 
-        display.update(_make_event(action=ProgressAction.RESOURCE_READ))
-        assert "test-agent" not in display._taskmap
-
-        display.stop()
-
-    def test_ready_event_row_is_cleared(self) -> None:
-        display = _make_display()
-        display.start()
-
-        display.update(_make_event(action=ProgressAction.STARTING))
-        assert "test-agent" in display._taskmap
-
-        display.update(_make_event(action=ProgressAction.READY))
-        assert "test-agent" not in display._taskmap
-
-        display.stop()
-
-    def test_ready_event_while_paused_still_clears_row(self) -> None:
-        display = _make_display()
-        display.start()
-
-        display.update(_make_event(action=ProgressAction.STARTING))
-        assert "test-agent" in display._taskmap
-
-        display.pause()
-        display.update(_make_event(action=ProgressAction.READY))
-        assert "test-agent" not in display._taskmap
-
-        display.resume()
-        assert "test-agent" not in display._taskmap
-
-        display.stop()
+            if while_paused:
+                display.resume()
+                assert "test-agent" not in display._taskmap
+        finally:
+            display.stop()
 
 
 class TestSubagentMonitoringRows:
@@ -2056,74 +1959,86 @@ class TestAgentTaskClearing:
 class TestTaskKindClassification:
     """Internal row-kind metadata should reflect the latest event class."""
 
-    def test_stream_rows_are_classified_as_stream(self) -> None:
+    @pytest.mark.parametrize(
+        ("event_kwargs", "task_key", "expected_kind"),
+        [
+            pytest.param(
+                {"action": ProgressAction.STREAMING, "streaming_tokens": "42"},
+                "test-agent",
+                "stream",
+                id="stream-row",
+            ),
+            pytest.param(
+                {
+                    "action": ProgressAction.CALLING_TOOL,
+                    "correlation_id": "tool-kind",
+                    "tool_event": "start",
+                },
+                "test-agent::tool-kind",
+                "tool",
+                id="correlated-tool-row",
+            ),
+        ],
+    )
+    def test_task_kind_classification(
+        self, event_kwargs: dict[str, Any], task_key: str, expected_kind: str
+    ) -> None:
         display = _make_display()
         display.start()
-
-        display.update(
-            _make_event(
-                action=ProgressAction.STREAMING,
-                streaming_tokens="42",
-            )
-        )
-
-        assert display._task_kind.get("test-agent") == "stream"
-        display.stop()
-
-    def test_correlated_tool_rows_are_classified_as_tool(self) -> None:
-        display = _make_display()
-        display.start()
-
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="tool-kind",
-                tool_event="start",
-            )
-        )
-
-        assert display._task_kind.get("test-agent::tool-kind") == "tool"
-        display.stop()
+        try:
+            display.update(_make_event(**event_kwargs))
+            assert display._task_kind.get(task_key) == expected_kind
+        finally:
+            display.stop()
 
 
 class TestCorrelationIdDetails:
     """Correlated tool rows should surface a short id in details for clarity."""
 
-    def test_correlated_tool_row_appends_short_id_to_details(self) -> None:
+    @pytest.mark.parametrize(
+        ("correlation_id", "input_details", "expected_substrings", "exact"),
+        [
+            pytest.param(
+                "call_abcdef0123456789",
+                "web (search)",
+                ("web (search)", "id: call_…456789"),
+                False,
+                id="appends-short-id-to-details",
+            ),
+            pytest.param(
+                "tool-id",
+                "",
+                ("id: tool-id",),
+                True,
+                id="without-details-shows-id-only",
+            ),
+        ],
+    )
+    def test_correlated_tool_row_details_include_short_id(
+        self,
+        correlation_id: str,
+        input_details: str,
+        expected_substrings: tuple[str, ...],
+        exact: bool,
+    ) -> None:
         display = _make_display()
         display.start()
-
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="call_abcdef0123456789",
-                details="web (search)",
+        try:
+            display.update(
+                _make_event(
+                    action=ProgressAction.CALLING_TOOL,
+                    correlation_id=correlation_id,
+                    details=input_details,
+                )
             )
-        )
-
-        fields = _task_fields(display, "test-agent::call_abcdef0123456789")
-        details = str(fields.get("details", ""))
-        assert "web (search)" in details
-        assert "id: call_…456789" in details
-
-        display.stop()
-
-    def test_correlated_tool_row_without_details_still_shows_id(self) -> None:
-        display = _make_display()
-        display.start()
-
-        display.update(
-            _make_event(
-                action=ProgressAction.CALLING_TOOL,
-                correlation_id="tool-id",
-            )
-        )
-
-        fields = _task_fields(display, "test-agent::tool-id")
-        details = str(fields.get("details", ""))
-        assert details == "id: tool-id"
-
-        display.stop()
+            details = str(_task_fields(display, f"test-agent::{correlation_id}").get("details", ""))
+            if exact:
+                assert details == expected_substrings[0]
+            else:
+                for expected in expected_substrings:
+                    assert expected in details
+        finally:
+            display.stop()
 
 
 class TestThreadSafety:

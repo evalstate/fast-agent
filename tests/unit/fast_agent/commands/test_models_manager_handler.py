@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, runtime_checkable
 
 import pytest
 import yaml
@@ -14,6 +13,7 @@ from fast_agent.commands.handlers import models_manager
 from fast_agent.config import Settings
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.provider_types import Provider
+from tests.support.command_stubs import StubCommandIO
 
 
 class _StubAgentProvider:
@@ -52,90 +52,6 @@ class _StubAgentProvider:
         return {}
 
 
-@runtime_checkable
-class _HasText(Protocol):
-    text: object
-
-
-class _StubCommandIO:
-    def __init__(
-        self,
-        *,
-        text_responses: list[str | None] | None = None,
-        selection_responses: list[str | None] | None = None,
-        model_selection_responses: list[str | None] | None = None,
-    ) -> None:
-        self._text_responses = list(text_responses or [])
-        self._selection_responses = list(selection_responses or [])
-        self._model_selection_responses = list(model_selection_responses or [])
-        self.emitted_messages: list[_HasText] = []
-        self.last_initial_provider: str | None = None
-        self.last_default_model: str | None = None
-
-    async def emit(self, message: object) -> None:
-        assert isinstance(message, _HasText)
-        self.emitted_messages.append(message)
-
-    async def prompt_text(
-        self,
-        prompt: str,
-        *,
-        default: str | None = None,
-        allow_empty: bool = True,
-    ) -> str | None:
-        del prompt, allow_empty
-        if self._text_responses:
-            return self._text_responses.pop(0)
-        return default
-
-    async def prompt_selection(
-        self,
-        prompt: str,
-        *,
-        options,
-        allow_cancel: bool = False,
-        default: str | None = None,
-    ) -> str | None:
-        del prompt, options, allow_cancel
-        if self._selection_responses:
-            return self._selection_responses.pop(0)
-        return default
-
-    async def prompt_model_selection(
-        self,
-        *,
-        initial_provider: str | None = None,
-        default_model: str | None = None,
-    ) -> str | None:
-        self.last_initial_provider = initial_provider
-        self.last_default_model = default_model
-        if self._model_selection_responses:
-            return self._model_selection_responses.pop(0)
-        return None
-
-    async def prompt_argument(
-        self,
-        arg_name: str,
-        *,
-        description: str | None = None,
-        required: bool = True,
-    ) -> str | None:
-        del arg_name, description, required
-        return None
-
-    async def display_history_turn(self, *args, **kwargs) -> None:
-        del args, kwargs
-
-    async def display_history_overview(self, *args, **kwargs) -> None:
-        del args, kwargs
-
-    async def display_usage_report(self, *args, **kwargs) -> None:
-        del args, kwargs
-
-    async def display_system_prompt(self, *args, **kwargs) -> None:
-        del args, kwargs
-
-
 @dataclass
 class _StubAgentConfig:
     model: str | None = None
@@ -154,9 +70,8 @@ class _StubAgent:
         self.llm = _StubLlm(model_name=resolved_model) if resolved_model is not None else None
 
 
-def _message_text(message: _HasText) -> str:
-    """Extract stringified message text from dynamically captured command IO output."""
-    return str(message.text)
+def _message_text(message: object) -> str:
+    return str(getattr(message, "text", message))
 
 
 def _write_yaml(path: Path, payload: dict) -> None:
@@ -177,14 +92,14 @@ def _context(settings: Settings, *, agents: dict[str, _StubAgent] | None = None)
     return CommandContext(
         agent_provider=_StubAgentProvider(agents),
         current_agent_name="main",
-        io=_StubCommandIO(),
+        io=StubCommandIO(),
         settings=settings,
     )
 
 
 def _context_with_io(
     settings: Settings,
-    io: _StubCommandIO,
+    io: StubCommandIO,
     *,
     agents: dict[str, _StubAgent] | None = None,
 ) -> CommandContext:
@@ -648,16 +563,9 @@ async def test_models_unknown_action_uses_catalog_message() -> None:
     assert "Did you mean: `catalog`" in rendered
 
 
-def test_parse_catalog_arguments_accepts_provider_and_all_flag() -> None:
-    parsed = models_manager._parse_catalog_arguments("anthropic --all")
-
-    assert parsed.provider_name == "anthropic"
-    assert parsed.show_all is True
-    assert parsed.error is None
-
-
-def test_parse_catalog_arguments_accepts_repeated_all_flag() -> None:
-    parsed = models_manager._parse_catalog_arguments("--all anthropic --all")
+@pytest.mark.parametrize("raw_args", ["anthropic --all", "--all anthropic --all"])
+def test_parse_catalog_arguments_accepts_provider_and_all_flag(raw_args: str) -> None:
+    parsed = models_manager._parse_catalog_arguments(raw_args)
 
     assert parsed.provider_name == "anthropic"
     assert parsed.show_all is True
@@ -734,12 +642,24 @@ async def test_model_catalog_error_uses_model_surface() -> None:
     assert "Usage: /model catalog <provider> [--all]" in rendered
 
 
-def test_parse_catalog_arguments_rejects_extra_provider() -> None:
-    parsed = models_manager._parse_catalog_arguments("anthropic openai")
-
+@pytest.mark.parametrize(
+    ("raw_args", "expected_error"),
+    [
+        ("anthropic openai", "Only one provider may be specified."),
+        ('"" --all', None),
+        ('anthropic "unterminated', "Invalid catalog arguments: No closing quotation"),
+    ],
+)
+def test_parse_catalog_arguments_errors(raw_args: str, expected_error: str | None) -> None:
+    parsed = models_manager._parse_catalog_arguments(raw_args)
     assert parsed.provider_name is None
     assert parsed.show_all is False
-    assert parsed.error == "Only one provider may be specified."
+    if expected_error is None:
+        catalog_action = get_command_action_spec("model", "catalog")
+        assert catalog_action is not None
+        assert parsed.error == f"Usage: {catalog_action.usage}"
+    else:
+        assert parsed.error == expected_error
 
 
 def test_assign_catalog_provider_reports_duplicate_provider() -> None:
@@ -751,24 +671,6 @@ def test_assign_catalog_provider_reports_duplicate_provider() -> None:
 
     assert assigned.provider_name == "anthropic"
     assert assigned.error == "Only one provider may be specified."
-
-
-def test_parse_catalog_arguments_rejects_empty_provider() -> None:
-    parsed = models_manager._parse_catalog_arguments('"" --all')
-    catalog_action = get_command_action_spec("model", "catalog")
-
-    assert parsed.provider_name is None
-    assert parsed.show_all is False
-    assert catalog_action is not None
-    assert parsed.error == f"Usage: {catalog_action.usage}"
-
-
-def test_parse_catalog_arguments_reports_split_errors() -> None:
-    parsed = models_manager._parse_catalog_arguments('anthropic "unterminated')
-
-    assert parsed.provider_name is None
-    assert parsed.show_all is False
-    assert parsed.error == "Invalid catalog arguments: No closing quotation"
 
 
 @pytest.mark.asyncio
@@ -819,7 +721,7 @@ async def test_models_aliases_set_uses_model_selector_for_existing_alias(tmp_pat
         },
     )
 
-    io = _StubCommandIO(model_selection_responses=["claude-haiku-4-5"])
+    io = StubCommandIO(model_selection_responses=["claude-haiku-4-5"])
 
     previous_cwd = Path.cwd()
     try:
@@ -859,7 +761,7 @@ async def test_models_aliases_set_reopens_vertex_selection_for_vertex_model(tmp_
         },
     )
 
-    io = _StubCommandIO(model_selection_responses=["anthropic-vertex.claude-sonnet-4-6"])
+    io = StubCommandIO(model_selection_responses=["anthropic-vertex.claude-sonnet-4-6"])
 
     previous_cwd = Path.cwd()
     try:
@@ -884,7 +786,7 @@ async def test_models_aliases_set_can_create_new_alias_interactively(tmp_path: P
     home = workspace / ".fast-agent"
     workspace.mkdir(parents=True)
 
-    io = _StubCommandIO(
+    io = StubCommandIO(
         text_responses=["$custom.review"],
         model_selection_responses=["gpt-4.1-mini"],
     )
@@ -927,7 +829,7 @@ async def test_models_aliases_set_can_choose_existing_alias_by_number(tmp_path: 
         },
     )
 
-    io = _StubCommandIO(
+    io = StubCommandIO(
         selection_responses=["1"],
         model_selection_responses=["gpt-4.1-mini"],
     )
@@ -946,10 +848,8 @@ async def test_models_aliases_set_can_choose_existing_alias_by_number(tmp_path: 
 
     saved = _read_yaml(home / "fast-agent.yaml")
     assert saved["model_references"]["system"]["fast"] == "gpt-4.1-mini"
-    assert io.emitted_messages
-    assert (
-        _message_text(io.emitted_messages[0]).find(str((home / "fast-agent.yaml").resolve())) != -1
-    )
+    assert io.emitted
+    assert _message_text(io.emitted[0]).find(str((home / "fast-agent.yaml").resolve())) != -1
 
     rendered = str(outcome.messages[0].text)
     assert "old: claude-sonnet-4-5" in rendered
@@ -1028,130 +928,101 @@ async def test_models_aliases_set_dry_run_is_deterministic(tmp_path: Path) -> No
     assert "Dry run only (no files changed)" in rendered
 
 
-def test_models_references_parser_accepts_equals_target_form() -> None:
-    parsed = models_manager._parse_references_arguments(
-        "set $system.fast claude-haiku-4-5 --target=project --dry-run"
-    )
-
-    assert parsed.mode == "mutate"
+@pytest.mark.parametrize(
+    ("raw_args", "mode", "target", "dry_run"),
+    [
+        ("set $system.fast claude-haiku-4-5 --target=project --dry-run", "mutate", "project", True),
+        ("LIST", "list", None, None),
+        ("set $system.fast claude-haiku-4-5 --target PROJECT", "mutate", "project", False),
+        ('set " $system.fast " " claude-haiku-4-5 "', "mutate", None, False),
+    ],
+)
+def test_models_references_parser_valid_cases(
+    raw_args: str, mode: str, target: str | None, dry_run: bool | None
+) -> None:
+    parsed = models_manager._parse_references_arguments(raw_args)
+    assert parsed.mode == mode
     assert parsed.error is None
-    assert parsed.mutation is not None
-    assert parsed.mutation.operation == "set"
-    assert parsed.mutation.target == "project"
-    assert parsed.mutation.dry_run is True
-
-
-def test_models_references_parser_normalizes_subcommand_case() -> None:
-    parsed = models_manager._parse_references_arguments("LIST")
-
-    assert parsed.mode == "list"
-    assert parsed.error is None
-    assert parsed.mutation is None
+    if mode == "list":
+        assert parsed.mutation is None
+    else:
+        assert parsed.mutation is not None
+        assert parsed.mutation.operation == "set"
+        if target is not None:
+            assert parsed.mutation.target == target
+        assert parsed.mutation.dry_run is dry_run
+        assert parsed.mutation.token == "$system.fast"
+        assert parsed.mutation.model_spec == "claude-haiku-4-5"
 
 
 @pytest.mark.asyncio
-async def test_prompt_for_existing_reference_selection_normalizes_selection(
-    tmp_path: Path,
-) -> None:
-    io = _StubCommandIO(selection_responses=[" NEW "])
-    ctx = _context_with_io(Settings(), io)
-
+async def test_prompt_for_existing_reference_selection_normalizes_selection(tmp_path: Path) -> None:
+    io = StubCommandIO(selection_responses=[" NEW "])
     selection = await models_manager._prompt_for_existing_reference_selection(
-        ctx,
+        _context_with_io(Settings(), io),
         rows=[("$system.fast", "claude-haiku-4-5")],
         target_path=tmp_path / "fast-agent.yaml",
         prompt="Reference:",
         include_new=True,
     )
-
     assert selection == "new"
 
 
-def test_models_references_parser_normalizes_target_value() -> None:
-    parsed = models_manager._parse_references_arguments(
-        "set $system.fast claude-haiku-4-5 --target PROJECT"
-    )
-
-    assert parsed.error is None
-    assert parsed.mutation is not None
-    assert parsed.mutation.target == "project"
-
-
-def test_models_references_parser_rejects_invalid_target_consistently() -> None:
-    cases = [
-        "set $system.fast claude-haiku-4-5 --target user",
-        "set $system.fast claude-haiku-4-5 --target=user",
-    ]
-
-    for argument in cases:
-        parsed = models_manager._parse_references_arguments(argument)
-
-        assert parsed.mode == "list"
-        assert parsed.mutation is None
-        assert parsed.error == "--target must be either 'env' or 'project'."
-
-
-def test_models_references_parser_rejects_duplicate_target() -> None:
-    cases = [
-        "set $system.fast claude-haiku-4-5 --target env --target project",
-        "set $system.fast claude-haiku-4-5 --target=env --target=project",
-    ]
-
-    for argument in cases:
-        parsed = models_manager._parse_references_arguments(argument)
-
-        assert parsed.mode == "list"
-        assert parsed.mutation is None
-        assert parsed.error == "Duplicate option: --target"
-
-
-def test_models_references_parser_rejects_missing_target_value_consistently() -> None:
-    cases = [
-        "set $system.fast claude-haiku-4-5 --target",
-        "set $system.fast claude-haiku-4-5 --target=",
-        'set $system.fast claude-haiku-4-5 --target ""',
-        "set $system.fast claude-haiku-4-5 --target --dry-run",
-    ]
-
-    for argument in cases:
-        parsed = models_manager._parse_references_arguments(argument)
-
-        assert parsed.mode == "list"
-        assert parsed.mutation is None
-        assert parsed.error == "Missing value for --target (expected env or project)"
-
-
-def test_models_references_parser_rejects_empty_positionals() -> None:
-    cases = [
-        'set "" claude-haiku-4-5',
-        'set $system.fast ""',
-        'unset ""',
-    ]
-
-    for argument in cases:
-        parsed = models_manager._parse_references_arguments(argument)
-
-        assert parsed.mode == "list"
-        assert parsed.mutation is None
-        assert parsed.error == "Reference positional arguments cannot be empty."
-
-
-def test_models_references_parser_strips_quoted_positionals() -> None:
-    parsed = models_manager._parse_references_arguments('set " $system.fast " " claude-haiku-4-5 "')
-
-    assert parsed.error is None
-    assert parsed.mutation is not None
-    assert parsed.mutation.token == "$system.fast"
-    assert parsed.mutation.model_spec == "claude-haiku-4-5"
-
-
-def test_models_references_parser_reports_shell_quoting_errors() -> None:
-    parsed = models_manager._parse_references_arguments('set "$system.fast')
-
+@pytest.mark.parametrize(
+    ("raw_args", "expected_error", "prefix"),
+    [
+        (
+            "set $system.fast claude-haiku-4-5 --target user",
+            "--target must be either 'env' or 'project'.",
+            False,
+        ),
+        (
+            "set $system.fast claude-haiku-4-5 --target=user",
+            "--target must be either 'env' or 'project'.",
+            False,
+        ),
+        (
+            "set $system.fast claude-haiku-4-5 --target env --target project",
+            "Duplicate option: --target",
+            False,
+        ),
+        (
+            "set $system.fast claude-haiku-4-5 --target=env --target=project",
+            "Duplicate option: --target",
+            False,
+        ),
+        (
+            "set $system.fast claude-haiku-4-5 --target",
+            "Missing value for --target (expected env or project)",
+            False,
+        ),
+        (
+            "set $system.fast claude-haiku-4-5 --target=",
+            "Missing value for --target (expected env or project)",
+            False,
+        ),
+        (
+            'set $system.fast claude-haiku-4-5 --target ""',
+            "Missing value for --target (expected env or project)",
+            False,
+        ),
+        (
+            "set $system.fast claude-haiku-4-5 --target --dry-run",
+            "Missing value for --target (expected env or project)",
+            False,
+        ),
+        ('set "" claude-haiku-4-5', "Reference positional arguments cannot be empty.", False),
+        ('set $system.fast ""', "Reference positional arguments cannot be empty.", False),
+        ('unset ""', "Reference positional arguments cannot be empty.", False),
+        ('set "$system.fast', "Invalid references arguments:", True),
+    ],
+)
+def test_models_references_parser_errors(raw_args: str, expected_error: str, prefix: bool) -> None:
+    parsed = models_manager._parse_references_arguments(raw_args)
     assert parsed.mode == "list"
     assert parsed.mutation is None
     assert parsed.error is not None
-    assert parsed.error.startswith("Invalid references arguments:")
+    assert parsed.error.startswith(expected_error) if prefix else parsed.error == expected_error
 
 
 @pytest.mark.asyncio

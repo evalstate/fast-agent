@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, cast
 
+from fast_agent.acp.slash.command_runner import run_shared_command
 from fast_agent.commands.handlers import session_export as session_export_handlers
 from fast_agent.commands.handlers import sessions as sessions_handlers
 from fast_agent.commands.renderers.session_markdown import render_session_list_markdown
@@ -72,63 +73,6 @@ async def _handle_session_list_intent(
     return render_session_list(handler)
 
 
-async def _handle_session_new_intent(
-    handler: "SlashCommandHandler",
-    intent: SessionCommandIntent,
-) -> str:
-    return await handle_session_new(handler, intent.argument)
-
-
-async def _handle_session_resume_intent(
-    handler: "SlashCommandHandler",
-    intent: SessionCommandIntent,
-) -> str:
-    return await handle_session_resume(handler, intent.argument)
-
-
-async def _handle_session_title_intent(
-    handler: "SlashCommandHandler",
-    intent: SessionCommandIntent,
-) -> str:
-    return await handle_session_title(handler, intent.argument)
-
-
-async def _handle_session_fork_intent(
-    handler: "SlashCommandHandler",
-    intent: SessionCommandIntent,
-) -> str:
-    return await handle_session_fork(handler, intent.argument)
-
-
-async def _handle_session_delete_intent(
-    handler: "SlashCommandHandler",
-    intent: SessionCommandIntent,
-) -> str:
-    return await handle_session_delete(handler, intent.argument)
-
-
-async def _handle_session_pin_intent(
-    handler: "SlashCommandHandler",
-    intent: SessionCommandIntent,
-) -> str:
-    return await handle_session_pin(handler, title=intent.pin_title)
-
-
-async def _handle_session_unpin_intent(
-    handler: "SlashCommandHandler",
-    intent: SessionCommandIntent,
-) -> str:
-    del intent
-    return await handle_session_unpin(handler)
-
-
-async def _handle_session_export_intent(
-    handler: "SlashCommandHandler",
-    intent: SessionCommandIntent,
-) -> str:
-    return await handle_session_export(handler, intent)
-
-
 async def _handle_session_error_intent(
     handler: "SlashCommandHandler",
     intent: SessionCommandIntent,
@@ -148,14 +92,14 @@ async def _handle_unknown_session_intent(
 _SESSION_ACTION_HANDLERS: dict[SessionAction, _SessionActionHandler] = {
     "help": _handle_session_list_intent,
     "list": _handle_session_list_intent,
-    "new": _handle_session_new_intent,
-    "resume": _handle_session_resume_intent,
-    "title": _handle_session_title_intent,
-    "fork": _handle_session_fork_intent,
-    "delete": _handle_session_delete_intent,
-    "pin": _handle_session_pin_intent,
-    "unpin": _handle_session_unpin_intent,
-    "export": _handle_session_export_intent,
+    "new": lambda handler, intent: handle_session_new(handler, intent.argument),
+    "resume": lambda handler, intent: handle_session_resume(handler, intent.argument),
+    "title": lambda handler, intent: handle_session_title(handler, intent.argument),
+    "fork": lambda handler, intent: handle_session_fork(handler, intent.argument),
+    "delete": lambda handler, intent: handle_session_delete(handler, intent.argument),
+    "pin": lambda handler, intent: handle_session_pin(handler, title=intent.pin_title),
+    "unpin": lambda handler, _intent: handle_session_unpin(handler),
+    "export": lambda handler, intent: handle_session_export(handler, intent),
     "error": _handle_session_error_intent,
     "unknown": _handle_unknown_session_intent,
 }
@@ -212,13 +156,12 @@ async def handle_session_title(handler: "SlashCommandHandler", argument: str | N
 
 
 async def handle_session_fork(handler: "SlashCommandHandler", argument: str | None) -> str:
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await sessions_handlers.handle_fork_session(
-        ctx,
+    return await run_shared_command(
+        handler,
+        "session fork",
+        sessions_handlers.handle_fork_session,
         title=strip_to_none(argument),
     )
-    return handler._format_outcome_as_markdown(outcome, "session fork", io=io)
 
 
 async def handle_session_new(handler: "SlashCommandHandler", argument: str | None) -> str:
@@ -235,13 +178,12 @@ async def handle_session_new(handler: "SlashCommandHandler", argument: str | Non
 
 
 async def handle_session_delete(handler: "SlashCommandHandler", argument: str | None) -> str:
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await sessions_handlers.handle_clear_sessions(
-        ctx,
+    return await run_shared_command(
+        handler,
+        "session delete",
+        sessions_handlers.handle_clear_sessions,
         target=strip_to_none(argument),
     )
-    return handler._format_outcome_as_markdown(outcome, "session delete", io=io)
 
 
 async def handle_session_pin(
@@ -254,20 +196,15 @@ async def handle_session_pin(
         intent = parse_session_command_intent(f"pin {argument}")
         title = intent.pin_title
 
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await sessions_handlers.handle_pin_session(
-        ctx,
-        title=title,
+    return await run_shared_command(
+        handler, "session pin", sessions_handlers.handle_pin_session, title=title
     )
-    return handler._format_outcome_as_markdown(outcome, "session pin", io=io)
 
 
 async def handle_session_unpin(handler: "SlashCommandHandler") -> str:
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await sessions_handlers.handle_unpin_session(ctx)
-    return handler._format_outcome_as_markdown(outcome, "session unpin", io=io)
+    return await run_shared_command(
+        handler, "session unpin", sessions_handlers.handle_unpin_session
+    )
 
 
 async def handle_session_export(handler: "SlashCommandHandler", intent) -> str:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -64,7 +65,7 @@ from fast_agent.mcp.auth.huggingface import HuggingFaceOAuthOrHubTokenVerifier
 from fast_agent.types import LlmStopReason, PromptMessageExtended
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable
 
     from fast_agent.interfaces import AgentProtocol
 
@@ -383,7 +384,8 @@ class ResearchIntakeAgent(RecordingAgent):
 class RunningFastAgentA2AServer:
     base_url: str
     server: AgentA2AServer
-    created_agents: list[RecordingAgent]
+    created_agents: list[Any]
+    disposed: list[AgentInstance]
 
 
 def _instance(agent: RecordingAgent) -> AgentInstance:
@@ -402,19 +404,108 @@ def _multi_agent_instance(*agents: RecordingAgent) -> AgentInstance:
     )
 
 
-def test_fast_agent_a2a_server_wires_push_notification_callbacks() -> None:
+def _agents_instance(agents: RecordingAgent | tuple[RecordingAgent, ...]) -> AgentInstance:
+    return _multi_agent_instance(*agents) if isinstance(agents, tuple) else _instance(agents)
+
+
+@asynccontextmanager
+async def _running_a2a_server(
+    port: int,
+    wait_for_port,
+    make_agents: Callable[[], RecordingAgent | tuple[RecordingAgent, ...]],
+    *,
+    server_name: str,
+    **server_kwargs: Any,
+) -> AsyncGenerator[RunningFastAgentA2AServer]:
+    """Serve ``make_agents`` over a real uvicorn A2A server, recording created/disposed instances."""
+    host = "127.0.0.1"
+    created_agents: list[Any] = []
+    disposed: list[AgentInstance] = []
+
     async def create_instance() -> AgentInstance:
-        return _instance(RecordingAgent(name="worker"))
+        agents = make_agents()
+        created_agents.append(agents)
+        return _agents_instance(agents)
 
     async def dispose_instance(instance: AgentInstance) -> None:
+        disposed.append(instance)
         await instance.shutdown()
 
-    push_config_store = InMemoryPushNotificationConfigStore()
-    push_sender = RecordingPushNotificationSender()
     server = AgentA2AServer(
-        primary_instance=_instance(RecordingAgent(name="worker")),
+        primary_instance=_agents_instance(make_agents()),
         create_instance=create_instance,
         dispose_instance=dispose_instance,
+        server_name=server_name,
+        host=host,
+        port=port,
+        **server_kwargs,
+    )
+    uvicorn_server = uvicorn.Server(
+        uvicorn.Config(server.asgi_app(), host=host, port=port, log_level="warning")
+    )
+    task = asyncio.create_task(uvicorn_server.serve())
+    await wait_for_port(host, port, timeout=5.0)
+    try:
+        yield RunningFastAgentA2AServer(
+            base_url=f"http://{host}:{port}",
+            server=server,
+            created_agents=created_agents,
+            disposed=disposed,
+        )
+    finally:
+        uvicorn_server.should_exit = True
+        await asyncio.wait_for(task, timeout=5.0)
+        await server.executor.shutdown()
+
+
+def _static_server(
+    agent: RecordingAgent, *, server_name: str, **server_kwargs: Any
+) -> AgentA2AServer:
+    """Build an (unstarted) server for card/auth checks via ``TestClient``."""
+    return AgentA2AServer(
+        primary_instance=_instance(agent),
+        create_instance=lambda: _async_instance(type(agent)(name=agent.name)),
+        dispose_instance=_async_dispose_instance,
+        server_name=server_name,
+        **server_kwargs,
+    )
+
+
+def _remote_agent(
+    name: str, url: str, *, use_history: bool = False, transport: str = "JSONRPC", **a2a_kwargs: Any
+) -> A2ARemoteAgent:
+    return A2ARemoteAgent(
+        config=AgentConfig(name=name, agent_type=AgentType.A2A, use_history=use_history),
+        a2a_config=A2AAgentConfig(url=url, transport=transport, **a2a_kwargs),
+    )
+
+
+def _user(text: str) -> PromptMessageExtended:
+    return PromptMessageExtended(role="user", content=[TextContent(type="text", text=text)])
+
+
+@asynccontextmanager
+async def _jsonrpc_client(base_url: str) -> AsyncGenerator[Any]:
+    http_client = httpx.AsyncClient()
+    client = await create_client(
+        base_url,
+        client_config=ClientConfig(
+            httpx_client=http_client,
+            supported_protocol_bindings=["JSONRPC"],
+        ),
+    )
+    try:
+        yield client
+    finally:
+        await client.close()
+        await http_client.aclose()
+
+
+def test_fast_agent_a2a_server_wires_push_notification_callbacks() -> None:
+    push_config_store = InMemoryPushNotificationConfigStore()
+    push_sender = RecordingPushNotificationSender()
+    server = _static_server(
+        RecordingAgent(name="worker"),
         server_name="fast-agent push test server",
         push_config_store=push_config_store,
         push_sender=push_sender,
@@ -431,46 +522,14 @@ async def fast_agent_a2a_server(
     unused_tcp_port: int,
     wait_for_port,
 ) -> AsyncIterator[RunningFastAgentA2AServer]:
-    host = "127.0.0.1"
-    port = unused_tcp_port
-    created_agents: list[RecordingAgent] = []
-    disposed: list[AgentInstance] = []
-
-    async def create_instance() -> AgentInstance:
-        agent = RecordingAgent(name="worker")
-        created_agents.append(agent)
-        return _instance(agent)
-
-    async def dispose_instance(instance: AgentInstance) -> None:
-        disposed.append(instance)
-        await instance.shutdown()
-
-    bootstrap = _instance(RecordingAgent(name="worker"))
-    server = AgentA2AServer(
-        primary_instance=bootstrap,
-        create_instance=create_instance,
-        dispose_instance=dispose_instance,
+    async with _running_a2a_server(
+        unused_tcp_port,
+        wait_for_port,
+        lambda: RecordingAgent(name="worker"),
         server_name="fast-agent test server",
-        host=host,
-        port=port,
-    )
-    uvicorn_server = uvicorn.Server(
-        uvicorn.Config(server.asgi_app(), host=host, port=port, log_level="warning")
-    )
-    task = asyncio.create_task(uvicorn_server.serve())
-    await wait_for_port(host, port, timeout=5.0)
-
-    try:
-        yield RunningFastAgentA2AServer(
-            base_url=f"http://{host}:{port}",
-            server=server,
-            created_agents=created_agents,
-        )
-    finally:
-        uvicorn_server.should_exit = True
-        await asyncio.wait_for(task, timeout=5.0)
-        await server.executor.shutdown()
-        assert disposed
+    ) as running:
+        yield running
+    assert running.disposed
 
 
 @pytest_asyncio.fixture
@@ -478,46 +537,14 @@ async def streaming_fast_agent_a2a_server(
     unused_tcp_port: int,
     wait_for_port,
 ) -> AsyncIterator[RunningFastAgentA2AServer]:
-    host = "127.0.0.1"
-    port = unused_tcp_port
-    created_agents: list[RecordingAgent] = []
-    disposed: list[AgentInstance] = []
-
-    async def create_instance() -> AgentInstance:
-        agent = StreamingRecordingAgent(name="worker")
-        created_agents.append(agent)
-        return _instance(agent)
-
-    async def dispose_instance(instance: AgentInstance) -> None:
-        disposed.append(instance)
-        await instance.shutdown()
-
-    bootstrap = _instance(StreamingRecordingAgent(name="worker"))
-    server = AgentA2AServer(
-        primary_instance=bootstrap,
-        create_instance=create_instance,
-        dispose_instance=dispose_instance,
+    async with _running_a2a_server(
+        unused_tcp_port,
+        wait_for_port,
+        lambda: StreamingRecordingAgent(name="worker"),
         server_name="fast-agent streaming test server",
-        host=host,
-        port=port,
-    )
-    uvicorn_server = uvicorn.Server(
-        uvicorn.Config(server.asgi_app(), host=host, port=port, log_level="warning")
-    )
-    task = asyncio.create_task(uvicorn_server.serve())
-    await wait_for_port(host, port, timeout=5.0)
-
-    try:
-        yield RunningFastAgentA2AServer(
-            base_url=f"http://{host}:{port}",
-            server=server,
-            created_agents=created_agents,
-        )
-    finally:
-        uvicorn_server.should_exit = True
-        await asyncio.wait_for(task, timeout=5.0)
-        await server.executor.shutdown()
-        assert disposed
+    ) as running:
+        yield running
+    assert running.disposed
 
 
 @pytest_asyncio.fixture
@@ -525,46 +552,14 @@ async def input_required_fast_agent_a2a_server(
     unused_tcp_port: int,
     wait_for_port,
 ) -> AsyncIterator[RunningFastAgentA2AServer]:
-    host = "127.0.0.1"
-    port = unused_tcp_port
-    created_agents: list[RecordingAgent] = []
-    disposed: list[AgentInstance] = []
-
-    async def create_instance() -> AgentInstance:
-        agent = InputRequiredRecordingAgent(name="worker")
-        created_agents.append(agent)
-        return _instance(agent)
-
-    async def dispose_instance(instance: AgentInstance) -> None:
-        disposed.append(instance)
-        await instance.shutdown()
-
-    bootstrap = _instance(InputRequiredRecordingAgent(name="worker"))
-    server = AgentA2AServer(
-        primary_instance=bootstrap,
-        create_instance=create_instance,
-        dispose_instance=dispose_instance,
+    async with _running_a2a_server(
+        unused_tcp_port,
+        wait_for_port,
+        lambda: InputRequiredRecordingAgent(name="worker"),
         server_name="fast-agent input required test server",
-        host=host,
-        port=port,
-    )
-    uvicorn_server = uvicorn.Server(
-        uvicorn.Config(server.asgi_app(), host=host, port=port, log_level="warning")
-    )
-    task = asyncio.create_task(uvicorn_server.serve())
-    await wait_for_port(host, port, timeout=5.0)
-
-    try:
-        yield RunningFastAgentA2AServer(
-            base_url=f"http://{host}:{port}",
-            server=server,
-            created_agents=created_agents,
-        )
-    finally:
-        uvicorn_server.should_exit = True
-        await asyncio.wait_for(task, timeout=5.0)
-        await server.executor.shutdown()
-        assert disposed
+    ) as running:
+        yield running
+    assert running.disposed
 
 
 @pytest.mark.integration
@@ -572,28 +567,11 @@ async def input_required_fast_agent_a2a_server(
 async def test_fast_agent_a2a_server_serves_jsonrpc_agent_with_context_sessions(
     fast_agent_a2a_server: RunningFastAgentA2AServer,
 ) -> None:
-    client = A2ARemoteAgent(
-        config=AgentConfig(name="remote", agent_type=AgentType.A2A, use_history=True),
-        a2a_config=A2AAgentConfig(url=fast_agent_a2a_server.base_url, transport="JSONRPC"),
-    )
+    client = _remote_agent("remote", fast_agent_a2a_server.base_url, use_history=True)
     await client.initialize()
     try:
-        first = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="first")],
-                )
-            ]
-        )
-        second = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="second")],
-                )
-            ]
-        )
+        first = await client.generate_impl([_user("first")])
+        second = await client.generate_impl([_user("second")])
     finally:
         await client.shutdown()
 
@@ -641,30 +619,13 @@ async def test_fast_agent_a2a_server_serves_jsonrpc_agent_with_context_sessions(
 async def test_a2a_remote_agent_without_history_uses_fresh_server_contexts(
     fast_agent_a2a_server: RunningFastAgentA2AServer,
 ) -> None:
-    client = A2ARemoteAgent(
-        config=AgentConfig(name="remote_no_history", agent_type=AgentType.A2A, use_history=False),
-        a2a_config=A2AAgentConfig(url=fast_agent_a2a_server.base_url, transport="JSONRPC"),
-    )
+    client = _remote_agent("remote_no_history", fast_agent_a2a_server.base_url)
     await client.initialize()
     try:
-        first = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="first")],
-                )
-            ]
-        )
+        first = await client.generate_impl([_user("first")])
         first_context_id = client.context_id
         assert first_context_id
-        second = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="second")],
-                )
-            ]
-        )
+        second = await client.generate_impl([_user("second")])
     finally:
         await client.shutdown()
 
@@ -676,137 +637,46 @@ async def test_a2a_remote_agent_without_history_uses_fresh_server_contexts(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_fast_agent_a2a_server_shared_instance_scope_reuses_primary_instance(
+@pytest.mark.parametrize(
+    ("instance_scope", "use_history", "second_text", "created_count", "disposed_count"),
+    [
+        pytest.param("shared", False, "server saw 3: second", 0, None, id="shared_reuses_primary"),
+        pytest.param(
+            "request", True, "server saw 1: second", 2, 2, id="request_disposes_each_turn"
+        ),
+    ],
+)
+async def test_fast_agent_a2a_server_instance_scope(
     unused_tcp_port: int,
     wait_for_port,
+    instance_scope: str,
+    use_history: bool,
+    second_text: str,
+    created_count: int,
+    disposed_count: int | None,
 ) -> None:
-    host = "127.0.0.1"
-    port = unused_tcp_port
-    created_agents: list[RecordingAgent] = []
-
-    async def create_instance() -> AgentInstance:
-        agent = RecordingAgent(name="worker")
-        created_agents.append(agent)
-        return _instance(agent)
-
-    async def dispose_instance(instance: AgentInstance) -> None:
-        await instance.shutdown()
-
-    server = AgentA2AServer(
-        primary_instance=_instance(RecordingAgent(name="worker")),
-        create_instance=create_instance,
-        dispose_instance=dispose_instance,
-        server_name="fast-agent shared scope test server",
-        host=host,
-        port=port,
-        instance_scope="shared",
-    )
-    uvicorn_server = uvicorn.Server(
-        uvicorn.Config(server.asgi_app(), host=host, port=port, log_level="warning")
-    )
-    task = asyncio.create_task(uvicorn_server.serve())
-    await wait_for_port(host, port, timeout=5.0)
-
-    client = A2ARemoteAgent(
-        config=AgentConfig(name="remote_shared", agent_type=AgentType.A2A, use_history=False),
-        a2a_config=A2AAgentConfig(url=f"http://{host}:{port}", transport="JSONRPC"),
-    )
-    await client.initialize()
-    try:
-        first = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="first")],
-                )
-            ]
+    async with _running_a2a_server(
+        unused_tcp_port,
+        wait_for_port,
+        lambda: RecordingAgent(name="worker"),
+        server_name=f"fast-agent {instance_scope} scope test server",
+        instance_scope=instance_scope,
+    ) as running:
+        client = _remote_agent(
+            f"remote_{instance_scope}", running.base_url, use_history=use_history
         )
-        second = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="second")],
-                )
-            ]
-        )
-    finally:
-        await client.shutdown()
-        uvicorn_server.should_exit = True
-        await asyncio.wait_for(task, timeout=5.0)
-        await server.executor.shutdown()
+        await client.initialize()
+        try:
+            first = await client.generate_impl([_user("first")])
+            second = await client.generate_impl([_user("second")])
+        finally:
+            await client.shutdown()
 
     assert first.all_text() == "server saw 1: first"
-    assert second.all_text() == "server saw 3: second"
-    assert not created_agents
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_fast_agent_a2a_server_request_instance_scope_disposes_each_turn(
-    unused_tcp_port: int,
-    wait_for_port,
-) -> None:
-    host = "127.0.0.1"
-    port = unused_tcp_port
-    created_agents: list[RecordingAgent] = []
-    disposed: list[AgentInstance] = []
-
-    async def create_instance() -> AgentInstance:
-        agent = RecordingAgent(name="worker")
-        created_agents.append(agent)
-        return _instance(agent)
-
-    async def dispose_instance(instance: AgentInstance) -> None:
-        disposed.append(instance)
-        await instance.shutdown()
-
-    server = AgentA2AServer(
-        primary_instance=_instance(RecordingAgent(name="worker")),
-        create_instance=create_instance,
-        dispose_instance=dispose_instance,
-        server_name="fast-agent request scope test server",
-        host=host,
-        port=port,
-        instance_scope="request",
-    )
-    uvicorn_server = uvicorn.Server(
-        uvicorn.Config(server.asgi_app(), host=host, port=port, log_level="warning")
-    )
-    task = asyncio.create_task(uvicorn_server.serve())
-    await wait_for_port(host, port, timeout=5.0)
-
-    client = A2ARemoteAgent(
-        config=AgentConfig(name="remote_request", agent_type=AgentType.A2A, use_history=True),
-        a2a_config=A2AAgentConfig(url=f"http://{host}:{port}", transport="JSONRPC"),
-    )
-    await client.initialize()
-    try:
-        first = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="first")],
-                )
-            ]
-        )
-        second = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="second")],
-                )
-            ]
-        )
-    finally:
-        await client.shutdown()
-        uvicorn_server.should_exit = True
-        await asyncio.wait_for(task, timeout=5.0)
-        await server.executor.shutdown()
-
-    assert first.all_text() == "server saw 1: first"
-    assert second.all_text() == "server saw 1: second"
-    assert len(created_agents) == 2
-    assert len(disposed) == 2
+    assert second.all_text() == second_text
+    assert len(running.created_agents) == created_count
+    if disposed_count is not None:
+        assert len(running.disposed) == disposed_count
 
 
 @pytest.mark.integration
@@ -815,11 +685,6 @@ async def test_fast_agent_a2a_server_routes_to_agent_skill_named_in_metadata(
     unused_tcp_port: int,
     wait_for_port,
 ) -> None:
-    host = "127.0.0.1"
-    port = unused_tcp_port
-    created_agents: list[tuple[NamedResponseAgent, NamedResponseAgent]] = []
-    disposed: list[AgentInstance] = []
-
     def agent_pair() -> tuple[NamedResponseAgent, NamedResponseAgent]:
         primary = NamedResponseAgent(name="primary")
         primary.config.default = True
@@ -828,40 +693,16 @@ async def test_fast_agent_a2a_server_routes_to_agent_skill_named_in_metadata(
         specialist.config.description = "Handle specialist work."
         return primary, specialist
 
-    async def create_instance() -> AgentInstance:
-        primary, specialist = agent_pair()
-        created_agents.append((primary, specialist))
-        return _multi_agent_instance(primary, specialist)
-
-    async def dispose_instance(instance: AgentInstance) -> None:
-        disposed.append(instance)
-        await instance.shutdown()
-
-    bootstrap_primary, bootstrap_specialist = agent_pair()
-    server = AgentA2AServer(
-        primary_instance=_multi_agent_instance(bootstrap_primary, bootstrap_specialist),
-        create_instance=create_instance,
-        dispose_instance=dispose_instance,
-        server_name="fast-agent routing test server",
-        host=host,
-        port=port,
-    )
-    uvicorn_server = uvicorn.Server(
-        uvicorn.Config(server.asgi_app(), host=host, port=port, log_level="warning")
-    )
-    task = asyncio.create_task(uvicorn_server.serve())
-    await wait_for_port(host, port, timeout=5.0)
-
-    http_client = httpx.AsyncClient()
-    client = await create_client(
-        f"http://{host}:{port}",
-        client_config=ClientConfig(
-            httpx_client=http_client,
-            supported_protocol_bindings=["JSONRPC"],
-        ),
-    )
     response_text: str | None = None
-    try:
+    async with (
+        _running_a2a_server(
+            unused_tcp_port,
+            wait_for_port,
+            agent_pair,
+            server_name="fast-agent routing test server",
+        ) as running,
+        _jsonrpc_client(running.base_url) as client,
+    ):
         async for event in client.send_message(
             SendMessageRequest(
                 message=Message(
@@ -876,22 +717,16 @@ async def test_fast_agent_a2a_server_routes_to_agent_skill_named_in_metadata(
                 artifact_parts = event.artifact_update.artifact.parts
                 if artifact_parts and artifact_parts[0].HasField("text"):
                     response_text = artifact_parts[0].text
-    finally:
-        await client.close()
-        await http_client.aclose()
-        uvicorn_server.should_exit = True
-        await asyncio.wait_for(task, timeout=5.0)
-        await server.executor.shutdown()
 
-    skills = {skill.id: skill for skill in server.agent_card.skills}
+    skills = {skill.id: skill for skill in running.server.agent_card.skills}
     assert set(skills) == {"primary", "specialist"}
     assert skills["specialist"].description == "Handle specialist work."
     assert response_text == "specialist handled: route this"
-    assert created_agents
-    primary, specialist = created_agents[0]
+    assert running.created_agents
+    primary, specialist = running.created_agents[0]
     assert not primary.received
     assert len(specialist.received) == 1
-    assert disposed
+    assert running.disposed
 
 
 @pytest.mark.integration
@@ -900,38 +735,15 @@ async def test_fast_agent_a2a_server_research_intake_can_refine_or_start_task(
     unused_tcp_port: int,
     wait_for_port,
 ) -> None:
-    host = "127.0.0.1"
-    port = unused_tcp_port
-
-    async def create_instance() -> AgentInstance:
-        return _instance(ResearchIntakeAgent(name="research"))
-
-    async def dispose_instance(instance: AgentInstance) -> None:
-        await instance.shutdown()
-
-    server = AgentA2AServer(
-        primary_instance=_instance(ResearchIntakeAgent(name="research")),
-        create_instance=create_instance,
-        dispose_instance=dispose_instance,
-        server_name="fast-agent research intake test server",
-        host=host,
-        port=port,
-    )
-    uvicorn_server = uvicorn.Server(
-        uvicorn.Config(server.asgi_app(), host=host, port=port, log_level="warning")
-    )
-    task = asyncio.create_task(uvicorn_server.serve())
-    await wait_for_port(host, port, timeout=5.0)
-
-    http_client = httpx.AsyncClient()
-    client = await create_client(
-        f"http://{host}:{port}",
-        client_config=ClientConfig(
-            httpx_client=http_client,
-            supported_protocol_bindings=["JSONRPC"],
-        ),
-    )
-    try:
+    async with (
+        _running_a2a_server(
+            unused_tcp_port,
+            wait_for_port,
+            lambda: ResearchIntakeAgent(name="research"),
+            server_name="fast-agent research intake test server",
+        ) as running,
+        _jsonrpc_client(running.base_url) as client,
+    ):
         refinement_events = [
             event
             async for event in client.send_message(
@@ -956,12 +768,6 @@ async def test_fast_agent_a2a_server_research_intake_can_refine_or_start_task(
                 )
             )
         ]
-    finally:
-        await client.close()
-        await http_client.aclose()
-        uvicorn_server.should_exit = True
-        await asyncio.wait_for(task, timeout=5.0)
-        await server.executor.shutdown()
 
     assert len(refinement_events) == 1
     refinement = refinement_events[0]
@@ -998,66 +804,24 @@ async def test_fast_agent_a2a_server_context_does_not_force_agent_history(
     unused_tcp_port: int,
     wait_for_port,
 ) -> None:
-    host = "127.0.0.1"
-    port = unused_tcp_port
-    created_agents: list[NoHistoryRecordingAgent] = []
-    disposed: list[AgentInstance] = []
-
-    async def create_instance() -> AgentInstance:
-        agent = NoHistoryRecordingAgent(name="worker")
-        created_agents.append(agent)
-        return _instance(agent)
-
-    async def dispose_instance(instance: AgentInstance) -> None:
-        disposed.append(instance)
-        await instance.shutdown()
-
-    server = AgentA2AServer(
-        primary_instance=_instance(NoHistoryRecordingAgent(name="worker")),
-        create_instance=create_instance,
-        dispose_instance=dispose_instance,
+    async with _running_a2a_server(
+        unused_tcp_port,
+        wait_for_port,
+        lambda: NoHistoryRecordingAgent(name="worker"),
         server_name="fast-agent no-history test server",
-        host=host,
-        port=port,
-    )
-    uvicorn_server = uvicorn.Server(
-        uvicorn.Config(server.asgi_app(), host=host, port=port, log_level="warning")
-    )
-    task = asyncio.create_task(uvicorn_server.serve())
-    await wait_for_port(host, port, timeout=5.0)
-
-    client = A2ARemoteAgent(
-        config=AgentConfig(name="remote", agent_type=AgentType.A2A, use_history=False),
-        a2a_config=A2AAgentConfig(url=f"http://{host}:{port}", transport="JSONRPC"),
-    )
-    await client.initialize()
-    try:
-        first = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="first")],
-                )
-            ]
-        )
-        second = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="second")],
-                )
-            ]
-        )
-    finally:
-        await client.shutdown()
-        uvicorn_server.should_exit = True
-        await asyncio.wait_for(task, timeout=5.0)
-        await server.executor.shutdown()
+    ) as running:
+        client = _remote_agent("remote", running.base_url)
+        await client.initialize()
+        try:
+            first = await client.generate_impl([_user("first")])
+            second = await client.generate_impl([_user("second")])
+        finally:
+            await client.shutdown()
 
     assert first.all_text() == "server history 0: first"
     assert second.all_text() == "server history 0: second"
-    assert len(created_agents) == 2
-    assert disposed
+    assert len(running.created_agents) == 2
+    assert running.disposed
 
 
 @pytest.mark.integration
@@ -1066,85 +830,55 @@ async def test_fast_agent_a2a_server_cancel_task_cancels_running_agent(
     unused_tcp_port: int,
     wait_for_port,
 ) -> None:
-    host = "127.0.0.1"
-    port = unused_tcp_port
-    created_agents: list[CancellableRecordingAgent] = []
-    disposed: list[AgentInstance] = []
-
-    async def create_instance() -> AgentInstance:
-        agent = CancellableRecordingAgent(name="worker")
-        created_agents.append(agent)
-        return _instance(agent)
-
-    async def dispose_instance(instance: AgentInstance) -> None:
-        disposed.append(instance)
-        await instance.shutdown()
-
-    server = AgentA2AServer(
-        primary_instance=_instance(CancellableRecordingAgent(name="worker")),
-        create_instance=create_instance,
-        dispose_instance=dispose_instance,
-        server_name="fast-agent cancellation test server",
-        host=host,
-        port=port,
-    )
-    uvicorn_server = uvicorn.Server(
-        uvicorn.Config(server.asgi_app(), host=host, port=port, log_level="warning")
-    )
-    server_task = asyncio.create_task(uvicorn_server.serve())
-    await wait_for_port(host, port, timeout=5.0)
-
-    http_client = httpx.AsyncClient()
-    client = await create_client(
-        f"http://{host}:{port}",
-        client_config=ClientConfig(
-            httpx_client=http_client,
-            supported_protocol_bindings=["JSONRPC"],
-        ),
-    )
     events: list[Any] = []
     stream_error: BaseException | None = None
 
-    async def consume_stream() -> None:
-        nonlocal stream_error
-        try:
-            async for event in client.send_message(
-                SendMessageRequest(
-                    message=Message(
-                        role=Role.ROLE_USER,
-                        message_id="cancel-me",
-                        parts=[Part(text="please wait")],
+    async with (
+        _running_a2a_server(
+            unused_tcp_port,
+            wait_for_port,
+            lambda: CancellableRecordingAgent(name="worker"),
+            server_name="fast-agent cancellation test server",
+        ) as running,
+        _jsonrpc_client(running.base_url) as client,
+    ):
+        created_agents = running.created_agents
+
+        async def consume_stream() -> None:
+            nonlocal stream_error
+            try:
+                async for event in client.send_message(
+                    SendMessageRequest(
+                        message=Message(
+                            role=Role.ROLE_USER,
+                            message_id="cancel-me",
+                            parts=[Part(text="please wait")],
+                        )
                     )
-                )
-            ):
-                events.append(event)
-        except BaseException as exc:
-            stream_error = exc
+                ):
+                    events.append(event)
+            except BaseException as exc:
+                stream_error = exc
 
-    stream_task = asyncio.create_task(consume_stream())
-    try:
-        deadline = asyncio.get_running_loop().time() + 5
-        while not created_agents and asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(0.01)
-        assert created_agents
-        await asyncio.wait_for(created_agents[0].started.wait(), timeout=5)
-        task_id = next(event.task.id for event in events if event.HasField("task"))
+        stream_task = asyncio.create_task(consume_stream())
+        try:
+            deadline = asyncio.get_running_loop().time() + 5
+            while not created_agents and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            assert created_agents
+            await asyncio.wait_for(created_agents[0].started.wait(), timeout=5)
+            task_id = next(event.task.id for event in events if event.HasField("task"))
 
-        cancelled = await client.cancel_task(CancelTaskRequest(id=task_id))
+            cancelled = await client.cancel_task(CancelTaskRequest(id=task_id))
 
-        assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
-        await asyncio.wait_for(created_agents[0].cancelled.wait(), timeout=5)
-        fetched = await client.get_task(GetTaskRequest(id=task_id))
-        listed = await client.list_tasks(ListTasksRequest())
-    finally:
-        stream_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await stream_task
-        await client.close()
-        await http_client.aclose()
-        uvicorn_server.should_exit = True
-        await asyncio.wait_for(server_task, timeout=5.0)
-        await server.executor.shutdown()
+            assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
+            await asyncio.wait_for(created_agents[0].cancelled.wait(), timeout=5)
+            fetched = await client.get_task(GetTaskRequest(id=task_id))
+            listed = await client.list_tasks(ListTasksRequest())
+        finally:
+            stream_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stream_task
 
     assert stream_error is None or isinstance(stream_error, asyncio.CancelledError)
     assert fetched.status.state == TaskState.TASK_STATE_CANCELED
@@ -1152,23 +886,13 @@ async def test_fast_agent_a2a_server_cancel_task_cancels_running_agent(
         task.id == task_id and task.status.state == TaskState.TASK_STATE_CANCELED
         for task in listed.tasks
     )
-    assert disposed
+    assert running.disposed
 
 
 @pytest.mark.integration
 def test_fast_agent_a2a_server_does_not_advertise_wildcard_bind_host() -> None:
-    agent = RecordingAgent(name="worker")
-
-    async def create_instance() -> AgentInstance:
-        return _instance(RecordingAgent(name="worker"))
-
-    async def dispose_instance(instance: AgentInstance) -> None:
-        del instance
-
-    server = AgentA2AServer(
-        primary_instance=_instance(agent),
-        create_instance=create_instance,
-        dispose_instance=dispose_instance,
+    server = _static_server(
+        RecordingAgent(name="worker"),
         server_name="fast-agent wildcard test server",
         host="0.0.0.0",
         port=41241,
@@ -1179,16 +903,16 @@ def test_fast_agent_a2a_server_does_not_advertise_wildcard_bind_host() -> None:
         "http://localhost:41241/a2a/jsonrpc",
         "http://localhost:41241/a2a/rest",
     }
-
-    client = TestClient(server.asgi_app(), base_url="http://agent.example:41241")
-    response = client.get("/.well-known/agent-card.json")
-    response.raise_for_status()
-
-    urls = {interface["url"] for interface in response.json()["supportedInterfaces"]}
-    assert urls == {
+    assert _card_interface_urls(server, "http://agent.example:41241") == {
         "http://agent.example:41241/a2a/jsonrpc",
         "http://agent.example:41241/a2a/rest",
     }
+
+
+def _card_interface_urls(server: AgentA2AServer, base_url: str) -> set[str]:
+    response = TestClient(server.asgi_app(), base_url=base_url).get("/.well-known/agent-card.json")
+    response.raise_for_status()
+    return {interface["url"] for interface in response.json()["supportedInterfaces"]}
 
 
 @pytest.mark.integration
@@ -1224,88 +948,60 @@ def test_fast_agent_a2a_server_uses_public_url_env_for_dynamic_card(
     }
 
 
-@pytest.mark.integration
-def test_fast_agent_a2a_server_preserves_raw_file_input_parts() -> None:
+def _single_prompt_content(part: Part) -> object:
     prompt = _prompt_from_a2a_message(
-        Message(
-            role=Role.ROLE_USER,
-            message_id="file-input",
-            parts=[
-                Part(
-                    raw=b"%PDF test bytes",
-                    media_type="application/pdf",
-                    filename="report.pdf",
-                )
-            ],
-        )
+        Message(role=Role.ROLE_USER, message_id="input", parts=[part])
     )
-
     assert len(prompt.content) == 1
-    content = prompt.content[0]
-    assert isinstance(content, EmbeddedResource)
-    assert isinstance(content.resource, BlobResourceContents)
-    assert str(content.resource.uri) == "attachment:///report.pdf"
-    assert content.resource.mime_type == "application/pdf"
-    assert content.resource.blob == "JVBERiB0ZXN0IGJ5dGVz"
+    return prompt.content[0]
+
+
+_REJECTED_FILE_URL = "[Local file URL attachment was rejected.]"
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    "uri",
+    ("uri", "expected_text"),
     [
-        "file:///x",
-        "file:/x",
-        "file:x",
-        "FILE:///x",
-        "file://localhost/x",
+        ("file:///x", _REJECTED_FILE_URL),
+        ("file:/x", _REJECTED_FILE_URL),
+        ("file:x", _REJECTED_FILE_URL),
+        ("FILE:///x", _REJECTED_FILE_URL),
+        ("file://localhost/x", _REJECTED_FILE_URL),
+        ("file://[", _REJECTED_FILE_URL),
+        ("http://[", "[attachment](http://[)"),
+        ("https://[", "[attachment](https://[)"),
     ],
 )
-def test_fast_agent_a2a_server_rejects_file_url_input_parts(uri: str) -> None:
-    prompt = _prompt_from_a2a_message(
-        Message(
-            role=Role.ROLE_USER,
-            message_id="file-url-input",
-            parts=[Part(url=uri, media_type="text/plain", filename="attachment")],
-        )
-    )
+def test_fast_agent_a2a_server_maps_unusable_url_input_parts_to_text(
+    uri: str, expected_text: str
+) -> None:
+    """Local file URLs are rejected; malformed remote URLs fall back to a markdown link."""
+    content = _single_prompt_content(Part(url=uri, media_type="text/plain", filename="attachment"))
 
-    assert len(prompt.content) == 1
-    content = prompt.content[0]
     assert isinstance(content, TextContent)
-    assert content.text == "[Local file URL attachment was rejected.]"
+    assert content.text == expected_text
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("uri", ("http://[", "https://["))
-def test_fast_agent_a2a_server_falls_back_for_malformed_url_input_parts(uri: str) -> None:
-    prompt = _prompt_from_a2a_message(
-        Message(
-            role=Role.ROLE_USER,
-            message_id="malformed-url-input",
-            parts=[Part(url=uri, media_type="text/plain", filename="attachment")],
-        )
-    )
+@pytest.mark.parametrize(
+    ("raw", "media_type", "filename", "blob"),
+    [
+        (b"%PDF test bytes", "application/pdf", "report.pdf", "JVBERiB0ZXN0IGJ5dGVz"),
+        (b"audio bytes", "audio/wav", "clip.wav", "YXVkaW8gYnl0ZXM="),
+    ],
+    ids=["file", "audio"],
+)
+def test_fast_agent_a2a_server_preserves_raw_input_parts_as_blob_resources(
+    raw: bytes, media_type: str, filename: str, blob: str
+) -> None:
+    content = _single_prompt_content(Part(raw=raw, media_type=media_type, filename=filename))
 
-    assert len(prompt.content) == 1
-    content = prompt.content[0]
-    assert isinstance(content, TextContent)
-    assert content.text == f"[attachment]({uri})"
-
-
-@pytest.mark.integration
-def test_fast_agent_a2a_server_rejects_malformed_file_url_input_part() -> None:
-    prompt = _prompt_from_a2a_message(
-        Message(
-            role=Role.ROLE_USER,
-            message_id="malformed-file-url-input",
-            parts=[Part(url="file://[", media_type="text/plain", filename="attachment")],
-        )
-    )
-
-    assert len(prompt.content) == 1
-    content = prompt.content[0]
-    assert isinstance(content, TextContent)
-    assert content.text == "[Local file URL attachment was rejected.]"
+    assert isinstance(content, EmbeddedResource)
+    assert isinstance(content.resource, BlobResourceContents)
+    assert str(content.resource.uri) == f"attachment:///{filename}"
+    assert content.resource.mime_type == media_type
+    assert content.resource.blob == blob
 
 
 @pytest.mark.integration
@@ -1351,31 +1047,6 @@ def test_fast_agent_a2a_server_maps_raw_image_input_parts() -> None:
     assert isinstance(content, ImageContent)
     assert content.mime_type == "image/png"
     assert content.data == "aW1hZ2UgYnl0ZXM="
-
-
-@pytest.mark.integration
-def test_fast_agent_a2a_server_preserves_raw_audio_as_blob_resource() -> None:
-    prompt = _prompt_from_a2a_message(
-        Message(
-            role=Role.ROLE_USER,
-            message_id="audio-input",
-            parts=[
-                Part(
-                    raw=b"audio bytes",
-                    media_type="audio/wav",
-                    filename="clip.wav",
-                )
-            ],
-        )
-    )
-
-    assert len(prompt.content) == 1
-    content = prompt.content[0]
-    assert isinstance(content, EmbeddedResource)
-    assert isinstance(content.resource, BlobResourceContents)
-    assert str(content.resource.uri) == "attachment:///clip.wav"
-    assert content.resource.mime_type == "audio/wav"
-    assert content.resource.blob == "YXVkaW8gYnl0ZXM="
 
 
 @pytest.mark.integration
@@ -1431,20 +1102,10 @@ def test_fast_agent_a2a_server_emits_json_text_resources_as_data_parts() -> None
 async def test_fast_agent_a2a_server_serves_http_json_transport(
     fast_agent_a2a_server: RunningFastAgentA2AServer,
 ) -> None:
-    client = A2ARemoteAgent(
-        config=AgentConfig(name="remote_http", agent_type=AgentType.A2A, use_history=False),
-        a2a_config=A2AAgentConfig(url=fast_agent_a2a_server.base_url, transport="HTTP+JSON"),
-    )
+    client = _remote_agent("remote_http", fast_agent_a2a_server.base_url, transport="HTTP+JSON")
     await client.initialize()
     try:
-        response = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="over rest")],
-                )
-            ]
-        )
+        response = await client.generate_impl([_user("over rest")])
     finally:
         await client.shutdown()
 
@@ -1456,25 +1117,12 @@ async def test_fast_agent_a2a_server_serves_http_json_transport(
 async def test_fast_agent_a2a_server_aggregates_live_artifact_updates_without_client_stream(
     streaming_fast_agent_a2a_server: RunningFastAgentA2AServer,
 ) -> None:
-    client = A2ARemoteAgent(
-        config=AgentConfig(name="remote_stream", agent_type=AgentType.A2A, use_history=False),
-        a2a_config=A2AAgentConfig(
-            url=streaming_fast_agent_a2a_server.base_url,
-            transport="JSONRPC",
-        ),
-    )
+    client = _remote_agent("remote_stream", streaming_fast_agent_a2a_server.base_url)
     chunks: list[str] = []
     client.add_stream_listener(lambda chunk: chunks.append(chunk.text))
     await client.initialize()
     try:
-        response = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="stream please")],
-                )
-            ]
-        )
+        response = await client.generate_impl([_user("stream please")])
     finally:
         await client.shutdown()
 
@@ -1490,32 +1138,12 @@ async def test_fast_agent_a2a_server_aggregates_live_artifact_updates_without_cl
 async def test_fast_agent_a2a_server_preserves_input_required_task_for_follow_up(
     input_required_fast_agent_a2a_server: RunningFastAgentA2AServer,
 ) -> None:
-    client = A2ARemoteAgent(
-        config=AgentConfig(name="remote_input", agent_type=AgentType.A2A, use_history=False),
-        a2a_config=A2AAgentConfig(
-            url=input_required_fast_agent_a2a_server.base_url,
-            transport="JSONRPC",
-        ),
-    )
+    client = _remote_agent("remote_input", input_required_fast_agent_a2a_server.base_url)
     await client.initialize()
     try:
-        first = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="need input")],
-                )
-            ]
-        )
+        first = await client.generate_impl([_user("need input")])
         input_task_id = client.current_task_id
-        second = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="blue")],
-                )
-            ]
-        )
+        second = await client.generate_impl([_user("blue")])
     finally:
         await client.shutdown()
 
@@ -1536,10 +1164,8 @@ def test_fast_agent_a2a_server_hf_auth_card_and_rejection(monkeypatch) -> None:
     _patch_hf_token_verifier(monkeypatch)
     monkeypatch.setenv("FAST_AGENT_SERVE_OAUTH", "huggingface")
     monkeypatch.setenv("FAST_AGENT_OAUTH_RESOURCE_URL", "http://testserver")
-    server = AgentA2AServer(
-        primary_instance=_instance(TokenEchoAgent(name="worker")),
-        create_instance=lambda: _async_instance(TokenEchoAgent(name="worker")),
-        dispose_instance=_async_dispose_instance,
+    server = _static_server(
+        TokenEchoAgent(name="worker"),
         server_name="fast-agent auth test server",
         host="127.0.0.1",
         port=41241,
@@ -1586,57 +1212,22 @@ async def test_fast_agent_a2a_server_passes_bearer_token_to_request_context(
     _patch_hf_token_verifier(monkeypatch)
     monkeypatch.setenv("FAST_AGENT_SERVE_OAUTH", "huggingface")
     monkeypatch.setenv("FAST_AGENT_OAUTH_RESOURCE_URL", "http://127.0.0.1")
-    host = "127.0.0.1"
-    port = unused_tcp_port
-    disposed: list[AgentInstance] = []
 
-    async def create_instance() -> AgentInstance:
-        return _instance(TokenEchoAgent(name="worker"))
-
-    async def dispose_instance(instance: AgentInstance) -> None:
-        disposed.append(instance)
-        await instance.shutdown()
-
-    server = AgentA2AServer(
-        primary_instance=_instance(TokenEchoAgent(name="worker")),
-        create_instance=create_instance,
-        dispose_instance=dispose_instance,
+    async with _running_a2a_server(
+        unused_tcp_port,
+        wait_for_port,
+        lambda: TokenEchoAgent(name="worker"),
         server_name="fast-agent auth propagation test server",
-        host=host,
-        port=port,
-    )
-    uvicorn_server = uvicorn.Server(
-        uvicorn.Config(server.asgi_app(), host=host, port=port, log_level="warning")
-    )
-    server_task = asyncio.create_task(uvicorn_server.serve())
-    await wait_for_port(host, port, timeout=5.0)
-
-    client = A2ARemoteAgent(
-        config=AgentConfig(name="remote_auth", agent_type=AgentType.A2A, use_history=False),
-        a2a_config=A2AAgentConfig(
-            url=f"http://{host}:{port}",
-            transport="JSONRPC",
-            headers=headers,
-        ),
-    )
-    await client.initialize()
-    try:
-        response = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="who am i")],
-                )
-            ]
-        )
-    finally:
-        await client.shutdown()
-        uvicorn_server.should_exit = True
-        await asyncio.wait_for(server_task, timeout=5.0)
-        await server.executor.shutdown()
+    ) as running:
+        client = _remote_agent("remote_auth", running.base_url, headers=headers)
+        await client.initialize()
+        try:
+            response = await client.generate_impl([_user("who am i")])
+        finally:
+            await client.shutdown()
 
     assert response.all_text() == expected
-    assert disposed
+    assert running.disposed
 
 
 @pytest.mark.integration
@@ -1675,24 +1266,12 @@ async def test_fast_agent_a2a_server_sets_bearer_token_before_instance_creation(
     server_task = asyncio.create_task(uvicorn_server.serve())
     await wait_for_port(host, port, timeout=5.0)
 
-    client = A2ARemoteAgent(
-        config=AgentConfig(name="remote_auth", agent_type=AgentType.A2A, use_history=False),
-        a2a_config=A2AAgentConfig(
-            url=f"http://{host}:{port}",
-            transport="JSONRPC",
-            headers={"Authorization": "Bearer request-token"},
-        ),
+    client = _remote_agent(
+        "remote_auth", f"http://{host}:{port}", headers={"Authorization": "Bearer request-token"}
     )
     await client.initialize()
     try:
-        response = await client.generate_impl(
-            [
-                PromptMessageExtended(
-                    role="user",
-                    content=[TextContent(type="text", text="who am i")],
-                )
-            ]
-        )
+        response = await client.generate_impl([_user("who am i")])
     finally:
         await client.shutdown()
         uvicorn_server.should_exit = True

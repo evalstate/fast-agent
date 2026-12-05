@@ -14,6 +14,7 @@ from mcp_types import CallToolResult, TextContent, Tool
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.subagent_labels import requested_subagent_display_label
+from fast_agent.agents.tool_loop_progress import notify_tool_start
 from fast_agent.commands.model_capabilities import resolve_resolved_model
 from fast_agent.constants import (
     BUILTIN_SUBAGENT_TOOL_NAME,
@@ -773,12 +774,13 @@ class McpPtcCoordinator:
             if self._tool_handler_lookup is not None
             else None
         )
-        acp_call_id: str | None = None
-        if tool_handler is not None:
-            with suppress(Exception):
-                acp_call_id = await tool_handler.on_tool_start(
-                    runtime.tool_name, "local", arguments, tool_use_id
-                )
+        acp_call_id = (
+            await notify_tool_start(
+                tool_handler, runtime.tool_name, "local", arguments, tool_use_id
+            )
+            if tool_handler is not None
+            else None
+        )
 
         # Use the same snapshot for dispatch and display, even if the tool roster refreshes.
         catalog = runtime.catalog

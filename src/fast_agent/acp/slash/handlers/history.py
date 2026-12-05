@@ -6,6 +6,11 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from fast_agent.acp.slash.command_runner import (
+    missing_current_agent_error,
+    run_current_agent_command,
+    run_shared_command,
+)
 from fast_agent.commands.handlers import history as history_handlers
 from fast_agent.commands.history_summaries import build_history_turn_report
 from fast_agent.commands.renderers.history_markdown import (
@@ -25,6 +30,7 @@ from fast_agent.utils.text import strip_to_none
 if TYPE_CHECKING:
     from fast_agent.acp.command_io import ACPCommandIO
     from fast_agent.acp.slash_commands import SlashCommandHandler
+    from fast_agent.commands.results import CommandOutcome
 
 _HistoryIntentHandler = Callable[["SlashCommandHandler", HistoryActionIntent], Awaitable[str]]
 
@@ -83,113 +89,30 @@ async def _handle_history_webclear_command(
     return await handle_history_webclear(handler, target_agent=target_agent)
 
 
-async def _handle_history_overview_intent(
-    handler: "SlashCommandHandler",
-    intent: HistoryActionIntent,
-) -> str:
-    del intent
-    return await render_history_overview(handler)
-
-
-async def _handle_history_show_intent(
-    handler: "SlashCommandHandler",
-    intent: HistoryActionIntent,
-) -> str:
-    return await handle_show(handler, target_agent=intent.argument)
-
-
-async def _handle_history_detail_intent(
-    handler: "SlashCommandHandler",
-    intent: HistoryActionIntent,
-) -> str:
-    return await handle_detail(
-        handler,
-        action="detail",
-        turn_index=intent.turn_index,
-        turn_error=intent.turn_error,
-    )
-
-
-async def _handle_history_review_intent(
-    handler: "SlashCommandHandler",
-    intent: HistoryActionIntent,
-) -> str:
-    return await handle_detail(
-        handler,
-        action="review",
-        turn_index=intent.turn_index,
-        turn_error=intent.turn_error,
-    )
-
-
-async def _handle_history_save_intent(
-    handler: "SlashCommandHandler",
-    intent: HistoryActionIntent,
-) -> str:
-    return await handle_save(handler, intent.argument)
-
-
-async def _handle_history_load_intent(
-    handler: "SlashCommandHandler",
-    intent: HistoryActionIntent,
-) -> str:
-    return await handle_load(handler, intent.argument)
-
-
-async def _handle_history_clear_all_intent(
-    handler: "SlashCommandHandler",
-    intent: HistoryActionIntent,
-) -> str:
-    return await handle_history_clear_all(handler, target_agent=intent.argument)
-
-
-async def _handle_history_clear_last_intent(
-    handler: "SlashCommandHandler",
-    intent: HistoryActionIntent,
-) -> str:
-    return await handle_history_clear_last(handler, target_agent=intent.argument)
-
-
-async def _handle_history_rewind_intent(
-    handler: "SlashCommandHandler",
-    intent: HistoryActionIntent,
-) -> str:
-    return await handle_history_rewind(
-        handler,
-        turn_index=intent.turn_index,
-        turn_error=intent.turn_error,
-    )
-
-
-async def _handle_history_fix_intent(
-    handler: "SlashCommandHandler",
-    intent: HistoryActionIntent,
-) -> str:
-    return await handle_history_fix(handler, target_agent=intent.argument)
-
-
-async def _handle_history_webclear_intent(
-    handler: "SlashCommandHandler",
-    intent: HistoryActionIntent,
-) -> str:
-    return await _handle_history_webclear_command(
-        handler,
-        target_agent=intent.argument,
-    )
-
-
 _HISTORY_ACTION_HANDLERS: dict[HistoryAction, _HistoryIntentHandler] = {
-    "overview": _handle_history_overview_intent,
-    "show": _handle_history_show_intent,
-    "detail": _handle_history_detail_intent,
-    "review": _handle_history_review_intent,
-    "save": _handle_history_save_intent,
-    "load": _handle_history_load_intent,
-    "clear_all": _handle_history_clear_all_intent,
-    "clear_last": _handle_history_clear_last_intent,
-    "rewind": _handle_history_rewind_intent,
-    "fix": _handle_history_fix_intent,
-    "webclear": _handle_history_webclear_intent,
+    "overview": lambda handler, _intent: render_history_overview(handler),
+    "show": lambda handler, intent: handle_show(handler, target_agent=intent.argument),
+    "detail": lambda handler, intent: handle_detail(
+        handler, action="detail", turn_index=intent.turn_index, turn_error=intent.turn_error
+    ),
+    "review": lambda handler, intent: handle_detail(
+        handler, action="review", turn_index=intent.turn_index, turn_error=intent.turn_error
+    ),
+    "save": lambda handler, intent: handle_save(handler, intent.argument),
+    "load": lambda handler, intent: handle_load(handler, intent.argument),
+    "clear_all": lambda handler, intent: handle_history_clear_all(
+        handler, target_agent=intent.argument
+    ),
+    "clear_last": lambda handler, intent: handle_history_clear_last(
+        handler, target_agent=intent.argument
+    ),
+    "rewind": lambda handler, intent: handle_history_rewind(
+        handler, turn_index=intent.turn_index, turn_error=intent.turn_error
+    ),
+    "fix": lambda handler, intent: handle_history_fix(handler, target_agent=intent.argument),
+    "webclear": lambda handler, intent: _handle_history_webclear_command(
+        handler, target_agent=intent.argument
+    ),
 }
 
 
@@ -267,25 +190,32 @@ async def handle_detail(
     turn_index: int | None,
     turn_error: HistoryTurnError | None,
 ) -> str:
-    heading = f"# history {action}"
-
-    _, error = handler._get_current_agent_or_error(
-        heading,
-        missing_template=f"Unable to locate agent '{handler.current_agent_name}' for this session.",
-    )
-    if error:
-        return error
-
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await history_handlers.handle_history_review(
-        ctx,
-        agent_name=handler.current_agent_name,
+    return await run_current_agent_command(
+        handler,
+        f"history {action}",
+        history_handlers.handle_history_review,
         turn_index=turn_index,
         error=_turn_error_message(action, turn_error),
         action=action,
     )
-    return handler._format_outcome_as_markdown(outcome, f"history {action}", io=io)
+
+
+async def _run_for_target_agent(
+    handler: "SlashCommandHandler",
+    heading: str,
+    command: "Callable[..., Awaitable[CommandOutcome]]",
+    target_agent: str | None,
+) -> str:
+    agent_name = target_agent or handler.current_agent_name
+    if agent_name not in handler.instance.agents:
+        return _missing_agent_response(heading=f"# {heading}", agent_name=agent_name)
+    return await run_shared_command(
+        handler,
+        heading,
+        command,
+        agent_name=handler.current_agent_name,
+        target_agent=target_agent,
+    )
 
 
 async def handle_history_clear_all(
@@ -293,19 +223,9 @@ async def handle_history_clear_all(
     *,
     target_agent: str | None = None,
 ) -> str:
-    heading = "# history clear"
-    agent_name = target_agent or handler.current_agent_name
-    if agent_name not in handler.instance.agents:
-        return _missing_agent_response(heading=heading, agent_name=agent_name)
-
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await history_handlers.handle_history_clear_all(
-        ctx,
-        agent_name=handler.current_agent_name,
-        target_agent=target_agent,
+    return await _run_for_target_agent(
+        handler, "history clear", history_handlers.handle_history_clear_all, target_agent
     )
-    return handler._format_outcome_as_markdown(outcome, "history clear", io=io)
 
 
 async def handle_history_clear_last(
@@ -313,19 +233,9 @@ async def handle_history_clear_last(
     *,
     target_agent: str | None = None,
 ) -> str:
-    heading = "# history clear last"
-    agent_name = target_agent or handler.current_agent_name
-    if agent_name not in handler.instance.agents:
-        return _missing_agent_response(heading=heading, agent_name=agent_name)
-
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await history_handlers.handle_history_clear_last(
-        ctx,
-        agent_name=handler.current_agent_name,
-        target_agent=target_agent,
+    return await _run_for_target_agent(
+        handler, "history clear last", history_handlers.handle_history_clear_last, target_agent
     )
-    return handler._format_outcome_as_markdown(outcome, "history clear last", io=io)
 
 
 async def handle_history_rewind(
@@ -334,23 +244,13 @@ async def handle_history_rewind(
     turn_index: int | None,
     turn_error: HistoryTurnError | None,
 ) -> str:
-    heading = "# history rewind"
-    _, error = handler._get_current_agent_or_error(
-        heading,
-        missing_template=f"Unable to locate agent '{handler.current_agent_name}' for this session.",
-    )
-    if error:
-        return error
-
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await history_handlers.handle_history_rewind(
-        ctx,
-        agent_name=handler.current_agent_name,
+    return await run_current_agent_command(
+        handler,
+        "history rewind",
+        history_handlers.handle_history_rewind,
         turn_index=turn_index,
         error=_turn_error_message("rewind", turn_error),
     )
-    return handler._format_outcome_as_markdown(outcome, "history rewind", io=io)
 
 
 async def handle_history_fix(
@@ -358,53 +258,24 @@ async def handle_history_fix(
     *,
     target_agent: str | None = None,
 ) -> str:
-    heading = "# history fix"
-    agent_name = target_agent or handler.current_agent_name
-    if agent_name not in handler.instance.agents:
-        return _missing_agent_response(heading=heading, agent_name=agent_name)
-
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await history_handlers.handle_history_fix(
-        ctx,
-        agent_name=handler.current_agent_name,
-        target_agent=target_agent,
+    return await _run_for_target_agent(
+        handler, "history fix", history_handlers.handle_history_fix, target_agent
     )
-    return handler._format_outcome_as_markdown(outcome, "history fix", io=io)
 
 
 async def handle_save(handler: "SlashCommandHandler", arguments: str | None = None) -> str:
-    heading = "# save conversation"
-
-    _, error = handler._get_current_agent_or_error(
-        heading,
-        missing_template=f"Unable to locate agent '{handler.current_agent_name}' for this session.",
-    )
-    if error:
-        return error
-
-    filename = strip_to_none(arguments)
-
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await history_handlers.handle_history_save(
-        ctx,
-        agent_name=handler.current_agent_name,
-        filename=filename,
+    return await run_current_agent_command(
+        handler,
+        "save conversation",
+        history_handlers.handle_history_save,
+        filename=strip_to_none(arguments),
         send_func=None,
         history_exporter=handler.history_exporter,
     )
-    return handler._format_outcome_as_markdown(outcome, "save conversation", io=io)
 
 
 async def handle_load(handler: "SlashCommandHandler", arguments: str | None = None) -> str:
-    heading = "# load conversation"
-
-    _, error = handler._get_current_agent_or_error(
-        heading,
-        missing_template=f"Unable to locate agent '{handler.current_agent_name}' for this session.",
-    )
-    if error:
+    if error := missing_current_agent_error(handler, "# load conversation"):
         return error
 
     ctx = handler._build_command_context()
@@ -436,17 +307,6 @@ async def handle_history_webclear(
     *,
     target_agent: str | None = None,
 ) -> str:
-    heading = "# history webclear"
-
-    agent_name = target_agent or handler.current_agent_name
-    if agent_name not in handler.instance.agents:
-        return _missing_agent_response(heading=heading, agent_name=agent_name)
-
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
-    outcome = await history_handlers.handle_history_webclear(
-        ctx,
-        agent_name=handler.current_agent_name,
-        target_agent=target_agent,
+    return await _run_for_target_agent(
+        handler, "history webclear", history_handlers.handle_history_webclear, target_agent
     )
-    return handler._format_outcome_as_markdown(outcome, "history webclear", io=io)

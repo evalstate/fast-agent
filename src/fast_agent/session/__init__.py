@@ -69,7 +69,6 @@ if TYPE_CHECKING:
         load_session_snapshot,
         session_info_from_snapshot,
         snapshot_from_session_info,
-        synthesize_legacy_session_snapshot,
     )
     from .subagent_runs import (
         SubagentRun,
@@ -162,7 +161,6 @@ _LAZY_EXPORTS: dict[str, str] = {
     "load_session_snapshot": ".snapshot",
     "session_info_from_snapshot": ".snapshot",
     "snapshot_from_session_info": ".snapshot",
-    "synthesize_legacy_session_snapshot": ".snapshot",
     "SubagentRun": ".subagent_runs",
     "format_subagent_alias": ".subagent_runs",
     "subagent_alias_slug": ".subagent_runs",
@@ -279,5 +277,4 @@ __all__ = [
     "subagent_run_from_session",
     "subagent_task_preview",
     "summarize_session_histories",
-    "synthesize_legacy_session_snapshot",
 ]

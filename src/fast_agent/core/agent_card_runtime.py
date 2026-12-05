@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING, Any
 from fast_agent import config
 from fast_agent.agents.agent_types import AgentConfig, MCPConnectTarget
 from fast_agent.core.agent_app import AgentRefreshResult
-from fast_agent.core.agent_card_paths import is_agent_card_path, is_markdown_agent_card_path
+from fast_agent.core.agent_card_paths import (
+    has_frontmatter_marker,
+    is_agent_card_path,
+    is_markdown_agent_card_path,
+)
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.tools.function_tool_config import function_tool_entrypoint
@@ -368,14 +372,7 @@ class AgentCardRuntimeMixin:
                 raw_text = path.read_text(encoding="utf-8")
             except Exception:
                 return False
-            if raw_text.startswith("\ufeff"):
-                raw_text = raw_text.lstrip("\ufeff")
-            for line in raw_text.splitlines():
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                return stripped in ("---", "+++")
-            return False
+            return has_frontmatter_marker(raw_text)
 
         if root.is_dir():
             return {

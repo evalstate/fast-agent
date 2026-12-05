@@ -35,6 +35,15 @@ class PluginUpdateNotice:
 def _is_downgrade(installed_version: str | None, available_version: str | None) -> bool:
     if installed_version is None or available_version is None:
         return False
+    try:
+        from packaging.version import InvalidVersion, Version
+    except ImportError:
+        pass
+    else:
+        try:
+            return Version(available_version) < Version(installed_version)
+        except InvalidVersion:
+            pass
     installed_tuple = release_tuple(installed_version)
     available_tuple = release_tuple(available_version)
     if installed_tuple is None or available_tuple is None:

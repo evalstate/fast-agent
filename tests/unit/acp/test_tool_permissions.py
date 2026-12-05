@@ -7,7 +7,6 @@ Tests for:
 """
 
 import asyncio
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -116,14 +115,25 @@ class FakeToolProgressManager:
         return self._mapping.get(tool_use_id)
 
 
+@pytest.fixture
+def temp_dir(tmp_path: Path) -> Path:
+    return tmp_path
+
+
+def _manager(
+    temp_dir: Path, connection: FakeAgentSideConnection | None = None
+) -> tuple[ACPToolPermissionManager, FakeAgentSideConnection]:
+    connection = connection or FakeAgentSideConnection()
+    manager = ACPToolPermissionManager(
+        connection=connection,
+        session_id="test-session",
+        cwd=temp_dir,
+    )
+    return manager, connection
+
+
 class TestPermissionStore:
     """Tests for PermissionStore class."""
-
-    @pytest.fixture
-    def temp_dir(self):
-        """Create a temporary directory for tests."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
 
     @pytest.mark.asyncio
     async def test_returns_none_for_unknown_tools(self, temp_dir: Path) -> None:
@@ -250,23 +260,25 @@ class TestPermissionStore:
 class TestPermissionStoreEdgeCases:
     """Edge case tests for PermissionStore using real file system."""
 
-    @pytest.fixture
-    def temp_dir(self):
-        """Create a temporary directory for tests."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
-
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "this is not valid markdown table format\nrandom text",
+            "",
+            "# Permissions\n| Server | Tool | Permission |\n|--------|------|------------|\n",
+        ],
+        ids=["malformed_markdown", "empty_file", "only_headers"],
+    )
     @pytest.mark.asyncio
-    async def test_handles_malformed_markdown_file(self, temp_dir: Path) -> None:
-        """Should handle malformed markdown gracefully without crashing."""
+    async def test_handles_file_without_permissions(self, temp_dir: Path, content: str) -> None:
+        """Unusable permission files load as empty without crashing."""
         permissions_file = temp_dir / ".fast-agent" / "auths.md"
         permissions_file.parent.mkdir(parents=True)
-        permissions_file.write_text("this is not valid markdown table format\nrandom text")
+        permissions_file.write_text(content)
 
         store = PermissionStore(cwd=temp_dir)
-        result = await store.get("server1", "tool1")
 
-        assert result is None  # Should not crash, just return None
+        assert await store.get("server1", "tool1") is None
 
     @pytest.mark.asyncio
     async def test_handles_invalid_permission_values(self, temp_dir: Path) -> None:
@@ -291,35 +303,6 @@ class TestPermissionStoreEdgeCases:
         # Valid value should be loaded
         result2 = await store.get("server2", "tool2")
         assert result2 == PermissionDecision.ALLOW_ALWAYS
-
-    @pytest.mark.asyncio
-    async def test_handles_empty_file(self, temp_dir: Path) -> None:
-        """Should handle empty permissions file."""
-        permissions_file = temp_dir / ".fast-agent" / "auths.md"
-        permissions_file.parent.mkdir(parents=True)
-        permissions_file.write_text("")
-
-        store = PermissionStore(cwd=temp_dir)
-        result = await store.get("server1", "tool1")
-
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_handles_file_with_only_headers(self, temp_dir: Path) -> None:
-        """Should handle file with only table headers."""
-        permissions_file = temp_dir / ".fast-agent" / "auths.md"
-        permissions_file.parent.mkdir(parents=True)
-        permissions_file.write_text(
-            """# Permissions
-| Server | Tool | Permission |
-|--------|------|------------|
-"""
-        )
-
-        store = PermissionStore(cwd=temp_dir)
-        result = await store.get("server1", "tool1")
-
-        assert result is None
 
     @pytest.mark.asyncio
     async def test_overwrites_existing_permission(self, temp_dir: Path) -> None:
@@ -380,12 +363,6 @@ class TestPermissionStoreEdgeCases:
 
 class TestACPToolPermissionAdapter:
     """Tests for MCP permission-handler to ACP permission-manager adaptation."""
-
-    @pytest.fixture
-    def temp_dir(self):
-        """Create a temporary directory for tests."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
 
     @pytest.mark.asyncio
     async def test_uses_acp_tool_call_id_from_progress_manager(self, temp_dir: Path) -> None:
@@ -449,18 +426,18 @@ def test_is_acp_tool_call_id_accepts_only_32_hex_chars() -> None:
 class TestACPToolPermissionManager:
     """Tests for ACPToolPermissionManager using test doubles."""
 
-    @pytest.fixture
-    def temp_dir(self):
-        """Create a temporary directory for tests."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
-
+    @pytest.mark.parametrize(
+        ("decision", "allowed"),
+        [(PermissionDecision.ALLOW_ALWAYS, True), (PermissionDecision.REJECT_ALWAYS, False)],
+        ids=["allow_always", "reject_always"],
+    )
     @pytest.mark.asyncio
-    async def test_uses_stored_allow_always_without_client_call(self, temp_dir: Path) -> None:
-        """Should return allowed without calling client if store has allow_always."""
-        # Pre-populate the store
+    async def test_uses_stored_decision_without_client_call(
+        self, temp_dir: Path, decision: PermissionDecision, allowed: bool
+    ) -> None:
+        """Stored *_always decisions are honoured without calling the client."""
         store = PermissionStore(cwd=temp_dir)
-        await store.set("server1", "tool1", PermissionDecision.ALLOW_ALWAYS)
+        await store.set("server1", "tool1", decision)
 
         connection = FakeAgentSideConnection()
         manager = ACPToolPermissionManager(
@@ -471,35 +448,14 @@ class TestACPToolPermissionManager:
 
         result = await manager.check_permission("tool1", "server1")
 
-        assert result.allowed is True
-        assert len(connection.permission_requests) == 0  # No client call
-
-    @pytest.mark.asyncio
-    async def test_uses_stored_reject_always_without_client_call(self, temp_dir: Path) -> None:
-        """Should return rejected without calling client if store has reject_always."""
-        store = PermissionStore(cwd=temp_dir)
-        await store.set("server1", "tool1", PermissionDecision.REJECT_ALWAYS)
-
-        connection = FakeAgentSideConnection()
-        manager = ACPToolPermissionManager(
-            connection=connection,
-            session_id="test-session",
-            store=store,
-        )
-
-        result = await manager.check_permission("tool1", "server1")
-
-        assert result.allowed is False
-        assert len(connection.permission_requests) == 0
+        assert result.allowed is allowed
+        assert connection.permission_requests == []
 
     @pytest.mark.asyncio
     async def test_requests_from_client_when_not_stored(self, temp_dir: Path) -> None:
         """Should call client when no stored decision exists."""
-        connection = FakeAgentSideConnection(permission_responses={"server1/tool1": "allow_once"})
-        manager = ACPToolPermissionManager(
-            connection=connection,
-            session_id="test-session",
-            cwd=temp_dir,
+        manager, connection = _manager(
+            temp_dir, FakeAgentSideConnection(permission_responses={"server1/tool1": "allow_once"})
         )
 
         arguments = {
@@ -527,11 +483,8 @@ class TestACPToolPermissionManager:
         self,
         temp_dir: Path,
     ) -> None:
-        connection = FakeAgentSideConnection(permission_responses={"server1/tool1": "allow_once"})
-        manager = ACPToolPermissionManager(
-            connection=connection,
-            session_id="test-session",
-            cwd=temp_dir,
+        manager, connection = _manager(
+            temp_dir, FakeAgentSideConnection(permission_responses={"server1/tool1": "allow_once"})
         )
 
         await manager.check_permission("tool1", "server1", {"path": "a.txt"})
@@ -543,11 +496,9 @@ class TestACPToolPermissionManager:
 
     @pytest.mark.asyncio
     async def test_allow_always_is_tool_scoped_not_argument_scoped(self, temp_dir: Path) -> None:
-        connection = FakeAgentSideConnection(permission_responses={"server1/tool1": "allow_always"})
-        manager = ACPToolPermissionManager(
-            connection=connection,
-            session_id="test-session",
-            cwd=temp_dir,
+        manager, connection = _manager(
+            temp_dir,
+            FakeAgentSideConnection(permission_responses={"server1/tool1": "allow_always"}),
         )
 
         first = await manager.check_permission("tool1", "server1", {"path": "a.txt"})
@@ -560,11 +511,8 @@ class TestACPToolPermissionManager:
     @pytest.mark.asyncio
     async def test_long_arguments_stay_in_raw_input_not_title(self, temp_dir: Path) -> None:
         """Long arguments should stay available without bloating the title."""
-        connection = FakeAgentSideConnection(permission_responses={"server1/tool1": "allow_once"})
-        manager = ACPToolPermissionManager(
-            connection=connection,
-            session_id="test-session",
-            cwd=temp_dir,
+        manager, connection = _manager(
+            temp_dir, FakeAgentSideConnection(permission_responses={"server1/tool1": "allow_once"})
         )
 
         long_value = "a" * 120
@@ -581,11 +529,8 @@ class TestACPToolPermissionManager:
     @pytest.mark.asyncio
     async def test_builtin_server_omits_server_name_in_title(self, temp_dir: Path) -> None:
         """Built-in ACP tools should omit the server name in titles."""
-        connection = FakeAgentSideConnection(permission_responses={"execute": "allow_once"})
-        manager = ACPToolPermissionManager(
-            connection=connection,
-            session_id="test-session",
-            cwd=temp_dir,
+        manager, connection = _manager(
+            temp_dir, FakeAgentSideConnection(permission_responses={"execute": "allow_once"})
         )
 
         arguments = {"command": "ls"}
@@ -598,56 +543,46 @@ class TestACPToolPermissionManager:
         assert "acp_terminal" not in title
         assert request["tool_call"].rawInput == arguments
 
+    @pytest.mark.parametrize(
+        ("option_id", "allowed", "remember", "stored"),
+        [
+            ("allow_always", True, True, PermissionDecision.ALLOW_ALWAYS),
+            ("reject_always", False, True, PermissionDecision.REJECT_ALWAYS),
+            ("allow_once", True, False, None),
+            ("reject_once", False, False, None),
+        ],
+        ids=[
+            "persists_allow_always",
+            "persists_reject_always",
+            "allow_once_does_not_persist",
+            "reject_once_does_not_persist",
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_persists_allow_always_to_store(self, temp_dir: Path) -> None:
-        """Should persist allow_always decisions."""
-        connection = FakeAgentSideConnection(permission_responses={"server1/tool1": "allow_always"})
-        manager = ACPToolPermissionManager(
-            connection=connection,
-            session_id="test-session",
-            cwd=temp_dir,
+    async def test_client_decision_persistence(
+        self,
+        temp_dir: Path,
+        option_id: str,
+        allowed: bool,
+        remember: bool,
+        stored: PermissionDecision | None,
+    ) -> None:
+        """Only *_always client decisions are persisted to the store."""
+        manager, _ = _manager(
+            temp_dir, FakeAgentSideConnection(permission_responses={"server1/tool1": option_id})
         )
 
         result = await manager.check_permission("tool1", "server1")
 
-        assert result.allowed is True
-        assert result.remember is True
-
-        # Verify persisted
-        store = PermissionStore(cwd=temp_dir)
-        stored = await store.get("server1", "tool1")
-        assert stored == PermissionDecision.ALLOW_ALWAYS
-
-    @pytest.mark.asyncio
-    async def test_persists_reject_always_to_store(self, temp_dir: Path) -> None:
-        """Should persist reject_always decisions."""
-        connection = FakeAgentSideConnection(
-            permission_responses={"server1/tool1": "reject_always"}
-        )
-        manager = ACPToolPermissionManager(
-            connection=connection,
-            session_id="test-session",
-            cwd=temp_dir,
-        )
-
-        result = await manager.check_permission("tool1", "server1")
-
-        assert result.allowed is False
-        assert result.remember is True
-
-        # Verify persisted
-        store = PermissionStore(cwd=temp_dir)
-        stored = await store.get("server1", "tool1")
-        assert stored == PermissionDecision.REJECT_ALWAYS
+        assert result.allowed is allowed
+        assert result.remember is remember
+        assert await PermissionStore(cwd=temp_dir).get("server1", "tool1") == stored
 
     @pytest.mark.asyncio
     async def test_handles_cancelled_response(self, temp_dir: Path) -> None:
         """Should handle cancelled permission requests."""
-        connection = FakeAgentSideConnection(permission_responses={"server1/tool1": "cancelled"})
-        manager = ACPToolPermissionManager(
-            connection=connection,
-            session_id="test-session",
-            cwd=temp_dir,
+        manager, connection = _manager(
+            temp_dir, FakeAgentSideConnection(permission_responses={"server1/tool1": "cancelled"})
         )
 
         result = await manager.check_permission("tool1", "server1")
@@ -658,11 +593,8 @@ class TestACPToolPermissionManager:
     @pytest.mark.asyncio
     async def test_fail_safe_denies_on_connection_error(self, temp_dir: Path) -> None:
         """FAIL-SAFE: Should DENY when client communication fails."""
-        connection = FakeAgentSideConnection(should_raise=Exception("Connection failed"))
-        manager = ACPToolPermissionManager(
-            connection=connection,
-            session_id="test-session",
-            cwd=temp_dir,
+        manager, connection = _manager(
+            temp_dir, FakeAgentSideConnection(should_raise=Exception("Connection failed"))
         )
 
         result = await manager.check_permission("tool1", "server1")
@@ -672,13 +604,9 @@ class TestACPToolPermissionManager:
     @pytest.mark.asyncio
     async def test_session_cache_distinguishes_names_with_slashes(self, temp_dir: Path) -> None:
         """Session cache keys should not collide when names contain slashes."""
-        connection = FakeAgentSideConnection(
-            permission_responses={"org/server/fetch": "allow_always"}
-        )
-        manager = ACPToolPermissionManager(
-            connection=connection,
-            session_id="test-session",
-            cwd=temp_dir,
+        manager, connection = _manager(
+            temp_dir,
+            FakeAgentSideConnection(permission_responses={"org/server/fetch": "allow_always"}),
         )
 
         first = await manager.check_permission("fetch", "org/server")
@@ -687,46 +615,6 @@ class TestACPToolPermissionManager:
         assert first.allowed is True
         assert second.allowed is True
         assert len(connection.permission_requests) == 2
-
-    @pytest.mark.asyncio
-    async def test_reject_once_does_not_persist(self, temp_dir: Path) -> None:
-        """reject_once should not be persisted to store."""
-        connection = FakeAgentSideConnection(permission_responses={"server1/tool1": "reject_once"})
-        manager = ACPToolPermissionManager(
-            connection=connection,
-            session_id="test-session",
-            cwd=temp_dir,
-        )
-
-        result = await manager.check_permission("tool1", "server1")
-
-        assert result.allowed is False
-        assert result.remember is False
-
-        # Verify NOT persisted
-        store = PermissionStore(cwd=temp_dir)
-        stored = await store.get("server1", "tool1")
-        assert stored is None
-
-    @pytest.mark.asyncio
-    async def test_allow_once_does_not_persist(self, temp_dir: Path) -> None:
-        """allow_once should not be persisted to store."""
-        connection = FakeAgentSideConnection(permission_responses={"server1/tool1": "allow_once"})
-        manager = ACPToolPermissionManager(
-            connection=connection,
-            session_id="test-session",
-            cwd=temp_dir,
-        )
-
-        result = await manager.check_permission("tool1", "server1")
-
-        assert result.allowed is True
-        assert result.remember is False
-
-        # Verify NOT persisted
-        store = PermissionStore(cwd=temp_dir)
-        stored = await store.get("server1", "tool1")
-        assert stored is None
 
 
 def test_build_tool_title_strips_line_breaks() -> None:

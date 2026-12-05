@@ -279,8 +279,20 @@ def _simple_command_entry(
     }
 
 
+_MCP_CONNECT_OPTION_SPECS: tuple[tuple[str, str, str | None, tuple[str, ...]], ...] = (
+    ("--name", "Set the attached server name.", "server", ("-n",)),
+    ("--auth", "Set a bearer token for a URL server.", "token", ()),
+    ("--timeout", "Set the startup timeout.", "seconds", ()),
+    ("--protocol", "Select MCP protocol negotiation mode.", "auto|modern|legacy", ()),
+    ("--oauth", "Enable the interactive OAuth flow.", None, ()),
+    ("--no-oauth", "Disable the interactive OAuth flow.", None, ()),
+    ("--reconnect", "Force reconnect and refresh capabilities.", None, ()),
+    ("--no-reconnect", "Disable reconnect-on-disconnect.", None, ()),
+)
+
+
 def _mcp_action_payloads() -> list[CommandIndexAction]:
-    server_name_argument: ActionArgumentPayload = {
+    server_arg: ActionArgumentPayload = {
         "name": "server_name",
         "summary": "Configured or attached MCP server name.",
         "value_name": "server-name",
@@ -305,7 +317,7 @@ def _mcp_action_payloads() -> list[CommandIndexAction]:
             "summary": MCP_TOP_LEVEL_ACTION_DESCRIPTIONS["attach"],
             "usage": "/mcp attach <server-name>",
             "examples": ["/mcp attach docs"],
-            "arguments": [server_name_argument],
+            "arguments": [server_arg],
             "notes": ["Run /mcp list to discover configured server names."],
         },
         {
@@ -330,70 +342,66 @@ def _mcp_action_payloads() -> list[CommandIndexAction]:
             ],
             "options": [
                 {
-                    "name": "--name",
-                    "summary": "Set the attached server name.",
-                    "value_name": "server",
-                    "aliases": ["-n"],
-                },
-                {
-                    "name": "--auth",
-                    "summary": "Set a bearer token for a URL server.",
-                    "value_name": "token",
-                    "aliases": [],
-                },
-                {
-                    "name": "--timeout",
-                    "summary": "Set the startup timeout.",
-                    "value_name": "seconds",
-                    "aliases": [],
-                },
-                {
-                    "name": "--protocol",
-                    "summary": "Select MCP protocol negotiation mode.",
-                    "value_name": "auto|modern|legacy",
-                    "aliases": [],
-                },
-                {
-                    "name": "--oauth",
-                    "summary": "Enable the interactive OAuth flow.",
-                    "value_name": None,
-                    "aliases": [],
-                },
-                {
-                    "name": "--no-oauth",
-                    "summary": "Disable the interactive OAuth flow.",
-                    "value_name": None,
-                    "aliases": [],
-                },
-                {
-                    "name": "--reconnect",
-                    "summary": "Force reconnect and refresh capabilities.",
-                    "value_name": None,
-                    "aliases": [],
-                },
-                {
-                    "name": "--no-reconnect",
-                    "summary": "Disable reconnect-on-disconnect.",
-                    "value_name": None,
-                    "aliases": [],
-                },
+                    "name": name,
+                    "summary": summary,
+                    "value_name": value_name,
+                    "aliases": list(aliases),
+                }
+                for name, summary, value_name, aliases in _MCP_CONNECT_OPTION_SPECS
             ],
         },
-        {
-            "name": "disconnect",
-            "summary": MCP_TOP_LEVEL_ACTION_DESCRIPTIONS["disconnect"],
-            "usage": "/mcp disconnect <server-name>",
-            "examples": ["/mcp disconnect docs"],
-            "arguments": [server_name_argument],
-        },
-        {
-            "name": "reconnect",
-            "summary": MCP_TOP_LEVEL_ACTION_DESCRIPTIONS["reconnect"],
-            "usage": "/mcp reconnect <server-name>",
-            "examples": ["/mcp reconnect docs"],
-            "arguments": [server_name_argument],
-        },
+        *[
+            ActionPayload(
+                name=action,
+                summary=MCP_TOP_LEVEL_ACTION_DESCRIPTIONS[action],
+                usage=f"/mcp {action} <server-name>",
+                examples=[f"/mcp {action} docs"],
+                arguments=[server_arg],
+            )
+            for action in ("disconnect", "reconnect")
+        ],
     ]
+
+
+_SIMPLE_DISCOVERY_COMMANDS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    (
+        "commands",
+        "Command map + help",
+        "/commands [<command> [<action>]] [--json]",
+        ("/commands", "/commands skills", "/commands skills add", "/commands --json"),
+    ),
+    (
+        "attach",
+        "Stage file or URL attachments for the next prompt",
+        "/attach [clear|path|url ...]",
+        ("/attach README.md", "/attach clear"),
+    ),
+    (
+        "connect",
+        "Attach a configured MCP server or connect an ad-hoc target",
+        "/connect <name|target> [--name <server>] [--protocol auto|modern|legacy] [options]",
+        (
+            "/connect docs",
+            "/connect npx @modelcontextprotocol/server-everything",
+            "/connect --protocol modern https://example.com/mcp",
+        ),
+    ),
+    (
+        "fast",
+        "Set the active model service tier (shortcut for /model fast)",
+        "/fast [on|ultrafast|off|flex|status]",
+        ("/fast flex",),
+    ),
+    ("load", "Shortcut for /history load", "/load <file>", ("/load history.json",)),
+    ("prompts", "List prompt templates", "/prompts", ("/prompts",)),
+    ("status", "Show runtime status", "/status", ("/status",)),
+    ("reload", "Reload agent definitions", "/reload", ("/reload",)),
+    ("resume", "Shortcut for /session resume", "/resume [session-id|number]", ("/resume 1",)),
+    ("save", "Shortcut for /history save", "/save [file]", ("/save history.json",)),
+    ("usage", "Token/cost summary", "/usage", ("/usage",)),
+    ("system", "Show resolved instruction", "/system", ("/system",)),
+    ("markdown", "Show markdown buffer", "/markdown", ("/markdown",)),
+)
 
 
 def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
@@ -413,40 +421,9 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
     ]
 
     extras: tuple[CommandIndexEntry, ...] = (
-        _simple_command_entry(
-            "commands",
-            summary="Command map + help",
-            usage="/commands [<command> [<action>]] [--json]",
-            examples=[
-                "/commands",
-                "/commands skills",
-                "/commands skills add",
-                "/commands --json",
-            ],
-        ),
-        _simple_command_entry(
-            "attach",
-            summary="Stage file or URL attachments for the next prompt",
-            usage="/attach [clear|path|url ...]",
-            examples=["/attach README.md", "/attach clear"],
-        ),
-        _simple_command_entry(
-            "connect",
-            summary="Attach a configured MCP server or connect an ad-hoc target",
-            usage=(
-                "/connect <name|target> [--name <server>] [--protocol auto|modern|legacy] [options]"
-            ),
-            examples=[
-                "/connect docs",
-                "/connect npx @modelcontextprotocol/server-everything",
-                "/connect --protocol modern https://example.com/mcp",
-            ],
-        ),
-        _simple_command_entry(
-            "fast",
-            summary="Set the active model service tier (shortcut for /model fast)",
-            usage="/fast [on|ultrafast|off|flex|status]",
-            examples=["/fast flex"],
+        *(
+            _simple_command_entry(name, summary=summary, usage=usage, examples=list(examples))
+            for name, summary, usage, examples in _SIMPLE_DISCOVERY_COMMANDS
         ),
         {
             "name": "history",
@@ -463,12 +440,6 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
                 "/history save history.json",
             ],
         },
-        _simple_command_entry(
-            "load",
-            summary="Shortcut for /history load",
-            usage="/load <file>",
-            examples=["/load history.json"],
-        ),
         {
             "name": "mcp",
             "summary": "Runtime MCP control",
@@ -483,54 +454,6 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
             ],
         },
         _session_detail_entry(),
-        _simple_command_entry(
-            "prompts",
-            summary="List prompt templates",
-            usage="/prompts",
-            examples=["/prompts"],
-        ),
-        _simple_command_entry(
-            "status",
-            summary="Show runtime status",
-            usage="/status",
-            examples=["/status"],
-        ),
-        _simple_command_entry(
-            "reload",
-            summary="Reload agent definitions",
-            usage="/reload",
-            examples=["/reload"],
-        ),
-        _simple_command_entry(
-            "resume",
-            summary="Shortcut for /session resume",
-            usage="/resume [session-id|number]",
-            examples=["/resume 1"],
-        ),
-        _simple_command_entry(
-            "save",
-            summary="Shortcut for /history save",
-            usage="/save [file]",
-            examples=["/save history.json"],
-        ),
-        _simple_command_entry(
-            "usage",
-            summary="Token/cost summary",
-            usage="/usage",
-            examples=["/usage"],
-        ),
-        _simple_command_entry(
-            "system",
-            summary="Show resolved instruction",
-            usage="/system",
-            examples=["/system"],
-        ),
-        _simple_command_entry(
-            "markdown",
-            summary="Show markdown buffer",
-            usage="/markdown",
-            examples=["/markdown"],
-        ),
     )
 
     families.extend(extras)

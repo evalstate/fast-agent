@@ -402,6 +402,24 @@ def usage_from_openai_responses(
     )
 
 
+def _optional_count(mapping: Mapping[str, object], key: str) -> TokenCount | None:
+    value = mapping.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{key} must be a nonnegative integer or null")
+    return value
+
+
+def _usage_details(usage: Mapping[str, object], key: str) -> Mapping[str, object]:
+    value = usage.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{key} must be an object or null")
+    return {str(name): item for name, item in value.items()}
+
+
 def usage_from_responses_compatible(
     usage: Mapping[str, object],
     *,
@@ -410,31 +428,12 @@ def usage_from_responses_compatible(
 ) -> TurnUsage:
     """Translate Responses-compatible usage without inventing omitted details."""
 
-    def optional_count(mapping: Mapping[str, object], key: str) -> TokenCount | None:
-        value = mapping.get(key)
-        if value is None:
-            return None
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"{key} must be a nonnegative integer or null")
-        return value
-
-    def details(key: str) -> Mapping[str, object]:
-        value = usage.get(key)
-        if value is None:
-            return {}
-        if not isinstance(value, Mapping):
-            raise ValueError(f"{key} must be an object or null")
-        return {str(name): item for name, item in value.items()}
-
-    input_details = details("input_tokens_details")
-    output_details = details("output_tokens_details")
-    input_total = optional_count(usage, "input_tokens")
-    output_total = optional_count(usage, "output_tokens")
-    reported_total = optional_count(usage, "total_tokens")
-    if None not in (reported_total, input_total, output_total):
-        assert reported_total is not None
-        assert input_total is not None
-        assert output_total is not None
+    input_details = _usage_details(usage, "input_tokens_details")
+    output_details = _usage_details(usage, "output_tokens_details")
+    input_total = _optional_count(usage, "input_tokens")
+    output_total = _optional_count(usage, "output_tokens")
+    reported_total = _optional_count(usage, "total_tokens")
+    if reported_total is not None and input_total is not None and output_total is not None:
         _validated_provider_total(
             reported_total,
             input_total,
@@ -447,12 +446,12 @@ def usage_from_responses_compatible(
         model=model,
         prompt=PromptTokenUsage(
             total=input_total,
-            cache_read=optional_count(input_details, "cached_tokens"),
-            cache_write=optional_count(input_details, "cache_write_tokens"),
+            cache_read=_optional_count(input_details, "cached_tokens"),
+            cache_write=_optional_count(input_details, "cache_write_tokens"),
         ),
         completion=CompletionTokenUsage(
             total=output_total,
-            reasoning=optional_count(output_details, "reasoning_tokens"),
+            reasoning=_optional_count(output_details, "reasoning_tokens"),
         ),
         raw_usage=snapshot_json_value(usage),
     )
@@ -569,37 +568,18 @@ def usage_from_openai_compatible(
 ) -> TurnUsage:
     """Decode a genuinely dynamic OpenAI Chat-compatible usage payload."""
 
-    def optional_count(mapping: Mapping[str, object], key: str) -> int | None:
-        value = mapping.get(key)
-        if value is None:
-            return None
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"{key} must be a nonnegative integer or null")
-        return value
-
-    def details(key: str) -> Mapping[str, object]:
-        value = usage.get(key)
-        if value is None:
-            return {}
-        if not isinstance(value, Mapping):
-            raise ValueError(f"{key} must be an object or null")
-        return {str(item_key): item for item_key, item in value.items()}
-
-    prompt_total = optional_count(usage, "prompt_tokens")
-    completion_total = optional_count(usage, "completion_tokens")
-    reported_total = optional_count(usage, "total_tokens")
-    if None not in (reported_total, prompt_total, completion_total):
-        assert reported_total is not None
-        assert prompt_total is not None
-        assert completion_total is not None
+    prompt_total = _optional_count(usage, "prompt_tokens")
+    completion_total = _optional_count(usage, "completion_tokens")
+    reported_total = _optional_count(usage, "total_tokens")
+    if reported_total is not None and prompt_total is not None and completion_total is not None:
         _validated_provider_total(
             reported_total,
             prompt_total,
             completion_total,
             schema=UsageSchema.OPENAI_CHAT,
         )
-    prompt_details = details("prompt_tokens_details")
-    completion_details = details("completion_tokens_details")
+    prompt_details = _usage_details(usage, "prompt_tokens_details")
+    completion_details = _usage_details(usage, "completion_tokens_details")
     return TurnUsage(
         provider=provider,
         upstream_provider=upstream_provider,
@@ -607,12 +587,12 @@ def usage_from_openai_compatible(
         model=model,
         prompt=PromptTokenUsage(
             total=prompt_total,
-            cache_read=optional_count(prompt_details, "cached_tokens"),
-            cache_write=optional_count(prompt_details, "cache_write_tokens"),
+            cache_read=_optional_count(prompt_details, "cached_tokens"),
+            cache_write=_optional_count(prompt_details, "cache_write_tokens"),
         ),
         completion=CompletionTokenUsage(
             total=completion_total,
-            reasoning=optional_count(completion_details, "reasoning_tokens"),
+            reasoning=_optional_count(completion_details, "reasoning_tokens"),
         ),
         raw_usage=snapshot_json_value(usage),
     )

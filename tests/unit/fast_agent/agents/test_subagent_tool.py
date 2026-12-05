@@ -1,8 +1,8 @@
 import asyncio
 import io
 import json
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -84,6 +84,22 @@ if TYPE_CHECKING:
     from fast_agent.mcp.app_integrations import AppServerConfig
     from fast_agent.tools.execution_environment import ShellEnvironment
     from fast_agent.ui.terminal_images.renderer import ImageRenderItem
+
+
+@contextmanager
+def _parent_session(tmp_path: Path) -> Generator[tuple[SessionManager, Session], None, None]:
+    manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+    )
+    parent_session = manager.create_session()
+    set_session_manager(manager)
+
+    try:
+        yield manager, parent_session
+    finally:
+        reset_session_manager()
 
 
 class SubagentDisplayRecorder(ConsoleDisplay):
@@ -1625,15 +1641,7 @@ async def test_isolated_subagent_does_not_persist_to_parent_session(tmp_path) ->
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_subagent_persists_terminal_failure_and_cancellation(tmp_path) -> None:
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
-    parent_session = manager.create_session()
-    set_session_manager(manager)
-
-    try:
+    with _parent_session(tmp_path) as (manager, parent_session):
         failed_progress = RecordingProgressDisplay()
         failing_parent = ToolAgent(
             AgentConfig("failing", model="passthrough", subagents=True),
@@ -1721,8 +1729,19 @@ async def test_subagent_persists_terminal_failure_and_cancellation(tmp_path) -> 
         assert statuses == {"tool-failed": "failed", "tool-cancelled": "cancelled"}
         await blocking_parent.shutdown()
         await cancellation_environment.close()
-    finally:
-        reset_session_manager()
+
+
+async def _display_parent(
+    agent_cls: type[ToolAgent],
+    *,
+    label_generator: Callable[[], str] | None = None,
+) -> tuple[ToolAgent, SubagentDisplayRecorder]:
+    parent = agent_cls(AgentConfig("parent", model="passthrough", subagents=True))
+    await parent.attach_llm(inspecting_factory([]))
+    assert install_subagent_tool(parent, label_generator=label_generator)
+    display = SubagentDisplayRecorder()
+    parent.display = display
+    return parent, display
 
 
 @pytest.mark.unit
@@ -1730,21 +1749,8 @@ async def test_subagent_persists_terminal_failure_and_cancellation(tmp_path) -> 
 async def test_subagent_live_display_uses_chat_panels_and_preserves_result_metadata(
     tmp_path,
 ) -> None:
-    created: list[InspectingLLM] = []
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
-    parent_session = manager.create_session()
-    set_session_manager(manager)
-
-    try:
-        parent = ToolAgent(AgentConfig("parent", model="passthrough", subagents=True))
-        await parent.attach_llm(inspecting_factory(created))
-        assert install_subagent_tool(parent, label_generator=lambda: "brisk-otter")
-        display = SubagentDisplayRecorder()
-        parent.display = display
+    with _parent_session(tmp_path) as (manager, parent_session):
+        parent, display = await _display_parent(ToolAgent, label_generator=lambda: "brisk-otter")
 
         result_message = await parent.run_tools(
             Prompt.assistant(
@@ -1794,28 +1800,13 @@ async def test_subagent_live_display_uses_chat_panels_and_preserves_result_metad
                 },
             ),
         ]
-    finally:
-        reset_session_manager()
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_parallel_subagent_live_display_keeps_call_and_session_identity(tmp_path) -> None:
-    created: list[InspectingLLM] = []
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
-    parent_session = manager.create_session()
-    set_session_manager(manager)
-
-    try:
-        parent = ToolAgent(AgentConfig("parent", model="passthrough", subagents=True))
-        await parent.attach_llm(inspecting_factory(created))
-        assert install_subagent_tool(parent, label_generator=lambda: "brisk-otter")
-        display = SubagentDisplayRecorder()
-        parent.display = display
+    with _parent_session(tmp_path) as (manager, parent_session):
+        parent, display = await _display_parent(ToolAgent, label_generator=lambda: "brisk-otter")
 
         result_message = await parent.run_tools(
             Prompt.assistant(
@@ -1866,8 +1857,6 @@ async def test_parallel_subagent_live_display_keeps_call_and_session_identity(tm
             "call-a",
             "call-b",
         }
-    finally:
-        reset_session_manager()
 
 
 @pytest.mark.unit
@@ -1951,21 +1940,8 @@ async def test_parallel_subagent_result_displays_as_each_call_completes(
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_mcp_subagent_live_display_uses_chat_panels_for_supplied_label(tmp_path) -> None:
-    created: list[InspectingLLM] = []
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
-    parent_session = manager.create_session()
-    set_session_manager(manager)
-
-    try:
-        parent = McpAgent(AgentConfig("parent", model="passthrough", subagents=True))
-        await parent.attach_llm(inspecting_factory(created))
-        assert install_subagent_tool(parent)
-        display = SubagentDisplayRecorder()
-        parent.display = display
+    with _parent_session(tmp_path) as (manager, parent_session):
+        parent, display = await _display_parent(McpAgent)
 
         result_message = await parent.run_tools(
             Prompt.assistant(
@@ -2004,28 +1980,13 @@ async def test_mcp_subagent_live_display_uses_chat_panels_for_supplied_label(tmp
             ),
         ]
         assert not [event for event, _ in display.events if event.startswith("tool_")]
-    finally:
-        reset_session_manager()
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_mcp_parallel_subagent_live_display_keeps_generated_call_identity(tmp_path) -> None:
-    created: list[InspectingLLM] = []
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
-    parent_session = manager.create_session()
-    set_session_manager(manager)
-
-    try:
-        parent = McpAgent(AgentConfig("parent", model="passthrough", subagents=True))
-        await parent.attach_llm(inspecting_factory(created))
-        assert install_subagent_tool(parent)
-        display = SubagentDisplayRecorder()
-        parent.display = display
+    with _parent_session(tmp_path) as (manager, parent_session):
+        parent, display = await _display_parent(McpAgent)
 
         result_message = await parent.run_tools(
             Prompt.assistant(
@@ -2086,22 +2047,12 @@ async def test_mcp_parallel_subagent_live_display_keeps_generated_call_identity(
             ),
         ]
         assert not [event for event, _ in display.events if event.startswith("tool_")]
-    finally:
-        reset_session_manager()
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_mcp_subagent_error_result_uses_assistant_panel(tmp_path) -> None:
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
-    parent_session = manager.create_session()
-    set_session_manager(manager)
-
-    try:
+    with _parent_session(tmp_path) as (manager, parent_session):
         parent = McpAgent(AgentConfig("parent", model="passthrough", subagents=True))
         await parent.attach_llm(lambda agent, **kwargs: FailingLLM(name=agent.name, **kwargs))
         assert install_subagent_tool(parent)
@@ -2135,8 +2086,6 @@ async def test_mcp_subagent_error_result_uses_assistant_panel(tmp_path) -> None:
             ),
         ]
         assert not [event for event, _ in display.events if event.startswith("tool_")]
-    finally:
-        reset_session_manager()
 
 
 @pytest.mark.unit

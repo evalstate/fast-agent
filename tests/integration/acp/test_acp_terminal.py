@@ -2,17 +2,26 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 import pytest
 from acp.schema import TextContentBlock
 
+from tests.support.acp_helpers import (
+    get_session_id as _get_session_id,
+)
+from tests.support.acp_helpers import (
+    get_stop_reason as _get_stop_reason,
+)
+from tests.support.acp_helpers import (
+    wait_for_notifications as _wait_for_notifications,
+)
+
 if TYPE_CHECKING:
     from acp.client.connection import ClientSideConnection
-    from acp.schema import InitializeResponse, PromptResponse, StopReason
+    from acp.schema import InitializeResponse, StopReason
     from test_client import TestClient
 
 TEST_DIR = Path(__file__).parent
@@ -23,18 +32,6 @@ if str(TEST_DIR) not in sys.path:
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
 END_TURN: StopReason = "end_turn"
-
-
-class _SessionResponse(Protocol):
-    session_id: str
-
-
-def _get_session_id(response: _SessionResponse) -> str:
-    return response.session_id
-
-
-def _get_stop_reason(response: PromptResponse) -> StopReason:
-    return response.stop_reason
 
 
 @pytest.mark.integration
@@ -136,14 +133,3 @@ async def test_acp_terminal_disabled_when_client_unsupported(
 
     # Agent will use local ShellRuntime instead of ACP terminals
     # This test ensures graceful fallback
-
-
-async def _wait_for_notifications(client: TestClient, timeout: float = 2.0) -> None:
-    """Wait for the ACP client to receive at least one sessionUpdate."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while loop.time() < deadline:
-        if client.notifications:
-            return
-        await asyncio.sleep(0.05)
-    # Don't raise error - some tests may not produce notifications

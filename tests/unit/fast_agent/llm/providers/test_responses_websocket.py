@@ -904,22 +904,16 @@ def test_merge_headers_replaces_names_case_insensitively() -> None:
 @pytest.mark.asyncio
 async def test_websocket_stream_terminal_events_and_final_response() -> None:
     messages = [
-        SimpleNamespace(
-            type=WSMsgType.TEXT,
-            data=json.dumps({"type": "response.output_text.delta", "delta": "hello"}),
-        ),
-        SimpleNamespace(
-            type=WSMsgType.TEXT,
-            data=json.dumps(
-                {
-                    "type": "response.completed",
-                    "response": {
-                        "status": "completed",
-                        "output_text": "hello",
-                        "output": [],
-                    },
-                }
-            ),
+        _ws_event({"type": "response.output_text.delta", "delta": "hello"}),
+        _ws_event(
+            {
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output_text": "hello",
+                    "output": [],
+                },
+            }
         ),
     ]
     websocket = _FakeWebSocket(messages)
@@ -940,54 +934,45 @@ async def test_websocket_stream_terminal_events_and_final_response() -> None:
 @pytest.mark.asyncio
 async def test_websocket_stream_reconstructs_empty_terminal_response_output() -> None:
     messages = [
-        SimpleNamespace(
-            type=WSMsgType.TEXT,
-            data=json.dumps(
-                {
-                    "type": "response.output_item.done",
-                    "sequence_number": 1,
-                    "output_index": 0,
-                    "item": {
-                        "type": "function_call",
-                        "id": "fc_123",
-                        "call_id": "call_exec",
-                        "name": "execute",
-                        "arguments": '{"command":"pwd"}',
-                        "status": "completed",
-                    },
-                }
-            ),
+        _ws_event(
+            {
+                "type": "response.output_item.done",
+                "sequence_number": 1,
+                "output_index": 0,
+                "item": {
+                    "type": "function_call",
+                    "id": "fc_123",
+                    "call_id": "call_exec",
+                    "name": "execute",
+                    "arguments": '{"command":"pwd"}',
+                    "status": "completed",
+                },
+            }
         ),
-        SimpleNamespace(
-            type=WSMsgType.TEXT,
-            data=json.dumps(
-                {
-                    "type": "response.output_item.done",
-                    "sequence_number": 2,
-                    "output_index": 1,
-                    "item": {
-                        "type": "message",
-                        "id": "msg_123",
-                        "role": "assistant",
-                        "status": "completed",
-                        "content": [{"type": "output_text", "text": "hello"}],
-                    },
-                }
-            ),
+        _ws_event(
+            {
+                "type": "response.output_item.done",
+                "sequence_number": 2,
+                "output_index": 1,
+                "item": {
+                    "type": "message",
+                    "id": "msg_123",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "hello"}],
+                },
+            }
         ),
-        SimpleNamespace(
-            type=WSMsgType.TEXT,
-            data=json.dumps(
-                {
-                    "type": "response.completed",
-                    "sequence_number": 3,
-                    "response": {
-                        "status": "completed",
-                        "output_text": "hello",
-                        "output": [],
-                    },
-                }
-            ),
+        _ws_event(
+            {
+                "type": "response.completed",
+                "sequence_number": 3,
+                "response": {
+                    "status": "completed",
+                    "output_text": "hello",
+                    "output": [],
+                },
+            }
         ),
     ]
     stream = WebSocketResponsesStream(_FakeWebSocket(messages))
@@ -1013,47 +998,38 @@ async def test_websocket_stream_reconstructs_empty_terminal_response_output() ->
 @pytest.mark.asyncio
 async def test_websocket_stream_ignores_boolean_output_item_indexes() -> None:
     messages = [
-        SimpleNamespace(
-            type=WSMsgType.TEXT,
-            data=json.dumps(
-                {
-                    "type": "response.output_item.done",
-                    "sequence_number": 1,
-                    "output_index": False,
-                    "item": {
-                        "type": "message",
-                        "id": "msg_unindexed",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": "fallback"}],
-                    },
-                }
-            ),
+        _ws_event(
+            {
+                "type": "response.output_item.done",
+                "sequence_number": 1,
+                "output_index": False,
+                "item": {
+                    "type": "message",
+                    "id": "msg_unindexed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "fallback"}],
+                },
+            }
         ),
-        SimpleNamespace(
-            type=WSMsgType.TEXT,
-            data=json.dumps(
-                {
-                    "type": "response.output_item.done",
-                    "sequence_number": 2,
-                    "output_index": 1,
-                    "item": {
-                        "type": "message",
-                        "id": "msg_indexed",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": "indexed"}],
-                    },
-                }
-            ),
+        _ws_event(
+            {
+                "type": "response.output_item.done",
+                "sequence_number": 2,
+                "output_index": 1,
+                "item": {
+                    "type": "message",
+                    "id": "msg_indexed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "indexed"}],
+                },
+            }
         ),
-        SimpleNamespace(
-            type=WSMsgType.TEXT,
-            data=json.dumps(
-                {
-                    "type": "response.completed",
-                    "sequence_number": 3,
-                    "response": {"status": "completed", "output": []},
-                }
-            ),
+        _ws_event(
+            {
+                "type": "response.completed",
+                "sequence_number": 3,
+                "response": {"status": "completed", "output": []},
+            }
         ),
     ]
     stream = WebSocketResponsesStream(_FakeWebSocket(messages))
@@ -1165,18 +1141,15 @@ async def test_websocket_stream_error_payload_exposes_error_details() -> None:
 async def test_websocket_stream_error_payload_ignores_boolean_status_values() -> None:
     websocket = _FakeWebSocket(
         [
-            SimpleNamespace(
-                type=WSMsgType.TEXT,
-                data=json.dumps(
-                    {
-                        "type": "error",
-                        "status": True,
-                        "error": {
-                            "status": False,
-                            "message": "Invalid request",
-                        },
-                    }
-                ),
+            _ws_event(
+                {
+                    "type": "error",
+                    "status": True,
+                    "error": {
+                        "status": False,
+                        "message": "Invalid request",
+                    },
+                }
             )
         ]
     )
@@ -1193,16 +1166,13 @@ async def test_websocket_stream_error_payload_ignores_boolean_status_values() ->
 async def test_websocket_stream_top_level_error_payload_exposes_error_details() -> None:
     websocket = _FakeWebSocket(
         [
-            SimpleNamespace(
-                type=WSMsgType.TEXT,
-                data=json.dumps(
-                    {
-                        "error": {
-                            "message": "gRPC error: Incorrect API key provided.",
-                            "type": "api_error",
-                        }
+            _ws_event(
+                {
+                    "error": {
+                        "message": "gRPC error: Incorrect API key provided.",
+                        "type": "api_error",
                     }
-                ),
+                }
             )
         ]
     )
@@ -1435,23 +1405,7 @@ class _TransportHarness(ResponsesLLM):
         return response, [], input_items
 
 
-class _ConnectionLifecycleHarness(ResponsesLLM):
-    def __init__(self) -> None:
-        super().__init__(
-            provider=Provider.CODEX_RESPONSES, model="gpt-5.3-codex", transport="websocket"
-        )
-        connection = ManagedWebSocketConnection(session=_FakeSession(), websocket=_FakeWebSocket())
-        self._release_manager = _ReleaseTrackingConnectionManager(connection)
-        self._ws_connections = self._release_manager
-        self._capturing_logger = _CapturingLogger()
-        self.logger = cast("Any", self._capturing_logger)
-        self._capturing_display = _CapturingDisplay()
-        self.display = cast("Any", self._capturing_display)
-        self._response_counter = 0
-
-    def _supports_websocket_transport(self) -> bool:
-        return True
-
+class _LifecycleRequestStub:
     def _responses_client(self) -> Any:
         return _FakeResponsesClient()
 
@@ -1482,6 +1436,24 @@ class _ConnectionLifecycleHarness(ResponsesLLM):
 
     def _build_websocket_headers(self) -> dict[str, str]:
         return {}
+
+
+class _ConnectionLifecycleHarness(_LifecycleRequestStub, ResponsesLLM):
+    def __init__(self) -> None:
+        super().__init__(
+            provider=Provider.CODEX_RESPONSES, model="gpt-5.3-codex", transport="websocket"
+        )
+        connection = ManagedWebSocketConnection(session=_FakeSession(), websocket=_FakeWebSocket())
+        self._release_manager = _ReleaseTrackingConnectionManager(connection)
+        self._ws_connections = self._release_manager
+        self._capturing_logger = _CapturingLogger()
+        self.logger = cast("Any", self._capturing_logger)
+        self._capturing_display = _CapturingDisplay()
+        self.display = cast("Any", self._capturing_display)
+        self._response_counter = 0
+
+    def _supports_websocket_transport(self) -> bool:
+        return True
 
     async def _process_stream(
         self,
@@ -1526,51 +1498,45 @@ class _SafetyBufferingLifecycleHarness(_ConnectionLifecycleHarness):
         super().__init__()
         websocket = _FakeWebSocket(
             messages=[
-                SimpleNamespace(
-                    type=WSMsgType.TEXT,
-                    data=json.dumps(
-                        {
-                            "type": "response.created",
-                            "response": {"id": "resp_1", "status": "in_progress"},
-                            "safety_buffering": {
-                                "use_cases": ["cyber"],
-                                "reasons": ["policy-check"],
-                                "retry_model": "gpt-5.3-codex-spark",
-                            },
-                        }
-                    ),
+                _ws_event(
+                    {
+                        "type": "response.created",
+                        "response": {"id": "resp_1", "status": "in_progress"},
+                        "safety_buffering": {
+                            "use_cases": ["cyber"],
+                            "reasons": ["policy-check"],
+                            "retry_model": "gpt-5.3-codex-spark",
+                        },
+                    }
                 ),
-                SimpleNamespace(
-                    type=WSMsgType.TEXT,
-                    data=json.dumps(
-                        {
-                            "type": "response.completed",
-                            "response": {
-                                "id": "resp_1",
-                                "status": "completed",
-                                "output": [
-                                    {
-                                        "type": "message",
-                                        "id": "msg_1",
-                                        "role": "assistant",
-                                        "status": "completed",
-                                        "content": [
-                                            {
-                                                "type": "refusal",
-                                                "refusal": "I cannot help with that.",
-                                            }
-                                            if refusal
-                                            else {
-                                                "type": "output_text",
-                                                "text": "hello world",
-                                                "annotations": [],
-                                            }
-                                        ],
-                                    }
-                                ],
-                            },
-                        }
-                    ),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_1",
+                            "status": "completed",
+                            "output": [
+                                {
+                                    "type": "message",
+                                    "id": "msg_1",
+                                    "role": "assistant",
+                                    "status": "completed",
+                                    "content": [
+                                        {
+                                            "type": "refusal",
+                                            "refusal": "I cannot help with that.",
+                                        }
+                                        if refusal
+                                        else {
+                                            "type": "output_text",
+                                            "text": "hello world",
+                                            "annotations": [],
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                    }
                 ),
             ]
         )
@@ -1588,7 +1554,7 @@ class _SafetyBufferingLifecycleHarness(_ConnectionLifecycleHarness):
         return await ResponsesLLM._process_stream(self, stream, model, capture_filename)
 
 
-class _ContinuationConnectionLifecycleHarness(CodexResponsesLLM):
+class _ContinuationConnectionLifecycleHarness(_LifecycleRequestStub, CodexResponsesLLM):
     def __init__(self) -> None:
         super().__init__(
             provider=Provider.CODEX_RESPONSES, model="gpt-5.3-codex", transport="websocket"
@@ -1606,37 +1572,14 @@ class _ContinuationConnectionLifecycleHarness(CodexResponsesLLM):
         self.raise_stream_error_once: Exception | None = None
         self._response_counter = 0
 
-    def _responses_client(self) -> Any:
-        return _FakeResponsesClient()
-
-    async def _normalize_input_files(
-        self,
-        client: Any,
-        input_items: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        del client
-        return input_items
-
     def _build_response_args(
         self,
         input_items: list[dict[str, Any]],
         request_params: RequestParams,
         tools: list[Tool] | None,
     ) -> dict[str, Any]:
-        del tools
-        model_name = request_params.model or "gpt-5.3-codex"
-        return {
-            "model": model_name,
-            "input": input_items,
-            "store": False,
-            "metadata": {"stable": True},
-        }
-
-    def _base_responses_url(self) -> str:
-        return "https://api.openai.com/v1"
-
-    def _build_websocket_headers(self) -> dict[str, str]:
-        return {}
+        args = super()._build_response_args(input_items, request_params, tools)
+        return {**args, "metadata": {"stable": True}}
 
     async def _process_stream(
         self,
@@ -1745,6 +1688,16 @@ def _ws_input_items(*texts: str) -> list[dict[str, Any]]:
     return [_build_input_message(text) for text in texts]
 
 
+async def _run_ws_turn(
+    harness: ResponsesLLM,
+    params: RequestParams,
+    input_items: list[dict[str, Any]],
+) -> tuple[Any, list[str], list[dict[str, Any]]]:
+    return await harness._responses_completion_ws(
+        input_items=input_items, request_params=params, tools=None, model_name="gpt-5.3-codex"
+    )
+
+
 def _sent_payloads(connection: ManagedWebSocketConnection) -> list[str]:
     websocket = connection.websocket
     assert isinstance(websocket, _FakeWebSocket)
@@ -1827,12 +1780,7 @@ async def test_websocket_completion_ws_uses_create_on_first_turn() -> None:
     harness = _ContinuationConnectionLifecycleHarness()
     params = RequestParams(model="gpt-5.3-codex")
 
-    await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    await _run_ws_turn(harness, params, _ws_input_items("hello"))
 
     payloads = _sent_payloads(harness.connection)
     assert len(payloads) == 1
@@ -1845,12 +1793,7 @@ async def test_websocket_completion_ws_records_phase_diagnostics() -> None:
     harness = _ContinuationConnectionLifecycleHarness()
     params = RequestParams(model="gpt-5.3-codex")
 
-    await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    await _run_ws_turn(harness, params, _ws_input_items("hello"))
     harness._last_transport_used = "websocket"
 
     diagnostics = harness._transport_diagnostics_payload()
@@ -1974,18 +1917,8 @@ async def test_websocket_completion_ws_uses_previous_response_id_on_second_turn(
     harness = _ContinuationConnectionLifecycleHarness()
     params = RequestParams(model="gpt-5.3-codex")
 
-    await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
-    await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello", "next"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    await _run_ws_turn(harness, params, _ws_input_items("hello"))
+    await _run_ws_turn(harness, params, _ws_input_items("hello", "next"))
 
     payloads = _sent_payloads(harness.connection)
     first_payload = json.loads(payloads[0])
@@ -2002,18 +1935,8 @@ async def test_websocket_debug_status_reports_continuation_efficiency() -> None:
     harness._ws_debug_inline = True
     params = RequestParams(model="gpt-5.3-codex")
 
-    await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
-    await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello", "next"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    await _run_ws_turn(harness, params, _ws_input_items("hello"))
+    await _run_ws_turn(harness, params, _ws_input_items("hello", "next"))
 
     assert any(
         "WS create 1/1 items" in message for message in harness._capturing_display.status_messages
@@ -2033,30 +1956,15 @@ async def test_websocket_completion_ws_rolls_back_planner_on_send_failure() -> N
     harness = _ContinuationConnectionLifecycleHarness()
     params = RequestParams(model="gpt-5.3-codex")
 
-    await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    await _run_ws_turn(harness, params, _ws_input_items("hello"))
 
     websocket = harness.connection.websocket
     assert isinstance(websocket, _FakeWebSocket)
     websocket._fail_send_times = 1
     with pytest.raises(ResponsesWebSocketError):
-        await harness._responses_completion_ws(
-            input_items=_ws_input_items("hello", "next"),
-            request_params=params,
-            tools=None,
-            model_name="gpt-5.3-codex",
-        )
+        await _run_ws_turn(harness, params, _ws_input_items("hello", "next"))
 
-    await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello", "next", "third"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    await _run_ws_turn(harness, params, _ws_input_items("hello", "next", "third"))
 
     payloads = _sent_payloads(harness.connection)
     third_payload = json.loads(payloads[1])
@@ -2068,29 +1976,14 @@ async def test_websocket_completion_ws_rolls_back_planner_on_stream_failure() ->
     harness = _ContinuationConnectionLifecycleHarness()
     params = RequestParams(model="gpt-5.3-codex")
 
-    await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    await _run_ws_turn(harness, params, _ws_input_items("hello"))
 
     harness.raise_stream_error = ResponsesWebSocketError("stream failed", stream_started=True)
     with pytest.raises(ResponsesWebSocketError):
-        await harness._responses_completion_ws(
-            input_items=_ws_input_items("hello", "next"),
-            request_params=params,
-            tools=None,
-            model_name="gpt-5.3-codex",
-        )
+        await _run_ws_turn(harness, params, _ws_input_items("hello", "next"))
 
     harness.raise_stream_error = None
-    await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello", "next", "third"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    await _run_ws_turn(harness, params, _ws_input_items("hello", "next", "third"))
 
     payloads = _sent_payloads(harness.connection)
     third_payload = json.loads(payloads[2])
@@ -2102,12 +1995,7 @@ async def test_websocket_completion_ws_rolls_back_planner_on_timeout() -> None:
     harness = _TimeoutContinuationConnectionLifecycleHarness()
     params = RequestParams(model="gpt-5.3-codex")
 
-    await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    await _run_ws_turn(harness, params, _ws_input_items("hello"))
 
     harness.hang_stream = True
     assert isinstance(harness.connection.websocket, _FakeWebSocket)
@@ -2128,12 +2016,7 @@ async def test_websocket_completion_ws_rolls_back_planner_on_timeout() -> None:
     resumed_websocket = _FakeWebSocket()
     resumed_websocket.sent_payloads = harness.connection.websocket.sent_payloads
     harness.connection.websocket = resumed_websocket
-    await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello", "next", "third"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    await _run_ws_turn(harness, params, _ws_input_items("hello", "next", "third"))
 
     payloads = _sent_payloads(harness.connection)
     third_payload = json.loads(payloads[2])
@@ -2153,18 +2036,8 @@ async def test_temporary_connection_has_isolated_planner_state() -> None:
     _set_ws_connection_manager(harness, manager)
     params = RequestParams(model="gpt-5.3-codex")
 
-    await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
-    await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello", "next"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    await _run_ws_turn(harness, params, _ws_input_items("hello"))
+    await _run_ws_turn(harness, params, _ws_input_items("hello", "next"))
 
     temp_payload = json.loads(_sent_payloads(temporary_connection)[0])
     reusable_payload = json.loads(_sent_payloads(reusable_connection)[0])
@@ -2177,23 +2050,13 @@ async def test_planner_state_resets_when_connection_not_kept() -> None:
     harness = _ContinuationConnectionLifecycleHarness()
     params = RequestParams(model="gpt-5.3-codex")
 
-    await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    await _run_ws_turn(harness, params, _ws_input_items("hello"))
 
     assert harness.connection.session_state.request_planner is not None
 
     harness.raise_stream_error = ResponsesWebSocketError("stream failed", stream_started=True)
     with pytest.raises(ResponsesWebSocketError):
-        await harness._responses_completion_ws(
-            input_items=_ws_input_items("hello", "next"),
-            request_params=params,
-            tools=None,
-            model_name="gpt-5.3-codex",
-        )
+        await _run_ws_turn(harness, params, _ws_input_items("hello", "next"))
 
     assert harness.connection.session_state.request_planner is None
 
@@ -2205,13 +2068,7 @@ async def test_auto_transport_falls_back_to_sse_before_stream_start() -> None:
     params = RequestParams(model="gpt-5.3-codex")
 
     result = await harness._responses_completion(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "hello"}],
-            }
-        ],
+        input_items=_ws_input_items("hello"),
         request_params=params,
     )
 
@@ -2228,13 +2085,7 @@ async def test_empty_responses_completion_retries_once() -> None:
     params = RequestParams(model="gpt-5.3-codex")
 
     result = await harness._responses_completion(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "hello"}],
-            }
-        ],
+        input_items=_ws_input_items("hello"),
         request_params=params,
     )
 
@@ -2259,13 +2110,7 @@ async def test_empty_response_retry_failure_uses_configured_retry_loop(
 
     result = await harness._execute_with_retry(
         harness._responses_completion,
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "hello"}],
-            }
-        ],
+        input_items=_ws_input_items("hello"),
         request_params=params,
     )
 
@@ -2325,13 +2170,7 @@ async def test_repeated_empty_responses_completion_returns_error() -> None:
     params = RequestParams(model="gpt-5.3-codex")
 
     result = await harness._responses_completion(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "hello"}],
-            }
-        ],
+        input_items=_ws_input_items("hello"),
         request_params=params,
     )
 
@@ -2343,64 +2182,24 @@ async def test_repeated_empty_responses_completion_returns_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_auto_transport_does_not_fallback_after_stream_start() -> None:
-    harness = _TransportHarness(name="transport-harness", transport="auto")
-    harness.ws_error = ResponsesWebSocketError("stream failed", stream_started=True)
+@pytest.mark.parametrize(
+    ("transport", "stream_started", "message"),
+    [
+        ("auto", True, "stream failed"),
+        ("websocket", False, "connect failed"),
+        ("websocket", True, "stream failed"),
+    ],
+)
+async def test_transport_does_not_fallback_on_ws_failure(
+    transport: str, stream_started: bool, message: str
+) -> None:
+    harness = _TransportHarness(name="transport-harness", transport=transport)
+    harness.ws_error = ResponsesWebSocketError(message, stream_started=stream_started)
     params = RequestParams(model="gpt-5.3-codex")
 
     with pytest.raises(ResponsesWebSocketError):
         await harness._responses_completion(
-            input_items=[
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "hello"}],
-                }
-            ],
-            request_params=params,
-        )
-
-    assert harness.ws_calls == 1
-    assert harness.sse_calls == 0
-
-
-@pytest.mark.asyncio
-async def test_websocket_transport_raises_before_stream_start() -> None:
-    harness = _TransportHarness(name="transport-harness", transport="websocket")
-    harness.ws_error = ResponsesWebSocketError("connect failed", stream_started=False)
-    params = RequestParams(model="gpt-5.3-codex")
-
-    with pytest.raises(ResponsesWebSocketError):
-        await harness._responses_completion(
-            input_items=[
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "hello"}],
-                }
-            ],
-            request_params=params,
-        )
-
-    assert harness.ws_calls == 1
-    assert harness.sse_calls == 0
-
-
-@pytest.mark.asyncio
-async def test_websocket_transport_raises_after_stream_start() -> None:
-    harness = _TransportHarness(name="transport-harness", transport="websocket")
-    harness.ws_error = ResponsesWebSocketError("stream failed", stream_started=True)
-    params = RequestParams(model="gpt-5.3-codex")
-
-    with pytest.raises(ResponsesWebSocketError):
-        await harness._responses_completion(
-            input_items=[
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "hello"}],
-                }
-            ],
+            input_items=_ws_input_items("hello"),
             request_params=params,
         )
 
@@ -2414,13 +2213,7 @@ async def test_websocket_transport_sets_active_transport_marker() -> None:
     params = RequestParams(model="gpt-5.3-codex")
 
     result = await harness._responses_completion(
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "hello"}],
-            }
-        ],
+        input_items=_ws_input_items("hello"),
         request_params=params,
     )
 
@@ -2432,20 +2225,9 @@ async def test_websocket_transport_sets_active_transport_marker() -> None:
 async def test_websocket_success_keeps_connection_for_reuse() -> None:
     harness = _ConnectionLifecycleHarness()
     params = RequestParams(model="gpt-5.3-codex")
-    input_items = [
-        {
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": "hello"}],
-        }
-    ]
+    input_items = _ws_input_items("hello")
 
-    response, streamed_summary, normalized_input = await harness._responses_completion_ws(
-        input_items=input_items,
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    response, streamed_summary, normalized_input = await _run_ws_turn(harness, params, input_items)
 
     assert getattr(response, "status", None) == "completed"
     assert streamed_summary == []
@@ -2458,21 +2240,10 @@ async def test_websocket_success_keeps_connection_for_reuse() -> None:
 async def test_websocket_streaming_timeout_releases_reusable_connection() -> None:
     harness = _TimeoutLifecycleHarness()
     params = RequestParams(model="gpt-5.3-codex", streaming_timeout=0.01)
-    input_items = [
-        {
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": "hello"}],
-        }
-    ]
+    input_items = _ws_input_items("hello")
 
     with pytest.raises(StreamIdleTimeoutError, match="No stream events were received"):
-        await harness._responses_completion_ws(
-            input_items=input_items,
-            request_params=params,
-            tools=None,
-            model_name="gpt-5.3-codex",
-        )
+        await _run_ws_turn(harness, params, input_items)
 
     assert harness._release_manager.release_keep_values == [False]
     timeout_data = harness._capturing_logger.error_data[
@@ -2493,12 +2264,7 @@ async def test_websocket_safety_buffering_continues_without_reconnect(refusal: b
 
     chunks: list[Any] = []
     harness.add_stream_listener(chunks.append)
-    response, _, _ = await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    response, _, _ = await _run_ws_turn(harness, params, _ws_input_items("hello"))
 
     assert response.status == "completed"
     [content] = harness._responses_content_blocks(response)
@@ -2523,20 +2289,9 @@ async def test_websocket_reused_connection_shows_status_message() -> None:
     harness._ws_debug_inline = True
     harness._release_manager.connection.last_used_monotonic = 42.0
     params = RequestParams(model="gpt-5.3-codex")
-    input_items = [
-        {
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": "hello"}],
-        }
-    ]
+    input_items = _ws_input_items("hello")
 
-    response, streamed_summary, normalized_input = await harness._responses_completion_ws(
-        input_items=input_items,
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    response, streamed_summary, normalized_input = await _run_ws_turn(harness, params, input_items)
 
     assert getattr(response, "status", None) == "completed"
     assert streamed_summary == []
@@ -2551,11 +2306,8 @@ async def test_websocket_reused_connection_suppresses_status_message_without_deb
     harness._release_manager.connection.last_used_monotonic = 42.0
     params = RequestParams(model="gpt-5.3-codex")
 
-    response, streamed_summary, normalized_input = await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
+    response, streamed_summary, normalized_input = await _run_ws_turn(
+        harness, params, _ws_input_items("hello")
     )
 
     assert getattr(response, "status", None) == "completed"
@@ -2577,20 +2329,9 @@ async def test_websocket_reestablishes_stale_reused_socket_once() -> None:
     sequence_manager = _SequenceConnectionManager([stale_reused, fresh])
     _set_ws_connection_manager(harness, sequence_manager)
     params = RequestParams(model="gpt-5.3-codex")
-    input_items = [
-        {
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": "hello"}],
-        }
-    ]
+    input_items = _ws_input_items("hello")
 
-    response, streamed_summary, normalized_input = await harness._responses_completion_ws(
-        input_items=input_items,
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
-    )
+    response, streamed_summary, normalized_input = await _run_ws_turn(harness, params, input_items)
 
     assert getattr(response, "status", None) == "completed"
     assert streamed_summary == []
@@ -2629,11 +2370,8 @@ async def test_websocket_reestablish_debug_status_includes_diagnostics() -> None
     _set_ws_connection_manager(harness, _SequenceConnectionManager([stale_reused, fresh]))
     params = RequestParams(model="gpt-5.3-codex")
 
-    response, streamed_summary, normalized_input = await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
+    response, streamed_summary, normalized_input = await _run_ws_turn(
+        harness, params, _ws_input_items("hello")
     )
 
     assert getattr(response, "status", None) == "completed"
@@ -2679,11 +2417,8 @@ async def test_websocket_retries_on_recoverable_server_error_codes(error_code: s
     )
 
     params = RequestParams(model="gpt-5.3-codex")
-    response, streamed_summary, normalized_input = await harness._responses_completion_ws(
-        input_items=_ws_input_items("hello"),
-        request_params=params,
-        tools=None,
-        model_name="gpt-5.3-codex",
+    response, streamed_summary, normalized_input = await _run_ws_turn(
+        harness, params, _ws_input_items("hello")
     )
 
     assert getattr(response, "status", None) == "completed"

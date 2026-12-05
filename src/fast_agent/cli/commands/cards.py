@@ -12,17 +12,14 @@ from fast_agent.cards import service as card_service
 from fast_agent.cli.command_support import (
     ensure_context_object,
     get_settings_or_exit,
-    resolve_context_string_option,
 )
 from fast_agent.cli.display import (
     DetailDisplayRow,
-    UpdateDisplayRow,
     format_display_path,
     indexed_table,
     print_detail_section,
     print_hint,
     print_section_header,
-    print_update_table,
     print_warning,
 )
 from fast_agent.marketplace.formatting import (
@@ -53,14 +50,13 @@ app = typer.Typer(help="Manage card packs (list/add/remove/update/publish).", ad
 
 
 def _resolve_registry_input(ctx: typer.Context, command_registry: str | None = None) -> str:
-    registry = resolve_context_string_option(
+    from fast_agent.cli.commands._marketplace_cli import resolve_marketplace_registry
+
+    return resolve_marketplace_registry(
         ctx,
-        key="registry",
-        command_value=command_registry,
+        command_registry,
+        default_url=lambda: card_manager.get_marketplace_url(get_settings_or_exit()),
     )
-    if registry:
-        return registry
-    return card_manager.get_marketplace_url(get_settings_or_exit())
 
 
 def _home_paths():
@@ -130,25 +126,15 @@ def _print_marketplace_packs(packs: list[card_manager.MarketplaceCardPack]) -> N
 
 
 def _print_updates(updates: list[card_manager.CardPackUpdateInfo], *, title: str) -> None:
-    print_section_header(console, title.rstrip(":"), color="blue")
-    if not updates:
-        print_warning(console, "No managed card packs found.")
-        return
-    print_update_table(
+    from fast_agent.cli.commands._marketplace_cli import print_marketplace_updates
+
+    print_marketplace_updates(
         console,
-        [
-            UpdateDisplayRow(
-                index=update.index,
-                name=update.name,
-                source_path=update.pack_dir,
-                current_revision=update.current_revision,
-                available_revision=update.available_revision,
-                status=update.status,
-                detail=update.detail,
-            )
-            for update in updates
-        ],
+        updates,
+        dir_attr="pack_dir",
         format_revision_short=card_manager.format_revision_short,
+        title=title,
+        empty_message="No managed card packs found.",
     )
 
 

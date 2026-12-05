@@ -30,6 +30,7 @@ from fast_agent.core.agent_card_mcp_connect_validation import (
     validate_parsed_mcp_connect_entry,
 )
 from fast_agent.core.agent_card_paths import (
+    has_frontmatter_marker,
     is_agent_card_path,
     is_markdown_agent_card_path,
     is_yaml_agent_card_path,
@@ -211,14 +212,7 @@ def _markdown_has_frontmatter(path: Path) -> bool:
         raw_text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return False
-    if raw_text.startswith("\ufeff"):
-        raw_text = raw_text.lstrip("\ufeff")
-    for line in raw_text.splitlines():
-        stripped = strip_to_none(line)
-        if stripped is None:
-            continue
-        return stripped in ("---", "+++")
-    return False
+    return has_frontmatter_marker(raw_text)
 
 
 def _build_card_from_data(
@@ -1075,18 +1069,6 @@ def _resolve_dump_instruction(name: str, config: AgentConfig) -> str:
     return instruction
 
 
-def _set_allowed(
-    card: dict[str, Any],
-    allowed_fields: set[str],
-    field: str,
-    value: Any,
-    *,
-    when: bool,
-) -> None:
-    if when and field in allowed_fields:
-        card[field] = value
-
-
 def _serialize_use_history(
     card: dict[str, Any],
     card_type: CardType,
@@ -1105,86 +1087,34 @@ def _serialize_optional_common_fields(
     allowed_fields: set[str],
     config: AgentConfig,
 ) -> None:
-    _set_allowed(card, allowed_fields, "default", True, when=config.default)
-    _set_allowed(card, allowed_fields, "tool_only", True, when=config.tool_only)
-    _set_allowed(
-        card,
-        allowed_fields,
-        "subagents",
-        config.subagents,
-        when=config.subagents is not None,
-    )
-    _set_allowed(
-        card,
-        allowed_fields,
-        "subagent_model",
-        config.subagent_model,
-        when=config.subagent_model is not None,
-    )
-    _set_allowed(
-        card,
-        allowed_fields,
-        "image_gen",
-        config.image_gen,
-        when=config.image_gen is not None,
-    )
-    _set_allowed(
-        card,
-        allowed_fields,
-        "harness_tools",
-        True,
-        when=config.harness_tools,
-    )
-    _set_allowed(
-        card,
-        allowed_fields,
-        "description",
-        config.description,
-        when=bool(config.description),
-    )
-    _set_allowed(
-        card,
-        allowed_fields,
-        "tool_input_schema",
-        config.tool_input_schema,
-        when=config.tool_input_schema is not None,
-    )
-    _set_allowed(card, allowed_fields, "model", config.model, when=bool(config.model))
-    _set_allowed(card, allowed_fields, "human_input", True, when=config.human_input)
-    _set_allowed(
-        card,
-        allowed_fields,
-        "save_trajectory",
-        True,
-        when=config.save_trajectory,
-    )
-    _set_allowed(card, allowed_fields, "api_key", config.api_key, when=bool(config.api_key))
-    _set_allowed(
-        card,
-        allowed_fields,
-        "servers",
-        list(config.servers),
-        when=bool(config.servers),
-    )
-    _set_allowed(
-        card,
-        allowed_fields,
-        "mcp_connect",
-        _serialize_mcp_connect_targets(
-            config.mcp_connect,
-            config.mcp_connect_source_form,
+    # Keep dump order stable. False is meaningful for optional overrides, while
+    # most legacy fields are omitted when empty or disabled.
+    values = (
+        ("default", True, config.default),
+        ("tool_only", True, config.tool_only),
+        ("subagents", config.subagents, config.subagents is not None),
+        ("subagent_model", config.subagent_model, config.subagent_model is not None),
+        ("image_gen", config.image_gen, config.image_gen is not None),
+        ("harness_tools", True, config.harness_tools),
+        ("description", config.description, bool(config.description)),
+        ("tool_input_schema", config.tool_input_schema, config.tool_input_schema is not None),
+        ("model", config.model, bool(config.model)),
+        ("human_input", True, config.human_input),
+        ("save_trajectory", True, config.save_trajectory),
+        ("api_key", config.api_key, bool(config.api_key)),
+        ("servers", list(config.servers), bool(config.servers)),
+        (
+            "mcp_connect",
+            _serialize_mcp_connect_targets(config.mcp_connect, config.mcp_connect_source_form),
+            bool(config.mcp_connect),
         ),
-        when=bool(config.mcp_connect),
+        ("tools", config.tools, bool(config.tools)),
+        ("resources", config.resources, bool(config.resources)),
+        ("prompts", config.prompts, bool(config.prompts)),
     )
-    _set_allowed(card, allowed_fields, "tools", config.tools, when=bool(config.tools))
-    _set_allowed(
-        card,
-        allowed_fields,
-        "resources",
-        config.resources,
-        when=bool(config.resources),
+    card.update(
+        (name, value) for name, value, include in values if include and name in allowed_fields
     )
-    _set_allowed(card, allowed_fields, "prompts", config.prompts, when=bool(config.prompts))
 
 
 def _serialize_common_card_fields(

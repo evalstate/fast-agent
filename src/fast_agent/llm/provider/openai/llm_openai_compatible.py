@@ -85,46 +85,48 @@ IMPORTANT RULES:
         prepared_messages[-1] = last_message
         return prepared_messages, prepared_params
 
+    def _prepare_compatible_structured_prompt(
+        self,
+        messages: list[PromptMessageExtended],
+        params: RequestParams,
+        target: type[ModelT] | dict[str, Any],
+    ) -> bool:
+        """Prepare the requested JSON format/instructions. True means prompt-only mode."""
+        if messages and messages[-1].role == "assistant":
+            return False
+        json_mode = self._structured_json_mode(params)
+        if json_mode == "schema" and not params.response_format:
+            if isinstance(target, dict):
+                params.response_format = self.schema_to_response_format(target)
+            elif response_format := self.model_to_response_format(target):
+                params.response_format = response_format
+            return False
+        if json_mode == "object" and not params.response_format:
+            params.response_format = {"type": "json_object"}
+        instructions = (
+            self._build_structured_prompt_instruction_from_schema(target)
+            if isinstance(target, dict)
+            else self._build_structured_prompt_instruction(target)
+        )
+        if instructions:
+            messages[-1].add_text(instructions)
+        return json_mode is None
+
     async def _apply_prompt_provider_specific_structured(
         self,
         multipart_messages: list[PromptMessageExtended],
         model: type[ModelT],
         request_params: RequestParams | None = None,
     ) -> tuple[ModelT | None, PromptMessageExtended]:
-        if not self._supports_structured_prompt():
-            return await super()._apply_prompt_provider_specific_structured(
-                multipart_messages, model, request_params
-            )
-
-        request_params = self.get_request_params(request_params)
-
-        if multipart_messages and multipart_messages[-1].role == "assistant":
-            return await super()._apply_prompt_provider_specific_structured(
-                multipart_messages,
-                model,
-                request_params,
-            )
-
-        json_mode = self._structured_json_mode(request_params)
-        if json_mode == "schema" and not request_params.response_format:
-            schema = self.model_to_response_format(model)
-            if schema:
-                request_params.response_format = schema
-            return await super()._apply_prompt_provider_specific_structured(
-                multipart_messages, model, request_params
-            )
-
-        if json_mode == "object" and not request_params.response_format:
-            request_params.response_format = {"type": "json_object"}
-
-        instructions = self._build_structured_prompt_instruction(model)
-        if instructions:
-            multipart_messages[-1].add_text(instructions)
-
-        if json_mode is None:
-            result = await self._apply_prompt_provider_specific(multipart_messages, request_params)
-            return self._structured_from_multipart(result, model)
-
+        if self._supports_structured_prompt():
+            request_params = self.get_request_params(request_params)
+            if self._prepare_compatible_structured_prompt(
+                multipart_messages, request_params, model
+            ):
+                result = await self._apply_prompt_provider_specific(
+                    multipart_messages, request_params
+                )
+                return self._structured_from_multipart(result, model)
         return await super()._apply_prompt_provider_specific_structured(
             multipart_messages, model, request_params
         )
@@ -144,36 +146,9 @@ IMPORTANT RULES:
 
         request_params = self.get_request_params(request_params)
 
-        if multipart_messages and multipart_messages[-1].role == "assistant":
-            return await FastAgentLLM._apply_prompt_provider_specific_structured_schema(
-                self,
-                multipart_messages,
-                schema,
-                request_params,
-            )
-
-        json_mode = self._structured_json_mode(request_params)
-        if json_mode == "schema" and not request_params.response_format:
-            request_params.response_format = self.schema_to_response_format(schema)
-            return await FastAgentLLM._apply_prompt_provider_specific_structured_schema(
-                self,
-                multipart_messages,
-                schema,
-                request_params,
-            )
-
-        if json_mode == "object" and not request_params.response_format:
-            request_params.response_format = {"type": "json_object"}
-
-        instructions = self._build_structured_prompt_instruction_from_schema(schema)
-        if instructions:
-            multipart_messages[-1].add_text(instructions)
-
+        self._prepare_compatible_structured_prompt(multipart_messages, request_params, schema)
         return await FastAgentLLM._apply_prompt_provider_specific_structured_schema(
-            self,
-            multipart_messages,
-            schema,
-            request_params,
+            self, multipart_messages, schema, request_params
         )
 
     def _supports_structured_prompt(self) -> bool:

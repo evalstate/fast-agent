@@ -903,8 +903,15 @@ async def test_harness_session_saves_to_current_managed_session_after_session_sw
     assert (next_session.directory / "history_main-0.json").exists()
 
 
+@pytest.mark.parametrize(
+    "title_metadata, retained",
+    [({}, False), ({"title": "keep me"}, True)],
+    ids=["untitled", "titled"],
+)
 @pytest.mark.asyncio
-async def test_harness_close_removes_untitled_empty_persisted_session(tmp_path: "Path") -> None:
+async def test_harness_close_empty_persisted_session(
+    tmp_path: "Path", title_metadata: dict[str, str], retained: bool
+) -> None:
     from fast_agent.session.session_manager import SessionManager
 
     factory = InstanceFactory()
@@ -918,7 +925,7 @@ async def test_harness_close_removes_untitled_empty_persisted_session(tmp_path: 
         del instance, default_agent_name
         return manager, manager.create_session_with_id(
             session_id,
-            metadata={"harness_session_id": session_id},
+            metadata={"harness_session_id": session_id, **title_metadata},
             metadata_id_key="harness_session_id",
         )
 
@@ -929,42 +936,13 @@ async def test_harness_close_removes_untitled_empty_persisted_session(tmp_path: 
     )
 
     await sessions.create("empty")
-    assert (tmp_path / "sessions" / "empty" / "session.json").exists()
+    session_dir = tmp_path / "sessions" / "empty"
+    assert (session_dir / "session.json").exists()
 
     await sessions.close_all()
 
-    assert not (tmp_path / "sessions" / "empty").exists()
-
-
-@pytest.mark.asyncio
-async def test_harness_close_keeps_titled_empty_persisted_session(tmp_path: "Path") -> None:
-    from fast_agent.session.session_manager import SessionManager
-
-    factory = InstanceFactory()
-    manager = SessionManager(home_override=tmp_path)
-
-    async def create_persisted_session(
-        session_id: str,
-        instance: AgentInstance,
-        default_agent_name: str | None,
-    ):
-        del instance, default_agent_name
-        return manager, manager.create_session_with_id(
-            session_id,
-            metadata={"harness_session_id": session_id, "title": "keep me"},
-            metadata_id_key="harness_session_id",
-        )
-
-    sessions = HarnessSessions(
-        create_instance=factory.create,
-        dispose_instance=factory.dispose,
-        create_persisted_session=create_persisted_session,
-    )
-
-    await sessions.create("empty")
-    await sessions.close_all()
-
-    assert (tmp_path / "sessions" / "empty" / "session.json").exists()
+    assert session_dir.exists() is retained
+    assert (session_dir / "session.json").exists() is retained
 
 
 @pytest.mark.asyncio

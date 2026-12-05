@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
-from uuid import uuid4
 
 from fast_agent.event_progress import ProgressAction
 from fast_agent.llm.fastagent_llm import FastAgentLLM
@@ -47,7 +46,6 @@ if TYPE_CHECKING:
     from mcp import Tool
     from openai import AsyncOpenAI
 
-    from fast_agent.llm.provider.copilot.broker import CopilotEndpoint
     from fast_agent.llm.provider.copilot.models import CopilotModelSpec
     from fast_agent.types import PromptMessageExtended, RequestParams
 
@@ -58,18 +56,13 @@ _RESPONSES_MAX_REQUEST_BYTES: Final = 40 * 1024 * 1024
 _RESPONSES_LOW_WATER_REQUEST_BYTES: Final = 24 * 1024 * 1024
 
 
-class CopilotResponsesLLM(ResponsesLLM):
-    config_section = "copilot"
-
+class CopilotResponsesLLM(broker.CopilotProviderMixin, ResponsesLLM):
     def __init__(self, **kwargs: Any) -> None:
         reject_overrides(kwargs)
         if kwargs.get("web_fetch"):
             raise ValueError("Copilot provider web fetch is not supported.")
-        self._copilot_owner_id = uuid4().hex
+        self._init_copilot_endpoint("copilot_responses_endpoint")
         self._image_uploads = CopilotImageUploads()
-        self._copilot_endpoint: ContextVar[CopilotEndpoint] = ContextVar(
-            "copilot_responses_endpoint"
-        )
         self._copilot_body_overhead: ContextVar[int] = ContextVar(
             "copilot_responses_body_overhead", default=0
         )
@@ -113,9 +106,6 @@ class CopilotResponsesLLM(ResponsesLLM):
             )
         finally:
             self._copilot_body_overhead.reset(token)
-
-    def _get_provider_config(self) -> None:
-        return None
 
     def _provider_config_fallback_sections(self) -> tuple[str, ...]:
         return ()
@@ -176,9 +166,6 @@ class CopilotResponsesLLM(ResponsesLLM):
         # Verified against the gateway: compaction_trigger and its items round-trip.
         return broker.copilot_settings(self.context).native_compaction
 
-    def validate_provider_credentials(self) -> None:
-        return None
-
     async def _prepare_responses_client(
         self, model: str, transport: ResponsesActiveTransport
     ) -> None:
@@ -186,9 +173,7 @@ class CopilotResponsesLLM(ResponsesLLM):
             raise ValueError("Copilot Responses requires a Responses model.")
         if self.provider_managed_mcp_state.has_servers():
             raise ValueError("Copilot native MCP is not supported.")
-        endpoint = await broker.get_copilot_broker(self.context).resolve(
-            model, owner_id=self._copilot_owner_id, transport=transport
-        )
+        endpoint = await self._resolve_copilot_endpoint(self.context, model, transport)
         self._copilot_endpoint.set(endpoint)
 
     def _provider_base_url(self) -> str:

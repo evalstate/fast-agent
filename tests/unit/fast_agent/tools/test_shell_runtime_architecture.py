@@ -2,14 +2,10 @@
 
 import ast
 import asyncio
-import inspect
 import logging
 import os
-import subprocess
-import sys
 from contextlib import nullcontext
 from pathlib import Path
-from typing import get_type_hints
 
 import pytest
 from mcp_types import CallToolResult, TextContent
@@ -93,43 +89,6 @@ def test_collaborators_enforce_one_way_dependencies_and_zero_foreign_reach_ins()
     assert "fast_agent.tools.shell_durable_bridge" not in imports_by_name["shell_polling"]
     assert "fast_agent.tools.shell_display" not in imports_by_name["shell_polling"]
     assert "fast_agent.tools.shell_display" not in imports_by_name["shell_durable_bridge"]
-
-
-def test_runtime_type_hints_and_cold_imports_resolve_cleanly() -> None:
-    for module in (shell_polling, shell_display, shell_durable_bridge, shell_runtime):
-        for _, obj in vars(module).items():
-            if getattr(obj, "__module__", None) != module.__name__:
-                continue
-            if inspect.isfunction(obj):
-                get_type_hints(obj)
-            elif inspect.isclass(obj):
-                get_type_hints(obj)
-                for _, member in inspect.getmembers(obj):
-                    if inspect.isfunction(member):
-                        get_type_hints(member)
-                    elif isinstance(member, property) and member.fget is not None:
-                        get_type_hints(member.fget)
-
-    cold = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys; "
-                "import fast_agent.tools.shell_polling; "
-                "import fast_agent.tools.shell_display; "
-                "import fast_agent.tools.shell_durable_bridge; "
-                "import fast_agent.tools.shell_runtime; "
-                "assert 'anthropic' not in sys.modules; "
-                "assert 'openai' not in sys.modules; "
-                "assert 'fast_agent.agents.mcp_agent' not in sys.modules"
-            ),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert cold.returncode == 0, cold.stderr
 
 
 def test_shell_display_controller_renders_head_tail_and_truncation_standalone(

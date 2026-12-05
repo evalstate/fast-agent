@@ -23,7 +23,7 @@ from fast_agent.agents.tool_call_planning import (
     execute_planned_tool_call,
     plan_tool_calls,
 )
-from fast_agent.agents.tool_loop_progress import ToolLoopProgressEmitter
+from fast_agent.agents.tool_loop_progress import ToolLoopProgressEmitter, notify_tool_start
 from fast_agent.agents.tool_result_channels import build_tool_result_message
 from fast_agent.agents.tool_runner import ToolRunner, ToolRunnerHooks, _ToolLoopAgent
 from fast_agent.constants import (
@@ -58,6 +58,7 @@ if TYPE_CHECKING:
 
     from fast_agent.agents.agent_types import AgentConfig
     from fast_agent.context import Context
+    from fast_agent.core.logging.logger import Logger
     from fast_agent.mcp.definition_tags import PreparedToolTagContext
     from fast_agent.mcp.tool_execution_handler import ToolExecutionHandler
     from fast_agent.tools.execution_environment import EnvironmentTemporaryArtifacts
@@ -709,6 +710,9 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
     def _tool_names(tool_schemas: Sequence[Tool]) -> list[str]:
         return [tool.name for tool in tool_schemas]
 
+    def _parallel_subagent_log_context(self) -> tuple[Logger, str]:
+        return logger, self.name
+
     def _close_streaming_for_parallel_subagents(
         self,
         tool_call_items: list[tuple[str, Any]],
@@ -723,9 +727,10 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
 
         did_close = self.close_active_streaming_display(reason="parallel subagent tool calls")
         if did_close:
-            logger.info(
+            event_logger, agent_name = self._parallel_subagent_log_context()
+            event_logger.info(
                 "Closing streaming display due to parallel subagent tool calls",
-                agent_name=self.name,
+                agent_name=agent_name,
                 tool_call_count=len(tool_call_items),
                 subagent_call_count=subagent_calls,
             )
@@ -1221,14 +1226,11 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
             )
 
         tool_handler = self.tool_handler_for(request_params)
-        tool_call_id = None
-        if tool_handler:
-            try:
-                tool_call_id = await tool_handler.on_tool_start(
-                    name, "local", arguments, tool_use_id
-                )
-            except Exception:
-                tool_call_id = None
+        tool_call_id = (
+            await notify_tool_start(tool_handler, name, "local", arguments, tool_use_id)
+            if tool_handler
+            else None
+        )
 
         token = None
         if tool_handler and tool_call_id:

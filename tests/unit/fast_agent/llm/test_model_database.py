@@ -27,7 +27,7 @@ from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
 from fast_agent.llm.provider.openai.llm_openai import OpenAILLM
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
 from fast_agent.llm.provider_types import Provider
-from fast_agent.llm.reasoning_effort import ReasoningEffortSetting
+from fast_agent.llm.reasoning_effort import ReasoningEffortSetting, ReasoningEffortSpec
 from fast_agent.mcp.mime_utils import DOCUMENT_MIME_TYPES
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.types import RequestParams
@@ -70,18 +70,11 @@ def test_gpt_6_astra_matches_codex_catalog_capabilities() -> None:
         Provider.CODEX_RESPONSES,
     )
     assert params.response_service_tiers == ("fast", "ultrafast", "flex")
-    assert params.reasoning_effort_spec == ModelDatabase.OPENAI_GPT_6_ASTRA_REASONING
-    assert params.reasoning_effort_spec.default == ReasoningEffortSetting(
+    assert params.reasoning_effort_spec == ReasoningEffortSpec(
         kind="effort",
-        value="medium",
+        default=ReasoningEffortSetting(kind="effort", value="medium"),
+        allowed_efforts=["low", "medium", "high", "xhigh", "max"],
     )
-    assert params.reasoning_effort_spec.allowed_efforts == [
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-    ]
     assert params.text_verbosity_spec is not None
     assert params.text_verbosity_spec.default == "low"
     assert ModelDatabase.get_default_provider("gpt-6-astra") == Provider.RESPONSES
@@ -897,12 +890,12 @@ def test_huggingface_glm_disable_reasoning_toggle():
     assert extra_body["disable_reasoning"] is True
 
 
-def test_huggingface_glm52_default_preserves_thinking():
-    llm = _make_hf_llm("zai-org/glm-5.2:zai-org")
-
-    args = _hf_request_args(llm)
-    assert args["model"] == "zai-org/glm-5.2:zai-org"
-    assert args["reasoning_effort"] == "max"
+@pytest.mark.parametrize("provider, effort", [("zai-org", "max"), ("deepinfra", "xhigh")])
+def test_huggingface_glm52_default_reasoning(provider: str, effort: str):
+    model = f"zai-org/glm-5.2:{provider}"
+    args = _hf_request_args(_make_hf_llm(model))
+    assert args["model"] == model
+    assert args["reasoning_effort"] == effort
     assert "extra_body" not in args
 
 
@@ -918,117 +911,54 @@ def test_huggingface_glm52_default_ignores_openai_reasoning_default():
     assert args["reasoning_effort"] == "max"
 
 
-def test_huggingface_deepseek_v4_flash_routes_use_reasoning_effort():
-    for provider in ("baseten", "deepinfra"):
-        llm = _make_hf_llm(f"deepseek-ai/DeepSeek-V4-Flash-0731:{provider}")
-
-        args = _hf_request_args(llm)
-        assert args["reasoning_effort"] == "max"
+@pytest.mark.parametrize("provider", ["baseten", "deepinfra"])
+def test_huggingface_deepseek_v4_flash_routes_use_reasoning_effort(provider: str):
+    llm = _make_hf_llm(f"deepseek-ai/DeepSeek-V4-Flash-0731:{provider}")
+    assert _hf_request_args(llm)["reasoning_effort"] == "max"
 
 
-def test_huggingface_deepseek_v4_flash_routes_disable_reasoning():
-    for provider in ("baseten", "deepinfra"):
-        llm = _make_hf_llm_with_reasoning(
-            f"deepseek-ai/DeepSeek-V4-Flash-0731:{provider}",
-            reasoning=False,
-        )
-
-        args = _hf_request_args(llm)
-        assert args["reasoning_effort"] == "none"
+@pytest.mark.parametrize("provider", ["baseten", "deepinfra"])
+def test_huggingface_deepseek_v4_flash_routes_disable_reasoning(provider: str):
+    llm = _make_hf_llm_with_reasoning(
+        f"deepseek-ai/DeepSeek-V4-Flash-0731:{provider}", reasoning=False
+    )
+    assert _hf_request_args(llm)["reasoning_effort"] == "none"
 
 
-def test_huggingface_glm52_routes_use_json_object_structured_mode():
-    for provider in ("zai-org", "together", "deepinfra", "novita"):
-        llm = _make_hf_llm(f"zai-org/glm-5.2:{provider}")
+@pytest.mark.parametrize("provider", ["zai-org", "together", "deepinfra", "novita"])
+def test_huggingface_glm52_routes_use_json_object_structured_mode(provider: str):
+    llm = _make_hf_llm(f"zai-org/glm-5.2:{provider}")
+    assert llm._structured_json_mode(llm.default_request_params) == "object"
 
-        assert llm._structured_json_mode(llm.default_request_params) == "object"
 
-
-def test_huggingface_glm52_deepinfra_default_uses_xhigh_reasoning_effort():
-    llm = _make_hf_llm("zai-org/glm-5.2:deepinfra")
-
-    args = _hf_request_args(llm)
-    assert args["model"] == "zai-org/glm-5.2:deepinfra"
-    assert args["reasoning_effort"] == "xhigh"
+@pytest.mark.parametrize(
+    "model, reasoning, effort",
+    [
+        ("zai-org/glm-5.2:deepinfra", "xhigh", "xhigh"),
+        ("zai-org/glm-5.2:deepinfra", False, "none"),
+        ("zai-org/glm-5.2:zai-org", "high", "high"),
+        ("zai-org/glm-5.2:zai-org", False, "none"),
+        ("moonshotai/kimi-k2.5", False, "none"),
+        ("moonshotai/kimi-k2.6", False, "none"),
+        ("Qwen/Qwen3.5-397B-A17B", False, "none"),
+    ],
+)
+def test_huggingface_explicit_reasoning_maps_to_top_level_effort(model, reasoning, effort):
+    args = _hf_request_args(_make_hf_llm_with_reasoning(model, reasoning=reasoning))
+    assert args["reasoning_effort"] == effort
     assert "extra_body" not in args
 
 
-def test_huggingface_glm52_deepinfra_xhigh_reasoning_effort():
-    llm = _make_hf_llm_with_reasoning("zai-org/glm-5.2:deepinfra", reasoning="xhigh")
-
-    args = _hf_request_args(llm)
-    assert args["reasoning_effort"] == "xhigh"
-    assert "extra_body" not in args
-
-
-def test_huggingface_glm52_deepinfra_disable_reasoning_uses_none_effort():
-    llm = _make_hf_llm_with_reasoning("zai-org/glm-5.2:deepinfra", reasoning=False)
-
-    args = _hf_request_args(llm)
-    assert args["reasoning_effort"] == "none"
-    assert "extra_body" not in args
-
-
-def test_huggingface_glm52_reasoning_effort():
-    llm = _make_hf_llm_with_reasoning("zai-org/glm-5.2:zai-org", reasoning="high")
-
-    args = _hf_request_args(llm)
-    assert args["reasoning_effort"] == "high"
-    assert "extra_body" not in args
-
-
-def test_huggingface_glm52_disable_reasoning():
-    llm = _make_hf_llm_with_reasoning("zai-org/glm-5.2:zai-org", reasoning=False)
-
-    args = _hf_request_args(llm)
-    assert args["reasoning_effort"] == "none"
-    assert "extra_body" not in args
-
-
-def test_huggingface_kimi25_disable_reasoning_toggle():
-    llm = _make_hf_llm_with_reasoning("moonshotai/kimi-k2.5", reasoning=False)
-
-    args = _hf_request_args(llm)
-    assert args["reasoning_effort"] == "none"
-    assert "extra_body" not in args
-
-
-def test_huggingface_kimi25_default_reasoning_toggle_enabled():
-    llm = _make_hf_llm("moonshotai/kimi-k2.5")
-
-    args = _hf_request_args(llm)
-    extra_body = args.get("extra_body")
+@pytest.mark.parametrize(
+    "model, omitted_key",
+    [("moonshotai/kimi-k2.5", "thinking"), ("moonshotai/kimi-k2.6", "chat_template_kwargs")],
+)
+def test_huggingface_kimi_default_reasoning_omits_toggle(model, omitted_key):
+    extra_body = _hf_request_args(_make_hf_llm(model)).get("extra_body")
     if isinstance(extra_body, dict):
-        assert "thinking" not in extra_body
+        assert omitted_key not in extra_body
     else:
         assert extra_body is None
-
-
-def test_huggingface_kimi26_disable_reasoning_toggle():
-    llm = _make_hf_llm_with_reasoning("moonshotai/kimi-k2.6", reasoning=False)
-
-    args = _hf_request_args(llm)
-    assert args["reasoning_effort"] == "none"
-    assert "extra_body" not in args
-
-
-def test_huggingface_kimi26_default_reasoning_toggle_enabled():
-    llm = _make_hf_llm("moonshotai/kimi-k2.6")
-
-    args = _hf_request_args(llm)
-    extra_body = args.get("extra_body")
-    if isinstance(extra_body, dict):
-        assert "chat_template_kwargs" not in extra_body
-    else:
-        assert extra_body is None
-
-
-def test_huggingface_qwen35_reasoning_toggle_uses_none_effort():
-    llm = _make_hf_llm_with_reasoning("Qwen/Qwen3.5-397B-A17B", reasoning=False)
-
-    args = _hf_request_args(llm)
-    assert args["reasoning_effort"] == "none"
-    assert "extra_body" not in args
 
 
 def test_huggingface_qwen35_reasoning_toggle_uses_provider_default():
@@ -1196,16 +1126,17 @@ def test_catalog_entries_are_internally_consistent() -> None:
     assert problems == []
 
 
-def test_runaway_tool_input_limit_applies_only_to_gpt_6_luna() -> None:
-    limits: dict[str, int | None] = {}
-    for model in ("gpt-6-luna", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-luna", "grok-4.3"):
-        params = ModelDatabase.get_model_params(model)
-        assert params is not None
-        limits[model] = params.tool_input_stream_delta_limit
-    assert limits == {
-        "gpt-6-luna": 64_000,
-        "gpt-6-sol": None,
-        "gpt-6-astra": None,
-        "gpt-5.6-luna": None,
-        "grok-4.3": None,
-    }
+@pytest.mark.parametrize(
+    "model, limit",
+    [
+        ("gpt-6-luna", 64_000),
+        ("gpt-6-sol", None),
+        ("gpt-6-astra", None),
+        ("gpt-5.6-luna", None),
+        ("grok-4.3", None),
+    ],
+)
+def test_runaway_tool_input_limit_applies_only_to_gpt_6_luna(model: str, limit: int | None) -> None:
+    params = ModelDatabase.get_model_params(model)
+    assert params is not None
+    assert params.tool_input_stream_delta_limit == limit

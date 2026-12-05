@@ -6,21 +6,22 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 from mcp_types import EmbeddedResource, ReadResourceResult, TextResourceContents
 
-from fast_agent.agents.agent_types import AgentType
-from fast_agent.core.agent_app import AgentRefreshResult
 from fast_agent.types import PromptMessageExtended
 from fast_agent.ui import interactive_prompt
 from fast_agent.ui.interactive_prompt import InteractivePrompt
 from fast_agent.ui.prompt import input as prompt_input
+from tests.unit.fast_agent.ui._interactive_prompt_stubs import (
+    StubAgent,
+    StubAgentApp,
+    patch_prompt_inputs,
+    run_prompt_loop,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
-class _MentionAgent:
-    def __init__(self) -> None:
-        self.message_history = []
-
+class _MentionAgent(StubAgent):
     async def get_resource(self, resource_uri: str, namespace: str | None = None):
         assert namespace == "demo"
         return ReadResourceResult(
@@ -35,76 +36,33 @@ class _MentionAgent:
 
 
 class _LocalMentionAgent(_MentionAgent):
-    def __init__(self) -> None:
-        self.message_history = []
-
     async def get_resource(self, resource_uri: str, namespace: str | None = None):
         del resource_uri, namespace
         raise AssertionError("local file mentions should not call agent resource lookup")
 
 
-class _MentionAgentApp:
-    def __init__(self) -> None:
-        self._agent_obj = _MentionAgent()
-        self.no_home_mode = False
-        self.missing_shell_cwd_policy_override = None
-
-    async def refresh_if_needed(self) -> bool:
-        return False
-
-    def latest_refresh_result(self) -> AgentRefreshResult:
-        return AgentRefreshResult(changed=False)
-
-    def _agent(self, _name: str) -> _MentionAgent:
-        return self._agent_obj
-
-    def visible_agent_names(self, *, force_include: str | None = None) -> list[str]:
-        del force_include
-        return ["agent1"]
-
-    def visible_agent_types(self, *, force_include: str | None = None) -> dict[str, AgentType]:
-        del force_include
-        return {"agent1": AgentType.BASIC}
-
-    def registered_agent_names(self) -> list[str]:
-        return ["agent1"]
-
-    def registered_agents(self) -> dict[str, _MentionAgent]:
-        return {"agent1": self._agent_obj}
-
-    def resolve_target_agent_name(self, agent_name: str | None = None) -> str | None:
-        return agent_name or "agent1"
-
-
-class _UnavailableMentionAgentApp(_MentionAgentApp):
-    def _agent(self, _name: str) -> _MentionAgent:
+class _UnavailableMentionAgentApp(StubAgentApp):
+    def _agent(self, agent_name: str | None = None) -> _MentionAgent:
         raise RuntimeError("missing")
 
 
+def _mention_app(*, local_only: bool = False) -> StubAgentApp:
+    agent: StubAgent = (
+        _LocalMentionAgent(name="agent1") if local_only else _MentionAgent(name="agent1")
+    )
+    return StubAgentApp({"agent1": agent})
+
+
 @pytest.mark.asyncio
-async def test_prompt_loop_materializes_resource_mentions(monkeypatch) -> None:
-    inputs = iter(["Summarize ^demo:file:///tmp/report.md", "STOP"])
-
-    async def fake_get_enhanced_input(*_args: Any, **_kwargs: Any) -> str:
-        return next(inputs)
-
-    monkeypatch.setattr(interactive_prompt, "get_enhanced_input", fake_get_enhanced_input)
-
+async def test_prompt_loop_materializes_resource_mentions(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_prompt_inputs(monkeypatch, ["Summarize ^demo:file:///tmp/report.md", "STOP"])
     sent_payloads: list[str | PromptMessageExtended] = []
 
-    async def fake_send(payload, _agent_name: str) -> str:
+    async def fake_send(payload: str | PromptMessageExtended, _agent_name: str) -> str:
         sent_payloads.append(payload)
         return "ok"
 
-    prompt_ui = InteractivePrompt()
-    app = _MentionAgentApp()
-
-    await prompt_ui.prompt_loop(
-        send_func=fake_send,
-        default_agent="agent1",
-        available_agents=["agent1"],
-        prompt_provider=cast("Any", app),
-    )
+    await run_prompt_loop(_mention_app(), default_agent="agent1", send_func=fake_send)
 
     assert len(sent_payloads) == 1
     payload = sent_payloads[0]
@@ -115,8 +73,8 @@ async def test_prompt_loop_materializes_resource_mentions(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_prompt_loop_materializes_local_file_mentions(
-    monkeypatch,
-    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     image_path = tmp_path / "pixel.png"
     image_path.write_bytes(
@@ -125,28 +83,17 @@ async def test_prompt_loop_materializes_local_file_mentions(
             "+A8AAQUBAScY42YAAAAASUVORK5CYII="
         )
     )
-    inputs = iter([f"Compare ^file:{image_path}", "STOP"])
-
-    async def fake_get_enhanced_input(*_args: Any, **_kwargs: Any) -> str:
-        return next(inputs)
-
-    monkeypatch.setattr(interactive_prompt, "get_enhanced_input", fake_get_enhanced_input)
-
+    patch_prompt_inputs(monkeypatch, [f"Compare ^file:{image_path}", "STOP"])
     sent_payloads: list[str | PromptMessageExtended] = []
 
-    async def fake_send(payload, _agent_name: str) -> str:
+    async def fake_send(payload: str | PromptMessageExtended, _agent_name: str) -> str:
         sent_payloads.append(payload)
         return "ok"
 
-    prompt_ui = InteractivePrompt()
-    app = _MentionAgentApp()
-    app._agent_obj = _LocalMentionAgent()
-
-    await prompt_ui.prompt_loop(
-        send_func=fake_send,
+    await run_prompt_loop(
+        _mention_app(local_only=True),
         default_agent="agent1",
-        available_agents=["agent1"],
-        prompt_provider=cast("Any", app),
+        send_func=fake_send,
     )
 
     assert len(sent_payloads) == 1
@@ -166,34 +113,23 @@ async def test_prompt_loop_resolves_attach_paths_from_shell_working_dir(
     notes = shell_dir / "notes.txt"
     notes.write_text("hello", encoding="utf-8")
 
-    inputs = iter(["/attach ./notes.txt", "__USE_PREFILL__", "STOP"])
+    def _use_prefill(kwargs: dict[str, Any]) -> str:
+        prefill = kwargs.get("pre_populate_buffer", "")
+        assert str(notes.resolve()) in prefill
+        return prefill
 
-    async def fake_get_enhanced_input(*_args: Any, **kwargs: Any) -> str:
-        next_input = next(inputs)
-        if next_input == "__USE_PREFILL__":
-            prefill = kwargs.get("pre_populate_buffer", "")
-            assert str(notes.resolve()) in prefill
-            return prefill
-        return next_input
-
-    monkeypatch.setattr(interactive_prompt, "get_enhanced_input", fake_get_enhanced_input)
+    patch_prompt_inputs(monkeypatch, ["/attach ./notes.txt", _use_prefill, "STOP"])
     monkeypatch.setattr(prompt_input, "resolve_shell_working_dir", lambda **_kwargs: shell_dir)
-
     sent_payloads: list[str | PromptMessageExtended] = []
 
-    async def fake_send(payload, _agent_name: str) -> str:
+    async def fake_send(payload: str | PromptMessageExtended, _agent_name: str) -> str:
         sent_payloads.append(payload)
         return "ok"
 
-    prompt_ui = InteractivePrompt()
-    app = _MentionAgentApp()
-    app._agent_obj = _LocalMentionAgent()
-
-    await prompt_ui.prompt_loop(
-        send_func=fake_send,
+    await run_prompt_loop(
+        _mention_app(local_only=True),
         default_agent="agent1",
-        available_agents=["agent1"],
-        prompt_provider=cast("Any", app),
+        send_func=fake_send,
     )
 
     assert len(sent_payloads) == 1
@@ -203,69 +139,80 @@ async def test_prompt_loop_resolves_attach_paths_from_shell_working_dir(
 
 
 @pytest.mark.asyncio
-async def test_resolve_prompt_payload_returns_none_on_resolution_error(
+@pytest.mark.parametrize(
+    (
+        "app_kind",
+        "agent_name",
+        "user_input_template",
+        "expected_payload",
+        "expected_prefix",
+        "expected_substrings",
+    ),
+    [
+        pytest.param(
+            "local",
+            "agent1",
+            "can you see ^file:{missing}",
+            None,
+            "Failed to resolve resource mentions: ",
+            ("^file:{missing}", "{missing}"),
+            id="missing-local-file",
+        ),
+        pytest.param(
+            "unavailable",
+            "[draft]",
+            "Read ^demo:file:///tmp/report.md",
+            None,
+            "Unable to resolve resource mentions: agent '[draft]' unavailable",
+            (),
+            id="unavailable-agent-literal",
+        ),
+        pytest.param(
+            "remote",
+            "agent1",
+            "Read ^demo:file:///repo/{branch}[draft]",
+            "Read ^demo:file:///repo/{branch}[draft]",
+            "Malformed resource mention '^demo:file:///repo/{branch}[draft]'",
+            (),
+            id="malformed-mention-warning",
+        ),
+    ],
+)
+async def test_resolve_prompt_payload_error_and_warning_reporting(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
+    tmp_path: Path,
+    app_kind: str,
+    agent_name: str,
+    user_input_template: str,
+    expected_payload: str | None,
+    expected_prefix: str,
+    expected_substrings: tuple[str, ...],
 ) -> None:
     missing = tmp_path / "missing.png"
+    user_input = user_input_template.replace("{missing}", str(missing))
     printed: list[object] = []
     monkeypatch.setattr(interactive_prompt, "rich_print", printed.append)
-    prompt_ui = InteractivePrompt()
-    app = _MentionAgentApp()
-    app._agent_obj = _LocalMentionAgent()
 
-    payload = await prompt_ui._resolve_prompt_payload(
+    if app_kind == "unavailable":
+        app: StubAgentApp = _UnavailableMentionAgentApp({"agent1": _MentionAgent(name="agent1")})
+    else:
+        app = _mention_app(local_only=(app_kind == "local"))
+
+    payload = await InteractivePrompt()._resolve_prompt_payload(
         prompt_provider=cast("Any", app),
-        agent_name="agent1",
-        user_input=f"can you see ^file:{missing}",
+        agent_name=agent_name,
+        user_input=user_input,
     )
 
-    assert payload is None
+    assert payload == expected_payload
     assert len(printed) == 1
     message = str(getattr(printed[0], "plain", printed[0]))
-    assert message.startswith("Failed to resolve resource mentions: ")
-    assert f"^file:{missing}" in message
-    assert str(missing) in message
-
-
-@pytest.mark.asyncio
-async def test_resolve_prompt_payload_prints_unavailable_agent_literally(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    printed: list[object] = []
-    monkeypatch.setattr(interactive_prompt, "rich_print", printed.append)
-
-    prompt_ui = InteractivePrompt()
-    payload = await prompt_ui._resolve_prompt_payload(
-        prompt_provider=cast("Any", _UnavailableMentionAgentApp()),
-        agent_name="[draft]",
-        user_input="Read ^demo:file:///tmp/report.md",
-    )
-
-    assert payload is None
-    assert [getattr(item, "plain", item) for item in printed] == [
-        "Unable to resolve resource mentions: agent '[draft]' unavailable"
-    ]
-
-
-@pytest.mark.asyncio
-async def test_resolve_prompt_payload_prints_parse_warning_literally(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    printed: list[object] = []
-    monkeypatch.setattr(interactive_prompt, "rich_print", printed.append)
-
-    prompt_ui = InteractivePrompt()
-    payload = await prompt_ui._resolve_prompt_payload(
-        prompt_provider=cast("Any", _MentionAgentApp()),
-        agent_name="agent1",
-        user_input="Read ^demo:file:///repo/{branch}[draft]",
-    )
-
-    assert payload == "Read ^demo:file:///repo/{branch}[draft]"
-    assert len(printed) == 1
-    message = str(getattr(printed[0], "plain", printed[0]))
-    assert message.startswith("Malformed resource mention '^demo:file:///repo/{branch}[draft]'")
+    if app_kind == "unavailable":
+        assert message == expected_prefix
+    else:
+        assert message.startswith(expected_prefix)
+    for snippet in expected_substrings:
+        assert snippet.replace("{missing}", str(missing)) in message
 
 
 @pytest.mark.asyncio
@@ -280,12 +227,8 @@ async def test_resolve_prompt_payload_uses_shell_working_dir_for_local_file_ment
 
     monkeypatch.setattr(prompt_input, "resolve_shell_working_dir", lambda **_kwargs: shell_dir)
 
-    prompt_ui = InteractivePrompt()
-    app = _MentionAgentApp()
-    app._agent_obj = _LocalMentionAgent()
-
-    payload = await prompt_ui._resolve_prompt_payload(
-        prompt_provider=cast("Any", app),
+    payload = await InteractivePrompt()._resolve_prompt_payload(
+        prompt_provider=cast("Any", _mention_app(local_only=True)),
         agent_name="agent1",
         user_input="Read ^file:./notes.txt",
     )

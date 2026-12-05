@@ -648,6 +648,24 @@ def set_poll_process_tool_default_wait_seconds(
         wait_schema["default"] = default_wait_seconds
 
 
+def _string_arg(payload: dict[str, Any], name: str) -> str:
+    return coerce_required_string_argument(payload.get(name), name, strip=True)
+
+
+def _bool_arg(payload: dict[str, Any], name: str) -> bool:
+    value = payload.get(name, False)
+    if type(value) is not bool:
+        raise ValueError(f"Error: '{name}' argument must be a boolean")
+    return value
+
+
+def _non_negative_int_arg(payload: dict[str, Any], name: str, default: Any) -> Any:
+    value = payload.get(name, default)
+    if type(value) is not int or value < 0:
+        raise ValueError(f"Error: '{name}' argument must be a non-negative integer")
+    return value
+
+
 def _reject_unknown_arguments(
     payload: dict[str, Any],
     allowed: frozenset[str],
@@ -684,9 +702,7 @@ def parse_execute_arguments(
         raise ValueError(
             f"Error: 'yield_after_idle_sec' argument must be at most {MAX_IDLE_YIELD_SECONDS}"
         )
-    background = payload.get("background", False)
-    if type(background) is not bool:
-        raise ValueError("Error: 'background' argument must be a boolean")
+    background = _bool_arg(payload, "background")
     lifecycle = payload.get(
         "lifecycle",
         "persistent" if background else "session",
@@ -707,11 +723,7 @@ def parse_execute_arguments(
         )
 
     return ShellExecuteArguments(
-        command=coerce_required_string_argument(
-            payload.get("command"),
-            "command",
-            strip=True,
-        ),
+        command=_string_arg(payload, "command"),
         cwd=coerce_optional_string_argument(
             payload.get("cwd"),
             "cwd",
@@ -732,25 +744,13 @@ def parse_poll_process_arguments(
     max_wait_seconds: int,
 ) -> PollProcessArguments:
     payload = coerce_tool_arguments(arguments)
-    _reject_unknown_arguments(
-        payload,
-        _POLL_PROCESS_ARGUMENTS,
-        tool_name="poll_process",
-    )
-    wait_sec = payload.get("wait_sec", default_wait_seconds)
-    if type(wait_sec) is not int or wait_sec < 0:
-        raise ValueError("Error: 'wait_sec' argument must be a non-negative integer")
+    _reject_unknown_arguments(payload, _POLL_PROCESS_ARGUMENTS, tool_name="poll_process")
+    wait_sec = _non_negative_int_arg(payload, "wait_sec", default_wait_seconds)
     # Requests above the ceiling are clamped: a wait always returns by the ceiling.
     wait_sec = min(wait_sec, max_wait_seconds)
-    wake_on_output = payload.get("wake_on_output", False)
-    if type(wake_on_output) is not bool:
-        raise ValueError("Error: 'wake_on_output' argument must be a boolean")
+    wake_on_output = _bool_arg(payload, "wake_on_output")
     return PollProcessArguments(
-        process_id=coerce_required_string_argument(
-            payload.get("process_id"),
-            "process_id",
-            strip=True,
-        ),
+        process_id=_string_arg(payload, "process_id"),
         wait_sec=wait_sec,
         wake_on_output=wake_on_output,
     )
@@ -763,31 +763,11 @@ def parse_minimal_bash_arguments(
     require_description: bool = False,
 ) -> ShellExecuteArguments:
     payload = coerce_tool_arguments(arguments)
-    _reject_unknown_arguments(
-        payload,
-        _MINIMAL_BASH_ARGUMENTS,
-        tool_name=tool_name,
-    )
-    if require_description:
-        coerce_required_string_argument(
-            payload.get("description"),
-            "description",
-            strip=True,
-        )
-    elif "description" in payload:
-        coerce_required_string_argument(
-            payload.get("description"),
-            "description",
-            strip=True,
-        )
-    run_in_background = payload.get("run_in_background", False)
-    if type(run_in_background) is not bool:
-        raise ValueError("Error: 'run_in_background' argument must be a boolean")
-    command = coerce_required_string_argument(
-        payload.get("command"),
-        "command",
-        strip=True,
-    )
+    _reject_unknown_arguments(payload, _MINIMAL_BASH_ARGUMENTS, tool_name=tool_name)
+    if require_description or "description" in payload:
+        _string_arg(payload, "description")
+    run_in_background = _bool_arg(payload, "run_in_background")
+    command = _string_arg(payload, "command")
     if (
         classify_shell_detachment(
             command,
@@ -840,14 +820,8 @@ def _parse_aligned_shell_arguments(
     allowed_arguments: frozenset[str],
 ) -> ShellExecuteArguments:
     payload = coerce_tool_arguments(arguments)
-    _reject_unknown_arguments(
-        payload,
-        allowed_arguments,
-        tool_name=tool_name,
-    )
-    background = payload.get("background", False)
-    if type(background) is not bool:
-        raise ValueError("Error: 'background' argument must be a boolean")
+    _reject_unknown_arguments(payload, allowed_arguments, tool_name=tool_name)
+    background = _bool_arg(payload, "background")
     timeout = coerce_positive_int_argument(payload.get("timeout"), "timeout")
     if timeout is not None and timeout > MAX_ALIGNED_SHELL_TIMEOUT_SECONDS:
         raise ValueError(
@@ -855,11 +829,7 @@ def _parse_aligned_shell_arguments(
         )
     if background and timeout is not None:
         raise ValueError("Error: 'background=true' cannot be combined with 'timeout'")
-    command = coerce_required_string_argument(
-        payload.get("command"),
-        "command",
-        strip=True,
-    )
+    command = _string_arg(payload, "command")
     if classify_shell_detachment(command, run_in_background=background) != "none":
         raise ValueError(
             "Shell-level backgrounding was not executed.\n"
@@ -889,11 +859,7 @@ def parse_minimal_process_arguments(
     max_wait_seconds: int,
 ) -> MinimalProcessArguments:
     payload = coerce_tool_arguments(arguments)
-    _reject_unknown_arguments(
-        payload,
-        _MINIMAL_PROCESS_ARGUMENTS,
-        tool_name="process",
-    )
+    _reject_unknown_arguments(payload, _MINIMAL_PROCESS_ARGUMENTS, tool_name="process")
     # A wait_sec without an action is a request to wait, not an immediate status poll.
     action = payload.get("action", "wait" if "wait_sec" in payload else "status")
     valid_actions = {"list", "status", "wait", "stop", "read_output"}
@@ -912,11 +878,7 @@ def parse_minimal_process_arguments(
             )
         return MinimalProcessListArguments(action="list")
 
-    process_id = coerce_required_string_argument(
-        payload.get("process_id"),
-        "process_id",
-        strip=True,
-    )
+    process_id = _string_arg(payload, "process_id")
     limit = payload.get("limit")
     if limit is not None:
         if type(limit) is not int or limit <= 0:
@@ -928,18 +890,8 @@ def parse_minimal_process_arguments(
     if action == "read_output":
         if "wait_sec" in payload:
             raise ValueError("Error: 'wait_sec' must be omitted for action='read_output'")
-        offset = payload.get("offset", 0)
-        if type(offset) is not int or offset < 0:
-            raise ValueError("Error: 'offset' argument must be a non-negative integer")
-        query = (
-            coerce_required_string_argument(
-                payload.get("query"),
-                "query",
-                strip=True,
-            )
-            if "query" in payload
-            else None
-        )
+        offset = _non_negative_int_arg(payload, "offset", 0)
+        query = _string_arg(payload, "query") if "query" in payload else None
         if query is not None and len(query) > MAX_PROCESS_OUTPUT_QUERY_CHARS:
             raise ValueError(
                 f"Error: 'query' argument must be at most {MAX_PROCESS_OUTPUT_QUERY_CHARS} "
@@ -959,8 +911,7 @@ def parse_minimal_process_arguments(
         raise ValueError("Error: 'limit' must be omitted for action='stop'")
     wait_sec = payload.get("wait_sec")
     if action == "wait" and wait_sec is not None:
-        if type(wait_sec) is not int or wait_sec < 0:
-            raise ValueError("Error: 'wait_sec' argument must be a non-negative integer")
+        wait_sec = _non_negative_int_arg(payload, "wait_sec", None)
         # Requests above the ceiling are clamped: a wait always returns by the ceiling.
         wait_sec = min(max(wait_sec, min_wait_seconds), max_wait_seconds)
     elif action != "wait":
@@ -977,13 +928,5 @@ def parse_terminate_process_arguments(
     arguments: dict[str, Any] | None,
 ) -> str:
     payload = coerce_tool_arguments(arguments)
-    _reject_unknown_arguments(
-        payload,
-        _TERMINATE_PROCESS_ARGUMENTS,
-        tool_name="terminate_process",
-    )
-    return coerce_required_string_argument(
-        payload.get("process_id"),
-        "process_id",
-        strip=True,
-    )
+    _reject_unknown_arguments(payload, _TERMINATE_PROCESS_ARGUMENTS, tool_name="terminate_process")
+    return _string_arg(payload, "process_id")

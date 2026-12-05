@@ -110,80 +110,54 @@ llamacpp_app = typer.Typer(
 app.add_typer(llamacpp_app, name="llamacpp")
 
 
+def _opt_str(default: str | None, *flags: str, help_text: str) -> Any:
+    return typer.Option(default, *flags, help=help_text)
+
+
 def _llamacpp_env_option() -> str | None:
-    return cast(
-        "str | None",
-        typer.Option(
-            None,
-            "--home",
-            help="Override the base fast-agent home",
-        ),
-    )
+    return _opt_str(None, "--home", help_text="Override the base fast-agent home")
 
 
 def _llamacpp_url_option() -> str:
-    return cast(
-        "str",
-        typer.Option(
-            DEFAULT_LLAMA_CPP_URL,
-            "--url",
-            "--base-url",
-            help="llama.cpp server URL to interrogate. Root URLs are normalized to /v1 for runtime use.",
-        ),
+    return _opt_str(
+        DEFAULT_LLAMA_CPP_URL,
+        "--url",
+        "--base-url",
+        help_text="llama.cpp server URL to interrogate. Root URLs are normalized to /v1 for runtime use.",
     )
 
 
 def _llamacpp_auth_option() -> str | None:
-    return cast(
-        "str | None",
-        typer.Option(
-            None,
-            "--auth",
-            help="Persisted overlay auth mode.",
-        ),
-    )
+    return _opt_str(None, "--auth", help_text="Persisted overlay auth mode.")
 
 
 def _llamacpp_api_key_env_option(*, discovery_only: bool = False) -> str | None:
-    return cast(
-        "str | None",
-        typer.Option(
-            None,
-            "--api-key-env",
-            help=(
-                "Environment variable to use for llama.cpp discovery."
-                if discovery_only
-                else "Environment variable to use for interrogation and/or persisted overlay auth."
-            ),
+    return _opt_str(
+        None,
+        "--api-key-env",
+        help_text=(
+            "Environment variable to use for llama.cpp discovery."
+            if discovery_only
+            else "Environment variable to use for interrogation and/or persisted overlay auth."
         ),
     )
 
 
 def _llamacpp_secret_ref_option(*, discovery_only: bool = False) -> str | None:
-    return cast(
-        "str | None",
-        typer.Option(
-            None,
-            "--secret-ref",
-            help=(
-                "Secret ref to use for discovery if no --api-key-env is supplied."
-                if discovery_only
-                else "Secret ref to persist in the overlay. If no --api-key-env is supplied, "
-                "an existing secret is used for interrogation."
-            ),
+    return _opt_str(
+        None,
+        "--secret-ref",
+        help_text=(
+            "Secret ref to use for discovery if no --api-key-env is supplied."
+            if discovery_only
+            else "Secret ref to persist in the overlay. If no --api-key-env is supplied, "
+            "an existing secret is used for interrogation."
         ),
     )
 
 
 def _llamacpp_name_option() -> str | None:
-    return cast(
-        "str | None",
-        typer.Option(
-            None,
-            "--name",
-            help="Optional overlay name.",
-        ),
-    )
+    return _opt_str(None, "--name", help_text="Optional overlay name.")
 
 
 def _build_reference_setup_argument(
@@ -2038,13 +2012,36 @@ def model_llamacpp_list(
     _emit_llamacpp_catalog_listing(catalog)
 
 
+def _resolve_llamacpp_import_options(
+    ctx: typer.Context,
+    *,
+    env: str | None,
+    url: str,
+    auth: str | None,
+    api_key_env: str | None,
+    secret_ref: str | None,
+    name: str | None,
+    include_sampling_defaults: bool,
+) -> _LlamaCppGroupOptions:
+    return _LlamaCppGroupOptions(
+        env=_inherit_llamacpp_group_option(ctx, option_name="env", value=env),
+        url=_inherit_llamacpp_group_url(ctx, url=url),
+        auth=_inherit_llamacpp_group_option(ctx, option_name="auth", value=auth),
+        api_key_env=_inherit_llamacpp_group_option(
+            ctx, option_name="api_key_env", value=api_key_env
+        ),
+        secret_ref=_inherit_llamacpp_group_option(ctx, option_name="secret_ref", value=secret_ref),
+        name=_inherit_llamacpp_group_option(ctx, option_name="name", value=name),
+        include_sampling_defaults=_inherit_llamacpp_group_bool_option(
+            ctx, option_name="include_sampling_defaults", value=include_sampling_defaults
+        ),
+    )
+
+
 @llamacpp_app.command("preview")
 def model_llamacpp_preview(
     ctx: typer.Context,
-    model_id: str = typer.Argument(
-        ...,
-        help="Model ID to preview as an overlay.",
-    ),
+    model_id: str = typer.Argument(..., help="Model ID to preview as an overlay."),
     env: str | None = _llamacpp_env_option(),
     url: str = _llamacpp_url_option(),
     auth: str | None = _llamacpp_auth_option(),
@@ -2055,29 +2052,28 @@ def model_llamacpp_preview(
 ) -> None:
     """Preview the generated overlay YAML for a discovered llama.cpp model."""
 
-    env = _inherit_llamacpp_group_option(ctx, option_name="env", value=env)
-    url = _inherit_llamacpp_group_url(ctx, url=url)
-    auth = _inherit_llamacpp_group_option(ctx, option_name="auth", value=auth)
-    api_key_env = _inherit_llamacpp_group_option(ctx, option_name="api_key_env", value=api_key_env)
-    secret_ref = _inherit_llamacpp_group_option(ctx, option_name="secret_ref", value=secret_ref)
-    name = _inherit_llamacpp_group_option(ctx, option_name="name", value=name)
-    include_sampling_defaults = _inherit_llamacpp_group_bool_option(
+    opts = _resolve_llamacpp_import_options(
         ctx,
-        option_name="include_sampling_defaults",
-        value=include_sampling_defaults,
-    )
-    _run_llamacpp_noninteractive_command(
-        ctx=ctx,
         env=env,
         url=url,
         auth=auth,
         api_key_env=api_key_env,
         secret_ref=secret_ref,
-        model_id=model_id,
         name=name,
+        include_sampling_defaults=include_sampling_defaults,
+    )
+    _run_llamacpp_noninteractive_command(
+        ctx=ctx,
+        env=opts.env,
+        url=opts.url,
+        auth=opts.auth,
+        api_key_env=opts.api_key_env,
+        secret_ref=opts.secret_ref,
+        model_id=model_id,
+        name=opts.name,
         dry_run=True,
         requested_action="generate_overlay",
-        include_sampling_defaults=include_sampling_defaults,
+        include_sampling_defaults=opts.include_sampling_defaults,
         print_overlay_yaml=True,
     )
 
@@ -2085,10 +2081,7 @@ def model_llamacpp_preview(
 @llamacpp_app.command("import")
 def model_llamacpp_import(
     ctx: typer.Context,
-    model_id: str = typer.Argument(
-        ...,
-        help="Model ID to import as an overlay.",
-    ),
+    model_id: str = typer.Argument(..., help="Model ID to import as an overlay."),
     env: str | None = _llamacpp_env_option(),
     url: str = _llamacpp_url_option(),
     auth: str | None = _llamacpp_auth_option(),
@@ -2096,34 +2089,25 @@ def model_llamacpp_import(
     secret_ref: str | None = _llamacpp_secret_ref_option(),
     name: str | None = _llamacpp_name_option(),
     include_sampling_defaults: bool = _llamacpp_include_sampling_defaults_option(),
-    json_output: bool = typer.Option(
-        False,
-        "--json",
-        help="Emit machine-readable import output.",
-    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable import output."),
     start_now: bool = typer.Option(
-        False,
-        "--start-now",
-        help="Immediately launch fast-agent go with the imported overlay.",
+        False, "--start-now", help="Immediately launch fast-agent go with the imported overlay."
     ),
     with_shell: bool = typer.Option(
-        False,
-        "--with-shell",
-        help="Use fast-agent go -x when launching with --start-now.",
+        False, "--with-shell", help="Use fast-agent go -x when launching with --start-now."
     ),
 ) -> None:
     """Import a discovered llama.cpp model as a local overlay."""
 
-    env = _inherit_llamacpp_group_option(ctx, option_name="env", value=env)
-    url = _inherit_llamacpp_group_url(ctx, url=url)
-    auth = _inherit_llamacpp_group_option(ctx, option_name="auth", value=auth)
-    api_key_env = _inherit_llamacpp_group_option(ctx, option_name="api_key_env", value=api_key_env)
-    secret_ref = _inherit_llamacpp_group_option(ctx, option_name="secret_ref", value=secret_ref)
-    name = _inherit_llamacpp_group_option(ctx, option_name="name", value=name)
-    include_sampling_defaults = _inherit_llamacpp_group_bool_option(
+    opts = _resolve_llamacpp_import_options(
         ctx,
-        option_name="include_sampling_defaults",
-        value=include_sampling_defaults,
+        env=env,
+        url=url,
+        auth=auth,
+        api_key_env=api_key_env,
+        secret_ref=secret_ref,
+        name=name,
+        include_sampling_defaults=include_sampling_defaults,
     )
     if with_shell and not start_now:
         raise typer.BadParameter("--with-shell requires --start-now.")
@@ -2132,26 +2116,21 @@ def model_llamacpp_import(
         _llamacpp_option_was_explicit(ctx, option_name=option_name)
         for option_name in ("auth", "api_key_env", "secret_ref")
     )
-    requested_action: _LlamaCppImportAction
-    if with_shell:
-        requested_action = "start_now_with_shell"
-    elif start_now:
-        requested_action = "start_now"
-    else:
-        requested_action = "generate_overlay"
-
+    requested_action: _LlamaCppImportAction = (
+        "start_now_with_shell" if with_shell else "start_now" if start_now else "generate_overlay"
+    )
     _run_llamacpp_noninteractive_command(
         ctx=ctx,
-        env=env,
-        url=url,
-        auth=auth,
-        api_key_env=api_key_env,
-        secret_ref=secret_ref,
+        env=opts.env,
+        url=opts.url,
+        auth=opts.auth,
+        api_key_env=opts.api_key_env,
+        secret_ref=opts.secret_ref,
         model_id=model_id,
-        name=name,
+        name=opts.name,
         dry_run=False,
         requested_action=requested_action,
-        include_sampling_defaults=include_sampling_defaults,
+        include_sampling_defaults=opts.include_sampling_defaults,
         preserve_existing_auth=preserve_existing_auth,
         json_output=json_output,
     )

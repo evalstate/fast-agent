@@ -34,11 +34,48 @@ from fast_agent.types import PromptMessageExtended, RequestParams
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
     from openai.types.chat import ChatCompletionMessageParam
 
     from fast_agent.llm.stream_types import StreamChunk
 
 MODELS = ("gemini-4-neon", "gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen")
+
+
+class _ChatBroker:
+    async def resolve(
+        self, model_id: str, *, owner_id: str, transport: Literal["sse", "websocket"]
+    ) -> CopilotEndpoint:
+        return CopilotEndpoint(
+            model_id=model_id,
+            wire_api="chat_completions",
+            transport=transport,
+            base_url="https://copilot.example",
+            headers={"authorization": "Bearer dummy-broker-token"},
+        )
+
+
+@pytest.fixture
+def chat_broker(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "fast_agent.llm.provider.copilot.broker.get_copilot_broker", lambda context: _ChatBroker()
+    )
+
+
+def _mock_chat_http(
+    monkeypatch: pytest.MonkeyPatch, respond: Callable[[httpx2.Request], httpx2.Response]
+) -> None:
+    def client_factory(**kwargs: Any) -> AsyncOpenAI:
+        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+        return AsyncOpenAI(**kwargs)
+
+    monkeypatch.setattr("fast_agent.llm.provider.copilot.openai_client.AsyncOpenAI", client_factory)
+
+
+def _chat_stream(chunks: Iterable[dict[str, Any]]) -> httpx2.Response:
+    content = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+    return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=content)
 
 
 @pytest.mark.parametrize("model", MODELS)
@@ -152,14 +189,9 @@ async def test_gateway_wire_auth_effort_tools_and_usage(
                 "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
             },
         ]
-        content = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
-        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=content)
+        return _chat_stream(chunks)
 
-    def client_factory(**kwargs: Any) -> AsyncOpenAI:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncOpenAI(**kwargs)
-
-    monkeypatch.setattr("fast_agent.llm.provider.copilot.openai_client.AsyncOpenAI", client_factory)
+    _mock_chat_http(monkeypatch, respond)
     context = Context(
         config=Settings(
             openai=OpenAISettings(
@@ -251,6 +283,7 @@ def test_chat_policy_rejects_unsupported_or_unsafe_requests(metadata: dict[str, 
         )
 
 
+@pytest.mark.usefixtures("chat_broker")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("first_deltas", "retry_text", "calls_tool"),
@@ -273,18 +306,6 @@ async def test_gemini_marker_only_reply_retries_completed_tool_boundary(
     bodies: list[dict[str, Any]] = []
     sent_headers: list[httpx2.Headers] = []
     replies = [first_deltas] if retry_text is None else [first_deltas, (retry_text,)]
-
-    class Broker:
-        async def resolve(
-            self, model_id: str, *, owner_id: str, transport: Literal["sse", "websocket"]
-        ) -> CopilotEndpoint:
-            return CopilotEndpoint(
-                model_id=model_id,
-                wire_api="chat_completions",
-                transport=transport,
-                base_url="https://copilot.example",
-                headers={"authorization": "Bearer dummy-broker-token"},
-            )
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         index = len(bodies)
@@ -344,19 +365,9 @@ async def test_gemini_marker_only_reply_retries_completed_tool_boundary(
                 "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
             }
         )
-        content = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
-        return httpx2.Response(
-            200, headers={"content-type": "text/event-stream"}, content=content + "data: [DONE]\n\n"
-        )
+        return _chat_stream(chunks)
 
-    def client_factory(**kwargs: Any) -> AsyncOpenAI:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncOpenAI(**kwargs)
-
-    monkeypatch.setattr(
-        "fast_agent.llm.provider.copilot.broker.get_copilot_broker", lambda context: Broker()
-    )
-    monkeypatch.setattr("fast_agent.llm.provider.copilot.openai_client.AsyncOpenAI", client_factory)
+    _mock_chat_http(monkeypatch, respond)
     llm = CopilotChatCompletionsLLM(model=model, context=Context(config=Settings()))
     events: list[StreamChunk] = []
     llm.add_stream_listener(events.append)
@@ -426,24 +437,13 @@ def test_gemini_route_defaults_compaction_trigger_and_streaming_timeout(model: s
     assert explicit.get_request_params().streaming_timeout == 45.0
 
 
+@pytest.mark.usefixtures("chat_broker")
 @pytest.mark.asyncio
 async def test_gemini_streams_reasoning_text_replays_opaque_and_tracks_top_level_reasoning_tokens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     model = "gemini-4-carbon"
     bodies: list[dict[str, Any]] = []
-
-    class Broker:
-        async def resolve(
-            self, model_id: str, *, owner_id: str, transport: Literal["sse", "websocket"]
-        ) -> CopilotEndpoint:
-            return CopilotEndpoint(
-                model_id=model_id,
-                wire_api="chat_completions",
-                transport=transport,
-                base_url="https://copilot.example",
-                headers={"authorization": "Bearer dummy-broker-token"},
-            )
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         turn = len(bodies)
@@ -521,17 +521,9 @@ async def test_gemini_streams_reasoning_text_replays_opaque_and_tracks_top_level
                     "usage": {"prompt_tokens": 180, "completion_tokens": 12, "total_tokens": 192},
                 }
             ]
-        content = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
-        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=content)
+        return _chat_stream(chunks)
 
-    def client_factory(**kwargs: Any) -> AsyncOpenAI:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncOpenAI(**kwargs)
-
-    monkeypatch.setattr(
-        "fast_agent.llm.provider.copilot.broker.get_copilot_broker", lambda context: Broker()
-    )
-    monkeypatch.setattr("fast_agent.llm.provider.copilot.openai_client.AsyncOpenAI", client_factory)
+    _mock_chat_http(monkeypatch, respond)
 
     llm = CopilotChatCompletionsLLM(
         model=model, reasoning_effort="medium", context=Context(config=Settings())
@@ -571,6 +563,7 @@ async def test_gemini_streams_reasoning_text_replays_opaque_and_tracks_top_level
     assert turn2.first_text() == "Finished."
 
 
+@pytest.mark.usefixtures("chat_broker")
 @pytest.mark.asyncio
 async def test_gemini_empty_stream_skips_non_streaming_fallback_and_recovers_with_agent_nudge(
     monkeypatch: pytest.MonkeyPatch,
@@ -578,18 +571,6 @@ async def test_gemini_empty_stream_skips_non_streaming_fallback_and_recovers_wit
     model = "gemini-4-carbon"
     bodies: list[dict[str, Any]] = []
     sent_headers: list[httpx2.Headers] = []
-
-    class Broker:
-        async def resolve(
-            self, model_id: str, *, owner_id: str, transport: Literal["sse", "websocket"]
-        ) -> CopilotEndpoint:
-            return CopilotEndpoint(
-                model_id=model_id,
-                wire_api="chat_completions",
-                transport=transport,
-                base_url="https://copilot.example",
-                headers={"authorization": "Bearer dummy-broker-token"},
-            )
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         attempt = len(bodies)
@@ -631,17 +612,9 @@ async def test_gemini_empty_stream_skips_non_streaming_fallback_and_recovers_wit
                     "usage": {"prompt_tokens": 6875, "completion_tokens": 4, "total_tokens": 6879},
                 }
             ]
-        content = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
-        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=content)
+        return _chat_stream(chunks)
 
-    def client_factory(**kwargs: Any) -> AsyncOpenAI:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncOpenAI(**kwargs)
-
-    monkeypatch.setattr(
-        "fast_agent.llm.provider.copilot.broker.get_copilot_broker", lambda context: Broker()
-    )
-    monkeypatch.setattr("fast_agent.llm.provider.copilot.openai_client.AsyncOpenAI", client_factory)
+    _mock_chat_http(monkeypatch, respond)
 
     from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult
 
@@ -683,6 +656,7 @@ async def test_gemini_empty_stream_skips_non_streaming_fallback_and_recovers_wit
     assert sent_headers[1]["x-initiator"] == "agent"
 
 
+@pytest.mark.usefixtures("chat_broker")
 @pytest.mark.asyncio
 async def test_gemini_stream_start_timeout_retries_with_lower_effort_and_persists_error_on_exhaustion(
     monkeypatch: pytest.MonkeyPatch,
@@ -691,22 +665,6 @@ async def test_gemini_stream_start_timeout_retries_with_lower_effort_and_persist
     efforts: list[str | None] = []
     initiators: list[str] = []
     last_roles: list[str] = []
-
-    class Broker:
-        async def resolve(
-            self, model_id: str, *, owner_id: str, transport: Literal["sse", "websocket"]
-        ) -> CopilotEndpoint:
-            return CopilotEndpoint(
-                model_id=model_id,
-                wire_api="chat_completions",
-                transport=transport,
-                base_url="https://copilot.example",
-                headers={"authorization": "Bearer dummy-broker-token"},
-            )
-
-    monkeypatch.setattr(
-        "fast_agent.llm.provider.copilot.broker.get_copilot_broker", lambda context: Broker()
-    )
 
     from fast_agent.llm.provider.openai.llm_openai import OpenAILLM
 
@@ -756,6 +714,7 @@ async def test_gemini_stream_start_timeout_retries_with_lower_effort_and_persist
     assert FAST_AGENT_PROVIDER_ERROR in result.channels
 
 
+@pytest.mark.usefixtures("chat_broker")
 @pytest.mark.asyncio
 async def test_gemini_image_cap_omits_oldest_images_above_ten_and_keeps_newest(
     monkeypatch: pytest.MonkeyPatch,
@@ -771,18 +730,6 @@ async def test_gemini_image_cap_omits_oldest_images_above_ten_and_keeps_newest(
 
     model = "gemini-4-carbon"
     bodies: list[dict[str, Any]] = []
-
-    class Broker:
-        async def resolve(
-            self, model_id: str, *, owner_id: str, transport: Literal["sse", "websocket"]
-        ) -> CopilotEndpoint:
-            return CopilotEndpoint(
-                model_id=model_id,
-                wire_api="chat_completions",
-                transport=transport,
-                base_url="https://copilot.example",
-                headers={"authorization": "Bearer dummy-broker-token"},
-            )
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         bodies.append(json.loads(request.content))
@@ -800,20 +747,9 @@ async def test_gemini_image_cap_omits_oldest_images_above_ten_and_keeps_newest(
             ],
             "usage": {"prompt_tokens": 100, "completion_tokens": 2, "total_tokens": 102},
         }
-        return httpx2.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
-        )
+        return _chat_stream([chunk])
 
-    def client_factory(**kwargs: Any) -> AsyncOpenAI:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncOpenAI(**kwargs)
-
-    monkeypatch.setattr(
-        "fast_agent.llm.provider.copilot.broker.get_copilot_broker", lambda context: Broker()
-    )
-    monkeypatch.setattr("fast_agent.llm.provider.copilot.openai_client.AsyncOpenAI", client_factory)
+    _mock_chat_http(monkeypatch, respond)
 
     def make_png(color: int) -> ImageContent:
         buf = BytesIO()
@@ -861,6 +797,7 @@ async def test_gemini_image_cap_omits_oldest_images_above_ten_and_keeps_newest(
     assert total_history_images == 11
 
 
+@pytest.mark.usefixtures("chat_broker")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "expected_retention"),
@@ -878,18 +815,6 @@ async def test_copilot_gemini_warm_cache_retention_and_agent_initiator(
 ) -> None:
     requests: list[httpx2.Request] = []
     bodies: list[dict[str, Any]] = []
-
-    class Broker:
-        async def resolve(
-            self, model_id: str, *, owner_id: str, transport: Literal["sse", "websocket"]
-        ) -> CopilotEndpoint:
-            return CopilotEndpoint(
-                model_id=model_id,
-                wire_api="chat_completions",
-                transport=transport,
-                base_url="https://copilot.example",
-                headers={"authorization": "Bearer dummy-broker-token"},
-            )
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
@@ -913,20 +838,9 @@ async def test_copilot_gemini_warm_cache_retention_and_agent_initiator(
                 "prompt_tokens_details": {"cached_tokens": 10000},
             },
         }
-        return httpx2.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
-        )
+        return _chat_stream([chunk])
 
-    def client_factory(**kwargs: Any) -> AsyncOpenAI:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncOpenAI(**kwargs)
-
-    monkeypatch.setattr(
-        "fast_agent.llm.provider.copilot.broker.get_copilot_broker", lambda context: Broker()
-    )
-    monkeypatch.setattr("fast_agent.llm.provider.copilot.openai_client.AsyncOpenAI", client_factory)
+    _mock_chat_http(monkeypatch, respond)
 
     llm = CopilotChatCompletionsLLM(model=model, context=Context(config=Settings()))
     assert llm.cache_retention_seconds == expected_retention
@@ -952,6 +866,7 @@ async def test_copilot_gemini_warm_cache_retention_and_agent_initiator(
     assert not any(msg.get("tool_calls") for msg in body["messages"])
 
 
+@pytest.mark.usefixtures("chat_broker")
 @pytest.mark.asyncio
 async def test_gemini_request_byte_budget_omits_oldest_images_and_413_retries(
     monkeypatch: pytest.MonkeyPatch,
@@ -970,18 +885,6 @@ async def test_gemini_request_byte_budget_omits_oldest_images_and_413_retries(
     requests: list[httpx2.Request] = []
     bodies: list[dict[str, Any]] = []
     fail_with_413 = False
-
-    class Broker:
-        async def resolve(
-            self, model_id: str, *, owner_id: str, transport: Literal["sse", "websocket"]
-        ) -> CopilotEndpoint:
-            return CopilotEndpoint(
-                model_id=model_id,
-                wire_api="chat_completions",
-                transport=transport,
-                base_url="https://copilot.example",
-                headers={"authorization": "Bearer dummy-broker-token"},
-            )
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         nonlocal fail_with_413
@@ -1004,20 +907,9 @@ async def test_gemini_request_byte_budget_omits_oldest_images_and_413_retries(
             ],
             "usage": {"prompt_tokens": 100, "completion_tokens": 2, "total_tokens": 102},
         }
-        return httpx2.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
-        )
+        return _chat_stream([chunk])
 
-    def client_factory(**kwargs: Any) -> AsyncOpenAI:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncOpenAI(**kwargs)
-
-    monkeypatch.setattr(
-        "fast_agent.llm.provider.copilot.broker.get_copilot_broker", lambda context: Broker()
-    )
-    monkeypatch.setattr("fast_agent.llm.provider.copilot.openai_client.AsyncOpenAI", client_factory)
+    _mock_chat_http(monkeypatch, respond)
 
     def make_png(seed: int) -> ImageContent:
         import random

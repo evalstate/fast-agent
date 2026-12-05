@@ -230,35 +230,18 @@ class _CommandOutcomeRoute:
 
 
 _COMMAND_OUTCOME_ROUTES: tuple[_CommandOutcomeRoute, ...] = (
+    _CommandOutcomeRoute(ListToolsCommand, "catalog", "argument", tools_handlers.handle_list_tools),
     _CommandOutcomeRoute(
-        ListToolsCommand,
-        "catalog",
-        "argument",
-        tools_handlers.handle_list_tools,
+        ListSkillsCommand, "catalog", "agent_name", skills_handlers.handle_list_skills
     ),
     _CommandOutcomeRoute(
-        ListSkillsCommand,
-        "catalog",
-        "agent_name",
-        skills_handlers.handle_list_skills,
+        SkillsCommand, "catalog", "catalog_action", skills_handlers.handle_skills_command
     ),
     _CommandOutcomeRoute(
-        SkillsCommand,
-        "catalog",
-        "catalog_action",
-        skills_handlers.handle_skills_command,
+        PacksCommand, "catalog", "catalog_action", cards_handlers.handle_cards_command
     ),
     _CommandOutcomeRoute(
-        PacksCommand,
-        "catalog",
-        "catalog_action",
-        cards_handlers.handle_cards_command,
-    ),
-    _CommandOutcomeRoute(
-        PluginsCommand,
-        "catalog",
-        "catalog_action",
-        plugins_handlers.handle_plugins_command,
+        PluginsCommand, "catalog", "catalog_action", plugins_handlers.handle_plugins_command
     ),
     _CommandOutcomeRoute(
         ModelManagerCommand,
@@ -267,46 +250,35 @@ _COMMAND_OUTCOME_ROUTES: tuple[_CommandOutcomeRoute, ...] = (
         models_manager_handlers.handle_models_command,
     ),
     _CommandOutcomeRoute(
-        ShowUsageCommand,
-        "display",
-        "agent_name",
-        display_handlers.handle_show_usage,
+        ShowUsageCommand, "display", "agent_name", display_handlers.handle_show_usage
     ),
     _CommandOutcomeRoute(
-        ShowSystemCommand,
-        "display",
-        "agent_name",
-        display_handlers.handle_show_system,
+        ShowSystemCommand, "display", "agent_name", display_handlers.handle_show_system
     ),
     _CommandOutcomeRoute(
-        ShowMarkdownCommand,
-        "display",
-        "agent_name",
-        display_handlers.handle_show_markdown,
+        ShowMarkdownCommand, "display", "agent_name", display_handlers.handle_show_markdown
     ),
     _CommandOutcomeRoute(
-        ShowMcpStatusCommand,
-        "display",
-        "agent_name",
-        display_handlers.handle_show_mcp_status,
+        ShowMcpStatusCommand, "display", "agent_name", display_handlers.handle_show_mcp_status
     ),
     _CommandOutcomeRoute(
-        EnvironmentCommand,
-        "display",
-        "agent_name",
-        display_handlers.handle_environment,
+        EnvironmentCommand, "display", "agent_name", display_handlers.handle_environment
     ),
     _CommandOutcomeRoute(
-        ProcessCommand,
-        "display",
-        "process_view",
-        display_handlers.handle_processes,
+        ProcessCommand, "display", "process_view", display_handlers.handle_processes
+    ),
+    _CommandOutcomeRoute(EventsCommand, "display", "argument", events_handlers.handle_events),
+    _CommandOutcomeRoute(CheckCommand, "display", "argument", display_handlers.handle_check),
+    _CommandOutcomeRoute(CommandsCommand, "display", "argument", display_handlers.handle_commands),
+    _CommandOutcomeRoute(McpListCommand, "mcp", "mcp_list", mcp_runtime_handlers.handle_mcp_list),
+    _CommandOutcomeRoute(
+        McpAttachCommand, "mcp", "mcp_server", mcp_runtime_handlers.handle_mcp_attach
     ),
     _CommandOutcomeRoute(
-        EventsCommand,
-        "display",
-        "argument",
-        events_handlers.handle_events,
+        McpDisconnectCommand, "mcp", "mcp_server", mcp_runtime_handlers.handle_mcp_disconnect
+    ),
+    _CommandOutcomeRoute(
+        McpReconnectCommand, "mcp", "mcp_server", mcp_runtime_handlers.handle_mcp_reconnect
     ),
     _CommandOutcomeRoute(
         TasksCommand,
@@ -320,84 +292,27 @@ _COMMAND_OUTCOME_ROUTES: tuple[_CommandOutcomeRoute, ...] = (
         "argument",
         display_handlers.handle_check,
     ),
+    _CommandOutcomeRoute(ModelStatusCommand, "model", "value", model_handlers.handle_model_status),
     _CommandOutcomeRoute(
-        CommandsCommand,
-        "display",
-        "argument",
-        display_handlers.handle_commands,
+        ModelReasoningCommand, "model", "value", model_handlers.handle_model_reasoning
     ),
     _CommandOutcomeRoute(
-        McpListCommand,
-        "mcp",
-        "mcp_list",
-        mcp_runtime_handlers.handle_mcp_list,
+        ModelTaskBudgetCommand, "model", "value", model_handlers.handle_model_task_budget
     ),
     _CommandOutcomeRoute(
-        McpAttachCommand,
-        "mcp",
-        "mcp_server",
-        mcp_runtime_handlers.handle_mcp_attach,
+        ModelVerbosityCommand, "model", "value", model_handlers.handle_model_verbosity
+    ),
+    _CommandOutcomeRoute(ModelFastCommand, "model", "value", model_handlers.handle_model_fast),
+    _CommandOutcomeRoute(
+        ModelWebSearchCommand, "model", "value", model_handlers.handle_model_web_search
     ),
     _CommandOutcomeRoute(
-        McpDisconnectCommand,
-        "mcp",
-        "mcp_server",
-        mcp_runtime_handlers.handle_mcp_disconnect,
+        ModelXSearchCommand, "model", "value", model_handlers.handle_model_x_search
     ),
     _CommandOutcomeRoute(
-        McpReconnectCommand,
-        "mcp",
-        "mcp_server",
-        mcp_runtime_handlers.handle_mcp_reconnect,
+        ModelWebFetchCommand, "model", "value", model_handlers.handle_model_web_fetch
     ),
-    _CommandOutcomeRoute(
-        ModelStatusCommand,
-        "model",
-        "value",
-        model_handlers.handle_model_status,
-    ),
-    _CommandOutcomeRoute(
-        ModelReasoningCommand,
-        "model",
-        "value",
-        model_handlers.handle_model_reasoning,
-    ),
-    _CommandOutcomeRoute(
-        ModelTaskBudgetCommand,
-        "model",
-        "value",
-        model_handlers.handle_model_task_budget,
-    ),
-    _CommandOutcomeRoute(
-        ModelVerbosityCommand,
-        "model",
-        "value",
-        model_handlers.handle_model_verbosity,
-    ),
-    _CommandOutcomeRoute(
-        ModelFastCommand,
-        "model",
-        "value",
-        model_handlers.handle_model_fast,
-    ),
-    _CommandOutcomeRoute(
-        ModelWebSearchCommand,
-        "model",
-        "value",
-        model_handlers.handle_model_web_search,
-    ),
-    _CommandOutcomeRoute(
-        ModelXSearchCommand,
-        "model",
-        "value",
-        model_handlers.handle_model_x_search,
-    ),
-    _CommandOutcomeRoute(
-        ModelWebFetchCommand,
-        "model",
-        "value",
-        model_handlers.handle_model_web_fetch,
-    ),
+    _CommandOutcomeRoute(ModelSwitchCommand, "model", "value", model_handlers.handle_model_switch),
 )
 _COMMAND_OUTCOME_ROUTE_BY_PAYLOAD_TYPE: dict[type[CommandPayload], _CommandOutcomeRoute] = {
     route.payload_type: route for route in _COMMAND_OUTCOME_ROUTES
@@ -1194,16 +1109,9 @@ async def _dispatch_model_payload(
     req: _DispatchRequest,
 ) -> DispatchResult | None:
     handler = _group_route_handler(payload, req, group="model")
-    if handler is not None:
-        await req.run_handler(handler)
-        return DispatchResult(handled=True)
-
-    if not isinstance(payload, ModelSwitchCommand):
+    if handler is None:
         return None
-
-    await req.run_handler(
-        partial(model_handlers.handle_model_switch, agent_name=req.agent, value=payload.value)
-    )
+    await req.run_handler(handler)
     return DispatchResult(handled=True)
 
 
