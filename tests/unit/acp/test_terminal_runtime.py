@@ -118,72 +118,60 @@ def assert_shell_wrapped(create_params: dict[str, Any], command: str) -> None:
         assert create_params["args"] == ["-lc", command]
 
 
-@pytest.mark.asyncio
-async def test_env_parameter_transformation_from_object():
-    """Test that env parameter is transformed from object to array format."""
-    runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-1"},  # terminal/create
-            {"exitCode": 0, "signal": None},  # terminal/wait_for_exit
-            {"output": "test output", "truncated": False, "exitCode": 0},  # terminal/output
-            {},  # terminal/release
-        ]
-    )
+def success_responses(output: str = "ok", terminal_id: str = "terminal-1") -> list[dict]:
+    """Responses for terminal/create, wait_for_exit, output and release."""
+    return [
+        {"terminalId": terminal_id},
+        {"exitCode": 0, "signal": None},
+        {"output": output, "truncated": False, "exitCode": 0},
+        {},
+    ]
 
-    # Execute command with env as object (LLM-friendly format)
-    arguments = {
-        "command": "env",
-        "env": {
-            "PATH": "/usr/local/bin",
-            "HOME": "/home/testuser",
-            "CUSTOM_VAR": "test123",
-        },
-    }
+
+async def create_params_for(arguments: dict[str, Any], **build_kwargs: Any) -> dict[str, Any]:
+    """Execute ``arguments`` and return the terminal/create request params."""
+    runtime, conn = build_runtime(responses=success_responses(), **build_kwargs)
 
     await runtime.execute(arguments)
 
-    # Verify terminal/create was called with transformed env (array format)
     method, create_params = conn.calls[0]
     assert method == "terminal/create"
+    return create_params
 
-    # Check that env was transformed to array format
-    assert "env" in create_params
-    assert isinstance(create_params["env"], list)
-    assert len(create_params["env"]) == 3
 
-    # Verify each env item has name and value
-    env_dict = {item["name"]: item["value"] for item in create_params["env"]}
-    assert env_dict["PATH"] == "/usr/local/bin"
-    assert env_dict["HOME"] == "/home/testuser"
-    assert env_dict["CUSTOM_VAR"] == "test123"
+@pytest.mark.asyncio
+async def test_env_parameter_transformation_from_object():
+    """Test that env parameter is transformed from object to array format."""
+    create_params = await create_params_for(
+        {
+            "command": "env",
+            "env": {
+                "PATH": "/usr/local/bin",
+                "HOME": "/home/testuser",
+                "CUSTOM_VAR": "test123",
+            },
+        }
+    )
+
+    assert create_params["env"] == [
+        {"name": "PATH", "value": "/usr/local/bin"},
+        {"name": "HOME", "value": "/home/testuser"},
+        {"name": "CUSTOM_VAR", "value": "test123"},
+    ]
 
 
 @pytest.mark.asyncio
 async def test_env_parameter_array_is_canonicalized():
     """Test that env parameter in array format is normalized before forwarding."""
-    runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-1"},  # terminal/create
-            {"exitCode": 0, "signal": None},  # terminal/wait_for_exit
-            {"output": "test output", "truncated": False, "exitCode": 0},  # terminal/output
-            {},  # terminal/release
-        ]
+    create_params = await create_params_for(
+        {
+            "command": "env",
+            "env": [
+                {"name": "PATH", "value": "/usr/local/bin", "extra": "ignored"},
+                {"name": "HOME", "value": "/home/testuser"},
+            ],
+        }
     )
-
-    # Execute command with env already in array format
-    env_array = [
-        {"name": "PATH", "value": "/usr/local/bin", "extra": "ignored"},
-        {"name": "HOME", "value": "/home/testuser"},
-    ]
-    arguments = {
-        "command": "env",
-        "env": env_array,
-    }
-
-    await runtime.execute(arguments)
-
-    # Verify terminal/create was called with canonical env objects
-    _, create_params = conn.calls[0]
 
     assert create_params["env"] == [
         {"name": "PATH", "value": "/usr/local/bin"},
@@ -194,28 +182,15 @@ async def test_env_parameter_array_is_canonicalized():
 @pytest.mark.asyncio
 async def test_optional_parameters_passed_correctly():
     """Test that all optional parameters are passed to terminal/create."""
-    runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-1"},
-            {"exitCode": 0, "signal": None},
-            {"output": "test output", "truncated": False, "exitCode": 0},
-            {},
-        ]
+    create_params = await create_params_for(
+        {
+            "command": "ls",
+            "args": ["-la", "/tmp"],
+            "env": {"DEBUG": "true"},
+            "cwd": "/home/testuser",
+            "outputByteLimit": 10000,
+        }
     )
-
-    # Execute command with all optional parameters
-    arguments = {
-        "command": "ls",
-        "args": ["-la", "/tmp"],
-        "env": {"DEBUG": "true"},
-        "cwd": "/home/testuser",
-        "outputByteLimit": 10000,
-    }
-
-    await runtime.execute(arguments)
-
-    # Verify all parameters were passed to terminal/create
-    _, create_params = conn.calls[0]
 
     assert create_params["command"] == "ls"
     assert create_params["args"] == ["-la", "/tmp"]
@@ -226,116 +201,87 @@ async def test_optional_parameters_passed_correctly():
 
 @pytest.mark.asyncio
 async def test_cwd_parameter_is_trimmed() -> None:
-    runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-1"},
-            {"exitCode": 0, "signal": None},
-            {"output": "test output", "truncated": False, "exitCode": 0},
-            {},
-        ]
-    )
+    create_params = await create_params_for({"command": "pwd", "cwd": "  /home/testuser  "})
 
-    await runtime.execute({"command": "pwd", "cwd": "  /home/testuser  "})
-
-    _, create_params = conn.calls[0]
     assert create_params["cwd"] == "/home/testuser"
 
 
-@pytest.mark.parametrize("command", ["git status --short", "git\tstatus  --short"])
+_NO_SINGLE_QUOTES = pytest.mark.skipif(os.name == "nt", reason="cmd.exe has no single quotes")
+_NO_BACKSLASH_ESCAPES = pytest.mark.skipif(
+    os.name == "nt", reason="cmd.exe has no backslash escapes"
+)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected_command", "expected_args"),
+    [
+        pytest.param({"command": "git status --short"}, "git", ["status", "--short"], id="split"),
+        pytest.param(
+            {"command": "git\tstatus  --short"}, "git", ["status", "--short"], id="split_ws"
+        ),
+        pytest.param(
+            {"command": "/tmp/my tool", "args": []}, "/tmp/my tool", None, id="empty_args"
+        ),
+        pytest.param(
+            {"command": 'python -c "print(1)"'}, "python", ["-c", "print(1)"], id="quoted_parens"
+        ),
+        pytest.param(
+            {"command": 'python -c "print(1)\nprint(2)"'},
+            "python",
+            ["-c", "print(1)\nprint(2)"],
+            id="quoted_newline",
+        ),
+        pytest.param({"command": "echo a#b"}, "echo", ["a#b"], id="hash_in_word"),
+        pytest.param(
+            {"command": "curl https://example.com/p#frag"},
+            "curl",
+            ["https://example.com/p#frag"],
+            id="hash_in_url",
+        ),
+        pytest.param({"command": 'echo "#"'}, "echo", ["#"], id="hash_double_quoted"),
+        pytest.param(
+            {"command": "echo '#'"},
+            "echo",
+            ["#"],
+            id="hash_single_quoted",
+            marks=_NO_SINGLE_QUOTES,
+        ),
+        pytest.param(
+            {"command": "echo \\#"},
+            "echo",
+            ["#"],
+            id="hash_backslash_escaped",
+            marks=_NO_BACKSLASH_ESCAPES,
+        ),
+        pytest.param({"command": "echo", "args": ["$HOME"]}, "echo", ["$HOME"], id="args_var"),
+        pytest.param(
+            {"command": "echo", "args": ["first\nsecond"]},
+            "echo",
+            ["first\nsecond"],
+            id="args_newline",
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_command_string_is_split_into_structured_acp_command_and_args(command: str):
-    runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-1"},
-            {"exitCode": 0, "signal": None},
-            {"output": "ok", "truncated": False, "exitCode": 0},
-            {},
-        ]
-    )
+async def test_structured_command_without_shell_wrapper(
+    arguments: dict[str, Any], expected_command: str, expected_args: list[str] | None
+) -> None:
+    """Plain commands (and explicit args) are sent as structured command + args."""
+    create_params = await create_params_for(arguments)
 
-    await runtime.execute({"command": command})
-
-    _, create_params = conn.calls[0]
-    assert create_params["command"] == "git"
-    assert create_params["args"] == ["status", "--short"]
-
-
-@pytest.mark.asyncio
-async def test_explicit_empty_args_preserves_literal_command() -> None:
-    runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-1"},
-            {"exitCode": 0, "signal": None},
-            {"output": "ok", "truncated": False, "exitCode": 0},
-            {},
-        ]
-    )
-
-    await runtime.execute({"command": "/tmp/my tool", "args": []})
-
-    _, create_params = conn.calls[0]
-    assert create_params["command"] == "/tmp/my tool"
-    assert "args" not in create_params
-
-
-@pytest.mark.asyncio
-async def test_shell_syntax_is_wrapped_for_acp_terminal_requests():
-    runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-1"},
-            {"exitCode": 0, "signal": None},
-            {"output": "ok", "truncated": False, "exitCode": 0},
-            {},
-        ]
-    )
-
-    command = 'grep -R "Provider.AZURE\\|max_completion_tokens\\|max_tokens" -n src/fast_agent | head -n 80'
-    await runtime.execute({"command": command})
-
-    _, create_params = conn.calls[0]
-    assert_shell_wrapped(create_params, command)
-
-
-@pytest.mark.parametrize("code", ["print(1)", "print(1)\nprint(2)"])
-@pytest.mark.asyncio
-async def test_quoted_shell_metacharacters_do_not_force_shell_wrapper(code: str) -> None:
-    runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-1"},
-            {"exitCode": 0, "signal": None},
-            {"output": "ok", "truncated": False, "exitCode": 0},
-            {},
-        ]
-    )
-
-    await runtime.execute({"command": f'python -c "{code}"'})
-
-    _, create_params = conn.calls[0]
-    assert create_params["command"] == "python"
-    assert create_params["args"] == ["-c", code]
-
-
-@pytest.mark.asyncio
-async def test_unquoted_shell_operator_still_forces_shell_wrapper() -> None:
-    runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-1"},
-            {"exitCode": 0, "signal": None},
-            {"output": "ok", "truncated": False, "exitCode": 0},
-            {},
-        ]
-    )
-
-    command = "echo one && echo two"
-    await runtime.execute({"command": command})
-
-    _, create_params = conn.calls[0]
-    assert_shell_wrapped(create_params, command)
+    assert create_params["command"] == expected_command
+    assert create_params.get("args") == expected_args
 
 
 @pytest.mark.parametrize(
     "command",
     [
+        pytest.param(
+            'grep -R "Provider.AZURE\\|max_completion_tokens\\|max_tokens" -n src/fast_agent'
+            " | head -n 80",
+            id="grep_pipeline",
+        ),
+        "echo one && echo two",
         "echo $HOME",
         "ls *.py",
         "cd /tmp",
@@ -353,242 +299,82 @@ async def test_unquoted_shell_operator_still_forces_shell_wrapper() -> None:
 )
 @pytest.mark.asyncio
 async def test_common_shell_syntax_uses_shell_wrapper(command: str) -> None:
-    runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-1"},
-            {"exitCode": 0, "signal": None},
-            {"output": "ok", "truncated": False, "exitCode": 0},
-            {},
-        ]
-    )
+    create_params = await create_params_for({"command": command})
 
-    await runtime.execute({"command": command})
-
-    _, create_params = conn.calls[0]
     assert_shell_wrapped(create_params, command)
 
 
 @pytest.mark.parametrize(
-    ("command", "expected_command", "expected_args"),
+    ("default_limit", "arguments", "expected_limit"),
     [
-        ("echo a#b", "echo", ["a#b"]),
-        ("curl https://example.com/p#frag", "curl", ["https://example.com/p#frag"]),
-        ('echo "#"', "echo", ["#"]),
+        (None, {"command": "echo default"}, DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT),
+        (12345, {"command": "echo custom"}, 12345),
+        (
+            None,
+            {"command": "echo default", "outputByteLimit": True},
+            DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT,
+        ),
+    ],
+    ids=["default_when_missing", "custom_default_overrides_baseline", "boolean_falls_back"],
+)
+@pytest.mark.asyncio
+async def test_output_byte_limit(
+    default_limit: int | None, arguments: dict[str, Any], expected_limit: int
+) -> None:
+    create_params = await create_params_for(arguments, default_limit=default_limit)
+
+    assert create_params["outputByteLimit"] == expected_limit
+
+
+_MISSING_COMMAND = "Error: 'command' argument is required and must be a string"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "error"),
+    [
+        pytest.param(None, "Error: arguments must be a dict", id="non_dict"),
+        pytest.param({}, _MISSING_COMMAND, id="missing_command"),
+        pytest.param({"command": "   "}, _MISSING_COMMAND, id="blank_command"),
         pytest.param(
-            "echo '#'",
-            "echo",
-            ["#"],
-            marks=pytest.mark.skipif(os.name == "nt", reason="cmd.exe has no single quotes"),
+            {"command": "echo", "args": "abc"},
+            "Error: 'args' argument must be a list of strings",
+            id="invalid_args",
         ),
         pytest.param(
-            "echo \\#",
-            "echo",
-            ["#"],
-            marks=pytest.mark.skipif(os.name == "nt", reason="cmd.exe has no backslash escapes"),
+            {"command": "env", "env": {"RETRIES": 3}},
+            "Error: 'env' argument must contain string keys and values",
+            id="invalid_env",
+        ),
+        pytest.param(
+            {"command": "env", "env": ""},
+            "Error: 'env' argument must be an object with string keys and values",
+            id="empty_string_env",
+        ),
+        pytest.param(
+            {"command": "pwd", "cwd": 123},
+            "Error: 'cwd' argument must be a string",
+            id="invalid_cwd",
+        ),
+        pytest.param(
+            {"command": "pwd", "cwd": "   "},
+            "Error: 'cwd' argument must be a non-empty string",
+            id="blank_cwd",
         ),
     ],
 )
 @pytest.mark.asyncio
-async def test_hash_inside_word_or_quotes_does_not_force_shell_wrapper(
-    command: str, expected_command: str, expected_args: list[str]
+async def test_execute_rejects_invalid_arguments_before_terminal_create(
+    arguments: Any, error: str
 ) -> None:
-    runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-1"},
-            {"exitCode": 0, "signal": None},
-            {"output": "ok", "truncated": False, "exitCode": 0},
-            {},
-        ]
-    )
-
-    await runtime.execute({"command": command})
-
-    _, create_params = conn.calls[0]
-    assert create_params["command"] == expected_command
-    assert create_params["args"] == expected_args
-
-
-@pytest.mark.parametrize("argument", ["$HOME", "first\nsecond"])
-@pytest.mark.asyncio
-async def test_explicit_args_bypass_shell_wrapper_for_shell_like_text(argument: str) -> None:
-    runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-1"},
-            {"exitCode": 0, "signal": None},
-            {"output": "ok", "truncated": False, "exitCode": 0},
-            {},
-        ]
-    )
-
-    await runtime.execute({"command": "echo", "args": [argument]})
-
-    _, create_params = conn.calls[0]
-    assert create_params["command"] == "echo"
-    assert create_params["args"] == [argument]
-
-
-@pytest.mark.asyncio
-async def test_default_output_byte_limit_used_when_missing():
-    """Ensure a sensible default output limit is applied."""
-    runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-1"},
-            {"exitCode": 0, "signal": None},
-            {"output": "test output", "truncated": False, "exitCode": 0},
-            {},
-        ]
-    )
-
-    await runtime.execute({"command": "echo default"})
-
-    _, create_params = conn.calls[0]
-    assert create_params["outputByteLimit"] == DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT
-
-
-@pytest.mark.asyncio
-async def test_custom_default_output_byte_limit_overrides_baseline():
-    """Verify callers can override the default terminal output limit."""
-    custom_limit = 12345
-    runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-override"},
-            {"exitCode": 0, "signal": None},
-            {"output": "test output", "truncated": False, "exitCode": 0},
-            {},
-        ],
-        default_limit=custom_limit,
-    )
-
-    await runtime.execute({"command": "echo custom"})
-
-    _, create_params = conn.calls[0]
-    assert create_params["outputByteLimit"] == custom_limit
-
-
-@pytest.mark.asyncio
-async def test_boolean_output_byte_limit_falls_back_to_default() -> None:
-    runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-1"},
-            {"exitCode": 0, "signal": None},
-            {"output": "test output", "truncated": False, "exitCode": 0},
-            {},
-        ]
-    )
-
-    await runtime.execute({"command": "echo default", "outputByteLimit": True})
-
-    _, create_params = conn.calls[0]
-    assert create_params["outputByteLimit"] == DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT
-
-
-@pytest.mark.asyncio
-async def test_execute_rejects_invalid_argument_payloads() -> None:
-    runtime, conn = build_runtime(responses=[])
-
-    non_dict_result = await runtime.execute(None)  # type: ignore[arg-type]
-    missing_command_result = await runtime.execute({})
-    blank_command_result = await runtime.execute({"command": "   "})
-
-    assert non_dict_result.is_error is True
-    assert missing_command_result.is_error is True
-    assert blank_command_result.is_error is True
-    assert conn.calls == []
-    assert non_dict_result.content is not None
-    assert missing_command_result.content is not None
-    assert blank_command_result.content is not None
-    assert isinstance(non_dict_result.content[0], TextContent)
-    assert isinstance(missing_command_result.content[0], TextContent)
-    assert isinstance(blank_command_result.content[0], TextContent)
-    assert non_dict_result.content[0].text == "Error: arguments must be a dict"
-    assert (
-        missing_command_result.content[0].text
-        == "Error: 'command' argument is required and must be a string"
-    )
-    assert (
-        blank_command_result.content[0].text
-        == "Error: 'command' argument is required and must be a string"
-    )
-
-
-@pytest.mark.asyncio
-async def test_execute_rejects_invalid_args_before_terminal_create() -> None:
     tool_handler = RecordingToolHandler()
     runtime, conn = build_runtime(responses=[], tool_handler=tool_handler)
 
-    result = await runtime.execute({"command": "echo", "args": "abc"})
+    result = await runtime.execute(arguments)
 
     assert result.is_error is True
     assert result.content is not None
     assert isinstance(result.content[0], TextContent)
-    assert result.content[0].text == "Error: 'args' argument must be a list of strings"
-    assert conn.calls == []
-    assert tool_handler.starts == []
-    assert tool_handler.completes == []
-
-
-@pytest.mark.asyncio
-async def test_execute_rejects_invalid_env_before_terminal_create() -> None:
-    tool_handler = RecordingToolHandler()
-    runtime, conn = build_runtime(responses=[], tool_handler=tool_handler)
-
-    result = await runtime.execute({"command": "env", "env": {"RETRIES": 3}})
-
-    assert result.is_error is True
-    assert result.content is not None
-    assert isinstance(result.content[0], TextContent)
-    assert result.content[0].text == "Error: 'env' argument must contain string keys and values"
-    assert conn.calls == []
-    assert tool_handler.starts == []
-    assert tool_handler.completes == []
-
-
-@pytest.mark.asyncio
-async def test_execute_rejects_empty_string_env_before_terminal_create() -> None:
-    tool_handler = RecordingToolHandler()
-    runtime, conn = build_runtime(responses=[], tool_handler=tool_handler)
-
-    result = await runtime.execute({"command": "env", "env": ""})
-
-    assert result.is_error is True
-    assert result.content is not None
-    assert isinstance(result.content[0], TextContent)
-    assert (
-        result.content[0].text
-        == "Error: 'env' argument must be an object with string keys and values"
-    )
-    assert conn.calls == []
-    assert tool_handler.starts == []
-    assert tool_handler.completes == []
-
-
-@pytest.mark.asyncio
-async def test_execute_rejects_invalid_cwd_before_terminal_create() -> None:
-    tool_handler = RecordingToolHandler()
-    runtime, conn = build_runtime(responses=[], tool_handler=tool_handler)
-
-    result = await runtime.execute({"command": "pwd", "cwd": 123})
-
-    assert result.is_error is True
-    assert result.content is not None
-    assert isinstance(result.content[0], TextContent)
-    assert result.content[0].text == "Error: 'cwd' argument must be a string"
-    assert conn.calls == []
-    assert tool_handler.starts == []
-    assert tool_handler.completes == []
-
-
-@pytest.mark.asyncio
-async def test_execute_rejects_blank_cwd_before_terminal_create() -> None:
-    tool_handler = RecordingToolHandler()
-    runtime, conn = build_runtime(responses=[], tool_handler=tool_handler)
-
-    result = await runtime.execute({"command": "pwd", "cwd": "   "})
-
-    assert result.is_error is True
-    assert result.content is not None
-    assert isinstance(result.content[0], TextContent)
-    assert result.content[0].text == "Error: 'cwd' argument must be a non-empty string"
+    assert result.content[0].text == error
     assert conn.calls == []
     assert tool_handler.starts == []
     assert tool_handler.completes == []
@@ -714,12 +500,7 @@ async def test_missing_terminal_id_completes_tool_progress() -> None:
 async def test_session_id_in_all_terminal_requests():
     """Test that sessionId IS included in all terminal method parameters (per ACP spec)."""
     runtime, conn = build_runtime(
-        responses=[
-            {"terminalId": "terminal-1"},
-            {"exitCode": 0, "signal": None},
-            {"output": "test output", "truncated": False, "exitCode": 0},
-            {},
-        ],
+        responses=success_responses(),
         session_id="test-session-123",
     )
 

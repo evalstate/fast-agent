@@ -16,17 +16,16 @@ from fast_agent.acp.slash.handlers.skills import (
     handle_skills_remove,
     send_skills_update,
 )
-from fast_agent.acp.slash_commands import SlashCommandHandler
 from fast_agent.commands.command_catalog import command_action_names
 from fast_agent.config import get_settings
-from fast_agent.core.fastagent import AgentInstance
 from fast_agent.skills.models import MarketplaceSkill
 from fast_agent.skills.registry import SkillManifest
+from tests.support.acp_slash import make_slash_handler
 
 if TYPE_CHECKING:
     from fast_agent.acp.acp_aware_mixin import ACPCommand, ACPModeInfo
     from fast_agent.acp.acp_context import ACPContext
-    from fast_agent.core.agent_app import AgentApp
+    from fast_agent.acp.slash_commands import SlashCommandHandler
     from fast_agent.interfaces import AgentProtocol
 
 
@@ -74,15 +73,7 @@ class _App:
 
 
 def _slash_handler() -> SlashCommandHandler:
-    return SlashCommandHandler(
-        session_id="s1",
-        instance=AgentInstance(
-            app=cast("AgentApp", _App()),
-            agents={},
-            registry_version=0,
-        ),
-        primary_agent_name="main",
-    )
+    return make_slash_handler(_App())
 
 
 class _SkillsOverrideHandler:

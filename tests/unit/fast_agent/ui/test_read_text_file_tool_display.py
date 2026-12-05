@@ -1,141 +1,136 @@
+import pytest
 from mcp_types import CallToolResult, TextContent
 
 from fast_agent.config import Settings, ShellSettings
-from fast_agent.mcp.tool_result_metadata import update_tool_result_display_metadata
+from fast_agent.mcp.tool_result_metadata import (
+    ToolResultDisplayMetadata,
+    update_tool_result_display_metadata,
+)
 from fast_agent.ui import console
 from fast_agent.ui.console_display import ConsoleDisplay
 from fast_agent.ui.tool_display import ToolDisplay
 
 
-def _full_display(config: Settings | None = None) -> ConsoleDisplay:
+def _full_display(output_display_lines: int | None = None) -> ConsoleDisplay:
+    config = (
+        Settings(shell_execution=ShellSettings(output_display_lines=output_display_lines))
+        if output_display_lines is not None
+        else None
+    )
     return ConsoleDisplay(config=config, tool_display_layout="full")
 
 
-def test_read_text_file_tool_call_shows_summary_with_offset() -> None:
-    display = _full_display()
-    long_path = "/tmp/" + "/".join(["very-long-directory-name"] * 8) + "/target_file.py"
-
+def _render_read_result(
+    text: str,
+    *,
+    output_display_lines: int,
+    metadata: ToolResultDisplayMetadata | None = None,
+    type_label: str | None = None,
+) -> str:
+    display = _full_display(output_display_lines)
+    result = CallToolResult(content=[TextContent(type="text", text=text)], is_error=False)
+    if metadata is not None:
+        update_tool_result_display_metadata(result, metadata)
     with console.console.capture() as capture:
-        display.show_tool_call(
-            tool_name="read_text_file",
-            tool_args={
-                "path": long_path,
+        if type_label is None:
+            display.show_tool_result(result, name="dev", tool_name="read_text_file")
+        else:
+            display.show_tool_result(
+                result, name="dev", tool_name="read_text_file", type_label=type_label
+            )
+    return capture.get()
+
+
+@pytest.mark.parametrize(
+    ("tool_args", "must_contain", "must_omit"),
+    [
+        pytest.param(
+            {
+                "path": "/tmp/" + "/".join(["very-long-directory-name"] * 8) + "/target_file.py",
                 "line": 93,
                 "limit": 30,
             },
-            name="dev",
-        )
-
-    rendered = capture.get()
-    assert "The assistant is reading 30 lines from" in rendered
-    assert "(offset 93)." in rendered
-    assert "target_file.py" in rendered
-
-
-def test_read_text_file_tool_call_ignores_boolean_line_and_limit() -> None:
+            ("The assistant is reading 30 lines from", "(offset 93).", "target_file.py"),
+            (),
+            id="summary-with-offset",
+        ),
+        pytest.param(
+            {"path": "/tmp/example.py", "line": True, "limit": True},
+            ("The assistant is reading a file from",),
+            ("offset True", "1 line"),
+            id="ignores-boolean-line-and-limit",
+        ),
+    ],
+)
+def test_read_text_file_tool_call_summary(
+    tool_args: dict[str, object],
+    must_contain: tuple[str, ...],
+    must_omit: tuple[str, ...],
+) -> None:
     display = _full_display()
-
     with console.console.capture() as capture:
-        display.show_tool_call(
-            tool_name="read_text_file",
-            tool_args={
-                "path": "/tmp/example.py",
-                "line": True,
-                "limit": True,
-            },
-            name="dev",
-        )
+        display.show_tool_call(tool_name="read_text_file", tool_args=tool_args, name="dev")
 
     rendered = capture.get()
-    assert "The assistant is reading a file from" in rendered
-    assert "offset True" not in rendered
-    assert "1 line" not in rendered
+    for text in must_contain:
+        assert text in rendered
+    for text in must_omit:
+        assert text not in rendered
 
 
-def test_read_text_file_result_truncates_with_head_and_more_lines_note() -> None:
-    display = _full_display(Settings(shell_execution=ShellSettings(output_display_lines=4)))
-    output_lines = [f"line-{i}" for i in range(1, 8)]
-    result_text = "\n".join(output_lines)
-    result = CallToolResult(content=[TextContent(type="text", text=result_text)], is_error=False)
+@pytest.mark.parametrize(
+    ("output_display_lines", "line_count", "must_contain", "must_omit"),
+    [
+        pytest.param(
+            4,
+            7,
+            ("line-1", "line-2", "line-3", "line-4", "(+3 more lines)"),
+            ("line-5", "line-6", "line-7"),
+            id="truncates-with-head-and-more-lines-note",
+        ),
+        pytest.param(
+            4,
+            6,
+            ("line-1", "line-2", "line-3", "line-4", "line-5", "line-6"),
+            ("more lines",),
+            id="skips-truncation-when-two-lines-over-limit",
+        ),
+        pytest.param(
+            0,
+            3,
+            ("(+3 more lines)",),
+            ("line-1", "line-2", "line-3", "(No lines returned)"),
+            id="hides-content-when-line-limit-is-zero",
+        ),
+    ],
+)
+def test_read_text_file_result_line_limiting(
+    output_display_lines: int,
+    line_count: int,
+    must_contain: tuple[str, ...],
+    must_omit: tuple[str, ...],
+) -> None:
+    text = "\n".join(f"line-{i}" for i in range(1, line_count + 1))
+    rendered = _render_read_result(text, output_display_lines=output_display_lines)
 
-    with console.console.capture() as capture:
-        display.show_tool_result(
-            result,
-            name="dev",
-            tool_name="read_text_file",
-        )
-
-    rendered = capture.get()
-    assert "line-1" in rendered
-    assert "line-2" in rendered
-    assert "line-3" in rendered
-    assert "line-4" in rendered
-    assert "line-5" not in rendered
-    assert "line-6" not in rendered
-    assert "line-7" not in rendered
-    assert "(+3 more lines)" in rendered
-
-
-def test_read_text_file_result_skips_truncation_when_only_two_lines_over_limit() -> None:
-    display = _full_display(Settings(shell_execution=ShellSettings(output_display_lines=4)))
-    output_lines = [f"line-{i}" for i in range(1, 7)]
-    result_text = "\n".join(output_lines)
-    result = CallToolResult(content=[TextContent(type="text", text=result_text)], is_error=False)
-
-    with console.console.capture() as capture:
-        display.show_tool_result(
-            result,
-            name="dev",
-            tool_name="read_text_file",
-        )
-
-    rendered = capture.get()
-    for line in output_lines:
-        assert line in rendered
-    assert "more lines" not in rendered
-
-
-def test_read_text_file_result_hides_content_when_line_limit_is_zero() -> None:
-    display = _full_display(Settings(shell_execution=ShellSettings(output_display_lines=0)))
-    output_lines = [f"line-{i}" for i in range(1, 4)]
-    result_text = "\n".join(output_lines)
-    result = CallToolResult(content=[TextContent(type="text", text=result_text)], is_error=False)
-
-    with console.console.capture() as capture:
-        display.show_tool_result(
-            result,
-            name="dev",
-            tool_name="read_text_file",
-        )
-
-    rendered = capture.get()
-    for line in output_lines:
-        assert line not in rendered
-    assert "(+3 more lines)" in rendered
-    assert "(No lines returned)" not in rendered
+    for expected in must_contain:
+        assert expected in rendered
+    for unexpected in must_omit:
+        assert unexpected not in rendered
 
 
 def test_read_text_file_result_shows_no_lines_message_when_empty() -> None:
-    display = _full_display(Settings(shell_execution=ShellSettings(output_display_lines=4)))
-    result = CallToolResult(content=[TextContent(type="text", text="")], is_error=False)
-    update_tool_result_display_metadata(
-        result,
-        {
+    rendered = _render_read_result(
+        "",
+        output_display_lines=4,
+        metadata={
             "read_text_file_path": "/tmp/one/two/example.py",
             "read_text_file_line": 300,
             "read_text_file_limit": 80,
         },
+        type_label="file read",
     )
 
-    with console.console.capture() as capture:
-        display.show_tool_result(
-            result,
-            name="dev",
-            tool_name="read_text_file",
-            type_label="file read",
-        )
-
-    rendered = capture.get()
     assert "file read - two/example.py (offset 300, 80 lines)" in rendered
     assert "(No lines returned)" in rendered
     assert "(empty text)" not in rendered
@@ -144,87 +139,58 @@ def test_read_text_file_result_shows_no_lines_message_when_empty() -> None:
 
 def test_read_text_file_truncation_skips_leading_blank_lines() -> None:
     tool_display = ToolDisplay(_full_display())
-    text = "\n\n   \nline-1\nline-2\nline-3\nline-4\nline-5\nline-6"
-
-    limited = tool_display._limit_read_text_output_text(text, line_limit=4)
-
+    limited = tool_display._limit_read_text_output_text(
+        "\n\n   \nline-1\nline-2\nline-3\nline-4\nline-5\nline-6",
+        line_limit=4,
+    )
     assert limited.text.splitlines() == ["line-1", "line-2", "line-3", "line-4"]
     assert limited.omitted_line_count == 5
 
 
 def test_read_text_file_markdown_wrap_uses_language_from_path() -> None:
     tool_display = ToolDisplay(_full_display())
-    content = [TextContent(type="text", text="def f() -> int:\n    return 1")]
-
     wrapped = tool_display._format_read_text_file_content_as_markdown(
-        content,
+        [TextContent(type="text", text="def f() -> int:\n    return 1")],
         path_value="/tmp/example.PY",
     )
-
     assert wrapped is not None
     assert wrapped.startswith("```python\n")
     assert wrapped.endswith("\n```")
 
 
-def test_read_text_file_result_header_uses_preview_status() -> None:
-    display = _full_display(Settings(shell_execution=ShellSettings(output_display_lines=3)))
-    result_text = "\n".join(["a", "b", "c", "d", "e"])
-    result = CallToolResult(content=[TextContent(type="text", text=result_text)], is_error=False)
-
-    with console.console.capture() as capture:
-        display.show_tool_result(
-            result,
-            name="dev",
-            tool_name="read_text_file",
-            type_label="file read",
-        )
-
-    rendered = capture.get()
-    assert "file read - preview" in rendered
-    assert "text only" not in rendered
-
-
-def test_read_text_file_result_header_shows_short_path_when_available() -> None:
-    display = _full_display(Settings(shell_execution=ShellSettings(output_display_lines=3)))
-    result_text = "\n".join(["a", "b", "c", "d", "e"])
-    result = CallToolResult(content=[TextContent(type="text", text=result_text)], is_error=False)
-    update_tool_result_display_metadata(
-        result,
-        {"read_text_file_path": "/tmp/one/two/example.py"},
+@pytest.mark.parametrize(
+    ("metadata", "expected_header", "must_omit"),
+    [
+        pytest.param(None, "file read - preview", ("text only",), id="preview-status"),
+        pytest.param(
+            {"read_text_file_path": "/tmp/one/two/example.py"},
+            "file read - two/example.py",
+            (),
+            id="short-path",
+        ),
+        pytest.param(
+            {
+                "read_text_file_path": "/tmp/one/two/example.py",
+                "read_text_file_line": 93,
+                "read_text_file_limit": 30,
+            },
+            "file read - two/example.py (offset 93, 30 lines)",
+            (),
+            id="short-path-with-offset-and-limit",
+        ),
+    ],
+)
+def test_read_text_file_result_header(
+    metadata: ToolResultDisplayMetadata | None,
+    expected_header: str,
+    must_omit: tuple[str, ...],
+) -> None:
+    rendered = _render_read_result(
+        "\n".join(["a", "b", "c", "d", "e"]),
+        output_display_lines=3,
+        metadata=metadata,
+        type_label="file read",
     )
-
-    with console.console.capture() as capture:
-        display.show_tool_result(
-            result,
-            name="dev",
-            tool_name="read_text_file",
-            type_label="file read",
-        )
-
-    rendered = capture.get()
-    assert "file read - two/example.py" in rendered
-
-
-def test_read_text_file_result_header_includes_offset_and_limit_when_available() -> None:
-    display = _full_display(Settings(shell_execution=ShellSettings(output_display_lines=3)))
-    result_text = "\n".join(["a", "b", "c", "d", "e"])
-    result = CallToolResult(content=[TextContent(type="text", text=result_text)], is_error=False)
-    update_tool_result_display_metadata(
-        result,
-        {
-            "read_text_file_path": "/tmp/one/two/example.py",
-            "read_text_file_line": 93,
-            "read_text_file_limit": 30,
-        },
-    )
-
-    with console.console.capture() as capture:
-        display.show_tool_result(
-            result,
-            name="dev",
-            tool_name="read_text_file",
-            type_label="file read",
-        )
-
-    rendered = capture.get()
-    assert "file read - two/example.py (offset 93, 30 lines)" in rendered
+    assert expected_header in rendered
+    for unexpected in must_omit:
+        assert unexpected not in rendered

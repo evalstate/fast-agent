@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -27,6 +28,8 @@ if str(TEST_DIR) not in sys.path:
 from test_client import TestClient  # noqa: E402
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Generator, Sequence
+
     from acp.client.connection import ClientSideConnection
 
     from fast_agent.interfaces import AgentProtocol
@@ -64,13 +67,16 @@ def _persisted_history_files(payload: dict[str, object]) -> list[str]:
     return selected
 
 
-@pytest.mark.integration
-async def test_acp_prompt_saves_session_history(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    config_path = TEST_DIR / "fastagent.config.yaml"
+CONFIG_PATH = TEST_DIR / "fastagent.config.yaml"
+
+
+def _serve_cmd(
+    *,
+    name: str | None = None,
+    agent_cards: Sequence[Path] = (),
+    config_path: Path = CONFIG_PATH,
+) -> list[str]:
+    """Build the ``fast-agent serve`` ACP command for a passthrough-model server."""
     cmd = [
         sys.executable,
         "-m",
@@ -82,13 +88,87 @@ async def test_acp_prompt_saves_session_history(
         "acp",
         "--model",
         "passthrough",
-        "--name",
-        "fast-agent-acp-session-test",
     ]
+    for card in agent_cards:
+        cmd.extend(["--agent-cards", str(card)])
+    if name is not None:
+        cmd.extend(["--name", name])
+    return cmd
 
+
+@asynccontextmanager
+async def _connected_agent(
+    cmd: Sequence[str], **spawn_kwargs: Any
+) -> AsyncGenerator[tuple[ClientSideConnection, TestClient]]:
+    """Spawn the ACP server and yield an initialized connection plus its recording client."""
     client = TestClient()
-    async with spawn_agent_process(lambda _: client, *cmd) as (connection, _process):
+    async with spawn_agent_process(lambda _: client, *cmd, **spawn_kwargs) as (
+        connection,
+        _process,
+    ):
         await _initialize_connection(connection)
+        yield connection, client
+
+
+@contextmanager
+def _seeded_session_store(
+    cwd: Path, home: Path | str, *, export_home: bool = False
+) -> Generator[SessionManager]:
+    """Yield a SessionManager rooted at ``cwd`` for seeding sessions before the server starts."""
+    original_cwd = Path.cwd()
+    original_home = os.environ.get("FAST_AGENT_HOME")
+    if export_home:
+        os.environ["FAST_AGENT_HOME"] = str(home)
+    os.chdir(cwd)
+    session_manager_module._session_manager = None
+    manager = None
+    try:
+        manager = SessionManager(cwd=cwd, home_override=home)
+        yield manager
+    finally:
+        if manager is not None:
+            manager.close()
+        session_manager_module._session_manager = None
+        os.chdir(original_cwd)
+        if export_home:
+            if original_home is None:
+                os.environ.pop("FAST_AGENT_HOME", None)
+            else:
+                os.environ["FAST_AGENT_HOME"] = original_home
+
+
+def _write_agent_card(cards_dir: Path, name: str, *, default: bool = False) -> Path:
+    cards_dir.mkdir(exist_ok=True)
+    card = cards_dir / f"{name}.md"
+    default_line = "default: true\n" if default else ""
+    card.write_text(
+        f"---\ntype: agent\nname: {name}\n{default_line}model: passthrough\n"
+        f"instruction: {name.capitalize()} agent.\n---\n"
+    )
+    return card
+
+
+class _AlphaHistoryAgent:
+    """Minimal agent shape accepted by ``Session.save_history``."""
+
+    def __init__(self, message_history: list[PromptMessageExtended]) -> None:
+        self.name = "alpha"
+        self.instruction = "Alpha agent."
+        self.config = AgentConfig("alpha", instruction=self.instruction, model="passthrough")
+        self.llm = None
+        self.usage_accumulator = None
+        self.message_history = message_history
+
+
+@pytest.mark.integration
+async def test_acp_prompt_saves_session_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    cmd = _serve_cmd(name="fast-agent-acp-session-test")
+
+    async with _connected_agent(cmd) as (connection, client):
         session_response = await connection.new_session(mcp_servers=[], cwd=str(tmp_path))
         prompt_text = "session history integration test"
         await connection.prompt(
@@ -144,29 +224,9 @@ async def test_acp_prompt_saves_session_history_in_workspace_store_for_session_c
     server_cwd.mkdir()
     session_cwd.mkdir()
 
-    config_path = TEST_DIR / "fastagent.config.yaml"
-    cmd = [
-        sys.executable,
-        "-m",
-        "fast_agent.cli",
-        "serve",
-        "--config-path",
-        str(config_path),
-        "--transport",
-        "acp",
-        "--model",
-        "passthrough",
-        "--name",
-        "fast-agent-acp-session-cwd-test",
-    ]
+    cmd = _serve_cmd(name="fast-agent-acp-session-cwd-test")
 
-    client = TestClient()
-    async with spawn_agent_process(
-        lambda _: client,
-        *cmd,
-        cwd=server_cwd,
-    ) as (connection, _process):
-        await _initialize_connection(connection)
+    async with _connected_agent(cmd, cwd=server_cwd) as (connection, client):
         session_response = await connection.new_session(
             mcp_servers=[],
             cwd=str(session_cwd),
@@ -199,28 +259,9 @@ async def test_acp_prompt_saves_session_history_in_configured_home(
         (TEST_DIR / "fastagent.config.yaml").read_text() + '\nhome: ".custom-fast-agent"\n'
     )
 
-    cmd = [
-        sys.executable,
-        "-m",
-        "fast_agent.cli",
-        "serve",
-        "--config-path",
-        str(config_path),
-        "--transport",
-        "acp",
-        "--model",
-        "passthrough",
-        "--name",
-        "fast-agent-acp-session-custom-env",
-    ]
+    cmd = _serve_cmd(name="fast-agent-acp-session-custom-env", config_path=config_path)
 
-    client = TestClient()
-    async with spawn_agent_process(
-        lambda _: client,
-        *cmd,
-        cwd=server_cwd,
-    ) as (connection, _process):
-        await _initialize_connection(connection)
+    async with _connected_agent(cmd, cwd=server_cwd) as (connection, client):
         session_response = await connection.new_session(
             mcp_servers=[],
             cwd=str(session_cwd),
@@ -246,25 +287,9 @@ async def test_acp_session_title_command_emits_info_update(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    config_path = TEST_DIR / "fastagent.config.yaml"
-    cmd = [
-        sys.executable,
-        "-m",
-        "fast_agent.cli",
-        "serve",
-        "--config-path",
-        str(config_path),
-        "--transport",
-        "acp",
-        "--model",
-        "passthrough",
-        "--name",
-        "fast-agent-acp-session-title",
-    ]
+    cmd = _serve_cmd(name="fast-agent-acp-session-title")
 
-    client = TestClient()
-    async with spawn_agent_process(lambda _: client, *cmd) as (connection, _process):
-        await _initialize_connection(connection)
+    async with _connected_agent(cmd) as (connection, client):
         session_response = await connection.new_session(mcp_servers=[], cwd=str(tmp_path))
         title = "ACP session title"
         await connection.prompt(
@@ -289,25 +314,9 @@ async def test_acp_prompt_emits_session_info_update_when_only_updated_at_changes
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    config_path = TEST_DIR / "fastagent.config.yaml"
-    cmd = [
-        sys.executable,
-        "-m",
-        "fast_agent.cli",
-        "serve",
-        "--config-path",
-        str(config_path),
-        "--transport",
-        "acp",
-        "--model",
-        "passthrough",
-        "--name",
-        "fast-agent-acp-session-updated-at",
-    ]
+    cmd = _serve_cmd(name="fast-agent-acp-session-updated-at")
 
-    client = TestClient()
-    async with spawn_agent_process(lambda _: client, *cmd) as (connection, _process):
-        await _initialize_connection(connection)
+    async with _connected_agent(cmd) as (connection, client):
         session_response = await connection.new_session(mcp_servers=[], cwd=str(tmp_path))
         await connection.prompt(
             session_id=session_response.session_id,
@@ -350,89 +359,27 @@ async def test_acp_prompt_emits_session_info_update_when_only_updated_at_changes
 async def test_acp_session_resume_emits_current_mode_update(
     tmp_path: Path,
 ) -> None:
-    cards_dir = tmp_path / "cards"
-    cards_dir.mkdir()
-    alpha_card = cards_dir / "alpha.md"
-    beta_card = cards_dir / "beta.md"
+    alpha_card = _write_agent_card(tmp_path / "cards", "alpha")
+    beta_card = _write_agent_card(tmp_path / "cards", "beta", default=True)
 
-    alpha_card.write_text(
-        "---\ntype: agent\nname: alpha\nmodel: passthrough\ninstruction: Alpha agent.\n---\n"
-    )
-    beta_card.write_text(
-        "---\n"
-        "type: agent\n"
-        "name: beta\n"
-        "default: true\n"
-        "model: passthrough\n"
-        "instruction: Beta agent.\n"
-        "---\n"
-    )
-
-    original_cwd = Path.cwd()
-    original_home = os.environ.get("FAST_AGENT_HOME")
     home = tmp_path / ".fast-agent"
-    os.environ["FAST_AGENT_HOME"] = str(home)
-    os.chdir(tmp_path)
-    session_manager_module._session_manager = None
-    manager = None
-    try:
-        manager = SessionManager(cwd=tmp_path, home_override=home)
+    with _seeded_session_store(tmp_path, home, export_home=True) as manager:
         session = manager.create_session()
         history_message = PromptMessageExtended(
             role="user",
             content=[TextContent(type="text", text="resume me")],
         )
 
-        class StubAgent:
-            def __init__(self) -> None:
-                self.name = "alpha"
-                self.instruction = "Alpha agent."
-                self.config = AgentConfig(
-                    "alpha", instruction=self.instruction, model="passthrough"
-                )
-                self.llm = None
-                self.usage_accumulator = None
-                self.message_history = [history_message]
-
-        await session.save_history(cast("AgentProtocol", StubAgent()))
-    finally:
-        if manager is not None:
-            manager.close()
-        session_manager_module._session_manager = None
-        os.chdir(original_cwd)
-        if original_home is None:
-            os.environ.pop("FAST_AGENT_HOME", None)
-        else:
-            os.environ["FAST_AGENT_HOME"] = original_home
+        await session.save_history(cast("AgentProtocol", _AlphaHistoryAgent([history_message])))
 
     assert session is not None
 
-    config_path = TEST_DIR / "fastagent.config.yaml"
-    cmd = [
-        sys.executable,
-        "-m",
-        "fast_agent.cli",
-        "serve",
-        "--config-path",
-        str(config_path),
-        "--transport",
-        "acp",
-        "--model",
-        "passthrough",
-        "--agent-cards",
-        str(alpha_card),
-        "--agent-cards",
-        str(beta_card),
-    ]
+    cmd = _serve_cmd(agent_cards=(alpha_card, beta_card))
 
-    client = TestClient()
-    async with spawn_agent_process(
-        lambda _: client,
-        *cmd,
-        cwd=tmp_path,
-        env={"FAST_AGENT_HOME": str(home)},
-    ) as (connection, _process):
-        await _initialize_connection(connection)
+    async with _connected_agent(cmd, cwd=tmp_path, env={"FAST_AGENT_HOME": str(home)}) as (
+        connection,
+        client,
+    ):
         session_response = await connection.new_session(mcp_servers=[], cwd=str(tmp_path))
         await connection.prompt(
             session_id=session_response.session_id,
@@ -452,53 +399,18 @@ async def test_acp_session_resume_emits_current_mode_update(
 async def test_acp_session_list_returns_saved_sessions(
     tmp_path: Path,
 ) -> None:
-    original_cwd = Path.cwd()
-    original_home = os.environ.get("FAST_AGENT_HOME")
     home = tmp_path / ".fast-agent"
-    os.environ["FAST_AGENT_HOME"] = str(home)
-    os.chdir(tmp_path)
-    session_manager_module._session_manager = None
-    session = None
-    manager = None
-    try:
-        manager = SessionManager(cwd=tmp_path, home_override=home)
+    with _seeded_session_store(tmp_path, home, export_home=True) as manager:
         session = manager.create_session(
             metadata={"title": "ACP list test", "cwd": str(tmp_path.resolve())}
         )
-    finally:
-        if manager is not None:
-            manager.close()
-        session_manager_module._session_manager = None
-        os.chdir(original_cwd)
-        if original_home is None:
-            os.environ.pop("FAST_AGENT_HOME", None)
-        else:
-            os.environ["FAST_AGENT_HOME"] = original_home
 
-    config_path = TEST_DIR / "fastagent.config.yaml"
-    cmd = [
-        sys.executable,
-        "-m",
-        "fast_agent.cli",
-        "serve",
-        "--config-path",
-        str(config_path),
-        "--transport",
-        "acp",
-        "--model",
-        "passthrough",
-        "--name",
-        "fast-agent-acp-session-list",
-    ]
+    cmd = _serve_cmd(name="fast-agent-acp-session-list")
 
-    client = TestClient()
-    async with spawn_agent_process(
-        lambda _: client,
-        *cmd,
-        cwd=tmp_path,
-        env={"FAST_AGENT_HOME": str(home)},
-    ) as (connection, _process):
-        await _initialize_connection(connection)
+    async with _connected_agent(cmd, cwd=tmp_path, env={"FAST_AGENT_HOME": str(home)}) as (
+        connection,
+        client,
+    ):
         response = await connection.list_sessions(cwd=str(tmp_path))
 
     assert response.sessions
@@ -518,46 +430,12 @@ async def test_acp_session_list_reads_workspace_scoped_sessions_when_server_runs
     server_cwd.mkdir()
     session_cwd.mkdir()
 
-    original_cwd = Path.cwd()
-    session_manager_module._session_manager = None
-    session = None
-    manager = None
-    try:
-        os.chdir(session_cwd)
-        manager = SessionManager(
-            cwd=session_cwd,
-            home_override=".fast-agent",
-        )
+    with _seeded_session_store(session_cwd, ".fast-agent") as manager:
         session = manager.create_session(metadata={"title": "Workspace scoped list"})
-    finally:
-        if manager is not None:
-            manager.close()
-        session_manager_module._session_manager = None
-        os.chdir(original_cwd)
 
-    config_path = TEST_DIR / "fastagent.config.yaml"
-    cmd = [
-        sys.executable,
-        "-m",
-        "fast_agent.cli",
-        "serve",
-        "--config-path",
-        str(config_path),
-        "--transport",
-        "acp",
-        "--model",
-        "passthrough",
-        "--name",
-        "fast-agent-acp-session-list-workspace-scope",
-    ]
+    cmd = _serve_cmd(name="fast-agent-acp-session-list-workspace-scope")
 
-    client = TestClient()
-    async with spawn_agent_process(
-        lambda _: client,
-        *cmd,
-        cwd=server_cwd,
-    ) as (connection, _process):
-        await _initialize_connection(connection)
+    async with _connected_agent(cmd, cwd=server_cwd) as (connection, client):
         response = await connection.list_sessions(cwd=str(session_cwd))
 
     assert response.sessions
@@ -572,29 +450,10 @@ async def test_acp_session_list_reads_workspace_scoped_sessions_when_server_runs
 async def test_acp_load_session_streams_history(
     tmp_path: Path,
 ) -> None:
-    cards_dir = tmp_path / "cards"
-    cards_dir.mkdir()
-    alpha_card = cards_dir / "alpha.md"
-    alpha_card.write_text(
-        "---\n"
-        "type: agent\n"
-        "name: alpha\n"
-        "default: true\n"
-        "model: passthrough\n"
-        "instruction: Alpha agent.\n"
-        "---\n"
-    )
+    alpha_card = _write_agent_card(tmp_path / "cards", "alpha", default=True)
 
-    original_cwd = Path.cwd()
-    original_home = os.environ.get("FAST_AGENT_HOME")
     home = tmp_path / ".fast-agent"
-    os.environ["FAST_AGENT_HOME"] = str(home)
-    os.chdir(tmp_path)
-    session_manager_module._session_manager = None
-    session = None
-    manager = None
-    try:
-        manager = SessionManager(cwd=tmp_path, home_override=home)
+    with _seeded_session_store(tmp_path, home, export_home=True) as manager:
         session = manager.create_session(metadata={"title": "History load"})
         history_messages = [
             PromptMessageExtended(
@@ -607,52 +466,14 @@ async def test_acp_load_session_streams_history(
             ),
         ]
 
-        class StubAgent:
-            def __init__(self) -> None:
-                self.name = "alpha"
-                self.instruction = "Alpha agent."
-                self.config = AgentConfig(
-                    "alpha", instruction=self.instruction, model="passthrough"
-                )
-                self.llm = None
-                self.usage_accumulator = None
-                self.message_history = history_messages
+        await session.save_history(cast("AgentProtocol", _AlphaHistoryAgent(history_messages)))
 
-        await session.save_history(cast("AgentProtocol", StubAgent()))
-    finally:
-        if manager is not None:
-            manager.close()
-        session_manager_module._session_manager = None
-        os.chdir(original_cwd)
-        if original_home is None:
-            os.environ.pop("FAST_AGENT_HOME", None)
-        else:
-            os.environ["FAST_AGENT_HOME"] = original_home
+    cmd = _serve_cmd(agent_cards=(alpha_card,))
 
-    config_path = TEST_DIR / "fastagent.config.yaml"
-    cmd = [
-        sys.executable,
-        "-m",
-        "fast_agent.cli",
-        "serve",
-        "--config-path",
-        str(config_path),
-        "--transport",
-        "acp",
-        "--model",
-        "passthrough",
-        "--agent-cards",
-        str(alpha_card),
-    ]
-
-    client = TestClient()
-    async with spawn_agent_process(
-        lambda _: client,
-        *cmd,
-        cwd=tmp_path,
-        env={"FAST_AGENT_HOME": str(home)},
-    ) as (connection, _process):
-        await _initialize_connection(connection)
+    async with _connected_agent(cmd, cwd=tmp_path, env={"FAST_AGENT_HOME": str(home)}) as (
+        connection,
+        client,
+    ):
         await connection.load_session(
             session_id=session.info.name,
             cwd=str(tmp_path),
@@ -686,32 +507,11 @@ async def test_acp_load_session_reads_workspace_scoped_session_when_server_runs_
 ) -> None:
     server_cwd = tmp_path / "server"
     session_cwd = tmp_path / "workspace"
-    cards_dir = tmp_path / "cards"
     server_cwd.mkdir()
     session_cwd.mkdir()
-    cards_dir.mkdir()
+    alpha_card = _write_agent_card(tmp_path / "cards", "alpha", default=True)
 
-    alpha_card = cards_dir / "alpha.md"
-    alpha_card.write_text(
-        "---\n"
-        "type: agent\n"
-        "name: alpha\n"
-        "default: true\n"
-        "model: passthrough\n"
-        "instruction: Alpha agent.\n"
-        "---\n"
-    )
-
-    original_cwd = Path.cwd()
-    session_manager_module._session_manager = None
-    session = None
-    manager = None
-    try:
-        os.chdir(session_cwd)
-        manager = SessionManager(
-            cwd=session_cwd,
-            home_override=".fast-agent",
-        )
+    with _seeded_session_store(session_cwd, ".fast-agent") as manager:
         session = manager.create_session(metadata={"title": "Workspace scoped load"})
         history_messages = [
             PromptMessageExtended(
@@ -724,49 +524,11 @@ async def test_acp_load_session_reads_workspace_scoped_session_when_server_runs_
             ),
         ]
 
-        class StubAgent:
-            def __init__(self) -> None:
-                self.name = "alpha"
-                self.instruction = "Alpha agent."
-                self.config = AgentConfig(
-                    "alpha", instruction=self.instruction, model="passthrough"
-                )
-                self.llm = None
-                self.usage_accumulator = None
-                self.message_history = history_messages
+        await session.save_history(cast("AgentProtocol", _AlphaHistoryAgent(history_messages)))
 
-        await session.save_history(cast("AgentProtocol", StubAgent()))
-    finally:
-        if manager is not None:
-            manager.close()
-        session_manager_module._session_manager = None
-        os.chdir(original_cwd)
+    cmd = _serve_cmd(name="fast-agent-acp-session-load-workspace-scope", agent_cards=(alpha_card,))
 
-    config_path = TEST_DIR / "fastagent.config.yaml"
-    cmd = [
-        sys.executable,
-        "-m",
-        "fast_agent.cli",
-        "serve",
-        "--config-path",
-        str(config_path),
-        "--transport",
-        "acp",
-        "--model",
-        "passthrough",
-        "--agent-cards",
-        str(alpha_card),
-        "--name",
-        "fast-agent-acp-session-load-workspace-scope",
-    ]
-
-    client = TestClient()
-    async with spawn_agent_process(
-        lambda _: client,
-        *cmd,
-        cwd=server_cwd,
-    ) as (connection, _process):
-        await _initialize_connection(connection)
+    async with _connected_agent(cmd, cwd=server_cwd) as (connection, client):
         await connection.load_session(
             session_id=session.info.name,
             cwd=str(session_cwd),
@@ -795,32 +557,14 @@ async def test_acp_load_session_reads_workspace_scoped_session_when_server_runs_
 async def test_acp_load_session_missing_returns_resource_not_found(
     tmp_path: Path,
 ) -> None:
-    config_path = TEST_DIR / "fastagent.config.yaml"
-    cmd = [
-        sys.executable,
-        "-m",
-        "fast_agent.cli",
-        "serve",
-        "--config-path",
-        str(config_path),
-        "--transport",
-        "acp",
-        "--model",
-        "passthrough",
-        "--name",
-        "fast-agent-acp-load-missing",
-    ]
+    cmd = _serve_cmd(name="fast-agent-acp-load-missing")
 
-    client = TestClient()
     missing_session_id = "missing-session"
     home = tmp_path / ".fast-agent"
-    async with spawn_agent_process(
-        lambda _: client,
-        *cmd,
-        cwd=tmp_path,
-        env={"FAST_AGENT_HOME": str(home)},
-    ) as (connection, _process):
-        await _initialize_connection(connection)
+    async with _connected_agent(cmd, cwd=tmp_path, env={"FAST_AGENT_HOME": str(home)}) as (
+        connection,
+        client,
+    ):
         with pytest.raises(RequestError) as exc_info:
             await connection.load_session(
                 session_id=missing_session_id,

@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 from typing import TYPE_CHECKING, cast
 
+import pytest
 from acp.schema import (
     AudioContentBlock,
     BlobResourceContents,
@@ -67,78 +68,44 @@ class TestTextContentConversion:
         assert mcp_content.text == "Hello, world!"
         assert mcp_content.annotations is None
 
-    def test_text_with_annotations(self):
-        """Test text content with annotations."""
-        # Note: annotations are optional and may not be present
-        acp_text = TextContentBlock(
-            type="text",
-            text="Important message",
-        )
 
-        mcp_content = convert_acp_content_to_mcp(acp_text)
-
-        assert isinstance(mcp_content, MCPTextContent)
-        assert mcp_content.text == "Important message"
+_MEDIA_DATA = base64.b64encode(b"fake-media-data").decode("utf-8")
 
 
-class TestImageContentConversion:
-    """Test conversion of ImageContentBlock."""
+@pytest.mark.parametrize(
+    ("block", "expected_type", "expected_mime_type"),
+    [
+        (
+            ImageContentBlock(type="image", data=_MEDIA_DATA, mime_type="image/png"),
+            MCPImageContent,
+            "image/png",
+        ),
+        (
+            ImageContentBlock(
+                type="image",
+                data=_MEDIA_DATA,
+                mime_type="image/jpeg",
+                uri="file:///path/to/image.jpg",
+            ),
+            MCPImageContent,
+            "image/jpeg",
+        ),
+        (
+            AudioContentBlock(type="audio", data=_MEDIA_DATA, mime_type="audio/wav"),
+            MCPAudioContent,
+            "audio/wav",
+        ),
+    ],
+    ids=["image", "image_with_uri", "audio"],
+)
+def test_media_content_conversion(block, expected_type, expected_mime_type):
+    """Image and audio blocks convert to their MCP equivalents, preserving data."""
+    mcp_content = convert_acp_content_to_mcp(block)
 
-    def test_basic_image_conversion(self):
-        """Test basic image content conversion."""
-        # Create a simple base64 encoded image data
-        image_data = base64.b64encode(b"fake-image-data").decode("utf-8")
-
-        acp_image = ImageContentBlock(
-            type="image",
-            data=image_data,
-            mime_type="image/png",
-        )
-
-        mcp_content = convert_acp_content_to_mcp(acp_image)
-
-        assert isinstance(mcp_content, MCPImageContent)
-        assert mcp_content.type == "image"
-        assert mcp_content.data == image_data
-        assert mcp_content.mime_type == "image/png"
-
-    def test_image_with_uri(self):
-        """Test image content with URI (should be preserved)."""
-        image_data = base64.b64encode(b"fake-image-data").decode("utf-8")
-
-        acp_image = ImageContentBlock(
-            type="image",
-            data=image_data,
-            mime_type="image/jpeg",
-            uri="file:///path/to/image.jpg",
-        )
-
-        mcp_content = convert_acp_content_to_mcp(acp_image)
-
-        assert isinstance(mcp_content, MCPImageContent)
-        assert mcp_content.data == image_data
-        assert mcp_content.mime_type == "image/jpeg"
-
-
-class TestAudioContentConversion:
-    """Test conversion of AudioContentBlock."""
-
-    def test_basic_audio_conversion(self):
-        """Test basic audio content conversion."""
-        audio_data = base64.b64encode(b"fake-audio-data").decode("utf-8")
-
-        acp_audio = AudioContentBlock(
-            type="audio",
-            data=audio_data,
-            mime_type="audio/wav",
-        )
-
-        mcp_content = convert_acp_content_to_mcp(acp_audio)
-
-        assert isinstance(mcp_content, MCPAudioContent)
-        assert mcp_content.type == "audio"
-        assert mcp_content.data == audio_data
-        assert mcp_content.mime_type == "audio/wav"
+    assert isinstance(mcp_content, expected_type)
+    assert mcp_content.type == block.type
+    assert mcp_content.data == _MEDIA_DATA
+    assert mcp_content.mime_type == expected_mime_type
 
 
 class TestResourceLinkConversion:
@@ -356,441 +323,171 @@ class TestUnsupportedContent:
         assert mcp_blocks[1].text == "World"
 
 
-class TestInlineResourcesForSlashCommand:
-    """Test inlining of resource paths into slash command text."""
+def _text_resource(uri: str) -> EmbeddedResourceContentBlock:
+    return EmbeddedResourceContentBlock(
+        type="resource",
+        resource=TextResourceContents(uri=uri, text="content"),
+    )
 
-    def test_inline_single_resource_windows(self):
-        """Windows file:// URI is converted to local path."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="/card load "),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///X:/temp/foo.txt",
-                    text="",
-                ),
-            ),
-        )
 
-        result = inline_resources_for_slash_command(acp_prompt)
+def _blob_resource(uri: str) -> EmbeddedResourceContentBlock:
+    return EmbeddedResourceContentBlock(
+        type="resource",
+        resource=BlobResourceContents(
+            uri=uri,
+            mime_type="application/pdf",
+            blob="ZmFrZS1wZGYtZGF0YQ==",
+        ),
+    )
 
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/card load X:/temp/foo.txt"
 
-    def test_inline_single_resource_unix_path(self):
-        """Unix file:// URIs are converted to local paths."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="/card load "),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///home/user/foo.txt",
-                    text="",
-                ),
-            ),
-        )
+@pytest.mark.parametrize(
+    ("text", "resources", "expected"),
+    [
+        ("/card load ", [_text_resource("file:///X:/temp/foo.txt")], "/card load X:/temp/foo.txt"),
+        (
+            "/card load ",
+            [_text_resource("file:///home/user/foo.txt")],
+            "/card load /home/user/foo.txt",
+        ),
+        (
+            "/hash ",
+            [_text_resource("file:///a.txt"), _text_resource("file:///b.txt")],
+            "/hash /a.txt /b.txt",
+        ),
+        (
+            "/card load ",
+            [_text_resource("file:///home/user/My%20Folder/foo.txt")],
+            "/card load '/home/user/My Folder/foo.txt'",
+        ),
+        ("/card load ", [_text_resource("file:///foo.txt")], "/card load /foo.txt"),
+        ("  /card load ", [_text_resource("file:///foo.txt")], "  /card load /foo.txt"),
+        ("/hash ", [_blob_resource("file:///document.pdf")], "/hash /document.pdf"),
+        (
+            "/card load @tortie.md",
+            [_text_resource("file:///home/shaun/source/toad/tortie.md")],
+            "/card load /home/shaun/source/toad/tortie.md",
+        ),
+        (
+            "/card load @foo.txt",
+            [_text_resource("file:///home/user/My%20Folder/foo.txt")],
+            "/card load '/home/user/My Folder/foo.txt'",
+        ),
+        (
+            '/card load @"My Agent.md" --as-tool',
+            [_text_resource("file:///home/user/My%20Agent.md")],
+            "/card load '/home/user/My Agent.md' --as-tool",
+        ),
+        (
+            r"/card load @My\ Agent.md",
+            [_text_resource("file:///home/user/My%20Agent.md")],
+            "/card load '/home/user/My Agent.md'",
+        ),
+        (
+            "/card load @myagent.md --as-tool",
+            [_text_resource("file:///path/to/myagent.md")],
+            "/card load /path/to/myagent.md --as-tool",
+        ),
+        (
+            "/hash @a.txt @b.txt",
+            [_text_resource("file:///path/a.txt"), _text_resource("file:///other/b.txt")],
+            "/hash /path/a.txt /other/b.txt",
+        ),
+        (
+            "/card load @nonexistent.md",
+            [_text_resource("file:///path/to/different.md")],
+            "/card load @nonexistent.md /path/to/different.md",
+        ),
+        ("/card load ", [_text_resource("file:///tmp/foo.md")], "/card load /tmp/foo.md"),
+        (
+            "/hash @a.txt @a.txt.bak",
+            [_text_resource("file:///tmp/a.txt")],
+            "/hash /tmp/a.txt @a.txt.bak",
+        ),
+        (
+            "/card load @config.yaml",
+            [_text_resource("file:///C:/Users/test/config.yaml")],
+            "/card load C:/Users/test/config.yaml",
+        ),
+    ],
+    ids=[
+        "single_resource_windows",
+        "single_resource_unix_path",
+        "multiple_resources",
+        "path_with_spaces_is_quoted",
+        "preserves_existing_arguments",
+        "slash_with_leading_whitespace",
+        "blob_resource_inlined",
+        "at_reference_replaced_with_path",
+        "at_reference_replaced_with_quoted_path",
+        "quoted_at_reference_with_spaces_replaced",
+        "escaped_space_at_reference_replaced",
+        "at_reference_with_flags",
+        "multiple_at_references_replaced",
+        "at_reference_no_matching_resource_appends_attached_path",
+        "at_reference_no_matching_handle_appends_attached_path",
+        "at_reference_does_not_rewrite_longer_token_prefix",
+        "at_reference_windows_path",
+    ],
+)
+def test_inline_resources_for_slash_command(text, resources, expected):
+    """Slash commands get attached resource paths inlined into a single text block."""
+    result = inline_resources_for_slash_command(
+        _acp_prompt(TextContentBlock(type="text", text=text), *resources)
+    )
 
-        result = inline_resources_for_slash_command(acp_prompt)
+    assert len(result) == 1
+    assert isinstance(result[0], TextContentBlock)
+    assert result[0].text == expected
 
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/card load /home/user/foo.txt"
 
-    def test_inline_multiple_resources(self):
-        """Multiple resources become space-separated paths."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="/hash "),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///a.txt",
-                    text="",
-                ),
-            ),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///b.txt",
-                    text="",
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/hash /a.txt /b.txt"
-
-    def test_inline_resource_path_with_spaces_is_quoted(self):
-        """Paths with spaces are quoted before being appended to command text."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="/card load "),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///home/user/My%20Folder/foo.txt",
-                    text="",
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/card load '/home/user/My Folder/foo.txt'"
-
-    def test_no_inline_without_slash(self):
-        """Regular prompts with resources remain unchanged."""
-        acp_prompt = _acp_prompt(
+@pytest.mark.parametrize(
+    "acp_prompt",
+    [
+        _acp_prompt(
             TextContentBlock(type="text", text="Please analyze this file"),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///foo.txt",
-                    text="file contents",
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        # Should return original prompt unchanged
-        assert len(result) == 2
-        assert result is acp_prompt
-
-    def test_no_inline_text_only(self):
-        """Pure text slash commands remain unchanged."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="/card load foo.txt"),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        # Should return original prompt unchanged (no resources to inline)
-        assert len(result) == 1
-        assert result is acp_prompt
-
-    def test_preserves_existing_arguments(self):
-        """/card load @file.txt --as-tool preserves all text."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="/card load "),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///foo.txt",
-                    text="",
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/card load /foo.txt"
-
-    def test_empty_prompt_unchanged(self):
-        """Empty prompt list returns unchanged."""
-        acp_prompt: list[ACPContentBlock] = []
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert result == []
-
-    def test_first_block_not_text_unchanged(self):
-        """Prompt starting with non-text block remains unchanged."""
-        acp_prompt = _acp_prompt(
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///foo.txt",
-                    text="file contents",
-                ),
-            ),
+            _text_resource("file:///foo.txt"),
+        ),
+        _acp_prompt(TextContentBlock(type="text", text="/card load foo.txt")),
+        _acp_prompt(),
+        _acp_prompt(
+            _text_resource("file:///foo.txt"),
             TextContentBlock(type="text", text="/card load"),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        # Should return original prompt unchanged
-        assert result is acp_prompt
-
-    def test_slash_with_leading_whitespace(self):
-        """Slash commands with leading whitespace are still detected."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="  /card load "),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///foo.txt",
-                    text="",
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "  /card load /foo.txt"
-
-    def test_blob_resource_inlined(self):
-        """Blob resources (PDFs, etc.) also have their paths inlined."""
-        blob_data = "ZmFrZS1wZGYtZGF0YQ=="  # base64 encoded "fake-pdf-data"
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="/hash "),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=BlobResourceContents(
-                    uri="file:///document.pdf",
-                    mime_type="application/pdf",
-                    blob=blob_data,
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/hash /document.pdf"
-
-    def test_at_reference_replaced_with_path(self):
-        """@filename in text is replaced with local path from matching resource."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="/card load @tortie.md"),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///home/shaun/source/toad/tortie.md",
-                    text="---\nname: tortie\n...",
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/card load /home/shaun/source/toad/tortie.md"
-
-    def test_at_reference_replaced_with_quoted_path(self):
-        """@filename replacements quote matching paths when needed."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="/card load @foo.txt"),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///home/user/My%20Folder/foo.txt",
-                    text="content",
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/card load '/home/user/My Folder/foo.txt'"
-
-    def test_quoted_at_reference_with_spaces_replaced(self):
-        """Quoted @filename references can match attached filenames with spaces."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text='/card load @"My Agent.md" --as-tool'),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///home/user/My%20Agent.md",
-                    text="content",
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/card load '/home/user/My Agent.md' --as-tool"
-
-    def test_escaped_space_at_reference_replaced(self):
-        """Escaped spaces in @filename references match attached resources."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text=r"/card load @My\ Agent.md"),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///home/user/My%20Agent.md",
-                    text="content",
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/card load '/home/user/My Agent.md'"
-
-    def test_at_reference_with_flags(self):
-        """@filename with other flags is handled correctly."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="/card load @myagent.md --as-tool"),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///path/to/myagent.md",
-                    text="agent content",
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/card load /path/to/myagent.md --as-tool"
-
-    def test_multiple_at_references_replaced(self):
-        """Multiple @filename references are all replaced."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="/hash @a.txt @b.txt"),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///path/a.txt",
-                    text="content a",
-                ),
-            ),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///other/b.txt",
-                    text="content b",
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/hash /path/a.txt /other/b.txt"
-
-    def test_at_reference_no_matching_resource_appends_attached_path(self):
-        """Unmatched @text does not cause attached resources to be dropped."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="/card load @nonexistent.md"),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///path/to/different.md",
-                    text="different content",
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/card load @nonexistent.md /path/to/different.md"
-
-    def test_at_reference_no_matching_handle_appends_attached_path(self):
-        """Ordinary @handles do not cause attached resources to be dropped."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="/card load "),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///tmp/foo.md",
-                    text="card content",
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/card load /tmp/foo.md"
-
-    def test_at_reference_replacement_does_not_rewrite_longer_token_prefix(self):
-        """Replacing @a.txt leaves @a.txt.bak untouched."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="/hash @a.txt @a.txt.bak"),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///tmp/a.txt",
-                    text="content",
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/hash /tmp/a.txt @a.txt.bak"
-
-    def test_at_reference_windows_path(self):
-        """@filename works with Windows-style file URIs."""
-        acp_prompt = _acp_prompt(
-            TextContentBlock(type="text", text="/card load @config.yaml"),
-            EmbeddedResourceContentBlock(
-                type="resource",
-                resource=TextResourceContents(
-                    uri="file:///C:/Users/test/config.yaml",
-                    text="config: value",
-                ),
-            ),
-        )
-
-        result = inline_resources_for_slash_command(acp_prompt)
-
-        assert len(result) == 1
-        assert isinstance(result[0], TextContentBlock)
-        assert result[0].text == "/card load C:/Users/test/config.yaml"
+        ),
+    ],
+    ids=["without_slash", "text_only", "empty_prompt", "first_block_not_text"],
+)
+def test_inline_resources_leaves_prompt_unchanged(acp_prompt):
+    """Prompts that are not slash commands with resources are returned as-is."""
+    assert inline_resources_for_slash_command(acp_prompt) is acp_prompt
 
 
-class TestFileUriToPath:
-    """Test conversion of file:// URIs to local paths."""
-
-    def test_unix_path(self):
-        """Unix file:// URI converts to Unix path."""
-        assert _file_uri_to_path("file:///home/user/foo.txt") == "/home/user/foo.txt"
-
-    def test_unix_root_path(self):
-        """Unix file:// URI at root level."""
-        assert _file_uri_to_path("file:///foo.txt") == "/foo.txt"
-
-    def test_windows_path(self):
-        """Windows file:// URI converts to Windows path."""
-        assert _file_uri_to_path("file:///C:/Users/test/foo.txt") == "C:/Users/test/foo.txt"
-
-    def test_windows_path_lowercase_drive(self):
-        """Windows file:// URI with lowercase drive letter."""
-        assert _file_uri_to_path("file:///c:/temp/foo.txt") == "c:/temp/foo.txt"
-
-    def test_localhost_windows_path(self):
-        """localhost file:// URI with Windows drive is treated as a local path."""
-        assert _file_uri_to_path("file://localhost/C:/Users/test/foo.txt") == (
-            "C:/Users/test/foo.txt"
-        )
-
-    def test_already_a_path_unchanged(self):
-        """Regular paths pass through unchanged."""
-        assert _file_uri_to_path("/home/user/foo.txt") == "/home/user/foo.txt"
-        assert _file_uri_to_path("C:/Users/test/foo.txt") == "C:/Users/test/foo.txt"
-
-    def test_file_with_two_slashes(self):
-        """file:// with two slashes (malformed but handled)."""
-        assert _file_uri_to_path("file://foo.txt") == "foo.txt"
-
-    def test_http_url_unchanged(self):
-        """HTTP URLs pass through unchanged."""
-        assert _file_uri_to_path("http://example.com/foo.txt") == "http://example.com/foo.txt"
-        assert _file_uri_to_path("https://example.com/foo.txt") == "https://example.com/foo.txt"
+@pytest.mark.parametrize(
+    ("uri", "expected"),
+    [
+        ("file:///home/user/foo.txt", "/home/user/foo.txt"),
+        ("file:///foo.txt", "/foo.txt"),
+        ("file:///C:/Users/test/foo.txt", "C:/Users/test/foo.txt"),
+        ("file:///c:/temp/foo.txt", "c:/temp/foo.txt"),
+        ("file://localhost/C:/Users/test/foo.txt", "C:/Users/test/foo.txt"),
+        ("/home/user/foo.txt", "/home/user/foo.txt"),
+        ("C:/Users/test/foo.txt", "C:/Users/test/foo.txt"),
+        ("file://foo.txt", "foo.txt"),
+        ("http://example.com/foo.txt", "http://example.com/foo.txt"),
+        ("https://example.com/foo.txt", "https://example.com/foo.txt"),
+    ],
+    ids=[
+        "unix_path",
+        "unix_root_path",
+        "windows_path",
+        "windows_path_lowercase_drive",
+        "localhost_windows_path",
+        "unix_path_unchanged",
+        "windows_path_unchanged",
+        "file_with_two_slashes",
+        "http_url_unchanged",
+        "https_url_unchanged",
+    ],
+)
+def test_file_uri_to_path(uri, expected):
+    assert _file_uri_to_path(uri) == expected
