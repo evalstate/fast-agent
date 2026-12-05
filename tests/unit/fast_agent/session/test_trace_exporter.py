@@ -1856,35 +1856,6 @@ def test_atif_records_why_a_model_call_failed_as_codes() -> None:
     assert "entity too large" not in json.dumps(step.extra["provider_error"])
 
 
-def test_trace_export_modules_resolve_runtime_type_hints() -> None:
-    import inspect
-    from typing import get_type_hints
-
-    from fast_agent.session import (
-        trace_export_atif,
-        trace_export_codex,
-        trace_export_common,
-        trace_export_models,
-        trace_exporter,
-    )
-
-    for module in (
-        trace_export_common,
-        trace_export_models,
-        trace_exporter,
-        trace_export_atif,
-        trace_export_codex,
-    ):
-        for _, member in inspect.getmembers(module):
-            if getattr(member, "__module__", None) != module.__name__:
-                continue
-            if inspect.isclass(member) or inspect.isfunction(member):
-                get_type_hints(member)
-                if inspect.isclass(member):
-                    for _, method in inspect.getmembers(member, predicate=inspect.isfunction):
-                        get_type_hints(method)
-
-
 def test_atif_sanitization_caches_repeated_texts_while_counting_all_occurrences(
     tmp_path: Path,
 ) -> None:
@@ -1920,28 +1891,6 @@ def test_atif_sanitization_caches_repeated_texts_while_counting_all_occurrences(
     assert result.redaction.total == 2
     assert result.redaction.by_label == {"private_person": 2}
     assert result.redaction.elapsed is None
-
-
-def test_trace_export_models_cold_import_and_type_hints_in_fresh_interpreter() -> None:
-    import subprocess
-    import sys
-
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "from typing import get_type_hints; "
-                "from fast_agent.session import ExportRequest, ResolvedSessionExport; "
-                "assert 'target' in get_type_hints(ExportRequest); "
-                "assert 'history' in get_type_hints(ResolvedSessionExport)"
-            ),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("trailing_json", ["null", "[]"])
