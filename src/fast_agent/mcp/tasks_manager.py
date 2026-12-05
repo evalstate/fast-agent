@@ -7,7 +7,7 @@ import json
 import math
 import random
 import time
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -20,6 +20,7 @@ from mcp.shared.exceptions import MCPError
 from mcp_types import (
     INVALID_PARAMS,
     CallToolResult,
+    ElicitRequestURLParams,
     ErrorData,
     InputRequest,
     InputRequests,
@@ -30,6 +31,7 @@ from pydantic import ValidationError
 
 from fast_agent.constants import MCP_TASKS_BLOCK_META
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.integrations.herdr_lifecycle import herdr_blocked
 from fast_agent.mcp.background_wake import (
     TASK_MESSAGE_PREAMBLE,
     BackgroundWaitItem,
@@ -1293,50 +1295,64 @@ class McpTaskManager(WakeSource):
             return interrupt is not None and interrupt.is_set() and entry.status == "working"
 
         await emit_progress()
+        url_elicitation_blocked = False
 
-        while True:
-            if entry.pending_push_state is not None:
-                await self._drain_pending_push(entry, interactive=True, requests=requests)
-                await emit_progress()
-            if entry.is_terminal:
-                return True
+        with ExitStack() as blocked_stack:
+            while True:
+                if entry.pending_push_state is not None:
+                    await self._drain_pending_push(entry, interactive=True, requests=requests)
+                    await emit_progress()
+                if entry.is_terminal:
+                    return True
 
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                return False
-            finished, _ = await _await_with_detach_budget(
-                self._poll_once(entry, interactive=True, requests=requests),
-                remaining,
-            )
-            if not finished:
-                return False
-            await emit_progress()
-            if entry.is_terminal or self._expire_if_ttl_elapsed(entry):
-                return True
-
-            if entry.status == "input_required" and entry.unanswered_input_requests():
-                # Pause the deadline ONLY while fulfilling foreground input!
-                input_started = time.monotonic()
-                try:
-                    await self._fulfill_entry_input_locked(entry, requests)
-                finally:
-                    deadline += time.monotonic() - input_started
-                await emit_progress()
-                continue
-
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0 or interrupted():
-                return False
-            entry.status_event.clear()
-            try:
-                await asyncio.wait_for(
-                    entry.status_event.wait(),
-                    timeout=min(remaining, _clamp_poll_interval_seconds(entry.poll_interval_ms)),
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                finished, _ = await _await_with_detach_budget(
+                    self._poll_once(entry, interactive=True, requests=requests),
+                    remaining,
                 )
-            except TimeoutError:
-                pass
-            if interrupted():
-                return False
+                if not finished:
+                    return False
+                await emit_progress()
+                if entry.is_terminal or self._expire_if_ttl_elapsed(entry):
+                    return True
+
+                unanswered = (
+                    entry.unanswered_input_requests() if entry.status == "input_required" else {}
+                )
+                if unanswered:
+                    has_url = any(
+                        isinstance(req.params, ElicitRequestURLParams)
+                        for req in unanswered.values()
+                    )
+                    # Pause the deadline ONLY while fulfilling foreground input!
+                    input_started = time.monotonic()
+                    try:
+                        await self._fulfill_entry_input_locked(entry, requests)
+                    finally:
+                        deadline += time.monotonic() - input_started
+                    if has_url and not entry.is_terminal and not url_elicitation_blocked:
+                        blocked_stack.enter_context(herdr_blocked(kind="auth"))
+                        url_elicitation_blocked = True
+                    await emit_progress()
+                    continue
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0 or interrupted():
+                    return False
+                entry.status_event.clear()
+                try:
+                    await asyncio.wait_for(
+                        entry.status_event.wait(),
+                        timeout=min(
+                            remaining, _clamp_poll_interval_seconds(entry.poll_interval_ms)
+                        ),
+                    )
+                except TimeoutError:
+                    pass
+                if interrupted():
+                    return False
 
     def _settle_terminal(self, entry: TaskEntry, *, consume: bool) -> None:
         """Consume a terminal result for the caller, or keep it queued for the model's wake."""

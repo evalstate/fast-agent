@@ -2172,3 +2172,64 @@ async def test_drive_foreground_emits_deduplicated_redacted_progress() -> None:
         assert all(remote_id not in (msg or "") for _, msg in reported)
     finally:
         await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_drive_foreground_emits_herdr_blocked_during_url_elicitation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    from mcp_types import ElicitRequest, ElicitRequestURLParams
+
+    from fast_agent.mcp import tasks_manager as tm_mod
+
+    events: list[str] = []
+
+    @contextmanager
+    def _fake_herdr_blocked(*, kind: str | None = None, activate: bool = False):
+        del activate
+        events.append(f"enter:{kind}")
+        try:
+            yield
+        finally:
+            events.append(f"exit:{kind}")
+
+    monkeypatch.setattr(tm_mod, "herdr_blocked", _fake_herdr_blocked)
+
+    remote_id = "tsk_url_herdr"
+    req = _FakeTaskRequests()
+    req.responses.extend(
+        [
+            InputRequiredTaskResult(
+                taskId=remote_id,
+                status="input_required",
+                statusMessage="Waiting for browser approval",
+                createdAt=_now(),
+                lastUpdatedAt=_now(),
+                ttlMs=600_000,
+                pollIntervalMs=10,
+                inputRequests={
+                    "approval": ElicitRequest(
+                        params=ElicitRequestURLParams(
+                            mode="url",
+                            message="Approve in browser",
+                            url="https://mcp-tasks.fast-agent.ai/r/public/approve/1",
+                            elicitation_id="elicit-1",
+                        )
+                    )
+                },
+            ),
+            _completed(remote_id, "approved"),
+        ]
+    )
+    manager = McpTaskManager(req, jitter=lambda: 0.0)
+    try:
+        entry = manager.register_created(
+            server_name="srv", tool_name="deploy_release", created=_created(remote_id)
+        )
+        finished = await manager._drive_foreground(entry, budget=5.0)
+        assert finished is True
+        assert events == ["enter:auth", "exit:auth"]
+    finally:
+        await manager.aclose()
