@@ -4,7 +4,7 @@ import asyncio
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, AsyncIterator
+from typing import TYPE_CHECKING
 
 import pytest_asyncio
 from acp.schema import (
@@ -22,7 +22,7 @@ if str(TEST_DIR) not in sys.path:
 from test_client import TestClient  # noqa: E402
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, AsyncIterator
 
     from acp.client.connection import ClientSideConnection
 

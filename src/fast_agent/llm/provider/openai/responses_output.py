@@ -22,7 +22,10 @@ from fast_agent.llm.provider.openai.web_tools import (
     normalize_web_search_call_payload,
 )
 from fast_agent.llm.provider_types import Provider
-from fast_agent.llm.usage_tracking import usage_from_openai_responses
+from fast_agent.llm.usage_tracking import (
+    usage_from_openai_responses,
+    usage_from_responses_compatible,
+)
 from fast_agent.mcp.helpers.content_helpers import text_content
 from fast_agent.tools.apply_patch_tool import APPLY_PATCH_INPUT_FIELD
 from fast_agent.types.assistant_message_phase import (
@@ -272,6 +275,8 @@ class ResponsesOutputMixin:
         except Exception as e:
             self.logger.warning(f"Failed to track Responses usage: {e}")
 
+    _compatible_usage_payload = False
+
     def _translate_responses_usage(
         self,
         usage: ResponseUsage,
@@ -279,6 +284,10 @@ class ResponsesOutputMixin:
         provider: Provider,
         model: str,
     ) -> TurnUsage:
+        if self._compatible_usage_payload:
+            return usage_from_responses_compatible(
+                usage.model_dump(mode="json"), provider=provider, model=model
+            )
         return usage_from_openai_responses(usage, provider=provider, model=model)
 
     def _extract_tool_calls(

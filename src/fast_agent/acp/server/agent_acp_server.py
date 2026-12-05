@@ -33,6 +33,8 @@ from acp.schema import (
     AvailableCommandsUpdate,
     HttpMcpServer,
     Implementation,
+    InitialSessionConfigOption1,
+    InitialSessionConfigOption2,
     ListSessionsResponse,
     LoadSessionResponse,
     McpCapabilities,
@@ -43,6 +45,7 @@ from acp.schema import (
     SessionListCapabilities,
     SessionResumeCapabilities,
     SseMcpServer,
+    SystemPrompt,
     TerminalAuthMethod,
 )
 from acp.schema import (
@@ -607,11 +610,25 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         self,
         session_id: str,
         cwd: str,
+        cursor_id: str | None = None,
         additional_directories: list[str] | None = None,
         mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio]
         | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[InitialSessionConfigOption1 | InitialSessionConfigOption2]
+        | None = None,
         **kwargs: Any,
     ) -> Never:
+        _ = (
+            session_id,
+            cwd,
+            cursor_id,
+            additional_directories,
+            mcp_servers,
+            system_prompt,
+            config_options,
+            kwargs,
+        )
         raise RequestError.method_not_found("session/fork")
 
     async def close_session(self, session_id: str, **kwargs: Any) -> Never:
@@ -627,10 +644,10 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         self,
         cwd: str | None = None,
         cursor: str | None = None,
-        additional_directories: list[str] | None = None,
+        archived: str | None = None,
         **kwargs: Any,
     ) -> ListSessionsResponse:
-        _ = additional_directories
+        _ = archived
         return await self._session_store.list_sessions(cursor=cursor, cwd=cwd, **kwargs)
 
     async def load_session(
@@ -640,9 +657,12 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio]
         | None = None,
         additional_directories: list[str] | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[InitialSessionConfigOption1 | InitialSessionConfigOption2]
+        | None = None,
         **kwargs: Any,
     ) -> LoadSessionResponse | None:
-        _ = additional_directories
+        _ = (additional_directories, system_prompt, config_options)
         return await self._session_store.load_session(
             cwd=cwd,
             session_id=session_id,
@@ -657,9 +677,12 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         additional_directories: list[str] | None = None,
         mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio]
         | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[InitialSessionConfigOption1 | InitialSessionConfigOption2]
+        | None = None,
         **kwargs: Any,
     ) -> ResumeSessionResponse:
-        _ = additional_directories
+        _ = (additional_directories, system_prompt, config_options)
         return await self._session_store.resume_session(
             cwd=cwd,
             session_id=session_id,
@@ -673,6 +696,9 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         additional_directories: list[str] | None = None,
         mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio]
         | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[InitialSessionConfigOption1 | InitialSessionConfigOption2]
+        | None = None,
         **kwargs: Any,
     ) -> NewSessionResponse:
         """
@@ -680,7 +706,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
 
         Creates a new ACP session with its own dedicated agent instance.
         """
-        _ = additional_directories
+        _ = (additional_directories, system_prompt, config_options)
         request_cwd = cast(
             "str",
             self._resolve_request_cwd(

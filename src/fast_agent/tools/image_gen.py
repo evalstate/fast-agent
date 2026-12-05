@@ -1098,6 +1098,29 @@ class ImageGenRuntime:
             raise ValueError("Image API returned no usable image payloads.")
         return results
 
+    def _openai_options(
+        self, *, aspect_ratio: str, quality: str | None, transparent: bool, output_format: str
+    ) -> dict[str, Any]:
+        options: dict[str, Any] = {
+            "size": OPENAI_ASPECT_RATIO_TO_SIZE[aspect_ratio],
+            "output_format": output_format,
+        }
+        if quality and quality != "auto":
+            options["quality"] = quality
+        if transparent:
+            options["background"] = "transparent"
+        if self._resolved.complexity and self._resolved.supports_complexity:
+            options["complexity"] = self._resolved.complexity
+        return options
+
+    async def _post_for_images(
+        self, client: httpx.AsyncClient, url: str, *, fallback_mime: str, **request: Any
+    ) -> list[_GeneratedImageData]:
+        resp = await client.post(url, **request)
+        if resp.status_code != 200:
+            raise RuntimeError(_extract_error_message(resp))
+        return await self._decode_api_images(client, resp.json(), fallback_mime=fallback_mime)
+
     async def _call_openai_generate(
         self,
         *,
@@ -1113,23 +1136,19 @@ class ImageGenRuntime:
             "model": self._resolved.model,
             "prompt": prompt,
             "n": n,
-            "size": OPENAI_ASPECT_RATIO_TO_SIZE[aspect_ratio],
-            "output_format": output_format,
+            **self._openai_options(
+                aspect_ratio=aspect_ratio,
+                quality=quality,
+                transparent=transparent,
+                output_format=output_format,
+            ),
         }
-        if quality and quality != "auto":
-            body["quality"] = quality
-        if transparent:
-            body["background"] = "transparent"
-        if self._resolved.complexity and self._resolved.supports_complexity:
-            body["complexity"] = self._resolved.complexity
-
         async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
-            resp = await client.post(f"{base_url}/images/generations", headers=headers, json=body)
-            if resp.status_code != 200:
-                raise RuntimeError(_extract_error_message(resp))
-            return await self._decode_api_images(
+            return await self._post_for_images(
                 client,
-                resp.json(),
+                f"{base_url}/images/generations",
+                headers=headers,
+                json=body,
                 fallback_mime=_FORMAT_TO_MIME.get(output_format, "image/png"),
             )
 
@@ -1146,65 +1165,79 @@ class ImageGenRuntime:
         output_format: str,
     ) -> list[_GeneratedImageData]:
         base_url, headers = _resolve_backend_endpoint(self._resolved, self._settings)
-        data_fields: dict[str, str] = {
-            "model": self._resolved.model,
-            "prompt": prompt,
-            "n": str(n),
-            "size": OPENAI_ASPECT_RATIO_TO_SIZE[aspect_ratio],
-            "output_format": output_format,
-        }
-        if quality and quality != "auto":
-            data_fields["quality"] = quality
-        if transparent:
-            data_fields["background"] = "transparent"
-        if self._resolved.complexity and self._resolved.supports_complexity:
-            data_fields["complexity"] = self._resolved.complexity
-
+        options = self._openai_options(
+            aspect_ratio=aspect_ratio,
+            quality=quality,
+            transparent=transparent,
+            output_format=output_format,
+        )
+        request: dict[str, Any] = {"headers": headers}
         async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
             if self._resolved.backend == "codexresponses":
-                body: dict[str, Any] = {
-                    "model": self._resolved.model,
-                    "prompt": prompt,
-                    "n": n,
-                    "size": OPENAI_ASPECT_RATIO_TO_SIZE[aspect_ratio],
-                    "output_format": output_format,
-                    "images": [{"image_url": self._source_to_data_or_url(src)} for src in images],
-                }
-                if quality and quality != "auto":
-                    body["quality"] = quality
-                if transparent:
-                    body["background"] = "transparent"
-                if self._resolved.complexity and self._resolved.supports_complexity:
-                    body["complexity"] = self._resolved.complexity
+                body: dict[str, Any] = {"model": self._resolved.model, "prompt": prompt, "n": n}
+                body["size"] = options.pop("size")
+                body["output_format"] = options.pop("output_format")
+                body["images"] = [{"image_url": self._source_to_data_or_url(src)} for src in images]
+                body.update(options)
                 if mask is not None:
                     body["mask"] = {"image_url": self._source_to_data_or_url(mask)}
-                resp = await client.post(
-                    f"{base_url}/images/edits",
-                    headers=headers,
-                    json=body,
-                )
+                request["json"] = body
             else:
                 files: list[tuple[str, tuple[str, bytes, str]]] = []
                 field_name = "image" if len(images) == 1 else "image[]"
                 for src in images:
-                    fname, raw, mime = await self._load_image_bytes(client, src)
-                    files.append((field_name, (fname, raw, mime)))
+                    files.append((field_name, await self._load_image_bytes(client, src)))
                 if mask is not None:
-                    m_name, m_raw, m_mime = await self._load_image_bytes(client, mask)
-                    files.append(("mask", (m_name, m_raw, m_mime)))
-
-                resp = await client.post(
-                    f"{base_url}/images/edits",
-                    headers=headers,
-                    data=data_fields,
-                    files=files,
-                )
-            if resp.status_code != 200:
-                raise RuntimeError(_extract_error_message(resp))
-            return await self._decode_api_images(
+                    files.append(("mask", await self._load_image_bytes(client, mask)))
+                request["data"] = {
+                    "model": self._resolved.model,
+                    "prompt": prompt,
+                    "n": str(n),
+                    **options,
+                }
+                request["files"] = files
+            return await self._post_for_images(
                 client,
-                resp.json(),
+                f"{base_url}/images/edits",
                 fallback_mime=_FORMAT_TO_MIME.get(output_format, "image/png"),
+                **request,
+            )
+
+    def _xai_body(
+        self,
+        *,
+        prompt: str,
+        aspect_ratio: str,
+        quality: str | None,
+        n: int,
+        images: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": self._resolved.model,
+            "prompt": prompt,
+            "n": n,
+            "response_format": "b64_json",
+            **(images or {}),
+        }
+        if aspect_ratio != "auto":
+            body["aspect_ratio"] = aspect_ratio
+        if quality and quality != "auto" and self._resolved.supports_quality:
+            body["quality"] = quality
+        if self._resolved.resolution:
+            body["resolution"] = self._resolved.resolution
+        return body
+
+    async def _post_xai(
+        self,
+        path: str,
+        body: dict[str, Any],
+        *,
+        endpoint: tuple[str, dict[str, str]] | None = None,
+    ) -> list[_GeneratedImageData]:
+        base_url, headers = endpoint or _resolve_backend_endpoint(self._resolved, self._settings)
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
+            return await self._post_for_images(
+                client, f"{base_url}{path}", headers=headers, json=body, fallback_mime="image/jpeg"
             )
 
     async def _call_xai_generate(
@@ -1215,25 +1248,8 @@ class ImageGenRuntime:
         quality: str | None,
         n: int,
     ) -> list[_GeneratedImageData]:
-        base_url, headers = _resolve_backend_endpoint(self._resolved, self._settings)
-        body: dict[str, Any] = {
-            "model": self._resolved.model,
-            "prompt": prompt,
-            "n": n,
-            "response_format": "b64_json",
-        }
-        if aspect_ratio != "auto":
-            body["aspect_ratio"] = aspect_ratio
-        if quality and quality != "auto" and self._resolved.supports_quality:
-            body["quality"] = quality
-        if self._resolved.resolution:
-            body["resolution"] = self._resolved.resolution
-
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
-            resp = await client.post(f"{base_url}/images/generations", headers=headers, json=body)
-            if resp.status_code != 200:
-                raise RuntimeError(_extract_error_message(resp))
-            return await self._decode_api_images(client, resp.json(), fallback_mime="image/jpeg")
+        body = self._xai_body(prompt=prompt, aspect_ratio=aspect_ratio, quality=quality, n=n)
+        return await self._post_xai("/images/generations", body)
 
     async def _call_xai_edit(
         self,
@@ -1248,32 +1264,18 @@ class ImageGenRuntime:
             raise ValueError(
                 f"xAI image editing supports at most {MAX_XAI_EDIT_IMAGES} source images."
             )
-        base_url, headers = _resolve_backend_endpoint(self._resolved, self._settings)
-        body: dict[str, Any] = {
-            "model": self._resolved.model,
-            "prompt": prompt,
-            "n": n,
-            "response_format": "b64_json",
-        }
+        endpoint = _resolve_backend_endpoint(self._resolved, self._settings)
         image_refs = [
             {"url": self._source_to_data_or_url(src), "type": "image_url"} for src in images
         ]
-        if len(image_refs) == 1:
-            body["image"] = image_refs[0]
-        else:
-            body["images"] = image_refs
-        if aspect_ratio != "auto":
-            body["aspect_ratio"] = aspect_ratio
-        if quality and quality != "auto" and self._resolved.supports_quality:
-            body["quality"] = quality
-        if self._resolved.resolution:
-            body["resolution"] = self._resolved.resolution
-
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
-            resp = await client.post(f"{base_url}/images/edits", headers=headers, json=body)
-            if resp.status_code != 200:
-                raise RuntimeError(_extract_error_message(resp))
-            return await self._decode_api_images(client, resp.json(), fallback_mime="image/jpeg")
+        body = self._xai_body(
+            prompt=prompt,
+            aspect_ratio=aspect_ratio,
+            quality=quality,
+            n=n,
+            images={"image": image_refs[0]} if len(image_refs) == 1 else {"images": image_refs},
+        )
+        return await self._post_xai("/images/edits", body, endpoint=endpoint)
 
     def _decode_google_images(self, payload: dict[str, Any]) -> list[_GeneratedImageData]:
         candidates = payload.get("candidates")
@@ -1564,41 +1566,11 @@ class ImageGenRuntime:
             prompt, aspect_ratio, quality, n, transparent, output_path = self._validate_common_args(
                 args
             )
+            images: list[str] | None = None
+            mask: str | None = None
             if name == GENERATE_IMAGE_TOOL_NAME:
                 count_label = f"{n} images " if n > 1 else ""
                 start_detail = f"Generating {count_label}with {self._resolved.model}..."
-                self._emit_progress(
-                    action=ProgressAction.CALLING_TOOL,
-                    tool_name=name,
-                    tool_use_id=tool_use_id,
-                    tool_event="start",
-                    details=start_detail,
-                )
-                progress_started = True
-                await _notify_handler_progress(0.0, 2.0, start_detail)
-                if self._resolved.is_openai_family:
-                    output_format = self._infer_openai_format(output_path, transparent)
-                    generated = await self._call_openai_generate(
-                        prompt=prompt,
-                        aspect_ratio=aspect_ratio,
-                        quality=quality,
-                        n=n,
-                        transparent=transparent,
-                        output_format=output_format,
-                    )
-                elif self._resolved.backend == "google":
-                    generated = await self._call_google_generate(
-                        prompt=prompt,
-                        aspect_ratio=aspect_ratio,
-                        n=n,
-                    )
-                else:
-                    generated = await self._call_xai_generate(
-                        prompt=prompt,
-                        aspect_ratio=aspect_ratio,
-                        quality=quality,
-                        n=n,
-                    )
             elif name == EDIT_IMAGE_TOOL_NAME:
                 images_raw = args.get("images")
                 if (
@@ -1609,54 +1581,60 @@ class ImageGenRuntime:
                     raise ValueError("'images' must be a non-empty list of image paths or URLs.")
                 images = [x.strip() for x in images_raw]
                 mask_raw = args.get("mask")
-                mask: str | None = None
                 if mask_raw is not None:
                     if not self._resolved.is_openai_family:
                         raise ValueError("'mask' is only supported by OpenAI/Codex image models.")
                     if not isinstance(mask_raw, str) or not mask_raw.strip():
                         raise ValueError("'mask' must be a non-empty file path when provided.")
                     mask = mask_raw.strip()
-
                 input_label = f"{len(images)} images" if len(images) > 1 else "image"
                 start_detail = f"Editing {input_label} with {self._resolved.model}..."
-                self._emit_progress(
-                    action=ProgressAction.CALLING_TOOL,
-                    tool_name=name,
-                    tool_use_id=tool_use_id,
-                    tool_event="start",
-                    details=start_detail,
-                )
-                progress_started = True
-                await _notify_handler_progress(0.0, 2.0, start_detail)
-                if self._resolved.is_openai_family:
-                    output_format = self._infer_openai_format(output_path, transparent)
-                    generated = await self._call_openai_edit(
-                        images=images,
-                        mask=mask,
-                        prompt=prompt,
-                        aspect_ratio=aspect_ratio,
-                        quality=quality,
-                        n=n,
-                        transparent=transparent,
-                        output_format=output_format,
-                    )
-                elif self._resolved.backend == "google":
-                    generated = await self._call_google_edit(
-                        images=images,
-                        prompt=prompt,
-                        aspect_ratio=aspect_ratio,
-                        n=n,
-                    )
-                else:
-                    generated = await self._call_xai_edit(
-                        images=images,
-                        prompt=prompt,
-                        aspect_ratio=aspect_ratio,
-                        quality=quality,
-                        n=n,
-                    )
             else:
                 raise ValueError(f"Unknown image generation tool: {name}")
+
+            self._emit_progress(
+                action=ProgressAction.CALLING_TOOL,
+                tool_name=name,
+                tool_use_id=tool_use_id,
+                tool_event="start",
+                details=start_detail,
+            )
+            progress_started = True
+            await _notify_handler_progress(0.0, 2.0, start_detail)
+            if self._resolved.is_openai_family:
+                openai_args: dict[str, Any] = {
+                    "prompt": prompt,
+                    "aspect_ratio": aspect_ratio,
+                    "quality": quality,
+                    "n": n,
+                    "transparent": transparent,
+                    "output_format": self._infer_openai_format(output_path, transparent),
+                }
+                generated = await (
+                    self._call_openai_generate(**openai_args)
+                    if images is None
+                    else self._call_openai_edit(images=images, mask=mask, **openai_args)
+                )
+            elif self._resolved.backend == "google":
+                generated = await (
+                    self._call_google_generate(prompt=prompt, aspect_ratio=aspect_ratio, n=n)
+                    if images is None
+                    else self._call_google_edit(
+                        images=images, prompt=prompt, aspect_ratio=aspect_ratio, n=n
+                    )
+                )
+            else:
+                xai_args: dict[str, Any] = {
+                    "prompt": prompt,
+                    "aspect_ratio": aspect_ratio,
+                    "quality": quality,
+                    "n": n,
+                }
+                generated = await (
+                    self._call_xai_generate(**xai_args)
+                    if images is None
+                    else self._call_xai_edit(images=images, **xai_args)
+                )
 
             img_noun = "image" if len(generated) == 1 else "images"
             saving_detail = f"Saving {len(generated)} {img_noun}..."

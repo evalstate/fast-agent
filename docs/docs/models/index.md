@@ -326,7 +326,7 @@ that travel with the selection:
 - **wire API** — the request/response schema: Anthropic Messages, OpenAI Chat
   Completions, OpenAI Responses, Gemini, and so on. Today this is implicit in
   the provider prefix for most providers (`openai.` is Chat Completions;
-  `responses.`, `openresponses.`, `codexresponses.` and `googleoai.` are
+  `responses.`, `openresponses.` and `codexresponses.` are
   Responses-style routes) and is only recorded explicitly per model on the
   Copilot route (`wire_api` in its model spec).
 - **transport** — the streaming transport for the LLM connection: `sse`,

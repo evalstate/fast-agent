@@ -28,3 +28,8 @@ def is_markdown_agent_card_path(path: Path) -> bool:
 
 def is_yaml_agent_card_path(path: Path) -> bool:
     return agent_card_suffix(path) in YAML_AGENT_CARD_EXTENSIONS
+
+
+def has_frontmatter_marker(raw_text: str) -> bool:
+    lines = (line.strip() for line in raw_text.lstrip("\ufeff").splitlines())
+    return next((line for line in lines if line), "") in ("---", "+++")

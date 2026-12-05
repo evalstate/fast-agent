@@ -6,7 +6,6 @@ import re
 from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final, cast
-from uuid import uuid4
 
 from mcp_types import TextContent
 
@@ -40,7 +39,6 @@ if TYPE_CHECKING:
         ChatCompletionToolParam,
     )
 
-    from fast_agent.llm.provider.copilot.broker import CopilotEndpoint
     from fast_agent.llm.provider.openai.llm_openai import (
         _OpenAICompletionRequest,
         _OpenAICompletionResponse,
@@ -67,19 +65,14 @@ _COPILOT_GEMINI_TIMEOUT_RECOVERY_NOTE: Final = (
 )
 
 
-class CopilotChatCompletionsLLM(OpenAILLM):
-    config_section = "copilot"
-
+class CopilotChatCompletionsLLM(broker.CopilotProviderMixin, OpenAILLM):
     def __init__(self, **kwargs: Any) -> None:
         reject_overrides(kwargs)
         if kwargs.get("web_search") or kwargs.get("web_fetch"):
             raise ValueError("Copilot Chat Completions provider web tools are not supported.")
         if kwargs.get("transport") not in (None, "sse"):
             raise ValueError("Copilot Chat Completions only supports SSE.")
-        self._copilot_owner_id = uuid4().hex
-        self._copilot_endpoint: ContextVar[CopilotEndpoint] = ContextVar(
-            "copilot_chat_completions_endpoint"
-        )
+        self._init_copilot_endpoint("copilot_chat_completions_endpoint")
         self._copilot_recovery_state: ContextVar[dict[str, str | None] | None] = ContextVar(
             "copilot_chat_recovery_state",
             default=None,
@@ -122,13 +115,6 @@ class CopilotChatCompletionsLLM(OpenAILLM):
             updated.model_fields_set.discard("streaming_timeout")
             return updated
         return resolved
-
-    def _get_provider_config(self) -> None:
-        return None
-
-    def validate_provider_credentials(self) -> None:
-        # Credentials are resolved asynchronously by the endpoint broker.
-        return None
 
     def supports_files_api(self) -> bool:
         return False
@@ -378,9 +364,7 @@ class CopilotChatCompletionsLLM(OpenAILLM):
     ) -> _OpenAICompletionResponse:
         if self.provider_managed_mcp_state.has_servers():
             raise ValueError("Copilot native MCP is not supported.")
-        endpoint = await broker.get_copilot_broker(self.context).resolve(
-            request.model_name, owner_id=self._copilot_owner_id, transport="sse"
-        )
+        endpoint = await self._resolve_copilot_endpoint(self.context, request.model_name, "sse")
         if endpoint.wire_api != "chat_completions":
             raise ValueError("Copilot Chat Completions requires a Chat Completions model.")
         self._copilot_endpoint.set(endpoint)

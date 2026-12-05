@@ -11,7 +11,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from shutil import rmtree
-from typing import BinaryIO, Protocol
+from typing import BinaryIO, Protocol, TypedDict
+
+from fast_agent.tools.execution_environment import ShellOutputActivityCallbacks
 
 _FINAL_DRAIN_PAUSE_SECONDS = 0.05
 _FINAL_DRAIN_GRACE_SECONDS = 0.25
@@ -32,6 +34,26 @@ class SpoolOutputActivityHandler(Protocol):
 
 class SpoolExitCheck(Protocol):
     async def __call__(self) -> bool: ...
+
+
+class OutputActivityHandlers(TypedDict, total=False):
+    on_stdout_activity: SpoolOutputActivityHandler
+    on_stderr_activity: SpoolOutputActivityHandler
+
+
+def output_activity_handlers(callbacks: object) -> OutputActivityHandlers:
+    """Tailer activity kwargs forwarding to ``callbacks`` when it reports output activity."""
+    if not isinstance(callbacks, ShellOutputActivityCallbacks):
+        return {}
+    activity = callbacks
+
+    async def on_stdout_activity(byte_count: int) -> None:
+        await activity.on_output_activity(is_stderr=False, byte_count=byte_count)
+
+    async def on_stderr_activity(byte_count: int) -> None:
+        await activity.on_output_activity(is_stderr=True, byte_count=byte_count)
+
+    return {"on_stdout_activity": on_stdout_activity, "on_stderr_activity": on_stderr_activity}
 
 
 @dataclass(frozen=True, slots=True)

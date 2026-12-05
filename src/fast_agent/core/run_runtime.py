@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from argparse import Namespace
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from typing import TYPE_CHECKING, Any, cast
 
 from fast_agent.core.exceptions import (
@@ -137,6 +137,16 @@ class FastAgentRunMixin:
             raise SystemExit(1)
         return wrapper._agent(agent_name)
 
+    @contextmanager
+    def _one_shot_agent(self, state: ManagedRunState, agent_name: str | None):
+        try:
+            yield self._get_selected_agent(state.wrapper, state.active_agents, agent_name)
+        except Exception as exc:
+            display_agent = agent_name or "<default>"
+            print(f"\n\nError sending message to agent '{display_agent}': {exc!s}")
+            raise SystemExit(1) from exc
+        raise SystemExit(0)
+
     async def _handle_message_mode(
         self,
         state: "ManagedRunState",
@@ -147,18 +157,10 @@ class FastAgentRunMixin:
             return
 
         agent_name = getattr(self.args, "agent", None)
-        try:
-            agent = self._get_selected_agent(state.wrapper, state.active_agents, agent_name)
+        with self._one_shot_agent(state, agent_name) as agent:
             response = await agent.send(message)
             if settings.quiet_mode:
                 print(f"{response}")
-            raise SystemExit(0)
-        except SystemExit:
-            raise
-        except Exception as exc:
-            display_agent = agent_name or "<default>"
-            print(f"\n\nError sending message to agent '{display_agent}': {exc!s}")
-            raise SystemExit(1) from exc
 
     async def _handle_prompt_file_mode(
         self,
@@ -171,18 +173,10 @@ class FastAgentRunMixin:
 
         agent_name = getattr(self.args, "agent", None)
         prompt: list[PromptMessageExtended] = load_prompt(prompt_file)
-        try:
-            agent = self._get_selected_agent(state.wrapper, state.active_agents, agent_name)
+        with self._one_shot_agent(state, agent_name) as agent:
             prompt_result = await agent.generate(prompt)
             if settings.quiet_mode:
                 print(f"{prompt_result.last_text()}")
-            raise SystemExit(0)
-        except SystemExit:
-            raise
-        except Exception as exc:
-            display_agent = agent_name or "<default>"
-            print(f"\n\nError sending message to agent '{display_agent}': {exc!s}")
-            raise SystemExit(1) from exc
 
     async def _stop_watch_task(self) -> None:
         if self._agent_card_watch_task is None:

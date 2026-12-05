@@ -15,12 +15,13 @@ import sys
 import time
 import uuid
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, TypeVar
 
 from filelock import FileLock
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from fast_agent.constants import (
     DEFAULT_DURABLE_PROCESS_OUTPUT_RETENTION_BYTES,
@@ -733,20 +734,7 @@ def _process_is_running(process_id: int | None) -> bool:
 
 def _write_spec(directory: Path, spec: DurableProcessSpec) -> None:
     path = directory / "spec.json"
-    payload = _encode_json(
-        {
-            "version": _VERSION,
-            "process_id": spec.process_id,
-            "command": spec.command,
-            "shell": spec.shell,
-            "cwd": str(spec.cwd),
-            "created_at": spec.created_at,
-            "origin_session_id": spec.origin_session_id,
-            "agent_name": spec.agent_name,
-            "output_byte_limit": spec.output_byte_limit,
-            "output_retention_byte_limit": spec.output_retention_byte_limit,
-        }
-    )
+    payload = _encode_json({"version": _VERSION, **asdict(spec), "cwd": str(spec.cwd)})
     descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o400)
     with os.fdopen(descriptor, "wb") as stream:
         stream.write(payload)
@@ -754,133 +742,98 @@ def _write_spec(directory: Path, spec: DurableProcessSpec) -> None:
         os.fsync(stream.fileno())
 
 
+class _Record(BaseModel):
+    """Strict JSON shape of one versioned on-disk record (exact keys, no coercion)."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+
+    version: int
+
+
+class _SpecRecord(_Record):
+    process_id: str
+    command: str
+    shell: str
+    cwd: str
+    created_at: float
+    origin_session_id: str | None
+    agent_name: str | None
+    output_byte_limit: int
+    # Absent from records written before retention limits were configurable.
+    output_retention_byte_limit: int = DEFAULT_DURABLE_PROCESS_OUTPUT_RETENTION_BYTES
+
+
+class _StatusRecord(_Record):
+    state: DurableProcessState
+    exit_code: int | None
+    updated_at: float
+    heartbeat_at: float | None
+    supervisor_pid: int | None
+    child_pid: int | None
+    started_at: float | None
+
+
+class _CaptureRecord(_Record):
+    stdout_total_bytes: int
+    stderr_total_bytes: int
+    output_total_bytes: int
+    stdout_dropped_bytes: int
+    stderr_dropped_bytes: int
+    output_dropped_bytes: int
+
+
+class _SessionLinkRecord(_Record):
+    session_id: str
+
+
+class _StopRequestRecord(_Record):
+    requested_at: float
+
+
+_RecordT = TypeVar("_RecordT", bound=_Record)
+
+
+def _read_record(path: Path, model: type[_RecordT], name: str) -> _RecordT:
+    try:
+        return model.model_validate(_read_json(path))
+    except ValidationError as exc:
+        raise DurableProcessRecordError(f"Malformed durable process {name}.") from exc
+
+
 def _read_spec(directory: Path) -> DurableProcessSpec:
-    value = _read_json(directory / "spec.json")
-    legacy_keys = {
-        "version",
-        "process_id",
-        "command",
-        "shell",
-        "cwd",
-        "created_at",
-        "origin_session_id",
-        "agent_name",
-        "output_byte_limit",
-    }
-    if frozenset(value) not in {
-        frozenset(legacy_keys),
-        frozenset({*legacy_keys, "output_retention_byte_limit"}),
-    }:
-        raise DurableProcessRecordError("Malformed durable process spec.")
-    version = _required_int(value, "version", "spec")
-    process_id = _required_str(value, "process_id", "spec")
-    command = _required_str(value, "command", "spec")
-    shell = _required_str(value, "shell", "spec")
-    cwd = _required_str(value, "cwd", "spec")
-    created_at = _required_float(value, "created_at", "spec")
-    origin_session_id = _optional_str(value, "origin_session_id", "spec")
-    agent_name = _optional_str(value, "agent_name", "spec")
-    output_byte_limit = _required_int(value, "output_byte_limit", "spec")
-    output_retention_byte_limit = (
-        _required_int(value, "output_retention_byte_limit", "spec")
-        if "output_retention_byte_limit" in value
-        else DEFAULT_DURABLE_PROCESS_OUTPUT_RETENTION_BYTES
-    )
-    if version != _VERSION:
+    record = _read_record(directory / "spec.json", _SpecRecord, "spec")
+    if record.version != _VERSION:
         raise DurableProcessRecordError("Unsupported durable process spec version.")
-    validate_process_id(process_id)
+    validate_process_id(record.process_id)
     if (
-        directory.name != process_id
-        or not command
-        or output_byte_limit <= 0
-        or output_retention_byte_limit <= 0
+        directory.name != record.process_id
+        or not record.command
+        or record.output_byte_limit <= 0
+        or record.output_retention_byte_limit <= 0
     ):
         raise DurableProcessRecordError("Invalid durable process spec.")
-    return DurableProcessSpec(
-        process_id=process_id,
-        command=command,
-        shell=shell,
-        cwd=Path(cwd),
-        created_at=created_at,
-        origin_session_id=origin_session_id,
-        agent_name=agent_name,
-        output_byte_limit=output_byte_limit,
-        output_retention_byte_limit=output_retention_byte_limit,
-    )
+    return DurableProcessSpec(**record.model_dump(exclude={"version", "cwd"}), cwd=Path(record.cwd))
 
 
 def _write_status(directory: Path, status: DurableProcessStatus) -> None:
     _validate_status(status)
     _atomic_replace(
-        directory / "status.json",
-        _encode_json(
-            {
-                "version": _VERSION,
-                "state": status.state,
-                "exit_code": status.exit_code,
-                "updated_at": status.updated_at,
-                "heartbeat_at": status.heartbeat_at,
-                "supervisor_pid": status.supervisor_pid,
-                "child_pid": status.child_pid,
-                "started_at": status.started_at,
-            }
-        ),
+        directory / "status.json", _encode_json({"version": _VERSION, **asdict(status)})
     )
 
 
 def _read_status(directory: Path) -> DurableProcessStatus:
-    value = _read_json(directory / "status.json")
-    _require_keys(
-        value,
-        {
-            "version",
-            "state",
-            "exit_code",
-            "updated_at",
-            "heartbeat_at",
-            "supervisor_pid",
-            "child_pid",
-            "started_at",
-        },
-        "status",
-    )
-    version = _required_int(value, "version", "status")
-    state = _required_state(value, "state", "status")
-    exit_code = _optional_int(value, "exit_code", "status")
-    updated_at = _required_float(value, "updated_at", "status")
-    heartbeat_at = _optional_float(value, "heartbeat_at", "status")
-    supervisor_pid = _optional_int(value, "supervisor_pid", "status")
-    child_pid = _optional_int(value, "child_pid", "status")
-    started_at = _optional_float(value, "started_at", "status")
-    if version != _VERSION:
+    record = _read_record(directory / "status.json", _StatusRecord, "status")
+    if record.version != _VERSION:
         raise DurableProcessRecordError("Invalid durable process status.")
-    status = DurableProcessStatus(
-        state=state,
-        exit_code=exit_code,
-        updated_at=updated_at,
-        heartbeat_at=heartbeat_at,
-        supervisor_pid=supervisor_pid,
-        child_pid=child_pid,
-        started_at=started_at,
-    )
+    status = DurableProcessStatus(**record.model_dump(exclude={"version"}))
     _validate_status(status)
     return status
 
 
 def _write_capture(directory: Path, capture: DurableProcessCapture) -> None:
     _atomic_replace(
-        directory / "capture.json",
-        _encode_json(
-            {
-                "version": _VERSION,
-                "stdout_total_bytes": capture.stdout_total_bytes,
-                "stderr_total_bytes": capture.stderr_total_bytes,
-                "output_total_bytes": capture.output_total_bytes,
-                "stdout_dropped_bytes": capture.stdout_dropped_bytes,
-                "stderr_dropped_bytes": capture.stderr_dropped_bytes,
-                "output_dropped_bytes": capture.output_dropped_bytes,
-            }
-        ),
+        directory / "capture.json", _encode_json({"version": _VERSION, **asdict(capture)})
     )
 
 
@@ -901,47 +854,19 @@ def _read_capture(
             stderr_dropped_bytes=0,
             output_dropped_bytes=0,
         )
-    value = _read_json(path)
-    _require_keys(
-        value,
-        {
-            "version",
-            "stdout_total_bytes",
-            "stderr_total_bytes",
-            "output_total_bytes",
-            "stdout_dropped_bytes",
-            "stderr_dropped_bytes",
-            "output_dropped_bytes",
-        },
-        "capture",
-    )
-    if _required_int(value, "version", "capture") != _VERSION:
+    record = _read_record(path, _CaptureRecord, "capture")
+    if record.version != _VERSION:
         raise DurableProcessRecordError("Unsupported durable process capture version.")
-    stdout_total_bytes = _required_int(value, "stdout_total_bytes", "capture")
-    stderr_total_bytes = _required_int(value, "stderr_total_bytes", "capture")
-    output_total_bytes = _required_int(value, "output_total_bytes", "capture")
-    stdout_dropped_bytes = _required_int(value, "stdout_dropped_bytes", "capture")
-    stderr_dropped_bytes = _required_int(value, "stderr_dropped_bytes", "capture")
-    output_dropped_bytes = _required_int(value, "output_dropped_bytes", "capture")
-    if (
-        min(
-            stdout_total_bytes,
-            stderr_total_bytes,
-            output_total_bytes,
-            stdout_dropped_bytes,
-            stderr_dropped_bytes,
-            output_dropped_bytes,
-        )
-        < 0
-    ):
+    counts = record.model_dump(exclude={"version"})
+    if min(counts.values()) < 0:
         raise DurableProcessRecordError("Invalid durable process capture.")
     return DurableProcessCapture(
-        stdout_total_bytes=max(stdout_total_bytes, stdout_bytes),
-        stderr_total_bytes=max(stderr_total_bytes, stderr_bytes),
-        output_total_bytes=max(output_total_bytes, output_bytes),
-        stdout_dropped_bytes=stdout_dropped_bytes,
-        stderr_dropped_bytes=stderr_dropped_bytes,
-        output_dropped_bytes=output_dropped_bytes,
+        **{
+            **counts,
+            "stdout_total_bytes": max(record.stdout_total_bytes, stdout_bytes),
+            "stderr_total_bytes": max(record.stderr_total_bytes, stderr_bytes),
+            "output_total_bytes": max(record.output_total_bytes, output_bytes),
+        }
     )
 
 
@@ -1095,13 +1020,9 @@ def _read_session_links(directory: Path, *, origin: str | None) -> tuple[str, ..
         return tuple(sorted(session_ids))
     for path in links.glob("*.json"):
         try:
-            value = _read_json(path)
-            _require_keys(value, {"version", "session_id"}, "session link")
-            if _required_int(value, "version", "session link") != _VERSION:
-                continue
-            session_id = _required_str(value, "session_id", "session link")
-            if session_id:
-                session_ids.add(session_id)
+            link = _read_record(path, _SessionLinkRecord, "session link")
+            if link.version == _VERSION and link.session_id:
+                session_ids.add(link.session_id)
         except DurableProcessRecordError:
             continue
     return tuple(sorted(session_ids))
@@ -1148,11 +1069,8 @@ def _stop_requested(directory: Path) -> bool:
     path = directory / "control" / "stop.json"
     if not path.exists():
         return False
-    value = _read_json(path)
-    _require_keys(value, {"version", "requested_at"}, "stop request")
-    if _required_int(value, "version", "stop request") != _VERSION:
+    if _read_record(path, _StopRequestRecord, "stop request").version != _VERSION:
         raise DurableProcessRecordError("Unsupported durable process stop request version.")
-    _required_float(value, "requested_at", "stop request")
     return True
 
 
@@ -1184,84 +1102,6 @@ def _read_json(path: Path) -> dict[str, object]:
     if not isinstance(decoded, dict) or not all(isinstance(key, str) for key in decoded):
         raise DurableProcessRecordError(f"Malformed durable process record: {path.name}.")
     return {key: value for key, value in decoded.items() if isinstance(key, str)}
-
-
-def _require_keys(value: dict[str, object], expected: set[str], name: str) -> None:
-    if set(value) != expected:
-        raise DurableProcessRecordError(f"Malformed durable process {name}.")
-
-
-def _required_str(value: dict[str, object], key: str, name: str) -> str:
-    item = value[key]
-    if not isinstance(item, str):
-        raise DurableProcessRecordError(f"Malformed durable process {name}.")
-    return item
-
-
-def _optional_str(value: dict[str, object], key: str, name: str) -> str | None:
-    item = value[key]
-    if item is None:
-        return None
-    if not isinstance(item, str):
-        raise DurableProcessRecordError(f"Malformed durable process {name}.")
-    return item
-
-
-def _required_state(
-    value: dict[str, object],
-    key: str,
-    name: str,
-) -> DurableProcessState:
-    state = _required_str(value, key, name)
-    match state:
-        case "created":
-            return "created"
-        case "starting":
-            return "starting"
-        case "running":
-            return "running"
-        case "stopping":
-            return "stopping"
-        case "exited":
-            return "exited"
-        case "stopped":
-            return "stopped"
-        case "unavailable":
-            return "unavailable"
-        case _:
-            raise DurableProcessRecordError(f"Malformed durable process {name}.")
-
-
-def _required_int(value: dict[str, object], key: str, name: str) -> int:
-    item = value[key]
-    if not isinstance(item, int) or isinstance(item, bool):
-        raise DurableProcessRecordError(f"Malformed durable process {name}.")
-    return item
-
-
-def _optional_int(value: dict[str, object], key: str, name: str) -> int | None:
-    item = value[key]
-    if item is None:
-        return None
-    if not isinstance(item, int) or isinstance(item, bool):
-        raise DurableProcessRecordError(f"Malformed durable process {name}.")
-    return item
-
-
-def _required_float(value: dict[str, object], key: str, name: str) -> float:
-    item = value[key]
-    if not isinstance(item, (int, float)) or isinstance(item, bool) or not math.isfinite(item):
-        raise DurableProcessRecordError(f"Malformed durable process {name}.")
-    return float(item)
-
-
-def _optional_float(value: dict[str, object], key: str, name: str) -> float | None:
-    item = value[key]
-    if item is None:
-        return None
-    if not isinstance(item, (int, float)) or isinstance(item, bool) or not math.isfinite(item):
-        raise DurableProcessRecordError(f"Malformed durable process {name}.")
-    return float(item)
 
 
 def _encode_json(value: Mapping[str, object]) -> bytes:

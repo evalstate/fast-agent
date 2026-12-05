@@ -1071,6 +1071,16 @@ def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
             "\nHint: `async with` and `asyncio.Semaphore` are not supported in the sandbox; "
             "throttle concurrency by batching calls into chunks with `asyncio.gather(...)`."
         )
+    if "has no attribute 'home'" in detail or "has no member `home`" in detail:
+        return (
+            "\nHint: `Path.home()` is not supported in the sandbox; use "
+            '`pathlib.Path(os.path.expanduser("~"))` instead.'
+        )
+    if "exclusive creation mode is not supported" in detail:
+        return (
+            '\nHint: `open(..., "x")` is not supported in the sandbox; check '
+            '`not os.path.exists(path)` and open with `"w"` instead.'
+        )
     mod_match = _MISSING_MODULE.search(detail)
     if mod_match is not None:
         mod_name = mod_match.group(1).split(".")[0]
@@ -1233,6 +1243,11 @@ def _header(status: str, stats: _ExecutionStats, started: float) -> str:
 
 
 def _syntax_error_result(report: str) -> CallToolResult:
+    if "Source is too deeply nested" in report:
+        report += (
+            "\nHint: Monty's parser rejects very large or deeply nested literals; "
+            "split the content or write it via `write_text_file`."
+        )
     return _error_result("Syntax error; the code was NOT executed.\n" + report)
 
 

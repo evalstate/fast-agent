@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -163,85 +164,132 @@ def _hydration_result(
     )
 
 
+def _persisted(label: str | None = None, **metadata: Any) -> SimpleNamespace:
+    """A persisted session as returned by a session manager lookup."""
+    return SimpleNamespace(label=label, info=SimpleNamespace(metadata=metadata))
+
+
+class _SessionStore:
+    """Fake session manager that serves (at most) one persisted session named ``s-1``."""
+
+    def __init__(
+        self,
+        workspace: Path = Path("/workspace"),
+        *,
+        session: Any = None,
+        sessions: list[SessionInfo] | None = None,
+        base_dir: Path | None = None,
+    ) -> None:
+        self.workspace_dir = workspace
+        self.base_dir = base_dir or workspace / ".fast-agent" / "sessions"
+        self.session = session
+        self.sessions = sessions or []
+
+    def resolve_session_name(self, name: str) -> str:
+        return name
+
+    def get_session(self, name: str) -> Any:
+        assert name == "s-1"
+        return self.session
+
+    def load_session(self, name: str) -> Any:
+        return self.get_session(name)
+
+    def list_sessions(self) -> list[SessionInfo]:
+        return self.sessions
+
+
+@dataclass
+class _LoadHarness:
+    """Patch session-state setup, session-manager lookup, and hydration for load_session."""
+
+    server: AgentACPServer
+    session_state: ACPSessionState
+    request_store: Any
+    app_store: Any = None
+    expected_cwd: str | None = None
+    active_agent: str = "main"
+    hydration: dict[str, Any] = field(default_factory=dict)
+    manager_calls: list[tuple[Any, Any, bool]] = field(default_factory=list)
+    hydrate_calls: list[tuple[Any, str | None]] = field(default_factory=list)
+
+    @property
+    def hydrated_labels(self) -> list[str]:
+        return [session.label for session, _ in self.hydrate_calls]
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> _LoadHarness:
+        harness = self
+
+        async def initialize_session_state(
+            session_id: str, *, cwd: str, mcp_servers: list[Any]
+        ) -> SessionStateInitialization:
+            del session_id, mcp_servers
+            if harness.expected_cwd is not None:
+                assert cwd == harness.expected_cwd
+            return SessionStateInitialization(
+                harness.session_state,
+                SessionModeState(available_modes=[], current_mode_id="main"),
+                False,
+            )
+
+        def get_session_manager(
+            *, cwd: Any = None, home_override: Any = None, respect_env_override: bool = True
+        ) -> Any:
+            harness.manager_calls.append((cwd, home_override, respect_env_override))
+            if cwd is None and harness.app_store is not None:
+                return harness.app_store
+            return harness.request_store
+
+        class _Hydrator:
+            def hydrate_session(
+                self, *, session: Any, agents: Any, fallback_agent_name: str | None
+            ) -> SessionHydrationResult:
+                del agents
+                harness.hydrate_calls.append((session, fallback_agent_name))
+                return _hydration_result(
+                    session=session,
+                    session_id="s-1",
+                    active_agent=harness.active_agent,
+                    **harness.hydration,
+                )
+
+        monkeypatch.setattr(self.server, "_initialize_session_state", initialize_session_state)
+        monkeypatch.setattr(self.server, "_get_session_manager", get_session_manager)
+        monkeypatch.setattr("fast_agent.acp.server.session_store.SessionHydrator", _Hydrator)
+        return self
+
+
+def _load_harness(
+    *,
+    state_agents: list[str] | None = None,
+    state: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> _LoadHarness:
+    primary_instance = _build_instance(["main"])
+    instance = _build_instance(state_agents) if state_agents else primary_instance
+    session_state = ACPSessionState(session_id="s-1", instance=instance, **(state or {}))
+    return _LoadHarness(
+        server=_build_server(primary_instance), session_state=session_state, **kwargs
+    )
+
+
 @pytest.mark.asyncio
 async def test_load_session_falls_back_when_primary_agent_was_removed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    primary_instance = _build_instance(["main"])
-    server = _build_server(primary_instance)
-    refreshed_instance = _build_instance(["renamed"])
-    session_state = ACPSessionState(
-        session_id="s-1",
-        instance=refreshed_instance,
+    harness = _load_harness(
+        state_agents=["renamed"],
+        request_store=_SessionStore(session=_persisted()),
+        active_agent="renamed",
     )
+    harness.install(monkeypatch)
 
-    async def fake_initialize_session_state(
-        session_id: str,
-        *,
-        cwd: str,
-        mcp_servers: list[Any],
-    ) -> SessionStateInitialization:
-        del session_id, cwd, mcp_servers
-        return SessionStateInitialization(
-            session_state, SessionModeState(available_modes=[], current_mode_id="main"), False
-        )
-
-    hydrate_calls: list[str | None] = []
-
-    def fake_get_session_manager(
-        *,
-        cwd: Any = None,
-        home_override: Any = None,
-        respect_env_override: bool = True,
-    ) -> Any:
-        del cwd, home_override, respect_env_override
-
-        class _Manager:
-            workspace_dir = Path("/workspace")
-            base_dir = workspace_dir / ".fast-agent" / "sessions"
-
-            def resolve_session_name(self, name: str) -> str:
-                return name
-
-            def get_session(self, name: str) -> Any:
-                del name
-                return SimpleNamespace(info=SimpleNamespace(metadata={}))
-
-            def load_session(self, name: str) -> Any:
-                return self.get_session(name)
-
-        return _Manager()
-
-    class _Hydrator:
-        def hydrate_session(
-            self,
-            *,
-            session: Any,
-            agents: Any,
-            fallback_agent_name: str | None,
-        ) -> SessionHydrationResult:
-            del agents
-            hydrate_calls.append(fallback_agent_name)
-            return _hydration_result(
-                session=session,
-                session_id="s-1",
-                active_agent="renamed",
-            )
-
-    monkeypatch.setattr(server, "_initialize_session_state", fake_initialize_session_state)
-    monkeypatch.setattr(server, "_get_session_manager", fake_get_session_manager)
-    monkeypatch.setattr("fast_agent.acp.server.session_store.SessionHydrator", _Hydrator)
-
-    response = await server.load_session(
-        cwd="/workspace",
-        session_id="s-1",
-        mcp_servers=[],
-    )
+    response = await harness.server.load_session(cwd="/workspace", session_id="s-1", mcp_servers=[])
 
     assert response is not None
     assert response.modes is not None
-    assert hydrate_calls == ["renamed"]
-    assert session_state.current_agent_name == "renamed"
+    assert [fallback for _, fallback in harness.hydrate_calls] == ["renamed"]
+    assert harness.session_state.current_agent_name == "renamed"
     assert response.modes.current_mode_id == "renamed"
 
 
@@ -361,36 +409,12 @@ async def test_initialize_session_state_serializes_setup_before_reuse(
 async def test_load_session_does_not_rollback_state_reused_by_another_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    instance = _build_instance(["main"])
-    server = _build_server(instance)
-    session_state = ACPSessionState(session_id="s-1", instance=instance)
+    harness = _load_harness(request_store=_SessionStore(session=_persisted()))
+    harness.install(monkeypatch)
+    server, session_state = harness.server, harness.session_state
+    instance = session_state.instance
     server._session_state["s-1"] = session_state
     server.sessions["s-1"] = instance
-    persisted_session = SimpleNamespace(info=SimpleNamespace(metadata={}))
-
-    class _Manager:
-        workspace_dir = Path("/workspace")
-        base_dir = workspace_dir / ".fast-agent" / "sessions"
-
-        def get_session(self, name: str) -> Any:
-            assert name == "s-1"
-            return persisted_session
-
-        def load_session(self, name: str) -> Any:
-            return self.get_session(name)
-
-    async def reused_initialization(
-        session_id: str,
-        *,
-        cwd: str,
-        mcp_servers: list[Any],
-    ) -> SessionStateInitialization:
-        del session_id, cwd, mcp_servers
-        return SessionStateInitialization(
-            session_state=session_state,
-            session_modes=SessionModeState(available_modes=[], current_mode_id="main"),
-            created=False,
-        )
 
     async def hydration_failure(*args: Any, **kwargs: Any) -> None:
         del args, kwargs
@@ -401,8 +425,6 @@ async def test_load_session_does_not_rollback_state_reused_by_another_request(
     async def rollback(session_id: str) -> None:
         rollback_calls.append(session_id)
 
-    monkeypatch.setattr(server, "_get_session_manager", lambda *, cwd=None: _Manager())
-    monkeypatch.setattr(server, "_initialize_session_state", reused_initialization)
     monkeypatch.setattr(server, "_rollback_session_initialization", rollback)
     monkeypatch.setattr(server._session_store, "hydrate_session_state", hydration_failure)
 
@@ -419,239 +441,81 @@ async def test_load_session_uses_request_cwd_for_session_manager(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
-    primary_instance = _build_instance(["main"])
-    server = _build_server(primary_instance)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    session_state = ACPSessionState(
-        session_id="s-1",
-        instance=primary_instance,
+    harness = _load_harness(
+        request_store=_SessionStore(workspace, session=_persisted(cwd=str(workspace.resolve()))),
+        expected_cwd=str(workspace.resolve()),
     )
-    manager_cwds: list[Any] = []
+    harness.install(monkeypatch)
 
-    async def fake_initialize_session_state(
-        session_id: str,
-        *,
-        cwd: str,
-        mcp_servers: list[Any],
-    ) -> SessionStateInitialization:
-        del session_id, mcp_servers
-        assert cwd == str(workspace.resolve())
-        return SessionStateInitialization(
-            session_state, SessionModeState(available_modes=[], current_mode_id="main"), False
-        )
-
-    def fake_get_session_manager(
-        *,
-        cwd: Any = None,
-        home_override: Any = None,
-        respect_env_override: bool = True,
-    ) -> Any:
-        manager_cwds.append((cwd, home_override, respect_env_override))
-
-        class _Manager:
-            workspace_dir = workspace
-            base_dir = workspace / ".fast-agent" / "sessions"
-
-            def resolve_session_name(self, name: str) -> str:
-                return name
-
-            def get_session(self, name: str) -> Any:
-                assert name == "s-1"
-                return SimpleNamespace(
-                    info=SimpleNamespace(metadata={"cwd": str(workspace.resolve())})
-                )
-
-            def load_session(self, name: str) -> Any:
-                return self.get_session(name)
-
-        return _Manager()
-
-    class _Hydrator:
-        def hydrate_session(
-            self,
-            *,
-            session: Any,
-            agents: Any,
-            fallback_agent_name: str | None,
-        ) -> SessionHydrationResult:
-            del agents, fallback_agent_name
-            return _hydration_result(
-                session=session,
-                session_id="s-1",
-                active_agent="main",
-            )
-
-    monkeypatch.setattr(server, "_initialize_session_state", fake_initialize_session_state)
-    monkeypatch.setattr(server, "_get_session_manager", fake_get_session_manager)
-    monkeypatch.setattr("fast_agent.acp.server.session_store.SessionHydrator", _Hydrator)
-
-    response = await server.load_session(
-        cwd=str(workspace),
-        session_id="s-1",
-        mcp_servers=[],
+    response = await harness.server.load_session(
+        cwd=str(workspace), session_id="s-1", mcp_servers=[]
     )
 
     assert response is not None
-    assert manager_cwds == [
+    assert harness.manager_calls == [
         (workspace.resolve(), None, True),
         (None, None, True),
     ]
 
 
 @pytest.mark.asyncio
-async def test_load_session_applies_restored_prompt_cache(
+@pytest.mark.parametrize(
+    ("restored_prompts", "expected_instruction"),
+    [
+        pytest.param(
+            {"main": "Persisted session prompt"},
+            "Persisted session prompt",
+            id="applies-restored-prompt",
+        ),
+        pytest.param(None, "Current runtime prompt", id="keeps-prompt-when-not-restored"),
+    ],
+)
+async def test_load_session_caches_prompt_only_when_hydrator_restored_it(
     monkeypatch: pytest.MonkeyPatch,
+    restored_prompts: dict[str, str] | None,
+    expected_instruction: str,
 ) -> None:
-    primary_instance = _build_instance(["main"])
-    server = _build_server(primary_instance)
-    session_state = ACPSessionState(
-        session_id="s-1",
-        instance=primary_instance,
-        resolved_instructions={"main": "Current runtime prompt"},
+    harness = _load_harness(
+        request_store=_SessionStore(session=_persisted()),
+        state={"resolved_instructions": {"main": "Current runtime prompt"}},
+        hydration={
+            "restored_prompts": restored_prompts,
+            "prompts": {"main": "Persisted session prompt"},
+        },
     )
+    harness.install(monkeypatch)
 
-    async def fake_initialize_session_state(
-        session_id: str,
-        *,
-        cwd: str,
-        mcp_servers: list[Any],
-    ) -> SessionStateInitialization:
-        del session_id, cwd, mcp_servers
-        return SessionStateInitialization(
-            session_state, SessionModeState(available_modes=[], current_mode_id="main"), False
-        )
-
-    def fake_get_session_manager(
-        *,
-        cwd: Any = None,
-        home_override: Any = None,
-        respect_env_override: bool = True,
-    ) -> Any:
-        del cwd, home_override, respect_env_override
-
-        class _Manager:
-            workspace_dir = Path("/workspace")
-            base_dir = workspace_dir / ".fast-agent" / "sessions"
-
-            def resolve_session_name(self, name: str) -> str:
-                return name
-
-            def get_session(self, name: str) -> Any:
-                del name
-                return SimpleNamespace(info=SimpleNamespace(metadata={}))
-
-            def load_session(self, name: str) -> Any:
-                return self.get_session(name)
-
-        return _Manager()
-
-    class _Hydrator:
-        def hydrate_session(
-            self,
-            *,
-            session: Any,
-            agents: Any,
-            fallback_agent_name: str | None,
-        ) -> SessionHydrationResult:
-            del agents, fallback_agent_name
-            return _hydration_result(
-                session=session,
-                session_id="s-1",
-                active_agent="main",
-                restored_prompts={"main": "Persisted session prompt"},
-                prompts={"main": "Persisted session prompt"},
-            )
-
-    monkeypatch.setattr(server, "_initialize_session_state", fake_initialize_session_state)
-    monkeypatch.setattr(server, "_get_session_manager", fake_get_session_manager)
-    monkeypatch.setattr("fast_agent.acp.server.session_store.SessionHydrator", _Hydrator)
-
-    response = await server.load_session(
-        cwd="/workspace",
-        session_id="s-1",
-        mcp_servers=[],
-    )
+    response = await harness.server.load_session(cwd="/workspace", session_id="s-1", mcp_servers=[])
 
     assert response is not None
-    assert session_state.resolved_instructions["main"] == "Persisted session prompt"
+    assert harness.session_state.resolved_instructions["main"] == expected_instruction
 
 
-@pytest.mark.asyncio
-async def test_load_session_does_not_cache_prompt_when_hydrator_did_not_restore_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    primary_instance = _build_instance(["main"])
-    server = _build_server(primary_instance)
-    session_state = ACPSessionState(
-        session_id="s-1",
-        instance=primary_instance,
-        resolved_instructions={"main": "Current runtime prompt"},
+def _session_info(
+    name: str, *, last_activity: datetime | None = None, **metadata: Any
+) -> SessionInfo:
+    now = datetime(2026, 1, 1, 12, 0, 0)
+    return SessionInfo(
+        name=name, created_at=now, last_activity=last_activity or now, metadata=metadata
     )
 
-    async def fake_initialize_session_state(
-        session_id: str,
-        *,
-        cwd: str,
-        mcp_servers: list[Any],
-    ) -> SessionStateInitialization:
-        del session_id, cwd, mcp_servers
-        return SessionStateInitialization(
-            session_state, SessionModeState(available_modes=[], current_mode_id="main"), False
-        )
 
-    def fake_get_session_manager(
-        *,
-        cwd: Any = None,
-        home_override: Any = None,
-        respect_env_override: bool = True,
+def _patch_session_managers(
+    monkeypatch: pytest.MonkeyPatch, server: AgentACPServer, request_store: Any, app_store: Any
+) -> list[tuple[Any, Any, bool]]:
+    """Serve ``request_store`` for cwd-scoped lookups and ``app_store`` otherwise."""
+    calls: list[tuple[Any, Any, bool]] = []
+
+    def get_session_manager(
+        *, cwd: Any = None, home_override: Any = None, respect_env_override: bool = True
     ) -> Any:
-        del cwd, home_override, respect_env_override
+        calls.append((cwd, home_override, respect_env_override))
+        return request_store if cwd is not None else app_store
 
-        class _Manager:
-            workspace_dir = Path("/workspace")
-            base_dir = workspace_dir / ".fast-agent" / "sessions"
-
-            def resolve_session_name(self, name: str) -> str:
-                return name
-
-            def get_session(self, name: str) -> Any:
-                del name
-                return SimpleNamespace(info=SimpleNamespace(metadata={}))
-
-            def load_session(self, name: str) -> Any:
-                return self.get_session(name)
-
-        return _Manager()
-
-    class _Hydrator:
-        def hydrate_session(
-            self,
-            *,
-            session: Any,
-            agents: Any,
-            fallback_agent_name: str | None,
-        ) -> SessionHydrationResult:
-            del agents, fallback_agent_name
-            return _hydration_result(
-                session=session,
-                session_id="s-1",
-                active_agent="main",
-                prompts={"main": "Persisted session prompt"},
-            )
-
-    monkeypatch.setattr(server, "_initialize_session_state", fake_initialize_session_state)
-    monkeypatch.setattr(server, "_get_session_manager", fake_get_session_manager)
-    monkeypatch.setattr("fast_agent.acp.server.session_store.SessionHydrator", _Hydrator)
-
-    response = await server.load_session(
-        cwd="/workspace",
-        session_id="s-1",
-        mcp_servers=[],
-    )
-
-    assert response is not None
-    assert session_state.resolved_instructions["main"] == "Current runtime prompt"
+    monkeypatch.setattr(server, "_get_session_manager", get_session_manager)
+    return calls
 
 
 @pytest.mark.asyncio
@@ -661,35 +525,22 @@ async def test_list_sessions_keeps_legacy_sessions_when_cwd_matches(
 ) -> None:
     server = _build_server(_build_instance(["main"]))
     workspace = tmp_path / "workspace"
-    legacy_sessions_dir = workspace / ".fast-agent" / "sessions"
-    now = datetime.now()
+    sessions = [
+        _session_info("legacy"),
+        _session_info("explicit", cwd=str(workspace.resolve())),
+        _session_info("other", cwd=str((tmp_path / "other").resolve())),
+    ]
 
-    legacy_session = SessionInfo(
-        name="legacy",
-        created_at=now,
-        last_activity=now,
-        metadata={},
-    )
-    explicit_session = SessionInfo(
-        name="explicit",
-        created_at=now,
-        last_activity=now,
-        metadata={"cwd": str(workspace.resolve())},
-    )
-    other_session = SessionInfo(
-        name="other",
-        created_at=now,
-        last_activity=now,
-        metadata={"cwd": str((tmp_path / "other").resolve())},
-    )
+    class _LegacyManager:
+        """No workspace_dir: the legacy workspace is derived from base_dir."""
 
-    class _Manager:
-        base_dir = legacy_sessions_dir
+        base_dir = workspace / ".fast-agent" / "sessions"
 
         def list_sessions(self) -> list[SessionInfo]:
-            return [legacy_session, explicit_session, other_session]
+            return sessions
 
-    monkeypatch.setattr(server, "_get_session_manager", lambda *, cwd=None: _Manager())
+    manager = _LegacyManager()
+    _patch_session_managers(monkeypatch, server, manager, manager)
 
     response = await server.list_sessions(cwd=str(workspace))
 
@@ -707,31 +558,15 @@ async def test_list_sessions_uses_manager_workspace_for_legacy_sessions(
 ) -> None:
     server = _build_server(_build_instance(["main"]))
     workspace = tmp_path / "workspace"
-    home_root = tmp_path / "custom-env"
-    custom_sessions_dir = home_root / "sessions"
-    now = datetime.now()
-
-    legacy_session = SessionInfo(
-        name="legacy",
-        created_at=now,
-        last_activity=now,
-        metadata={},
+    manager = _SessionStore(
+        workspace,
+        base_dir=tmp_path / "custom-env" / "sessions",
+        sessions=[
+            _session_info("legacy"),
+            _session_info("other", cwd=str((tmp_path / "other").resolve())),
+        ],
     )
-    other_session = SessionInfo(
-        name="other",
-        created_at=now,
-        last_activity=now,
-        metadata={"cwd": str((tmp_path / "other").resolve())},
-    )
-
-    class _Manager:
-        workspace_dir = workspace
-        base_dir = custom_sessions_dir
-
-        def list_sessions(self) -> list[SessionInfo]:
-            return [legacy_session, other_session]
-
-    monkeypatch.setattr(server, "_get_session_manager", lambda *, cwd=None: _Manager())
+    _patch_session_managers(monkeypatch, server, manager, manager)
 
     response = await server.list_sessions(cwd=str(workspace))
 
@@ -747,38 +582,13 @@ async def test_list_sessions_uses_request_cwd_for_session_manager(
     server = _build_server(_build_instance(["main"]))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    now = datetime.now()
-    manager_cwds: list[Any] = []
-
-    class _Manager:
-        workspace_dir = workspace
-        base_dir = workspace / ".fast-agent" / "sessions"
-
-        def list_sessions(self) -> list[SessionInfo]:
-            return [
-                SessionInfo(
-                    name="workspace-session",
-                    created_at=now,
-                    last_activity=now,
-                    metadata={},
-                )
-            ]
-
-    def fake_get_session_manager(
-        *,
-        cwd: Any = None,
-        home_override: Any = None,
-        respect_env_override: bool = True,
-    ) -> Any:
-        manager_cwds.append((cwd, home_override, respect_env_override))
-        return _Manager()
-
-    monkeypatch.setattr(server, "_get_session_manager", fake_get_session_manager)
+    manager = _SessionStore(workspace, sessions=[_session_info("workspace-session")])
+    manager_calls = _patch_session_managers(monkeypatch, server, manager, manager)
 
     response = await server.list_sessions(cwd=str(workspace))
 
     assert [session.session_id for session in response.sessions] == ["workspace-session"]
-    assert manager_cwds == [
+    assert manager_calls == [
         (workspace.resolve(), None, True),
         (None, None, True),
     ]
@@ -789,104 +599,31 @@ async def test_load_session_prefers_workspace_duplicate_session_across_stores(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
-    primary_instance = _build_instance(["main"])
-    server = _build_server(primary_instance)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    session_state = ACPSessionState(
-        session_id="s-1",
-        instance=primary_instance,
-    )
-    hydrate_managers: list[str] = []
 
-    async def fake_initialize_session_state(
-        session_id: str,
-        *,
-        cwd: str,
-        mcp_servers: list[Any],
-    ) -> SessionStateInitialization:
-        del session_id, mcp_servers
-        assert cwd == str(workspace.resolve())
-        return SessionStateInitialization(
-            session_state, SessionModeState(available_modes=[], current_mode_id="main"), False
+    def store(label: str, last_activity: datetime, **metadata: Any) -> _SessionStore:
+        session = SimpleNamespace(
+            label=label,
+            info=SimpleNamespace(metadata=metadata, last_activity=last_activity),
         )
+        return _SessionStore(workspace, session=session, base_dir=workspace / f"{label}-sessions")
 
-    class _Manager:
-        def __init__(
-            self, label: str, last_activity: datetime, *, metadata: dict[str, Any]
-        ) -> None:
-            self.label = label
-            self.base_dir = workspace / f"{label}-sessions"
-            self.workspace_dir = workspace
-            self._session = SimpleNamespace(
-                label=label,
-                info=SimpleNamespace(
-                    metadata=metadata,
-                    last_activity=last_activity,
-                ),
-            )
-
-        def resolve_session_name(self, name: str) -> str:
-            return name
-
-        def get_session(self, name: str) -> Any:
-            assert name == "s-1"
-            return self._session
-
-        def load_session(self, name: str) -> Any:
-            return self.get_session(name)
-
-    request_manager = _Manager(
-        "workspace",
-        datetime(2024, 1, 1, 10, 0, 0),
-        metadata={"cwd": str(workspace.resolve())},
+    harness = _load_harness(
+        request_store=store(
+            "workspace", datetime(2024, 1, 1, 10, 0, 0), cwd=str(workspace.resolve())
+        ),
+        app_store=store("app", datetime(2024, 1, 1, 11, 0, 0)),
+        expected_cwd=str(workspace.resolve()),
     )
-    app_manager = _Manager(
-        "app",
-        datetime(2024, 1, 1, 11, 0, 0),
-        metadata={},
-    )
+    harness.install(monkeypatch)
 
-    def fake_get_session_manager(
-        *,
-        cwd: Any = None,
-        home_override: Any = None,
-        respect_env_override: bool = True,
-    ) -> Any:
-        del home_override, respect_env_override
-        if cwd is not None:
-            return request_manager
-        return app_manager
-
-    monkeypatch.setattr(server, "_initialize_session_state", fake_initialize_session_state)
-    monkeypatch.setattr(server, "_get_session_manager", fake_get_session_manager)
-
-    class _Hydrator:
-        def hydrate_session(
-            self,
-            *,
-            session: Any,
-            agents: Any,
-            fallback_agent_name: str | None,
-        ) -> SessionHydrationResult:
-            del agents, fallback_agent_name
-            hydrate_managers.append(session.label)
-            return _hydration_result(
-                session=session,
-                session_id="s-1",
-                active_agent="main",
-            )
-
-    monkeypatch.setattr("fast_agent.acp.server.session_store.SessionHydrator", _Hydrator)
-
-    response = await server.load_session(
-        cwd=str(workspace),
-        session_id="s-1",
-        mcp_servers=[],
+    response = await harness.server.load_session(
+        cwd=str(workspace), session_id="s-1", mcp_servers=[]
     )
 
     assert response is not None
-    assert hydrate_managers == ["workspace"]
+    assert harness.hydrated_labels == ["workspace"]
 
 
 @pytest.mark.asyncio
@@ -894,14 +631,8 @@ async def test_load_session_marks_selected_manager_session_current(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    primary_instance = _build_instance(["main"])
-    server = _build_server(primary_instance)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    session_state = ACPSessionState(
-        session_id="s-1",
-        instance=primary_instance,
-    )
     now = datetime.now()
     candidate_session = SimpleNamespace(
         info=SessionInfo(
@@ -913,77 +644,26 @@ async def test_load_session_marks_selected_manager_session_current(
         label="candidate",
     )
     loaded_session = SimpleNamespace(info=candidate_session.info, label="loaded")
-    hydrate_labels: list[str] = []
 
-    async def fake_initialize_session_state(
-        session_id: str,
-        *,
-        cwd: str,
-        mcp_servers: list[Any],
-    ) -> SessionStateInitialization:
-        del session_id, cwd, mcp_servers
-        return SessionStateInitialization(
-            session_state, SessionModeState(available_modes=[], current_mode_id="main"), False
-        )
-
-    class _Manager:
-        def __init__(self) -> None:
-            self.base_dir = workspace / ".fast-agent" / "sessions"
-            self.workspace_dir = workspace
-            self.current_session = None
-
-        def resolve_session_name(self, name: str) -> str:
-            return name
-
-        def get_session(self, name: str) -> Any:
-            assert name == "s-1"
-            return candidate_session
+    class _CurrentSessionStore(_SessionStore):
+        current_session: Any = None
 
         def load_session(self, name: str) -> Any:
             assert name == "s-1"
             self.current_session = loaded_session
             return loaded_session
 
-    manager = _Manager()
+    manager = _CurrentSessionStore(workspace, session=candidate_session)
+    harness = _load_harness(request_store=manager)
+    harness.install(monkeypatch)
 
-    def fake_get_session_manager(
-        *,
-        cwd: Any = None,
-        home_override: Any = None,
-        respect_env_override: bool = True,
-    ) -> Any:
-        del cwd, home_override, respect_env_override
-        return manager
-
-    class _Hydrator:
-        def hydrate_session(
-            self,
-            *,
-            session: Any,
-            agents: Any,
-            fallback_agent_name: str | None,
-        ) -> SessionHydrationResult:
-            del agents, fallback_agent_name
-            hydrate_labels.append(session.label)
-            return _hydration_result(
-                session=session,
-                session_id="s-1",
-                active_agent="main",
-            )
-
-    monkeypatch.setattr(server, "_initialize_session_state", fake_initialize_session_state)
-    monkeypatch.setattr(server, "_get_session_manager", fake_get_session_manager)
-    monkeypatch.setattr("fast_agent.acp.server.session_store.SessionHydrator", _Hydrator)
-
-    response = await server.load_session(
-        cwd=str(workspace.resolve()),
-        session_id="s-1",
-        mcp_servers=[],
+    response = await harness.server.load_session(
+        cwd=str(workspace.resolve()), session_id="s-1", mcp_servers=[]
     )
 
     assert response is not None
     assert manager.current_session is loaded_session
-    assert hydrate_labels == ["loaded"]
+    assert harness.hydrated_labels == ["loaded"]
 
 
 @pytest.mark.asyncio
@@ -994,51 +674,22 @@ async def test_list_sessions_prefers_workspace_duplicate_session_across_stores(
     server = _build_server(_build_instance(["main"]))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    now = datetime.now()
-
-    workspace_session = SessionInfo(
-        name="s-1",
-        created_at=now,
-        last_activity=datetime(2024, 1, 1, 10, 0, 0),
-        metadata={
-            "cwd": str(workspace.resolve()),
-            "title": "Workspace copy",
-        },
+    cwd = str(workspace.resolve())
+    workspace_session = _session_info(
+        "s-1", last_activity=datetime(2024, 1, 1, 10, 0, 0), cwd=cwd, title="Workspace copy"
     )
-    app_session = SessionInfo(
-        name="s-1",
-        created_at=now,
-        last_activity=datetime(2024, 1, 1, 11, 0, 0),
-        metadata={
-            "cwd": str(workspace.resolve()),
-            "title": "App copy",
-        },
+    app_session = _session_info(
+        "s-1", last_activity=datetime(2024, 1, 1, 11, 0, 0), cwd=cwd, title="App copy"
     )
 
-    class _Manager:
-        def __init__(self, label: str, sessions: list[SessionInfo]) -> None:
-            self.base_dir = workspace / f"{label}-sessions"
-            self.workspace_dir = workspace
-            self._sessions = sessions
+    def store(label: str, session: SessionInfo) -> _SessionStore:
+        return _SessionStore(
+            workspace, base_dir=workspace / f"{label}-sessions", sessions=[session]
+        )
 
-        def list_sessions(self) -> list[SessionInfo]:
-            return self._sessions
-
-    request_manager = _Manager("workspace", [workspace_session])
-    app_manager = _Manager("app", [app_session])
-
-    def fake_get_session_manager(
-        *,
-        cwd: Any = None,
-        home_override: Any = None,
-        respect_env_override: bool = True,
-    ) -> Any:
-        del home_override, respect_env_override
-        if cwd is not None:
-            return request_manager
-        return app_manager
-
-    monkeypatch.setattr(server, "_get_session_manager", fake_get_session_manager)
+    _patch_session_managers(
+        monkeypatch, server, store("workspace", workspace_session), store("app", app_session)
+    )
 
     response = await server.list_sessions(cwd=str(workspace))
 
@@ -1049,102 +700,39 @@ async def test_list_sessions_prefers_workspace_duplicate_session_across_stores(
 
 
 @pytest.mark.asyncio
-async def test_load_session_falls_back_to_app_store_when_workspace_store_misses(
+@pytest.mark.parametrize(
+    "workspace_hit",
+    [
+        pytest.param(False, id="workspace-store-misses"),
+        pytest.param(True, id="workspace-duplicate-cwd-mismatches"),
+    ],
+)
+async def test_load_session_falls_back_to_app_store(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
+    workspace_hit: bool,
 ) -> None:
-    primary_instance = _build_instance(["main"])
-    server = _build_server(primary_instance)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    session_state = ACPSessionState(
-        session_id="s-1",
-        instance=primary_instance,
+    other_workspace = tmp_path / "other"
+    other_workspace.mkdir()
+    workspace_session = _persisted(cwd=str(other_workspace.resolve())) if workspace_hit else None
+    app_metadata = {"cwd": str(workspace.resolve())} if workspace_hit else {}
+    harness = _load_harness(
+        request_store=_SessionStore(workspace, session=workspace_session),
+        app_store=_SessionStore(tmp_path / "server", session=_persisted("app", **app_metadata)),
+        expected_cwd=str(workspace.resolve()),
     )
-    hydrate_managers: list[str] = []
+    harness.install(monkeypatch)
 
-    async def fake_initialize_session_state(
-        session_id: str,
-        *,
-        cwd: str,
-        mcp_servers: list[Any],
-    ) -> SessionStateInitialization:
-        del session_id, mcp_servers
-        assert cwd == str(workspace.resolve())
-        return SessionStateInitialization(
-            session_state, SessionModeState(available_modes=[], current_mode_id="main"), False
-        )
-
-    class _WorkspaceManager:
-        workspace_dir = workspace
-        base_dir = workspace / ".fast-agent" / "sessions"
-
-        def resolve_session_name(self, name: str) -> str:
-            return name
-
-        def get_session(self, name: str) -> Any:
-            assert name == "s-1"
-            return None
-
-    class _AppManager:
-        workspace_dir = tmp_path / "server"
-        base_dir = workspace_dir / ".fast-agent" / "sessions"
-
-        def resolve_session_name(self, name: str) -> str:
-            return name
-
-        def get_session(self, name: str) -> Any:
-            assert name == "s-1"
-            return SimpleNamespace(label="app", info=SimpleNamespace(metadata={}))
-
-        def load_session(self, name: str) -> Any:
-            return self.get_session(name)
-
-    workspace_manager = _WorkspaceManager()
-    app_manager = _AppManager()
-
-    def fake_get_session_manager(
-        *,
-        cwd: Any = None,
-        home_override: Any = None,
-        respect_env_override: bool = True,
-    ) -> Any:
-        del home_override, respect_env_override
-        if cwd is not None:
-            return workspace_manager
-        return app_manager
-
-    monkeypatch.setattr(server, "_initialize_session_state", fake_initialize_session_state)
-    monkeypatch.setattr(server, "_get_session_manager", fake_get_session_manager)
-
-    class _Hydrator:
-        def hydrate_session(
-            self,
-            *,
-            session: Any,
-            agents: Any,
-            fallback_agent_name: str | None,
-        ) -> SessionHydrationResult:
-            del agents, fallback_agent_name
-            hydrate_managers.append(session.label)
-            return _hydration_result(
-                session=session,
-                session_id="s-1",
-                active_agent="main",
-            )
-
-    monkeypatch.setattr("fast_agent.acp.server.session_store.SessionHydrator", _Hydrator)
-
-    response = await server.load_session(
-        cwd=str(workspace),
-        session_id="s-1",
-        mcp_servers=[],
+    response = await harness.server.load_session(
+        cwd=str(workspace), session_id="s-1", mcp_servers=[]
     )
 
     assert response is not None
-    assert hydrate_managers == ["app"]
-    assert session_state.session_store_scope == "app"
-    assert session_state.session_store_cwd is None
+    assert harness.hydrated_labels == ["app"]
+    assert harness.session_state.session_store_scope == "app"
+    assert harness.session_state.session_store_cwd is None
 
 
 @pytest.mark.asyncio
@@ -1186,111 +774,6 @@ async def test_load_session_rejects_noncanonical_identifier(
         )
 
     assert requested_ids == []
-
-
-@pytest.mark.asyncio
-async def test_load_session_skips_workspace_duplicate_when_cwd_mismatches(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    primary_instance = _build_instance(["main"])
-    server = _build_server(primary_instance)
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    other_workspace = tmp_path / "other"
-    other_workspace.mkdir()
-    session_state = ACPSessionState(
-        session_id="s-1",
-        instance=primary_instance,
-    )
-    hydrate_managers: list[str] = []
-
-    async def fake_initialize_session_state(
-        session_id: str,
-        *,
-        cwd: str,
-        mcp_servers: list[Any],
-    ) -> SessionStateInitialization:
-        del session_id, mcp_servers
-        assert cwd == str(workspace.resolve())
-        return SessionStateInitialization(
-            session_state, SessionModeState(available_modes=[], current_mode_id="main"), False
-        )
-
-    class _WorkspaceManager:
-        workspace_dir = workspace
-        base_dir = workspace / ".fast-agent" / "sessions"
-
-        def resolve_session_name(self, name: str) -> str:
-            return name
-
-        def get_session(self, name: str) -> Any:
-            assert name == "s-1"
-            return SimpleNamespace(
-                info=SimpleNamespace(metadata={"cwd": str(other_workspace.resolve())})
-            )
-
-    class _AppManager:
-        workspace_dir = tmp_path / "server"
-        base_dir = workspace_dir / ".fast-agent" / "sessions"
-
-        def resolve_session_name(self, name: str) -> str:
-            return name
-
-        def get_session(self, name: str) -> Any:
-            assert name == "s-1"
-            return SimpleNamespace(
-                label="app", info=SimpleNamespace(metadata={"cwd": str(workspace.resolve())})
-            )
-
-        def load_session(self, name: str) -> Any:
-            return self.get_session(name)
-
-    workspace_manager = _WorkspaceManager()
-    app_manager = _AppManager()
-
-    def fake_get_session_manager(
-        *,
-        cwd: Any = None,
-        home_override: Any = None,
-        respect_env_override: bool = True,
-    ) -> Any:
-        del home_override, respect_env_override
-        if cwd is not None:
-            return workspace_manager
-        return app_manager
-
-    monkeypatch.setattr(server, "_initialize_session_state", fake_initialize_session_state)
-    monkeypatch.setattr(server, "_get_session_manager", fake_get_session_manager)
-
-    class _Hydrator:
-        def hydrate_session(
-            self,
-            *,
-            session: Any,
-            agents: Any,
-            fallback_agent_name: str | None,
-        ) -> SessionHydrationResult:
-            del agents, fallback_agent_name
-            hydrate_managers.append(session.label)
-            return _hydration_result(
-                session=session,
-                session_id="s-1",
-                active_agent="main",
-            )
-
-    monkeypatch.setattr("fast_agent.acp.server.session_store.SessionHydrator", _Hydrator)
-
-    response = await server.load_session(
-        cwd=str(workspace),
-        session_id="s-1",
-        mcp_servers=[],
-    )
-
-    assert response is not None
-    assert hydrate_managers == ["app"]
-    assert session_state.session_store_scope == "app"
-    assert session_state.session_store_cwd is None
 
 
 @pytest.mark.asyncio
@@ -1393,13 +876,7 @@ async def test_reload_agent_cards_rehydrates_persisted_session_state(
     async def fake_reload_callback() -> bool:
         return True
 
-    class _Manager:
-        workspace_dir = tmp_path
-        base_dir = tmp_path / ".fast-agent" / "sessions"
-
-        def load_session(self, name: str) -> Any:
-            assert name == "s-1"
-            return SimpleNamespace(label="loaded", info=SimpleNamespace(metadata={}))
+    manager = _SessionStore(tmp_path, session=_persisted("loaded"))
 
     class _Hydrator:
         def hydrate_session(
@@ -1426,7 +903,7 @@ async def test_reload_agent_cards_rehydrates_persisted_session_state(
 
     monkeypatch.setattr(server, "_replace_instance_for_session", fake_replace_instance_for_session)
     monkeypatch.setattr(server, "_reload_callback", fake_reload_callback)
-    monkeypatch.setattr(server, "_get_session_manager", lambda *, cwd=None: _Manager())
+    monkeypatch.setattr(server, "_get_session_manager", lambda *, cwd=None: manager)
     monkeypatch.setattr("fast_agent.acp.server.session_store.SessionHydrator", _Hydrator)
 
     changed = await server._slash_runtime.reload_agent_cards_for_session("s-1")

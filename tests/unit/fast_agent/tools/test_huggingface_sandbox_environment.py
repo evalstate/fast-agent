@@ -8,7 +8,7 @@ import re
 import sys
 import threading
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -30,6 +30,9 @@ from fast_agent.tools.huggingface_sandbox_environment import (
     _Sandbox as SandboxProtocol,
 )
 from fast_agent.tools.shell_runtime import ShellRuntime
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class _CommandResult(_SandboxCommandResult):

@@ -36,7 +36,7 @@ From there, you don't need to memorize `hc` commands — just ask your agent in 
 - *"Start the dev server in the background as a service so I can test in the browser."*
 - *"Check the branch on my `vps` machine and run the test suite there."*
 
-`fast-agent`'s [default system prompt](../agents/instructions.md) automatically injects [`herdr.md`](https://github.com/evalstate/fast-agent/blob/main/resources/shared/herdr.md), which points the agent to read `hc --skill` (the version-matched manual) and supplies core coordination rules.
+`fast-agent`'s [default system prompt](../agents/instructions.md) automatically injects [`herdr.md`](https://github.com/evalstate/fast-agent/blob/main/src/fast_agent/resources/shared/herdr.md), which points the agent to read `hc --skill` (the version-matched manual) and supplies core coordination rules.
 
 ---
 
@@ -118,13 +118,13 @@ Press `Esc` (or `Ctrl+C`) to cancel an active turn without losing queued message
 - **Clipboard:** Inside `hc`, `fast-agent` routes copy actions over OSC 52 so copying from a remote or attached pane reaches your local clipboard.
 
 ### Resuming after a restart
-If `herdr-core` restarts or a host shuts down while a session or its children are running, `fast-agent` pauses before activating status reporting so queued restart notices don't spill into a blank session. You get a recovery prompt:
+With **herdr-core 0.1.23 or newer**, a kept terminal (`hc run --keep` or `hc keep <terminal>`) can relaunch `fast-agent` automatically after a reboot or crash that ends the terminal. When there is a saved session to resume, `fast-agent` publishes a [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume) record so `hc` can reopen that session in the same terminal. This restores saved history; it does not replay an interrupted model call or restart workers that were not kept.
+
+If `hc` comes back to a shell instead (for example, if there was no resume record), start `fast-agent` again in that same terminal. If it finds an interrupted session or workers stopped by the restart, it holds queued restart notices until you choose:
 
 - **`[r]`** Resume the interrupted session bound to this terminal.
 - **`[c]`** Clear `stopped_by_restart` children (`hc rm`) and resume (or start fresh).
-- **`[n]`** Start a fresh session.
-
-`fast-agent` also publishes [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume) records so `hc` knows which session belongs to each terminal.
+- **`[n]`** Start a fresh session without clearing stopped children.
 
 ---
 
@@ -164,7 +164,7 @@ When you ask an agent to run a dev server, preview server, or dashboard in the b
 
 ## Personal preferences (`AGENTS.herdr.md`)
 
-Put your own model preferences and coordination conventions in `~/.fast-agent/AGENTS.herdr.md` (or `$FAST_AGENT_HOME/AGENTS.herdr.md` if `FAST_AGENT_HOME` is set). `fast-agent` automatically appends it after the built-in [`herdr.md`](https://github.com/evalstate/fast-agent/blob/main/resources/shared/herdr.md) prompt whenever you run with shell access inside a local `hc` terminal — and skips it completely outside `hc`, so it adds zero prompt overhead to regular sessions.
+Put your own model preferences and coordination conventions in `~/.fast-agent/AGENTS.herdr.md` (or `$FAST_AGENT_HOME/AGENTS.herdr.md` if `FAST_AGENT_HOME` is set). `fast-agent` automatically appends it after the built-in [`herdr.md`](https://github.com/evalstate/fast-agent/blob/main/src/fast_agent/resources/shared/herdr.md) prompt whenever you run with shell access inside a local `hc` terminal — and skips it completely outside `hc`, so it adds zero prompt overhead to regular sessions.
 
 ```markdown title="~/.fast-agent/AGENTS.herdr.md"
 Good models for delegated work:

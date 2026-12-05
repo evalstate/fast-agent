@@ -3,10 +3,12 @@ import json
 import sys
 from collections.abc import Mapping
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 
+import pytest
 from typer._click.utils import strip_ansi
-from typer.testing import CliRunner
+from typer.testing import CliRunner, Result
 
 import fast_agent.io.source_resolver as source_resolver
 from fast_agent.batch.structured import StructuredBatchOptions, run_parallel_structured_batch
@@ -42,46 +44,81 @@ class RecordingBatchMonitor:
         self.events.append(("close", 0))
 
 
-def test_batch_run_direct_mode_with_passthrough(tmp_path):
+def _make_home(tmp_path: Path) -> Path:
     home = tmp_path / "env"
-    home.mkdir()
+    home.mkdir(exist_ok=True)
+    return home
+
+
+def _write_batch_files(
+    tmp_path: Path,
+    *,
+    rows: str | None = '{"id":"1","x":2}\n',
+    schema: str | None = None,
+    template: str | None = None,
+) -> tuple[Path, Path, Path, Path]:
     input_path = tmp_path / "rows.jsonl"
     output_path = tmp_path / "out.jsonl"
     schema_path = tmp_path / "schema.json"
     template_path = tmp_path / "row.md"
+    if rows is not None:
+        input_path.write_text(rows, encoding="utf-8")
+    if schema is not None:
+        schema_path.write_text(schema, encoding="utf-8")
+    if template is not None:
+        template_path.write_text(template, encoding="utf-8")
+    return input_path, output_path, schema_path, template_path
 
-    input_path.write_text('{"id":"1","x":2}\n', encoding="utf-8")
-    schema_path.write_text('{"type":"object"}', encoding="utf-8")
-    template_path.write_text("{{row_json}}", encoding="utf-8")
 
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(input_path),
-            "--output",
-            str(output_path),
+def _invoke_batch(
+    tmp_path: Path,
+    *,
+    input_arg: str | Path,
+    output_path: Path,
+    extra_args: list[str] | None = None,
+    model: str | None = "passthrough",
+) -> Result:
+    home = _make_home(tmp_path)
+    args = [
+        "--no-update-check",
+        "--home",
+        str(home),
+        "batch",
+        "run",
+        "--input",
+        str(input_arg),
+        "--output",
+        str(output_path),
+    ]
+    if model is not None:
+        args.extend(["--model", model])
+    if extra_args:
+        args.extend(extra_args)
+    args.append("--no-final-summary")
+    return CliRunner().invoke(app, args)
+
+
+def test_batch_run_direct_mode_with_passthrough(tmp_path: Path) -> None:
+    input_path, output_path, schema_path, template_path = _write_batch_files(
+        tmp_path, schema='{"type":"object"}', template="{{row_json}}"
+    )
+    result = _invoke_batch(
+        tmp_path,
+        input_arg=input_path,
+        output_path=output_path,
+        extra_args=[
             "--json-schema",
             str(schema_path),
             "--template",
             str(template_path),
-            "--model",
-            "passthrough",
             "--id-field",
             "id",
             "--include-input",
-            "--no-final-summary",
         ],
     )
 
     assert result.exit_code == 0, result.output
-    record = json.loads(output_path.read_text(encoding="utf-8"))
-    assert record == {
+    assert json.loads(output_path.read_text(encoding="utf-8")) == {
         "id": "1",
         "row_number": 1,
         "ok": True,
@@ -89,36 +126,6 @@ def test_batch_run_direct_mode_with_passthrough(tmp_path):
         "error": None,
         "input": {"id": "1", "x": 2},
     }
-
-
-def test_batch_run_missing_input_reports_error_without_traceback(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "missing.jsonl"
-    output_path = tmp_path / "out.jsonl"
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(input_path),
-            "--output",
-            str(output_path),
-            "--model",
-            "passthrough",
-            "--no-final-summary",
-        ],
-    )
-
-    assert result.exit_code == 1
-    assert f"Error: Input file not found: {input_path}" in result.output
-    assert "Traceback" not in result.output
-    assert not output_path.exists()
 
 
 def test_batch_trackio_options_default_to_progress_interval() -> None:
@@ -142,170 +149,228 @@ def test_batch_trackio_options_default_to_progress_interval() -> None:
     assert options.config == {"dataset": "pilot"}
 
 
-def test_batch_trackio_every_must_be_positive(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "rows.jsonl"
+@pytest.mark.parametrize(
+    ("input_name", "write_input", "extra_args_fn", "expected_error_fn"),
+    [
+        pytest.param(
+            "missing.jsonl",
+            False,
+            lambda _tmp: [],
+            lambda tmp: f"Error: Input file not found: {tmp / 'missing.jsonl'}",
+            id="missing-jsonl-input",
+        ),
+        pytest.param(
+            "missing.parquet",
+            False,
+            lambda _tmp: ["--parallel", "2"],
+            lambda tmp: f"Error: Input file not found: {tmp / 'missing.parquet'}",
+            id="missing-parquet-parallel-input",
+        ),
+        pytest.param(
+            "rows.jsonl",
+            True,
+            lambda tmp: ["--template", str(tmp / "missing.md")],
+            lambda tmp: f"Error: File not found: {tmp / 'missing.md'}",
+            id="missing-template",
+        ),
+    ],
+)
+def test_batch_run_missing_file_reports_error_without_traceback(
+    tmp_path: Path,
+    input_name: str,
+    write_input: bool,
+    extra_args_fn,
+    expected_error_fn,
+) -> None:
+    input_path = tmp_path / input_name
     output_path = tmp_path / "out.jsonl"
-    input_path.write_text('{"id":"1"}\n', encoding="utf-8")
+    if write_input:
+        input_path.write_text('{"id":"1","x":2}\n', encoding="utf-8")
 
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(input_path),
-            "--output",
-            str(output_path),
-            "--model",
-            "passthrough",
-            "--project",
-            "demo",
-            "--trackio-every",
-            "0",
-            "--no-final-summary",
-        ],
-    )
-
-    assert result.exit_code != 0
-    assert "--trackio-every must be greater than zero" in strip_ansi(result.output)
-
-
-def test_batch_trackio_detail_options_require_project(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "rows.jsonl"
-    output_path = tmp_path / "out.jsonl"
-    input_path.write_text('{"id":"1"}\n', encoding="utf-8")
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(input_path),
-            "--output",
-            str(output_path),
-            "--model",
-            "passthrough",
-            "--run-name",
-            "run-1",
-            "--no-final-summary",
-        ],
-    )
-
-    assert result.exit_code == 2
-    assert "Trackio options require --project or --trackio-project" in result.output
-
-
-def test_batch_run_parallel_missing_parquet_input_reports_error_without_traceback(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "missing.parquet"
-    output_path = tmp_path / "out.jsonl"
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(input_path),
-            "--output",
-            str(output_path),
-            "--model",
-            "passthrough",
-            "--parallel",
-            "2",
-            "--no-final-summary",
-        ],
+    result = _invoke_batch(
+        tmp_path,
+        input_arg=input_path,
+        output_path=output_path,
+        extra_args=extra_args_fn(tmp_path),
     )
 
     assert result.exit_code == 1
-    assert f"Error: Input file not found: {input_path}" in result.output
+    assert expected_error_fn(tmp_path) in result.output
     assert "Traceback" not in result.output
     assert not output_path.exists()
 
 
-def test_batch_run_missing_template_reports_error_without_traceback(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "rows.jsonl"
-    template_path = tmp_path / "missing.md"
-    output_path = tmp_path / "out.jsonl"
-    input_path.write_text('{"id":"1","x":2}\n', encoding="utf-8")
+@pytest.mark.parametrize(
+    ("setup_fn", "expected_exit_code", "expected_error"),
+    [
+        pytest.param(
+            lambda tmp: (
+                tmp / "rows.jsonl",
+                tmp / "out.jsonl",
+                "passthrough",
+                ["--project", "demo", "--trackio-every", "0"],
+            ),
+            None,
+            "--trackio-every must be greater than zero",
+            id="trackio-every-must-be-positive",
+        ),
+        pytest.param(
+            lambda tmp: (
+                tmp / "rows.jsonl",
+                tmp / "out.jsonl",
+                "passthrough",
+                ["--run-name", "run-1"],
+            ),
+            2,
+            "Trackio options require --project or --trackio-project",
+            id="trackio-detail-options-require-project",
+        ),
+        pytest.param(
+            lambda tmp: (
+                tmp / "rows.jsonl",
+                tmp / "out.jsonl",
+                "passthrough",
+                ["--prompt", "prompt", "--template", str(tmp / "row.md")],
+            ),
+            2,
+            "--prompt and --template cannot be used together",
+            id="prompt-and-template-together",
+        ),
+        pytest.param(
+            lambda tmp: (
+                tmp / "rows.jsonl",
+                tmp / "work" / "out.jsonl",
+                "passthrough",
+                [
+                    "--template",
+                    str(tmp / "row.md"),
+                    "--parallel",
+                    "2",
+                    "--work-dir",
+                    str(tmp / "work"),
+                ],
+            ),
+            None,
+            "--output must be outside --work-dir for parallel batches",
+            id="parallel-output-inside-work-dir",
+        ),
+        pytest.param(
+            lambda tmp: (
+                tmp / "rows.jsonl",
+                tmp / "out.jsonl",
+                None,
+                [
+                    "--agent-card",
+                    str(tmp / "agent.md"),
+                    "--instruction",
+                    str(tmp / "instruction.md"),
+                    "--json-schema",
+                    str(tmp / "schema.json"),
+                ],
+            ),
+            None,
+            "--agent-card and --instruction cannot be used together",
+            id="instruction-with-agent-card",
+        ),
+        pytest.param(
+            lambda tmp: (
+                tmp / "rows.jsonl",
+                tmp / "out.jsonl",
+                None,
+                ["--agent", "extractor", "--json-schema", str(tmp / "schema.json")],
+            ),
+            None,
+            "--agent requires --agent-card",
+            id="agent-without-agent-card",
+        ),
+        pytest.param(
+            lambda tmp: (
+                tmp / "rows.parquet",
+                tmp / "out.jsonl",
+                None,
+                ["--sql", "SELECT * FROM input", "--limit", "1"],
+            ),
+            None,
+            "--sql cannot be used with --limit, --offset, or --sample",
+            id="sql-with-limit",
+        ),
+        pytest.param(
+            lambda tmp: (
+                tmp / "rows.jsonl",
+                tmp / "out.jsonl",
+                None,
+                ["--hf-dataset", "owner/dataset"],
+            ),
+            None,
+            "--hf-dataset requires --export-traces",
+            id="hf-dataset-requires-export-traces",
+        ),
+        pytest.param(
+            lambda tmp: (
+                tmp / "rows.jsonl",
+                tmp / "out.jsonl",
+                None,
+                [
+                    "--export-traces",
+                    str(tmp / "traces"),
+                    "--hf-dataset",
+                    "   ",
+                    "--hf-dataset-path",
+                    "runs/",
+                ],
+            ),
+            None,
+            "--hf-dataset-path requires --hf-dataset",
+            id="blank-hf-dataset-for-dataset-path",
+        ),
+    ],
+)
+def test_batch_run_cli_validation_errors(
+    tmp_path: Path,
+    setup_fn,
+    expected_exit_code: int | None,
+    expected_error: str,
+) -> None:
+    _write_batch_files(tmp_path, rows='{"id":"1","x":2}\n{"id":"2","x":3}\n', template="{{x}}")
+    input_path, output_path, model, extra_args = setup_fn(tmp_path)
 
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(input_path),
-            "--output",
-            str(output_path),
-            "--template",
-            str(template_path),
-            "--model",
-            "passthrough",
-            "--no-final-summary",
-        ],
+    result = _invoke_batch(
+        tmp_path,
+        input_arg=input_path,
+        output_path=output_path,
+        extra_args=extra_args,
+        model=model,
     )
 
-    assert result.exit_code == 1
-    assert f"Error: File not found: {template_path}" in result.output
-    assert "Traceback" not in result.output
+    if expected_exit_code is not None:
+        assert result.exit_code == expected_exit_code
+    else:
+        assert result.exit_code != 0
+    assert expected_error in strip_ansi(result.output)
     assert not output_path.exists()
 
 
-def test_batch_run_accepts_inline_prompt_template(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "rows.jsonl"
-    output_path = tmp_path / "out.jsonl"
+def test_batch_run_accepts_inline_prompt_template(tmp_path: Path) -> None:
+    input_path, output_path, _, _ = _write_batch_files(
+        tmp_path, rows='{"id":"1","product":"battery"}\n'
+    )
     summary_path = tmp_path / "summary.json"
-    input_path.write_text('{"id":"1","product":"battery"}\n', encoding="utf-8")
 
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(input_path),
+    result = _invoke_batch(
+        tmp_path,
+        input_arg=input_path,
+        output_path=output_path,
+        extra_args=[
             "--prompt",
             "Classify this {{product}} into A, B, or C",
-            "--output",
-            str(output_path),
-            "--model",
-            "passthrough",
             "--include-input",
             "--summary-output",
             str(summary_path),
-            "--no-final-summary",
         ],
     )
 
     assert result.exit_code == 0, result.output
-    record = json.loads(output_path.read_text(encoding="utf-8"))
-    assert record == {
+    assert json.loads(output_path.read_text(encoding="utf-8")) == {
         "id": 1,
         "row_number": 1,
         "ok": True,
@@ -318,14 +383,11 @@ def test_batch_run_accepts_inline_prompt_template(tmp_path):
     assert summary["selected_rows"] == 1
 
 
-def test_batch_run_accepts_remote_template_instruction_and_schema(tmp_path, monkeypatch):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "rows.jsonl"
-    output_path = tmp_path / "out.jsonl"
+def test_batch_run_accepts_remote_template_instruction_and_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    input_path, output_path, _, _ = _write_batch_files(tmp_path)
     summary_path = tmp_path / "summary.json"
-    input_path.write_text('{"id":"1","x":2}\n', encoding="utf-8")
-
     sources = {
         "hf://datasets/evalstate/batch-demo/schema.json": '{"type":"object"}',
         "hf://datasets/evalstate/batch-demo/instructions.md": "Return the input as JSON.",
@@ -338,108 +400,47 @@ def test_batch_run_accepts_remote_template_instruction_and_schema(tmp_path, monk
 
     monkeypatch.setattr(source_resolver, "_read_hf_text_source", fake_read_hf_text_source)
 
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(input_path),
-            "--output",
-            str(output_path),
+    result = _invoke_batch(
+        tmp_path,
+        input_arg=input_path,
+        output_path=output_path,
+        extra_args=[
             "--json-schema",
             "hf://datasets/evalstate/batch-demo/schema.json",
             "--instruction",
             "hf://datasets/evalstate/batch-demo/instructions.md",
             "--template",
             "hf://datasets/evalstate/batch-demo/template.md",
-            "--model",
-            "passthrough",
             "--summary-output",
             str(summary_path),
-            "--no-final-summary",
         ],
     )
 
     assert result.exit_code == 0, result.output
-    record = json.loads(output_path.read_text(encoding="utf-8"))
-    assert record["result"] == {"id": "1", "x": 2}
-
+    assert json.loads(output_path.read_text(encoding="utf-8"))["result"] == {"id": "1", "x": 2}
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     assert summary["schema"] == "hf://datasets/evalstate/batch-demo/schema.json"
     assert summary["instruction"] == "hf://datasets/evalstate/batch-demo/instructions.md"
     assert summary["template"] == "hf://datasets/evalstate/batch-demo/template.md"
 
 
-def test_batch_run_rejects_prompt_and_template_together(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "rows.jsonl"
-    template_path = tmp_path / "row.md"
-    input_path.write_text('{"id":"1","x":2}\n', encoding="utf-8")
-    template_path.write_text("{{x}}", encoding="utf-8")
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(input_path),
-            "--prompt",
-            "prompt",
-            "--template",
-            str(template_path),
-            "--output",
-            str(tmp_path / "out.jsonl"),
-            "--model",
-            "passthrough",
-            "--no-final-summary",
-        ],
+def test_batch_run_without_schema_writes_text_result(tmp_path: Path) -> None:
+    input_path, output_path, _, template_path = _write_batch_files(
+        tmp_path, template="Plain {{id}} {{x}}"
     )
-
-    assert result.exit_code == 2
-    assert "--prompt and --template cannot be used together" in result.output
-
-
-def test_batch_run_without_schema_writes_text_result(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "rows.jsonl"
-    output_path = tmp_path / "out.jsonl"
     summary_path = tmp_path / "summary.json"
-    template_path = tmp_path / "row.md"
 
-    input_path.write_text('{"id":"1","x":2}\n', encoding="utf-8")
-    template_path.write_text("Plain {{id}} {{x}}", encoding="utf-8")
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(input_path),
-            "--output",
-            str(output_path),
+    result = _invoke_batch(
+        tmp_path,
+        input_arg=input_path,
+        output_path=output_path,
+        extra_args=[
             "--template",
             str(template_path),
-            "--model",
-            "passthrough",
             "--id-field",
             "id",
             "--summary-output",
             str(summary_path),
-            "--no-final-summary",
         ],
     )
 
@@ -447,132 +448,81 @@ def test_batch_run_without_schema_writes_text_result(tmp_path):
     record = json.loads(output_path.read_text(encoding="utf-8"))
     assert record["ok"] is True
     assert record["result"] == "Plain 1 2"
-    summary = json.loads(summary_path.read_text(encoding="utf-8"))
-    assert summary["output_mode"] == "text"
+    assert json.loads(summary_path.read_text(encoding="utf-8"))["output_mode"] == "text"
 
 
-def test_batch_run_accepts_hf_input_uri(monkeypatch, tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
+def test_batch_run_accepts_hf_input_uri(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     source = "hf://datasets/evalstate/example/data/train.jsonl"
-    output_path = tmp_path / "out.jsonl"
-    schema_path = tmp_path / "schema.json"
-    template_path = tmp_path / "row.md"
+    _, output_path, schema_path, template_path = _write_batch_files(
+        tmp_path, rows=None, schema='{"type":"object"}', template="{{row_json}}"
+    )
     filesystem = FakeHfFileSystem({source: b'{"id":"1","x":2}\n'})
     monkeypatch.setattr("fast_agent.batch.input._default_hf_filesystem", lambda: filesystem)
 
-    schema_path.write_text('{"type":"object"}', encoding="utf-8")
-    template_path.write_text("{{row_json}}", encoding="utf-8")
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            source,
-            "--output",
-            str(output_path),
+    result = _invoke_batch(
+        tmp_path,
+        input_arg=source,
+        output_path=output_path,
+        extra_args=[
             "--json-schema",
             str(schema_path),
             "--template",
             str(template_path),
-            "--model",
-            "passthrough",
             "--id-field",
             "id",
-            "--no-final-summary",
         ],
     )
 
     assert result.exit_code == 0, result.output
-    record = json.loads(output_path.read_text(encoding="utf-8"))
-    assert record["result"] == {"id": "1", "x": 2}
+    assert json.loads(output_path.read_text(encoding="utf-8"))["result"] == {"id": "1", "x": 2}
 
 
-def test_batch_run_accepts_parquet_input(monkeypatch, tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
+def test_batch_run_accepts_parquet_input(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     input_path = tmp_path / "rows.parquet"
-    output_path = tmp_path / "out.jsonl"
-    schema_path = tmp_path / "schema.json"
-    template_path = tmp_path / "row.md"
-
     input_path.write_bytes(b"not real parquet")
-    schema_path.write_text('{"type":"object"}', encoding="utf-8")
-    template_path.write_text("{{row_json}}", encoding="utf-8")
+    _, output_path, schema_path, template_path = _write_batch_files(
+        tmp_path, rows=None, schema='{"type":"object"}', template="{{row_json}}"
+    )
     monkeypatch.setattr(
         "fast_agent.batch.input._read_parquet_records",
         lambda sources, *, offset, limit, sql: [{"id": "1", "x": 2}],
     )
 
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(input_path),
-            "--output",
-            str(output_path),
+    result = _invoke_batch(
+        tmp_path,
+        input_arg=input_path,
+        output_path=output_path,
+        extra_args=[
             "--json-schema",
             str(schema_path),
             "--template",
             str(template_path),
-            "--model",
-            "passthrough",
             "--id-field",
             "id",
-            "--no-final-summary",
         ],
     )
 
     assert result.exit_code == 0, result.output
-    record = json.loads(output_path.read_text(encoding="utf-8"))
-    assert record["result"] == {"id": "1", "x": 2}
+    assert json.loads(output_path.read_text(encoding="utf-8"))["result"] == {"id": "1", "x": 2}
 
 
-def test_batch_run_parallel_merges_chunk_outputs(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "rows.jsonl"
-    output_path = tmp_path / "out.jsonl"
+def test_batch_run_parallel_merges_chunk_outputs(tmp_path: Path) -> None:
+    rows = "\n".join(json.dumps({"id": str(index), "x": index}) for index in range(4)) + "\n"
+    input_path, output_path, schema_path, template_path = _write_batch_files(
+        tmp_path, rows=rows, schema='{"type":"object"}', template="{{row_json}}"
+    )
     summary_path = tmp_path / "summary.json"
     work_dir = tmp_path / "work"
-    template_path = tmp_path / "row.md"
-    schema_path = tmp_path / "schema.json"
 
-    input_path.write_text(
-        "\n".join(json.dumps({"id": str(index), "x": index}) for index in range(4)) + "\n",
-        encoding="utf-8",
-    )
-    template_path.write_text("{{row_json}}", encoding="utf-8")
-    schema_path.write_text('{"type":"object"}', encoding="utf-8")
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(input_path),
-            "--output",
-            str(output_path),
+    result = _invoke_batch(
+        tmp_path,
+        input_arg=input_path,
+        output_path=output_path,
+        extra_args=[
             "--template",
             str(template_path),
             "--json-schema",
             str(schema_path),
-            "--model",
-            "passthrough",
             "--id-field",
             "id",
             "--parallel",
@@ -583,7 +533,6 @@ def test_batch_run_parallel_merges_chunk_outputs(tmp_path):
             str(summary_path),
             "--keep-temp",
             "--no-progress",
-            "--no-final-summary",
         ],
     )
 
@@ -602,66 +551,38 @@ def test_batch_run_parallel_merges_chunk_outputs(tmp_path):
     assert summary["failed_rows"] == 0
 
 
-def test_batch_run_parallel_resume_uses_saved_chunk_manifest(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "rows.jsonl"
-    output_path = tmp_path / "out.jsonl"
+def test_batch_run_parallel_resume_uses_saved_chunk_manifest(tmp_path: Path) -> None:
+    home = _make_home(tmp_path)
+    rows = "\n".join(json.dumps({"id": str(index), "x": index}) for index in range(6)) + "\n"
+    input_path, output_path, schema_path, template_path = _write_batch_files(
+        tmp_path, rows=rows, schema='{"type":"object"}', template="{{row_json}}"
+    )
     summary_path = tmp_path / "summary.json"
     work_dir = tmp_path / "work"
-    template_path = tmp_path / "row.md"
-    schema_path = tmp_path / "schema.json"
 
-    input_path.write_text(
-        "\n".join(json.dumps({"id": str(index), "x": index}) for index in range(6)) + "\n",
-        encoding="utf-8",
-    )
-    template_path.write_text("{{row_json}}", encoding="utf-8")
-    schema_path.write_text('{"type":"object"}', encoding="utf-8")
-
+    common_kwargs: dict[str, Any] = {
+        "input_path": input_path,
+        "output_path": output_path,
+        "schema_source": schema_path,
+        "template_source": template_path,
+        "model": "passthrough",
+        "id_field": "id",
+        "summary_output_path": summary_path,
+        "final_summary": False,
+        "home": home,
+        "work_dir": work_dir,
+        "keep_temp": True,
+        "progress": False,
+    }
     asyncio.run(
         run_parallel_structured_batch(
-            StructuredBatchOptions(
-                input_path=input_path,
-                output_path=output_path,
-                schema_source=schema_path,
-                template_source=template_path,
-                model="passthrough",
-                limit=4,
-                offset=1,
-                id_field="id",
-                summary_output_path=summary_path,
-                final_summary=False,
-                home=home,
-                parallel=2,
-                work_dir=work_dir,
-                keep_temp=True,
-                progress=False,
-            )
+            StructuredBatchOptions(**common_kwargs, limit=4, offset=1, parallel=2)
         )
     )
     output_path.unlink()
-
     asyncio.run(
         run_parallel_structured_batch(
-            StructuredBatchOptions(
-                input_path=input_path,
-                output_path=output_path,
-                schema_source=schema_path,
-                template_source=template_path,
-                model="passthrough",
-                limit=6,
-                offset=0,
-                resume=True,
-                id_field="id",
-                summary_output_path=summary_path,
-                final_summary=False,
-                home=home,
-                parallel=4,
-                work_dir=work_dir,
-                keep_temp=True,
-                progress=False,
-            )
+            StructuredBatchOptions(**common_kwargs, limit=6, offset=0, resume=True, parallel=4)
         )
     )
 
@@ -674,19 +595,11 @@ def test_batch_run_parallel_resume_uses_saved_chunk_manifest(tmp_path):
     assert summary["selected_rows"] == 4
 
 
-def test_batch_run_parallel_reports_aggregate_monitor_row_progress(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "rows.jsonl"
-    output_path = tmp_path / "out.jsonl"
-    summary_path = tmp_path / "summary.json"
-    work_dir = tmp_path / "work"
+def test_batch_run_parallel_reports_aggregate_monitor_row_progress(tmp_path: Path) -> None:
+    home = _make_home(tmp_path)
+    rows = "\n".join(json.dumps({"id": str(index), "x": index}) for index in range(4)) + "\n"
+    input_path, output_path, _, _ = _write_batch_files(tmp_path, rows=rows)
     monitor = RecordingBatchMonitor()
-
-    input_path.write_text(
-        "\n".join(json.dumps({"id": str(index), "x": index}) for index in range(4)) + "\n",
-        encoding="utf-8",
-    )
 
     asyncio.run(
         run_parallel_structured_batch(
@@ -695,11 +608,11 @@ def test_batch_run_parallel_reports_aggregate_monitor_row_progress(tmp_path):
                 output_path=output_path,
                 model="passthrough",
                 id_field="id",
-                summary_output_path=summary_path,
+                summary_output_path=tmp_path / "summary.json",
                 final_summary=False,
                 home=home,
                 parallel=2,
-                work_dir=work_dir,
+                work_dir=tmp_path / "work",
                 keep_temp=True,
                 progress=False,
                 monitor=monitor,
@@ -713,78 +626,23 @@ def test_batch_run_parallel_reports_aggregate_monitor_row_progress(tmp_path):
     assert row_progress[-1] == 4
 
 
-def test_batch_run_parallel_rejects_final_output_inside_work_dir(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "rows.jsonl"
-    work_dir = tmp_path / "work"
-    output_path = work_dir / "out.jsonl"
-    template_path = tmp_path / "row.md"
-
-    input_path.write_text('{"id":"1","x":2}\n{"id":"2","x":3}\n', encoding="utf-8")
-    template_path.write_text("{{row_json}}", encoding="utf-8")
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(input_path),
-            "--output",
-            str(output_path),
-            "--template",
-            str(template_path),
-            "--model",
-            "passthrough",
-            "--parallel",
-            "2",
-            "--work-dir",
-            str(work_dir),
-            "--no-final-summary",
-        ],
+def test_batch_run_export_traces_writes_row_trace_and_manifest(tmp_path: Path) -> None:
+    input_path, output_path, _, template_path = _write_batch_files(
+        tmp_path, template="Trace {{id}} {{x}}"
     )
-
-    assert result.exit_code != 0
-    assert "--output must be outside --work-dir for parallel batches" in result.output
-    assert not output_path.exists()
-
-
-def test_batch_run_export_traces_writes_row_trace_and_manifest(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "rows.jsonl"
-    output_path = tmp_path / "out.jsonl"
     trace_dir = tmp_path / "traces"
-    template_path = tmp_path / "row.md"
 
-    input_path.write_text('{"id":"1","x":2}\n', encoding="utf-8")
-    template_path.write_text("Trace {{id}} {{x}}", encoding="utf-8")
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(input_path),
-            "--output",
-            str(output_path),
+    result = _invoke_batch(
+        tmp_path,
+        input_arg=input_path,
+        output_path=output_path,
+        extra_args=[
             "--template",
             str(template_path),
-            "--model",
-            "passthrough",
             "--id-field",
             "id",
             "--export-traces",
             str(trace_dir),
-            "--no-final-summary",
         ],
     )
 
@@ -797,48 +655,31 @@ def test_batch_run_export_traces_writes_row_trace_and_manifest(tmp_path):
     assert manifest[0]["ok"] is True
     trace_name = manifest[0]["trace"]
     assert isinstance(trace_name, str)
-    trace_text = (trace_dir / trace_name).read_text(encoding="utf-8")
-    assert "Trace 1 2" in trace_text
+    assert "Trace 1 2" in (trace_dir / trace_name).read_text(encoding="utf-8")
 
 
-def test_batch_run_accepts_pydantic_schema_model(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "rows.jsonl"
-    output_path = tmp_path / "out.jsonl"
-    template_path = tmp_path / "row.md"
-    schema_module = tmp_path / "batch_schemas.py"
-
-    input_path.write_text('{"id":"1","x":2}\n', encoding="utf-8")
-    template_path.write_text("{{row_json}}", encoding="utf-8")
-    schema_module.write_text(
+def test_batch_run_accepts_pydantic_schema_model(tmp_path: Path) -> None:
+    input_path, output_path, _, template_path = _write_batch_files(
+        tmp_path, template="{{row_json}}"
+    )
+    (tmp_path / "batch_schemas.py").write_text(
         "from pydantic import BaseModel\n\nclass RowResult(BaseModel):\n    id: str\n    x: int\n",
         encoding="utf-8",
     )
 
     sys.path.insert(0, str(tmp_path))
     try:
-        result = CliRunner().invoke(
-            app,
-            [
-                "--no-update-check",
-                "--home",
-                str(home),
-                "batch",
-                "run",
-                "--input",
-                str(input_path),
-                "--output",
-                str(output_path),
+        result = _invoke_batch(
+            tmp_path,
+            input_arg=input_path,
+            output_path=output_path,
+            extra_args=[
                 "--schema-model",
                 "batch_schemas:RowResult",
                 "--template",
                 str(template_path),
-                "--model",
-                "passthrough",
                 "--id-field",
                 "id",
-                "--no-final-summary",
             ],
         )
     finally:
@@ -851,45 +692,31 @@ def test_batch_run_accepts_pydantic_schema_model(tmp_path):
     assert record["result"] == {"id": "1", "x": 2}
 
 
-def test_batch_run_card_mode_with_passthrough(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "rows.jsonl"
-    output_path = tmp_path / "out.jsonl"
-    schema_path = tmp_path / "schema.json"
+def test_batch_run_card_mode_with_passthrough(tmp_path: Path) -> None:
+    input_path, output_path, schema_path, template_path = _write_batch_files(
+        tmp_path, schema='{"type":"object"}', template="{{row_json}}"
+    )
     summary_path = tmp_path / "summary.json"
-    template_path = tmp_path / "row.md"
     card_path = tmp_path / "extractor.md"
-
-    input_path.write_text('{"id":"1","x":2}\n', encoding="utf-8")
-    schema_path.write_text('{"type":"object"}', encoding="utf-8")
-    template_path.write_text("{{row_json}}", encoding="utf-8")
     card_path.write_text(
         "---\nname: extractor\nmodel: passthrough\n---\n\nExtract row data.\n",
         encoding="utf-8",
     )
 
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
+    result = _invoke_batch(
+        tmp_path,
+        input_arg=input_path,
+        output_path=output_path,
+        model=None,
+        extra_args=[
             "--agent-card",
             str(card_path),
-            "--input",
-            str(input_path),
-            "--output",
-            str(output_path),
             "--json-schema",
             str(schema_path),
             "--template",
             str(template_path),
             "--summary-output",
             str(summary_path),
-            "--no-final-summary",
         ],
     )
 
@@ -903,186 +730,26 @@ def test_batch_run_card_mode_with_passthrough(tmp_path):
     assert summary["agent"] == "extractor"
 
 
-def test_batch_run_rejects_instruction_with_agent_card(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--agent-card",
-            str(tmp_path / "agent.md"),
-            "--instruction",
-            str(tmp_path / "instruction.md"),
-            "--input",
-            str(tmp_path / "rows.jsonl"),
-            "--output",
-            str(tmp_path / "out.jsonl"),
-            "--json-schema",
-            str(tmp_path / "schema.json"),
-            "--no-final-summary",
-        ],
+def test_batch_run_accepts_shell_runtime_flag(tmp_path: Path) -> None:
+    input_path, output_path, schema_path, template_path = _write_batch_files(
+        tmp_path, schema='{"type":"object"}', template="{{row_json}}"
     )
-
-    assert result.exit_code != 0
-    assert "--agent-card and --instruction cannot be used together" in result.output
-
-
-def test_batch_run_rejects_agent_without_agent_card(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--agent",
-            "extractor",
-            "--input",
-            str(tmp_path / "rows.jsonl"),
-            "--output",
-            str(tmp_path / "out.jsonl"),
-            "--json-schema",
-            str(tmp_path / "schema.json"),
-            "--no-final-summary",
-        ],
-    )
-
-    assert result.exit_code != 0
-    assert "--agent requires --agent-card" in result.output
-
-
-def test_batch_run_rejects_sql_with_limit(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(tmp_path / "rows.parquet"),
-            "--output",
-            str(tmp_path / "out.jsonl"),
-            "--sql",
-            "SELECT * FROM input",
-            "--limit",
-            "1",
-            "--no-final-summary",
-        ],
-    )
-
-    assert result.exit_code != 0
-    assert "--sql cannot be used with --limit, --offset, or --sample" in result.output
-
-
-def test_batch_run_accepts_shell_runtime_flag(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-    input_path = tmp_path / "rows.jsonl"
-    output_path = tmp_path / "out.jsonl"
-    schema_path = tmp_path / "schema.json"
     summary_path = tmp_path / "summary.json"
-    template_path = tmp_path / "row.md"
 
-    input_path.write_text('{"id":"1","x":2}\n', encoding="utf-8")
-    schema_path.write_text('{"type":"object"}', encoding="utf-8")
-    template_path.write_text("{{row_json}}", encoding="utf-8")
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
+    result = _invoke_batch(
+        tmp_path,
+        input_arg=input_path,
+        output_path=output_path,
+        extra_args=[
             "-x",
-            "--input",
-            str(input_path),
-            "--output",
-            str(output_path),
             "--json-schema",
             str(schema_path),
             "--template",
             str(template_path),
-            "--model",
-            "passthrough",
             "--summary-output",
             str(summary_path),
-            "--no-final-summary",
         ],
     )
 
     assert result.exit_code == 0, result.output
-    summary = json.loads(summary_path.read_text(encoding="utf-8"))
-    assert summary["shell_runtime"] is True
-
-
-def test_batch_run_hf_dataset_requires_export_traces(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(tmp_path / "rows.jsonl"),
-            "--output",
-            str(tmp_path / "out.jsonl"),
-            "--hf-dataset",
-            "owner/dataset",
-            "--no-final-summary",
-        ],
-    )
-
-    assert result.exit_code != 0
-    assert "--hf-dataset requires --export-traces" in result.output
-
-
-def test_batch_run_treats_blank_hf_dataset_as_missing_for_dataset_path(tmp_path):
-    home = tmp_path / "env"
-    home.mkdir()
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "--no-update-check",
-            "--home",
-            str(home),
-            "batch",
-            "run",
-            "--input",
-            str(tmp_path / "rows.jsonl"),
-            "--output",
-            str(tmp_path / "out.jsonl"),
-            "--export-traces",
-            str(tmp_path / "traces"),
-            "--hf-dataset",
-            "   ",
-            "--hf-dataset-path",
-            "runs/",
-            "--no-final-summary",
-        ],
-    )
-
-    assert result.exit_code != 0
-    assert "--hf-dataset-path requires --hf-dataset" in result.output
+    assert json.loads(summary_path.read_text(encoding="utf-8"))["shell_runtime"] is True

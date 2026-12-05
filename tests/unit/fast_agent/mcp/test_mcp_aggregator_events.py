@@ -21,7 +21,38 @@ class _BaseAggregator(MCPAggregator):
 
 @pytest.mark.asyncio
 async def test_events_extension_routes_requests_to_the_named_server() -> None:
-    calls: list[tuple[str, str, str, str, dict[str, Any] | None]] = []
+    calls: list[tuple[str, str, str, bool, bool, dict[str, Any]]] = []
+
+    class _FakeClient:
+        async def list_events(self, *, cursor: str | None = None) -> ListEventsResult:
+            calls.append(("client", "list_events", "", True, True, {"cursor": cursor}))
+            return ListEventsResult(events=[])
+
+        async def poll_events(
+            self,
+            name: str,
+            arguments: dict[str, Any] | None = None,
+            *,
+            cursor: str | None = None,
+            max_age_ms: int | None = None,
+            max_events: int | None = None,
+        ) -> PollEventsResult:
+            calls.append(
+                (
+                    "client",
+                    "poll_events",
+                    name,
+                    True,
+                    False,
+                    {
+                        "arguments": arguments,
+                        "cursor": cursor,
+                        "max_age_ms": max_age_ms,
+                        "max_events": max_events,
+                    },
+                )
+            )
+            return PollEventsResult(cursor="c1")
 
     class _EventsAggregator(_BaseAggregator):
         async def get_capabilities(self, server_name: str) -> ServerCapabilities:
@@ -30,21 +61,23 @@ async def test_events_extension_routes_requests_to_the_named_server() -> None:
                 {"extensions": {"io.modelcontextprotocol/events": {}}}
             )
 
-        async def _execute_on_server(
+        async def run_on_server(
             self,
             server_name: str,
+            call: Any,
+            *,
             operation_type: str,
-            operation_name: str,
-            method_name: str,
-            method_args=None,
-            error_factory=None,
-            progress_callback=None,
-        ):
-            del error_factory, progress_callback
-            calls.append((server_name, operation_type, operation_name, method_name, method_args))
-            if method_name == "list_events":
-                return ListEventsResult(events=[])
-            return PollEventsResult(cursor="c1")
+            operation_name: str = "",
+            detail_label: str | None = None,
+            replay_safe: bool = False,
+            interactive: bool = True,
+            error_factory: Any = None,
+        ) -> Any:
+            del detail_label, error_factory
+            calls.append(
+                (server_name, operation_type, operation_name, replay_safe, interactive, {})
+            )
+            return await call(_FakeClient())
 
     aggregator = _EventsAggregator(
         server_names=["demo"], connection_persistence=False, context=Context()
@@ -66,22 +99,27 @@ async def test_events_extension_routes_requests_to_the_named_server() -> None:
 
     assert polled.cursor == "c1"
     assert calls == [
-        ("demo", "events/list", "", "list_events", None),
-        ("demo", "events/list", "", "list_events", {"cursor": "page-2"}),
+        ("demo", "events/list", "", True, True, {}),
+        ("client", "list_events", "", True, True, {"cursor": None}),
+        ("demo", "events/list", "", True, True, {}),
+        ("client", "list_events", "", True, True, {"cursor": "page-2"}),
+        ("demo", "events/poll", "job.status_changed", True, False, {}),
         (
-            "demo",
-            "events/poll",
-            "job.status_changed",
+            "client",
             "poll_events",
-            {"name": "job.status_changed", "arguments": {}},
+            "job.status_changed",
+            True,
+            False,
+            {"arguments": {}, "cursor": None, "max_age_ms": None, "max_events": None},
         ),
+        ("demo", "events/poll", "job.status_changed", True, False, {}),
         (
-            "demo",
-            "events/poll",
-            "job.status_changed",
+            "client",
             "poll_events",
+            "job.status_changed",
+            True,
+            False,
             {
-                "name": "job.status_changed",
                 "arguments": {"job_id": "job-1"},
                 "cursor": "c0",
                 "max_age_ms": 300_000,
@@ -127,8 +165,8 @@ async def test_events_guards_reject_before_dispatch(method: str, capabilities) -
 
 @pytest.mark.asyncio
 async def test_take_event_prompt_messages_clears_toolbar_pending_count() -> None:
+    from fast_agent.mcp.background_wake import is_mcp_wake_message
     from fast_agent.mcp.events_extension import EventDescriptor, EventOccurrence
-    from fast_agent.mcp.events_subscriptions import is_mcp_events_message
     from fast_agent.ui import notification_tracker
 
     class _SubscribedAggregator(_BaseAggregator):
@@ -177,7 +215,7 @@ async def test_take_event_prompt_messages_clears_toolbar_pending_count() -> None
 
         messages = aggregator.take_event_prompt_messages()
         assert len(messages) == 1
-        assert is_mcp_events_message(messages[0])
+        assert is_mcp_wake_message(messages[0])
         assert notification_tracker.get_counts_by_type() == {"tool_update": 1}
     finally:
         await aggregator.events.aclose()
@@ -339,12 +377,12 @@ async def test_declared_events_pass_once_every_and_origin_and_aggregator_wake_he
         with pytest.raises(ValueError, match="declared-owned"):
             await aggregator.events.unsubscribe(sub.key, origin="model")
 
-        # Wake budget helpers pass through to EventSubscriptionManager.
-        for _ in range(aggregator.events.max_consecutive_wakes):
-            aggregator.record_event_wake_turn()
-        assert aggregator.event_wake_paused is True
-        aggregator.reset_event_wake_budget()
-        assert aggregator.event_wake_paused is False
+        # Wake budget lives on aggregator.background_wake.
+        for _ in range(aggregator.background_wake.max_consecutive_wakes):
+            aggregator.background_wake.record_wake_turn()
+        assert aggregator.background_wake.wake_paused is True
+        aggregator.background_wake.reset_wake_budget()
+        assert aggregator.background_wake.wake_paused is False
     finally:
         await aggregator.close()
 
@@ -357,26 +395,33 @@ async def test_interactive_prompt_does_not_reset_wake_budget_on_hc_messages(
 
     from fast_agent.agents.agent_types import AgentType
     from fast_agent.core.agent_app import AgentRefreshResult
+    from fast_agent.mcp.background_wake import BackgroundWake
     from fast_agent.ui import interactive_prompt
     from fast_agent.ui.interactive_prompt import InteractivePrompt
+
+    class _TrackingWake(BackgroundWake):
+        def __init__(self, agent: _BudgetAgent) -> None:
+            super().__init__()
+            self._agent = agent
+
+        def record_wake_turn(self) -> None:
+            self._agent.records += 1
+            super().record_wake_turn()
+
+        def reset_wake_budget(self) -> None:
+            self._agent.resets += 1
+            super().reset_wake_budget()
 
     class _BudgetAgent:
         def __init__(self) -> None:
             self.message_history: list[Any] = []
             self.resets = 0
             self.records = 0
+            self._wake = _TrackingWake(self)
 
-        def take_event_prompt_messages(self) -> list[Any]:
-            return []
-
-        async def wait_for_event_wake(self) -> None:
-            return None
-
-        def record_event_wake_turn(self) -> None:
-            self.records += 1
-
-        def reset_event_wake_budget(self) -> None:
-            self.resets += 1
+        @property
+        def background_wake(self) -> BackgroundWake:
+            return self._wake
 
     class _App:
         def __init__(self) -> None:
@@ -714,3 +759,212 @@ async def test_notification_tracker_count_stays_bounded_at_inbox_cap() -> None:
     finally:
         await aggregator.close()
         notification_tracker.clear()
+
+
+@pytest.mark.asyncio
+async def test_suppress_interactive_oauth_uses_stored_token_and_skips_401_authorization() -> None:
+    import httpx2 as httpx
+    from mcp.shared.auth import OAuthClientMetadata, OAuthToken
+    from pydantic import AnyUrl
+
+    from fast_agent.mcp.oauth_client import (
+        InMemoryTokenStorage,
+        OAuthClientProvider,
+        is_interactive_oauth_allowed,
+        suppress_interactive_oauth,
+    )
+
+    storage = InMemoryTokenStorage()
+    await storage.set_tokens(
+        OAuthToken(
+            access_token="stored-secret-token",
+            token_type="Bearer",
+            expires_in=3600,
+        )
+    )
+    auth_calls = 0
+
+    async def _fail_redirect(_url: str) -> None:
+        nonlocal auth_calls
+        auth_calls += 1
+        raise AssertionError("Interactive redirect must not be triggered")
+
+    async def _fail_callback() -> tuple[str, str | None]:
+        raise AssertionError("Interactive callback must not be triggered")
+
+    provider = OAuthClientProvider(
+        server_url="https://example.test/mcp",
+        discovery_server_url="https://example.test/mcp",
+        client_metadata=OAuthClientMetadata(
+            client_name="test",
+            redirect_uris=[AnyUrl("http://127.0.0.1:8080/callback")],
+        ),
+        storage=storage,
+        redirect_handler=_fail_redirect,
+        callback_handler=_fail_callback,
+    )
+
+    # (a) Stored OAuth token is attached silently under suppress_interactive_oauth()
+    assert is_interactive_oauth_allowed() is True
+    with suppress_interactive_oauth():
+        assert is_interactive_oauth_allowed() is False
+        req = httpx.Request("POST", "https://example.test/mcp")
+        flow = provider.async_auth_flow(req)
+        sent = await anext(flow)
+        assert sent.headers.get("Authorization") == "Bearer stored-secret-token"
+        with pytest.raises(StopAsyncIteration):
+            await flow.asend(httpx.Response(200, request=sent))
+
+        # (b) 401 under suppress_interactive_oauth() does NOT enter _perform_authorization()
+        req401 = httpx.Request("POST", "https://example.test/mcp")
+        flow401 = provider.async_auth_flow(req401)
+        sent401 = await anext(flow401)
+        assert sent401.headers.get("Authorization") == "Bearer stored-secret-token"
+        with pytest.raises(StopAsyncIteration):
+            await flow401.asend(
+                httpx.Response(
+                    401,
+                    request=sent401,
+                    headers={"WWW-Authenticate": 'Bearer realm="mcp"'},
+                )
+            )
+    assert auth_calls == 0
+    assert is_interactive_oauth_allowed() is True
+
+
+@pytest.mark.asyncio
+async def test_poll_events_uses_cached_capabilities_and_runs_non_interactively() -> None:
+    from fast_agent.mcp.oauth_client import is_interactive_oauth_allowed
+
+    observed_interactive_allowed: list[bool] = []
+
+    class _FakeClient:
+        async def poll_events(
+            self, name: str, arguments: dict[str, Any], **_kwargs: Any
+        ) -> PollEventsResult:
+            del name, arguments
+            observed_interactive_allowed.append(is_interactive_oauth_allowed())
+            return PollEventsResult(cursor="c1", next_poll_ms=5000)
+
+    class _CachedCapsAggregator(_BaseAggregator):
+        def cached_capabilities(self, server_name: str) -> ServerCapabilities | None:
+            assert server_name == "demo"
+            return ServerCapabilities.model_validate(
+                {"extensions": {"io.modelcontextprotocol/events": {}}}
+            )
+
+        async def get_capabilities(self, server_name: str) -> ServerCapabilities | None:
+            raise AssertionError(
+                f"get_capabilities should not be called when cached ({server_name})"
+            )
+
+        async def _execute_initial_server_operation(
+            self, server_name: str, try_execute: Any
+        ) -> Any:
+            assert server_name == "demo"
+            return await try_execute(_FakeClient())
+
+    aggregator = _CachedCapsAggregator(
+        server_names=["demo"], connection_persistence=False, context=Context()
+    )
+    result = await aggregator.poll_events("demo", "job.status_changed")
+    assert result.cursor == "c1"
+    assert observed_interactive_allowed == [False]
+
+    # Cold path: load_servers() and uncached get_capabilities() also run with interactive OAuth suppressed
+    cold_flags: list[tuple[str, bool]] = []
+
+    class _ColdAggregator(MCPAggregator):
+        async def load_servers(self, force_connect: bool = False) -> None:
+            del force_connect
+            cold_flags.append(("load_servers", is_interactive_oauth_allowed()))
+            self.initialized = True
+
+        async def get_capabilities(self, server_name: str) -> ServerCapabilities | None:
+            assert server_name == "demo"
+            cold_flags.append(("get_capabilities", is_interactive_oauth_allowed()))
+            return ServerCapabilities.model_validate(
+                {"extensions": {"io.modelcontextprotocol/events": {}}}
+            )
+
+        async def _execute_initial_server_operation(
+            self, server_name: str, try_execute: Any
+        ) -> Any:
+            assert server_name == "demo"
+            return await try_execute(_FakeClient())
+
+    cold = _ColdAggregator(server_names=["demo"], connection_persistence=False, context=Context())
+    assert cold.initialized is False
+    assert is_interactive_oauth_allowed() is True
+    cold_result = await cold.poll_events("demo", "job.status_changed")
+    assert cold_result.cursor == "c1"
+    assert cold_flags == [("load_servers", False), ("get_capabilities", False)]
+    assert is_interactive_oauth_allowed() is True
+
+
+@pytest.mark.asyncio
+async def test_open_event_stream_does_not_replay_on_connection_error() -> None:
+    attempts = 0
+
+    class _FailingStreamClient:
+        async def open_event_stream(
+            self, name: str, arguments: dict[str, Any], **_kwargs: Any
+        ) -> Any:
+            nonlocal attempts
+            del name, arguments
+            attempts += 1
+            raise ConnectionError("socket reset")
+
+    class _StreamAggregator(_BaseAggregator):
+        def cached_capabilities(self, server_name: str) -> ServerCapabilities | None:
+            assert server_name == "demo"
+            return ServerCapabilities.model_validate(
+                {"extensions": {"io.modelcontextprotocol/events": {}}}
+            )
+
+        async def _execute_initial_server_operation(
+            self, server_name: str, try_execute: Any
+        ) -> Any:
+            assert server_name == "demo"
+            return await try_execute(_FailingStreamClient())
+
+        async def _reconnect_and_replay_server_operation(
+            self, server_name: str, try_execute: Any
+        ) -> Any:
+            raise AssertionError("open_event_stream must not replay on ConnectionError")
+
+    aggregator = _StreamAggregator(
+        server_names=["demo"], connection_persistence=False, context=Context()
+    )
+    with pytest.raises(ConnectionError, match="socket reset"):
+        await aggregator.open_event_stream("demo", "job.status_changed")
+    assert attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_events_tool_status_reflects_background_wake_budget() -> None:
+    import json
+
+    from fast_agent.tools.events_tool import execute_events_tool
+
+    aggregator = _BaseAggregator(
+        server_names=["demo"], connection_persistence=False, context=Context()
+    )
+    for _ in range(aggregator.background_wake.max_consecutive_wakes):
+        aggregator.background_wake.record_wake_turn()
+    assert aggregator.background_wake.wake_paused is True
+    assert aggregator.events.wake_paused is True
+
+    from mcp_types import TextContent
+
+    result = await execute_events_tool(aggregator, {"action": "status"})
+    assert result.is_error is not True
+    assert isinstance(result.content[0], TextContent)
+    payload = json.loads(result.content[0].text)
+    assert payload["wake_paused"] is True
+
+    aggregator.background_wake.reset_wake_budget()
+    result_after = await execute_events_tool(aggregator, {"action": "status"})
+    assert isinstance(result_after.content[0], TextContent)
+    payload_after = json.loads(result_after.content[0].text)
+    assert payload_after["wake_paused"] is False

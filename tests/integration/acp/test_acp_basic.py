@@ -9,6 +9,13 @@ import pytest
 from acp.exceptions import RequestError
 from acp.schema import TextContentBlock
 
+from tests.support.acp_helpers import (
+    get_session_update_type as _get_session_update_type,
+)
+from tests.support.acp_helpers import (
+    get_stop_reason as _get_stop_reason,
+)
+
 TEST_DIR = Path(__file__).parent
 if str(TEST_DIR) not in sys.path:
     sys.path.append(str(TEST_DIR))
@@ -43,15 +50,6 @@ def _structured_meta(schema: dict[str, Any] | None = None) -> dict[str, Any]:
             }
         }
     }
-
-
-def _get_session_update_type(update: Any) -> str | None:
-    # The update can be either an object with sessionUpdate attr or a dict with sessionUpdate key
-    if hasattr(update, "sessionUpdate"):
-        return update.sessionUpdate
-    if isinstance(update, dict):
-        return update.get("sessionUpdate")
-    return None
 
 
 async def _wait_for_session_update_type(
@@ -238,21 +236,6 @@ async def test_acp_structured_output_rejects_slash_commands(
             prompt=[TextContentBlock(text="/tools")],
             **structured_meta,
         )
-
-
-async def _wait_for_notifications(client: TestClient, timeout: float = 2.0) -> None:
-    """Wait for the ACP client to receive at least one sessionUpdate."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while loop.time() < deadline:
-        if client.notifications:
-            return
-        await asyncio.sleep(0.05)
-    raise AssertionError("Expected streamed session updates")
-
-
-def _get_stop_reason(response: object) -> str | None:
-    return getattr(response, "stop_reason", None) or getattr(response, "stopReason", None)
 
 
 @pytest.mark.integration

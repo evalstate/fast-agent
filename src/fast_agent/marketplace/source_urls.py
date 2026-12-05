@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping, Sequence  # noqa: TC003 - runtime type hints
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -18,6 +19,7 @@ from fast_agent.utils.text import strip_casefold, strip_str_to_none
 
 _GITHUB_WEB_HOSTS = frozenset({"github.com", "www.github.com"})
 GITHUB_RAW_HOST = "raw.githubusercontent.com"
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _GITHUB_SOURCE_PATH_ANCHORS = frozenset(
     {
         ".claude-plugin",
@@ -211,6 +213,9 @@ def _split_github_ref_and_path(parts: "Sequence[str]") -> tuple[str, str] | None
     if len(parts) < 2:
         return None
 
+    if _COMMIT_SHA_RE.fullmatch(parts[0]):
+        return _github_ref_path_split(parts, repo_path_index=1)
+
     if parts[0] in _GITHUB_COMMON_SINGLE_SEGMENT_REFS:
         return _github_ref_path_split(parts, repo_path_index=1)
 
@@ -293,6 +298,29 @@ def parse_github_url(url: str | None) -> ParsedGitHubUrl | None:
         repo_ref=parsed.repo_ref,
         repo_path=decoded_path,
     )
+
+
+def resolve_tracking_marketplace_url(
+    source_url: str | None,
+    *,
+    repo_url: str | None = None,
+    repo_ref: str | None,
+) -> str | None:
+    """Unpin a commit-SHA GitHub marketplace URL when a moving tracking ref is known."""
+    if source_url is None or not repo_ref or _COMMIT_SHA_RE.fullmatch(repo_ref):
+        return source_url
+    parsed = parse_github_url(source_url)
+    if parsed is None or parsed.repo_ref is None or not _COMMIT_SHA_RE.fullmatch(parsed.repo_ref):
+        return source_url
+    if repo_url is not None:
+        normalized_repo_url = repo_url.rstrip("/")
+        if normalized_repo_url.endswith(".git"):
+            normalized_repo_url = normalized_repo_url[:-4]
+        if parsed.repo_url.casefold() != normalized_repo_url.casefold():
+            return source_url
+    org_repo = parsed.repo_url.removeprefix("https://github.com/")
+    encoded_path = "/".join(quote(part, safe="") for part in parsed.repo_path.split("/"))
+    return f"https://{GITHUB_RAW_HOST}/{org_repo}/{quote(repo_ref, safe='/')}/{encoded_path}"
 
 
 def _parsed_github_source(

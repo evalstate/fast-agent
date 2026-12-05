@@ -601,15 +601,18 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
         finally:
             temp_path.unlink(missing_ok=True)
 
-    def attach_agent_tools(self, parent_name: str, child_names: Sequence[str]) -> list[str]:
-        """Attach loaded agents to a parent agent via Agents-as-Tools."""
+    def _agents_as_tools_parent(self, parent_name: str) -> AgentCardData:
         parent_data = self.agents.get(parent_name)
         if not parent_data:
             raise AgentConfigError(f"Agent '{parent_name}' not found")
 
         if parent_data.get("type") not in ("basic", "custom"):
             raise AgentConfigError(f"Agent '{parent_name}' does not support agents-as-tools")
+        return parent_data
 
+    def attach_agent_tools(self, parent_name: str, child_names: Sequence[str]) -> list[str]:
+        """Attach loaded agents to a parent agent via Agents-as-Tools."""
+        parent_data = self._agents_as_tools_parent(parent_name)
         missing = [
             name for name in child_names if name and name != parent_name and name not in self.agents
         ]
@@ -637,13 +640,7 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
 
     def detach_agent_tools(self, parent_name: str, child_names: Sequence[str]) -> list[str]:
         """Detach agents-as-tools from a parent agent."""
-        parent_data = self.agents.get(parent_name)
-        if not parent_data:
-            raise AgentConfigError(f"Agent '{parent_name}' not found")
-
-        if parent_data.get("type") not in ("basic", "custom"):
-            raise AgentConfigError(f"Agent '{parent_name}' does not support agents-as-tools")
-
+        parent_data = self._agents_as_tools_parent(parent_name)
         existing = list(parent_data.get("child_agents") or [])
         removed: list[str] = []
         for name in child_names:
@@ -654,7 +651,8 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
             removed.append(name)
 
         if removed:
-            pruned = [name for name in existing if name not in set(removed)]
+            removed_names = set(removed)
+            pruned = [name for name in existing if name not in removed_names]
             if pruned:
                 parent_data["child_agents"] = pruned
             else:

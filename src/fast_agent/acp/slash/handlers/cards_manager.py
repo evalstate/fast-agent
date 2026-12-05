@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
+from fast_agent.acp.slash.command_runner import run_shared_command
 from fast_agent.commands.command_catalog import normalize_command_action
 from fast_agent.commands.command_discovery import render_direct_command_help
 from fast_agent.commands.handlers import cards_manager as cards_handlers
 from fast_agent.utils.action_normalization import split_action_arguments
 
 if TYPE_CHECKING:
-    from fast_agent.acp.command_io import ACPCommandIO
     from fast_agent.acp.slash_commands import SlashCommandHandler
 
 
@@ -26,17 +26,15 @@ async def handle_packs(handler: "SlashCommandHandler", arguments: str | None = N
 
     action, remainder = _parse_packs_arguments(arguments)
 
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
+    heading = "packs" if action == "list" else f"packs {action}"
     try:
-        outcome = await cards_handlers.handle_cards_command(
-            ctx,
+        return await run_shared_command(
+            handler,
+            heading,
+            cards_handlers.handle_cards_command,
             agent_name=handler.current_agent_name,
             action=action,
             argument=remainder or None,
         )
     except Exception as exc:
         return f"# packs\n\nFailed to execute /packs: {exc}"
-
-    heading = "packs" if action == "list" else f"packs {action}"
-    return handler._format_outcome_as_markdown(outcome, heading, io=io)

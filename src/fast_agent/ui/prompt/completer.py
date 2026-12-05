@@ -288,6 +288,7 @@ class AgentCompleter(Completer):
             "environment": "List configured execution environments",
             "process": "Show, attach, or terminate shell processes",
             "events": _catalog_command_description("events"),
+            "tasks": _catalog_command_description("tasks"),
             "resume": "Resume the last session or specified session id",
             "session": "Manage sessions (/session list|new|resume|title|fork|delete|pin|unpin|export)",
             "card": _catalog_command_description("card"),
@@ -622,52 +623,35 @@ class AgentCompleter(Completer):
             values = ["adaptive" if value == "auto" else value for value in values]
         return values
 
-    def _supports_task_budget_setting(self) -> bool:
+    def _llm_supports(self, predicate: Callable[[FastAgentLLMProtocol], bool]) -> bool:
         llm = self._current_agent_llm()
-        if llm is None:
-            return False
-        return resolve_task_budget_supported(llm)
+        return llm is not None and predicate(llm)
+
+    def _supports_task_budget_setting(self) -> bool:
+        return self._llm_supports(resolve_task_budget_supported)
 
     def _resolve_task_budget_values(self) -> list[str]:
-        if not self._supports_task_budget_setting():
-            return []
-        return ["off", "20k", "64k", "128k", "256k"]
+        return ["off", "20k", "64k", "128k", "256k"] if self._supports_task_budget_setting() else []
 
     def _resolve_verbosity_values(self) -> list[str]:
         llm = self._current_agent_llm()
-        if not llm:
-            return []
-        return available_text_verbosity_values(resolve_text_verbosity_spec(llm))
+        return available_text_verbosity_values(resolve_text_verbosity_spec(llm)) if llm else []
 
     def _supports_web_search_setting(self) -> bool:
-        llm = self._current_agent_llm()
-        if llm is None:
-            return False
-        return model_handlers.model_supports_web_search(llm)
+        return self._llm_supports(model_handlers.model_supports_web_search)
 
     def _supports_x_search_setting(self) -> bool:
-        llm = self._current_agent_llm()
-        if llm is None:
-            return False
-        return model_handlers.model_supports_x_search(llm)
+        return self._llm_supports(model_handlers.model_supports_x_search)
 
     def _supports_service_tier_setting(self) -> bool:
-        llm = self._current_agent_llm()
-        if llm is None:
-            return False
-        return model_handlers.model_supports_service_tier(llm)
+        return self._llm_supports(model_handlers.model_supports_service_tier)
 
     def _resolve_service_tier_values(self) -> list[str]:
         llm = self._current_agent_llm()
-        if llm is None:
-            return []
-        return list(model_handlers.service_tier_command_values(llm))
+        return list(model_handlers.service_tier_command_values(llm)) if llm is not None else []
 
     def _supports_web_fetch_setting(self) -> bool:
-        llm = self._current_agent_llm()
-        if llm is None:
-            return False
-        return model_handlers.model_supports_web_fetch(llm)
+        return self._llm_supports(model_handlers.model_supports_web_fetch)
 
     def _complete_history_rewind(self, partial: str):
         user_turns = self._iter_user_turns()
@@ -1152,14 +1136,14 @@ class AgentCompleter(Completer):
             for completion in self._complete_shell_paths(partial, delete_len)
         ]
 
-    def _complete_shell_paths(self, partial: str, delete_len: int, max_results: int = 100):
-        """Complete file/directory paths for shell commands.
-
-        Args:
-            partial: The partial path to complete.
-            delete_len: Number of characters to delete for the completion.
-            max_results: Maximum number of completions to yield (default 100).
-        """
+    def _iter_directory_path_completions(
+        self,
+        partial: str,
+        *,
+        delete_len: int,
+        max_results: int | None = None,
+        transform_text: Callable[[str], str] | None = None,
+    ):
         resolved = self._resolve_completion_search(partial)
         if not resolved:
             return
@@ -1171,7 +1155,7 @@ class AgentCompleter(Completer):
         try:
             count = 0
             for entry in sorted(search_dir.iterdir()):
-                if count >= max_results:
+                if max_results is not None and count >= max_results:
                     break
                 name = entry.name
                 if name.startswith(".") and not prefix.startswith("."):
@@ -1179,25 +1163,26 @@ class AgentCompleter(Completer):
                 if not starts_with_casefold(name, prefix):
                     continue
 
-                completion_text = f"{completion_prefix}{name}" if completion_prefix else name
-
-                if entry.is_dir():
-                    yield Completion(
-                        completion_text + "/",
-                        start_position=-delete_len,
-                        display=name + "/",
-                        display_meta="directory",
-                    )
-                else:
-                    yield Completion(
-                        completion_text,
-                        start_position=-delete_len,
-                        display=name,
-                        display_meta="file",
-                    )
+                is_dir = entry.is_dir()
+                suffix = "/" if is_dir else ""
+                completion_text = (
+                    f"{completion_prefix}{name}" if completion_prefix else name
+                ) + suffix
+                yield Completion(
+                    transform_text(completion_text) if transform_text else completion_text,
+                    start_position=-delete_len,
+                    display=name + suffix,
+                    display_meta="directory" if is_dir else "file",
+                )
                 count += 1
         except (PermissionError, FileNotFoundError, NotADirectoryError):
             pass
+
+    def _complete_shell_paths(self, partial: str, delete_len: int, max_results: int = 100):
+        """Complete file/directory paths for shell commands."""
+        yield from self._iter_directory_path_completions(
+            partial, delete_len=delete_len, max_results=max_results
+        )
 
     def _complete_local_attachment_paths(self, partial: str) -> list[Completion]:
         decoded_partial = unquote(partial)
@@ -1211,38 +1196,13 @@ class AgentCompleter(Completer):
             except ValueError:
                 return []
 
-        resolved = self._resolve_completion_search(decoded_partial)
-        if not resolved:
-            return []
-
-        search_dir = resolved.search_dir
-        prefix = resolved.prefix
-        completion_prefix = resolved.completion_prefix
-        completions: list[Completion] = []
-        try:
-            for entry in sorted(search_dir.iterdir()):
-                name = entry.name
-                if name.startswith(".") and not prefix.startswith("."):
-                    continue
-                if not starts_with_casefold(name, prefix):
-                    continue
-
-                completion_text = f"{completion_prefix}{name}" if completion_prefix else name
-                if entry.is_dir():
-                    completion_text += "/"
-
-                completions.append(
-                    Completion(
-                        encode_local_attachment_reference(completion_text),
-                        start_position=-len(partial),
-                        display=name + ("/" if entry.is_dir() else ""),
-                        display_meta="directory" if entry.is_dir() else "file",
-                    )
-                )
-        except (PermissionError, FileNotFoundError, NotADirectoryError):
-            return []
-
-        return completions
+        return list(
+            self._iter_directory_path_completions(
+                decoded_partial,
+                delete_len=len(partial),
+                transform_text=encode_local_attachment_reference,
+            )
+        )
 
     def _complete_subcommands(
         self,
@@ -1698,6 +1658,94 @@ class AgentCompleter(Completer):
 
         uris = self._server_result_list(result, server_name)
         return [str(uri) for uri in uris]
+
+    def _list_mcp_prompt_entries(self) -> list[tuple[str, str, str]]:
+        """Return cached (server_name, prompt_name, description) tuples for the active agent."""
+        cache_key = ("mcp_prompts", self.current_agent)
+        cached = self._completion_cache_get(cache_key)
+        if cached is not None:
+            return [
+                (
+                    str(c.display_text),
+                    c.text,
+                    str(c.display_meta_text),
+                )
+                for c in cached
+            ]
+
+        agent = self._current_agent_object()
+        if agent is None:
+            return []
+
+        from typing import Protocol, runtime_checkable
+
+        @runtime_checkable
+        class _PromptLister(Protocol):
+            async def list_prompts(self) -> Mapping[str, list[Any]]: ...
+
+        if not isinstance(agent, _PromptLister):
+            return []
+
+        raw = self._run_async_completion(agent.list_prompts)
+        if not isinstance(raw, Mapping):
+            return []
+
+        entries: list[tuple[str, str, str]] = []
+        cache_items: list[Completion] = []
+        for server_name, prompts in raw.items():
+            if not isinstance(prompts, list):
+                continue
+            for prompt in prompts:
+                if not prompt.name:
+                    continue
+                desc = " ".join(prompt.description.split()) if prompt.description else ""
+                entries.append((str(server_name), prompt.name, desc))
+                cache_items.append(
+                    Completion(prompt.name, display=str(server_name), display_meta=desc)
+                )
+
+        self._completion_cache_put(cache_key, cache_items)
+        return entries
+
+    def _complete_mcp_prompts(self, partial: str) -> list[Completion]:
+        """Complete attached MCP server prompts for `/prompt <name>`."""
+        entries = self._list_mcp_prompt_entries()
+        if not entries:
+            return []
+
+        reserved = {"list", "load"}
+        name_counts: dict[str, int] = {}
+        for _, prompt_name, _ in entries:
+            name_counts[prompt_name] = name_counts.get(prompt_name, 0) + 1
+
+        completions: list[Completion] = []
+        for server_name, prompt_name, desc in entries:
+            namespaced = f"{server_name}-{prompt_name}"
+            value = (
+                namespaced
+                if name_counts[prompt_name] > 1 or prompt_name.lower() in reserved
+                else prompt_name
+            )
+            if partial and not (
+                starts_with_casefold(value, partial)
+                or starts_with_casefold(prompt_name, partial)
+                or starts_with_casefold(namespaced, partial)
+            ):
+                continue
+            if desc:
+                short_desc = f"{desc[:61]}…" if len(desc) > 62 else desc
+                meta = f"{server_name} · {short_desc}"
+            else:
+                meta = f"MCP prompt ({server_name})"
+            completions.append(
+                Completion(
+                    value,
+                    start_position=-len(partial),
+                    display=value,
+                    display_meta=meta,
+                )
+            )
+        return completions
 
     def _list_mcp_skill_registry_choices(self) -> list[tuple[str, str, int]]:
         agent = self._current_agent_object()
@@ -2447,6 +2495,63 @@ class AgentCompleter(Completer):
             )
         return completions
 
+    def _tasks_command_completions(self, text: str, text_lower: str) -> list[Completion] | None:
+        if not text_lower.startswith("/tasks "):
+            return None
+
+        remainder = text[len("/tasks ") :]
+        completed, partial, raw_partial, _ = self._split_events_commandline(remainder)
+
+        tasks_subcommands: dict[str, str] = {
+            "list": "list active and recent MCP tasks",
+            "status": "refresh and show detailed status/result",
+            "wait": "wait in the foreground (fulfills input_required)",
+            "input": "fulfill outstanding input_required prompts",
+            "cancel": "cooperatively cancel an active task",
+            "wake": "toggle idle-prompt wakeups (on|off)",
+            "clear": "clear finished tasks from history",
+        }
+        if not completed:
+            parts = [partial] if partial else []
+            return list(self._complete_subcommands(parts, remainder, tasks_subcommands))
+
+        subcmd = casefold_text(completed[0])
+        if subcmd in {"status", "wait", "input", "cancel", "wake"} and len(completed) == 1:
+            from fast_agent.mcp.types import McpAgentProtocol
+
+            if self.agent_provider is None or not self.current_agent:
+                return []
+            agent = lookup_agent(self.agent_provider, self.current_agent)
+            if not isinstance(agent, McpAgentProtocol):
+                return []
+            completions: list[Completion] = []
+            for entry in agent.aggregator.tasks.entries():
+                if subcmd in {"input", "cancel"} and entry.is_terminal:
+                    continue
+                if partial and not starts_with_casefold(entry.handle, partial):
+                    continue
+                server = agent.aggregator.server_display_name(entry.server_name)
+                status = "expired" if entry.expired else entry.status
+                completions.append(
+                    Completion(
+                        entry.handle,
+                        start_position=-len(raw_partial),
+                        display=entry.handle,
+                        display_meta=f"{server}/{entry.tool_name} ({status})",
+                    )
+                )
+            return completions
+
+        if subcmd == "wake" and len(completed) == 2:
+            parts = [partial] if partial else []
+            return list(
+                self._complete_subcommands(
+                    parts, partial, {"on": "enable wake", "off": "disable wake"}
+                )
+            )
+
+        return []
+
     def _events_command_completions(self, text: str, text_lower: str) -> list[Completion] | None:
         if not text_lower.startswith("/events "):
             return None
@@ -2629,6 +2734,11 @@ class AgentCompleter(Completer):
         events_completions = self._events_command_completions(text, text_lower)
         if events_completions is not None:
             yield from events_completions
+            return
+
+        tasks_completions = self._tasks_command_completions(text, text_lower)
+        if tasks_completions is not None:
+            yield from tasks_completions
             return
 
         from fast_agent.ui.prompt.completion_sources import command_completions

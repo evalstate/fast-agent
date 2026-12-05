@@ -13,7 +13,10 @@ but can also be run manually before local builds:
 
 import tomllib
 from pathlib import Path
-from typing import Iterable
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 def _sync_wrapper(wrapper_pyproject: Path, main_version: str) -> None:

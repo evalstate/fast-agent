@@ -13,7 +13,7 @@ import uuid
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from fast_agent.core.exceptions import EnvironmentStartupError
 from fast_agent.tools.execution_environment import (
@@ -23,13 +23,13 @@ from fast_agent.tools.execution_environment import (
     ShellExecutionOptions,
     ShellExecutionRequest,
     ShellExecutionResult,
-    ShellOutputActivityCallbacks,
     ShellRuntimeInfo,
     TemporaryArtifact,
 )
 from fast_agent.tools.shell_output_spool import (
     ShellOutputSpoolPaths,
     ShellOutputSpoolTailer,
+    output_activity_handlers,
 )
 from fast_agent.tools.transient_artifacts import (
     bounded_temporary_text,
@@ -38,6 +38,7 @@ from fast_agent.tools.transient_artifacts import (
 from fast_agent.utils.huggingface_hub import get_huggingface_hub_token
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from concurrent.futures import Future
 
 DEFAULT_HF_SANDBOX_IDLE_TIMEOUT = 10 * 60
@@ -430,9 +431,6 @@ class HuggingFaceSandboxEnvironment:
 
         retained_stdout: list[str] = []
         retained_stderr: list[str] = []
-        activity_callbacks = (
-            callbacks if isinstance(callbacks, ShellOutputActivityCallbacks) else None
-        )
         discovery_deadline = time.monotonic() + _MANAGED_PROCESS_DISCOVERY_TIMEOUT_SECONDS
 
         async def on_stdout(text: str) -> None:
@@ -446,20 +444,6 @@ class HuggingFaceSandboxEnvironment:
                 retained_stderr.append(text)
             if callbacks is not None:
                 await callbacks.on_stderr(text)
-
-        async def on_stdout_activity(byte_count: int) -> None:
-            if activity_callbacks is not None:
-                await activity_callbacks.on_output_activity(
-                    is_stderr=False,
-                    byte_count=byte_count,
-                )
-
-        async def on_stderr_activity(byte_count: int) -> None:
-            if activity_callbacks is not None:
-                await activity_callbacks.on_output_activity(
-                    is_stderr=True,
-                    byte_count=byte_count,
-                )
 
         async def process_exited() -> bool:
             nonlocal process
@@ -487,8 +471,7 @@ class HuggingFaceSandboxEnvironment:
             ),
             on_stdout=on_stdout,
             on_stderr=on_stderr,
-            on_stdout_activity=on_stdout_activity,
-            on_stderr_activity=on_stderr_activity,
+            **output_activity_handlers(callbacks),
             chunk_size=_MANAGED_OUTPUT_READ_CHUNK_BYTES,
             chunks_per_poll=_MANAGED_OUTPUT_CHUNKS_PER_POLL,
         )

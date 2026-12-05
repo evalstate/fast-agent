@@ -85,6 +85,7 @@ from fast_agent.ui.command_payloads import (
     SkillsCommand,
     SubagentsCommand,
     SwitchAgentCommand,
+    TasksCommand,
     TitleSessionCommand,
     UnknownCommand,
     UnpinSessionCommand,
@@ -758,7 +759,6 @@ def _parse_slash_alias_command(
 _COMMAND_PARSERS: dict[str, _RemainderCommandParser] = {
     "help": _parse_help_command,
     "a2a": _parse_a2a_command,
-    "tasks": lambda remainder: A2ACommand(action="tasks", argument=remainder or None),
     "compact": _parse_compact_command,
     "warm": _parse_warm_command,
     "history": _parse_history_command,
@@ -777,6 +777,7 @@ _COMMAND_PARSERS: dict[str, _RemainderCommandParser] = {
     "process": _parse_process_command,
     "processes": _parse_process_command,
     "events": lambda remainder: EventsCommand(argument=strip_to_none(remainder)),
+    "tasks": lambda remainder: TasksCommand(argument=strip_to_none(remainder)),
 }
 
 

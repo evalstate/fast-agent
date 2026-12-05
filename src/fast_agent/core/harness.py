@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
 
@@ -116,13 +116,8 @@ class HarnessSession:
         request_params: RequestParams | None = None,
     ) -> str:
         """Send a message and return assistant text."""
-        agent = await self._begin_operation("send", agent_name)
-        try:
-            result = await agent.send(message, request_params)
-            await self._save_persisted_history(agent)
-            return result
-        finally:
-            await self._end_operation("send")
+        async with self._persisted_operation("send", agent_name) as agent:
+            return await agent.send(message, request_params)
 
     async def generate(
         self,
@@ -132,13 +127,8 @@ class HarnessSession:
         request_params: RequestParams | None = None,
     ) -> PromptMessageExtended:
         """Generate a message and return the full assistant message."""
-        agent = await self._begin_operation("generate", agent_name)
-        try:
-            result = await agent.generate(messages, request_params)
-            await self._save_persisted_history(agent)
-            return result
-        finally:
-            await self._end_operation("generate")
+        async with self._persisted_operation("generate", agent_name) as agent:
+            return await agent.generate(messages, request_params)
 
     async def invoke(self, request: AgentRequest) -> AgentResponse:
         """Invoke the session's target agent using an AgentRequest envelope."""
@@ -159,13 +149,8 @@ class HarnessSession:
         request_params: RequestParams | None = None,
     ) -> tuple[ModelT | None, PromptMessageExtended]:
         """Generate structured output parsed as a Pydantic model."""
-        agent = await self._begin_operation("structured", agent_name)
-        try:
-            result = await agent.structured(messages, model, request_params)
-            await self._save_persisted_history(agent)
-            return result
-        finally:
-            await self._end_operation("structured")
+        async with self._persisted_operation("structured", agent_name) as agent:
+            return await agent.structured(messages, model, request_params)
 
     async def structured_schema(
         self,
@@ -176,13 +161,8 @@ class HarnessSession:
         request_params: RequestParams | None = None,
     ) -> tuple[Any | None, PromptMessageExtended]:
         """Generate structured JSON validated against a raw schema."""
-        agent = await self._begin_operation("structured_schema", agent_name)
-        try:
-            result = await agent.structured_schema(messages, schema, request_params)
-            await self._save_persisted_history(agent)
-            return result
-        finally:
-            await self._end_operation("structured_schema")
+        async with self._persisted_operation("structured_schema", agent_name) as agent:
+            return await agent.structured_schema(messages, schema, request_params)
 
     async def clear(
         self,
@@ -191,12 +171,8 @@ class HarnessSession:
         clear_prompts: bool = False,
     ) -> None:
         """Clear conversation state for the resolved target agent."""
-        agent = await self._begin_operation("clear", agent_name)
-        try:
+        async with self._persisted_operation("clear", agent_name) as agent:
             agent.clear(clear_prompts=clear_prompts)
-            await self._save_persisted_history(agent)
-        finally:
-            await self._end_operation("clear")
 
     async def compact(
         self,
@@ -222,17 +198,12 @@ class HarnessSession:
             compact_conversation,
         )
 
-        agent = await self._begin_operation("compact", agent_name)
-        try:
-            result = await compact_conversation(
+        async with self._persisted_operation("compact", agent_name) as agent:
+            return await compact_conversation(
                 cast("CompactableAgent", agent),
                 settings=self._compaction_settings(agent),
                 instructions=instructions,
             )
-            await self._save_persisted_history(agent)
-            return result
-        finally:
-            await self._end_operation("compact")
 
     async def shell(
         self,
@@ -257,6 +228,17 @@ class HarnessSession:
     async def delete(self) -> None:
         """Delete this session and dispose its owned instance."""
         await self._manager.delete(self.id)
+
+    @asynccontextmanager
+    async def _persisted_operation(
+        self, operation: str, agent_name: str | None
+    ) -> AsyncGenerator[AgentProtocol]:
+        agent = await self._begin_operation(operation, agent_name)
+        try:
+            yield agent
+            await self._save_persisted_history(agent)
+        finally:
+            await self._end_operation(operation)
 
     async def _begin_operation(
         self,

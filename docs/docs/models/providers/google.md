@@ -144,6 +144,3 @@ Gemini 3.x aliases, including Gemini 3.8 Flash. Check
 
 --8<-- "_generated/model_aliases_google.md"
 
-### OpenAI Mode
-
-You can also access Google via the OpenAI-compatible provider. Use `googleoai` in the YAML file, or `GOOGLEOAI_API_KEY` for API key access; that path uses the Google OpenAI-compatible endpoint by default.

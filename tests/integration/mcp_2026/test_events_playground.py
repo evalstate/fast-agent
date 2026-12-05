@@ -433,7 +433,8 @@ async def test_drop_push_streams_reconnects_from_cursor(
                     for d in stats_after["recent_deliveries"]
                 )
 
-                [text] = app.probe.take_event_messages()
+                [msg] = app.probe.background_wake.take_wake_messages()
+                text = msg.first_text()
                 assert text.count("<mcp-event ") == 2
                 assert '"stage": "queued"' in text
                 assert '"stage": "done"' in text

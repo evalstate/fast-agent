@@ -37,7 +37,7 @@ from fast_agent.core.cache_warmer import status_level as warm_status_level
 from fast_agent.history.turns import total_user_turns
 from fast_agent.integrations.hc_children import (
     HcAttachments,
-    active_event_waits,
+    active_background_waits,
     current_hc_attachments,
     format_hc_elapsed,
     format_status_summary,
@@ -254,11 +254,14 @@ def render_input_toolbar(
         copy_notice_until,
         mode.style,
     )
-    event_waits, event_wake_paused = active_event_waits(resolved_agent_state.state.agent)
-    if event_waits:
+    event_waits, task_waits, event_wake_paused = active_background_waits(
+        resolved_agent_state.state.agent
+    )
+    if event_waits or task_waits:
         hc_attachments = replace(
             hc_attachments,
             event_waits=event_waits,
+            task_waits=task_waits,
             event_wake_paused=event_wake_paused,
         )
     agent_identity_segment = _with_hc_waiting_badge(
@@ -832,7 +835,8 @@ def _hc_waiting_badge(
     """Who will wake this idle session, and for how long it has waited."""
     resuming = attachments.resuming
     event_waits = attachments.event_waits
-    if not resuming and not event_waits:
+    task_waits = attachments.task_waits
+    if not resuming and not event_waits and not task_waits:
         return ""
     parts: list[str] = []
     if resuming:
@@ -842,9 +846,15 @@ def _hc_waiting_badge(
             names = ", ".join(child.name or child.address for child in resuming[:2])
             more = f" +{len(resuming) - 2}" if len(resuming) > 2 else ""
             parts.append(f"{names}{more}")
+    mcp_parts: list[str] = []
     if event_waits:
+        mcp_parts.append(f"{len(event_waits)} ev")
+    if task_waits:
+        noun = "task" if len(task_waits) == 1 else "tasks"
+        mcp_parts.append(f"{len(task_waits)} {noun}")
+    if mcp_parts:
         paused = " ⏸" if attachments.event_wake_paused else ""
-        parts.append(f"{len(event_waits)} ev{paused}")
+        parts.append(f"{', '.join(mcp_parts)}{paused}")
     label = f"⧗ {', '.join(parts)}"
     waiting_since = hc_waiting_since()
     if (

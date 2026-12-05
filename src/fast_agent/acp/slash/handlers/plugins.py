@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
+from fast_agent.acp.slash.command_runner import run_shared_command
 from fast_agent.commands.command_catalog import normalize_command_action
 from fast_agent.commands.command_discovery import render_direct_command_help
 from fast_agent.commands.handlers import plugins as plugins_handlers
 from fast_agent.utils.action_normalization import split_action_arguments
 
 if TYPE_CHECKING:
-    from fast_agent.acp.command_io import ACPCommandIO
     from fast_agent.acp.slash_commands import SlashCommandHandler
 
 
@@ -26,11 +26,12 @@ async def handle_plugins(handler: "SlashCommandHandler", arguments: str | None =
 
     action, remainder = _parse_plugins_arguments(arguments)
 
-    ctx = handler._build_command_context()
-    io = cast("ACPCommandIO", ctx.io)
+    heading = "plugins" if action == "list" else f"plugins {action}"
     try:
-        outcome = await plugins_handlers.handle_plugins_command(
-            ctx,
+        return await run_shared_command(
+            handler,
+            heading,
+            plugins_handlers.handle_plugins_command,
             agent_name=handler.current_agent_name,
             action=action,
             argument=remainder or None,
@@ -38,6 +39,3 @@ async def handle_plugins(handler: "SlashCommandHandler", arguments: str | None =
         )
     except Exception as exc:
         return f"# plugins\n\nFailed to execute /plugins: {exc}"
-
-    heading = "plugins" if action == "list" else f"plugins {action}"
-    return handler._format_outcome_as_markdown(outcome, heading, io=io)

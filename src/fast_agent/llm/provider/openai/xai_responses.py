@@ -37,7 +37,6 @@ from fast_agent.llm.provider.openai.web_tools import (
 from fast_agent.llm.provider.openai.xai_image_uploads import XAIImageUploadManager
 from fast_agent.llm.provider.openai.xai_oauth import XAI_OAUTH_ONLY_MODELS
 from fast_agent.llm.provider_types import Provider
-from fast_agent.llm.usage_tracking import TurnUsage, usage_from_responses_compatible
 from fast_agent.types import PromptMessageExtended
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
@@ -82,18 +81,7 @@ class XAIResponsesLLM(ResponsesLLM):
     NATIVE_COMPACTION_VENDOR = "xAI"
     NATIVE_COMPACTION_REQUEST = "POST /responses/compact"
 
-    def _translate_responses_usage(
-        self,
-        usage: ResponseUsage,
-        *,
-        provider: Provider,
-        model: str,
-    ) -> TurnUsage:
-        return usage_from_responses_compatible(
-            usage.model_dump(mode="json"),
-            provider=provider,
-            model=model,
-        )
+    _compatible_usage_payload = True
 
     config_section: str | None = "xai"
 

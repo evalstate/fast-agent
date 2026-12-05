@@ -1,6 +1,6 @@
 """Resource, directory, skills-extension, and completion helpers for MCPAggregator."""
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from mcp import ReadResourceResult
 from mcp.client import CacheMode
@@ -29,9 +29,13 @@ from fast_agent.skills.mcp_registry import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from fast_agent.mcp.mcp_aggregator import MCPAggregator
 
 logger = get_logger("fast_agent.mcp.mcp_aggregator")
+
+T = TypeVar("T")
 
 
 def canonical_resource_uri(uri: str) -> str:
@@ -210,11 +214,7 @@ async def read_directory(
         raise ValueError(f"Server '{server_name}' not found")
     if not server_supports_directory_read(await aggregator.get_capabilities(server_name)):
         raise ValueError(f"Server '{server_name}' does not support directoryRead")
-    return await aggregator._read_directory_from_server(
-        server_name,
-        uri,
-        cursor=cursor,
-    )
+    return await read_directory_from_server(aggregator, server_name, uri, cursor=cursor)
 
 
 async def read_directory_from_server(
@@ -235,12 +235,7 @@ async def read_directory_from_server(
     )
 
 
-async def list_skills(
-    aggregator: "MCPAggregator",
-    server_name: str,
-    cursor: str | None = None,
-) -> ListSkillsResult:
-    """List skills from one server via the SEP-2640 extension."""
+async def _require_skills_server(aggregator: "MCPAggregator", server_name: str) -> str:
     if not aggregator.initialized:
         await aggregator.load_servers()
 
@@ -251,7 +246,17 @@ async def list_skills(
         raise ValueError(f"Server '{server_name}' does not support the skills extension")
     if not await aggregator.server_supports_feature(server_name, "resources"):
         raise ValueError(f"Server '{server_name}' does not support resources")
-    return await aggregator._list_skills_from_server(server_name, cursor=cursor)
+    return server_name
+
+
+async def list_skills(
+    aggregator: "MCPAggregator",
+    server_name: str,
+    cursor: str | None = None,
+) -> ListSkillsResult:
+    """List skills from one server via the SEP-2640 extension."""
+    server_name = await _require_skills_server(aggregator, server_name)
+    return await list_skills_from_server(aggregator, server_name, cursor=cursor)
 
 
 async def list_skills_from_server(
@@ -277,17 +282,8 @@ async def get_skill(
     server_name: str,
 ) -> GetSkillResult:
     """Get one skill entry from a specific server via SEP-2640."""
-    if not aggregator.initialized:
-        await aggregator.load_servers()
-
-    server_name = aggregator._resolve_server_key(server_name)
-    if server_name not in aggregator.server_names:
-        raise ValueError(f"Server '{server_name}' not found")
-    if not server_supports_mcp_skills(await aggregator.get_capabilities(server_name)):
-        raise ValueError(f"Server '{server_name}' does not support the skills extension")
-    if not await aggregator.server_supports_feature(server_name, "resources"):
-        raise ValueError(f"Server '{server_name}' does not support resources")
-    return await aggregator._get_skill_from_server(server_name, uri)
+    server_name = await _require_skills_server(aggregator, server_name)
+    return await get_skill_from_server(aggregator, server_name, uri)
 
 
 async def get_skill_from_server(
@@ -349,22 +345,24 @@ async def list_resource_templates_from_server(
     return result.resource_templates
 
 
-async def list_resources(
+async def collect_from_servers(
     aggregator: "MCPAggregator",
-    server_name: str | None = None,
+    server_name: str | None,
     *,
+    feature: Literal["resources", "tools"],
+    what: str,
+    fetch: "Callable[[str], Awaitable[list[T]]]",
     log: Any = None,
-) -> dict[str, list[str]]:
-    """List available resources from one or all servers."""
+) -> dict[str, list[T]]:
+    """Fetch ``what`` from one or all servers supporting ``feature``, keyed by display name."""
     active_logger = log if log is not None else logger
     if not aggregator.initialized:
         await aggregator.load_servers()
 
-    results: dict[str, list[str]] = {}
+    results: dict[str, list[T]] = {}
     servers_to_check = (
         [aggregator._resolve_server_key(server_name)] if server_name else aggregator.server_names
     )
-
     for s_name in servers_to_check:
         if s_name not in aggregator.server_names:
             active_logger.error(f"Server '{s_name}' not found")
@@ -372,25 +370,33 @@ async def list_resources(
 
         display_name = aggregator.server_display_name(s_name)
         results[display_name] = []
-
-        if not await aggregator.server_supports_feature(s_name, "resources"):
-            active_logger.debug(f"Server '{s_name}' does not support resources")
+        if not await aggregator.server_supports_feature(s_name, feature):
+            active_logger.debug(f"Server '{s_name}' does not support {feature}")
             continue
-
         try:
-            resources: list[Resource] = await aggregator._list_resources_from_server(
-                s_name, check_support=False
-            )
-            formatted_resources: list[str] = []
-            for resource in resources:
-                uri = resource.uri
-                if uri is not None:
-                    formatted_resources.append(str(uri))
-            results[display_name] = formatted_resources
+            results[display_name] = await fetch(s_name)
         except Exception as e:
-            active_logger.error(f"Error fetching resources from {s_name}: {e}")
-
+            active_logger.error(f"Error fetching {what} from {s_name}: {e}")
     return results
+
+
+async def list_resources(
+    aggregator: "MCPAggregator",
+    server_name: str | None = None,
+    *,
+    log: Any = None,
+) -> dict[str, list[str]]:
+    """List available resources from one or all servers."""
+
+    async def fetch(s_name: str) -> list[str]:
+        resources: list[Resource] = await aggregator._list_resources_from_server(
+            s_name, check_support=False
+        )
+        return [str(resource.uri) for resource in resources if resource.uri is not None]
+
+    return await collect_from_servers(
+        aggregator, server_name, feature="resources", what="resources", fetch=fetch, log=log
+    )
 
 
 async def list_resource_templates(
@@ -400,37 +406,20 @@ async def list_resource_templates(
     log: Any = None,
 ) -> dict[str, list[ResourceTemplate]]:
     """List available resource templates from one or all servers."""
-    active_logger = log if log is not None else logger
-    if not aggregator.initialized:
-        await aggregator.load_servers()
 
-    results: dict[str, list[ResourceTemplate]] = {}
-    servers_to_check = (
-        [aggregator._resolve_server_key(server_name)] if server_name else aggregator.server_names
+    async def fetch(s_name: str) -> list[ResourceTemplate]:
+        return list(
+            await list_resource_templates_from_server(aggregator, s_name, check_support=False)
+        )
+
+    return await collect_from_servers(
+        aggregator,
+        server_name,
+        feature="resources",
+        what="resource templates",
+        fetch=fetch,
+        log=log,
     )
-
-    for s_name in servers_to_check:
-        if s_name not in aggregator.server_names:
-            active_logger.error(f"Server '{s_name}' not found")
-            continue
-
-        display_name = aggregator.server_display_name(s_name)
-        results[display_name] = []
-
-        if not await aggregator.server_supports_feature(s_name, "resources"):
-            active_logger.debug(f"Server '{s_name}' does not support resources")
-            continue
-
-        try:
-            templates = await aggregator._list_resource_templates_from_server(
-                s_name,
-                check_support=False,
-            )
-            results[display_name] = list(templates)
-        except Exception as e:
-            active_logger.error(f"Error fetching resource templates from {s_name}: {e}")
-
-    return results
 
 
 async def complete_resource_argument(

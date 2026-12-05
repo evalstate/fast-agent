@@ -6,7 +6,6 @@ Tests the full flow of content blocks from ACP client -> server -> PromptMessage
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import sys
 from pathlib import Path
@@ -22,6 +21,8 @@ from acp.schema import (
     TextContentBlock,
     TextResourceContents,
 )
+
+from tests.support.acp_helpers import require_notifications as _wait_for_notifications
 
 if TYPE_CHECKING:
     from acp.client.connection import ClientSideConnection
@@ -313,14 +314,3 @@ async def test_acp_resource_only_prompt_not_slash_command(
     # (passthrough model echoes the input)
     response_text = str(last_update["update"])
     assert "Unknown command" not in response_text
-
-
-async def _wait_for_notifications(client: TestClient, timeout: float = 2.0) -> None:
-    """Wait for the ACP client to receive at least one sessionUpdate."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while loop.time() < deadline:
-        if client.notifications:
-            return
-        await asyncio.sleep(0.05)
-    raise AssertionError("Expected streamed session updates")

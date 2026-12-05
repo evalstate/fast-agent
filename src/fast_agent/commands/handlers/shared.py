@@ -102,6 +102,8 @@ async def prompt_selection_after_message(
 
 @runtime_checkable
 class EventResettableAgent(Protocol):
+    """Agent supporting reset of session-scoped MCP event subscriptions and tracked MCP tasks."""
+
     async def reset_events(self) -> None: ...
 
 
@@ -109,7 +111,7 @@ async def reset_agent_events(
     agents: "Mapping[str, object]",
     logger: Logger | None = None,
 ) -> None:
-    """Reset session-scoped MCP event subscriptions across agents."""
+    """Reset session-scoped MCP event subscriptions and tracked MCP tasks across agents."""
     for name, agent in agents.items():
         if not isinstance(agent, EventResettableAgent):
             continue
@@ -128,7 +130,7 @@ async def clear_agent_histories(
     logger: Logger | None = None,
 ) -> list[str]:
     """
-    Clear agent histories and the previous session's PTC/events state for a new session.
+    Clear agent histories and the previous session's PTC, MCP event subscriptions, and tracked MCP tasks for a new session.
 
     Args:
         agents: Dictionary mapping agent names to agent instances

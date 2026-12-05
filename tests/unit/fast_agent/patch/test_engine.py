@@ -22,18 +22,50 @@ def _run_patch(patch: str, *, base_directory: Path | None = None) -> tuple[str, 
     return stdout.getvalue(), stderr.getvalue()
 
 
-def test_update_file_hunk_modifies_content() -> None:
-    with TemporaryDirectory() as tmp:
-        path = Path(tmp) / "update.txt"
-        path.write_text("foo\nbar\n", encoding="utf-8", newline="")
+@pytest.mark.parametrize(
+    ("original", "hunks", "expected"),
+    [
+        pytest.param("foo\nbar\n", "@@\n foo\n-bar\n+baz\n", "foo\nbaz\n", id="modifies-content"),
+        pytest.param(
+            "a\nb\nc\n", "@@\n c\n+d\n*** End of File\n", "a\nb\nc\nd\n", id="end-of-file-anchor"
+        ),
+        pytest.param(
+            "header\nfoo\nold\nfoo\nold\n",
+            "@@ foo\n-old\n+new\n",
+            "header\nfoo\nnew\nfoo\nold\n",
+            id="change-context-disambiguates",
+        ),
+        pytest.param(
+            "import asyncio  # local import \u2013 avoids top\u2011level dep\n",
+            "@@\n-import asyncio  # local import - avoids top-level dep\n+import asyncio  # HELLO\n",
+            "import asyncio  # HELLO\n",
+            id="unicode-dash",
+        ),
+        pytest.param(
+            "def a():\n    pass\n\f\ndef b():\n    return 1\n",
+            "@@\n \f\n def b():\n-    return 1\n+    return 2\n",
+            "def a():\n    pass\n\f\ndef b():\n    return 2\n",
+            id="form-feed-context",
+        ),
+        pytest.param(
+            "line1\nline2\nline3\n",
+            "@@\n+after-context\n+second-line\n@@\n line1\n-line2\n-line3\n+line2-replacement\n",
+            "line1\nline2-replacement\nafter-context\nsecond-line\n",
+            id="pure-addition-chunk-followed-by-removal",
+        ),
+    ],
+)
+def test_update_file_hunk_applies_in_place(
+    tmp_path: Path, original: str, hunks: str, expected: str
+) -> None:
+    path = tmp_path / "update.txt"
+    path.write_text(original, encoding="utf-8", newline="")
 
-        patch = f"*** Begin Patch\n*** Update File: {path}\n@@\n foo\n-bar\n+baz\n*** End Patch"
+    stdout, stderr = _run_patch(f"*** Begin Patch\n*** Update File: {path}\n{hunks}*** End Patch")
 
-        stdout, stderr = _run_patch(patch)
-
-        assert stdout == f"Success. Updated the following files:\nM {path}\n"
-        assert stderr == ""
-        assert _read_text(path) == "foo\nbaz\n"
+    assert stdout == f"Success. Updated the following files:\nM {path}\n"
+    assert stderr == ""
+    assert _read_text(path) == expected
 
 
 def test_update_file_hunk_can_move_file() -> None:
@@ -134,105 +166,3 @@ def test_update_file_hunk_move_to_hardlink_removes_source() -> None:
         assert stderr == ""
         assert not src.exists()
         assert _read_text(dest) == "line2\n"
-
-
-def test_update_file_end_of_file_anchor() -> None:
-    with TemporaryDirectory() as tmp:
-        path = Path(tmp) / "interleaved.txt"
-        path.write_text("a\nb\nc\n", encoding="utf-8", newline="")
-
-        patch = (
-            f"*** Begin Patch\n*** Update File: {path}\n@@\n c\n+d\n*** End of File\n*** End Patch"
-        )
-
-        stdout, stderr = _run_patch(patch)
-
-        assert stdout == f"Success. Updated the following files:\nM {path}\n"
-        assert stderr == ""
-        assert _read_text(path) == "a\nb\nc\nd\n"
-
-
-def test_update_file_change_context_disambiguates() -> None:
-    with TemporaryDirectory() as tmp:
-        path = Path(tmp) / "context.txt"
-        path.write_text("header\nfoo\nold\nfoo\nold\n", encoding="utf-8", newline="")
-
-        patch = f"*** Begin Patch\n*** Update File: {path}\n@@ foo\n-old\n+new\n*** End Patch"
-
-        stdout, stderr = _run_patch(patch)
-
-        assert stdout == f"Success. Updated the following files:\nM {path}\n"
-        assert stderr == ""
-        assert _read_text(path) == "header\nfoo\nnew\nfoo\nold\n"
-
-
-def test_update_line_with_unicode_dash() -> None:
-    with TemporaryDirectory() as tmp:
-        path = Path(tmp) / "unicode.py"
-        original = "import asyncio  # local import \u2013 avoids top\u2011level dep\n"
-        path.write_text(original, encoding="utf-8", newline="")
-
-        patch = (
-            "*** Begin Patch\n"
-            f"*** Update File: {path}\n"
-            "@@\n"
-            "-import asyncio  # local import - avoids top-level dep\n"
-            "+import asyncio  # HELLO\n"
-            "*** End Patch"
-        )
-
-        stdout, stderr = _run_patch(patch)
-
-        assert stdout == f"Success. Updated the following files:\nM {path}\n"
-        assert stderr == ""
-        assert _read_text(path) == "import asyncio  # HELLO\n"
-
-
-def test_update_context_line_with_form_feed() -> None:
-    with TemporaryDirectory() as tmp:
-        path = Path(tmp) / "paged.py"
-        path.write_text(
-            "def a():\n    pass\n\f\ndef b():\n    return 1\n", encoding="utf-8", newline=""
-        )
-
-        patch = (
-            "*** Begin Patch\n"
-            f"*** Update File: {path}\n"
-            "@@\n"
-            " \f\n"
-            " def b():\n"
-            "-    return 1\n"
-            "+    return 2\n"
-            "*** End Patch"
-        )
-
-        stdout, stderr = _run_patch(patch)
-
-        assert stderr == ""
-        assert _read_text(path) == "def a():\n    pass\n\f\ndef b():\n    return 2\n"
-
-
-def test_pure_addition_chunk_followed_by_removal() -> None:
-    with TemporaryDirectory() as tmp:
-        path = Path(tmp) / "panic.txt"
-        path.write_text("line1\nline2\nline3\n", encoding="utf-8", newline="")
-
-        patch = (
-            "*** Begin Patch\n"
-            f"*** Update File: {path}\n"
-            "@@\n"
-            "+after-context\n"
-            "+second-line\n"
-            "@@\n"
-            " line1\n"
-            "-line2\n"
-            "-line3\n"
-            "+line2-replacement\n"
-            "*** End Patch"
-        )
-
-        stdout, stderr = _run_patch(patch)
-
-        assert stdout == f"Success. Updated the following files:\nM {path}\n"
-        assert stderr == ""
-        assert _read_text(path) == "line1\nline2-replacement\nafter-context\nsecond-line\n"

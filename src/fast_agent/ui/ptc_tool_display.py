@@ -205,6 +205,10 @@ class PtcToolDisplay:
         return True
 
     def _announce_running_shell(self, batch: _ShellBatch) -> None:
+        from fast_agent.ui.progress_display import progress_display
+
+        if not batch.pending or not display_tools_enabled() or progress_display.is_modal_paused:
+            return
         detail = f"{batch.pending}/{batch.total} running…" if batch.total > 1 else "running…"
         if batch.pending == 1:
             call_id = next(
@@ -394,7 +398,9 @@ class PtcToolDisplay:
             )
 
     def _announce_running(self, batch: _Batch) -> None:
-        if not batch.pending or not display_tools_enabled():
+        from fast_agent.ui.progress_display import progress_display
+
+        if not batch.pending or not display_tools_enabled() or progress_display.is_modal_paused:
             return
         batch.announced = True
         if len(batch.calls) == 1:

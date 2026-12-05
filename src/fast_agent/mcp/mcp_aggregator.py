@@ -3,7 +3,7 @@ import sys
 import time
 from asyncio import Lock
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from types import MappingProxyType
@@ -58,6 +58,12 @@ from fast_agent.mcp.app_integrations import (
     mark_tool_metadata,
 )
 from fast_agent.mcp.auth.context import request_bearer_token
+from fast_agent.mcp.background_wake import (
+    BackgroundWaitItem,
+    BackgroundWake,
+    clear_mcp_event_counts,
+    record_mcp_event_count,
+)
 from fast_agent.mcp.client_callback_runtime import (
     AgentSamplingTargetResolver,
     MCPClientCallbackRuntime,
@@ -112,12 +118,31 @@ from fast_agent.mcp.events_subscriptions import (
 from fast_agent.mcp.gen_client import gen_client
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.interfaces import ServerRegistryProtocol
-from fast_agent.mcp.mcp_connection_manager import MCPConnectionManager, ServerConnection
+from fast_agent.mcp.mcp_connection_manager import (
+    MCPConnectionManager,
+    ServerConnection,
+    assert_owner_loop,
+    bind_owner_loop,
+)
+from fast_agent.mcp.oauth_client import suppress_interactive_oauth
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.skills_extension import (
     GetSkillResult,
     ListSkillsResult,
     ReadResourceDirectoryResult,
+)
+from fast_agent.mcp.tasks_extension import (
+    CancelTaskResult,
+    GetTaskResult,
+    InputRequests,
+    InputResponses,
+    UpdateTaskResult,
+    server_supports_tasks,
+)
+from fast_agent.mcp.tasks_manager import (
+    McpTaskManager,
+    TaskServerSnapshot,
+    use_mcp_task_progress_callback,
 )
 from fast_agent.mcp.tool_execution_handler import NoOpToolExecutionHandler, ToolExecutionHandler
 from fast_agent.mcp.tool_permission_handler import (
@@ -142,6 +167,7 @@ from fast_agent.utils.text import strip_casefold
 if TYPE_CHECKING:
     from fast_agent.context import Context
     from fast_agent.mcp.oauth_client import OAuthEvent
+    from fast_agent.mcp.url_elicitation_required import URLElicitationDisplayItem
     from fast_agent.mcp_server_registry import ServerRegistry
 
 
@@ -153,6 +179,9 @@ _prepared_tool_tags_var: ContextVar[PreparedToolTagContext | None] = ContextVar(
 )
 
 type MCPOperationClient = MCPClientConnection
+
+# Rotating credentials must not change a server's task identity; routing headers should.
+_CREDENTIAL_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie"})
 
 _CONNECTION_ERROR_REPLAY_SAFE_METHODS = frozenset(
     {
@@ -172,10 +201,33 @@ _CONNECTION_ERROR_REPLAY_SAFE_METHODS = frozenset(
 )
 
 
-def _sync_event_notifications(pending_count: int, *, owner: str) -> None:
-    from fast_agent.ui import notification_tracker
+class _EventsWakeSource:
+    """WakeSource adapter bridging MCPAggregator's EventSubscriptionManager into BackgroundWake."""
 
-    notification_tracker.set_mcp_event_count(pending_count, owner=owner)
+    def __init__(self, aggregator: "MCPAggregator") -> None:
+        self._aggregator = aggregator
+
+    def has_wake_ready(self) -> bool:
+        return self._aggregator._events is not None and self._aggregator._events.has_wake_ready()
+
+    async def wait_for_wake_ready(self) -> None:
+        await self._aggregator.events.wait_for_wake_ready()
+
+    def take_wake_messages(self) -> list[PromptMessageExtended]:
+        return self._aggregator.take_event_prompt_messages()
+
+    def active_wait_items(self) -> tuple[BackgroundWaitItem, ...]:
+        items: list[BackgroundWaitItem] = []
+        for sub in self._aggregator.active_wake_subscriptions():
+            label = f"{sub.server_name}/{sub.name}"
+            if sub.arguments:
+                args = ", ".join(f"{k}={v}" for k, v in sorted(sub.arguments.items()))
+                label = f"{label} ({args})"
+            items.append(BackgroundWaitItem(kind="event", label=label))
+        return tuple(items)
+
+    async def start_configured(self) -> None:
+        await self._aggregator.start_configured_events()
 
 
 def _display_tool_id(tool_id: str | None) -> str:
@@ -220,13 +272,12 @@ class _AttachedRegistryScanClient:
         server_name: str,
         cursor: str | None,
     ) -> ListSkillsResult:
-        return await self.aggregator._list_skills_from_server(
-            server_name,
-            cursor=cursor,
+        return await aggregator_resources.list_skills_from_server(
+            self.aggregator, server_name, cursor=cursor
         )
 
     async def get_skill(self, uri: str, server_name: str) -> GetSkillResult:
-        return await self.aggregator._get_skill_from_server(server_name, uri)
+        return await aggregator_resources.get_skill_from_server(self.aggregator, server_name, uri)
 
 
 METHOD_NOT_FOUND_ERROR_CODE = -32601
@@ -425,6 +476,7 @@ class MCPAttachResult:
     prompts_total: int | None = None
     skills_total: int | None = None
     events_supported: bool = False
+    tasks_supported: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,28 +525,11 @@ class MCPAggregator(ContextDependent):
 
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
-    @staticmethod
-    def _unique_preserving_order(items: Iterable[str]) -> list[str]:
-        return unique_preserve_order(items)
-
     def _bind_or_assert_owner_loop(self, operation: str) -> None:
-        current_loop = asyncio.get_running_loop()
-        if self._owner_loop is None:
-            self._owner_loop = current_loop
-            return
-        if current_loop is not self._owner_loop:
-            raise RuntimeError(
-                f"MCPAggregator.{operation} called on a different event loop "
-                "than the one that owns its active MCP connections."
-            )
+        self._owner_loop = bind_owner_loop(self._owner_loop, f"MCPAggregator.{operation}")
 
     def _assert_owner_loop(self, operation: str) -> None:
-        owner_loop = self._owner_loop
-        if owner_loop is not None and asyncio.get_running_loop() is not owner_loop:
-            raise RuntimeError(
-                f"MCPAggregator.{operation} called on a different event loop "
-                "than the one that owns its active MCP connections."
-            )
+        assert_owner_loop(self._owner_loop, f"MCPAggregator.{operation}")
 
     async def __aenter__(self):
         self._bind_or_assert_owner_loop("__aenter__")
@@ -620,8 +655,11 @@ class MCPAggregator(ContextDependent):
         self._app_integration_configs: dict[str, AppServerConfig] = {}
         self._mcp_skill_registries: dict[str, McpSkillRegistry] = {}
         self._events: EventSubscriptionManager | None = None
+        self._tasks: McpTaskManager | None = None
         self._configured_events_started = False
         self._configured_events_lock = Lock()
+        self._background_wake = BackgroundWake()
+        self._background_wake.register_source(_EventsWakeSource(self))
 
         # Cache for capabilities discovered by on-demand clients.
         self._capabilities_cache: dict[str, ServerCapabilities] = {}
@@ -683,6 +721,8 @@ class MCPAggregator(ContextDependent):
         tool_call_id: str,
         tool_use_id: str | None = None,
         request_tool_handler: ToolExecutionHandler | None = None,
+        *,
+        tool_event: str | None = None,
     ) -> "ProgressFnT":
         """Create a progress callback function for tool execution."""
         handler_for_request = request_tool_handler or self._tool_handler
@@ -710,6 +750,7 @@ class MCPAggregator(ContextDependent):
                     agent_name=self.agent_name,
                     tool_call_id=tool_call_id,
                     tool_use_id=tool_use_id,
+                    tool_event=tool_event,
                     progress=progress,
                     total=total,
                     details=message or "",  # Put the message in details column
@@ -735,9 +776,9 @@ class MCPAggregator(ContextDependent):
             self._closed = True
             if self._events is not None:
                 await self._events.aclose()
-                from fast_agent.ui import notification_tracker
-
-                notification_tracker.clear_mcp_events(owner=self._event_notification_owner())
+                clear_mcp_event_counts(owner=self._event_notification_owner())
+            if self._tasks is not None:
+                await self._tasks.aclose()
             try:
                 if (
                     self.connection_persistence
@@ -846,6 +887,34 @@ class MCPAggregator(ContextDependent):
             logger.debug("MCPAggregator already initialized.")
             return
 
+        tasks = self._tasks if force_connect else None
+        if tasks is None:
+            await self._load_configured_servers(force_connect=force_connect)
+            return
+        # A bulk reconnect bypasses per-server identity checks, so pause polling until reconciled.
+        await tasks.stop_watchers()
+        try:
+            await self._load_configured_servers(force_connect=force_connect)
+        finally:
+            await self._reconcile_tasks_after_reload(tasks)
+
+    async def _reconcile_tasks_after_reload(self, tasks: McpTaskManager) -> None:
+        """Expire tasks whose server is gone or changed identity, then resume the rest."""
+        attached = set(self._attached_server_names)
+        stale = {
+            entry.server_name
+            for entry in tasks.entries()
+            if not entry.is_terminal
+            and (
+                entry.server_name not in attached
+                or entry.server_identity != self.server_identity(entry.server_name)
+            )
+        }
+        for server_name in stale:
+            await tasks.stop_for_server(server_name)
+        await tasks.start_configured()
+
+    async def _load_configured_servers(self, *, force_connect: bool) -> None:
         await self._reset_runtime_indexes()
 
         skipped_servers: list[str] = []
@@ -1366,7 +1435,20 @@ class MCPAggregator(ContextDependent):
                 existing_prompt_names,
             )
 
+        previous_identity = (
+            self.server_identity(server_name)
+            if already_attached and attach_options.force_reconnect
+            else None
+        )
         self._attachment_configs[server_name] = resolved_config
+        if (
+            already_attached
+            and attach_options.force_reconnect
+            and previous_identity is not None
+            and self.server_identity(server_name) != previous_identity
+            and self._tasks is not None
+        ):
+            await self._tasks.stop_for_server(server_name)
         server_registry.register_attachment(
             server_name,
             owner=self._attachment_owner,
@@ -1682,6 +1764,40 @@ class MCPAggregator(ContextDependent):
         )
         await self.refresh_subscription_state(server_name)
 
+    async def _stop_server_background_work(self, server_name: str) -> None:
+        if self._events is not None:
+            await self._events.unsubscribe_server(server_name)
+        if self._tasks is not None:
+            await self._tasks.stop_for_server(server_name)
+
+    async def _clear_attached_server_state(
+        self,
+        server_name: str,
+        *,
+        registry: ServerRegistryProtocol,
+    ) -> None:
+        async with self._tool_map_lock:
+            for namespaced in self._server_to_tool_map.pop(server_name, []):
+                self._namespaced_tool_map.pop(namespaced.namespaced_tool_name, None)
+            self._server_cache_states.pop(server_name, None)
+            self._server_attachment_ids.pop(server_name, None)
+        async with self._prompt_cache_lock:
+            self._prompt_cache.pop(server_name, None)
+        async with self._capabilities_cache_lock:
+            self._capabilities_cache.pop(server_name, None)
+        self._mcp_skill_registries.pop(server_name, None)
+        self._app_integration_configs.pop(server_name, None)
+        self._attachment_configs.pop(server_name, None)
+        registry.clear_server_capabilities(server_name)
+        registry.remove_runtime(
+            server_name,
+            owner=self._runtime_definition_owner,
+        )
+        self._attached_server_names = [
+            name for name in self._attached_server_names if name != server_name
+        ]
+        self.server_names = [name for name in self.server_names if name != server_name]
+
     async def _rollback_server_attachment(
         self,
         server_name: str,
@@ -1696,27 +1812,13 @@ class MCPAggregator(ContextDependent):
         if self._persistent_connection_manager is not None:
             with suppress(Exception):
                 await self._persistent_connection_manager.disconnect_server(server_name)
-        async with self._capabilities_cache_lock:
-            self._capabilities_cache.pop(server_name, None)
-        registry.clear_server_capabilities(server_name)
         if clear_existing:
-            if self._events is not None:
-                await self._events.unsubscribe_server(server_name)
-            async with self._tool_map_lock:
-                for namespaced in self._server_to_tool_map.pop(server_name, []):
-                    self._namespaced_tool_map.pop(namespaced.namespaced_tool_name, None)
-            async with self._prompt_cache_lock:
-                self._prompt_cache.pop(server_name, None)
-            self._mcp_skill_registries.pop(server_name, None)
-            self._app_integration_configs.pop(server_name, None)
-            self._attached_server_names = [
-                name for name in self._attached_server_names if name != server_name
-            ]
-            self.server_names = [name for name in self.server_names if name != server_name]
-            registry.remove_runtime(
-                server_name,
-                owner=self._runtime_definition_owner,
-            )
+            await self._stop_server_background_work(server_name)
+            await self._clear_attached_server_state(server_name, registry=registry)
+        else:
+            async with self._capabilities_cache_lock:
+                self._capabilities_cache.pop(server_name, None)
+            registry.clear_server_capabilities(server_name)
 
     def _log_server_initialized(self) -> None:
         logger.info(
@@ -1740,9 +1842,9 @@ class MCPAggregator(ContextDependent):
         tool_names = self._attached_tool_names(server_name)
         prompt_names = self._attached_prompt_names(server_name)
         skills_total = await self._mcp_skills_total(server_name)
-        events_supported = server_supports_mcp_events(
-            await self._capabilities_for_status(server_name)
-        )
+        capabilities = await self._capabilities_for_status(server_name)
+        events_supported = server_supports_mcp_events(capabilities)
+        tasks_supported = server_supports_tasks(capabilities)
         return MCPAttachResult(
             server_name=self.server_display_name(server_name),
             transport=resolved_config.transport,
@@ -1755,6 +1857,7 @@ class MCPAggregator(ContextDependent):
             prompts_total=len(prompt_names),
             skills_total=skills_total,
             events_supported=events_supported,
+            tasks_supported=tasks_supported,
         )
 
     async def _mcp_skills_total(self, server_name: str) -> int | None:
@@ -1769,8 +1872,8 @@ class MCPAggregator(ContextDependent):
         async with self._lifecycle_lock:
             async with self._attachment_locks.setdefault(server_name, Lock()):
                 result = await self._detach_server_locked(server_name)
-        if result.detached and self._events is not None:
-            await self._events.unsubscribe_server(server_name)
+        if result.detached:
+            await self._stop_server_background_work(server_name)
         return result
 
     async def _detach_server_locked(self, server_name: str) -> MCPDetachResult:
@@ -1796,30 +1899,7 @@ class MCPAggregator(ContextDependent):
         if self.connection_persistence and self._persistent_connection_manager is not None:
             await self._persistent_connection_manager.disconnect_server(server_name)
 
-        async with self._tool_map_lock:
-            for namespaced_tool in self._server_to_tool_map.pop(server_name, []):
-                self._namespaced_tool_map.pop(namespaced_tool.namespaced_tool_name, None)
-            self._server_cache_states.pop(server_name, None)
-            self._server_attachment_ids.pop(server_name, None)
-
-        async with self._prompt_cache_lock:
-            self._prompt_cache.pop(server_name, None)
-
-        async with self._capabilities_cache_lock:
-            self._capabilities_cache.pop(server_name, None)
-
-        self._app_integration_configs.pop(server_name, None)
-        self._mcp_skill_registries.pop(server_name, None)
-        self._attachment_configs.pop(server_name, None)
-        registry.clear_server_capabilities(server_name)
-        registry.remove_runtime(
-            server_name,
-            owner=self._runtime_definition_owner,
-        )
-        self._attached_server_names = [
-            name for name in self._attached_server_names if name != server_name
-        ]
-        self.server_names = [name for name in self.server_names if name != server_name]
+        await self._clear_attached_server_state(server_name, registry=registry)
 
         return MCPDetachResult(
             server_name=display_name,
@@ -1829,7 +1909,7 @@ class MCPAggregator(ContextDependent):
         )
 
     def list_attached_servers(self) -> list[str]:
-        return self._unique_preserving_order(
+        return unique_preserve_order(
             [
                 *(self.server_display_name(name) for name in self._attached_server_names),
                 *self._supplemental_attached_server_names,
@@ -1874,7 +1954,7 @@ class MCPAggregator(ContextDependent):
         return server_name
 
     def set_supplemental_attached_servers(self, server_names: Iterable[str]) -> None:
-        self._supplemental_attached_server_names = self._unique_preserving_order(server_names)
+        self._supplemental_attached_server_names = unique_preserve_order(server_names)
 
     def list_configured_detached_servers(self) -> list[str]:
         configured = set(self._configured_server_names)
@@ -2129,7 +2209,7 @@ class MCPAggregator(ContextDependent):
 
     def get_tool_cache_states(self) -> list[ServerToolCacheState]:
         """Return per-server tool cache states in attached server order."""
-        ordered = self._unique_preserving_order(
+        ordered = unique_preserve_order(
             [*self._attached_server_names, *self._server_cache_states.keys()]
         )
         return [
@@ -2383,6 +2463,94 @@ class MCPAggregator(ContextDependent):
             await self.load_servers()
         return self._app_integration_configs.get(server_name)
 
+    async def run_on_server(
+        self,
+        server_name: str,
+        call: Callable[[MCPOperationClient], Awaitable[R]],
+        *,
+        operation_type: str,
+        operation_name: str = "",
+        detail_label: str | None = None,
+        replay_safe: bool = False,
+        interactive: bool = True,
+        error_factory: Callable[[str], R] | None = None,
+    ) -> R:
+        """Execute a typed operation on ``server_name`` with reconnect and call-recording support.
+
+        When ``interactive=False`` (for background pollers/streams), interactive OAuth
+        challenge prompts are suppressed via ``suppress_interactive_oauth()`` while stored
+        credentials and silent token refresh remain active.
+        """
+        label = detail_label or operation_type
+        success_flag: bool | None = None
+        result: R | None = None
+        oauth_guard = nullcontext() if interactive else suppress_interactive_oauth()
+
+        with oauth_guard:
+            try:
+                result = await self._execute_initial_server_operation(server_name, call)
+                success_flag = True
+            except ConnectionError as exc:
+                if not replay_safe:
+                    await self._reconnect_for_future_operations(server_name, label)
+                    result = self._handle_session_method_error(
+                        exc=exc,
+                        server_name=server_name,
+                        operation_name=operation_name,
+                        method_name=label,
+                        error_factory=error_factory,
+                    )
+                    success_flag = False
+                else:
+                    recovery = await self._handle_connection_error(
+                        server_name,
+                        call,
+                        error_factory,
+                    )
+                    result = recovery.result
+                    success_flag = recovery.success
+            except ServerSessionTerminatedError as exc:
+                recovery = await self._handle_session_terminated(
+                    server_name,
+                    call,
+                    error_factory,
+                    exc,
+                )
+                result = recovery.result
+                success_flag = recovery.success
+            except Exception as exc:
+                if (
+                    isinstance(exc, MCPError)
+                    and label == "call_tool"
+                    and exc.code == STALE_DEFINITIONS_ERROR_CODE
+                ):
+                    success_flag = False
+                    raise
+                if interactive and self._should_retry_with_oauth(server_name, exc):
+                    recovery = await self._handle_auth_challenge(server_name, call, error_factory)
+                    result = recovery.result
+                    success_flag = recovery.success
+                else:
+                    result = self._handle_session_method_error(
+                        exc=exc,
+                        server_name=server_name,
+                        operation_name=operation_name,
+                        method_name=label,
+                        error_factory=error_factory,
+                    )
+                    success_flag = False
+            finally:
+                if success_flag is not None:
+                    await self._record_server_call(server_name, operation_type, success_flag)
+
+        return self._resolved_server_operation_result(
+            result,
+            server_name=server_name,
+            operation_name=operation_name,
+            method_name=label,
+            error_factory=error_factory,
+        )
+
     async def _execute_on_server(
         self,
         server_name: str,
@@ -2395,18 +2563,6 @@ class MCPAggregator(ContextDependent):
     ) -> R:
         """
         Generic method to execute operations on a specific server.
-
-        Args:
-            server_name: Name of the server to execute the operation on
-            operation_type: Type of operation (for logging) e.g., "tool", "prompt"
-            operation_name: Name of the specific operation being called (for logging)
-            method_name: Name of the high-level client method to call
-            method_args: Arguments to pass to the method
-            error_factory: Function to create an error return value if the operation fails
-            progress_callback: Optional progress callback for operations that support it
-
-        Returns:
-            Result from the operation or an error result
         """
         self._assert_owner_loop(f"_execute_on_server({method_name})")
 
@@ -2418,79 +2574,14 @@ class MCPAggregator(ContextDependent):
                 progress_callback=progress_callback,
             )
 
-        success_flag: bool | None = None
-        result: R | None = None
-
-        try:
-            result = await self._execute_initial_server_operation(server_name, try_execute)
-            success_flag = True
-        except ConnectionError as exc:
-            if method_name not in _CONNECTION_ERROR_REPLAY_SAFE_METHODS:
-                await self._reconnect_for_future_operations(server_name, method_name)
-                result = self._handle_session_method_error(
-                    exc=exc,
-                    server_name=server_name,
-                    operation_name=operation_name,
-                    method_name=method_name,
-                    error_factory=error_factory,
-                )
-                success_flag = False
-            else:
-                recovery = await self._handle_connection_error(
-                    server_name, try_execute, error_factory
-                )
-                result = recovery.result
-                success_flag = recovery.success
-        except ServerSessionTerminatedError as exc:
-            recovery = await self._handle_session_terminated(
-                server_name, try_execute, error_factory, exc
-            )
-            result = recovery.result
-            success_flag = recovery.success
-        except MCPError as exc:
-            if method_name == "call_tool" and exc.code == STALE_DEFINITIONS_ERROR_CODE:
-                success_flag = False
-                raise
-            if self._should_retry_with_oauth(server_name, exc):
-                recovery = await self._handle_auth_challenge(
-                    server_name, try_execute, error_factory
-                )
-                result = recovery.result
-                success_flag = recovery.success
-            else:
-                result = self._handle_session_method_error(
-                    exc=exc,
-                    server_name=server_name,
-                    operation_name=operation_name,
-                    method_name=method_name,
-                    error_factory=error_factory,
-                )
-                success_flag = False
-        except Exception as exc:
-            if self._should_retry_with_oauth(server_name, exc):
-                recovery = await self._handle_auth_challenge(
-                    server_name, try_execute, error_factory
-                )
-                result = recovery.result
-                success_flag = recovery.success
-            else:
-                result = self._handle_session_method_error(
-                    exc=exc,
-                    server_name=server_name,
-                    operation_name=operation_name,
-                    method_name=method_name,
-                    error_factory=error_factory,
-                )
-                success_flag = False
-        finally:
-            if success_flag is not None:
-                await self._record_server_call(server_name, operation_type, success_flag)
-
-        return self._resolved_server_operation_result(
-            result,
-            server_name=server_name,
+        return await self.run_on_server(
+            server_name,
+            try_execute,
+            operation_type=operation_type,
             operation_name=operation_name,
-            method_name=method_name,
+            detail_label=method_name,
+            replay_safe=method_name in _CONNECTION_ERROR_REPLAY_SAFE_METHODS,
+            interactive=True,
             error_factory=error_factory,
         )
 
@@ -2569,7 +2660,10 @@ class MCPAggregator(ContextDependent):
         method_name: str,
         error_factory: Callable[[str], R] | None,
     ) -> R:
-        error_msg = f"Failed to {method_name} '{operation_name}' on server '{server_name}': {exc}"
+        safe_exc = self._tasks.redact_all(str(exc)) if self._tasks is not None else str(exc)
+        error_msg = (
+            f"Failed to {method_name} '{operation_name}' on server '{server_name}': {safe_exc}"
+        )
         logger.error(error_msg)
         if error_factory is None:
             raise exc
@@ -2766,10 +2860,7 @@ class MCPAggregator(ContextDependent):
         self._log_server_progress(ProgressAction.CONNECTING, server_name, "reconnecting")
 
         try:
-            result = await self._reconnect_and_replay_server_operation(
-                server_name,
-                try_execute,
-            )
+            result = await self._reconnect_and_replay_server_operation(server_name, try_execute)
 
             # Success!
             self._log_server_progress(ProgressAction.READY, server_name, "reconnected")
@@ -2896,10 +2987,7 @@ class MCPAggregator(ContextDependent):
         )
 
         try:
-            result = await self._reconnect_and_replay_server_operation(
-                server_name,
-                try_execute,
-            )
+            result = await self._reconnect_and_replay_server_operation(server_name, try_execute)
 
             # Success! Record the reconnection
             await self._record_reconnect(server_name)
@@ -3104,6 +3192,14 @@ class MCPAggregator(ContextDependent):
                 tool_use_id,
                 active_tool_handler,
             )
+            task_progress_callback = self._create_progress_callback(
+                display_server_name,
+                local_tool_name,
+                tool_call_id,
+                tool_use_id,
+                active_tool_handler,
+                tool_event="mcp_task",
+            )
 
             if effective_prepared_tags is not None and effective_prepared_tags.has_tags:
                 cache_state = self._server_cache_states.get(server_name)
@@ -3113,23 +3209,24 @@ class MCPAggregator(ContextDependent):
             try:
                 tag_token = _prepared_tool_tags_var.set(effective_prepared_tags)
                 try:
-                    try:
-                        result = await self._execute_on_server(
-                            server_name=server_name,
-                            operation_type="tools/call",
-                            operation_name=local_tool_name,
-                            method_name="call_tool",
-                            method_args={
-                                "name": local_tool_name,
-                                "arguments": arguments,
-                            },
-                            error_factory=lambda msg: CallToolResult(
-                                is_error=True, content=[TextContent(type="text", text=msg)]
-                            ),
-                            progress_callback=progress_callback,
-                        )
-                    finally:
-                        _prepared_tool_tags_var.reset(tag_token)
+                    with use_mcp_task_progress_callback(task_progress_callback):
+                        try:
+                            result = await self._execute_on_server(
+                                server_name=server_name,
+                                operation_type="tools/call",
+                                operation_name=local_tool_name,
+                                method_name="call_tool",
+                                method_args={
+                                    "name": local_tool_name,
+                                    "arguments": arguments,
+                                },
+                                error_factory=lambda msg: CallToolResult(
+                                    is_error=True, content=[TextContent(type="text", text=msg)]
+                                ),
+                                progress_callback=progress_callback,
+                            )
+                        finally:
+                            _prepared_tool_tags_var.reset(tag_token)
                 except MCPError as exc:
                     if exc.code != STALE_DEFINITIONS_ERROR_CODE:
                         raise
@@ -3452,10 +3549,6 @@ class MCPAggregator(ContextDependent):
                     event="tools/list_changed",
                 )
 
-    async def _refresh_server_resources(self, server_name: str) -> None:
-        _, app_integration_config = await self._evaluate_app_integrations_for_server(server_name)
-        self._app_integration_configs[server_name] = app_integration_config
-
     async def _refresh_server_tools(
         self,
         server_name: str,
@@ -3671,34 +3764,26 @@ class MCPAggregator(ContextDependent):
         """List skills from one server via the SEP-2640 extension."""
         return await aggregator_resources.list_skills(self, server_name, cursor=cursor)
 
-    async def _list_skills_from_server(
-        self,
-        server_name: str,
-        *,
-        cursor: str | None = None,
-    ) -> ListSkillsResult:
-        """Internal helper to call ``skills/list`` on a server."""
-        return await aggregator_resources.list_skills_from_server(self, server_name, cursor=cursor)
-
     async def get_skill(self, uri: str, server_name: str) -> GetSkillResult:
         """Get one skill entry from a specific server via SEP-2640."""
         return await aggregator_resources.get_skill(self, uri, server_name)
 
-    async def _get_skill_from_server(self, server_name: str, uri: str) -> GetSkillResult:
-        """Internal helper to call ``skills/get`` on a server."""
-        return await aggregator_resources.get_skill_from_server(self, server_name, uri)
-
     def _event_notification_owner(self) -> str:
         return f"aggregator:{id(self)}"
+
+    @property
+    def background_wake(self) -> BackgroundWake:
+        """Unified background wake coordinator across MCP Events and MCP Tasks."""
+        return self._background_wake
 
     @property
     def events(self) -> EventSubscriptionManager:
         """Event subscriptions held for this aggregator's servers (SEP-3415)."""
         if self._events is None:
             owner = self._event_notification_owner()
-            manager = EventSubscriptionManager(self)
+            manager = EventSubscriptionManager(self, wake_budget=self._background_wake)
             manager.add_listener(
-                lambda _item: _sync_event_notifications(manager.pending_count, owner=owner)
+                lambda _item: record_mcp_event_count(manager.pending_count, owner=owner)
             )
             self._events = manager
         return self._events
@@ -3708,9 +3793,7 @@ class MCPAggregator(ContextDependent):
             return []
         items = self._events.take()
         if items:
-            from fast_agent.ui import notification_tracker
-
-            notification_tracker.clear_mcp_events(owner=self._event_notification_owner())
+            clear_mcp_event_counts(owner=self._event_notification_owner())
         normalized: list[EventInboxItem] = []
         for item in items:
             display_name = self.server_display_name(item.server_name)
@@ -3814,28 +3897,210 @@ class MCPAggregator(ContextDependent):
             delivery=delivery,
         )
 
-    def record_event_wake_turn(self) -> None:
-        """Record one consecutive wake turn on the event subscription manager."""
-        if self._events is not None:
-            self._events.record_wake_turn()
-
-    def reset_event_wake_budget(self) -> None:
-        """Reset the consecutive wake turn budget after a human-typed turn."""
-        if self._events is not None:
-            self._events.reset_wake_budget()
-
     @property
-    def event_wake_paused(self) -> bool:
-        """Whether consecutive wake turns have reached the configured budget."""
-        return self._events is not None and self._events.wake_paused
+    def tasks(self) -> McpTaskManager:
+        """Background MCP task manager for this aggregator's servers (SEP-2663)."""
+        if self._tasks is None:
+            self._tasks = McpTaskManager(self, owner=f"tasks:{id(self)}")
+            self._background_wake.register_source(self._tasks)
+        return self._tasks
+
+    def has_tracked_tasks(self) -> bool:
+        """Whether this aggregator has any tracked MCP tasks (active or recent)."""
+        return self._tasks is not None and self._tasks.has_entries()
+
+    def task_server_snapshot(self, server_name: str) -> TaskServerSnapshot | None:
+        """Return SEP-2663 task summary for ``server_name``, if any tasks are tracked."""
+        if self._tasks is None:
+            return None
+        snapshot = self._tasks.server_snapshot(server_name)
+        return snapshot if snapshot.has_tasks else None
+
+    def task_next_handle_num(self) -> int:
+        """Return the current high-water mark for local MCP task handles without creating a manager."""
+        return self._tasks.next_handle_num if self._tasks is not None else 1
+
+    def server_identity(self, server_name: str) -> str | None:
+        """Return an opaque SHA-256 fingerprint of ``server_name``'s effective attachment config.
+
+        Covers what selects the server program/endpoint: the stdio command, args and resolved
+        working directory, or the HTTP URL plus non-credential (e.g. tenant routing) headers.
+        """
+        import hashlib
+        import json
+        import os
+        from urllib.parse import urlsplit
+
+        canonical = self._resolve_server_key(server_name)
+        cfg = self._attachment_configs.get(canonical)
+        if cfg is None:
+            registry = self.context.server_registry if self.context is not None else None
+            if registry is None:
+                return None
+            cfg = registry.registry.get(canonical)
+        if cfg is None:
+            return None
+        payload: dict[str, Any]
+        if cfg.transport in ("http", "sse") and cfg.url:
+            parsed = urlsplit(cfg.url.strip())
+            payload = {
+                "transport": cfg.transport,
+                "scheme": parsed.scheme.lower(),
+                "host": (parsed.hostname or "").lower(),
+                "port": parsed.port,
+                "path": parsed.path or "/",
+                "query": parsed.query,
+                "headers": sorted(
+                    (name.lower(), value)
+                    for name, value in (cfg.headers or {}).items()
+                    if name.lower() not in _CREDENTIAL_HEADERS
+                ),
+            }
+        elif cfg.transport == "stdio" and cfg.command:
+            payload = {
+                "transport": "stdio",
+                "command": cfg.command,
+                "args": list(cfg.args or ()),
+                "cwd": os.path.realpath(cfg.cwd or os.getcwd()),
+            }
+        else:
+            return None
+        digest = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        return f"sha256:{digest[:24]}"
+
+    def tasks_capable_servers(self) -> frozenset[str]:
+        """Return attached server display names that declared MCP Tasks support (cached only)."""
+        capable: set[str] = set()
+        for server_name in self.server_names:
+            if server_supports_tasks(self.cached_capabilities(server_name)):
+                capable.add(self.server_display_name(server_name))
+        return frozenset(capable)
+
+    async def supports_tasks(self, server_name: str) -> bool:
+        """Whether a server declared the SEP-2663 Tasks extension."""
+        if not self.initialized:
+            await self.load_servers()
+
+        server_name = self._resolve_server_key(server_name)
+        if server_name not in self.server_names:
+            return False
+        return server_supports_tasks(await self.get_capabilities(server_name))
+
+    async def _require_server_capabilities(
+        self, server_name: str, *, interactive: bool = True
+    ) -> tuple[str, ServerCapabilities | None]:
+        oauth_guard = nullcontext() if interactive else suppress_interactive_oauth()
+        with oauth_guard:
+            if not self.initialized:
+                await self.load_servers()
+
+            server_name = self._resolve_server_key(server_name)
+            if server_name not in self.server_names:
+                raise ValueError(f"Server '{server_name}' not found")
+            capabilities = self.cached_capabilities(server_name)
+            if capabilities is None:
+                capabilities = await self.get_capabilities(server_name)
+        return server_name, capabilities
+
+    async def _require_tasks_server(self, server_name: str, *, interactive: bool = True) -> str:
+        server_name, capabilities = await self._require_server_capabilities(
+            server_name, interactive=interactive
+        )
+        if not server_supports_tasks(capabilities):
+            raise ValueError(f"Server '{server_name}' does not support the tasks extension")
+        return server_name
+
+    async def get_task(
+        self,
+        server_name: str,
+        task_id: str,
+        *,
+        interactive: bool = True,
+    ) -> GetTaskResult:
+        """Retrieve the current detailed state of one SEP-2663 task."""
+        server_name = await self._require_tasks_server(server_name, interactive=interactive)
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.get_task(task_id),
+            operation_type="tasks/get",
+            operation_name="task",
+            replay_safe=True,
+            interactive=interactive,
+        )
+
+    async def update_task(
+        self,
+        server_name: str,
+        task_id: str,
+        input_responses: InputResponses,
+    ) -> UpdateTaskResult:
+        """Deliver client responses to outstanding ``inputRequests`` on a SEP-2663 task."""
+        server_name = await self._require_tasks_server(server_name, interactive=True)
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.update_task(task_id, input_responses),
+            operation_type="tasks/update",
+            operation_name="task",
+            replay_safe=False,
+            interactive=True,
+        )
+
+    async def cancel_task(self, server_name: str, task_id: str) -> CancelTaskResult:
+        """Request cooperative cancellation of one SEP-2663 task."""
+        server_name = await self._require_tasks_server(server_name, interactive=True)
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.cancel_task(task_id),
+            operation_type="tasks/cancel",
+            operation_name="task",
+            replay_safe=False,
+            interactive=True,
+        )
+
+    async def fulfill_task_input_requests(
+        self,
+        server_name: str,
+        input_requests: InputRequests,
+    ) -> "tuple[InputResponses, list[URLElicitationDisplayItem]]":
+        """Fulfill SEP-2663 ``inputRequests`` strictly in the foreground with client callbacks."""
+        server_name = await self._require_tasks_server(server_name, interactive=True)
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.fulfill_input_requests(input_requests),
+            operation_type="tasks/input",
+            replay_safe=False,
+            interactive=True,
+        )
+
+    async def validate_and_sanitize_task_tool_result(
+        self,
+        server_name: str,
+        tool_name: str,
+        result: CallToolResult,
+        *,
+        interactive: bool = False,
+    ) -> CallToolResult:
+        """Validate non-error tool outputSchema and sanitize inline file:// URIs."""
+        server_name = await self._require_tasks_server(server_name, interactive=interactive)
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.validate_and_sanitize_tool_result(tool_name, result),
+            operation_type="tasks/validate",
+            operation_name=tool_name,
+            replay_safe=True,
+            interactive=interactive,
+        )
 
     async def reset_events(self) -> None:
-        """Reset session-scoped event subscriptions, inbox, wake budget, and toolbar notices."""
+        """Reset session-scoped event subscriptions, tracked tasks, wake budget, and toolbar notices."""
         if self._events is not None:
             await self._events.reset()
-        from fast_agent.ui import notification_tracker
-
-        notification_tracker.clear_mcp_events(owner=self._event_notification_owner())
+        if self._tasks is not None:
+            await self._tasks.reset()
+        self._background_wake.reset_wake_budget()
+        clear_mcp_event_counts(owner=self._event_notification_owner())
 
     def cached_capabilities(self, server_name: str) -> ServerCapabilities | None:
         """Return cached server capabilities without opening new connections."""
@@ -3884,13 +4149,12 @@ class MCPAggregator(ContextDependent):
     ) -> ListEventsResult:
         """List one page of event types from one server via SEP-3415."""
         server_name = await self._require_events_server(server_name)
-        method_args = {"cursor": cursor} if cursor is not None else None
-        return await self._execute_on_server(
-            server_name=server_name,
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.list_events(cursor=cursor),
             operation_type="events/list",
-            operation_name="",
-            method_name="list_events",
-            method_args=method_args,
+            replay_safe=True,
+            interactive=True,
         )
 
     async def poll_events(
@@ -3904,27 +4168,31 @@ class MCPAggregator(ContextDependent):
         max_events: int | None = None,
     ) -> PollEventsResult:
         """Poll one event subscription on one server via SEP-3415."""
-        server_name = await self._require_events_server(server_name)
-        method_args: dict[str, Any] = {"name": name, "arguments": arguments or {}}
-        if cursor is not None:
-            method_args["cursor"] = cursor
-        if max_age_ms is not None:
-            method_args["max_age_ms"] = max_age_ms
-        if max_events is not None:
-            method_args["max_events"] = max_events
-        return await self._execute_on_server(
-            server_name=server_name,
+        server_name = await self._require_events_server(server_name, interactive=False)
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.poll_events(
+                name,
+                arguments or {},
+                cursor=cursor,
+                max_age_ms=max_age_ms,
+                max_events=max_events,
+            ),
             operation_type="events/poll",
             operation_name=name,
-            method_name="poll_events",
-            method_args=method_args,
+            replay_safe=True,
+            interactive=False,
+        )
+
+    def holds_persistent_connection(self, server_name: str) -> bool:
+        """Whether connections to ``server_name`` persist across requests."""
+        return self.connection_persistence and not self._should_use_request_scoped_connection(
+            self._resolve_server_key(server_name)
         )
 
     def can_hold_event_stream(self, server_name: str) -> bool:
         """Whether a stream to this server outlives the request that opens it."""
-        return self.connection_persistence and not self._should_use_request_scoped_connection(
-            self._resolve_server_key(server_name)
-        )
+        return self.holds_persistent_connection(server_name)
 
     async def open_event_stream(
         self,
@@ -3936,41 +4204,28 @@ class MCPAggregator(ContextDependent):
         max_age_ms: int | None = None,
     ) -> EventStream:
         """Open one push subscription on one server via SEP-3415."""
-        server_name = await self._require_events_server(server_name)
-        method_args: dict[str, Any] = {"name": name, "arguments": arguments or {}}
-        if cursor is not None:
-            method_args["cursor"] = cursor
-        if max_age_ms is not None:
-            method_args["max_age_ms"] = max_age_ms
-        return await self._execute_on_server(
-            server_name=server_name,
+        server_name = await self._require_events_server(server_name, interactive=False)
+        return await self.run_on_server(
+            server_name,
+            lambda client: client.open_event_stream(
+                name,
+                arguments or {},
+                cursor=cursor,
+                max_age_ms=max_age_ms,
+            ),
             operation_type="events/stream",
             operation_name=name,
-            method_name="open_event_stream",
-            method_args=method_args,
+            replay_safe=False,
+            interactive=False,
         )
 
-    async def _require_events_server(self, server_name: str) -> str:
-        if not self.initialized:
-            await self.load_servers()
-
-        server_name = self._resolve_server_key(server_name)
-        if server_name not in self.server_names:
-            raise ValueError(f"Server '{server_name}' not found")
-        if not server_supports_mcp_events(await self.get_capabilities(server_name)):
+    async def _require_events_server(self, server_name: str, *, interactive: bool = True) -> str:
+        server_name, capabilities = await self._require_server_capabilities(
+            server_name, interactive=interactive
+        )
+        if not server_supports_mcp_events(capabilities):
             raise ValueError(f"Server '{server_name}' does not support the events extension")
         return server_name
-
-    async def _read_directory_from_server(
-        self, server_name: str, uri: str, *, cursor: str | None = None
-    ) -> ReadResourceDirectoryResult:
-        """Internal helper to call ``resources/directory/read`` on a server."""
-        return await aggregator_resources.read_directory_from_server(
-            self,
-            server_name,
-            uri,
-            cursor=cursor,
-        )
 
     async def _list_resources_from_server(
         self,
@@ -3985,16 +4240,6 @@ class MCPAggregator(ContextDependent):
             server_name,
             check_support=check_support,
             cache_mode=cache_mode,
-        )
-
-    async def _list_resource_templates_from_server(
-        self, server_name: str, *, check_support: bool = True
-    ) -> list[ResourceTemplate]:
-        """Internal helper to list resource templates from a specific server."""
-        return await aggregator_resources.list_resource_templates_from_server(
-            self,
-            server_name,
-            check_support=check_support,
         )
 
     async def list_resources(self, server_name: str | None = None) -> dict[str, list[str]]:
@@ -4028,56 +4273,18 @@ class MCPAggregator(ContextDependent):
         )
 
     async def list_mcp_tools(self, server_name: str | None = None) -> dict[str, list[Tool]]:
-        """
-        List available tools from one or all servers, grouped by server name.
+        """List tools (original, non-namespaced names) from one or all servers, by server."""
 
-        Args:
-            server_name: Optional server name to list tools from. If not provided,
-                        lists tools from all servers.
+        async def fetch(s_name: str) -> list[Tool]:
+            result: ListToolsResult = await self._execute_on_server(
+                server_name=s_name,
+                operation_type="tools/list",
+                operation_name="",
+                method_name="list_tools",
+                method_args={},
+            )
+            return result.tools
 
-        Returns:
-            Dictionary mapping server names to lists of Tool objects (with original names, not namespaced)
-        """
-        if not self.initialized:
-            await self.load_servers()
-
-        results: dict[str, list[Tool]] = {}
-
-        # Get the list of servers to check
-        servers_to_check = (
-            [self._resolve_server_key(server_name)] if server_name else self.server_names
+        return await aggregator_resources.collect_from_servers(
+            self, server_name, feature="tools", what="tools", fetch=fetch, log=logger
         )
-
-        # For each server, try to list its tools
-        for s_name in servers_to_check:
-            if s_name not in self.server_names:
-                logger.error(f"Server '{s_name}' not found")
-                continue
-
-            # Initialize empty list for this server
-            display_name = self.server_display_name(s_name)
-            results[display_name] = []
-
-            # Check if server supports tools capability
-            if not await self.server_supports_feature(s_name, "tools"):
-                logger.debug(f"Server '{s_name}' does not support tools")
-                continue
-
-            try:
-                # Use the _execute_on_server method to call list_tools on the server
-                result: ListToolsResult = await self._execute_on_server(
-                    server_name=s_name,
-                    operation_type="tools/list",
-                    operation_name="",
-                    method_name="list_tools",
-                    method_args={},
-                )
-
-                # Get tools from result (these have original names, not namespaced)
-                tools = result.tools
-                results[display_name] = tools
-
-            except Exception as e:
-                logger.error(f"Error fetching tools from {s_name}: {e}")
-
-        return results

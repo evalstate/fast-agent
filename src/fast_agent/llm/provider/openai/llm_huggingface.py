@@ -22,6 +22,7 @@ from fast_agent.llm.provider.openai.llm_openai import (
     _OpenAICompletionResponse,
 )
 from fast_agent.llm.provider.openai.llm_openai_compatible import OpenAICompatibleLLM
+from fast_agent.llm.provider.openai.provider_profiles import move_sampling_fields_to_extra_body
 from fast_agent.llm.provider.request_images import (
     ChatRequestImageFitter,
     ImageBudget,
@@ -270,7 +271,7 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
     ) -> dict[str, Any]:
         arguments = super()._prepare_api_request(messages, tools, request_params)
         self._omit_empty_tools(arguments)
-        self._move_hf_sampling_fields_to_extra_body(arguments)
+        move_sampling_fields_to_extra_body(arguments, self._HF_EXTRA_BODY_SAMPLING_KEYS)
         self._apply_reasoning_toggle(arguments)
         profile = self._route_profile(arguments.get("model"))
         if profile and profile.use_legacy_json_schema and self._uses_huggingface_router():
@@ -330,25 +331,6 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
         # which this route rejects. Together's legacy json_object + schema envelope
         # avoids that translation. Retain the schema; this is NOT bare JSON-object mode.
         arguments["response_format"] = {"type": "json_object", "schema": json_schema["schema"]}
-
-    def _move_hf_sampling_fields_to_extra_body(self, arguments: dict[str, Any]) -> None:
-        extra_body_raw = arguments.get("extra_body", {})
-        extra_body: dict[str, Any] = (
-            dict(extra_body_raw) if isinstance(extra_body_raw, dict) else {}
-        )
-
-        moved = False
-        for key in self._HF_EXTRA_BODY_SAMPLING_KEYS:
-            if key not in arguments:
-                continue
-            value = arguments.pop(key)
-            if value is None:
-                continue
-            extra_body[key] = value
-            moved = True
-
-        if moved or extra_body:
-            arguments["extra_body"] = extra_body
 
     def _apply_reasoning_toggle(self, arguments: dict[str, Any]) -> None:
         spec = self.reasoning_effort_spec

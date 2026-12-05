@@ -8,6 +8,7 @@ from mcp.shared.exceptions import MCPError
 from mcp_types import HEADER_MISMATCH, ErrorData
 
 from fast_agent.history.turns import is_mcp_events_prompt, typed_turn_starts
+from fast_agent.mcp.background_wake import is_mcp_wake_message, mcp_wake_heading
 from fast_agent.mcp.events_extension import (
     EVENTS_FORBIDDEN,
     EVENTS_NOT_FOUND,
@@ -27,8 +28,6 @@ from fast_agent.mcp.events_subscriptions import (
     build_event_prompt_message,
     format_event_messages,
     format_poll_interval,
-    is_mcp_events_message,
-    mcp_events_heading,
     parse_poll_interval_ms,
     subscription_key,
 )
@@ -438,10 +437,10 @@ def test_event_prompt_message_metadata_heading_and_turns() -> None:
     single = build_event_prompt_message(
         [EventInboxItem("event", "k1", "jobs", EVENT, occurrence=_occurrence("COMPLETED"))]
     )
-    assert is_mcp_events_message(single)
+    assert is_mcp_wake_message(single)
     assert is_mcp_events_prompt(single)
     assert user_authored_text(single.content) == ""
-    assert mcp_events_heading(single) == f"events · jobs/{EVENT}"
+    assert mcp_wake_heading(single) == f"events · jobs/{EVENT}"
 
     repeated = build_event_prompt_message(
         [
@@ -450,7 +449,7 @@ def test_event_prompt_message_metadata_heading_and_turns() -> None:
             EventInboxItem("gap", "k1", "jobs", EVENT),
         ]
     )
-    assert mcp_events_heading(repeated) == f"events · jobs/{EVENT} ×3"
+    assert mcp_wake_heading(repeated) == f"events · jobs/{EVENT} ×3"
 
     two_distinct = build_event_prompt_message(
         [
@@ -458,7 +457,7 @@ def test_event_prompt_message_metadata_heading_and_turns() -> None:
             EventInboxItem("gap", "k2", "ci", "build.done"),
         ]
     )
-    assert mcp_events_heading(two_distinct) == f"events · jobs/{EVENT}, ci/build.done"
+    assert mcp_wake_heading(two_distinct) == f"events · jobs/{EVENT}, ci/build.done"
 
     three_distinct = build_event_prompt_message(
         [
@@ -467,7 +466,7 @@ def test_event_prompt_message_metadata_heading_and_turns() -> None:
             EventInboxItem("terminated", "k3", "deploy", "release.ready"),
         ]
     )
-    assert mcp_events_heading(three_distinct) == "events · 3 events"
+    assert mcp_wake_heading(three_distinct) == "events · 3 events"
 
     human = PromptMessageExtended(
         role="user", content=[TextContent(type="text", text="watch jobs")]

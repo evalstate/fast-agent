@@ -12,16 +12,13 @@ from fast_agent.cli.command_support import (
     ensure_context_object,
     get_settings_or_exit,
     resolve_context_path_option,
-    resolve_context_string_option,
 )
 from fast_agent.cli.display import (
     DetailDisplayRow,
-    UpdateDisplayRow,
     format_display_path,
     indexed_table,
     print_detail_section,
     print_hint,
-    print_update_table,
     print_warning,
 )
 from fast_agent.cli.home_helpers import resolve_home_option
@@ -90,14 +87,13 @@ app = typer.Typer(
 
 
 def _resolve_registry_input(ctx: typer.Context, command_registry: str | None = None) -> str:
-    ctx_registry = resolve_context_string_option(
+    from fast_agent.cli.commands._marketplace_cli import resolve_marketplace_registry
+
+    return resolve_marketplace_registry(
         ctx,
-        key="registry",
-        command_value=command_registry,
+        command_registry,
+        default_url=lambda: get_marketplace_url(get_settings_or_exit()),
     )
-    if ctx_registry:
-        return ctx_registry
-    return get_marketplace_url(get_settings_or_exit())
 
 
 def _resolve_skills_dir_input(
@@ -247,35 +243,21 @@ def _print_updates(
     title: str,
     managed_directory: Path,
 ) -> None:
-    print_detail_section(
+    from fast_agent.cli.commands._marketplace_cli import print_marketplace_updates
+
+    print_marketplace_updates(
         console,
-        title.rstrip(":"),
-        [
+        updates,
+        dir_attr="skill_dir",
+        format_revision_short=format_revision_short,
+        title=title,
+        detail_rows=[
             DetailDisplayRow(
                 label="managed directory",
                 value=format_display_path(managed_directory),
             )
         ],
-    )
-
-    if not updates:
-        print_warning(console, "No managed skills found.")
-        return
-    print_update_table(
-        console,
-        [
-            UpdateDisplayRow(
-                index=update.index,
-                name=update.name,
-                source_path=update.skill_dir,
-                current_revision=update.current_revision,
-                available_revision=update.available_revision,
-                status=update.status,
-                detail=update.detail,
-            )
-            for update in updates
-        ],
-        format_revision_short=format_revision_short,
+        empty_message="No managed skills found.",
     )
 
 

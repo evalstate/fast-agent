@@ -13,6 +13,13 @@ from fast_agent.llm.upload_progress import plan_upload
 from fast_agent.mcp.mime_utils import guess_mime_type
 
 
+def read_local_response_image(url: object) -> tuple[bytes, str, str] | None:
+    path = local_file_url_path(url) if isinstance(url, str) else None
+    if path is None:
+        return None
+    return path.read_bytes(), path.name, guess_mime_type(path.name)
+
+
 class ResponsesFileMixin:
     if TYPE_CHECKING:
         _file_id_cache: dict[str, str]
@@ -97,18 +104,10 @@ class ResponsesFileMixin:
         file_id = part.get("file_id")
         if file_id:
             return self._input_image_file_id_part(file_id, detail), bool(image_url)
-        if not isinstance(image_url, str):
+        local_image = read_local_response_image(image_url)
+        if local_image is None:
             return part, False
-
-        local_path = local_file_url_path(image_url)
-        if local_path is None:
-            return part, False
-
-        data_bytes = local_path.read_bytes()
-        mime_type = guess_mime_type(local_path.name)
-        uploaded_file_id = await self._upload_file_bytes(
-            client, data_bytes, local_path.name, mime_type
-        )
+        uploaded_file_id = await self._upload_file_bytes(client, *local_image)
         return self._input_image_file_id_part(uploaded_file_id, detail), True
 
     async def _file_id_part_from_data(

@@ -743,16 +743,22 @@ def test_toolbar_badge_shows_active_event_waits_and_combines_with_hc(
 ) -> None:
     subs = ("jobs/job.status_changed", "ci/build.finished")
 
-    monkeypatch.setattr(renderer, "active_event_waits", lambda _agent: (subs, False))
+    monkeypatch.setattr(renderer, "active_background_waits", lambda _agent: (subs, (), False))
     markup, text = _render_toolbar_text(monkeypatch, width=200)
     assert f"{_BADGE_STYLE} ⧗ 2 ev </style>" in markup
     assert "⧗ 2 ev" in text
 
-    monkeypatch.setattr(renderer, "active_event_waits", lambda _agent: (subs, True))
+    monkeypatch.setattr(renderer, "active_background_waits", lambda _agent: (subs, (), True))
     markup_paused, _ = _render_toolbar_text(monkeypatch, width=200)
     assert f"{_BADGE_STYLE} ⧗ 2 ev ⏸ </style>" in markup_paused
 
-    monkeypatch.setattr(renderer, "active_event_waits", lambda _agent: (subs, False))
+    monkeypatch.setattr(
+        renderer, "active_background_waits", lambda _agent: ((), ("jobs/build",), False)
+    )
+    markup_task_only, _ = _render_toolbar_text(monkeypatch, width=200)
+    assert f"{_BADGE_STYLE} ⧗ 1 task </style>" in markup_task_only
+
+    monkeypatch.setattr(renderer, "active_background_waits", lambda _agent: (subs, (), False))
     hc_one = HcAttachments(resuming=(HcChild("t7"),))
     markup_both, _ = _render_toolbar_text(
         monkeypatch, width=200, attachments=hc_one, waited_seconds=720

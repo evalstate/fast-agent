@@ -30,7 +30,6 @@ class Provider(Enum):
     TENCENT_EVAL = ("tencent-eval", "Tencent Eval")
     FAST_AGENT = ("fast-agent", "fast-agent-internal")
     GENERIC = ("generic", "Generic")
-    GOOGLE_OAI = ("googleoai", "GoogleOAI")  # For Google through OpenAI libraries
     GOOGLE = ("google", "Google")  # For Google GenAI native library
     OPENAI = ("openai", "OpenAI")
     OPENROUTER = ("openrouter", "OpenRouter")

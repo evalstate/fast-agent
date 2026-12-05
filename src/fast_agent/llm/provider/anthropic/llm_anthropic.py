@@ -252,19 +252,7 @@ class _AnthropicStreamState:
     thinking_indices: set[int] = field(default_factory=set)
 
 
-def _server_tool_preview_chunk(tool_input: object) -> str:
-    if not tool_input:
-        return "…"
-    try:
-        preview_chunk = json.dumps(tool_input)
-    except Exception:
-        return "…"
-    if len(preview_chunk) > 120:
-        return f"{preview_chunk[:117]}..."
-    return preview_chunk
-
-
-def _mcp_tool_preview_chunk(tool_input: object) -> str:
+def _tool_input_preview(tool_input: object) -> str:
     if tool_input is None:
         return "…"
     try:
@@ -1455,91 +1443,54 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             },
         )
 
-    def _start_server_tool_stream(
+    def _start_provider_tool_stream(
         self,
-        content_block: BetaServerToolUseBlock,
+        content_block: BetaServerToolUseBlock | BetaMCPToolUseBlock,
         event: BetaRawContentBlockStartEvent,
         model: str,
         state: _AnthropicStreamState,
     ) -> None:
-        tool_state = state.tool_tracker.register(
-            tool_use_id=content_block.id,
-            name=content_block.name,
-            index=event.index,
-            kind="server_tool",
-        )
-        presentation = build_tool_activity_presentation(
-            tool_name=tool_state.name,
-            phase="call",
-        )
-        progress_label = _provider_tool_display_name(tool_name=tool_state.name)
-        self._notify_tool_stream_listeners(
-            "start",
-            {
-                "tool_name": tool_state.name,
-                "presentation_family": presentation.family,
-                "preserve_details": False,
-                "tool_display_name": progress_label,
-                "chunk": _server_tool_preview_chunk(content_block.input),
-                "tool_use_id": tool_state.tool_use_id,
-                "index": event.index,
-            },
-        )
-        self.logger.info(
-            "Anthropic server tool started",
-            data={
-                "progress_action": ProgressAction.CALLING_TOOL,
-                "agent_name": self.name,
-                "model": model,
-                "tool_name": tool_state.name,
-                "tool_use_id": tool_state.tool_use_id,
-                "tool_event": "start",
-                "details": progress_label,
-            },
-        )
+        is_mcp = isinstance(content_block, BetaMCPToolUseBlock)
+        name = content_block.name
+        server_name = content_block.server_name if is_mcp else None
+        if is_mcp:
+            state.provider_tool_names[content_block.id] = (name, server_name)
+            name = f"{server_name}/{name}"
 
-    def _start_mcp_tool_stream(
-        self,
-        content_block: BetaMCPToolUseBlock,
-        event: BetaRawContentBlockStartEvent,
-        model: str,
-        state: _AnthropicStreamState,
-    ) -> None:
-        combined_name = f"{content_block.server_name}/{content_block.name}"
-        state.provider_tool_names[content_block.id] = (
-            content_block.name,
-            content_block.server_name,
-        )
         tool_state = state.tool_tracker.register(
-            tool_use_id=content_block.id,
-            name=combined_name,
-            index=event.index,
-            kind="server_tool",
+            tool_use_id=content_block.id, name=name, index=event.index, kind="server_tool"
         )
-        progress_label = _provider_tool_display_name(
-            tool_name=content_block.name,
-            server_name=content_block.server_name,
-        )
+        if is_mcp:
+            family = "remote_tool"
+            progress_label = _provider_tool_display_name(
+                tool_name=content_block.name, server_name=server_name
+            )
+        else:
+            name = tool_state.name
+            family = build_tool_activity_presentation(tool_name=name, phase="call").family
+            progress_label = _provider_tool_display_name(tool_name=name)
         self._notify_tool_stream_listeners(
             "start",
             {
-                "tool_name": combined_name,
-                "server_name": content_block.server_name,
-                "presentation_family": "remote_tool",
-                "preserve_details": True,
+                "tool_name": name,
+                **({"server_name": server_name} if is_mcp else {}),
+                "presentation_family": family,
+                "preserve_details": is_mcp,
                 "tool_display_name": progress_label,
-                "chunk": _mcp_tool_preview_chunk(content_block.input),
+                "chunk": _tool_input_preview(
+                    content_block.input if is_mcp else content_block.input or None
+                ),
                 "tool_use_id": tool_state.tool_use_id,
                 "index": event.index,
             },
         )
         self.logger.info(
-            "Anthropic MCP tool started",
+            "Anthropic MCP tool started" if is_mcp else "Anthropic server tool started",
             data={
                 "progress_action": ProgressAction.CALLING_TOOL,
                 "agent_name": self.name,
                 "model": model,
-                "tool_name": combined_name,
+                "tool_name": name,
                 "tool_use_id": tool_state.tool_use_id,
                 "tool_event": "start",
                 "details": progress_label,
@@ -1611,10 +1562,8 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             )
         elif isinstance(content_block, BetaToolUseBlock):
             self._start_client_tool_stream(content_block, event, model, state)
-        elif isinstance(content_block, BetaServerToolUseBlock):
-            self._start_server_tool_stream(content_block, event, model, state)
-        elif isinstance(content_block, BetaMCPToolUseBlock):
-            self._start_mcp_tool_stream(content_block, event, model, state)
+        elif isinstance(content_block, (BetaServerToolUseBlock, BetaMCPToolUseBlock)):
+            self._start_provider_tool_stream(content_block, event, model, state)
         elif isinstance(content_block, BetaMCPToolResultBlock):
             self._handle_mcp_tool_result_start(content_block, event, state)
 
@@ -1803,7 +1752,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                     "preserve_details": True,
                     "tool_use_id": tool_state.tool_use_id,
                     "index": event.index,
-                    "chunk": _mcp_tool_preview_chunk(raw_input),
+                    "chunk": _tool_input_preview(raw_input),
                 },
             )
 
@@ -2965,16 +2914,14 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             structured_mode=structured.mode,
             auto_tool_use_fallback=structured.auto_tool_use_fallback,
         )
-        if include_provider_tools:
-            web_tools, web_tool_betas = self._prepare_web_tools(model)
-            provider_mcp_payload = build_anthropic_provider_managed_mcp_payload(
-                self.provider_managed_mcp_state
-            )
-        else:
-            web_tools, web_tool_betas = [], []
-            provider_mcp_payload = build_anthropic_provider_managed_mcp_payload(
-                ProviderManagedToolState()
-            )
+        web_tools, web_tool_betas = (
+            self._prepare_web_tools(model) if include_provider_tools else ([], [])
+        )
+        provider_mcp_payload = build_anthropic_provider_managed_mcp_payload(
+            self.provider_managed_mcp_state
+            if include_provider_tools
+            else ProviderManagedToolState()
+        )
         request_tools = [*available_tools, *web_tools]
         if provider_mcp_payload.tools:
             request_tools.extend(cast("list[BetaToolParam]", provider_mcp_payload.tools))

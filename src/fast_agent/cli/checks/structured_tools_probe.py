@@ -216,15 +216,69 @@ def _matches_order_report(parsed: dict[str, Any], expected: dict[str, Any]) -> b
     )
 
 
-async def _probe_direct_model(core: Core, model: str) -> ProbeResult:
+async def _run_no_tool_probe(
+    core: Core,
+    model: str,
+    *,
+    agent_name: str,
+    mode: StructuredProbeMode,
+    case: StructuredProbeCase,
+    execute: Any,
+) -> ProbeResult:
     agent = ToolAgent(
-        AgentConfig(name="direct-structured-probe", model=model),
+        AgentConfig(name=agent_name, model=model),
         tools=[],
         context=core.context,
     )
-
     try:
         await agent.attach_llm(ModelFactory.create_factory(model))
+        parsed, response = await execute(agent)
+        resolved_model, provider, json_mode = _llm_metadata(agent)
+        stop_reason = response.stop_reason.value if response.stop_reason is not None else None
+        return ProbeResult(
+            mode=mode,
+            case=case,
+            model=model,
+            resolved_model=resolved_model,
+            provider=provider,
+            json_mode=json_mode,
+            structured_tool_policy=None,
+            passed=True,
+            tool_calls=0,
+            final_json_valid=True,
+            matched_tool_payload=False,
+            matched_direct_payload=True,
+            stop_reason=stop_reason,
+            response_text=response.last_text(),
+            parsed=parsed,
+        )
+    except Exception as exc:
+        resolved_model, provider, json_mode = _llm_metadata(agent)
+        return ProbeResult(
+            mode=mode,
+            case=case,
+            model=model,
+            resolved_model=resolved_model,
+            provider=provider,
+            json_mode=json_mode,
+            structured_tool_policy=None,
+            passed=False,
+            tool_calls=0,
+            final_json_valid=False,
+            matched_tool_payload=False,
+            matched_direct_payload=False,
+            stop_reason=None,
+            response_text=None,
+            parsed=None,
+            error=str(exc),
+        )
+    finally:
+        with suppress(Exception):
+            await agent.shutdown()
+
+
+async def _probe_direct_model(core: Core, model: str) -> ProbeResult:
+    async def _execute(agent: ToolAgent):
         parsed, response = await agent.structured_schema(
             _build_direct_prompt(),
             DIRECT_PROBE_SCHEMA,
@@ -232,65 +286,23 @@ async def _probe_direct_model(core: Core, model: str) -> ProbeResult:
         )
         if not isinstance(parsed, dict):
             raise ValueError(f"structured response was not a JSON object: {type(parsed).__name__}")
-
         validate_json_instance(parsed, DIRECT_PROBE_SCHEMA)
         if not _matches_order_report(parsed, _base_order_report()):
             raise ValueError("order report did not match the requested payload")
+        return parsed, response
 
-        resolved_model, provider, json_mode = _llm_metadata(agent)
-        response_text = response.last_text()
-        stop_reason = response.stop_reason.value if response.stop_reason is not None else None
-        return ProbeResult(
-            mode="direct",
-            case="json_schema",
-            model=model,
-            resolved_model=resolved_model,
-            provider=provider,
-            json_mode=json_mode,
-            structured_tool_policy=None,
-            passed=True,
-            tool_calls=0,
-            final_json_valid=True,
-            matched_tool_payload=False,
-            matched_direct_payload=True,
-            stop_reason=stop_reason,
-            response_text=response_text,
-            parsed=parsed,
-        )
-    except Exception as exc:
-        resolved_model, provider, json_mode = _llm_metadata(agent)
-        return ProbeResult(
-            mode="direct",
-            case="json_schema",
-            model=model,
-            resolved_model=resolved_model,
-            provider=provider,
-            json_mode=json_mode,
-            structured_tool_policy=None,
-            passed=False,
-            tool_calls=0,
-            final_json_valid=False,
-            matched_tool_payload=False,
-            matched_direct_payload=False,
-            stop_reason=None,
-            response_text=None,
-            parsed=None,
-            error=str(exc),
-        )
-    finally:
-        with suppress(Exception):
-            await agent.shutdown()
+    return await _run_no_tool_probe(
+        core,
+        model,
+        agent_name="direct-structured-probe",
+        mode="direct",
+        case="json_schema",
+        execute=_execute,
+    )
 
 
 async def _probe_pydantic_model(core: Core, model: str) -> ProbeResult:
-    agent = ToolAgent(
-        AgentConfig(name="pydantic-structured-probe", model=model),
-        tools=[],
-        context=core.context,
-    )
-
-    try:
-        await agent.attach_llm(ModelFactory.create_factory(model))
+    async def _execute(agent: ToolAgent):
         result, response = await agent.structured(
             _build_pydantic_prompt(),
             ProbeOrderSummary,
@@ -298,55 +310,20 @@ async def _probe_pydantic_model(core: Core, model: str) -> ProbeResult:
         )
         if result is None:
             raise ValueError("structured response did not validate as ProbeOrderSummary")
-
         parsed = result.model_dump(mode="json")
         validate_json_instance(parsed, ProbeOrderSummary.model_json_schema())
         if not _matches_order_report(parsed, _base_order_report()):
             raise ValueError("Pydantic order summary did not match the requested payload")
+        return parsed, response
 
-        resolved_model, provider, json_mode = _llm_metadata(agent)
-        response_text = response.last_text()
-        stop_reason = response.stop_reason.value if response.stop_reason is not None else None
-        return ProbeResult(
-            mode="pydantic",
-            case="pydantic",
-            model=model,
-            resolved_model=resolved_model,
-            provider=provider,
-            json_mode=json_mode,
-            structured_tool_policy=None,
-            passed=True,
-            tool_calls=0,
-            final_json_valid=True,
-            matched_tool_payload=False,
-            matched_direct_payload=True,
-            stop_reason=stop_reason,
-            response_text=response_text,
-            parsed=parsed,
-        )
-    except Exception as exc:
-        resolved_model, provider, json_mode = _llm_metadata(agent)
-        return ProbeResult(
-            mode="pydantic",
-            case="pydantic",
-            model=model,
-            resolved_model=resolved_model,
-            provider=provider,
-            json_mode=json_mode,
-            structured_tool_policy=None,
-            passed=False,
-            tool_calls=0,
-            final_json_valid=False,
-            matched_tool_payload=False,
-            matched_direct_payload=False,
-            stop_reason=None,
-            response_text=None,
-            parsed=None,
-            error=str(exc),
-        )
-    finally:
-        with suppress(Exception):
-            await agent.shutdown()
+    return await _run_no_tool_probe(
+        core,
+        model,
+        agent_name="pydantic-structured-probe",
+        mode="pydantic",
+        case="pydantic",
+        execute=_execute,
+    )
 
 
 async def _probe_tools_model(

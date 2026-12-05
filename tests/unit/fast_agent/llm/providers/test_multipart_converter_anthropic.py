@@ -4,14 +4,17 @@ import unittest
 from collections.abc import Iterable, Mapping
 from typing import cast
 
+import pytest
 from mcp_types import (
     BlobResourceContents,
     CallToolRequest,
     CallToolRequestParams,
     CallToolResult,
+    ContentBlock,
     EmbeddedResource,
     ImageContent,
     ResourceLink,
+    Role,
     TextContent,
     TextResourceContents,
 )
@@ -56,13 +59,176 @@ def block_content(block: dict[str, object]) -> list[dict[str, object]]:
     return cast("list[dict[str, object]]", filtered)
 
 
-def create_pdf_resource(pdf_base64) -> EmbeddedResource:
-    pdf_resource: BlobResourceContents = BlobResourceContents(
-        uri="test://example.com/document.pdf",
-        mime_type="application/pdf",
-        blob=pdf_base64,
+IMAGE_BASE64 = base64.b64encode(b"fake_image_data").decode("utf-8")
+
+
+def embedded_blob(uri: str, mime_type: str, blob: str) -> EmbeddedResource:
+    return EmbeddedResource(
+        type="resource",
+        resource=BlobResourceContents(
+            uri=uri,
+            mime_type=mime_type,
+            blob=blob,
+        ),
     )
-    return EmbeddedResource(type="resource", resource=pdf_resource)
+
+
+def create_pdf_resource(pdf_base64: str) -> EmbeddedResource:
+    return embedded_blob("test://example.com/document.pdf", "application/pdf", pdf_base64)
+
+
+def linked_resource(filename: str, mime_type: str) -> ResourceLink:
+    return ResourceLink(
+        type="resource_link",
+        uri=f"https://example.com/{filename}",
+        name=filename,
+        mime_type=mime_type,
+    )
+
+
+def text_document(text: str) -> EmbeddedResource:
+    return EmbeddedResource(
+        type="resource",
+        resource=TextResourceContents(
+            uri="test://example.com/document.txt",
+            mime_type="text/plain",
+            text=text,
+        ),
+    )
+
+
+def jpeg() -> ImageContent:
+    return ImageContent(type="image", data=IMAGE_BASE64, mime_type="image/jpeg")
+
+
+@pytest.mark.parametrize(
+    ("item", "block_type", "source"),
+    [
+        (jpeg(), "image", {"type": "base64", "media_type": "image/jpeg", "data": IMAGE_BASE64}),
+        (
+            create_pdf_resource(PDF_BASE64),
+            "document",
+            {"type": "base64", "media_type": "application/pdf", "data": PDF_BASE64},
+        ),
+        (
+            embedded_blob("https://example.com/image.jpg", "image/jpeg", IMAGE_BASE64),
+            "image",
+            {"type": "url", "url": "https://example.com/image.jpg"},
+        ),
+        (
+            linked_resource("image.jpg", "image/jpeg"),
+            "image",
+            {"type": "url", "url": "https://example.com/image.jpg"},
+        ),
+        (
+            embedded_blob("https://example.com/document.pdf", "application/pdf", PDF_BASE64),
+            "document",
+            {"type": "url", "url": "https://example.com/document.pdf"},
+        ),
+    ],
+    ids=[
+        "image-data",
+        "embedded-pdf-data",
+        "embedded-image-url",
+        "linked-image",
+        "embedded-pdf-url",
+    ],
+)
+def test_user_media_block(item: ContentBlock, block_type: str, source: dict[str, str]):
+    message = AnthropicConverter.convert_to_anthropic(
+        PromptMessageExtended(role="user", content=[item])
+    )
+    assert message["role"] == "user"
+    [block] = content_blocks(message)
+    assert block["type"] == block_type
+    assert block_source(block) == source
+
+
+@pytest.mark.parametrize(
+    ("filename", "mime_type", "block_type"),
+    [("image.jpg", "image/jpeg", "image"), ("document.pdf", "application/pdf", "document")],
+    ids=["linked-image", "linked-pdf"],
+)
+def test_tool_result_url_block(filename: str, mime_type: str, block_type: str):
+    result = CallToolResult(content=[linked_resource(filename, mime_type)], is_error=False)
+    message = AnthropicConverter.create_tool_results_message(
+        [("toolu_01D7FLrfh4GYq7yT1ULFeyMV", result)]
+    )
+    [tool_result] = content_blocks(message)
+    [block] = block_content(tool_result)
+    assert block["type"] == block_type
+    assert block_source(block) == {"type": "url", "url": f"https://example.com/{filename}"}
+
+
+@pytest.mark.parametrize(
+    ("role", "text", "extra_content"),
+    [
+        ("user", "This is a test message", []),
+        ("assistant", "This is a response from the assistant", []),
+        ("assistant", "This is a test message", [jpeg()]),
+        ("assistant", "This is a response from the assistant", [jpeg()]),
+        (
+            "assistant",
+            "This is a response from the assistant",
+            [text_document("Some document content")],
+        ),
+    ],
+    ids=[
+        "user-text",
+        "assistant-text",
+        "assistant-text-and-image",
+        "assistant-reply-and-image",
+        "assistant-text-and-resource",
+    ],
+)
+def test_message_preserves_text(role: Role, text: str, extra_content: list[ContentBlock]):
+    message = AnthropicConverter.convert_to_anthropic(
+        PromptMessageExtended(
+            role=role, content=[TextContent(type="text", text=text), *extra_content]
+        )
+    )
+    assert message["role"] == role
+    assert content_blocks(message) == [{"type": "text", "text": text}]
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"], ids=["empty-user", "empty-assistant"])
+def test_empty_message(role: Role):
+    message = AnthropicConverter.convert_to_anthropic(PromptMessageExtended(role=role, content=[]))
+    assert message["role"] == role
+    assert not content_blocks(message)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["This is a test message", "This is a text resource"],
+    ids=["sample-text", "resource-text"],
+)
+def test_plain_text_document(text: str):
+    message = AnthropicConverter.convert_to_anthropic(
+        PromptMessageExtended(role="user", content=[text_document(text)])
+    )
+    assert message["role"] == "user"
+    [block] = content_blocks(message)
+    assert block["type"] == "document"
+    assert block["title"] == "document.txt"
+    assert block_source(block) == {"type": "text", "media_type": "text/plain", "data": text}
+
+
+@pytest.mark.parametrize(
+    "filename_or_uri", ["example.py", "file:///projects/example.py"], ids=["filename", "file-uri"]
+)
+def test_code_document_title(filename_or_uri: str):
+    code = "def hello_world():\n    print('Hello, world!')"
+    resource = create_text_resource(code, filename_or_uri, mime_type="text/x-python")
+    message = AnthropicConverter.convert_to_anthropic(
+        PromptMessageExtended(
+            role="user", content=[EmbeddedResource(type="resource", resource=resource)]
+        )
+    )
+    [block] = content_blocks(message)
+    assert block["title"] == "example.py"
+    assert block_source(block)["data"] == code
+    assert block_source(block)["media_type"] == "text/plain"
 
 
 class TestAnthropicUserConverter(unittest.TestCase):
@@ -71,130 +237,7 @@ class TestAnthropicUserConverter(unittest.TestCase):
     def setUp(self):
         """Set up test data."""
         self.sample_text = "This is a test message"
-        self.sample_image_base64 = base64.b64encode(b"fake_image_data").decode("utf-8")
-
-    def test_text_content_conversion(self):
-        """Test conversion of TextContent to Anthropic text block."""
-        # Create a text content message
-        text_content = TextContent(type="text", text=self.sample_text)
-        multipart = PromptMessageExtended(role="user", content=[text_content])
-
-        # Convert to Anthropic format
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Assertions - using dictionary access, not attribute access
-        self.assertEqual(anthropic_msg["role"], "user")
-        self.assertEqual(len(content_blocks(anthropic_msg)), 1)
-        self.assertEqual(content_blocks(anthropic_msg)[0]["type"], "text")
-        self.assertEqual(content_blocks(anthropic_msg)[0]["text"], self.sample_text)
-
-    def test_image_content_conversion(self):
-        """Test conversion of ImageContent to Anthropic image block."""
-        # Create an image content message
-        image_content = ImageContent(
-            type="image", data=self.sample_image_base64, mime_type="image/jpeg"
-        )
-        multipart = PromptMessageExtended(role="user", content=[image_content])
-
-        # Convert to Anthropic format
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Assertions - using dictionary access
-        self.assertEqual(anthropic_msg["role"], "user")
-        self.assertEqual(len(content_blocks(anthropic_msg)), 1)
-        self.assertEqual(content_blocks(anthropic_msg)[0]["type"], "image")
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["type"], "base64")
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["media_type"], "image/jpeg")
-        self.assertEqual(
-            block_source(content_blocks(anthropic_msg)[0])["data"], self.sample_image_base64
-        )
-
-    def test_embedded_resource_text_conversion(self):
-        """Test conversion of text-based EmbeddedResource to Anthropic document block."""
-        # Create a text resource
-        text_resource = TextResourceContents(
-            uri="test://example.com/document.txt",
-            mime_type="text/plain",
-            text=self.sample_text,
-        )
-        embedded_resource = EmbeddedResource(type="resource", resource=text_resource)
-        multipart = PromptMessageExtended(role="user", content=[embedded_resource])
-
-        # Convert to Anthropic format
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Assertions - using dictionary access
-        self.assertEqual(anthropic_msg["role"], "user")
-        self.assertEqual(len(content_blocks(anthropic_msg)), 1)
-        self.assertEqual(content_blocks(anthropic_msg)[0]["type"], "document")
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["type"], "text")
-        self.assertEqual(content_blocks(anthropic_msg)[0]["title"], "document.txt")
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["media_type"], "text/plain")
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["data"], self.sample_text)
-
-    def test_embedded_resource_pdf_conversion(self):
-        """Test conversion of PDF EmbeddedResource to Anthropic document block."""
-        # Create a PDF resource
-        pdf_resource = create_pdf_resource(PDF_BASE64)
-        multipart = PromptMessageExtended(role="user", content=[pdf_resource])
-
-        # Convert to Anthropic format
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Assertions - using dictionary access
-        self.assertEqual(anthropic_msg["role"], "user")
-        self.assertEqual(len(content_blocks(anthropic_msg)), 1)
-        self.assertEqual(content_blocks(anthropic_msg)[0]["type"], "document")
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["type"], "base64")
-        self.assertEqual(
-            block_source(content_blocks(anthropic_msg)[0])["media_type"], "application/pdf"
-        )
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["data"], PDF_BASE64)
-
-    def test_embedded_resource_image_url_conversion(self):
-        """Test conversion of image URL in EmbeddedResource to Anthropic image block."""
-        # Create an image resource with URL
-        image_resource = BlobResourceContents(
-            uri="https://example.com/image.jpg",
-            mime_type="image/jpeg",
-            blob=self.sample_image_base64,  # This should be ignored for URL
-        )
-        embedded_resource = EmbeddedResource(type="resource", resource=image_resource)
-        multipart = PromptMessageExtended(role="user", content=[embedded_resource])
-
-        # Convert to Anthropic format
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Assertions - using dictionary access
-        self.assertEqual(anthropic_msg["role"], "user")
-        self.assertEqual(len(content_blocks(anthropic_msg)), 1)
-        self.assertEqual(content_blocks(anthropic_msg)[0]["type"], "image")
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["type"], "url")
-        self.assertEqual(
-            block_source(content_blocks(anthropic_msg)[0])["url"],
-            "https://example.com/image.jpg",
-        )
-
-    def test_resource_link_image_url_conversion(self):
-        """Test conversion of image ResourceLink to Anthropic image block."""
-        resource = ResourceLink(
-            type="resource_link",
-            uri="https://example.com/image.jpg",
-            mime_type="image/jpeg",
-            name="image.jpg",
-        )
-        multipart = PromptMessageExtended(role="user", content=[resource])
-
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        self.assertEqual(anthropic_msg["role"], "user")
-        self.assertEqual(len(content_blocks(anthropic_msg)), 1)
-        self.assertEqual(content_blocks(anthropic_msg)[0]["type"], "image")
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["type"], "url")
-        self.assertEqual(
-            block_source(content_blocks(anthropic_msg)[0])["url"],
-            "https://example.com/image.jpg",
-        )
+        self.sample_image_base64 = IMAGE_BASE64
 
     def test_embedded_resource_office_document_uses_uploaded_file_source(self):
         """Test office documents use Anthropic file document source when pre-uploaded."""
@@ -214,24 +257,6 @@ class TestAnthropicUserConverter(unittest.TestCase):
         self.assertEqual(content_blocks(anthropic_msg)[0]["type"], "document")
         self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["type"], "file")
         self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["file_id"], "file_abc123")
-
-    def test_assistant_role_restrictions(self):
-        """Test that assistant messages can only contain text blocks."""
-        # Create mixed content for assistant
-        text_content = TextContent(type="text", text=self.sample_text)
-        image_content = ImageContent(
-            type="image", data=self.sample_image_base64, mime_type="image/jpeg"
-        )
-        multipart = PromptMessageExtended(role="assistant", content=[text_content, image_content])
-
-        # Convert to Anthropic format
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Assertions - only text should remain
-        self.assertEqual(anthropic_msg["role"], "assistant")
-        self.assertEqual(len(content_blocks(anthropic_msg)), 1)
-        self.assertEqual(content_blocks(anthropic_msg)[0]["type"], "text")
-        self.assertEqual(content_blocks(anthropic_msg)[0]["text"], self.sample_text)
 
     def test_multiple_content_blocks(self):
         """Test conversion of messages with multiple content blocks."""
@@ -306,39 +331,6 @@ class TestAnthropicUserConverter(unittest.TestCase):
         self.assertIn("```xml", svg_text)
         self.assertIn(svg_content, svg_text)
 
-    def test_empty_content_list(self):
-        """Test conversion with empty content list."""
-        multipart = PromptMessageExtended(role="user", content=[])
-
-        # Convert to Anthropic format
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Should have empty content list
-        self.assertEqual(anthropic_msg["role"], "user")
-        self.assertEqual(len(content_blocks(anthropic_msg)), 0)
-
-    def test_embedded_resource_pdf_url_conversion(self):
-        """Test conversion of PDF URL in EmbeddedResource to Anthropic document block."""
-        # Create a PDF resource with URL
-        pdf_resource = BlobResourceContents(
-            uri="https://example.com/document.pdf",
-            mime_type="application/pdf",
-            blob=base64.b64encode(b"fake_pdf_data").decode("utf-8"),
-        )
-        embedded_resource = EmbeddedResource(type="resource", resource=pdf_resource)
-        multipart = PromptMessageExtended(role="user", content=[embedded_resource])
-
-        # Convert to Anthropic format
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Assertions - using dictionary access
-        self.assertEqual(content_blocks(anthropic_msg)[0]["type"], "document")
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["type"], "url")
-        self.assertEqual(
-            block_source(content_blocks(anthropic_msg)[0])["url"],
-            "https://example.com/document.pdf",
-        )
-
     def test_mixed_content_with_unsupported_formats(self):
         """Test conversion of mixed content where some items are unsupported."""
         # Create mixed content with supported and unsupported items
@@ -405,49 +397,6 @@ class TestAnthropicUserConverter(unittest.TestCase):
         self.assertEqual(content_blocks(anthropic_msg)[1]["type"], "text")
         self.assertEqual(content_blocks(anthropic_msg)[1]["text"], "What should I do next?")
 
-    def test_code_file_as_text_document_with_filename(self):
-        """Test handling of code files using a simple filename."""
-        code_text = "def hello_world():\n    print('Hello, world!')"
-
-        # Use the helper function with simple filename
-        code_resource = create_text_resource(
-            text=code_text, filename_or_uri="example.py", mime_type="text/x-python"
-        )
-
-        embedded_resource = EmbeddedResource(type="resource", resource=code_resource)
-
-        multipart = PromptMessageExtended(role="user", content=[embedded_resource])
-
-        # Convert to Anthropic format
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Check that title is set correctly
-        self.assertEqual(content_blocks(anthropic_msg)[0]["title"], "example.py")
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["data"], code_text)
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["media_type"], "text/plain")
-
-    def test_code_file_as_text_document_with_uri(self):
-        """Test handling of code files using a proper URI."""
-        code_text = "def hello_world():\n    print('Hello, world!')"
-
-        # Use the helper function with full URI
-        code_resource = create_text_resource(
-            text=code_text,
-            filename_or_uri="file:///projects/example.py",
-            mime_type="text/x-python",
-        )
-
-        embedded_resource = EmbeddedResource(type="resource", resource=code_resource)
-
-        multipart = PromptMessageExtended(role="user", content=[embedded_resource])
-
-        # Convert to Anthropic format
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Should extract just the filename from the path
-        self.assertEqual(content_blocks(anthropic_msg)[0]["title"], "example.py")
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["data"], code_text)
-
     def test_unsupported_binary_resource_conversion(self):
         """Test handling of unsupported binary resource types."""
         # Create an embedded resource with binary data
@@ -483,7 +432,7 @@ class TestAnthropicToolConverter(unittest.TestCase):
     def setUp(self):
         """Set up test data."""
         self.sample_text = "This is a tool result"
-        self.sample_image_base64 = base64.b64encode(b"fake_image_data").decode("utf-8")
+        self.sample_image_base64 = IMAGE_BASE64
         self.tool_use_id = "toolu_01D7FLrfh4GYq7yT1ULFeyMV"
 
     def test_pdf_result_conversion(self):
@@ -542,44 +491,6 @@ class TestAnthropicToolConverter(unittest.TestCase):
         self.assertEqual(content_blocks(anthropic_msg)[0]["type"], "tool_result")
         self.assertEqual(len(block_content(content_blocks(anthropic_msg)[0])), 1)
         self.assertEqual(block_content(content_blocks(anthropic_msg)[0])[0]["type"], "document")
-
-    def test_tool_result_image_resource_link_conversion(self):
-        """Image ResourceLinks in tool results become Anthropic URL image blocks."""
-        resource = ResourceLink(
-            type="resource_link",
-            uri="https://example.com/image.jpg",
-            mime_type="image/jpeg",
-            name="image.jpg",
-        )
-        tool_result = CallToolResult(content=[resource], is_error=False)
-
-        anthropic_msg = AnthropicConverter.create_tool_results_message(
-            [(self.tool_use_id, tool_result)]
-        )
-
-        inner = block_content(content_blocks(anthropic_msg)[0])
-        self.assertEqual(inner[0]["type"], "image")
-        self.assertEqual(block_source(inner[0])["type"], "url")
-        self.assertEqual(block_source(inner[0])["url"], "https://example.com/image.jpg")
-
-    def test_tool_result_pdf_resource_link_conversion(self):
-        """PDF ResourceLinks in tool results become Anthropic URL document blocks."""
-        resource = ResourceLink(
-            type="resource_link",
-            uri="https://example.com/document.pdf",
-            mime_type="application/pdf",
-            name="document.pdf",
-        )
-        tool_result = CallToolResult(content=[resource], is_error=False)
-
-        anthropic_msg = AnthropicConverter.create_tool_results_message(
-            [(self.tool_use_id, tool_result)]
-        )
-
-        inner = block_content(content_blocks(anthropic_msg)[0])
-        self.assertEqual(inner[0]["type"], "document")
-        self.assertEqual(block_source(inner[0])["type"], "url")
-        self.assertEqual(block_source(inner[0])["url"], "https://example.com/document.pdf")
 
     def test_tool_result_unsupported_resource_link_falls_back_to_text(self):
         """Unsupported ResourceLinks in tool results remain visible as text."""
@@ -786,63 +697,6 @@ def create_text_resource(
 
 class TestAnthropicAssistantConverter(unittest.TestCase):
     """Test cases for conversion from assistant role MCP message types to Anthropic API."""
-
-    def setUp(self):
-        """Set up test data."""
-        self.sample_text = "This is a response from the assistant"
-
-    def test_assistant_text_content_conversion(self):
-        """Test conversion of assistant TextContent to Anthropic text block."""
-        # Create a text content message from assistant
-        text_content = TextContent(type="text", text=self.sample_text)
-        multipart = PromptMessageExtended(role="assistant", content=[text_content])
-
-        # Convert to Anthropic format
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Assertions
-        self.assertEqual(anthropic_msg["role"], "assistant")
-        self.assertEqual(len(content_blocks(anthropic_msg)), 1)
-        self.assertEqual(content_blocks(anthropic_msg)[0]["type"], "text")
-        self.assertEqual(content_blocks(anthropic_msg)[0]["text"], self.sample_text)
-
-    def test_single_image_content_conversion(self):
-        """Test conversion of a single ImageContent item to Anthropic format."""
-        image_base64 = base64.b64encode(b"fake_image_data").decode("utf-8")
-        image_content = ImageContent(type="image", data=image_base64, mime_type="image/jpeg")
-        multipart = PromptMessageExtended(role="user", content=[image_content])
-
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Assertions
-        self.assertEqual(anthropic_msg["role"], "user")
-        self.assertEqual(len(content_blocks(anthropic_msg)), 1)
-        self.assertEqual(content_blocks(anthropic_msg)[0]["type"], "image")
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["type"], "base64")
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["media_type"], "image/jpeg")
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["data"], image_base64)
-
-    def test_single_embedded_resource_conversion(self):
-        """Test conversion of a single embedded resource item to Anthropic format."""
-        text_resource = TextResourceContents(
-            uri="test://example.com/document.txt",
-            mime_type="text/plain",
-            text="This is a text resource",
-        )
-        embedded_resource = EmbeddedResource(type="resource", resource=text_resource)
-        multipart = PromptMessageExtended(role="user", content=[embedded_resource])
-
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Assertions
-        self.assertEqual(anthropic_msg["role"], "user")
-        self.assertEqual(len(content_blocks(anthropic_msg)), 1)
-        self.assertEqual(content_blocks(anthropic_msg)[0]["type"], "document")
-        self.assertEqual(block_source(content_blocks(anthropic_msg)[0])["type"], "text")
-        self.assertEqual(content_blocks(anthropic_msg)[0]["title"], "document.txt")
-        self.assertEqual(
-            block_source(content_blocks(anthropic_msg)[0])["data"], "This is a text resource"
-        )
 
     def test_assistant_multiple_text_blocks(self):
         """Test conversion of assistant messages with multiple text blocks."""
@@ -1285,60 +1139,3 @@ class TestAnthropicAssistantConverter(unittest.TestCase):
 
         self.assertEqual(len(blocks), 1)
         self.assertEqual(blocks[0]["type"], "server_tool_use")
-
-    def test_assistant_non_text_content_stripped(self):
-        """Test that non-text content is stripped from assistant messages."""
-        # Create a mixed content message with text and image
-        text_content = TextContent(type="text", text=self.sample_text)
-        image_content = ImageContent(
-            type="image",
-            data=base64.b64encode(b"fake_image_data").decode("utf-8"),
-            mime_type="image/jpeg",
-        )
-
-        multipart = PromptMessageExtended(role="assistant", content=[text_content, image_content])
-
-        # Convert to Anthropic format
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Only text should remain, image should be filtered out
-        self.assertEqual(anthropic_msg["role"], "assistant")
-        self.assertEqual(len(content_blocks(anthropic_msg)), 1)
-        self.assertEqual(content_blocks(anthropic_msg)[0]["type"], "text")
-        self.assertEqual(content_blocks(anthropic_msg)[0]["text"], self.sample_text)
-
-    def test_assistant_embedded_resource_stripped(self):
-        """Test that embedded resources are stripped from assistant messages."""
-        # Create a message with text and embedded resource
-        text_content = TextContent(type="text", text=self.sample_text)
-
-        resource_content = TextResourceContents(
-            uri="test://example.com/document.txt",
-            mime_type="text/plain",
-            text="Some document content",
-        )
-        embedded_resource = EmbeddedResource(type="resource", resource=resource_content)
-
-        multipart = PromptMessageExtended(
-            role="assistant", content=[text_content, embedded_resource]
-        )
-
-        # Convert to Anthropic format
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Only text should remain, resource should be filtered out
-        self.assertEqual(anthropic_msg["role"], "assistant")
-        self.assertEqual(len(content_blocks(anthropic_msg)), 1)
-        self.assertEqual(content_blocks(anthropic_msg)[0]["type"], "text")
-        self.assertEqual(content_blocks(anthropic_msg)[0]["text"], self.sample_text)
-
-    def test_assistant_empty_content(self):
-        """Test conversion with empty content from assistant."""
-        multipart = PromptMessageExtended(role="assistant", content=[])
-
-        # Convert to Anthropic format
-        anthropic_msg = AnthropicConverter.convert_to_anthropic(multipart)
-
-        # Should have empty content list
-        self.assertEqual(anthropic_msg["role"], "assistant")
-        self.assertEqual(len(content_blocks(anthropic_msg)), 0)

@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path  # noqa: TC003 - typer resolves Path annotations at runtime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import typer
 
 from fast_agent.cli.commands import serve
 from fast_agent.cli.constants import normalize_convenience_flag_args
-from fast_agent.cli.home_helpers import resolve_workspace_and_home_options
-from fast_agent.cli.runtime.request_builders import build_command_run_request
 from fast_agent.cli.runtime.runner import run_request
 from fast_agent.cli.shared_options import CommonAgentOptions, McpProtocolOption
 
@@ -35,93 +33,11 @@ ROOT_SUBCOMMANDS = {
 }
 
 
-def _build_run_request(
-    *,
-    ctx: typer.Context,
-    name: str,
-    instruction: str | None,
-    config_path: str | None,
-    servers: str | None,
-    agent_cards: list[str] | None,
-    card_tools: list[str] | None,
-    urls: list[str] | None,
-    auth: str | None,
-    client_metadata_url: str | None,
-    mcp_protocol: McpProtocolOption | None = None,
-    model: str | None,
-    home: Path | None,
-    no_home: bool,
-    skills_dir: Path | None,
-    npx: str | None,
-    uvx: str | None,
-    stdio: str | None,
-    description: str | None,
-    host: str,
-    port: int,
-    shell: bool,
-    no_permissions: bool,
-    resume: str | None,
-    reload: bool,
-    watch: bool,
-    prefer_local_shell: bool = False,
-    acp_client_tools: bool | None = None,
-    missing_shell_cwd: serve.MissingShellCwdPolicy | None = None,
-    no_shell: bool = False,
-    workspace: Path | None = None,
-    subagents: bool | None = None,
-    subagent_model: str | None = None,
-    image_gen: bool | None = None,
-    image_gen_model: str | None = None,
-) -> AgentRunRequest:
-    resolved_workspace, resolved_home = resolve_workspace_and_home_options(
-        ctx,
-        workspace=workspace,
-        home=home,
-        no_home=no_home,
-    )
-    return build_command_run_request(
-        name=name,
-        instruction_option=instruction,
-        config_path=config_path,
-        servers=servers,
-        urls=urls,
-        auth=auth,
-        client_metadata_url=client_metadata_url,
-        mcp_protocol=mcp_protocol.value if mcp_protocol is not None else None,
-        agent_cards=agent_cards,
-        card_tools=card_tools,
-        model=model,
-        message=None,
-        prompt_file=None,
-        result_file=None,
-        resume=resume,
-        npx=npx,
-        uvx=uvx,
-        stdio=stdio,
-        target_agent_name=None,
-        skills_directory=skills_dir,
-        home=resolved_home,
-        workspace=resolved_workspace,
-        no_home=no_home,
-        shell_enabled=shell,
-        no_shell=no_shell,
-        subagents=subagents,
-        subagent_model=subagent_model,
-        image_gen=image_gen,
-        image_gen_model=image_gen_model,
-        prefer_local_shell=prefer_local_shell,
-        acp_client_tools=acp_client_tools,
-        mode="serve",
-        transport=serve.ServeTransport.ACP.value,
-        host=host,
-        port=port,
-        tool_description=description,
-        tool_name_template=None,
-        instance_scope=serve.InstanceScope.CONNECTION.value,
-        permissions_enabled=not no_permissions,
-        reload=reload,
-        watch=watch,
-        missing_shell_cwd_policy=missing_shell_cwd.value if missing_shell_cwd else None,
+def _build_run_request(**kwargs: Any) -> AgentRunRequest:
+    return serve._build_run_request(
+        transport=serve.ServeTransport.ACP,
+        instance_scope=serve.InstanceScope.CONNECTION,
+        **kwargs,
     )
 
 

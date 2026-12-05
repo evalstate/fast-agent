@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.interfaces import AgentBackedToolProvider
@@ -111,26 +111,6 @@ class _McpAttachCapable(Protocol):
     ) -> object: ...
 
     def list_attached_mcp_servers(self) -> list[str]: ...
-
-
-@runtime_checkable
-class _EventSubscriptionRestoreCapable(Protocol):
-    def list_attached_mcp_servers(self) -> list[str]: ...
-
-    async def restore_event_subscription(
-        self,
-        server_name: str,
-        name: str,
-        arguments: dict[str, Any] | None = None,
-        *,
-        wake: bool = False,
-        once: bool = False,
-        min_poll_ms: int | None = None,
-        origin: Literal["user", "declared", "model"] = "user",
-        cursor: str | None = None,
-        max_age_ms: int | None = None,
-        delivery: Literal["poll", "push"] | None = None,
-    ) -> object: ...
 
 
 def _git_state_changes(persisted: "SessionGitSnapshot", captured: "GitMetadata") -> list[str]:
@@ -562,6 +542,7 @@ class SessionHydrator:
         await self._restore_event_subscriptions(
             agent, agent_name, agent_snapshot, warnings, usage_notices
         )
+        await self._restore_mcp_tasks(agent, agent_name, agent_snapshot, warnings, usage_notices)
         self._restore_agent_tool_attachments(agent, agent_name, agent_snapshot, agents, warnings)
 
     async def _restore_agent_model(
@@ -753,6 +734,109 @@ class SessionHydrator:
             protocol_mode=entry.protocol_mode,
         )
 
+    async def _restore_mcp_tasks(
+        self,
+        agent: AgentProtocol,
+        agent_name: str,
+        agent_snapshot: SessionAgentSnapshot,
+        warnings: list[SessionHydrationWarning],
+        usage_notices: list[str],
+    ) -> None:
+        from fast_agent.mcp.types import McpAgentProtocol
+
+        if not isinstance(agent, McpAgentProtocol):
+            return
+
+        if agent_snapshot.mcp_task_next_handle > 1:
+            agent.aggregator.tasks.advance_next_handle_num(agent_snapshot.mcp_task_next_handle)
+
+        if not agent_snapshot.mcp_tasks:
+            return
+
+        attached = set(agent.list_attached_mcp_servers())
+        restored_count = 0
+        wake_count = 0
+        for entry in agent_snapshot.mcp_tasks:
+            is_pending_terminal = entry.pending_wake and (
+                entry.expired or entry.status in {"completed", "failed", "cancelled"}
+            )
+            if not is_pending_terminal:
+                if entry.server not in attached:
+                    warnings.append(
+                        SessionHydrationWarning(
+                            code="mcp-task-restore-failed",
+                            message=(
+                                f"Could not restore MCP task '{entry.handle}' ({entry.tool_name}) on "
+                                f"server '{entry.server}' for agent '{agent_name}': server is not attached."
+                            ),
+                            agent_name=agent_name,
+                            ref=f"{entry.server}/{entry.tool_name}",
+                        )
+                    )
+                    continue
+                current_identity = agent.aggregator.server_identity(entry.server)
+                if (
+                    entry.server_identity is None
+                    or current_identity is None
+                    or current_identity != entry.server_identity
+                ):
+                    warnings.append(
+                        SessionHydrationWarning(
+                            code="mcp-task-restore-failed",
+                            message=(
+                                f"Could not restore MCP task '{entry.handle}' ({entry.tool_name}) on "
+                                f"server '{entry.server}' for agent '{agent_name}': "
+                                "attached server endpoint does not match saved task identity."
+                            ),
+                            agent_name=agent_name,
+                            ref=f"{entry.server}/{entry.tool_name}",
+                        )
+                    )
+                    continue
+            try:
+                agent.aggregator.tasks.restore_entry(
+                    handle=entry.handle,
+                    remote_task_id=entry.remote_task_id,
+                    server_name=entry.server,
+                    tool_name=entry.tool_name,
+                    status=entry.status,
+                    status_message=entry.status_message,
+                    created_at=entry.created_at,
+                    last_updated_at=entry.last_updated_at,
+                    ttl_ms=entry.ttl_ms,
+                    poll_interval_ms=entry.poll_interval_ms,
+                    wake=entry.wake,
+                    answered_input_keys=entry.answered_input_keys,
+                    server_identity=entry.server_identity,
+                    expired=entry.expired,
+                    terminal_detail=entry.terminal_detail,
+                    terminal_is_error=entry.terminal_is_error,
+                    terminal_result=entry.terminal_result,
+                    terminal_error=entry.terminal_error,
+                    pending_wake=entry.pending_wake,
+                )
+            except Exception as exc:
+                warnings.append(
+                    SessionHydrationWarning(
+                        code="mcp-task-restore-failed",
+                        message=(
+                            f"Failed to restore MCP task '{entry.handle}' ({entry.tool_name}) on "
+                            f"server '{entry.server}' for agent '{agent_name}': {exc}"
+                        ),
+                        agent_name=agent_name,
+                        ref=f"{entry.server}/{entry.tool_name}",
+                    )
+                )
+                continue
+            restored_count += 1
+            if entry.wake:
+                wake_count += 1
+
+        if restored_count > 0:
+            noun = "task" if restored_count == 1 else "tasks"
+            wake_note = f" ({wake_count} wake-enabled)" if wake_count > 0 else ""
+            usage_notices.append(f"Restored {restored_count} MCP {noun}{wake_note}.")
+
     async def _restore_event_subscriptions(
         self,
         agent: AgentProtocol,
@@ -761,9 +845,9 @@ class SessionHydrator:
         warnings: list[SessionHydrationWarning],
         usage_notices: list[str],
     ) -> None:
-        if not agent_snapshot.event_subscriptions or not isinstance(
-            agent, _EventSubscriptionRestoreCapable
-        ):
+        from fast_agent.mcp.types import McpAgentProtocol
+
+        if not agent_snapshot.event_subscriptions or not isinstance(agent, McpAgentProtocol):
             return
 
         attached = set(agent.list_attached_mcp_servers())
@@ -785,14 +869,12 @@ class SessionHydrator:
                 continue
             arguments = dict(entry.arguments)
             origin = entry.origin
-            is_declared_event = getattr(agent, "is_declared_event", None)
-            if callable(is_declared_event):
-                if is_declared_event(entry.server, entry.name, arguments):
-                    origin = "declared"
-                elif origin == "declared":
-                    origin = "user"
+            if agent.aggregator.is_declared_event(entry.server, entry.name, arguments):
+                origin = "declared"
+            elif origin == "declared":
+                origin = "user"
             try:
-                await agent.restore_event_subscription(
+                await agent.aggregator.restore_event_subscription(
                     entry.server,
                     entry.name,
                     arguments,

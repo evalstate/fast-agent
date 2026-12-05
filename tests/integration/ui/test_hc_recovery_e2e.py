@@ -2,6 +2,7 @@
 
 Run: FAST_AGENT_TEST_HC=1 uv run pytest tests/integration/ui/test_hc_recovery_e2e.py -v
 
+The automatic relaunch test requires herdr-core 0.1.23 or newer.
 Each test owns a dedicated scratch HC_SESSION and scratch XDG_* / fast-agent home
 directories. It never attaches to, stops, or restarts the user's live core.
 """
@@ -105,22 +106,21 @@ class IsolatedHcRecoveryHarness:
         assert isinstance(terminals, list), payload
         return terminals
 
-    def fast_agent_command(self) -> str:
-        return " ".join(
-            shlex.quote(part)
-            for part in (
-                sys.executable,
-                "-m",
-                "fast_agent.cli",
-                "go",
-                "--model",
-                "passthrough",
-                "--home",
-                str(self.home),
-                "--no-subagents",
-                "--quiet",
-            )
+    def fast_agent_command(self, *, report_resume: bool = True) -> str:
+        argv = (
+            sys.executable,
+            "-m",
+            "fast_agent.cli",
+            "go",
+            "--model",
+            "passthrough",
+            "--home",
+            str(self.home),
+            "--no-subagents",
+            "--quiet",
         )
+        # Set this inside the pane: the core supplies its own login environment.
+        return f"FAST_AGENT_DISABLE_PROGRAM_RESUME={int(not report_resume)} {shlex.join(argv)}"
 
     def send_keys(self, address: str, text: str) -> None:
         # Use `hc send --raw` (or plain `hc send` when terminal is in raw/shell mode)
@@ -181,7 +181,9 @@ class IsolatedHcRecoveryHarness:
                 result[session_dir.name] = messages
         return result
 
-    def setup_interrupted_session_with_stale_child(self) -> tuple[str, str, str]:
+    def setup_interrupted_session_with_stale_child(
+        self, *, report_resume: bool = True
+    ) -> tuple[str, str, str]:
         """Start a --keep shell terminal, run fast-agent for 1 turn, spawn a child, then kill core+holder.
 
         Returns (parent_address, stale_child_address, original_session_id).
@@ -204,7 +206,7 @@ class IsolatedHcRecoveryHarness:
         parent = str(created["address"])
 
         # Launch fast-agent inside the --keep shell tab.
-        self.send_keys(parent, self.fast_agent_command())
+        self.send_keys(parent, self.fast_agent_command(report_resume=report_resume))
         self.hc("wait", parent)
 
         # Complete one turn so the session is persisted on disk and bound to (core_id, parent).
@@ -252,16 +254,11 @@ class IsolatedHcRecoveryHarness:
                 and c.get("reason") == "stopped_by_restart"
             ):
                 return False
-            probe = subprocess.run(
-                ["hc", "send", parent, "true"],
-                env=self.env,
-                cwd=ROOT,
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            return probe.returncode == 0
+            if not report_resume:
+                # The replacement can be listed as live before it accepts input.
+                # Probe only the fallback shell, never the resumed fast-agent.
+                self.send_keys(parent, "true")
+            return True
 
         _wait_until("keep parent restarted & child stopped_by_restart", _after_reboot, timeout=20.0)
         return parent, stale_child, original_session_id
@@ -289,11 +286,40 @@ def hc_harness(request: pytest.FixtureRequest) -> Iterator[IsolatedHcRecoveryHar
             harness.close()
 
 
-def test_real_hc_reboot_fresh_and_clear_suppresses_stale_notices_and_preserves_live_child(
+def test_real_hc_reboot_automatically_relaunches_fast_agent(
     hc_harness: IsolatedHcRecoveryHarness,
 ) -> None:
     parent, stale_child, original_session_id = (
         hc_harness.setup_interrupted_session_with_stale_child()
+    )
+
+    # Don't type a launch command or select a recovery option. The kept terminal
+    # must relaunch fast-agent and deliver the notice to the original session.
+    def resumed_history() -> str:
+        return json.dumps(hc_harness.load_session_histories().get(original_session_id, []))
+
+    _wait_until(
+        "restart notice delivered to automatically resumed session",
+        lambda: "stopped_by_restart" in resumed_history(),
+        timeout=25.0,
+    )
+    restored = resumed_history()
+    assert "marker-turn-1" in restored
+    assert stale_child in restored
+
+    hc_harness.send_keys(parent, "marker-turn-after-auto-resume")
+    _wait_until(
+        "new turn persisted in the original session",
+        lambda: "marker-turn-after-auto-resume" in resumed_history(),
+    )
+    assert list(hc_harness.load_session_histories()) == [original_session_id]
+
+
+def test_real_hc_reboot_fresh_and_clear_suppresses_stale_notices_and_preserves_live_child(
+    hc_harness: IsolatedHcRecoveryHarness,
+) -> None:
+    parent, stale_child, original_session_id = (
+        hc_harness.setup_interrupted_session_with_stale_child(report_resume=False)
     )
 
     # Also spawn a NEW live child under parent to verify [c] only removes stopped_by_restart.
@@ -351,11 +377,11 @@ def test_real_hc_reboot_fresh_and_clear_suppresses_stale_notices_and_preserves_l
     assert "stopped_by_restart" not in fresh_dump
 
 
-def test_real_hc_reboot_resume_restores_session_and_delivers_notices(
+def test_real_hc_reboot_manual_resume_restores_session_and_delivers_notices(
     hc_harness: IsolatedHcRecoveryHarness,
 ) -> None:
     parent, stale_child, original_session_id = (
-        hc_harness.setup_interrupted_session_with_stale_child()
+        hc_harness.setup_interrupted_session_with_stale_child(report_resume=False)
     )
 
     hc_harness.send_keys(parent, hc_harness.fast_agent_command())
@@ -391,7 +417,7 @@ def test_real_hc_reboot_fresh_as_is_keeps_children_and_delivers_notices(
     hc_harness: IsolatedHcRecoveryHarness,
 ) -> None:
     parent, stale_child, original_session_id = (
-        hc_harness.setup_interrupted_session_with_stale_child()
+        hc_harness.setup_interrupted_session_with_stale_child(report_resume=False)
     )
 
     hc_harness.send_keys(parent, hc_harness.fast_agent_command())

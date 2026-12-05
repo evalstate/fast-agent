@@ -30,25 +30,18 @@ from fast_agent.skills.scope import (
     order_skill_directories_for_display,
     resolve_skills_management_scope,
 )
+from tests.support.git_fixtures import (
+    commit_all as _commit_all,
+)
+from tests.support.git_fixtures import (
+    git_run as _git,
+)
+from tests.support.git_fixtures import (
+    init_git_repo as _init_repo,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-
-def _git(repo: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
-
-
-def _init_repo(repo: Path) -> None:
-    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True, text=True)
-    _git(repo, "config", "user.email", "tests@example.com")
-    _git(repo, "config", "user.name", "Test User")
 
 
 def _write_skill(repo: Path, *, name: str, body: str) -> None:
@@ -76,12 +69,6 @@ def _write_bundle_skill(repo: Path, *, bundle: str, name: str, body: str) -> Non
         f"---\nname: {name}\ndescription: Test skill\n---\n\n{body}\n",
         encoding="utf-8",
     )
-
-
-def _commit_all(repo: Path, message: str) -> str:
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", message)
-    return _git(repo, "rev-parse", "HEAD")
 
 
 def _make_marketplace_skill(repo: Path, *, name: str) -> MarketplaceSkill:

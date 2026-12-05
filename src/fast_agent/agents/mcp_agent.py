@@ -64,7 +64,6 @@ from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.agents.tool_call_planning import PlannedToolCall, plan_tool_calls
 from fast_agent.command_actions.runtime import PluginRuntime, PluginRuntimeFacade
 from fast_agent.constants import (
-    EVENTS_TOOL_NAME,
     HUMAN_INPUT_TOOL_NAME,
     should_parallelize_tool_calls,
 )
@@ -119,6 +118,7 @@ from fast_agent.tools.elicitation import (
     run_elicitation_form,
     set_elicitation_input_callback,
 )
+from fast_agent.tools.events_tool import EventsToolRuntime
 from fast_agent.tools.file_read_access import (
     SKILL_READER_FILE_READS,
     TOOL_FILE_READS,
@@ -130,6 +130,7 @@ from fast_agent.tools.image_gen import (
     resolve_image_gen_model,
 )
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
+from fast_agent.tools.tasks_tool import TasksToolRuntime
 from fast_agent.tools.tool_surface import ToolSurface  # noqa: TC001 - runtime type hints
 from fast_agent.types import (
     PromptMessageExtended,
@@ -167,13 +168,10 @@ if TYPE_CHECKING:
     from fast_agent.agents.llm_decorator import LlmDecorator
     from fast_agent.config import MCPServerSettings
     from fast_agent.context import Context
+    from fast_agent.core.logging.logger import Logger
     from fast_agent.mcp.app_integrations import AppServerConfig
+    from fast_agent.mcp.background_wake import BackgroundWake
     from fast_agent.mcp.definition_tags import PreparedToolTagContext
-    from fast_agent.mcp.events_subscriptions import (
-        EventSubscription,
-        SubscriptionDelivery,
-        SubscriptionOrigin,
-    )
     from fast_agent.tools.execution_environment import (
         EnvironmentTemporaryArtifacts,
         ShellEnvironment,
@@ -470,37 +468,10 @@ class McpAgent(ABC, ToolAgent):
             llm=self._llm,
         )
 
-    def take_event_messages(self) -> list[str]:
-        """Drain MCP events delivered since the last model call."""
-        return self._aggregator.take_event_messages()
-
-    def take_event_prompt_messages(self) -> list[PromptMessageExtended]:
-        """Drain MCP events delivered since the last model call as structured messages."""
-        return self._aggregator.take_event_prompt_messages()
-
-    async def start_configured_events(self) -> None:
-        """Start the MCP event subscriptions this agent's server settings declare."""
-        await self._aggregator.start_configured_events()
-
-    async def wait_for_event_wake(self) -> None:
-        """Return once an MCP event from a subscription with ``wake`` set is waiting."""
-        await self._aggregator.start_configured_events()
-        await self._aggregator.events.wait_for_wake()
-
-    def event_wait_state(self) -> tuple[list[EventSubscription], bool]:
-        """Return ``(active_wake_subscriptions, wake_paused)`` for this agent."""
-        return (
-            self._aggregator.active_wake_subscriptions(),
-            self._aggregator.event_wake_paused,
-        )
-
-    def record_event_wake_turn(self) -> None:
-        """Record one consecutive event wake turn."""
-        self._aggregator.record_event_wake_turn()
-
-    def reset_event_wake_budget(self) -> None:
-        """Reset the consecutive event wake turn budget after a human-typed turn."""
-        self._aggregator.reset_event_wake_budget()
+    @property
+    def background_wake(self) -> BackgroundWake:
+        """Unified background wake coordinator across MCP Events and MCP Tasks."""
+        return self._aggregator.background_wake
 
     async def reset_events(self) -> None:
         """Reset session-scoped event subscriptions, inbox, wake budget, and toolbar notices."""
@@ -587,44 +558,6 @@ class McpAgent(ABC, ToolAgent):
 
     def list_attached_mcp_server_configs(self) -> dict[str, MCPServerSettings]:
         return self._aggregator.attached_server_configs()
-
-    def list_active_event_subscriptions(self) -> list[EventSubscription]:
-        return self._aggregator.list_active_event_subscriptions()
-
-    def is_declared_event(
-        self,
-        server_name: str,
-        name: str,
-        arguments: dict[str, Any] | None = None,
-    ) -> bool:
-        return self._aggregator.is_declared_event(server_name, name, arguments)
-
-    async def restore_event_subscription(
-        self,
-        server_name: str,
-        name: str,
-        arguments: dict[str, Any] | None = None,
-        *,
-        wake: bool = False,
-        once: bool = False,
-        min_poll_ms: int | None = None,
-        origin: SubscriptionOrigin = "user",
-        cursor: str | None = None,
-        max_age_ms: int | None = None,
-        delivery: SubscriptionDelivery | None = None,
-    ) -> EventSubscription:
-        return await self._aggregator.restore_event_subscription(
-            server_name,
-            name,
-            arguments,
-            wake=wake,
-            once=once,
-            min_poll_ms=min_poll_ms,
-            origin=origin,
-            cursor=cursor,
-            max_age_ms=max_age_ms,
-            delivery=delivery,
-        )
 
     async def list_servers(self) -> list[str]:
         return unique_preserving_order(
@@ -1353,13 +1286,9 @@ class McpAgent(ABC, ToolAgent):
                 tool_handler=self.tool_handler_for(request_params),
             )
 
-        if name == EVENTS_TOOL_NAME:
-            if self._events_runtime_tool() is not None and (
-                builtin_only or name not in self._execution_tools
-            ):
-                from fast_agent.tools.events_tool import execute_events_tool
-
-                return await execute_events_tool(self._aggregator, arguments)
+        for runtime in self._extension_tool_runtimes():
+            if runtime.owns_tool(name) and (builtin_only or name not in self._execution_tools):
+                return await runtime.call_tool(name, arguments)
 
         if name == HUMAN_INPUT_TOOL_NAME:
             if builtin_only and self._human_input_runtime_tool() is None:
@@ -1674,7 +1603,9 @@ class McpAgent(ABC, ToolAgent):
 
         tool_call_items = list(request.tool_calls.items())
         should_parallel = should_parallelize_tool_calls(len(tool_call_items))
-        self._maybe_close_display_for_parallel_subagent_tools(tool_call_items, should_parallel)
+        self._close_streaming_for_parallel_subagents(
+            tool_call_items, should_parallel=should_parallel
+        )
         resolved_calls = self._plan_tool_calls(
             tool_call_items,
             known_tool_names=known_tool_names,
@@ -1818,31 +1749,13 @@ class McpAgent(ABC, ToolAgent):
             or self._shell.is_filesystem_runtime_tool(name)
             or (self._skill_reader is not None and name == READ_SKILL_TOOL_NAME)
             or self._shell.owns_shell_tool(name)
-            or (name == EVENTS_TOOL_NAME and self._events_runtime_tool() is not None)
+            or any(runtime.owns_tool(name) for runtime in self._extension_tool_runtimes())
             or name == HUMAN_INPUT_TOOL_NAME
             or name in self._execution_tools
         )
 
-    def _maybe_close_display_for_parallel_subagent_tools(
-        self,
-        tool_call_items: list[tuple[str, Any]],
-        should_parallel: bool,
-    ) -> None:
-        if not should_parallel or not tool_call_items:
-            return
-
-        subagent_calls = self._count_agent_tool_calls(tool_call_items)
-        if subagent_calls <= 1:
-            return
-
-        did_close = self.close_active_streaming_display(reason="parallel subagent tool calls")
-        if did_close:
-            self.logger.info(
-                "Closing streaming display due to parallel subagent tool calls",
-                agent_name=self._name,
-                tool_call_count=len(tool_call_items),
-                subagent_call_count=subagent_calls,
-            )
+    def _parallel_subagent_log_context(self) -> tuple[Logger, str]:
+        return self.logger, self._name
 
     async def _run_parallel_planned_tool_calls(
         self,
@@ -2807,9 +2720,10 @@ class McpAgent(ABC, ToolAgent):
         skill_tool = self._skill_reader_fallback_tool()
         if skill_tool is not None:
             tools.append(skill_tool)
-        events_tool = self._events_runtime_tool()
-        if events_tool is not None and all(tool.name != events_tool.name for tool in tools):
-            tools.append(events_tool)
+        for runtime in self._extension_tool_runtimes():
+            for ext_tool in runtime.tools:
+                if all(tool.name != ext_tool.name for tool in tools):
+                    tools.append(ext_tool)
         human_tool = self._human_input_runtime_tool()
         # ToolAgent may already install its own human input tool under the same name.
         if human_tool is not None and all(tool.name != human_tool.name for tool in tools):
@@ -2845,16 +2759,12 @@ class McpAgent(ABC, ToolAgent):
             return self._skill_reader.tool
         return None
 
+    def _extension_tool_runtimes(self) -> tuple[EventsToolRuntime, TasksToolRuntime]:
+        return (EventsToolRuntime(self._aggregator), TasksToolRuntime(self._aggregator))
+
     def events_capable_servers(self) -> frozenset[str]:
         """Return attached server display names that declared MCP Events support (cached only)."""
         return self._aggregator.events_capable_servers()
-
-    def _events_runtime_tool(self) -> Tool | None:
-        if not self.events_capable_servers():
-            return None
-        from fast_agent.tools.events_tool import build_events_tool
-
-        return build_events_tool()
 
     def _human_input_runtime_tool(self) -> Tool | None:
         if not self.config.human_input:

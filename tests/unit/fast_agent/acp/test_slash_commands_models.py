@@ -1,22 +1,19 @@
 from __future__ import annotations
 
-import os
-from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import pytest
 
 from fast_agent.acp.acp_aware_mixin import ACPCommand
-from fast_agent.acp.slash_commands import SlashCommandHandler
-from fast_agent.core.fastagent import AgentInstance
 from fast_agent.llm.compaction_support import CompactAt, CompactionSupport
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.request_params import RequestParams
+from tests.support.acp_slash import make_slash_handler
 
 if TYPE_CHECKING:
-    from fast_agent.core.agent_app import AgentApp
-    from fast_agent.interfaces import AgentProtocol
+    from pathlib import Path
+
     from fast_agent.llm.usage_tracking import UsageAccumulator
 
 
@@ -143,18 +140,8 @@ class _App:
 
 @pytest.mark.asyncio
 async def test_slash_command_model_catalog() -> None:
-    app = _App()
     agent = _FastModeAgent()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", agent)},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), agent)
 
     output = await handler.execute_command("model", "catalog anthropic")
 
@@ -164,18 +151,8 @@ async def test_slash_command_model_catalog() -> None:
 
 @pytest.mark.asyncio
 async def test_slash_command_model_defaults_to_status() -> None:
-    app = _App()
     agent = _FastModeAgent()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", agent)},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), agent)
 
     output = await handler.execute_command("model", "")
 
@@ -184,26 +161,13 @@ async def test_slash_command_model_defaults_to_status() -> None:
 
 
 @pytest.mark.asyncio
-async def test_slash_command_models_not_registered_in_available_commands(tmp_path: Path) -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-
-    previous_cwd = Path.cwd()
-    try:
-        # Ensure deterministic working directory while command list is produced.
-        os.chdir(tmp_path)
-        handler = SlashCommandHandler(
-            session_id="s1",
-            instance=instance,
-            primary_agent_name="main",
-        )
-        command_names = {command.name for command in handler.get_available_commands()}
-    finally:
-        os.chdir(previous_cwd)
+async def test_slash_command_models_not_registered_in_available_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Ensure deterministic working directory while command list is produced.
+    monkeypatch.chdir(tmp_path)
+    handler = make_slash_handler(_App(), _Agent())
+    command_names = {command.name for command in handler.get_available_commands()}
 
     assert "models" not in command_names
     assert "cards" not in command_names
@@ -214,17 +178,7 @@ async def test_slash_command_models_not_registered_in_available_commands(tmp_pat
 
 @pytest.mark.asyncio
 async def test_slash_command_models_is_unknown_in_acp_interface() -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), _Agent())
 
     output = await handler.execute_command("models", "doctor")
 
@@ -232,25 +186,13 @@ async def test_slash_command_models_is_unknown_in_acp_interface() -> None:
 
 
 @pytest.mark.asyncio
-async def test_slash_command_model_doctor_renders_markdown_table(tmp_path: Path) -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+async def test_slash_command_model_doctor_renders_markdown_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handler = make_slash_handler(_App(), _Agent())
+    monkeypatch.chdir(tmp_path)
 
-    previous_cwd = Path.cwd()
-    try:
-        os.chdir(tmp_path)
-        output = await handler.execute_command("model", "doctor")
-    finally:
-        os.chdir(previous_cwd)
+    output = await handler.execute_command("model", "doctor")
 
     assert "# model.doctor" in output
     assert "| Agent | Specified | Resolved | Status |" in output
@@ -259,17 +201,7 @@ async def test_slash_command_model_doctor_renders_markdown_table(tmp_path: Path)
 
 @pytest.mark.asyncio
 async def test_slash_command_model_reports_unclosed_quotes() -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), _Agent())
 
     output = await handler.execute_command("model", 'switch "gpt-5')
 
@@ -278,18 +210,8 @@ async def test_slash_command_model_reports_unclosed_quotes() -> None:
 
 @pytest.mark.asyncio
 async def test_slash_command_model_fast_and_dynamic_hint() -> None:
-    app = _App()
     agent = _FastModeAgent()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", agent)},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), agent)
 
     output = await handler.execute_command("model", "fast flex")
     commands = {command.name: command for command in handler.get_available_commands()}
@@ -303,18 +225,8 @@ async def test_slash_command_model_fast_and_dynamic_hint() -> None:
 
 @pytest.mark.asyncio
 async def test_slash_command_model_task_budget() -> None:
-    app = _App()
     agent = _TaskBudgetAgent()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", agent)},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), agent)
 
     output = await handler.execute_command("model", "task_budget 64k")
     commands = {command.name: command for command in handler.get_available_commands()}
@@ -330,20 +242,10 @@ async def test_slash_command_model_task_budget() -> None:
 
 @pytest.mark.asyncio
 async def test_slash_command_model_fast_hint_omits_flex_for_codexresponses() -> None:
-    app = _App()
     agent = _FastModeAgent()
     agent.llm.provider = Provider.CODEX_RESPONSES
     agent.llm.available_service_tiers = ("fast",)
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", agent)},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), agent)
 
     commands = {command.name: command for command in handler.get_available_commands()}
     model_input = commands["model"].input
@@ -356,17 +258,7 @@ async def test_slash_command_model_fast_hint_omits_flex_for_codexresponses() -> 
 
 @pytest.mark.asyncio
 async def test_slash_command_commands_index() -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), _Agent())
 
     output = await handler.execute_command("commands", "")
 
@@ -377,17 +269,7 @@ async def test_slash_command_commands_index() -> None:
 @pytest.mark.asyncio
 async def test_slash_command_discovery_preserves_custom_command_case() -> None:
     agent = _UppercaseCommandAgent()
-    app = _App(agent)
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", agent)},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(agent), agent)
 
     detail = await handler.execute_command("commands", "jumpnow")
     executed = await handler.execute_command("JumpNow", "fast")
@@ -398,17 +280,7 @@ async def test_slash_command_discovery_preserves_custom_command_case() -> None:
 
 @pytest.mark.asyncio
 async def test_slash_command_hints_use_catalog_actions() -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), _Agent())
 
     commands = {command.name: command for command in handler.get_available_commands()}
     skills_hint = commands["skills"].input
@@ -426,28 +298,16 @@ async def test_slash_command_hints_use_catalog_actions() -> None:
 
 
 @pytest.mark.asyncio
-async def test_slash_command_model_references_set_dry_run(tmp_path: Path) -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+async def test_slash_command_model_references_set_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handler = make_slash_handler(_App(), _Agent())
+    monkeypatch.chdir(tmp_path)
 
-    previous_cwd = Path.cwd()
-    try:
-        os.chdir(tmp_path)
-        output = await handler.execute_command(
-            "model",
-            "references set $system.fast claude-haiku-4-5 --dry-run",
-        )
-    finally:
-        os.chdir(previous_cwd)
+    output = await handler.execute_command(
+        "model",
+        "references set $system.fast claude-haiku-4-5 --dry-run",
+    )
 
     assert "# model.references" in output
     assert "Mode: dry-run" in output

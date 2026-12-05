@@ -176,42 +176,6 @@ class _Agent:
         return dict(self._child_agents)
 
 
-def test_legacy_session_synthesizes_into_typed_snapshot() -> None:
-    payload = {
-        "name": "2604141705-AbCd12",
-        "created_at": "2026-04-14T17:05:00",
-        "last_activity": "2026-04-14T17:09:00",
-        "history_files": ["history_dev_previous.json", "history_dev.json"],
-        "metadata": {
-            "agent_name": "dev",
-            "cwd": "/tmp/workspace",
-            "forked_from": "2604141600-ZzYyXx",
-            "last_history_by_agent": {"dev": "history_dev.json"},
-            "first_user_preview": "hello",
-            "model": "passthrough",
-        },
-    }
-
-    snapshot = load_session_snapshot(payload)
-
-    assert snapshot.schema_version == SESSION_SNAPSHOT_SCHEMA_VERSION
-    assert snapshot.session_id == "2604141705-AbCd12"
-    assert snapshot.continuation.active_agent == "dev"
-    assert snapshot.continuation.cwd == "/tmp/workspace"
-    assert snapshot.continuation.lineage.forked_from == "2604141600-ZzYyXx"
-    assert snapshot.continuation.agents["dev"].history_file == "history_dev.json"
-    assert snapshot.metadata.first_user_preview == "hello"
-    assert snapshot.metadata.extras == {"model": "passthrough"}
-
-    agent_snapshot = snapshot.continuation.agents["dev"]
-    assert agent_snapshot.resolved_prompt is None
-    assert agent_snapshot.provider is None
-    assert agent_snapshot.request_settings is None
-    assert agent_snapshot.card_provenance == []
-    assert agent_snapshot.attachment_refs == []
-    assert agent_snapshot.model_overlay_refs == []
-
-
 def test_session_snapshot_v5_round_trips_unchanged() -> None:
     snapshot = SessionSnapshot(
         session_id="2604141705-AbCd12",
@@ -299,106 +263,16 @@ def test_session_snapshot_v5_round_trips_unchanged() -> None:
     assert reloaded == snapshot
 
 
-def test_load_session_reads_legacy_file_without_rewriting_it(tmp_path) -> None:
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
-    session_id = "2604141705-AbCd12"
-    session_dir = manager.base_dir / session_id
-    session_dir.mkdir(parents=True)
-    payload = {
-        "name": session_id,
-        "created_at": "2026-04-14T17:05:00",
-        "last_activity": "2026-04-14T17:09:00",
-        "history_files": ["history_dev.json"],
-        "metadata": {
-            "agent_name": "dev",
-            "last_history_by_agent": {"dev": "history_dev.json"},
-        },
-    }
-    metadata_path = session_dir / "session.json"
-    original_text = json.dumps(payload, indent=2)
-    metadata_path.write_text(original_text, encoding="utf-8")
+@pytest.mark.parametrize("legacy_version", [None, 2, 3])
+def test_retired_legacy_snapshot_versions_raise_value_error(
+    legacy_version: int | None,
+) -> None:
+    payload: dict[str, object] = {"session_id": "2604141705-AbCd12"}
+    if legacy_version is not None:
+        payload["schema_version"] = legacy_version
 
-    session = manager.load_session(session_id)
-
-    assert session is not None
-    assert metadata_path.read_text(encoding="utf-8") == original_text
-    snapshot = session.load_snapshot()
-    assert snapshot.schema_version == SESSION_SNAPSHOT_SCHEMA_VERSION
-    assert snapshot.session_id == session_id
-    assert snapshot.continuation.active_agent == "dev"
-    assert snapshot.continuation.agents["dev"].history_file == "history_dev.json"
-
-
-def test_malformed_legacy_fields_warn_but_still_synthesize() -> None:
-    payload = {
-        "name": "2604141705-AbCd12",
-        "created_at": "not-a-timestamp",
-        "metadata": {
-            "agent_name": ["dev"],
-            "pinned": "yes",
-            "last_history_by_agent": ["broken"],
-        },
-    }
-
-    with pytest.warns(UserWarning) as recorded:
-        snapshot = load_session_snapshot(payload)
-
-    messages = [str(warning.message) for warning in recorded]
-    assert any("created_at" in message for message in messages)
-    assert any("agent_name" in message for message in messages)
-    assert any("pinned" in message for message in messages)
-    assert any("last_history_by_agent" in message for message in messages)
-    assert snapshot.session_id == "2604141705-AbCd12"
-    assert isinstance(snapshot.created_at, datetime)
-    assert isinstance(snapshot.last_activity, datetime)
-    assert snapshot.continuation.active_agent is None
-    assert snapshot.metadata.pinned is False
-
-
-def test_v2_snapshot_imports_usage_summary() -> None:
-    payload = {
-        "schema_version": 2,
-        "session_id": "2604141705-AbCd12",
-        "created_at": "2026-04-14T17:05:00",
-        "last_activity": "2026-04-14T17:09:00",
-        "analysis": {
-            "usage_summary": {
-                "input_tokens": 100,
-                "output_tokens": 25,
-                "total_tokens": 125,
-            }
-        },
-    }
-
-    snapshot = load_session_snapshot(payload)
-
-    assert snapshot.schema_version == SESSION_SNAPSHOT_SCHEMA_VERSION
-    assert snapshot.analysis.usage_summary == SessionUsageSummarySnapshot(
-        prompt_tokens=100,
-        completion_tokens=25,
-        total_tokens=125,
-    )
-
-
-def test_v3_snapshot_migrates_execution_metadata() -> None:
-    payload = {
-        "schema_version": 3,
-        "session_id": "2604141705-AbCd12",
-        "created_at": "2026-04-14T17:05:00",
-        "last_activity": "2026-04-14T17:09:00",
-        "metadata": {},
-        "continuation": {},
-        "analysis": {},
-    }
-
-    snapshot = load_session_snapshot(payload)
-
-    assert snapshot.schema_version == SESSION_SNAPSHOT_SCHEMA_VERSION
-    assert snapshot.execution == SessionExecutionSnapshot()
+    with pytest.raises(ValueError, match="Unsupported session snapshot schema version"):
+        load_session_snapshot(payload)
 
 
 def test_v4_snapshot_migrates_capability_mode() -> None:

@@ -1080,23 +1080,21 @@ class ConsoleDisplay:
         server_name: str | None = None,
         show_hook_indicator: bool = False,
     ) -> None:
-        kwargs: dict[str, Any] = {
-            "name": name,
-            "tool_name": tool_name,
-            "app_integration_config": app_integration_config,
-            "timing_ms": timing_ms,
-            "tool_call_id": tool_call_id,
-            "truncate_content": truncate_content,
-            "source_label": source_label,
-            "server_name": server_name,
-            "show_hook_indicator": show_hook_indicator,
-        }
-        if type_label is not None:
-            kwargs["type_label"] = type_label
-
         if not display_tools_enabled():
             return
-        self._tool_display.show_tool_result(result, **kwargs)
+        self._tool_display.show_tool_result(
+            result,
+            name=name,
+            tool_name=tool_name,
+            app_integration_config=app_integration_config,
+            timing_ms=timing_ms,
+            tool_call_id=tool_call_id,
+            type_label="tool result" if type_label is None else type_label,
+            truncate_content=truncate_content,
+            source_label=source_label,
+            server_name=server_name,
+            show_hook_indicator=show_hook_indicator,
+        )
 
     def show_history_tool_result(
         self,
@@ -1133,24 +1131,23 @@ class ConsoleDisplay:
         request_count: int = 1,
         show_hook_indicator: bool = False,
     ) -> None:
-        kwargs: dict[str, Any] = {
-            "bottom_items": bottom_items,
-            "highlight_indexes": highlight_indexes,
-            "max_item_length": max_item_length,
-            "name": name,
-            "metadata": metadata,
-            "tool_call_id": tool_call_id,
-            "source_label": source_label,
-            "server_name": server_name,
-            "request_count": request_count,
-            "show_hook_indicator": show_hook_indicator,
-        }
-        if type_label is not None:
-            kwargs["type_label"] = type_label
-
         if not display_tools_enabled():
             return
-        self._tool_display.show_tool_call(tool_name, tool_args, **kwargs)
+        self._tool_display.show_tool_call(
+            tool_name,
+            tool_args,
+            bottom_items=bottom_items,
+            highlight_indexes=highlight_indexes,
+            max_item_length=max_item_length,
+            name=name,
+            metadata=metadata,
+            tool_call_id=tool_call_id,
+            type_label="tool call" if type_label is None else type_label,
+            source_label=source_label,
+            server_name=server_name,
+            request_count=request_count,
+            show_hook_indicator=show_hook_indicator,
+        )
 
     def show_parallel_tool_calls(self, calls: list[ToolCallDisplayRequest]) -> None:
         if not display_tools_enabled():
@@ -1636,8 +1633,8 @@ class ConsoleDisplay:
 
         # Line 1: prominent requirement indicator
         header = Text()
-        header.append("● ", style="bright_yellow bold")
-        header.append("URL elicitation required", style="bright_yellow bold")
+        header.append(" URL elicitation required ", style="bright_yellow bold reverse")
+        header.append("  waiting for browser action", style="yellow")
         console.console.print(header, markup=self._markup)
 
         # Line 2: server + message

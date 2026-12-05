@@ -44,6 +44,11 @@ class _FakeEventsAggregator:
     def events(self) -> EventSubscriptionManager:
         return self._events
 
+    def events_capable_servers(self) -> frozenset[str]:
+        return frozenset(
+            server_name for server_name in self._descriptors if server_name not in self._non_events
+        )
+
     async def supports_events(self, server_name: str) -> bool:
         return server_name in self._descriptors and server_name not in self._non_events
 

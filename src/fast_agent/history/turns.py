@@ -60,10 +60,10 @@ def is_hc_prompt(message: PromptMessageExtended) -> bool:
 
 
 def is_mcp_events_prompt(message: PromptMessageExtended) -> bool:
-    """True for a prompt that MCP events delivered rather than a person typing it."""
-    from fast_agent.mcp.events_subscriptions import is_mcp_events_message
+    """True for a prompt that MCP events or MCP tasks delivered rather than a person typing it."""
+    from fast_agent.mcp.background_wake import is_mcp_wake_message
 
-    return is_user_prompt(message) and is_mcp_events_message(message)
+    return is_user_prompt(message) and is_mcp_wake_message(message)
 
 
 def typed_turn_starts(messages: list[PromptMessageExtended]) -> list[int]:

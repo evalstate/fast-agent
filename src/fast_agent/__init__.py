@@ -79,127 +79,89 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
-def __getattr__(name: str):
+def _lazy_export(package: str, exports: dict[str, tuple[str, str]], name: str):
     """Lazy import heavy modules to avoid circular imports during package initialization."""
     try:
-        module_name, attr_name = _LAZY_EXPORTS[name]
+        module_name, attr_name = exports[name]
     except KeyError as exc:
-        raise AttributeError(f"module '{__name__}' has no attribute '{name}'") from exc
+        raise AttributeError(f"module '{package}' has no attribute '{name}'") from exc
     from importlib import import_module
 
-    return getattr(import_module(module_name), attr_name)
+    return getattr(import_module(module_name, package), attr_name)
+
+
+def __getattr__(name: str):
+    return _lazy_export(__name__, _LAZY_EXPORTS, name)
 
 
 # Help static analyzers/IDEs resolve symbols and signatures without importing at runtime.
 if TYPE_CHECKING:  # pragma: no cover - typing aid only
     from fast_agent.config import (
-        AnthropicSettings as AnthropicSettings,
-    )
-    from fast_agent.config import (
-        AzureSettings as AzureSettings,
-    )
-    from fast_agent.config import (
-        BedrockSettings as BedrockSettings,
-    )
-    from fast_agent.config import (
-        DeepSeekSettings as DeepSeekSettings,
-    )
-    from fast_agent.config import (
-        GenericSettings as GenericSettings,
-    )
-    from fast_agent.config import (
-        GoogleSettings as GoogleSettings,
-    )
-    from fast_agent.config import (
-        GroqSettings as GroqSettings,
-    )
-    from fast_agent.config import (
-        HarnessAppSettings as HarnessAppSettings,
-    )
-    from fast_agent.config import (
-        HuggingFaceSettings as HuggingFaceSettings,
-    )
-    from fast_agent.config import (
-        LoggerSettings as LoggerSettings,
-    )
-    from fast_agent.config import (
-        MCPElicitationSettings as MCPElicitationSettings,
-    )
-    from fast_agent.config import (
-        MCPRootSettings as MCPRootSettings,
-    )
-    from fast_agent.config import (
-        MCPSamplingSettings as MCPSamplingSettings,
-    )
-    from fast_agent.config import (
-        MCPServerAuthSettings as MCPServerAuthSettings,
-    )
-    from fast_agent.config import (
-        MCPServerSettings as MCPServerSettings,
-    )
-    from fast_agent.config import (
-        MCPSettings as MCPSettings,
-    )
-    from fast_agent.config import (
-        OpenAISettings as OpenAISettings,
-    )
-    from fast_agent.config import (
-        OpenRouterSettings as OpenRouterSettings,
-    )
-    from fast_agent.config import (
-        OpenTelemetrySettings as OpenTelemetrySettings,
-    )
-    from fast_agent.config import (
-        Settings as Settings,
-    )
-    from fast_agent.config import (
-        SkillsSettings as SkillsSettings,
-    )
-    from fast_agent.config import (
-        TensorZeroSettings as TensorZeroSettings,
-    )
-    from fast_agent.config import (
-        XAISettings as XAISettings,
+        AnthropicSettings,
+        AzureSettings,
+        BedrockSettings,
+        DeepSeekSettings,
+        GenericSettings,
+        GoogleSettings,
+        GroqSettings,
+        HarnessAppSettings,
+        HuggingFaceSettings,
+        LoggerSettings,
+        MCPElicitationSettings,
+        MCPRootSettings,
+        MCPSamplingSettings,
+        MCPServerAuthSettings,
+        MCPServerSettings,
+        MCPSettings,
+        OpenAISettings,
+        OpenRouterSettings,
+        OpenTelemetrySettings,
+        Settings,
+        SkillsSettings,
+        TensorZeroSettings,
+        XAISettings,
     )
 
     # Provide a concrete import path for type checkers/IDEs
-    from fast_agent.core.fastagent import FastAgent as FastAgent
-    from fast_agent.core.harness import AgentHarness as AgentHarness
-    from fast_agent.core.harness import HarnessSession as HarnessSession
-    from fast_agent.core.harness import HarnessSessions as HarnessSessions
-    from fast_agent.core.harness_app import AgentRuntimeEnvironment as AgentRuntimeEnvironment
-    from fast_agent.core.harness_app import AppOpenRequest as AppOpenRequest
-    from fast_agent.core.harness_app import DefaultHarnessApp as DefaultHarnessApp
-    from fast_agent.core.harness_app import DefaultHarnessAppSession as DefaultHarnessAppSession
-    from fast_agent.core.harness_app import HarnessApp as HarnessApp
-    from fast_agent.core.harness_app import HarnessAppContext as HarnessAppContext
-    from fast_agent.core.harness_app import HarnessAppFactory as HarnessAppFactory
-    from fast_agent.core.harness_app import HarnessAppSession as HarnessAppSession
-    from fast_agent.core.harness_app import HarnessSessionProvider as HarnessSessionProvider
-    from fast_agent.core.harness_app import HarnessSessionsAppProvider as HarnessSessionsAppProvider
-    from fast_agent.core.harness_app import RuntimeAgent as RuntimeAgent
-    from fast_agent.core.harness_app import RuntimeSkills as RuntimeSkills
-    from fast_agent.core.harness_app import RuntimeTools as RuntimeTools
-    from fast_agent.core.harness_app import load_harness_app as load_harness_app
-    from fast_agent.mcp.prompt import Prompt as Prompt
-    from fast_agent.types import AgentAuth as AgentAuth
-    from fast_agent.types import AgentRequest as AgentRequest
-    from fast_agent.types import AgentResponse as AgentResponse
-    from fast_agent.types import ConversationSummary as ConversationSummary
-    from fast_agent.types import LlmStopReason as LlmStopReason
-    from fast_agent.types import ProgressReporter as ProgressReporter
-    from fast_agent.types import PromptMessageExtended as PromptMessageExtended
-    from fast_agent.types import RequestParams as RequestParams
-    from fast_agent.types import ResourceLink as ResourceLink
-    from fast_agent.types import audio_link as audio_link
-    from fast_agent.types import extract_first as extract_first
-    from fast_agent.types import extract_last as extract_last
-    from fast_agent.types import find_matches as find_matches
-    from fast_agent.types import image_link as image_link
-    from fast_agent.types import resource_link as resource_link
-    from fast_agent.types import search_messages as search_messages
-    from fast_agent.types import text_content as text_content
-    from fast_agent.types import video_link as video_link
+    from fast_agent.core.fastagent import FastAgent
+    from fast_agent.core.harness import AgentHarness, HarnessSession, HarnessSessions
+    from fast_agent.core.harness_app import (
+        AgentRuntimeEnvironment,
+        AppOpenRequest,
+        DefaultHarnessApp,
+        DefaultHarnessAppSession,
+        HarnessApp,
+        HarnessAppContext,
+        HarnessAppFactory,
+        HarnessAppSession,
+        HarnessSessionProvider,
+        HarnessSessionsAppProvider,
+        RuntimeAgent,
+        RuntimeSkills,
+        RuntimeTools,
+        load_harness_app,
+    )
+    from fast_agent.mcp.prompt import Prompt
+    from fast_agent.types import (
+        AgentAuth,
+        AgentRequest,
+        AgentResponse,
+        ConversationSummary,
+        LlmStopReason,
+        ProgressReporter,
+        PromptMessageExtended,
+        RequestParams,
+        ResourceLink,
+        audio_link,
+        extract_first,
+        extract_last,
+        find_matches,
+        image_link,
+        resource_link,
+        search_messages,
+        text_content,
+        video_link,
+    )
 
 
 __all__ = [
