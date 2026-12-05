@@ -1227,8 +1227,14 @@ class ImageGenRuntime:
             body["resolution"] = self._resolved.resolution
         return body
 
-    async def _post_xai(self, path: str, body: dict[str, Any]) -> list[_GeneratedImageData]:
-        base_url, headers = _resolve_backend_endpoint(self._resolved, self._settings)
+    async def _post_xai(
+        self,
+        path: str,
+        body: dict[str, Any],
+        *,
+        endpoint: tuple[str, dict[str, str]] | None = None,
+    ) -> list[_GeneratedImageData]:
+        base_url, headers = endpoint or _resolve_backend_endpoint(self._resolved, self._settings)
         async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
             return await self._post_for_images(
                 client, f"{base_url}{path}", headers=headers, json=body, fallback_mime="image/jpeg"
@@ -1258,6 +1264,7 @@ class ImageGenRuntime:
             raise ValueError(
                 f"xAI image editing supports at most {MAX_XAI_EDIT_IMAGES} source images."
             )
+        endpoint = _resolve_backend_endpoint(self._resolved, self._settings)
         image_refs = [
             {"url": self._source_to_data_or_url(src), "type": "image_url"} for src in images
         ]
@@ -1268,7 +1275,7 @@ class ImageGenRuntime:
             n=n,
             images={"image": image_refs[0]} if len(image_refs) == 1 else {"images": image_refs},
         )
-        return await self._post_xai("/images/edits", body)
+        return await self._post_xai("/images/edits", body, endpoint=endpoint)
 
     def _decode_google_images(self, payload: dict[str, Any]) -> list[_GeneratedImageData]:
         candidates = payload.get("candidates")

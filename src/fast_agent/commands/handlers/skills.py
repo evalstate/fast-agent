@@ -1275,7 +1275,6 @@ async def handle_skills_command(
         action=action,
         argument=argument,
         help_handler=lambda: handle_skills_help(agent_name=agent_name),
-        usage_lines=skills_usage_lines(),
         agent_name=agent_name,
         handlers={
             "list": lambda: handle_list_skills(ctx, agent_name=agent_name),
