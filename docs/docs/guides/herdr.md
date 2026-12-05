@@ -36,7 +36,7 @@ From there, you don't need to memorize `hc` commands — just ask your agent in 
 - *"Start the dev server in the background as a service so I can test in the browser."*
 - *"Check the branch on my `vps` machine and run the test suite there."*
 
-`fast-agent`'s [default system prompt](../agents/instructions.md) automatically injects [`herdr.md`](https://github.com/evalstate/fast-agent/blob/main/resources/shared/herdr.md), which points the agent to read `hc --skill` (the version-matched manual) and supplies core coordination rules.
+`fast-agent`'s [default system prompt](../agents/instructions.md) automatically injects [`herdr.md`](https://github.com/evalstate/fast-agent/blob/main/src/fast_agent/resources/shared/herdr.md), which points the agent to read `hc --skill` (the version-matched manual) and supplies core coordination rules.
 
 ---
 
@@ -164,7 +164,7 @@ When you ask an agent to run a dev server, preview server, or dashboard in the b
 
 ## Personal preferences (`AGENTS.herdr.md`)
 
-Put your own model preferences and coordination conventions in `~/.fast-agent/AGENTS.herdr.md` (or `$FAST_AGENT_HOME/AGENTS.herdr.md` if `FAST_AGENT_HOME` is set). `fast-agent` automatically appends it after the built-in [`herdr.md`](https://github.com/evalstate/fast-agent/blob/main/resources/shared/herdr.md) prompt whenever you run with shell access inside a local `hc` terminal — and skips it completely outside `hc`, so it adds zero prompt overhead to regular sessions.
+Put your own model preferences and coordination conventions in `~/.fast-agent/AGENTS.herdr.md` (or `$FAST_AGENT_HOME/AGENTS.herdr.md` if `FAST_AGENT_HOME` is set). `fast-agent` automatically appends it after the built-in [`herdr.md`](https://github.com/evalstate/fast-agent/blob/main/src/fast_agent/resources/shared/herdr.md) prompt whenever you run with shell access inside a local `hc` terminal — and skips it completely outside `hc`, so it adds zero prompt overhead to regular sessions.
 
 ```markdown title="~/.fast-agent/AGENTS.herdr.md"
 Good models for delegated work:

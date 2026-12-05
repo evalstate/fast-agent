@@ -72,7 +72,7 @@ without running hc during prompt construction. Detection uses non-empty
 `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET`, not `TERM_PROGRAM`. The guidance is omitted
 when the execution environment is unknown, remote, or container-based, or shell access
 is disabled. Environment refreshes recalculate it, so host identity is not carried into
-another execution environment. The bundled wording lives in `resources/shared/herdr.md`.
+another execution environment. The bundled wording lives in `src/fast_agent/resources/shared/herdr.md`.
 
 You can also include only the AgentCard guidance section inside your own instruction template:
 

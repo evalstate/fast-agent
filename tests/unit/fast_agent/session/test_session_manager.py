@@ -1132,6 +1132,18 @@ def test_session_info_dict_round_trip() -> None:
     assert SessionInfo.from_dict(info.to_dict()) == info
 
 
+def test_session_info_from_dict_loads_current_snapshot(tmp_path: pathlib.Path) -> None:
+    from fast_agent.session.session_manager import SessionInfo
+
+    manager = _registered_manager(tmp_path)
+    session = manager.create_session(metadata={"title": "Snapshot round trip"})
+    snapshot_data = json.loads((session.directory / "session.json").read_text(encoding="utf-8"))
+
+    loaded = SessionInfo.from_dict(snapshot_data)
+    assert loaded.name == session.info.name
+    assert loaded.metadata.get("title") == "Snapshot round trip"
+
+
 def test_get_session_rejects_unversioned_session_json(tmp_path: pathlib.Path) -> None:
     from fast_agent.session.session_manager import SessionInfo
 

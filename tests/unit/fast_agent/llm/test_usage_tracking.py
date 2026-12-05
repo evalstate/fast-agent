@@ -267,6 +267,26 @@ def test_responses_cache_write_lifetimes_survive_usage_serialization(provider: P
     }
 
 
+def test_usage_report_accepts_retired_googleoai_provider_record() -> None:
+    payload = {
+        "schema": "fast-agent.usage/v2",
+        "provider_attempts": [
+            {
+                "provider": "googleoai",
+                "usage_schema": "openai-chat",
+                "model": "gemini-2.5-flash",
+                "prompt": {"total": 120, "uncached": 100, "cache_read": 20},
+                "completion": {"total": 45},
+            }
+        ],
+    }
+
+    report = UsageReport.model_validate(payload)
+    assert report.final_attempt.provider is Provider.GOOGLE
+    assert report.final_attempt.prompt.total == 120
+    assert report.final_attempt.completion.total == 45
+
+
 def test_openai_chat_accepts_top_level_cached_tokens() -> None:
     usage = CompletionUsage.model_validate(
         {

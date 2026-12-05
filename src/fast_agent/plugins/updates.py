@@ -11,7 +11,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from fast_agent.marketplace.source_urls import resolve_tracking_marketplace_url
 from fast_agent.plugins.marketplace import parse_marketplace_plugins
 from fast_agent.plugins.operations import list_local_plugins
 from fast_agent.utils.versions import compare_releases, release_tuple, requirement_satisfied
@@ -66,13 +65,7 @@ def find_plugin_updates(
         for plugin in list_local_plugins(destination_root=root):
             if plugin.source is None or plugin.source.source_url is None:
                 continue
-            source_url = resolve_tracking_marketplace_url(
-                plugin.source.source_url,
-                repo_url=plugin.source.repo_url,
-                repo_ref=plugin.source.repo_ref,
-            )
-            if source_url is None:
-                continue
+            source_url = plugin.source.source_url
             version = plugin.manifest.version if plugin.manifest is not None else None
             installed.setdefault(plugin.name, (version, source_url, plugin.source))
 

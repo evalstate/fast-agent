@@ -211,7 +211,7 @@ def test_update_notice_skips_older_published_version(repo: Path, tmp_path: Path)
     assert notice is None
 
 
-def test_find_plugin_updates_unpins_commit_sha_marketplace_url_for_branch_ref(
+def test_find_plugin_updates_preserves_recorded_catalog_url_for_split_branch_plugin(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "plugins"
@@ -224,6 +224,9 @@ def test_find_plugin_updates_unpins_commit_sha_marketplace_url_for_branch_ref(
     )
     (plugin_dir / "commands.py").write_text("async def run(ctx):\n    return 'ok'\n", "utf-8")
     pinned_sha = "8671bab1e33273e60b5f5931ea83da92de00a6dd"
+    recorded_catalog_url = (
+        f"https://raw.githubusercontent.com/fast-agent-ai/card-packs/{pinned_sha}/marketplace.json"
+    )
     write_installed_plugin_source(
         plugin_dir,
         InstalledPluginSource(
@@ -231,9 +234,9 @@ def test_find_plugin_updates_unpins_commit_sha_marketplace_url_for_branch_ref(
             installed_via="marketplace",
             source_origin="remote",
             repo_url="https://github.com/fast-agent-ai/card-packs",
-            repo_ref="main",
+            repo_ref="release/v2",
             repo_path="plugins/session-finder",
-            source_url=f"https://raw.githubusercontent.com/fast-agent-ai/card-packs/{pinned_sha}/marketplace.json",
+            source_url=recorded_catalog_url,
             installed_commit="0539077e08c294588db9646a6f05757453203fa9",
             installed_path_oid="087e6e364bcab47d1b5d7aad64c35f4a8986eb6b",
             installed_revision="0539077e08c294588db9646a6f05757453203fa9",
@@ -252,19 +255,18 @@ def test_find_plugin_updates_unpins_commit_sha_marketplace_url_for_branch_ref(
                     "name": "session-finder",
                     "description": "finder",
                     "repo_url": "https://github.com/fast-agent-ai/card-packs",
-                    "repo_ref": "main",
+                    "repo_ref": "release/v2",
                     "repo_path": "plugins/session-finder",
-                    "version": "0.4.2",
-                    "path_oid": "087e6e364bcab47d1b5d7aad64c35f4a8986eb6b",
+                    "version": "0.4.3",
+                    "path_oid": "9999999999999999999999999999999999999999",
                 }
             ]
         }
 
     updates = find_plugin_updates([root], fetch_payload=fake_fetch, fast_agent_version="0.10.75")
-    assert updates == []
-    assert fetched_urls == [
-        "https://raw.githubusercontent.com/fast-agent-ai/card-packs/main/marketplace.json"
-    ]
+    assert fetched_urls == [recorded_catalog_url]
+    assert len(updates) == 1
+    assert updates[0].available_version == "0.4.3"
 
 
 @pytest.mark.parametrize(

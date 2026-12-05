@@ -295,11 +295,9 @@ class SessionInfo:
 
     @classmethod
     def from_dict(cls, data: dict) -> SessionInfo:
-        """Create SessionInfo from a dictionary produced by ``to_dict()``.
-
-        Persisted ``session.json`` payloads are snapshots; load those with
-        ``load_session_snapshot()`` and ``session_info_from_snapshot()``.
-        """
+        """Create SessionInfo from a ``to_dict()`` payload or current session snapshot."""
+        if "schema_version" in data:
+            return session_info_from_snapshot(load_session_snapshot(data))
         return cls(
             name=data["name"],
             created_at=datetime.fromisoformat(data["created_at"]),

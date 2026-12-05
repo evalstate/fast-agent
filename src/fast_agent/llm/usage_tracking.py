@@ -122,6 +122,14 @@ class TurnUsage(BaseModel):
     None falls back to ``total``; zero suppresses that fallback when a compaction-only
     response provides no observation of the resumed context."""
 
+    @field_validator("provider", mode="before")
+    @classmethod
+    def normalize_retired_provider(cls, value: object) -> object:
+        # Preserve readability of persisted usage records from retired providers.
+        if value == "googleoai":
+            return Provider.GOOGLE
+        return value
+
     @field_validator("raw_usage", mode="before")
     @classmethod
     def snapshot_raw_usage(cls, value: object | None) -> JsonValue:
