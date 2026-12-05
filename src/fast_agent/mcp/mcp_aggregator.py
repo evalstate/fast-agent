@@ -2519,6 +2519,13 @@ class MCPAggregator(ContextDependent):
                 result = recovery.result
                 success_flag = recovery.success
             except Exception as exc:
+                if (
+                    isinstance(exc, MCPError)
+                    and label == "call_tool"
+                    and exc.code == STALE_DEFINITIONS_ERROR_CODE
+                ):
+                    success_flag = False
+                    raise
                 if interactive and self._should_retry_with_oauth(server_name, exc):
                     recovery = await self._handle_auth_challenge(server_name, call, error_factory)
                     result = recovery.result

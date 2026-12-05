@@ -584,6 +584,7 @@ class RichProgressDisplay:
             transient=False,
         )
         self._paused = False
+        self._modal_pause_depth = 0
         self._stopped = False
         self._deferred_resume_at: float | None = None
         self._unsubscribe_turn_input: Callable[[], None] | None = None
@@ -630,9 +631,9 @@ class RichProgressDisplay:
 
     @property
     def is_modal_paused(self) -> bool:
-        """True while the display is fully paused without a live dock (e.g., modal dialog active)."""
+        """True while inside a non-dock ``paused()`` scope (e.g., a modal dialog owns the terminal)."""
         with self._lock:
-            return self._paused and not self._progress.dock_active
+            return self._modal_pause_depth > 0
 
     def print_transcript(self, output: Console, renderable: RenderableType) -> None:
         """Print above live progress without racing its cursor reset and redraw."""
@@ -896,10 +897,16 @@ class RichProgressDisplay:
             was_paused = self._paused
             was_dock_active = self._progress.dock_active
             had_pending_resume = self._deferred_resume_at is not None
+        if not keep_dock:
+            with self._lock:
+                self._modal_pause_depth += 1
         self.pause(keep_dock=keep_dock)
         try:
             yield
         finally:
+            if not keep_dock:
+                with self._lock:
+                    self._modal_pause_depth = max(0, self._modal_pause_depth - 1)
             if not was_paused or had_pending_resume:
                 self.resume()
             elif was_dock_active and not keep_dock:
