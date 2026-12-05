@@ -1082,6 +1082,11 @@ class RichProgressDisplay:
                 formatted_tokens = f"▎[dim]◀[/dim] {escape_markup(tokens.strip())}".ljust(17 + 11)
                 return f"[{action_style}]{formatted_tokens}"
 
+        if event.action == ProgressAction.TOOL_PROGRESS and event.tool_event == "mcp_task":
+            tick = f" {int(event.progress)}" if event.progress is not None else ""
+            formatted_text = f"▎[reverse] MCP TASK [/reverse]{tick}".ljust(17 + 19)
+            return f"[{action_style}]{formatted_text}"
+
         icon = _ACTION_DESCRIPTION_ICONS.get(event.action, "•")
         label = (
             self._tool_progress_label(event)

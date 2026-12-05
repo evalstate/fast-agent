@@ -1275,17 +1275,19 @@ class McpTaskManager(WakeSource):
         deadline = time.monotonic() + max(0.0, budget)
         progress_cb = _mcp_task_progress_callback.get()
         last_reported: str | None = None
+        update_count = 0
 
         async def emit_progress() -> None:
-            nonlocal last_reported
+            nonlocal last_reported, update_count
             if progress_cb is None:
                 return
             msg = _format_task_progress_message(entry)
             if msg == last_reported:
                 return
             last_reported = msg
+            update_count += 1
             with suppress(Exception):
-                await progress_cb(0.0, None, msg)
+                await progress_cb(float(update_count), None, msg)
 
         def interrupted() -> bool:
             return interrupt is not None and interrupt.is_set() and entry.status == "working"

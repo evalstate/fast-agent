@@ -1480,7 +1480,7 @@
         <div class="prompt-row">
           <div>
             <p class="prompt-title">5. Full SEP-2663 E2E test plan (or run <code>/prompt tasks_test_plan</code>)</p>
-            <textarea class="prompt-input" spellcheck="false" id="prompt-5" rows="3" aria-label="Full E2E test plan prompt">Walk me step-by-step through the full MCP Tasks test plan: (1) fast inline run_job (steps=2, step_ms=200), (2) slow detached run_job (steps=12, step_ms=1500) + /tasks + idle wake, (3) deploy_release with form and url approvals, (4) open_manual_task + dashboard progress/cancel + /tasks wake off, and (5) --resume latest after restart. Start with step 1.</textarea>
+            <textarea class="prompt-input" spellcheck="false" id="prompt-5" rows="3" aria-label="Full E2E test plan prompt">Walk me step-by-step through the full MCP Tasks test plan: (1) fast inline run_job (steps=2, step_ms=200), (2) slow run_job (steps=12, step_ms=1500) — auto-detaches on native tool calls or runs inline with live MCP TASK progress in PTC (Ctrl-C to detach) + /tasks + idle wake, (3) deploy_release with form and url approvals, (4) open_manual_task + dashboard progress/cancel + /tasks wake off, and (5) --resume latest after restart. Start with step 1.</textarea>
             <p class="prompt-step" id="hint-plan">Also available inside fast-agent via <code>/prompt tasks_test_plan</code> and <code>/prompt input_required_walkthrough</code>.</p>
           </div>
           <div class="prompt-actions">

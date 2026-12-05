@@ -721,6 +721,8 @@ class MCPAggregator(ContextDependent):
         tool_call_id: str,
         tool_use_id: str | None = None,
         request_tool_handler: ToolExecutionHandler | None = None,
+        *,
+        tool_event: str | None = None,
     ) -> "ProgressFnT":
         """Create a progress callback function for tool execution."""
         handler_for_request = request_tool_handler or self._tool_handler
@@ -748,6 +750,7 @@ class MCPAggregator(ContextDependent):
                     agent_name=self.agent_name,
                     tool_call_id=tool_call_id,
                     tool_use_id=tool_use_id,
+                    tool_event=tool_event,
                     progress=progress,
                     total=total,
                     details=message or "",  # Put the message in details column
@@ -2601,11 +2604,10 @@ class MCPAggregator(ContextDependent):
                                 content=[TextContent(type="text", text=mismatch)],
                             ),
                         )
-                with use_mcp_task_progress_callback(progress_callback):
-                    result = await client.call_tool(
-                        progress_callback=progress_callback,
-                        **kwargs,
-                    )
+                result = await client.call_tool(
+                    progress_callback=progress_callback,
+                    **kwargs,
+                )
             elif method_name == "read_resource":
                 result = await client.read_resource(**kwargs)
             else:
@@ -3183,6 +3185,14 @@ class MCPAggregator(ContextDependent):
                 tool_use_id,
                 active_tool_handler,
             )
+            task_progress_callback = self._create_progress_callback(
+                display_server_name,
+                local_tool_name,
+                tool_call_id,
+                tool_use_id,
+                active_tool_handler,
+                tool_event="mcp_task",
+            )
 
             if effective_prepared_tags is not None and effective_prepared_tags.has_tags:
                 cache_state = self._server_cache_states.get(server_name)
@@ -3192,23 +3202,24 @@ class MCPAggregator(ContextDependent):
             try:
                 tag_token = _prepared_tool_tags_var.set(effective_prepared_tags)
                 try:
-                    try:
-                        result = await self._execute_on_server(
-                            server_name=server_name,
-                            operation_type="tools/call",
-                            operation_name=local_tool_name,
-                            method_name="call_tool",
-                            method_args={
-                                "name": local_tool_name,
-                                "arguments": arguments,
-                            },
-                            error_factory=lambda msg: CallToolResult(
-                                is_error=True, content=[TextContent(type="text", text=msg)]
-                            ),
-                            progress_callback=progress_callback,
-                        )
-                    finally:
-                        _prepared_tool_tags_var.reset(tag_token)
+                    with use_mcp_task_progress_callback(task_progress_callback):
+                        try:
+                            result = await self._execute_on_server(
+                                server_name=server_name,
+                                operation_type="tools/call",
+                                operation_name=local_tool_name,
+                                method_name="call_tool",
+                                method_args={
+                                    "name": local_tool_name,
+                                    "arguments": arguments,
+                                },
+                                error_factory=lambda msg: CallToolResult(
+                                    is_error=True, content=[TextContent(type="text", text=msg)]
+                                ),
+                                progress_callback=progress_callback,
+                            )
+                        finally:
+                            _prepared_tool_tags_var.reset(tag_token)
                 except MCPError as exc:
                     if exc.code != STALE_DEFINITIONS_ERROR_CODE:
                         raise

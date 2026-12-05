@@ -2151,11 +2151,11 @@ async def test_drive_foreground_emits_deduplicated_redacted_progress() -> None:
         ]
     )
     manager = McpTaskManager(req, jitter=lambda: 0.0)
-    reported: list[str | None] = []
+    reported: list[tuple[float, str | None]] = []
 
     async def on_progress(progress: float, total: float | None, message: str | None) -> None:
-        assert progress == 0.0 and total is None
-        reported.append(message)
+        assert total is None
+        reported.append((progress, message))
 
     try:
         entry = manager.register_created(
@@ -2165,10 +2165,10 @@ async def test_drive_foreground_emits_deduplicated_redacted_progress() -> None:
             finished = await manager._drive_foreground(entry, budget=5.0)
         assert finished is True
         assert reported == [
-            f"{entry.handle} · working: Building...",
-            f"{entry.handle} · working: Step 1/2 for {entry.handle}",
-            f"{entry.handle} · completed: Done",
+            (1.0, f"{entry.handle} · working: Building..."),
+            (2.0, f"{entry.handle} · working: Step 1/2 for {entry.handle}"),
+            (3.0, f"{entry.handle} · completed: Done"),
         ]
-        assert all(remote_id not in (msg or "") for msg in reported)
+        assert all(remote_id not in (msg or "") for _, msg in reported)
     finally:
         await manager.aclose()
