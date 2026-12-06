@@ -99,3 +99,21 @@ def test_qwen4_reasoning_efforts_map_to_chat_template_kwargs(
             "reasoning_effort": expected_effort,
         }
     }
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_effort"),
+    (
+        ("", "high"),
+        ("?reasoning=off", "none"),
+        ("?reasoning=low", "low"),
+        ("?reasoning=high", "high"),
+        ("?reasoning=xhigh", "xhigh"),
+    ),
+)
+def test_qwen4_hf_router_uses_top_level_reasoning_effort(query: str, expected_effort: str) -> None:
+    llm = _llm(f"hf.Qwen/Qwen4-35B-A3B:primeintellect{query}")
+    request = _request(llm)
+    assert request["model"] == "Qwen/Qwen4-35B-A3B:primeintellect"
+    assert request["reasoning_effort"] == expected_effort
+    assert "extra_body" not in request

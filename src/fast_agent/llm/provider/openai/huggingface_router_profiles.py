@@ -358,10 +358,16 @@ _QWEN_38_REASONING = TopLevelReasoningEffort(
     toggle_disable=False,
     chat_template_toggle_field="enable_thinking",
 )
-_QWEN_4_REASONING = ChatTemplateReasoningEffort(
+_QWEN_4_CUSTOM_REASONING = ChatTemplateReasoningEffort(
     default_effort="high",
     allowed_efforts=frozenset({"low", "high", "xhigh"}),
     chat_template_kwargs={"preserve_thinking": True},
+)
+_QWEN_4_ROUTED_REASONING = TopLevelReasoningEffort(
+    default_effort="high",
+    allowed_efforts=frozenset({"low", "high", "xhigh"}),
+    toggle_disable=True,
+    cleanup_extra_body=_ROUTED_CLEANUP,
 )
 _HY4_REASONING = TopLevelReasoningEffort(
     default_effort="high",
@@ -598,8 +604,20 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
         *(
             RouterProfileRule(
                 model=model,
+                backends=frozenset({HUGGINGFACE_CUSTOM_ENDPOINT_BACKEND}),
                 profile=HuggingFaceRouteProfile(
-                    reasoning=_QWEN_4_REASONING,
+                    reasoning=_QWEN_4_CUSTOM_REASONING,
+                    preserve_raw_reasoning=True,
+                    omit_default_max_tokens=True,
+                ),
+            )
+            for model in (_QWEN_4_35B, _QWEN_4_35B_FP8)
+        ),
+        *(
+            RouterProfileRule(
+                model=model,
+                profile=HuggingFaceRouteProfile(
+                    reasoning=_QWEN_4_ROUTED_REASONING,
                     preserve_raw_reasoning=True,
                     omit_default_max_tokens=True,
                 ),
