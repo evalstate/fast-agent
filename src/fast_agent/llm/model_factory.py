@@ -190,6 +190,7 @@ _PROVIDER_CLASS_PATHS: dict[Provider, tuple[str, str]] = {
 }
 _MODEL_SPECIFIC_CLASS_PATHS: dict[str, tuple[str, str]] = {
     "playback": ("fast_agent.llm.internal.playback", "PlaybackLLM"),
+    "playback-strict": ("fast_agent.llm.internal.playback", "StrictPlaybackLLM"),
     "silent": ("fast_agent.llm.internal.silent", "SilentLLM"),
     "slow": ("fast_agent.llm.internal.slow", "SlowLLM"),
 }
@@ -1065,7 +1066,7 @@ class ModelFactory:
     MODEL_SPECIFIC_CLASSES: ClassVar[dict[str, LLMClass]] = {}
 
     # Built-in model-specific classes are imported lazily to keep CLI startup light.
-    MODEL_SPECIFIC_NAMES: ClassVar[set[str]] = {"playback", "silent", "slow"}
+    MODEL_SPECIFIC_NAMES: ClassVar[set[str]] = set(_MODEL_SPECIFIC_CLASS_PATHS)
 
     @classmethod
     def get_runtime_presets(cls) -> dict[str, str]:

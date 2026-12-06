@@ -6,7 +6,7 @@ social:
   alt: fast-agent social card — Internal Models
 ---
 
-**fast-agent** comes with two internal models to aid development and testing: `passthrough` and `playback`.
+**fast-agent** comes with internal models to aid development and testing: `passthrough`, `playback`, and `playback-strict`.
 
 ## Passthrough
 
@@ -71,3 +71,18 @@ temperature, _ = await agent.playback.structured([Prompt.user("Generate some JSO
 When the `playback` runs out of messages, it returns `MESSAGES EXHAUSTED (list size [a]) ([b] overage)`.
 
 List size is the total number of messages originally loaded, overage is the number of requests made after exhaustion.
+
+### Strict playback
+
+Use `model="playback-strict"` for regression tests where returning a recorded reply to the wrong prompt would hide a bug. Load the recording with `generate` just like `playback`.
+
+For example, with the weather recording above, `await agent.playback.send("Good evening!")` raises `ModelConfigError` without advancing the recording, so a follow-up `await agent.playback.send("Good morning!")` still returns `"Hello"`.
+
+Compared to ordinary `playback`:
+
+- The recording must be one or more alternating user/assistant pairs, with a single plain-text block per user message and no tool calls or results.
+- Each call checks only the single trailing user message sent to the model (exact match, including case and whitespace). Consecutive trailing user messages are rejected; earlier conversation history is not compared.
+- Mismatches and exhausted recordings raise `ModelConfigError` instead of returning a reply. Mismatches do not consume the turn and do not include either prompt in the error.
+- `structured` checks the input before parsing the recorded reply. Once the input matches, the turn is consumed even if output parsing fails.
+
+Stick with ordinary `playback` when only reply order matters.
