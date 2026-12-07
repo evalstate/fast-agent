@@ -396,6 +396,7 @@ _SIMPLE_DISCOVERY_COMMANDS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = 
     ("prompts", "List prompt templates", "/prompts", ("/prompts",)),
     ("status", "Show runtime status", "/status", ("/status",)),
     ("reload", "Reload agent definitions", "/reload", ("/reload",)),
+    ("rename", "Shortcut for /session title", "/rename <text>", ("/rename Sprint Notes",)),
     ("resume", "Shortcut for /session resume", "/resume [session-id|number]", ("/resume 1",)),
     ("save", "Shortcut for /history save", "/save [file]", ("/save history.json",)),
     ("usage", "Token/cost summary", "/usage", ("/usage",)),

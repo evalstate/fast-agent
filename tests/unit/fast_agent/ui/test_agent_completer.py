@@ -975,6 +975,16 @@ def test_session_completion_uses_shared_title_extraction(
     assert "not displayable" not in completion.display_meta_text
 
 
+def test_rename_alias_is_completed() -> None:
+    completer = AgentCompleter(agents=["agent1"])
+
+    completions = _complete("/ren", completer)
+
+    assert [(item.text, item.display_meta_text) for item in completions] == [
+        ("rename", "Set the current session title")
+    ]
+
+
 def test_session_resume_completion_excludes_current_session(
     tmp_path: Path, settings_override: Any
 ) -> None:

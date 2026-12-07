@@ -458,3 +458,37 @@ async def test_handle_session_export_rejects_stale_manager_current_session(
     )
 
     assert "No active session to export." in output
+
+
+@pytest.mark.asyncio
+async def test_acp_rename_alias_sets_session_title_and_emits_update(tmp_path: Path) -> None:
+    from fast_agent.session import SessionManager
+
+    manager = SessionManager(home_override=tmp_path / ".fast-agent", respect_env_override=False)
+    try:
+        session = manager.create_session_with_id("acp-session-1")
+        updates: list[str] = []
+        agent = _Agent(session_manager=manager)
+        handler = make_slash_handler(_App(), agent, session_id="acp-session-1")
+
+        async def fake_send_session_info_update() -> None:
+            updates.append(handler.session_id)
+
+        handler._send_session_info_update = fake_send_session_info_update  # type: ignore[method-assign]
+
+        available = {command.name: command for command in handler.get_available_commands()}
+        assert "rename" in available
+        assert available["rename"].input is not None
+        assert available["rename"].input.root.hint == "<text>"
+
+        output = await handler.execute_command("rename", "Sprint Notes")
+
+        assert "Session title set: Sprint Notes" in output
+        assert session.info.metadata["title"] == "Sprint Notes"
+        assert updates == ["acp-session-1"]
+
+        empty_output = await handler.execute_command("rename", "")
+        assert "Usage: /session title <text>" in empty_output
+        assert updates == ["acp-session-1"]
+    finally:
+        manager.close()

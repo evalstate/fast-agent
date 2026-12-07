@@ -386,6 +386,12 @@ class SlashCommandHandler:
                 "[list|new|resume|title|fork|delete|pin|unpin|export] [args]",
             ),
             _BuiltinSlashCommandSpec(
+                "rename",
+                "Set the current session title",
+                run(session_slash_handlers, "handle_session_title"),
+                "<text>",
+            ),
+            _BuiltinSlashCommandSpec(
                 "card",
                 "Load or show an AgentCard",
                 run(cards_slash_handlers, "handle_card"),
