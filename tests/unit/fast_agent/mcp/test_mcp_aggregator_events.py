@@ -942,6 +942,30 @@ async def test_open_event_stream_does_not_replay_on_connection_error() -> None:
 
 
 @pytest.mark.asyncio
+async def test_wake_budget_follows_the_client_setting() -> None:
+    from fast_agent.config import MCPClientSettings, MCPSettings, Settings
+
+    settings = Settings(mcp=MCPSettings(client=MCPClientSettings(max_consecutive_wakes=3)))
+    aggregator = _BaseAggregator(
+        server_names=["demo"], connection_persistence=False, context=Context(config=settings)
+    )
+    for _ in range(2):
+        aggregator.background_wake.record_wake_turn()
+    assert aggregator.background_wake.wake_paused is False
+    aggregator.background_wake.record_wake_turn()
+    assert aggregator.background_wake.wake_paused is True
+
+
+def test_wake_budget_setting_rejects_zero() -> None:
+    from pydantic import ValidationError
+
+    from fast_agent.config import MCPClientSettings
+
+    with pytest.raises(ValidationError):
+        MCPClientSettings(max_consecutive_wakes=0)
+
+
+@pytest.mark.asyncio
 async def test_events_tool_status_reflects_background_wake_budget() -> None:
     import json
 

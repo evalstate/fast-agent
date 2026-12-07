@@ -14,7 +14,12 @@
 mcp:
   client:
     task_foreground_timeout_seconds: 30.0
+    max_consecutive_wakes: 20
 ```
+
+`max_consecutive_wakes` is the number of wake-up turns in a row, from tasks and
+MCP Events together, after which the agent is no longer woken until you type a
+turn.
 
 ## Model tool (`tasks`)
 

@@ -630,6 +630,7 @@ mcp:
     include_instructions: true
   client:
     auto_sampling: true
+    max_consecutive_wakes: 20
   diagnostics:
     enabled: true
     timeline:
@@ -674,8 +675,11 @@ like `headers` and `auth` instead.
 
 `mcp.defaults` applies `protocol_mode`, `reconnect_on_disconnect`, and
 `include_instructions` only when omitted from a server. `mcp.client` contains
-client behavior such as `auto_sampling`. `mcp.diagnostics` controls diagnostics
-collection and timeline display.
+client behavior such as `auto_sampling`. `max_consecutive_wakes` is the number
+of wake-up turns in a row, from [MCP Events](../mcp/events.md) and
+[MCP Tasks](../mcp/tasks.md), after which an idle agent is no longer woken until
+you type a turn. `mcp.diagnostics` controls diagnostics collection and timeline
+display.
 
 See [Migrate MCP configuration](../mcp/migration.md) for the legacy path
 migration command.

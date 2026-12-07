@@ -59,6 +59,7 @@ from fast_agent.mcp.app_integrations import (
 )
 from fast_agent.mcp.auth.context import request_bearer_token
 from fast_agent.mcp.background_wake import (
+    DEFAULT_MAX_CONSECUTIVE_WAKES,
     BackgroundWaitItem,
     BackgroundWake,
     clear_mcp_event_counts,
@@ -228,6 +229,12 @@ class _EventsWakeSource:
 
     async def start_configured(self) -> None:
         await self._aggregator.start_configured_events()
+
+
+def _resolve_max_consecutive_wakes(context: "Context | None") -> int:
+    if context is not None and context.config is not None and context.config.mcp is not None:
+        return context.config.mcp.client.max_consecutive_wakes
+    return DEFAULT_MAX_CONSECUTIVE_WAKES
 
 
 def _display_tool_id(tool_id: str | None) -> str:
@@ -658,7 +665,9 @@ class MCPAggregator(ContextDependent):
         self._tasks: McpTaskManager | None = None
         self._configured_events_started = False
         self._configured_events_lock = Lock()
-        self._background_wake = BackgroundWake()
+        self._background_wake = BackgroundWake(
+            max_consecutive_wakes=_resolve_max_consecutive_wakes(context)
+        )
         self._background_wake.register_source(_EventsWakeSource(self))
 
         # Cache for capabilities discovered by on-demand clients.

@@ -113,6 +113,17 @@ them. Subscribing again with the same arguments updates the flag.
 The agent's instruction should say what to do when events arrive, since the
 wake-up turn carries no other request.
 
+After 20 wake-up turns in a row the agent is no longer woken, and events are
+held until you type a turn. MCP Tasks updates count towards the same limit.
+Raise it with `mcp.client.max_consecutive_wakes` for a server that is expected
+to send a long run of events:
+
+```yaml
+mcp:
+  client:
+    max_consecutive_wakes: 200
+```
+
 ## Declaring subscriptions
 
 Subscriptions can be declared on a server entry so they start for each agent
