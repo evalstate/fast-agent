@@ -147,7 +147,7 @@ class MCPClientSettings(BaseModel):
 
     auto_sampling: bool = True
     task_foreground_timeout_seconds: float = Field(default=30.0, gt=0.0)
-    max_consecutive_wakes: int = Field(default=20, ge=1)
+    max_consecutive_wakes: int = Field(default=20, ge=0)
 
     model_config = ConfigDict(extra="forbid")
 

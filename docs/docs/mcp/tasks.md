@@ -19,7 +19,7 @@ mcp:
 
 `max_consecutive_wakes` is the number of wake-up turns in a row, from tasks and
 MCP Events together, after which the agent is no longer woken until you type a
-turn.
+turn. `0` means no limit.
 
 ## Model tool (`tasks`)
 

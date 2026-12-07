@@ -116,7 +116,7 @@ wake-up turn carries no other request.
 After 20 wake-up turns in a row the agent is no longer woken, and events are
 held until you type a turn. MCP Tasks updates count towards the same limit.
 Raise it with `mcp.client.max_consecutive_wakes` for a server that is expected
-to send a long run of events:
+to send a long run of events, or set it to `0` for no limit:
 
 ```yaml
 mcp:
