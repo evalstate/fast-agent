@@ -247,7 +247,16 @@ def _curated_runs(
             "published": round(published, 2) if published is not None else None,
             "coverage": raw["cost"]["trials_with_cost"],
         }
-        if raw["cost"].get("computed"):
+        if (
+            raw["cost"]["trials_with_cost"] == 0
+            and not raw["cost"].get("computed")
+            and published is None
+        ):
+            # Dedicated/self-hosted or unpriced run: no per-token cost recorded.
+            cost["recorded"] = None
+            cost["total"] = None
+            cost["basis"] = "no cost recorded"
+        elif raw["cost"].get("computed"):
             # No cost recorded at run time: computed from tokens at stated rates.
             pricing_doc = raw["cost"]["pricing"]
             cost["total"] = round(recorded, 2)
