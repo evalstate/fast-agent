@@ -62,3 +62,14 @@ def test_help_status_topic_is_completed() -> None:
     assert [(completion.text, completion.display_meta_text) for completion in completions] == [
         ("status", "Explain the interactive status bar")
     ]
+
+
+def test_help_lists_rename_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    output_buffer = StringIO()
+    output_console = Console(file=output_buffer, color_system=None)
+    monkeypatch.setattr(special_commands, "rich_print", output_console.print)
+
+    result = handle_special_commands(parse_special_input("/help"))
+
+    assert result is True
+    assert "/rename <text> - Set the current session title" in output_buffer.getvalue()
