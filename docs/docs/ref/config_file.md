@@ -630,7 +630,7 @@ mcp:
     include_instructions: true
   client:
     auto_sampling: true
-    max_consecutive_wakes: 20  # 0 = no limit
+    max_consecutive_wakes: 100  # 0 = no limit
   diagnostics:
     enabled: true
     timeline:

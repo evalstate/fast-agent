@@ -113,10 +113,14 @@ them. Subscribing again with the same arguments updates the flag.
 The agent's instruction should say what to do when events arrive, since the
 wake-up turn carries no other request.
 
-After 20 wake-up turns in a row the agent is no longer woken, and events are
-held until you type a turn. MCP Tasks updates count towards the same limit.
-Raise it with `mcp.client.max_consecutive_wakes` for a server that is expected
-to send a long run of events, or set it to `0` for no limit:
+As a guard against unattended runaway loops, after 100 wake-up turns in a row
+the agent stops waking automatically and holds incoming events until you type a
+turn (which resets the counter). MCP Tasks updates share this same consecutive
+wake budget; `herdr-core` child wakes are separate.
+
+Adjust the limit with `mcp.client.max_consecutive_wakes` (default `100`) — raise
+it for a server expected to drive longer autonomous runs, lower it for tighter
+supervision, or set it to `0` for no limit:
 
 ```yaml
 mcp:
