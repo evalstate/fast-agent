@@ -316,7 +316,10 @@ def test_go_model_profile_validation_errors(
 ) -> None:
     result = CliRunner(env={"COLUMNS": "200"}).invoke(go_command.app, [*args, "--no-home"])
     assert result.exit_code != 0
-    normalized_output = " ".join(result.output.replace("│", " ").split())
+    import re
+
+    ansi_stripped = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    normalized_output = " ".join(ansi_stripped.replace("│", " ").split())
     assert expected_error in normalized_output
 
 
@@ -324,9 +327,10 @@ def test_program_resume_replay_args_strips_model_profile() -> None:
     assert _replay_args(
         ["go", "--model", "generic./tmp/ckpt", "--model-profile", PROFILE_ID, "--shell"]
     ) == ["go", "--shell"]
-    assert _replay_args(
-        ["--model=generic./tmp/ckpt", f"--model-profile={PROFILE_ID}", "-x"]
-    ) == ["go", "-x"]
+    assert _replay_args(["--model=generic./tmp/ckpt", f"--model-profile={PROFILE_ID}", "-x"]) == [
+        "go",
+        "-x",
+    ]
 
 
 def test_check_models_for_model_with_model_profile_json() -> None:

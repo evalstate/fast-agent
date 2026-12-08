@@ -345,8 +345,10 @@ def validate_model_profile_option(
             "Cannot be combined with multiple models.",
             param_hint="--model-profile",
         )
-    if not local and model_url is None and (
-        model is None or not model.strip().partition("?")[0].strip()
+    if (
+        not local
+        and model_url is None
+        and (model is None or not model.strip().partition("?")[0].strip())
     ):
         raise typer.BadParameter(require_target_hint, param_hint="--model-profile")
 

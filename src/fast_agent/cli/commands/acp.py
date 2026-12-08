@@ -11,12 +11,7 @@ import typer
 from fast_agent.cli.commands import serve
 from fast_agent.cli.constants import normalize_convenience_flag_args
 from fast_agent.cli.runtime.runner import run_request
-from fast_agent.cli.shared_options import (
-    CommonAgentOptions,
-    McpProtocolOption,
-    fold_model_profile_into_spec,
-    validate_model_profile_option,
-)
+from fast_agent.cli.shared_options import CommonAgentOptions, McpProtocolOption
 
 if TYPE_CHECKING:
     from fast_agent.cli.runtime.run_request import AgentRunRequest
@@ -54,7 +49,6 @@ def run_acp(
     config_path: str | None = CommonAgentOptions.config_path(),
     servers: str | None = CommonAgentOptions.servers(),
     model: str | None = CommonAgentOptions.model(),
-    model_profile: str | None = CommonAgentOptions.model_profile(),
     agent_cards: list[str] | None = CommonAgentOptions.agent_cards(),
     card_tools: list[str] | None = CommonAgentOptions.card_tools(),
     urls: list[str] | None = CommonAgentOptions.urls(),
@@ -123,16 +117,9 @@ def run_acp(
     ),
     reload: bool = CommonAgentOptions.reload(),
     watch: bool = CommonAgentOptions.watch(),
+    model_profile: str | None = CommonAgentOptions.model_profile(),
 ) -> None:
     """Run FastAgent with ACP transport defaults."""
-    model_profile = validate_model_profile_option(
-        model_profile,
-        model=model,
-        resume=resume,
-        require_target_hint="Requires --model.",
-    )
-    if model_profile is not None and model is not None:
-        model = fold_model_profile_into_spec(model, model_profile)
     request = _build_run_request(
         ctx=ctx,
         name=name,
@@ -169,6 +156,7 @@ def run_acp(
         reload=reload,
         watch=watch,
         missing_shell_cwd=missing_shell_cwd,
+        model_profile=model_profile,
     )
     run_request(request)
 
