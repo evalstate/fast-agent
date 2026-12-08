@@ -1,6 +1,9 @@
 """Shared CLI option definitions for fast-agent commands to reduce duplication."""
 
+from __future__ import annotations
+
 from enum import StrEnum
+from urllib.parse import parse_qsl, quote
 
 import typer
 
@@ -109,6 +112,18 @@ class CommonAgentOptions:
             "--model",
             "--models",
             help="Select a model for this run (e.g., haiku, sonnet, gpt-4). Omit value on 'go' to open the model picker.",
+        )
+
+    @staticmethod
+    def model_profile():
+        return typer.Option(
+            None,
+            "--model-profile",
+            metavar="<catalog-model>",
+            help=(
+                "Apply a catalog capability profile to the selected model "
+                "(sugar for ?profile=<catalog-model>)."
+            ),
         )
 
     @staticmethod
@@ -289,3 +304,86 @@ class CommonAgentOptions:
     @staticmethod
     def watch():
         return typer.Option(False, "--watch", help="Watch AgentCard paths and reload automatically")
+
+
+def validate_model_profile_option(
+    model_profile: str | None,
+    *,
+    model: str | None = None,
+    local: bool = False,
+    model_url: str | None = None,
+    force_model_picker: bool = False,
+    resume: str | None = None,
+    require_target_hint: str = "Requires --model, --model-url, or --local.",
+) -> str | None:
+    """Validate ``--model-profile`` CLI sugar before folding it into ``?profile=``."""
+    if model_profile is None:
+        return None
+
+    normalized = model_profile.strip()
+    if not normalized:
+        raise typer.BadParameter("Cannot be empty.", param_hint="--model-profile")
+    if "?" in normalized or "&" in normalized:
+        raise typer.BadParameter(
+            "Must be a catalog model ID without query parameters.",
+            param_hint="--model-profile",
+        )
+    from fast_agent.cli.constants import MODEL_PICKER_SENTINEL
+
+    if force_model_picker or model == MODEL_PICKER_SENTINEL:
+        raise typer.BadParameter(
+            "Cannot be combined with --model without a value.",
+            param_hint="--model-profile",
+        )
+    if resume is not None:
+        raise typer.BadParameter(
+            "Cannot be combined with --resume.",
+            param_hint="--model-profile",
+        )
+    if model is not None and "," in model:
+        raise typer.BadParameter(
+            "Cannot be combined with multiple models.",
+            param_hint="--model-profile",
+        )
+    if not local and model_url is None and (
+        model is None or not model.strip().partition("?")[0].strip()
+    ):
+        raise typer.BadParameter(require_target_hint, param_hint="--model-profile")
+
+    if model is not None and "?" in model:
+        if any(
+            key == "profile"
+            for key, _ in parse_qsl(model.partition("?")[2], keep_blank_values=True)
+        ):
+            raise typer.BadParameter(
+                "Cannot combine --model-profile with an inline ?profile= query parameter.",
+                param_hint="--model-profile",
+            )
+
+    from fast_agent.llm.model_overlays import resolve_profile_model_params
+    from fast_agent.llm.provider_types import Provider
+
+    if not any(resolve_profile_model_params(normalized, provider=p) is not None for p in Provider):
+        raise typer.BadParameter(
+            f"Unknown model profile {normalized!r}: not found in ModelDatabase.",
+            param_hint="--model-profile",
+        )
+
+    return normalized
+
+
+def fold_model_profile_into_spec(model: str, model_profile: str | None) -> str:
+    """Fold a validated ``--model-profile`` value into ``model`` as ``?profile=...``."""
+    if model_profile is None:
+        return model
+
+    encoded = quote(model_profile, safe="/:-._~")
+    base, sep, query = model.strip().partition("?")
+    if any(k == "profile" for k, _ in parse_qsl(query, keep_blank_values=True)):
+        raise typer.BadParameter(
+            "Cannot combine --model-profile with an inline ?profile= query parameter.",
+            param_hint="--model-profile",
+        )
+    if sep and query:
+        return f"{base}?{query}&profile={encoded}"
+    return f"{base}?profile={encoded}"

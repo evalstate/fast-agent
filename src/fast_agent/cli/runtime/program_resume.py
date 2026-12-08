@@ -124,6 +124,17 @@ def _replay_args(raw_args: Sequence[str]) -> list[str] | None:
             index += 1
             continue
 
+        # Strip --model-profile since the persisted session snapshot already
+        # records model_spec with ?profile=... and --resume rejects it.
+        if arg == "--model-profile":
+            index += 1
+            if index < total and not _is_option_token(raw_args[index]):
+                index += 1
+            continue
+        if arg.startswith("--model-profile="):
+            index += 1
+            continue
+
         if arg == "go" and not has_go_subcommand:
             has_go_subcommand = True
         cleaned.append(arg)

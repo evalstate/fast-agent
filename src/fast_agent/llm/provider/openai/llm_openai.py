@@ -654,7 +654,12 @@ class OpenAILLM(
             self._notify_stream_listeners(StreamChunk(text=normalized_text, is_reasoning=True))
             return reasoning_active
 
-        if reasoning_mode in {"stream", "reasoning_content", "gpt_oss", "openai"}:
+        if reasoning_mode in {
+            "stream",
+            "reasoning_content",
+            "gpt_oss",
+            "openai",
+        }:
             # Emit reasoning as-is
             self._notify_stream_listeners(StreamChunk(text=normalized_text, is_reasoning=True))
             return reasoning_active
@@ -937,7 +942,7 @@ class OpenAILLM(
         reasoning_active = False
         reasoning_segments = ReasoningTextAccumulator(normalizer=normalize_reasoning_delta)
         raw_reasoning_segments: list[str] = []
-        reasoning_mode = self._get_model_reasoning(model)
+        reasoning_mode = self._effective_reasoning_mode(model)
 
         # For providers/models that emit non-OpenAI deltas, fall back to manual accumulation
         stream_mode = self._get_model_stream_mode(model)
@@ -1316,7 +1321,7 @@ class OpenAILLM(
     ) -> tuple[Any, list[str]]:
         """Manual stream processing for providers like Ollama that may not work with ChatCompletionStreamState."""
         state = _ManualOpenAIStreamState()
-        reasoning_mode = self._get_model_reasoning(model)
+        reasoning_mode = self._effective_reasoning_mode(model)
 
         async for chunk in stream:
             _save_stream_chunk(capture_filename, chunk)
@@ -1985,12 +1990,25 @@ class OpenAILLM(
         separator = "" if self._preserves_raw_reasoning_history(self._model_name or "") else "\n\n"
         return separator.join(reasoning_texts)
 
+    def _default_unknown_model_reasoning_mode(self) -> str | None:
+        """Fallback reasoning replay mode when a model has no ModelDatabase/overlay entry."""
+        return None
+
+    def _effective_reasoning_mode(self, model_name: str | None) -> str | None:
+        params = self._get_model_params(model_name)
+        if params is not None:
+            return params.reasoning
+        return self._default_unknown_model_reasoning_mode()
+
     def _apply_reasoning_replay(
         self,
         openai_msgs: list[ChatCompletionMessageParam],
         msg: PromptMessageExtended,
         reasoning_mode: str | None,
     ) -> None:
+        if msg.role != "assistant":
+            return
+
         reasoning_text = self._reasoning_channel_text(msg)
         if not reasoning_text:
             return
@@ -2030,7 +2048,7 @@ class OpenAILLM(
 
         converted: list[ChatCompletionMessageParam] = []
         model = self.default_request_params.model
-        reasoning_mode = self._get_model_reasoning(model)
+        reasoning_mode = self._effective_reasoning_mode(model)
 
         for msg in messages:
             # convert_to_openai returns a list of messages

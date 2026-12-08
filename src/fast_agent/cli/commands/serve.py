@@ -12,7 +12,12 @@ import typer
 from fast_agent.cli.home_helpers import resolve_workspace_and_home_options
 from fast_agent.cli.runtime.request_builders import build_command_run_request
 from fast_agent.cli.runtime.runner import run_request
-from fast_agent.cli.shared_options import CommonAgentOptions, McpProtocolOption
+from fast_agent.cli.shared_options import (
+    CommonAgentOptions,
+    McpProtocolOption,
+    fold_model_profile_into_spec,
+    validate_model_profile_option,
+)
 from fast_agent.ui.console import SurrogateSafeConsole
 
 if TYPE_CHECKING:
@@ -228,6 +233,7 @@ def serve(
     instruction: str | None = CommonAgentOptions.instruction(),
     config_path: str | None = CommonAgentOptions.config_path(),
     model: str | None = CommonAgentOptions.model(),
+    model_profile: str | None = CommonAgentOptions.model_profile(),
     servers: str | None = CommonAgentOptions.servers(),
     agent_cards: list[str] | None = CommonAgentOptions.agent_cards(),
     card_tools: list[str] | None = CommonAgentOptions.card_tools(),
@@ -300,6 +306,13 @@ def serve(
     """Expose fast-agent to clients over MCP (http/stdio), ACP, or A2A."""
     if ctx.invoked_subcommand is not None:
         return
+    model_profile = validate_model_profile_option(
+        model_profile,
+        model=model,
+        require_target_hint="Requires --model.",
+    )
+    if model_profile is not None and model is not None:
+        model = fold_model_profile_into_spec(model, model_profile)
     request = _build_run_request(
         ctx=ctx,
         name=name,
@@ -352,6 +365,7 @@ def serve_a2a(
     instruction: str | None = CommonAgentOptions.instruction(),
     config_path: str | None = CommonAgentOptions.config_path(),
     model: str | None = CommonAgentOptions.model(),
+    model_profile: str | None = CommonAgentOptions.model_profile(),
     servers: str | None = CommonAgentOptions.servers(),
     agent_cards: list[str] | None = CommonAgentOptions.agent_cards(),
     card_tools: list[str] | None = CommonAgentOptions.card_tools(),
@@ -390,6 +404,13 @@ def serve_a2a(
     watch: bool = CommonAgentOptions.watch(),
 ) -> None:
     """Expose fast-agent over A2A HTTP transports."""
+    model_profile = validate_model_profile_option(
+        model_profile,
+        model=model,
+        require_target_hint="Requires --model.",
+    )
+    if model_profile is not None and model is not None:
+        model = fold_model_profile_into_spec(model, model_profile)
     request = _build_run_request(
         ctx=ctx,
         name=name,

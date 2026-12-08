@@ -530,11 +530,15 @@ def match_llamacpp_model_database_entry(
     # Exact key match first (e.g. "thinkingmachines/inkling-2-mini").
     for candidate in normalized_candidates:
         if candidate in models_map:
-            return candidate, models_map[candidate]
+            params = models_map[candidate]
+            if params.default_provider != Provider.FAST_AGENT:
+                return candidate, params
 
     # Suffix / leaf match against org/model entries in ModelDatabase.MODELS.
     leaf_index: dict[str, str] = {}
-    for db_key in models_map:
+    for db_key, params in models_map.items():
+        if params.default_provider == Provider.FAST_AGENT:
+            continue
         leaf = db_key.rsplit("/", 1)[-1]
         leaf_index.setdefault(leaf, db_key)
 

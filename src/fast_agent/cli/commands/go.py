@@ -34,7 +34,12 @@ from fast_agent.cli.runtime.request_builders import (
     resolve_instruction_option as _resolve_instruction_option,
 )
 from fast_agent.cli.runtime.runner import run_request
-from fast_agent.cli.shared_options import CommonAgentOptions, McpProtocolOption
+from fast_agent.cli.shared_options import (
+    CommonAgentOptions,
+    McpProtocolOption,
+    fold_model_profile_into_spec,
+    validate_model_profile_option,
+)
 from fast_agent.constants import FAST_AGENT_SHELL_CHILD_ENV
 from fast_agent.core.agent_card_paths import AGENT_CARD_EXTENSIONS as _CARD_EXTENSIONS
 from fast_agent.core.exceptions import AgentConfigError, EnvironmentStartupError
@@ -338,11 +343,25 @@ def _select_local_llamacpp_listing(
     return models[0]
 
 
+def _extract_inline_profile(query_suffix: str) -> str | None:
+    if not query_suffix:
+        return None
+    from urllib.parse import parse_qsl
+
+    for key, value in parse_qsl(query_suffix, keep_blank_values=True):
+        if key == "profile":
+            cleaned = value.strip()
+            if cleaned:
+                return cleaned
+    return None
+
+
 def _resolve_local_llamacpp_model(
     *,
     base_url: str | None,
     requested_model: str | None,
     quiet: bool,
+    explicit_profile: str | None = None,
 ) -> str:
     import asyncio
     import sys
@@ -355,11 +374,18 @@ def _resolve_local_llamacpp_model(
     )
     from fast_agent.llm.model_overlays import register_ephemeral_model_overlay
 
+    selector: str | None = None
+    query_suffix = ""
+    if requested_model is not None:
+        raw_selector, sep, raw_query = requested_model.partition("?")
+        selector = raw_selector.strip() or None
+        query_suffix = raw_query.strip() if sep else ""
+
     async def _discover_and_interrogate():
         catalog = await discover_local_llamacpp_catalog(url=base_url)
         selected = None
         if (
-            requested_model is None
+            selector is None
             and len(catalog.models) > 1
             and sum(1 for item in catalog.models if item.status == "loaded") != 1
             and sys.stdin.isatty()
@@ -395,7 +421,7 @@ def _resolve_local_llamacpp_model(
         if selected is None:
             selected = _select_local_llamacpp_listing(
                 catalog,
-                requested_model=requested_model,
+                requested_model=selector,
             )
 
         discovered = await interrogate_llamacpp_model(
@@ -429,8 +455,13 @@ def _resolve_local_llamacpp_model(
             modalities.append("video")
         if modalities:
             details.append("+".join(modalities))
-        if discovered.matched_database_model:
-            details.append(f"profile: {discovered.matched_database_model}")
+        effective_profile = (
+            explicit_profile
+            or _extract_inline_profile(query_suffix)
+            or discovered.matched_database_model
+        )
+        if effective_profile:
+            details.append(f"profile: {effective_profile}")
         detail_suffix = f" ({' | '.join(details)})" if details else ""
         typer.echo(
             f"Local llama.cpp: {discovered.listing.model_id} @ "
@@ -438,6 +469,8 @@ def _resolve_local_llamacpp_model(
             err=True,
         )
 
+    if query_suffix:
+        return f"{overlay.name}?{query_suffix}"
     return overlay.name
 
 
@@ -583,6 +616,7 @@ def _resolve_model_url_model(
     requested_model: str | None,
     config_path: str | None,
     quiet: bool,
+    explicit_profile: str | None = None,
 ) -> str:
     import asyncio
 
@@ -662,8 +696,13 @@ def _resolve_model_url_model(
             modalities.append("video")
         if modalities:
             details.append("+".join(modalities))
-        if discovered.matched_database_model:
-            details.append(f"profile: {discovered.matched_database_model}")
+        effective_profile = (
+            explicit_profile
+            or _extract_inline_profile(query_suffix)
+            or discovered.matched_database_model
+        )
+        if effective_profile:
+            details.append(f"profile: {effective_profile}")
         detail_suffix = f" ({' | '.join(details)})" if details else ""
         backend_label = (
             f"{catalog.server_kind} {catalog.server_version}"
@@ -712,6 +751,7 @@ def go(
     client_metadata_url: str | None = CommonAgentOptions.client_metadata_url(),
     mcp_protocol: McpProtocolOption | None = CommonAgentOptions.mcp_protocol(),
     model: str | None = CommonAgentOptions.model(),
+    model_profile: str | None = CommonAgentOptions.model_profile(),
     local: bool = typer.Option(
         False,
         "--local",
@@ -901,6 +941,14 @@ def go(
         force_model_picker=force_model_picker,
         resume=resume,
     )
+    model_profile = validate_model_profile_option(
+        model_profile,
+        model=model,
+        local=local,
+        model_url=model_url,
+        force_model_picker=force_model_picker,
+        resume=resume,
+    )
 
     resolved_workspace, resolved_home = resolve_workspace_and_home_options(
         ctx,
@@ -988,6 +1036,7 @@ def go(
             base_url=base_url,
             requested_model=model,
             quiet=quiet,
+            explicit_profile=model_profile,
         )
         base_url = None
     elif model_url is not None:
@@ -998,7 +1047,11 @@ def go(
             requested_model=model,
             config_path=config_path,
             quiet=quiet,
+            explicit_profile=model_profile,
         )
+
+    if model_profile is not None and model is not None:
+        model = fold_model_profile_into_spec(model, model_profile)
 
     request = build_command_run_request(
         name=name,

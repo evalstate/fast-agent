@@ -161,7 +161,21 @@ metadata:
   context_window: 65536
 ```
 
-Unknown `profile` values fail manifest validation. For one-off runs against vLLM, llama.cpp, or generic OpenAI-compatible endpoints without writing an overlay file, you can also use `fast-agent --model-url "<url>"` (with optional `--model-api-key-env` — preferred to avoid argv visibility — or `--model-auth`).
+Unknown `profile` values fail manifest validation.
+
+For one-off CLI runs or automated harnesses without writing an overlay file, pass
+`?profile=<model_id>` directly on any model string:
+
+```bash
+fast-agent --model "generic.acme/inkling-2-mini-fp8?profile=thinkingmachines/inkling-2-mini"
+```
+
+If an overlay already sets `profile:` and you also pass
+`<overlay-name>?profile=<other_id>`, the explicit `?profile=` query parameter
+overrides `manifest.profile` while retaining any explicit `metadata` overrides
+from the overlay.
+
+For one-off runs against vLLM, llama.cpp, or generic OpenAI-compatible endpoints without writing an overlay file, you can also use `fast-agent --model-url "<url>"` (with optional `--model-api-key-env` — preferred to avoid argv visibility — or `--model-auth`).
 
 ### Connection settings
 

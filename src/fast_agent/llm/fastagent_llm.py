@@ -321,9 +321,8 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 self._resolved_model_spec = replace(
                     spec,
                     wire_model_name=self._model_name,
-                    model_params=resolve_base_model_params(
-                        provider=provider, model_name=self._model_name
-                    ),
+                    model_params=spec.model_params
+                    or resolve_base_model_params(provider=provider, model_name=self._model_name),
                 )
             return
 
@@ -359,8 +358,19 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         if not model_name:
             return False
 
-        resolved_key = ModelDatabase.normalize_model_name(self._resolved_model_spec.wire_model_name)
-        model_key = ModelDatabase.normalize_model_name(model_name)
+        resolved_wire = self._resolved_model_spec.wire_model_name
+        candidate_model = model_name
+        overlay = self._resolved_model_spec.overlay
+        if self.provider == Provider.HUGGINGFACE and not (
+            overlay is not None and overlay.preserve_wire_model_name
+        ):
+            if ":" in resolved_wire:
+                resolved_wire = resolved_wire.rsplit(":", 1)[0]
+            if ":" in candidate_model:
+                candidate_model = candidate_model.rsplit(":", 1)[0]
+
+        resolved_key = ModelDatabase.normalize_model_name(resolved_wire)
+        model_key = ModelDatabase.normalize_model_name(candidate_model)
         return bool(resolved_key and model_key and resolved_key == model_key)
 
     def _get_model_params(self, model_name: str | None) -> ModelParameters | None:

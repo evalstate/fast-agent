@@ -66,11 +66,13 @@ def _prefixed_model_spec(provider: Provider, model_name: str) -> str:
 
 
 def _existing_model_params(provider: Provider, model_name: str) -> ModelParameters | None:
-    return ModelDatabase.get_model_params(model_name, provider=provider)
+    from fast_agent.llm.resolved_model import resolve_base_model_params
+
+    return resolve_base_model_params(provider=provider, model_name=model_name)
 
 
-def _profile_model_params(profile: str, *, provider: Provider) -> ModelParameters | None:
-    """Resolve an overlay `profile:` directly from static ModelDatabase entries.
+def resolve_profile_model_params(profile: str, *, provider: Provider) -> ModelParameters | None:
+    """Resolve a model `profile` directly from static ModelDatabase entries.
 
     Never delegates to ModelFactory or overlay registry loading, preventing recursion
     while validating on-disk overlay manifests.
@@ -118,6 +120,9 @@ def _profile_model_params(profile: str, *, provider: Provider) -> ModelParameter
         if params is not None:
             return params
     return None
+
+
+_profile_model_params = resolve_profile_model_params
 
 
 class ModelOverlayConnection(BaseModel):
@@ -490,13 +495,18 @@ class LoadedModelOverlay:
             kwargs["reasoning_field"] = self.manifest.connection.reasoning_field
         return kwargs
 
-    def build_model_parameters(self) -> ModelParameters | None:
-        if self.override_model_parameters is not None:
+    def build_model_parameters(
+        self,
+        *,
+        profile_override: str | None = None,
+    ) -> ModelParameters | None:
+        if self.override_model_parameters is not None and profile_override is None:
             return self.override_model_parameters
 
+        effective_profile = profile_override or self.manifest.profile
         existing = (
-            _profile_model_params(self.manifest.profile, provider=self.provider)
-            if self.manifest.profile is not None
+            resolve_profile_model_params(effective_profile, provider=self.provider)
+            if effective_profile is not None
             else None
         )
         if existing is None:
@@ -528,6 +538,7 @@ class LoadedModelOverlay:
             max_output_tokens=max_output_tokens,
             tokenizes=self.manifest.metadata.tokenizes or list(ModelDatabase.TEXT_ONLY),
             json_mode=self._new_model_json_mode(),
+            reasoning="reasoning_content" if self.provider == Provider.GENERIC else None,
             structured_tool_policy=self.manifest.metadata.structured_tool_policy,
             managed_process_poll_folding=(self.manifest.metadata.managed_process_poll_folding),
             process_poll_default_wait_seconds=(

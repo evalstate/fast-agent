@@ -1024,6 +1024,10 @@ class SessionHydrator:
 
         for overlay in registry.overlays:
             if overlay.manifest_path.expanduser().resolve() == overlay_path:
+                if agent_snapshot.model_spec:
+                    _, sep, query = agent_snapshot.model_spec.strip().partition("?")
+                    if sep and query:
+                        return f"{overlay.name}?{query}"
                 return overlay.name
 
         warnings.append(

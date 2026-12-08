@@ -262,10 +262,10 @@ provider.model_name[?reasoning=value][&query=value...]
 - **provider**: the LLM provider, for example `responses`, `anthropic`, `google`, `deepseek`, `xai`,
   `hf`, `azure`, `openrouter`, `generic`, or `tensorzero`
 - **model_name**: the model or deployment name
-- **query parameters**: provider/model-specific overrides such as `reasoning`, `structured`,
-  `context`, `transport`, `service_tier`, `temperature` (`temp` alias), `web_search`,
-  `web_fetch`, `x_search`, `task_budget`, `max_tokens`, `streaming_timeout`, `lite`,
-  `compaction`, `compact_at`, `ptc`, and `poll_period`
+- **query parameters**: provider/model-specific overrides such as `profile`, `reasoning`,
+  `structured`, `context`, `transport`, `service_tier`, `temperature` (`temp` alias),
+  `web_search`, `web_fetch`, `x_search`, `task_budget`, `max_tokens`, `streaming_timeout`,
+  `lite`, `compaction`, `compact_at`, `ptc`, and `poll_period`
 
 `ptc=on|true|off|false` (any provider) enables or disables
 [programmatic tool calling](../ref/config_file.md#programmatic-tool-calling-ptc).
@@ -339,12 +339,115 @@ Settings live in three tiers:
 
 1. **Catalog capabilities** (`ModelParameters`): context window, tokenizer/MIME
    support, reasoning spec, edit-tool contract, `model_specific` prompt text.
-   These describe the model and are shared across provider routes.
+   These describe the model and are shared across provider routes. By default
+   they are matched from the wire model name, or selected explicitly with
+   `?profile=<model_id>` (or an overlay's `profile:`) independently of the wire
+   model name.
 2. **Per-selection defaults** (`ModelConfig`): values parsed from the model
    string query or an overlay's `defaults` (`reasoning`, `transport`,
    `temperature`, ...).
 3. **Per-call `RequestParams`**: what an agent sends on a given turn, layered
    on top of the defaults.
+
+### Model profiles (`--model-profile` / `?profile=`)
+
+Use `--model-profile <catalog-model>` or inline `?profile=<model_id>` on any
+model string to decouple the **wire model name** sent to the endpoint from the
+**`ModelDatabase` catalog profile** used by fast-agent:
+
+```bash
+# CLI sugar (no shell quoting needed for ? / &)
+fast-agent go --model generic./tmp/Qwen4-35B-A3B --model-profile qwen/qwen4-35b-a3b
+fast-agent go --model-url http://localhost:8000/v1 --model-profile qwen/qwen4-35b-a3b
+fast-agent local --model-profile qwen/qwen4-35b-a3b
+
+# Inline ?profile= query parameter
+fast-agent --model "generic./tmp/Qwen4-35B-A3B?profile=qwen/qwen4-35b-a3b&ptc=on&reasoning=high"
+fast-agent --model "generic.my-lora-ckpt-100?profile=qwen/qwen4-35b-a3b&streaming_timeout=900"
+fast-agent --model "hf./tmp/Qwen4-35B-A3B?profile=qwen/qwen4-35b-a3b&reasoning=high" --base-url https://vllm.example/v1
+```
+
+`--model-profile` is pure CLI sugar for `?profile=<catalog-model>`: it works for
+single-model runs (including auto-discovered `--model-url` and `local` endpoints
+when `--model` is omitted), folds into the resolved model string, and is
+persisted in the session's `model_spec` on save/resume.
+
+#### When to use a profile
+
+Use a profile whenever the endpoint's served model name does not match a known
+catalog ID — for example:
+
+- local directories served by vLLM or SGLang (`/tmp/Qwen4-35B-A3B`)
+- custom `--served-model-name` aliases
+- quantized or `.gguf` builds
+- fine-tuned or LoRA checkpoints (`my-lora-ckpt-100`)
+
+When `generic.` is given a local filesystem path or `.gguf` filename (such as
+`generic./tmp/Qwen4-35B-A3B` or `generic../models/Qwen4-35B-A3B-Q4_K_M.gguf`)
+without `?profile=`, fast-agent attempts a basename match against
+`ModelDatabase` while keeping the wire model name unchanged. Explicit
+`?profile=` is still recommended for renamed checkpoints (`my-lora-ckpt-100`) or
+whenever you want fail-fast verification that the expected profile matched.
+
+#### What a profile controls
+
+Catalog profiles (`ModelParameters`) vary significantly across model families
+and control:
+
+- **Context window and output token limits** (`32k` up to `1M+`)
+- **Input modalities** (`attach_media` vision, video, and PDF support vs text-only)
+- **Multi-turn reasoning format** (`reasoning_content`, `gpt_oss`, `tags`, or
+  none) and allowed `reasoning` effort levels, toggles, or token budgets
+- **Structured output mode** (`schema` vs `object`) and **tool coexistence**
+  (`always`, `defer`, `no_tools`)
+- **Direct-mode shell and edit contracts**, **`ptc` default**, and
+  `{{model_specific}}` system-prompt guidance
+
+#### Ways to attach a profile
+
+| Approach | Best for |
+| --- | --- |
+| `--model-profile <catalog-model>` or inline `?profile=<model_id>` | Zero-config CLI runs (including `--model-url` and `local`), scripts, CI, and Harbor/OpenEnv harnesses |
+| [Model Overlays](model_overlays.md) (`profile:` in `.fast-agent/model-overlays/<name>.yaml`) | Persistent named models with `connection.base_url`, `auth`, `connection.reasoning_field`, or local `metadata` overrides such as `context_window` |
+| Live discovery (`fast-agent local` / `--model-url`) | Inspecting a live server's `/v1/models` and `/props` runtime context and modalities |
+
+If an overlay already sets `profile:` and you also pass `?profile=<other_id>` on
+the model string, the explicit `?profile=` query parameter overrides the
+overlay's `profile:` while retaining any explicit overlay `metadata` overrides.
+
+#### Finding valid profile IDs
+
+Check the [Models Reference](models_reference/) or run
+`/model catalog <provider> --all` to find valid `ModelDatabase` IDs — for
+example `qwen/qwen4-35b-a3b`, `deepseek-ai/deepseek-v4.1-flash`,
+`zai-org/glm-5.3`, `moonshotai/kimi-k2.5`, or `google/gemma-4-31b-it`. Unknown
+`?profile=` values fail fast with `ModelConfigError`.
+
+#### Unprofiled defaults and request fields
+
+When no catalog profile matches a model name, fast-agent uses conservative
+defaults:
+
+- **Modalities and limits**: defaults to `text/plain` only (keeping
+  `attach_media` disabled unless configured) with no assumed context window or
+  forced `max_tokens`.
+- **Automatic `reasoning_content` streaming and replay on `generic.`**: if an
+  unprofiled `generic.<model>` endpoint emits `reasoning_content` (or
+  `reasoning` / `reasoning_text`) deltas, fast-agent streams thinking chunks
+  live and replays `reasoning_content` on subsequent assistant turns
+  automatically. This prevents multi-turn thinking collapse on thinking models
+  such as Qwen, DeepSeek, GLM, Kimi, and MiniMax, while leaving known catalog
+  reasoning modes (`gpt_oss`, `tags`, `None`, and so on) and strict official
+  OpenAI endpoints untouched.
+- **Outbound reasoning request fields**: unprofiled `generic.` models (and
+  profiles using `"reasoning_content"`, such as Qwen4, DeepSeek-R1, Kimi, and
+  GLM) do not inject an unsolicited top-level `reasoning_effort` request field
+  unless `connection.reasoning_field` is configured in a
+  [Model Overlay](model_overlays.md#connection-settings) (whereas selecting an
+  OpenAI `reasoning="openai"` profile such as `?profile=gpt-5.4` uses OpenAI's
+  reasoning parameter contract). When targeting a custom Hugging Face or vLLM
+  endpoint that expects HF route templates, use `hf.` with `--base-url` or
+  `HF__BASE_URL` instead.
 
 ### Precedence
 

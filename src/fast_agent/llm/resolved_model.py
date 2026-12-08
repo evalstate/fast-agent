@@ -41,6 +41,12 @@ class ResolvedModelSpec:
         return overlay.name
 
     @property
+    def profile_name(self) -> str | None:
+        return self.model_config.profile or (
+            self.overlay.manifest.profile if self.overlay is not None else None
+        )
+
+    @property
     def display_name(self) -> str:
         return resolve_resolved_model_display_name(self) or self.wire_model_name
 
@@ -344,6 +350,17 @@ def _unset_request_defaults(
     }
 
 
+def _looks_like_local_model_path(value: str) -> bool:
+    stripped = value.strip()
+    if not stripped:
+        return False
+    if stripped.startswith(("/", "./", "../", "~/")):
+        return True
+    if len(stripped) >= 3 and stripped[1] == ":" and stripped[2] in ("/", "\\"):
+        return True
+    return stripped.lower().endswith(".gguf")
+
+
 def resolve_base_model_params(
     *,
     provider: Provider,
@@ -352,4 +369,11 @@ def resolve_base_model_params(
     """Resolve base model metadata without preferring overlay runtime mutations."""
     if provider == Provider.HUGGINGFACE and ":" in model_name:
         model_name = model_name.rsplit(":", 1)[0]
-    return ModelDatabase.get_model_params(model_name, provider=provider)
+    params = ModelDatabase.get_model_params(model_name, provider=provider)
+    if params is None and provider == Provider.GENERIC and _looks_like_local_model_path(model_name):
+        from fast_agent.llm.llamacpp_discovery import match_llamacpp_model_database_entry
+
+        matched = match_llamacpp_model_database_entry(model_name.replace("\\", "/"))
+        if matched is not None:
+            return matched[1]
+    return params
