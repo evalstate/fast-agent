@@ -488,7 +488,7 @@ async def test_acp_rename_alias_sets_session_title_and_emits_update(tmp_path: Pa
         assert updates == ["acp-session-1"]
 
         empty_output = await handler.execute_command("rename", "")
-        assert "Usage: /session title <text>" in empty_output
+        assert "Usage: /session title <text> (or /rename <text>)" in empty_output
         assert updates == ["acp-session-1"]
     finally:
         manager.close()
