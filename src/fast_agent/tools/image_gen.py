@@ -62,7 +62,7 @@ IMAGE_GEN_BUILTIN_OWNER = "image_gen"
 
 DEFAULT_OPENAI_IMAGE_MODEL = "gpt-image-2.6-flare"
 DEFAULT_XAI_IMAGE_MODEL = "grok-imagine-image-2.0"
-DEFAULT_GOOGLE_IMAGE_MODEL = "gemini-nano-banana-2.1"
+DEFAULT_GOOGLE_IMAGE_MODEL = "gemini-nano-banana-3"
 DEFAULT_XAI_BASE_URL = "https://api.x.ai/v1"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_GOOGLE_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -77,7 +77,7 @@ HTTP_TIMEOUT_SECONDS = 180.0
 
 type ImageGenBackend = Literal["openai", "codexresponses", "xai", "google"]
 type ComplexityLevel = Literal["low", "medium", "high"]
-type ResolutionLevel = Literal["1k", "2k", "4k"]
+type ResolutionLevel = Literal["1k", "2k", "4k", "8k"]
 
 OPENAI_ASPECT_RATIO_TO_SIZE: dict[str, str] = {
     "auto": "auto",
@@ -194,6 +194,18 @@ class ResolvedImageGenModel:
         return self.backend in {"openai", "codexresponses"}
 
     @property
+    def is_nano_banana_3(self) -> bool:
+        return self.backend == "google" and self.model.lower().startswith("gemini-nano-banana-3")
+
+    @property
+    def supports_transparent(self) -> bool:
+        return self.is_openai_family or self.is_nano_banana_3
+
+    @property
+    def supports_mask(self) -> bool:
+        return self.is_openai_family or self.is_nano_banana_3
+
+    @property
     def supports_svg_gif(self) -> bool:
         return self.is_openai_family and self.model.startswith("gpt-image-2.6")
 
@@ -308,9 +320,9 @@ def _parse_complexity(value: str | None) -> ComplexityLevel | None:
 def _parse_resolution(value: str | None) -> ResolutionLevel | None:
     if value is None:
         return None
-    if value in ("1k", "2k", "4k"):
+    if value in ("1k", "2k", "4k", "8k"):
         return value
-    raise ValueError(f"Unsupported image resolution '{value}'. Expected 1k, 2k, or 4k.")
+    raise ValueError(f"Unsupported image resolution '{value}'. Expected 1k, 2k, 4k, or 8k.")
 
 
 def resolve_image_gen_model(
@@ -404,7 +416,7 @@ def resolve_image_gen_model(
             raise ValueError(
                 f"Unrecognized image generation model '{effective_spec}'. "
                 "Use e.g. `codexresponses.gpt-image-2.6-flare`, `openai.gpt-image-2.6-sunburst`, "
-                "`xai.grok-imagine-image-2.0`, `google.gemini-nano-banana-2.1`, "
+                "`xai.grok-imagine-image-2.0`, `google.gemini-nano-banana-3`, "
                 "or a provider shorthand (`codex`, `openai`, `xai`, `google`, `nano-banana`)."
             )
 
@@ -417,9 +429,18 @@ def resolve_image_gen_model(
     )
     default_quality = query_params.get("quality")
 
-    if resolution == "4k" and backend == "xai":
+    if resolution in {"4k", "8k"} and backend == "xai":
         raise ValueError(
-            "Unsupported image resolution '4k' for xAI Imagine models. Expected 1k or 2k."
+            f"Unsupported image resolution '{resolution}' for xAI Imagine models. Expected 1k or 2k."
+        )
+    if (
+        resolution == "8k"
+        and backend == "google"
+        and not model.lower().startswith("gemini-nano-banana-3")
+    ):
+        raise ValueError(
+            f"Unsupported image resolution '8k' for {backend}.{model}. "
+            "Expected 1k, 2k, or 4k (8k requires gemini-nano-banana-3)."
         )
 
     resolved = ResolvedImageGenModel(
@@ -552,11 +573,11 @@ def build_image_gen_tools(resolved: ResolvedImageGenModel) -> list[Tool]:
         "default": 1,
         "description": f"Number of images to generate (1-{MAX_IMAGE_GEN_COUNT}, default: 1).",
     }
-    if resolved.is_openai_family:
+    if resolved.supports_transparent:
         common_props["transparent"] = {
             "type": "boolean",
             "default": False,
-            "description": "Request a transparent background (incompatible with .jpg/.jpeg).",
+            "description": "Request a transparent RGBA background (incompatible with .jpg/.jpeg).",
         }
 
     if resolved.is_openai_family:
@@ -655,13 +676,19 @@ def build_image_gen_tools(resolved: ResolvedImageGenModel) -> list[Tool]:
             "description": "Instructions describing how to edit or combine the source image(s).",
         },
     }
-    if resolved.is_openai_family:
-        edit_properties["mask"] = {
-            "type": "string",
-            "description": (
+    if resolved.supports_mask:
+        mask_desc = (
+            "Optional path to a lossless PNG mask matching the first image's dimensions; "
+            "white pixels mark the editable area and black pixels are preserved."
+            if resolved.is_nano_banana_3
+            else (
                 "Optional path to a PNG mask matching the first image's dimensions; "
                 "transparent pixels mark the editable area."
-            ),
+            )
+        )
+        edit_properties["mask"] = {
+            "type": "string",
+            "description": mask_desc,
         }
     edit_properties.update(common_props)
     edit_properties["output_path"] = output_path_prop
@@ -967,8 +994,10 @@ class ImageGenRuntime:
         transparent_raw = arguments.get("transparent", False)
         if not isinstance(transparent_raw, bool):
             raise ValueError("'transparent' must be a boolean.")
-        if transparent_raw and not self._resolved.is_openai_family:
-            raise ValueError("'transparent' is only supported by OpenAI/Codex image models.")
+        if transparent_raw and not self._resolved.supports_transparent:
+            raise ValueError(
+                "'transparent' is only supported by OpenAI/Codex and Google gemini-nano-banana-3 image models."
+            )
 
         output_path_raw = arguments.get("output_path")
         output_path: str | None = None
@@ -976,6 +1005,10 @@ class ImageGenRuntime:
             if not isinstance(output_path_raw, str) or not output_path_raw.strip():
                 raise ValueError("'output_path' must be a non-empty string when provided.")
             output_path = output_path_raw.strip()
+            if transparent_raw and Path(output_path).suffix.lower() in {".jpg", ".jpeg"}:
+                raise ValueError(
+                    "Transparent background is not supported with JPEG output (.jpg/.jpeg)."
+                )
 
         return prompt, aspect_ratio, quality, n_raw, transparent_raw, output_path
 
@@ -1328,6 +1361,7 @@ class ImageGenRuntime:
         parts: list[dict[str, Any]],
         aspect_ratio: str,
         n: int,
+        transparent: bool = False,
     ) -> list[_GeneratedImageData]:
         base_url, headers = _resolve_backend_endpoint(self._resolved, self._settings)
         generation_config: dict[str, Any] = {
@@ -1338,6 +1372,8 @@ class ImageGenRuntime:
             image_config["aspectRatio"] = aspect_ratio
         if self._resolved.resolution:
             image_config["imageSize"] = self._resolved.resolution.upper()
+        if transparent:
+            image_config["background"] = "TRANSPARENT"
         if image_config:
             generation_config["imageConfig"] = image_config
 
@@ -1365,20 +1401,24 @@ class ImageGenRuntime:
         prompt: str,
         aspect_ratio: str,
         n: int,
+        transparent: bool = False,
     ) -> list[_GeneratedImageData]:
         return await self._call_google_request(
             parts=[{"text": prompt}],
             aspect_ratio=aspect_ratio,
             n=n,
+            transparent=transparent,
         )
 
     async def _call_google_edit(
         self,
         *,
         images: list[str],
+        mask: str | None = None,
         prompt: str,
         aspect_ratio: str,
         n: int,
+        transparent: bool = False,
     ) -> list[_GeneratedImageData]:
         if len(images) > MAX_GOOGLE_EDIT_IMAGES:
             raise ValueError(
@@ -1386,20 +1426,38 @@ class ImageGenRuntime:
             )
         async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
             loaded = [await self._load_image_bytes(client, src) for src in images]
-        parts: list[dict[str, Any]] = [
-            {
+            loaded_mask = await self._load_image_bytes(client, mask) if mask is not None else None
+        if loaded_mask is not None and loaded_mask[2] != "image/png":
+            raise ValueError("Google mask editing requires a PNG mask image (image/png).")
+
+        parts: list[dict[str, Any]] = []
+        for idx, (_, raw, mime) in enumerate(loaded):
+            part: dict[str, Any] = {
                 "inlineData": {
                     "mimeType": mime,
                     "data": base64.b64encode(raw).decode("ascii"),
                 }
             }
-            for _, raw, mime in loaded
-        ]
+            if loaded_mask is not None and idx == 0:
+                part["imageMetadata"] = {"referenceType": "BASE_IMAGE"}
+            parts.append(part)
+
+        if loaded_mask is not None:
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": loaded_mask[2],
+                        "data": base64.b64encode(loaded_mask[1]).decode("ascii"),
+                    },
+                    "imageMetadata": {"referenceType": "MASK"},
+                }
+            )
         parts.append({"text": prompt})
         return await self._call_google_request(
             parts=parts,
             aspect_ratio=aspect_ratio,
             n=n,
+            transparent=transparent,
         )
 
     def _build_result(
@@ -1582,8 +1640,10 @@ class ImageGenRuntime:
                 images = [x.strip() for x in images_raw]
                 mask_raw = args.get("mask")
                 if mask_raw is not None:
-                    if not self._resolved.is_openai_family:
-                        raise ValueError("'mask' is only supported by OpenAI/Codex image models.")
+                    if not self._resolved.supports_mask:
+                        raise ValueError(
+                            "'mask' is only supported by OpenAI/Codex and Google gemini-nano-banana-3 image models."
+                        )
                     if not isinstance(mask_raw, str) or not mask_raw.strip():
                         raise ValueError("'mask' must be a non-empty file path when provided.")
                     mask = mask_raw.strip()
@@ -1617,10 +1677,20 @@ class ImageGenRuntime:
                 )
             elif self._resolved.backend == "google":
                 generated = await (
-                    self._call_google_generate(prompt=prompt, aspect_ratio=aspect_ratio, n=n)
+                    self._call_google_generate(
+                        prompt=prompt,
+                        aspect_ratio=aspect_ratio,
+                        n=n,
+                        transparent=transparent,
+                    )
                     if images is None
                     else self._call_google_edit(
-                        images=images, prompt=prompt, aspect_ratio=aspect_ratio, n=n
+                        images=images,
+                        mask=mask,
+                        prompt=prompt,
+                        aspect_ratio=aspect_ratio,
+                        n=n,
+                        transparent=transparent,
                     )
                 )
             else:
