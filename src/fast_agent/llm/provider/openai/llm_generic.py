@@ -1,6 +1,11 @@
+from fast_agent.constants import (
+    DEFAULT_GENERIC_STREAM_START_TIMEOUT,
+    DEFAULT_GENERIC_STREAMING_TIMEOUT,
+)
 from fast_agent.llm.provider.openai.llm_openai import OpenAILLM
 from fast_agent.llm.provider.openai.provider_profiles import OpenAIProviderProfile
 from fast_agent.llm.provider_types import Provider
+from fast_agent.llm.request_params import RequestParams
 
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434/v1"
 DEFAULT_OLLAMA_MODEL = "llama3.2:latest"
@@ -17,6 +22,30 @@ class GenericLLM(OpenAILLM):
         use_model_db_max_tokens=False,
         extra_body_sampling_keys=_EXTRA_BODY_SAMPLING_KEYS,
     )
+
+    def get_request_params(self, request_params: RequestParams | None = None) -> RequestParams:
+        resolved = super().get_request_params(request_params)
+        if (
+            "streaming_timeout" not in resolved.model_fields_set
+            and resolved.streaming_timeout is not None
+            and resolved.streaming_timeout < DEFAULT_GENERIC_STREAMING_TIMEOUT
+        ):
+            updated = resolved.model_copy(
+                update={"streaming_timeout": DEFAULT_GENERIC_STREAMING_TIMEOUT}
+            )
+            updated.model_fields_set.discard("streaming_timeout")
+            return updated
+        return resolved
+
+    def _stream_start_timeout(self, request_params: RequestParams) -> float | None:
+        timeout = request_params.streaming_timeout
+        if (
+            "streaming_timeout" not in request_params.model_fields_set
+            and timeout is not None
+            and timeout < DEFAULT_GENERIC_STREAM_START_TIMEOUT
+        ):
+            return DEFAULT_GENERIC_STREAM_START_TIMEOUT
+        return timeout
 
     def _provider_base_url(self) -> str | None:
         if self.context.config and self.context.config.generic:

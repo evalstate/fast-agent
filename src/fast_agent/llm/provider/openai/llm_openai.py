@@ -216,6 +216,13 @@ class _OpenAIStopResult:
     requested_tool_calls: dict[str, CallToolRequest] | None = None
 
 
+def _openai_client_timeout() -> Any:
+    """Disable the SDK 600s read-timeout ceiling so streaming_timeouts is the sole authority."""
+    from openai import Timeout
+
+    return Timeout(connect=5.0, read=None, write=600.0, pool=600.0)
+
+
 def build_async_openai_client(
     *,
     api_key: str,
@@ -243,6 +250,8 @@ def build_async_openai_client(
         "api_key": "" if no_auth else api_key,
         "base_url": base_url,
         "http_client": http_client,
+        "max_retries": 0,
+        "timeout": _openai_client_timeout(),
     }
     if effective_headers:
         kwargs["default_headers"] = dict(effective_headers)
@@ -590,7 +599,9 @@ class OpenAILLM(
         """
         from openai import DefaultAioHttpClient
 
-        return _build_provider_client(self, DefaultAioHttpClient)
+        return _build_provider_client(
+            self, lambda: DefaultAioHttpClient(timeout=_openai_client_timeout())
+        )
 
     def _emit_tool_notification_fallback(
         self,
@@ -1452,6 +1463,9 @@ class OpenAILLM(
             return None
         return []
 
+    def _stream_start_timeout(self, request_params: RequestParams) -> float | None:
+        return request_params.streaming_timeout
+
     async def _create_openai_streaming_response(
         self,
         client: AsyncOpenAI,
@@ -1461,21 +1475,23 @@ class OpenAILLM(
         from openai.types.chat import ChatCompletionMessage
 
         timeout = request.params.streaming_timeout
+        start_timeout = self._stream_start_timeout(request.params)
         streamed = True
         try:
             stream = await await_stream_start(
                 client.chat.completions.create(**request.arguments),
-                timeout_seconds=timeout,
-                timeout_message=f"OpenAI stream did not start within {timeout} seconds.",
+                timeout_seconds=start_timeout,
+                timeout_message=f"OpenAI stream did not start within {start_timeout} seconds.",
             )
         except Exception as error:
             self._record_stream_outcome(
-                None, error=error, model=request.model_name, timeout_seconds=timeout
+                None, error=error, model=request.model_name, timeout_seconds=start_timeout
             )
             raise
         timed_stream = with_stream_idle_timeout(
             stream,
             idle_timeout_seconds=timeout,
+            first_event_timeout_seconds=start_timeout,
         )
         try:
             response, streamed_reasoning = await self._process_stream(
