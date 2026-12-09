@@ -30,12 +30,12 @@
       "rationale": "Typer requires explicit callback signatures for command introspection and help output."
     },
     {
-      "tokens": 150,
+      "tokens": 157,
       "paths": [
         "fast_agent/llm/model_factory.py",
         "fast_agent/llm/model_factory.py"
       ],
-      "code_hash": "41f622f98f8ccc7f6524e67b8eb9f38377ed1d3026faae6c4f0c812326c49ed0",
+      "code_hash": "6a323f210fda793588576a5506c944e42c81ca92444cfbe33e61308c518175fb",
       "rationale": "Model configuration and frozen query overrides intentionally expose parallel typed fields with distinct semantics."
     },
     {

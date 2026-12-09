@@ -119,7 +119,9 @@ class _ReactiveFakeLLM:
 
     @property
     def default_request_params(self) -> RequestParams:
-        return RequestParams(model="fake-qwen", use_history=True, max_tokens=self.default_max_tokens)
+        return RequestParams(
+            model="fake-qwen", use_history=True, max_tokens=self.default_max_tokens
+        )
 
     def get_request_params(self, request_params: RequestParams | None = None) -> RequestParams:
         return request_params or self.default_request_params
