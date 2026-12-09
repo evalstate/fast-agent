@@ -682,9 +682,10 @@ def test_resolve_google_nano_banana_specs_and_fallbacks(
     from fast_agent.llm.provider_key_manager import ProviderKeyManager
 
     for spec, expected_model, expected_res in [
-        ("google", "gemini-nano-banana-2.1", None),
-        ("gemini", "gemini-nano-banana-2.1", None),
-        ("nano-banana", "gemini-nano-banana-2.1", None),
+        ("google", "gemini-nano-banana-3", None),
+        ("gemini", "gemini-nano-banana-3", None),
+        ("nano-banana", "gemini-nano-banana-3", None),
+        ("gemini-nano-banana-3?resolution=8k", "gemini-nano-banana-3", "8k"),
         ("google.gemini-nano-banana-2.1", "gemini-nano-banana-2.1", None),
         ("gemini-nano-banana-2.1?resolution=4k", "gemini-nano-banana-2.1", "4k"),
         ("gemini-3.1-flash-image?resolution=2k", "gemini-3.1-flash-image", "2k"),
@@ -698,7 +699,7 @@ def test_resolve_google_nano_banana_specs_and_fallbacks(
         assert resolved.model == expected_model
         assert resolved.resolution == expected_res
 
-    # Auto-selects Google Nano Banana when main provider is Google
+    # Auto-selects Google Nano Banana 3 when main provider is Google
     auto_google = resolve_image_gen_model(
         None,
         settings=Settings(),
@@ -706,9 +707,9 @@ def test_resolve_google_nano_banana_specs_and_fallbacks(
         validate_credentials=False,
     )
     assert auto_google.backend == "google"
-    assert auto_google.model == "gemini-nano-banana-2.1"
+    assert auto_google.model == "gemini-nano-banana-3"
 
-    # Falls back to Google when only GOOGLE_API_KEY is available
+    # Falls back to Google Nano Banana 3 when only GOOGLE_API_KEY is available
     monkeypatch.setattr(
         ProviderKeyManager,
         "get_optional_api_key",
@@ -722,24 +723,41 @@ def test_resolve_google_nano_banana_specs_and_fallbacks(
         validate_credentials=False,
     )
     assert fallback.backend == "google"
-    assert fallback.model == "gemini-nano-banana-2.1"
+    assert fallback.model == "gemini-nano-banana-3"
 
-    # 4k resolution is rejected for xAI Imagine
-    with pytest.raises(ValueError, match="Unsupported image resolution '4k'"):
-        resolve_image_gen_model(
-            "xai.grok-imagine-image-2.0?resolution=4k",
-            settings=Settings(),
-            validate_credentials=False,
-        )
+    # 4k/8k resolution is rejected for xAI Imagine, and 8k is rejected for older Google models
+    for bad_spec, expected_msg in [
+        ("xai.grok-imagine-image-2.0?resolution=4k", "Unsupported image resolution '4k'"),
+        ("xai.grok-imagine-image-2.0?resolution=8k", "Unsupported image resolution '8k'"),
+        ("google.gemini-nano-banana-2.1?resolution=8k", "8k requires gemini-nano-banana-3"),
+    ]:
+        with pytest.raises(ValueError, match=expected_msg):
+            resolve_image_gen_model(
+                bad_spec,
+                settings=Settings(),
+                validate_credentials=False,
+            )
 
-    # Tool schemas reflect Google aspect ratios and 14-image edit limit
-    tools = {t.name: t for t in build_image_gen_tools(auto_google)}
-    gen_props = tools["generate_image"].input_schema["properties"]
-    assert gen_props["aspect_ratio"]["enum"] == list(image_gen.GOOGLE_ASPECT_RATIOS)
-    assert "quality" not in gen_props
-    assert "transparent" not in gen_props
-    edit_props = tools["edit_image"].input_schema["properties"]
-    assert edit_props["images"]["maxItems"] == image_gen.MAX_GOOGLE_EDIT_IMAGES
+    # Nano Banana 3 schemas expose transparent RGBA and binary mask editing
+    tools_nb3 = {t.name: t for t in build_image_gen_tools(auto_google)}
+    gen_props_nb3 = tools_nb3["generate_image"].input_schema["properties"]
+    assert gen_props_nb3["aspect_ratio"]["enum"] == list(image_gen.GOOGLE_ASPECT_RATIOS)
+    assert "quality" not in gen_props_nb3
+    assert "transparent" in gen_props_nb3
+    edit_props_nb3 = tools_nb3["edit_image"].input_schema["properties"]
+    assert edit_props_nb3["images"]["maxItems"] == image_gen.MAX_GOOGLE_EDIT_IMAGES
+    assert "mask" in edit_props_nb3
+    assert "white pixels" in edit_props_nb3["mask"]["description"]
+
+    # Older Nano Banana 2.1 omits transparent and mask
+    nb21 = resolve_image_gen_model(
+        "google.gemini-nano-banana-2.1",
+        settings=Settings(),
+        validate_credentials=False,
+    )
+    tools_nb21 = {t.name: t for t in build_image_gen_tools(nb21)}
+    assert "transparent" not in tools_nb21["generate_image"].input_schema["properties"]
+    assert "mask" not in tools_nb21["edit_image"].input_schema["properties"]
 
 
 @pytest.mark.asyncio
@@ -827,3 +845,87 @@ async def test_google_nano_banana_generate_and_edit_roundtrip(
     assert edit_parts[0]["inlineData"]["mimeType"] == "image/png"
     assert edit_parts[1] == {"text": "make it neon green"}
     assert (tmp_path / "banana_green.png").exists()
+
+    # Nano Banana 3: 8k + transparent RGBA + hard binary PNG mask editing
+    nb3_resolved = resolve_image_gen_model(
+        "google?resolution=8k",
+        settings=Settings(),
+        validate_credentials=True,
+    )
+    nb3_runtime = ImageGenRuntime(
+        resolved=nb3_resolved,
+        settings=Settings(),
+        working_dir=tmp_path,
+    )
+    captured.clear()
+
+    rgba_res = await nb3_runtime.call_tool(
+        "generate_image",
+        {
+            "prompt": "transparent icon",
+            "aspect_ratio": "1:1",
+            "transparent": True,
+            "output_path": "icon.png",
+        },
+    )
+    assert not rgba_res.is_error
+    nb3_url, nb3_body, _ = captured[0]
+    assert nb3_url.endswith("/models/gemini-nano-banana-3:generateContent")
+    assert nb3_body["generationConfig"]["imageConfig"] == {
+        "aspectRatio": "1:1",
+        "imageSize": "8K",
+        "background": "TRANSPARENT",
+    }
+
+    bad_jpg_res = await nb3_runtime.call_tool(
+        "generate_image",
+        {"prompt": "icon", "transparent": True, "output_path": "icon.jpg"},
+    )
+    assert bad_jpg_res.is_error
+    assert isinstance(bad_jpg_res.content[0], TextContent)
+    assert "JPEG" in bad_jpg_res.content[0].text
+
+    mask_png = tmp_path / "mask.png"
+    mask_png.write_bytes(img_bytes)
+    ref_png = tmp_path / "ref.png"
+    ref_png.write_bytes(img_bytes)
+
+    masked_edit_res = await nb3_runtime.call_tool(
+        "edit_image",
+        {
+            "images": [str(tmp_path / "banana-1.png"), str(ref_png)],
+            "mask": str(mask_png),
+            "prompt": "replace masked area",
+            "transparent": True,
+            "output_path": "masked_out.png",
+        },
+    )
+    assert not masked_edit_res.is_error
+    masked_body = captured[1][1]
+    masked_parts = masked_body["contents"][0]["parts"]
+    assert masked_parts[0]["imageMetadata"] == {"referenceType": "BASE_IMAGE"}
+    assert "imageMetadata" not in masked_parts[1]
+    assert masked_parts[2]["imageMetadata"] == {"referenceType": "MASK"}
+    assert masked_parts[3] == {"text": "replace masked area"}
+    assert masked_body["generationConfig"]["imageConfig"]["background"] == "TRANSPARENT"
+
+    # Non-PNG mask is rejected before sending to Google
+    from io import BytesIO
+
+    from PIL import Image
+
+    jpg_buf = BytesIO()
+    Image.new("RGB", (32, 32), (255, 255, 255)).save(jpg_buf, format="JPEG")
+    jpg_mask = tmp_path / "mask.jpg"
+    jpg_mask.write_bytes(jpg_buf.getvalue())
+    bad_mask_res = await nb3_runtime.call_tool(
+        "edit_image",
+        {
+            "images": [str(tmp_path / "banana-1.png")],
+            "mask": str(jpg_mask),
+            "prompt": "replace",
+        },
+    )
+    assert bad_mask_res.is_error
+    assert isinstance(bad_mask_res.content[0], TextContent)
+    assert "PNG mask" in bad_mask_res.content[0].text
