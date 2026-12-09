@@ -251,3 +251,13 @@ def test_commands_json_index_preserves_structured_actions_for_migrated_commands(
         model_by_name["tools"]["usage"]
         == "/tools [list [--all]|view <tool-name>|cache [status|refresh|clear|mode]|ptc]"
     )
+
+
+def test_command_discovery_includes_rename_alias() -> None:
+    index = render_commands_index_markdown()
+    detail = render_command_detail_markdown("rename")
+
+    assert "- `/rename`" in index
+    assert detail is not None
+    assert "Shortcut for /session title" in detail
+    assert "`/rename <text>`" in detail

@@ -290,6 +290,7 @@ class AgentCompleter(Completer):
             "events": _catalog_command_description("events"),
             "tasks": _catalog_command_description("tasks"),
             "resume": "Resume the last session or specified session id",
+            "rename": "Set the current session title",
             "session": "Manage sessions (/session list|new|resume|title|fork|delete|pin|unpin|export)",
             "card": _catalog_command_description("card"),
             "agent": _catalog_command_description("agent"),

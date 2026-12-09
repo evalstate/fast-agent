@@ -55,6 +55,7 @@ def test_parse_concurrent_command_allows_readonly_slash_commands(text: str) -> N
         "/model sonnet",
         "/session new",
         "/session resume 1",
+        "/rename Sprint Notes",
         "/warm 5",
         "/process attach 1",
         "/process kill 1",

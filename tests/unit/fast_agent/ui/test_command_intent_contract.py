@@ -151,6 +151,31 @@ type ExpectedParseResult = str | CommandPayload | dict[str, object]
             id="session-title",
         ),
         pytest.param(
+            "/rename Sprint Notes",
+            TitleSessionCommand(title="Sprint Notes"),
+            id="rename-alias",
+        ),
+        pytest.param(
+            '/rename "Sprint Notes"',
+            TitleSessionCommand(title="Sprint Notes"),
+            id="rename-alias-quoted",
+        ),
+        pytest.param(
+            "/rename User's dashboard",
+            TitleSessionCommand(title="User's dashboard"),
+            id="rename-alias-apostrophe",
+        ),
+        pytest.param(
+            "/RENAME Sprint Notes",
+            TitleSessionCommand(title="Sprint Notes"),
+            id="rename-alias-uppercase",
+        ),
+        pytest.param(
+            "/rename",
+            TitleSessionCommand(title=""),
+            id="rename-alias-empty",
+        ),
+        pytest.param(
             '/session title "unterminated',
             CommandError(message="Invalid /session arguments: No closing quotation"),
             id="session-title-unterminated",

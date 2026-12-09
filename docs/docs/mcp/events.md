@@ -113,6 +113,21 @@ them. Subscribing again with the same arguments updates the flag.
 The agent's instruction should say what to do when events arrive, since the
 wake-up turn carries no other request.
 
+As a guard against unattended runaway loops, after 100 wake-up turns in a row
+the agent stops waking automatically and holds incoming events until you type a
+turn (which resets the counter). MCP Tasks updates share this same consecutive
+wake budget; `herdr-core` child wakes are separate.
+
+Adjust the limit with `mcp.client.max_consecutive_wakes` (default `100`) — raise
+it for a server expected to drive longer autonomous runs, lower it for tighter
+supervision, or set it to `0` for no limit:
+
+```yaml
+mcp:
+  client:
+    max_consecutive_wakes: 200
+```
+
 ## Declaring subscriptions
 
 Subscriptions can be declared on a server entry so they start for each agent
