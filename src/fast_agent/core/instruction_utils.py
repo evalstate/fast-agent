@@ -103,14 +103,27 @@ def _resolve_agent_card_paths(agent: InstructionContextAgent) -> tuple[str, str]
 
 def _resolve_model_specific(agent: InstructionContextAgent) -> str:
     if isinstance(agent, LlmInstructionContextAgent) and agent.llm is not None:
-        model_params = agent.llm.resolved_model.model_params
-        # An explicit empty override (e.g. overlay metadata.model_specific: "") suppresses
-        # the catalog text; only an unset value falls through to the database.
-        if model_params is not None and model_params.model_specific is not None:
-            return model_params.model_specific
+        resolved_model = agent.llm.resolved_model
+        model_params = resolved_model.model_params
+        if model_params is not None:
+            return model_params.model_specific or ""
+        if resolved_model.profile_name is not None:
+            return ""
 
     config_model = agent.config.model
     if config_model is None:
+        return ""
+
+    from fast_agent.core.exceptions import ModelConfigError
+    from fast_agent.llm.model_factory import ModelFactory
+
+    try:
+        resolved = ModelFactory.resolve_model_spec(config_model)
+    except ModelConfigError:
+        return ModelDatabase.get_model_specific(config_model)
+    if resolved.model_params is not None:
+        return resolved.model_params.model_specific or ""
+    if resolved.profile_name is not None:
         return ""
     return ModelDatabase.get_model_specific(config_model)
 

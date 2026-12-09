@@ -94,10 +94,17 @@ When upgrading any dependency listed below:
   - Check on upgrade: verify `AsyncOpenAI` still stores merged custom headers on
     `_custom_headers` and accepts `_enforce_credentials`, or switch to a public
     opt-out if added.
-- **Optional reasoning-delta event imports (`src/fast_agent/llm/provider/openai/openresponses_streaming.py`)**
-  - Uses a defensive `try/except` around newer SDK reasoning delta event classes.
-  - Check on upgrade: simplify once minimum supported `openai` version includes
-    those event types.
+- **Official `api.openai.com` & Azure `assistant.reasoning_content` guard (`src/fast_agent/llm/provider/openai/llm_openai.py`, `src/fast_agent/llm/provider/openai/llm_azure.py`)**
+  - Unknown models on OpenAI-compatible endpoints default to `"reasoning_content"`
+    replay so multi-turn thinking models (vLLM, SGLang, llama.cpp, etc.) retain
+    their reasoning history without requiring a `ModelDatabase` entry.
+  - Official `api.openai.com` Chat Completions (no custom `base_url` or
+    `api.openai.com`) and `AzureOpenAILLM` enforce strict message schemas that
+    reject `assistant.reasoning_content` on unknown/unlisted models (e.g.,
+    fine-tunes), so `_default_unknown_model_reasoning_mode()` returns `None` on
+    those endpoints.
+  - Check on upgrade: re-verify if official OpenAI Chat Completions accepts or
+    ignores `assistant.reasoning_content` on unknown models.
 
 ---
 
@@ -233,10 +240,20 @@ When upgrading any dependency listed below:
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
 
 - **Targeted Monty gap hints (`src/fast_agent/ptc/runtime.py`)**
-  - `_sandbox_gap_hint()` and `_syntax_error_result()` emit targeted hints for
-    `Path.home()`, `open(..., "x")` exclusive creation mode, and
-    `Source is too deeply nested`.
-  - Check on upgrade: remove individual hints as upstream Monty adds `Path.home()`,
-    exclusive file creation mode, or raises the parser nesting limit.
+  - `_sandbox_gap_hint()` and `_syntax_error_result()` match `pydantic-monty 1.7.0`
+    error strings and emit concise 1-line hints for:
+    - `Path.home()`, `open(..., "x")` exclusive creation mode, and
+      `Source is too deeply nested`;
+    - `ModuleNotFoundError: No module named 'subprocess'` (`type_check=False`) and
+      unavailable stdlib imports (`io`, `string`, `difflib`, `heapq`, `struct`);
+    - `NotImplementedError: The monty syntax parser does not yet support ...`
+      (`del`, `yield`, method decorators `classmethod`/`staticmethod`/`property`,
+      `async for`, `try*/except*`);
+    - `Name \`super\`/\`staticmethod\`/\`classmethod\` used when not defined` and
+      `NameError: name 'super'/'staticmethod'/'classmethod' is not defined`;
+    - `TypeError: Monty does not support subclassing ...`.
+  - Check on upgrade: re-run the real-Monty hint tests and remove or narrow
+    individual matchers as upstream Monty adds support for those constructs or
+    changes its error wording.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`,
     `tests/unit/fast_agent/ptc/test_ptc_runtime.py`.

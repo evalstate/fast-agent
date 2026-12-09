@@ -658,3 +658,55 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
 )
 
 GENERIC_REASONING_TOGGLE = GenericDisableReasoningToggle()
+
+
+def resolve_custom_endpoint_profile(
+    model_name: str | None,
+    *,
+    profile_name: str | None = None,
+) -> HuggingFaceRouteProfile | None:
+    """Resolve a direct/custom-endpoint route profile for a catalog or profiled model."""
+    from fast_agent.llm.model_database import ModelDatabase
+    from fast_agent.llm.resolved_model import (
+        _looks_like_gguf_model_ref,
+        _looks_like_local_model_path,
+    )
+    from fast_agent.llm.router_profiles import RouterRoute
+
+    if profile_name:
+        normalized_profile = ModelDatabase.normalize_model_name(profile_name)
+        if normalized_profile:
+            return HUGGINGFACE_ROUTE_PROFILES.resolve(
+                RouterRoute(
+                    model=normalized_profile,
+                    backend=HUGGINGFACE_CUSTOM_ENDPOINT_BACKEND,
+                )
+            )
+
+    if not model_name:
+        return None
+
+    normalized_model = ModelDatabase.normalize_model_name(model_name)
+    if normalized_model:
+        resolved = HUGGINGFACE_ROUTE_PROFILES.resolve(
+            RouterRoute(
+                model=normalized_model,
+                backend=HUGGINGFACE_CUSTOM_ENDPOINT_BACKEND,
+            )
+        )
+        if resolved is not None:
+            return resolved
+
+    if _looks_like_local_model_path(model_name) or _looks_like_gguf_model_ref(model_name):
+        from fast_agent.llm.llamacpp_discovery import match_llamacpp_model_database_entry
+
+        matched = match_llamacpp_model_database_entry(model_name.replace("\\", "/"))
+        if matched is not None:
+            return HUGGINGFACE_ROUTE_PROFILES.resolve(
+                RouterRoute(
+                    model=matched[0],
+                    backend=HUGGINGFACE_CUSTOM_ENDPOINT_BACKEND,
+                )
+            )
+
+    return None

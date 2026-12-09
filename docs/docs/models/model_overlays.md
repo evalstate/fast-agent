@@ -161,7 +161,21 @@ metadata:
   context_window: 65536
 ```
 
-Unknown `profile` values fail manifest validation. For one-off runs against vLLM, llama.cpp, or generic OpenAI-compatible endpoints without writing an overlay file, you can also use `fast-agent --model-url "<url>"` (with optional `--model-api-key-env` — preferred to avoid argv visibility — or `--model-auth`).
+Unknown `profile` values fail manifest validation.
+
+For one-off CLI runs or automated harnesses without writing an overlay file, pass
+`?profile=<model_id>` directly on any model string:
+
+```bash
+fast-agent --model "generic.acme/inkling-2-mini-fp8?profile=thinkingmachines/inkling-2-mini"
+```
+
+If an overlay already sets `profile:` and you also pass
+`<overlay-name>?profile=<other_id>`, the explicit `?profile=` query parameter
+overrides `manifest.profile` while retaining any explicit `metadata` overrides
+from the overlay.
+
+For one-off runs against vLLM, llama.cpp, or generic OpenAI-compatible endpoints without writing an overlay file, you can also use `fast-agent --model-url "<url>"` (with optional `--model-api-key-env` — preferred to avoid argv visibility — or `--model-auth`).
 
 ### Connection settings
 
@@ -314,7 +328,7 @@ Overlays are home-local, so different environments can define different overlay 
 
 The easiest way to create a local overlay is the `fast-agent model llamacpp` command.
 
-It queries a llama.cpp-compatible server, discovers models from the models endpoint, reads runtime defaults from the props endpoint, and writes an overlay into the active fast-agent home. The generated overlay uses the `openresponses` provider, the normalized `/v1` base URL, the selected auth mode, and the discovered request defaults and metadata.
+It queries a llama.cpp-compatible server (probing `LLAMA_ARG_HOST`/`LLAMA_ARG_PORT`, `http://localhost:9931/v1`, and `http://localhost:8080/v1` in order when `--url` is omitted), discovers models from the models endpoint, reads runtime capabilities from the props endpoint, and writes an overlay into the active fast-agent home. The generated overlay uses the `openresponses` provider, the normalized `/v1` base URL, the selected auth mode, the discovered capability metadata, and a matched `profile:` when the model matches fast-agent's model catalog. Sampling defaults (`temperature`, `top_k`, `top_p`, `min_p`) are opt-in via `--include-sampling-defaults` so overlays do not freeze the server's sampling policy by default.
 
 ### Discover available models
 

@@ -895,6 +895,18 @@ class LlmAgent(LlmDecorator):
 
         self._display_trailing_user_messages(messages, request_params=request_params)
 
+        return await self._with_reactive_compaction(
+            messages,
+            request_params,
+            lambda: self._run_generate_once(messages, request_params, tools),
+        )
+
+    async def _run_generate_once(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
+    ) -> PromptMessageExtended:
         # TODO - manage error catch, recovery, pause
         summary_text: Text | None = None
 
@@ -1043,8 +1055,10 @@ class LlmAgent(LlmDecorator):
     ) -> tuple[ModelT | None, PromptMessageExtended]:
         self._display_trailing_user_messages(messages, request_params=request_params)
 
-        (result, message), summary = await self._structured_with_summary(
-            messages, model, request_params
+        (result, message), summary = await self._with_reactive_compaction(
+            messages,
+            request_params,
+            lambda: self._structured_with_summary(messages, model, request_params),
         )
         summary_text = self._summary_text_for_result(message, summary)
         await self.show_assistant_message(message=message, additional_message=summary_text)
@@ -1058,8 +1072,12 @@ class LlmAgent(LlmDecorator):
     ) -> tuple[Any | None, PromptMessageExtended]:
         self._display_trailing_user_messages(messages, request_params=request_params)
 
-        (result, message), summary = await self._structured_schema_via_generate_with_summary(
-            messages, schema, request_params
+        (result, message), summary = await self._with_reactive_compaction(
+            messages,
+            request_params,
+            lambda: self._structured_schema_via_generate_with_summary(
+                messages, schema, request_params
+            ),
         )
         summary_text = self._summary_text_for_result(message, summary)
         await self.show_assistant_message(message=message, additional_message=summary_text)

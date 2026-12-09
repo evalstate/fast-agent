@@ -64,6 +64,11 @@ from fast_agent.cli.checks.text_utils import (
     truncate_summary_text,
 )
 from fast_agent.cli.home_helpers import resolve_home_option
+from fast_agent.cli.shared_options import (
+    CommonAgentOptions,
+    fold_model_profile_into_spec,
+    validate_model_profile_option,
+)
 from fast_agent.cli.update_check import (
     check_for_update_notice,
     default_plugin_roots,
@@ -275,6 +280,7 @@ def models(
         "--for-model",
         help="Resolve one or more model specs (comma-separated) to provider and secret env requirements.",
     ),
+    model_profile: str | None = CommonAgentOptions.model_profile(),
     json_output: bool = typer.Option(
         False,
         "--json",
@@ -283,6 +289,13 @@ def models(
 ) -> None:
     """Show model catalog provider guidance or provider-specific model entries."""
     home = _context_home(ctx)
+    model_profile = validate_model_profile_option(
+        model_profile,
+        model=for_model,
+        require_target_hint="Requires --for-model.",
+    )
+    if model_profile is not None and for_model is not None:
+        for_model = fold_model_profile_into_spec(for_model, model_profile)
 
     if for_model is not None:
         if provider is not None:
@@ -325,6 +338,7 @@ def structured_tools(
         "--model",
         help="Model id, alias, or comma-separated list of models to probe.",
     ),
+    model_profile: str | None = CommonAgentOptions.model_profile(),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
     structured_tool_policy: str = typer.Option(
         "auto",
@@ -333,6 +347,13 @@ def structured_tools(
     ),
 ) -> None:
     """Probe structured output compatibility when tools are available."""
+    model_profile = validate_model_profile_option(
+        model_profile,
+        model=models,
+        require_target_hint="Requires --models.",
+    )
+    if model_profile is not None:
+        models = fold_model_profile_into_spec(models, model_profile)
     _run_structured_output_probe(
         models=models,
         json_output=json_output,
@@ -350,6 +371,7 @@ def structured_output(
         "--model",
         help="Model id, alias, or comma-separated list of models to probe.",
     ),
+    model_profile: str | None = CommonAgentOptions.model_profile(),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON output."),
     mode: str = typer.Option(
         "all",
@@ -366,6 +388,13 @@ def structured_output(
     ),
 ) -> None:
     """Probe direct structured output, Pydantic structured output, and tools."""
+    model_profile = validate_model_profile_option(
+        model_profile,
+        model=models,
+        require_target_hint="Requires --models.",
+    )
+    if model_profile is not None:
+        models = fold_model_profile_into_spec(models, model_profile)
     _run_structured_output_probe(
         models=models,
         json_output=json_output,

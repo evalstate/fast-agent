@@ -1027,7 +1027,8 @@ async def test_live_n_predict_is_clamped_to_context_window() -> None:
     assert overlay.override_model_parameters is not None
     assert overlay.override_model_parameters.context_window == 8192
     assert overlay.override_model_parameters.max_output_tokens == 8192
-    assert overlay.manifest.defaults.max_tokens == 8192
+    assert overlay.manifest.metadata.max_output_tokens == 8192
+    assert overlay.manifest.defaults.max_tokens is None
     assert overlay.manifest.metadata.max_output_tokens == 8192
 
 

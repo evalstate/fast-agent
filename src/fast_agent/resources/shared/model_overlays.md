@@ -69,11 +69,39 @@ picker:
 - `name` — overlay token used in `--model`, `default_model`, agent cards, or model references.
 - `provider` — fast-agent provider used to dispatch requests.
 - `model` — wire model name sent to the backend.
-- `profile` — optional static `ModelDatabase` model ID to inherit capabilities/defaults from (useful for renamed, quantized, or fine-tuned endpoints while overriding `connection`, `metadata`, or `defaults`; also retains Hugging Face route-profile behavior on dedicated HF endpoints).
+- `profile` — optional static `ModelDatabase` model ID to inherit capabilities, modalities, reasoning contract, and defaults from (useful for renamed, quantized, or fine-tuned endpoints while overriding `connection`, `metadata`, or `defaults`; unknown values fail manifest validation; also retains Hugging Face route-profile behavior on dedicated HF endpoints).
 - `connection` — endpoint and auth settings.
 - `defaults` — request defaults applied unless explicitly overridden.
 - `metadata` — local model metadata for picker/runtime display.
 - `picker` — label/description/current/featured flags for selection UIs.
+
+---
+
+## Profile inheritance and inline `?profile=`
+
+Set top-level `profile` in an overlay to inherit `ModelDatabase` capabilities
+while keeping a custom wire `model` name:
+
+```yaml
+name: my-inkling-finetune
+provider: generic
+model: acme/inkling-2-mini-fp8
+profile: thinkingmachines/inkling-2-mini
+connection:
+  base_url: http://localhost:8000/v1
+metadata:
+  context_window: 65536
+```
+
+For zero-file CLI runs, scripts, or automated harnesses, pass
+`?profile=<model_id>` directly on any model string (for example
+`generic.acme/inkling-2-mini-fp8?profile=thinkingmachines/inkling-2-mini`).
+Unknown profile IDs fail fast with `ModelConfigError`.
+
+If an overlay already sets `profile:` and the caller also passes
+`<overlay-name>?profile=<other_id>`, the explicit `?profile=` query parameter
+overrides `manifest.profile` while retaining any explicit overlay `metadata`
+overrides.
 
 ---
 

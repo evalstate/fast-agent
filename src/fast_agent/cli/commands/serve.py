@@ -12,7 +12,12 @@ import typer
 from fast_agent.cli.home_helpers import resolve_workspace_and_home_options
 from fast_agent.cli.runtime.request_builders import build_command_run_request
 from fast_agent.cli.runtime.runner import run_request
-from fast_agent.cli.shared_options import CommonAgentOptions, McpProtocolOption
+from fast_agent.cli.shared_options import (
+    CommonAgentOptions,
+    McpProtocolOption,
+    fold_model_profile_into_spec,
+    validate_model_profile_option,
+)
 from fast_agent.ui.console import SurrogateSafeConsole
 
 if TYPE_CHECKING:
@@ -153,7 +158,16 @@ def _build_run_request(
     subagent_model: str | None = None,
     image_gen: bool | None = None,
     image_gen_model: str | None = None,
+    model_profile: str | None = None,
 ) -> AgentRunRequest:
+    validated_profile = validate_model_profile_option(
+        model_profile,
+        model=model,
+        resume=resume,
+        require_target_hint="Requires --model.",
+    )
+    if validated_profile is not None and model is not None:
+        model = fold_model_profile_into_spec(model, validated_profile)
     if watch and transport in (ServeTransport.HTTP, ServeTransport.STDIO):
         raise typer.BadParameter(
             "--watch is not supported for MCP serving; restart the server after card changes.",
@@ -224,6 +238,7 @@ app = typer.Typer(
 @app.callback(invoke_without_command=True, no_args_is_help=False)
 def serve(
     ctx: typer.Context,
+    model_profile: str | None = CommonAgentOptions.model_profile(),
     name: str = typer.Option("fast-agent", "--name", help="Name for the MCP server"),
     instruction: str | None = CommonAgentOptions.instruction(),
     config_path: str | None = CommonAgentOptions.config_path(),
@@ -340,6 +355,7 @@ def serve(
         reload=reload,
         watch=watch,
         missing_shell_cwd=missing_shell_cwd,
+        model_profile=model_profile,
     )
     _emit_serve_security_warnings(transport=transport, host=host, shell=shell)
     run_request(request)
@@ -388,6 +404,7 @@ def serve_a2a(
     ),
     reload: bool = CommonAgentOptions.reload(),
     watch: bool = CommonAgentOptions.watch(),
+    model_profile: str | None = CommonAgentOptions.model_profile(),
 ) -> None:
     """Expose fast-agent over A2A HTTP transports."""
     request = _build_run_request(
@@ -423,6 +440,7 @@ def serve_a2a(
         no_permissions=False,
         reload=reload,
         watch=watch,
+        model_profile=model_profile,
     )
     _emit_serve_security_warnings(transport=ServeTransport.A2A, host=host, shell=shell)
     run_request(request)

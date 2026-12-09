@@ -175,4 +175,50 @@ GENERIC_API_KEY=... fast-agent go \
 `generic` continues to use Chat Completions; `--base-url` changes the host, not
 the protocol.
 
-For reusable local names, defaults, metadata, and authentication behavior, prefer [Model Overlays](../model_overlays/).
+### Selecting a model profile on `generic`
+
+When serving a local model directory, quantized build, or renamed checkpoint
+whose wire name is not in the built-in catalog, attach a `ModelDatabase`
+profile with `--model-profile <catalog-model>` (no shell quoting needed for
+`?`/`&`) or inline with `?profile=<model_id>`:
+
+```bash
+fast-agent go --model generic./tmp/Qwen4-35B-A3B --model-profile qwen/qwen4-35b-a3b
+fast-agent go --model-url http://localhost:8000/v1 --model-profile qwen/qwen4-35b-a3b
+fast-agent local --model-profile qwen/qwen4-35b-a3b
+fast-agent go --model "generic./tmp/Qwen4-35B-A3B?profile=qwen/qwen4-35b-a3b&ptc=on"
+fast-agent go --model "generic.my-lora-ckpt-100?profile=qwen/qwen4-35b-a3b"
+```
+
+`--model-profile` is pure CLI sugar for `?profile=<catalog-model>` (single-model
+runs only; persisted into the session's `model_spec` on save/resume). The wire
+model name (`/tmp/Qwen4-35B-A3B`, `my-lora-ckpt-100`) is sent verbatim to the
+endpoint, while fast-agent loads the profile's capabilities and fails fast if
+the profile ID is unknown.
+
+- **Automatic multi-turn `reasoning_content` replay**: when a `generic.` model
+  has no matched catalog profile (neither a known catalog ID, a recognized local
+  model path, nor `?profile=`), if the endpoint emits `reasoning_content` (or
+  `reasoning` / `reasoning_text`) deltas, fast-agent streams thinking chunks
+  live and replays `reasoning_content` on subsequent assistant turns
+  automatically. This prevents multi-turn thinking collapse on OpenAI-compatible
+  thinking models such as Qwen, DeepSeek, GLM, Kimi, and MiniMax.
+- **Why `?profile=` still matters**: unprofiled models default to `text/plain`
+  only (keeping `attach_media` vision/PDF input disabled) and have no catalog
+  context window, output limits, or structured-output policy. Attaching a
+  profile enables those capabilities and validates the profile ID up front.
+- **Local path basename fallback**: when `generic.` is given a local filesystem
+  path or `.gguf` file (for example `generic./tmp/Qwen4-35B-A3B` or
+  `generic../models/Qwen4-35B-A3B-Q4_K_M.gguf`) without `?profile=`, fast-agent
+  attempts a basename match against `ModelDatabase` as a convenience fallback
+  while keeping the wire model name unchanged. Use explicit `?profile=` for
+  renamed checkpoints (`my-lora-ckpt-100`) or fail-fast verification.
+- **Reasoning request fields**: unprofiled `generic.` models (and profiles using
+  `"reasoning_content"`, such as Qwen4, DeepSeek-R1, Kimi, and GLM) do not send
+  an unsolicited top-level `reasoning_effort` request field (whereas selecting
+  an OpenAI `reasoning="openai"` profile such as `?profile=gpt-5.4` uses
+  OpenAI's reasoning parameter contract). If your endpoint expects a top-level
+  request control field such as `reasoning_effort`, configure
+  `connection.reasoning_field` in [Model Overlays](../model_overlays.md#connection-settings).
+
+For reusable local names, defaults, metadata, and authentication behavior, prefer [Model Overlays](../model_overlays.md).

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -39,6 +40,12 @@ class ResolvedModelSpec:
         if overlay is None:
             return None
         return overlay.name
+
+    @property
+    def profile_name(self) -> str | None:
+        return self.model_config.profile or (
+            self.overlay.manifest.profile if self.overlay is not None else None
+        )
 
     @property
     def display_name(self) -> str:
@@ -220,6 +227,8 @@ class ResolvedModelSpec:
             kwargs["text_verbosity"] = config.text_verbosity
         if config.structured_output_mode:
             kwargs["structured_output_mode"] = config.structured_output_mode
+        if config.replay_reasoning is not None:
+            kwargs["replay_reasoning"] = config.replay_reasoning
         if config.long_context:
             kwargs["long_context"] = True
         if config.transport:
@@ -230,6 +239,8 @@ class ResolvedModelSpec:
             kwargs["compaction"] = config.compaction
         if config.compact_at is not None:
             kwargs["compact_at"] = config.compact_at
+        if config.context_window is not None:
+            kwargs["context_window"] = config.context_window
         if config.web_search is not None and self.provider in {
             *_ANTHROPIC_WEB_SEARCH_PROVIDERS,
             Provider.RESPONSES,
@@ -258,6 +269,8 @@ class ResolvedModelSpec:
         """Return effective model info for UI/reporting."""
         from fast_agent.llm.model_info import ModelInfo
 
+        if context_window_override is None and self.model_config.context_window is not None:
+            context_window_override = self.model_config.context_window
         if context_window_override is None and self.model_config.long_context:
             context_window_override = self.long_context_window
 
@@ -317,6 +330,7 @@ class ResolvedModelSpec:
             tokenizes=model_params.tokenizes,
             json_mode=model_params.json_mode,
             reasoning=model_params.reasoning,
+            fallback_to_model_database=False,
         )
 
 
@@ -344,6 +358,33 @@ def _unset_request_defaults(
     }
 
 
+_GGUF_QUANT_TAG_RE = re.compile(
+    r":(?:iq[1-4]|q[2-8]|bf16|f16|f32|mxfp4|fp8|ud-)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_local_model_path(value: str) -> bool:
+    stripped = value.strip()
+    if not stripped:
+        return False
+    if stripped.startswith(("/", "./", "../", "~/")):
+        return True
+    if len(stripped) >= 3 and stripped[1] == ":" and stripped[2] in ("/", "\\"):
+        return True
+    return stripped.lower().endswith(".gguf")
+
+
+def _looks_like_gguf_model_ref(value: str) -> bool:
+    stripped = value.strip()
+    if not stripped:
+        return False
+    lower = stripped.lower()
+    if "-gguf" in lower or "_gguf" in lower or lower.endswith(".gguf"):
+        return True
+    return bool(_GGUF_QUANT_TAG_RE.search(stripped))
+
+
 def resolve_base_model_params(
     *,
     provider: Provider,
@@ -352,4 +393,15 @@ def resolve_base_model_params(
     """Resolve base model metadata without preferring overlay runtime mutations."""
     if provider == Provider.HUGGINGFACE and ":" in model_name:
         model_name = model_name.rsplit(":", 1)[0]
-    return ModelDatabase.get_model_params(model_name, provider=provider)
+    params = ModelDatabase.get_model_params(model_name, provider=provider)
+    if (
+        params is None
+        and provider in {Provider.GENERIC, Provider.OPENRESPONSES}
+        and (_looks_like_local_model_path(model_name) or _looks_like_gguf_model_ref(model_name))
+    ):
+        from fast_agent.llm.llamacpp_discovery import match_llamacpp_model_database_entry
+
+        matched = match_llamacpp_model_database_entry(model_name.replace("\\", "/"))
+        if matched is not None:
+            return matched[1]
+    return params

@@ -1966,3 +1966,79 @@ async def test_nested_ptc_calls_record_start_offset_and_timing_ms(runtime) -> No
     [err_record] = (err_result.meta or {})[FAST_AGENT_PTC_CALLS]
     assert err_record["status"] == "raised"
     assert isinstance(err_record["timing_ms"], float) and err_record["timing_ms"] >= 5.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("type_check", [True, False])
+async def test_monty_1_7_error_hints_for_unsupported_imports_and_syntax(
+    type_check: bool,
+) -> None:
+    from fast_agent.tools.shell_tool_definitions import build_ptc_shell_tool
+
+    shell_tool = programmatic_shell_tool(build_ptc_shell_tool(shell_name="bash"))
+    rt = ProgrammaticToolRuntime(
+        ProgrammaticToolCallingSettings(enabled=True, type_check=type_check)
+    )
+    rt.model_tools([shell_tool])
+    dispatcher = RecordingDispatcher()
+    try:
+        # subprocess import
+        sub_res = await rt.execute({"code": "import subprocess"}, dispatcher)
+        assert sub_res.is_error
+        sub_text = _text(sub_res)
+        assert "Hint:" in sub_text
+        assert "await shell(command=...)" in sub_text
+
+        # Unsupported stdlib modules
+        for mod in ("io", "string", "difflib", "heapq", "struct"):
+            mod_res = await rt.execute({"code": f"import {mod}"}, dispatcher)
+            assert mod_res.is_error, mod
+            mod_text = _text(mod_res)
+            assert "Hint:" in mod_text, mod
+            assert 'await shell(command="python3 script.py")' in mod_text, mod
+
+        # Unsupported syntax parser constructs
+        syntax_cases = [
+            ("x = [1, 2]\ndel x[0]", "'del' statement"),
+            ("def f():\n    yield 1", "yield expressions"),
+            ("class A:\n    @property\n    def x(self):\n        return 1", "method decorators"),
+            ("async def f(xs):\n    async for x in xs:\n        pass", "async for loops"),
+            ("try:\n    pass\nexcept* ValueError:\n    pass", "exception groups"),
+        ]
+        for code, expected_fragment in syntax_cases:
+            res = await rt.execute({"code": code}, dispatcher)
+            assert res.is_error, code
+            txt = _text(res)
+            assert "Hint: Monty does not support" in txt, (code, txt)
+            assert expected_fragment in txt, (code, txt)
+            assert 'await shell(command="python3 script.py")' in txt, (code, txt)
+
+        # @staticmethod / @classmethod (type_check=True: unresolved-reference; False: parser error)
+        for dec in ("staticmethod", "classmethod"):
+            code = f"class A:\n    @{dec}\n    def f():\n        return 1"
+            res = await rt.execute({"code": code}, dispatcher)
+            assert res.is_error, dec
+            txt = _text(res)
+            assert "Hint: Monty does not support" in txt, (dec, txt)
+
+        # super()
+        super_code = (
+            "class A:\n    pass\nclass B(A):\n    def f(self):\n        return super()\nB().f()"
+        )
+        super_res = await rt.execute({"code": super_code}, dispatcher)
+        assert super_res.is_error
+        super_text = _text(super_res)
+        assert "Hint: Monty does not support `super()`" in super_text
+
+        # Subclassing builtins / Exception
+        for base in ("list", "Exception"):
+            sub_cls_res = await rt.execute({"code": f"class Sub({base}):\n    pass"}, dispatcher)
+            assert sub_cls_res.is_error, base
+            sub_cls_text = _text(sub_cls_res)
+            assert (
+                "Hint: Monty only supports inheriting from user-defined classes or `object`"
+                in sub_cls_text
+            )
+            assert 'await shell(command="python3 script.py")' in sub_cls_text
+    finally:
+        await rt.close()

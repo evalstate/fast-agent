@@ -455,3 +455,67 @@ async def test_openresponses_inlines_local_file_image_as_data_uri(tmp_path) -> N
     assert uploaded is False
     expected_b64 = base64.b64encode(raw_png).decode("ascii")
     assert normalized["image_url"] == f"data:image/png;base64,{expected_b64}"
+
+
+def test_parse_models_payload_reads_meta_n_ctx_into_runtime_context_window() -> None:
+    from fast_agent.llm.llamacpp_discovery import _parse_models_payload
+
+    payload = {
+        "data": [
+            {
+                "id": "ggml-org/Inkling-2-Mini-GGUF:IQ4_NL",
+                "owned_by": "llamacpp",
+                "meta": {"n_ctx": 65536, "n_ctx_train": 1048576},
+            }
+        ]
+    }
+    models, router_mode = _parse_models_payload(payload)
+    assert router_mode is False
+    assert len(models) == 1
+    assert models[0].runtime_context_window == 65536
+    assert models[0].training_context_window == 1048576
+    assert models[0].effective_context_window == 65536
+
+
+def test_build_llamacpp_overlay_manifest_persists_matched_profile_and_omits_unbounded_max_tokens() -> (
+    None
+):
+    from fast_agent.llm.llamacpp_discovery import (
+        LlamaCppDiscoveredModel,
+        LlamaCppModelListing,
+        build_llamacpp_overlay_manifest,
+    )
+
+    discovered = LlamaCppDiscoveredModel(
+        listing=LlamaCppModelListing(
+            model_id="ggml-org/Inkling-2-Mini-GGUF:IQ4_NL",
+            owned_by="llamacpp",
+            training_context_window=1048576,
+            runtime_context_window=65536,
+        ),
+        props_url="http://localhost:9931/props",
+        runtime_context_window=65536,
+        max_output_tokens=None,
+        temperature=0.7,
+        top_k=40,
+        top_p=0.95,
+        min_p=0.05,
+        tokenizes=("text/plain",),
+        model_alias=None,
+        matched_database_model="thinkingmachines/inkling-2-mini",
+    )
+
+    manifest = build_llamacpp_overlay_manifest(
+        overlay_name="inkling-local",
+        discovered_model=discovered,
+        base_url="http://localhost:9931/v1",
+        auth="none",
+        api_key_env=None,
+        secret_ref=None,
+        current=True,
+    )
+    assert manifest.profile == "thinkingmachines/inkling-2-mini"
+    assert manifest.metadata.context_window == 65536
+    assert manifest.metadata.max_output_tokens is None
+    assert manifest.defaults.max_tokens is None
+    assert manifest.defaults.temperature is None

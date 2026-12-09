@@ -1410,8 +1410,10 @@ class ModelDatabase:
         structured_tool_policy="defer",
         reasoning="reasoning_content",
         reasoning_effort_spec=QWEN4_REASONING_EFFORT_SPEC,
+        compaction_trigger_tokens=300_000,
         default_provider=Provider.HUGGINGFACE,
         default_temperature=1.0,
+        ptc_enabled=True,
     )
 
     # Groq-hosted Qwen3.6-27B. Groq's OpenAI-compatible API returns reasoning in

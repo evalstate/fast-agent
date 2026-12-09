@@ -77,6 +77,7 @@ GO_SPECIFIC_OPTIONS = {
     "--model-url",
     "--model-auth",
     "--model-api-key-env",
+    "--model-profile",
     "--models",
     "--agent",
     "--instruction",

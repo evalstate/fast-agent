@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from openai.types.responses import ResponseReasoningSummaryTextDeltaEvent
+from openai.types.responses import (
+    ResponseReasoningSummaryTextDeltaEvent,
+    ResponseReasoningTextDeltaEvent,
+)
 
 from fast_agent.llm.provider.openai.responses_events import is_responses_reasoning_delta_event
 from fast_agent.llm.provider.openai.streaming_utils import (
@@ -26,19 +29,6 @@ from fast_agent.llm.provider.openai.tool_stream_state import (  # noqa: TC001
 from fast_agent.utils.reasoning_chunk_join import (  # noqa: F401
     ReasoningTextAccumulator,
 )
-
-if TYPE_CHECKING:
-    from openai.types.responses import (
-        ResponseReasoningDeltaStreamingEvent,  # ty: ignore[missing-module-member]
-    )
-else:
-    try:  # OpenAI SDK versions may not include reasoning delta events yet.
-        from openai.types.responses import ResponseReasoningDeltaStreamingEvent
-    except Exception:  # pragma: no cover - fallback for older SDKs
-
-        class ResponseReasoningDeltaStreamingEvent:
-            pass
-
 
 _DONE_RESULT_TOOL_TYPES = {"mcp_call"}
 
@@ -147,7 +137,7 @@ class OpenResponsesStreamingMixin(ResponsesStreamingBaseMixin):
             event,
             ResponseReasoningSummaryTextDeltaEvent,
         ) or is_responses_reasoning_delta_event(event_type)
-        reasoning_event = isinstance(event, ResponseReasoningDeltaStreamingEvent) or event_type in {
+        reasoning_event = isinstance(event, ResponseReasoningTextDeltaEvent) or event_type in {
             "response.reasoning.delta",
             "response.reasoning_text.delta",
         }

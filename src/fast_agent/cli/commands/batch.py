@@ -16,7 +16,11 @@ from fast_agent.batch.structured import (
     run_structured_batch,
 )
 from fast_agent.cli.command_support import ensure_context_object
-from fast_agent.cli.shared_options import CommonAgentOptions
+from fast_agent.cli.shared_options import (
+    CommonAgentOptions,
+    fold_model_profile_into_spec,
+    validate_model_profile_option,
+)
 from fast_agent.utils.async_utils import run_coroutine
 from fast_agent.utils.text import strip_to_none
 
@@ -519,6 +523,7 @@ def run(
         "-m",
         help="Model override for direct mode or the selected AgentCard worker",
     ),
+    model_profile: str | None = CommonAgentOptions.model_profile(),
     include_input: bool = typer.Option(
         False,
         "--include-input/--no-include-input",
@@ -662,6 +667,13 @@ def run(
     shell_runtime: bool = CommonAgentOptions.shell(),
 ) -> None:
     """Run one selected input row -> one agent/model request -> one output record."""
+    model_profile = validate_model_profile_option(
+        model_profile,
+        model=model,
+        require_target_hint="Requires --model.",
+    )
+    if model_profile is not None and model is not None:
+        model = fold_model_profile_into_spec(model, model_profile)
     _validate_batch_run_options(
         input_path=input_path,
         template_source=template_source,
