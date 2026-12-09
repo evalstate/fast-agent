@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    from rich.text import Text
 from rich.cells import cell_len
 
 from fast_agent.ui.live.model import (
@@ -69,7 +73,9 @@ def _build_rich_session() -> tuple[SessionActivityStore, ActivityReducer]:
 
     reducer = ActivityReducer(store)
     reducer.begin_turn("Inspect repository and run tests", agent_name="dev-core")
-    reducer.append_reasoning("First I will inspect git status and run pytest.", agent_name="dev-core")
+    reducer.append_reasoning(
+        "First I will inspect git status and run pytest.", agent_name="dev-core"
+    )
     reducer.seal_reasoning(token_count=42)
 
     # First sandbox cell fails
@@ -98,8 +104,12 @@ def _build_rich_session() -> tuple[SessionActivityStore, ActivityReducer]:
         ]
     )
     reducer.start_sandbox_cell("sbx-2", long_code, agent_name="dev-core")
-    reducer.start_sandbox_child_call("c1", "search", {"repo": "evalstate/fast-agent", "query": "live"}, server_name="hf")
-    reducer.start_sandbox_child_call("c2", "search", {"repo": "evalstate/fa-docs", "query": "live"}, server_name="hf")
+    reducer.start_sandbox_child_call(
+        "c1", "search", {"repo": "evalstate/fast-agent", "query": "live"}, server_name="hf"
+    )
+    reducer.start_sandbox_child_call(
+        "c2", "search", {"repo": "evalstate/fa-docs", "query": "live"}, server_name="hf"
+    )
     reducer.finish_sandbox_child_call("c1", duration_ms=55.0, result_text="ok")
     reducer.finish_sandbox_child_call("c2", duration_ms=61.0, result_text="ok")
     reducer.finish_sandbox_cell(
@@ -108,7 +118,9 @@ def _build_rich_session() -> tuple[SessionActivityStore, ActivityReducer]:
     )
 
     # Standalone tool with skybridge UI URI
-    reducer.start_tool_call("open_panel", {"path": "README.md"}, tool_use_id="t-1", agent_name="dev-core")
+    reducer.start_tool_call(
+        "open_panel", {"path": "README.md"}, tool_use_id="t-1", agent_name="dev-core"
+    )
     reducer.finish_tool_call(
         "t-1",
         result_text="Opened ui://dashboard/overview successfully",
@@ -209,7 +221,9 @@ def test_copy_purity_no_borders_or_gutters() -> None:
     assert len(artifacts) > 0
     for art in artifacts:
         for ch in _FORBIDDEN_CHROME_CHARS:
-            assert ch not in art.content, f"Chrome char {ch!r} leaked into copy artifact {art.label}"
+            assert ch not in art.content, (
+                f"Chrome char {ch!r} leaked into copy artifact {art.label}"
+            )
 
     for item in store.all_items():
         parts = render_item_parts(item, cols=96, detail="detail", no_color=False)
@@ -276,7 +290,7 @@ def test_header_ribbon_receipt_sandbox_and_inspector_polish() -> None:
     )
     joined = "\n".join(p.text.plain for p in parts_no_chev)
     assert "▸" not in joined and "▾" not in joined
-    assert "python (sandbox)" in joined and "21 lines" in joined
+    assert "searched ×2" in joined
     assert "+15 lines" in joined
     assert "✓" in joined and "{'status': 'ok'}" in joined
 
@@ -293,7 +307,9 @@ def test_header_ribbon_receipt_sandbox_and_inspector_polish() -> None:
     # Inspector uses req, includes think column when reasoning_tokens > 0, omits empty provider
     store.world.provider = ""
     store.turns[-1].hops[0].reasoning_tokens = 120
-    insp_lines = [t.plain for t in render_inspector_lines(store, cols=100, tab="inference", no_color=True)]
+    insp_lines = [
+        t.plain for t in render_inspector_lines(store, cols=100, tab="inference", no_color=True)
+    ]
     insp_text = "\n".join(insp_lines)
     assert "req " in insp_text
     assert "think" in insp_text
@@ -339,7 +355,9 @@ def test_markdown_gfm_tables_alignment_and_narrow_reflow() -> None:
 
     # Narrow terminal reflow wraps cells without overflowing cols or emitting 24-bit RGB
     narrow_parts = render_item_parts(item, cols=40, detail="calm", no_color=False)
-    narrow_ansi = export_ansi16_lines([p.text for p in narrow_parts], cols=40, wrap=True, no_color=False)
+    narrow_ansi = export_ansi16_lines(
+        [p.text for p in narrow_parts], cols=40, wrap=True, no_color=False
+    )
     for line in narrow_ansi:
         assert not _RGB_SGR_RE.search(line)
         assert cell_len(_strip_ansi(line)) <= 40
@@ -377,8 +395,18 @@ def test_markdown_gfm_tables_alignment_and_narrow_reflow() -> None:
 
     # Assistant prose omits superfluous `▎◀` header / rule across default, named, and post-tool turns
     assert render_assistant_turn_header("agent", cols=80, model=None, no_color=True).plain == ""
-    assert render_assistant_turn_header("agent", cols=80, model="gpt-6.2-sol", after_machinery=True, no_color=True).plain == ""
-    assert render_assistant_turn_header("coder", cols=80, model="gpt-6.2-sol", after_machinery=True, no_color=True).plain == "" 
+    assert (
+        render_assistant_turn_header(
+            "agent", cols=80, model="gpt-6.2-sol", after_machinery=True, no_color=True
+        ).plain
+        == ""
+    )
+    assert (
+        render_assistant_turn_header(
+            "coder", cols=80, model="gpt-6.2-sol", after_machinery=True, no_color=True
+        ).plain
+        == ""
+    )
 
     # Expandable pill keeps reverse span scoped to pill so appended text has plain background
     pill = build_expandable_pill("search", expanded=False, active=True, no_color=False)
@@ -394,8 +422,7 @@ def test_status_bar_cache_warmth_and_context_use_dim_semantic_colors() -> None:
     from fast_agent.ui.live.model import WorldStateSnapshot
     from fast_agent.ui.live.renderers import render_status_bar
 
-    def _span_style_at(text: object, needle: str) -> object:
-        assert hasattr(text, "plain") and hasattr(text, "spans")
+    def _span_style_at(text: Text, needle: str) -> object:
         idx = text.plain.index(needle)
         for sp in text.spans:
             if sp.start <= idx < sp.end:
@@ -414,8 +441,14 @@ def test_status_bar_cache_warmth_and_context_use_dim_semantic_colors() -> None:
     bar_warm = render_status_bar(w_warm, cols=100, no_color=False)
     warm_sty = _span_style_at(bar_warm, "cache ")
     ctx_low_sty = _span_style_at(bar_warm, "25%")
-    assert getattr(warm_sty, "dim", False) and getattr(getattr(warm_sty, "color", None), "name", None) == "green"
-    assert getattr(ctx_low_sty, "dim", False) and getattr(getattr(ctx_low_sty, "color", None), "name", None) == "green"
+    assert (
+        getattr(warm_sty, "dim", False)
+        and getattr(getattr(warm_sty, "color", None), "name", None) == "green"
+    )
+    assert (
+        getattr(ctx_low_sty, "dim", False)
+        and getattr(getattr(ctx_low_sty, "color", None), "name", None) == "green"
+    )
 
     # 2. Missed cache + warning context (>70%) -> both dim yellow
     w_miss = WorldStateSnapshot(
@@ -427,8 +460,14 @@ def test_status_bar_cache_warmth_and_context_use_dim_semantic_colors() -> None:
     bar_miss = render_status_bar(w_miss, cols=100, no_color=False)
     miss_sty = _span_style_at(bar_miss, "warm miss")
     ctx_mid_sty = _span_style_at(bar_miss, "78%")
-    assert getattr(miss_sty, "dim", False) and getattr(getattr(miss_sty, "color", None), "name", None) == "yellow"
-    assert getattr(ctx_mid_sty, "dim", False) and getattr(getattr(ctx_mid_sty, "color", None), "name", None) == "yellow"
+    assert (
+        getattr(miss_sty, "dim", False)
+        and getattr(getattr(miss_sty, "color", None), "name", None) == "yellow"
+    )
+    assert (
+        getattr(ctx_mid_sty, "dim", False)
+        and getattr(getattr(ctx_mid_sty, "color", None), "name", None) == "yellow"
+    )
 
     # 3. Expired cache ("cache cold") + critical context (>90%) -> both dim red
     w_cold = WorldStateSnapshot(
@@ -440,8 +479,14 @@ def test_status_bar_cache_warmth_and_context_use_dim_semantic_colors() -> None:
     bar_cold = render_status_bar(w_cold, cols=100, no_color=False)
     cold_sty = _span_style_at(bar_cold, "cache cold")
     ctx_high_sty = _span_style_at(bar_cold, "94%")
-    assert getattr(cold_sty, "dim", False) and getattr(getattr(cold_sty, "color", None), "name", None) == "red"
-    assert getattr(ctx_high_sty, "dim", False) and getattr(getattr(ctx_high_sty, "color", None), "name", None) == "red"
+    assert (
+        getattr(cold_sty, "dim", False)
+        and getattr(getattr(cold_sty, "color", None), "name", None) == "red"
+    )
+    assert (
+        getattr(ctx_high_sty, "dim", False)
+        and getattr(getattr(ctx_high_sty, "color", None), "name", None) == "red"
+    )
 
     # 4. During active streaming on tighter widths, ctx% stays visible by dropping `esc to interrupt` first
     w_stream = WorldStateSnapshot(
@@ -491,7 +536,9 @@ def test_minimal_rollup_chevron_handles_unicode_ascii_and_ansi16_bounds() -> Non
     ]
 
     # Stream mode (interactive=False) stays free of interactive disclosure chevrons
-    stream_rows = render_minimal_machinery_rollup(items, cols=80, glyphs=UNICODE_GLYPHS, no_color=True)
+    stream_rows = render_minimal_machinery_rollup(
+        items, cols=80, glyphs=UNICODE_GLYPHS, no_color=True
+    )
     assert len(stream_rows) == 2
     assert not stream_rows[0].plain.lstrip().startswith("▸")
 
@@ -504,16 +551,31 @@ def test_minimal_rollup_chevron_handles_unicode_ascii_and_ansi16_bounds() -> Non
 
     # Workbench interactive collapsed rollup: unicode `▸` and ASCII `>`
     uni_rows = render_minimal_machinery_rollup(
-        items, cols=80, glyphs=UNICODE_GLYPHS, no_color=False, interactive=True, active=True, focused=True
+        items,
+        cols=80,
+        glyphs=UNICODE_GLYPHS,
+        no_color=False,
+        interactive=True,
+        active=True,
+        focused=True,
     )
     assert len(uni_rows) == 2
     assert uni_rows[0].plain.startswith("›▸ ")
     assert uni_rows[1].plain.startswith("   ")
     chev_sty = _style_at(uni_rows[0], "▸")
-    assert getattr(chev_sty, "bold", False) and getattr(getattr(chev_sty, "color", None), "name", None) == "cyan"
+    assert (
+        getattr(chev_sty, "bold", False)
+        and getattr(getattr(chev_sty, "color", None), "name", None) == "cyan"
+    )
 
     ascii_rows = render_minimal_machinery_rollup(
-        items, cols=80, glyphs=ASCII_GLYPHS, no_color=True, interactive=True, active=False, focused=False
+        items,
+        cols=80,
+        glyphs=ASCII_GLYPHS,
+        no_color=True,
+        interactive=True,
+        active=False,
+        focused=False,
     )
     assert ascii_rows[0].plain.startswith(" > ")
     assert ascii_rows[1].plain.startswith("   ")
@@ -524,7 +586,10 @@ def test_minimal_rollup_chevron_handles_unicode_ascii_and_ansi16_bounds() -> Non
     )
     assert exp_uni.plain.startswith("›▾ 3 steps · 1.8s ── collapse")
     exp_chev_sty = _style_at(exp_uni, "▾")
-    assert getattr(exp_chev_sty, "bold", False) and getattr(getattr(exp_chev_sty, "color", None), "name", None) == "cyan"
+    assert (
+        getattr(exp_chev_sty, "bold", False)
+        and getattr(getattr(exp_chev_sty, "color", None), "name", None) == "cyan"
+    )
 
     exp_ascii = render_minimal_rollup_expanded_header(
         items, cols=80, glyphs=ASCII_GLYPHS, no_color=True, active=False, focused=False
@@ -535,7 +600,12 @@ def test_minimal_rollup_chevron_handles_unicode_ascii_and_ansi16_bounds() -> Non
     for cols in (32, 60, 100):
         for txt in (
             *render_minimal_machinery_rollup(
-                items, cols=cols, glyphs=UNICODE_GLYPHS, no_color=False, interactive=True, active=True
+                items,
+                cols=cols,
+                glyphs=UNICODE_GLYPHS,
+                no_color=False,
+                interactive=True,
+                active=True,
             ),
             render_minimal_rollup_expanded_header(
                 items, cols=cols, glyphs=UNICODE_GLYPHS, no_color=False, active=True, focused=True
@@ -586,7 +656,10 @@ def test_minimal_peer_row_unicode_ascii_and_ansi16_bounds() -> None:
     assert col_uni.plain.startswith("›▸ ◈ hc · worker-1  First line summary")
     assert "(+3 lines)" in col_uni.plain
     chev_sty = _style_at(col_uni, "▸")
-    assert getattr(chev_sty, "bold", False) and getattr(getattr(chev_sty, "color", None), "name", None) == "cyan"
+    assert (
+        getattr(chev_sty, "bold", False)
+        and getattr(getattr(chev_sty, "color", None), "name", None) == "cyan"
+    )
 
     # Collapsed single-line has no (+N lines)
     col_single = render_minimal_peer_row(
@@ -625,7 +698,10 @@ def test_minimal_peer_row_unicode_ascii_and_ansi16_bounds() -> None:
     )
     assert exp_uni.plain == "›▾ ◈ hc · worker-1 · 4 lines ── collapse"
     exp_chev_sty = _style_at(exp_uni, "▾")
-    assert getattr(exp_chev_sty, "bold", False) and getattr(getattr(exp_chev_sty, "color", None), "name", None) == "cyan"
+    assert (
+        getattr(exp_chev_sty, "bold", False)
+        and getattr(getattr(exp_chev_sty, "color", None), "name", None) == "cyan"
+    )
     collapse_sty = _style_at(exp_uni, "collapse")
     assert getattr(collapse_sty, "underline", False)
 
@@ -798,8 +874,7 @@ def test_status_bar_idle_dim_tab_navigation_hint_and_narrow_omission() -> None:
     assert bar_wb.plain.endswith("?")
     hint_idx = bar_wb.plain.index("[Tab] to navigate")
     assert any(
-        sp.start <= hint_idx < sp.end
-        and bool(getattr(sp.style, "dim", False))
+        sp.start <= hint_idx < sp.end and bool(getattr(sp.style, "dim", False))
         for sp in bar_wb.spans
     )
 
@@ -903,7 +978,12 @@ def test_payload_capping_cache_and_expanded_ceiling() -> None:
     bar = QueuedInputBar("")
     bar.display = False
     updates: list[object] = []
-    bar.update = lambda content="": updates.append(content)  # type: ignore[method-assign]
+
+    def _capture_update(content: object = "", *, layout: bool = True) -> None:
+        del layout
+        updates.append(content)
+
+    bar.update = _capture_update
     bar.update_queue([])
     bar.update_queue([])
     assert updates == []
@@ -915,4 +995,3 @@ def test_payload_capping_cache_and_expanded_ceiling() -> None:
     bar.update_queue([])
     bar.update_queue([])
     assert len(updates) == 2
-

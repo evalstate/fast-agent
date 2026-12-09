@@ -23,13 +23,7 @@ def _render_lines(
 
 @pytest.mark.parametrize("code_theme", ["monokai", "ansi_light"])
 def test_nested_unordered_lists_cycle_bullet_glyphs_by_depth(code_theme: str) -> None:
-    markdown = (
-        "- Level zero\n"
-        "  - Level one\n"
-        "    - Level two\n"
-        "      - Level three\n"
-        "- Back to root\n"
-    )
+    markdown = "- Level zero\n  - Level one\n    - Level two\n      - Level three\n- Back to root\n"
 
     lines = [line for line in _render_lines(markdown, code_theme=code_theme) if line]
 
@@ -89,13 +83,7 @@ def test_nested_bullets_preserve_soft_wrap_reflow_safety() -> None:
 
 
 def test_ordered_lists_and_horizontal_rules_remain_unchanged() -> None:
-    markdown = (
-        "1. First ordered\n"
-        "   - Nested bullet under ordered\n"
-        "2. Second ordered\n"
-        "\n"
-        "---\n"
-    )
+    markdown = "1. First ordered\n   - Nested bullet under ordered\n2. Second ordered\n\n---\n"
 
     lines = _render_lines(markdown, width=60)
 

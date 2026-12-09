@@ -157,9 +157,7 @@ def test_live_display_fails_closed_on_base_console_print_helpers(
     assert captured.out == ""
     assert captured.err == ""
 
-    notices = [
-        item for item in store.pre_turn_notices if isinstance(item, LifecycleNoticeItem)
-    ]
+    notices = [item for item in store.pre_turn_notices if isinstance(item, LifecycleNoticeItem)]
     assert len(notices) == 2
     assert "hello" in notices[0].message
     assert "a" in notices[1].message
@@ -265,7 +263,9 @@ def test_external_wake_hourglass_prompt_indicator() -> None:
     bar_plain = render_status_bar(store.world, cols=100, no_color=True).plain
     assert "⧗" in bar_plain
 
-    renderer = PrimaryStreamRenderer(io.StringIO(), cols=100, rows=24, glyph_mode="unicode", no_color=True)
+    renderer = PrimaryStreamRenderer(
+        io.StringIO(), cols=100, rows=24, glyph_mode="unicode", no_color=True
+    )
     session = StreamSession(store=store, reducer=reducer, renderer=renderer)
 
     empty_prompt = strip_ansi(session._build_composer_lines()[0][0])
@@ -349,9 +349,7 @@ def test_user_prompt_renders_backtick_quotes_and_user_images() -> None:
     assert len(w_children) == 1
 
     # Record user-role image from multimodal PromptMessageExtended and verify deduplication + no assistant header
-    tiny_png_b64 = (
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-    )
+    tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
     msg = PromptMessageExtended(
         role="user",
         content=[
@@ -865,6 +863,7 @@ async def test_workbench_ctrl_d_exit_prints_resume_on_dedicated_line(
         live_mode="workbench",
     )
     out = capsys.readouterr().out
-    assert "Ctrl+D received; exiting fast-agent session.\nResume with:\nfast-agent --resume sess-wb-999\n" in out
-
-
+    assert (
+        "Ctrl+D received; exiting fast-agent session.\nResume with:\nfast-agent --resume sess-wb-999\n"
+        in out
+    )

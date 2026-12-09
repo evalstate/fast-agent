@@ -114,17 +114,12 @@ class ToolCapabilitySheet:
         caret: int | None = None,
         initial_query: str = "",
         replace_partial: tuple[int, int] | None = None,
-        on_toggle_plugin_tools: Callable[
-            [str, bool], Awaitable[ToolCapabilityModel | str | None]
-        ]
+        on_toggle_plugin_tools: Callable[[str, bool], Awaitable[ToolCapabilityModel | str | None]]
         | None = None,
         on_refresh_mcp_cache: Callable[
             [str],
             Awaitable[
-                ToolCapabilityModel
-                | str
-                | None
-                | tuple[bool, ToolCapabilityModel | None, str]
+                ToolCapabilityModel | str | None | tuple[bool, ToolCapabilityModel | None, str]
             ],
         ]
         | None = None,
@@ -341,9 +336,7 @@ class ToolCapabilitySheet:
                 else item.matching_count
             )
             state_lbl = (
-                "● tools on"
-                if (group.plugin is None or group.plugin.enabled)
-                else "○ tools off"
+                "● tools on" if (group.plugin is None or group.plugin.enabled) else "○ tools off"
             )
             return f"plugin · {n_fn} fn · {state_lbl}"
         if group.kind == "provider":
@@ -402,9 +395,7 @@ class ToolCapabilitySheet:
             if net >= LARGE_STUB_TOKENS:
                 trail_slot = "state.attention"
 
-        marked: bool | None = (
-            (entry.python_name in self._staged) if entry.stageable else None
-        )
+        marked: bool | None = (entry.python_name in self._staged) if entry.stageable else None
         meta = ""
         if self._legacy_mode:
             tok_lbl = format_token_estimate(
@@ -444,9 +435,7 @@ class ToolCapabilitySheet:
                 else entry.name
             )
             meta_parts = (
-                [entry.source]
-                if entry.source == entry.tier
-                else [entry.source, entry.tier]
+                [entry.source] if entry.source == entry.tier else [entry.source, entry.tier]
             )
             if entry.stageable:
                 meta_parts.append(f"+{entry.net_tokens} tok")
@@ -483,8 +472,10 @@ class ToolCapabilitySheet:
         if group.kind == "plugin":
             p_state = group.plugin
             enabled = p_state.enabled if p_state is not None else True
-            tool_names = p_state.tool_names if p_state is not None else tuple(
-                e.python_name or e.name for e in group.entries
+            tool_names = (
+                p_state.tool_names
+                if p_state is not None
+                else tuple(e.python_name or e.name for e in group.entries)
             )
             status_txt = "● tools on" if enabled else "○ tools off"
             lines = [
@@ -569,9 +560,7 @@ class ToolCapabilitySheet:
                 staged_lbl = f"staged {len(self._staged)}"
             parts = [staged_lbl, f"{sign}{abs(net)} tok"]
             if before > 0 or after > 0:
-                parts.append(
-                    f"turn surface {_compact_tokens(before)} → {_compact_tokens(after)}"
-                )
+                parts.append(f"turn surface {_compact_tokens(before)} → {_compact_tokens(after)}")
             if net >= LARGE_STUB_TOKENS:
                 parts.append("◆ large definitions")
             return " · ".join(parts)
@@ -588,9 +577,7 @@ class ToolCapabilitySheet:
         if sent_tokens:
             parts.append(f"sent {_compact_tokens(sent_tokens)} tok/turn")
         if self._model.searchable_tokens:
-            parts.append(
-                f"searchable {_compact_tokens(self._model.searchable_tokens)} on demand"
-            )
+            parts.append(f"searchable {_compact_tokens(self._model.searchable_tokens)} on demand")
         return " · ".join(parts)
 
     def _build_echo(self) -> str | None:
@@ -608,9 +595,7 @@ class ToolCapabilitySheet:
         return preview or None
 
     def _build_hints(self, cur: _DisplayRow | None) -> str:
-        space_will_toggle = (
-            self._query == "" or self._focus == "list" or self._query.endswith(" ")
-        )
+        space_will_toggle = self._query == "" or self._focus == "list" or self._query.endswith(" ")
         on_group = cur is not None and cur.entry is None
         non_stageable_explore = (
             self._intent == "explore"
@@ -942,9 +927,7 @@ class ToolCapabilitySheet:
                     if isinstance(updated_model, ToolCapabilityModel):
                         self._model = updated_model
                     self._status = msg or (
-                        f"{server_name} tools refreshed"
-                        if ok
-                        else f"{server_name} refresh failed"
+                        f"{server_name} tools refreshed" if ok else f"{server_name} refresh failed"
                     )
                     self._status_kind = "info" if ok else "error"
                 elif isinstance(res, ToolCapabilityModel):
@@ -1010,6 +993,7 @@ class ToolPickerSheet(ToolCapabilitySheet):
     ) -> ToolPickerSheet:
         model = build_tool_capability_model(listing, surface, discovered=discovered_tools)
         return cls(model, intent="explore", _legacy_mode=True)
+
 
 class EventsPickerSheet:
     """Interactive live sheet for ``/events`` and ``/events select``."""
@@ -1278,7 +1262,9 @@ def _server_detail_lines(status: ServerStatus) -> list[tuple[str, str]]:
 
     policy_parts: list[str] = []
     if status.instructions_available:
-        state_w = "included" if status.instructions_included or status.instructions_enabled else "off"
+        state_w = (
+            "included" if status.instructions_included or status.instructions_enabled else "off"
+        )
         policy_parts.append(f"instructions: {state_w}")
     if status.roots_configured:
         policy_parts.append(f"roots: {status.roots_count or 0}")

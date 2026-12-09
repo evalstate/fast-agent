@@ -8,7 +8,10 @@ from rich.text import Text
 
 from fast_agent.config import Settings
 from fast_agent.constants import TERMINAL_BYTES_PER_TOKEN
-from fast_agent.mcp.tool_result_metadata import update_tool_result_display_metadata
+from fast_agent.mcp.tool_result_metadata import (
+    ToolResultDisplayMetadata,
+    update_tool_result_display_metadata,
+)
 from fast_agent.tools.durable_processes import DurableProcessSnapshot
 from fast_agent.tools.execution_environment import ShellExecutionResult
 from fast_agent.tools.shell_output import ShellOutputBuffer
@@ -42,7 +45,10 @@ class ShellDisplayController:
 
     @property
     def display(self) -> ConsoleDisplay:
-        if self._display_provider is not None and (resolved := self._display_provider()) is not None:
+        if (
+            self._display_provider is not None
+            and (resolved := self._display_provider()) is not None
+        ):
             return resolved
         return self._console_display
 
@@ -292,17 +298,22 @@ class ShellDisplayController:
                 tool_call_id=tool_use_id if show_tool_call_id else None,
             )
 
+        manages_viewport = bool(getattr(self.display, "manages_terminal_viewport", False))
         suppress_display = not (
-            (defer_display_to_tool_result or self.compact_summary_only()) and self.show_bash_output
+            manages_viewport
+            or (
+                (defer_display_to_tool_result or self.compact_summary_only())
+                and self.show_bash_output
+            )
         )
-        update_tool_result_display_metadata(
-            result,
-            {
-                "suppress_display": suppress_display,
-                "exit_code": shell_result.exit_code,
-                "output_line_count": output_state.output_line_count,
-            },
-        )
+        metadata: ToolResultDisplayMetadata = {
+            "suppress_display": suppress_display,
+            "exit_code": shell_result.exit_code,
+            "output_line_count": output_state.output_line_count,
+        }
+        if manages_viewport and not self.show_bash_output:
+            metadata["hide_output"] = True
+        update_tool_result_display_metadata(result, metadata)
         return result
 
     def finalize_running_process(
@@ -318,8 +329,12 @@ class ShellDisplayController:
     ) -> None:
         self.flush_live_tail(display_state)
         display_state.use_live_shell_display = False
-        if defer_display_to_tool_result:
-            update_tool_result_display_metadata(result, {"suppress_display": False})
+        manages_viewport = bool(getattr(self.display, "manages_terminal_viewport", False))
+        if defer_display_to_tool_result or manages_viewport:
+            meta: ToolResultDisplayMetadata = {"suppress_display": False}
+            if manages_viewport and not self.show_bash_output:
+                meta["hide_output"] = True
+            update_tool_result_display_metadata(result, meta)
             return
         self.display.show_managed_process_status(
             process_id=process_id,

@@ -118,12 +118,7 @@ def test_concurrent_child_batch_folding_and_monty_parsing() -> None:
     assert batch.completed_count == 2
 
     monty_out = (
-        "Script completed in 0.27s (2 calls)\n"
-        "Output:\n"
-        "line 1\n"
-        "line 2\n"
-        "Result:\n"
-        "{'total': 4}"
+        "Script completed in 0.27s (2 calls)\nOutput:\nline 1\nline 2\nResult:\n{'total': 4}"
     )
     finished = reducer.finish_sandbox_cell("sbx-1", result_text=monty_out)
     assert finished is cell
@@ -276,7 +271,9 @@ def test_live_display_end_to_end_ptc_no_duplicate_tools() -> None:
 
     # 3. Finish sandbox cell
     sbx_res = CallToolResult(
-        content=[TextContent(type="text", text="Script completed in 0.15s (2 calls)\nOutput:\nclean")]
+        content=[
+            TextContent(type="text", text="Script completed in 0.15s (2 calls)\nOutput:\nclean")
+        ]
     )
     display.show_tool_result(sbx_res, name="dev", tool_name="exec_sandbox", tool_call_id="tu-1")
 
@@ -352,10 +349,20 @@ def test_untrusted_escape_sanitization_at_reducer_boundaries() -> None:
     reducer.finalize_prose()
 
     for item in store.all_items():
-        for attr in ("text", "body", "sender", "message", "result_text", "markdown_text", "plain_text"):
+        for attr in (
+            "text",
+            "body",
+            "sender",
+            "message",
+            "result_text",
+            "markdown_text",
+            "plain_text",
+        ):
             val = getattr(item, attr, None)
             if isinstance(val, str):
-                assert "\x1b" not in val, f"Raw ESC leaked into {type(item).__name__}.{attr}: {val!r}"
+                assert "\x1b" not in val, (
+                    f"Raw ESC leaked into {type(item).__name__}.{attr}: {val!r}"
+                )
                 assert "\r" not in val
 
     proses = [i for i in store.all_items() if isinstance(i, AssistantProseItem)]
@@ -478,12 +485,8 @@ def test_hc_parser_info_and_real_subcommands() -> None:
     assert parse_hc_shell_commands("hc get") == [
         ParsedHcCommand(kind="info", subcmd="get", targets=())
     ]
-    assert parse_hc_shell_commands("hc events") == [
-        ParsedHcCommand(kind="info", subcmd="events")
-    ]
-    assert parse_hc_shell_commands("hc schema") == [
-        ParsedHcCommand(kind="info", subcmd="schema")
-    ]
+    assert parse_hc_shell_commands("hc events") == [ParsedHcCommand(kind="info", subcmd="events")]
+    assert parse_hc_shell_commands("hc schema") == [ParsedHcCommand(kind="info", subcmd="schema")]
     assert parse_hc_shell_commands("hc --licenses") == [
         ParsedHcCommand(kind="info", subcmd="--licenses")
     ]
@@ -554,4 +557,3 @@ def test_set_model_and_assistant_message_strip_display_suffixes() -> None:
         output_tokens=20,
     )
     assert store.world.model == "gemini-4-neon"
-

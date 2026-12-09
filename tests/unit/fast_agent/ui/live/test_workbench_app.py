@@ -35,6 +35,7 @@ from fast_agent.ui.live.model import (
     UserPromptItem,
 )
 from fast_agent.ui.live.reducer import ActivityReducer
+from fast_agent.ui.live.sheet_host import ElicitationInteractiveSheet
 from fast_agent.ui.live.widgets import (
     AssistantProseWidget,
     ChromeStatic,
@@ -113,13 +114,10 @@ def test_parse_elicitation_schema_and_format_result() -> None:
     assert by_name["confirm"].kind == "boolean"
     assert by_name["tags"].kind == "multi_enum"
 
-    assert (
-        format_elicitation_result(
-            ElicitationResponsePayload(action="accept", data={"name": "demo"}),
-            has_schema=True,
-        )
-        == json.dumps({"name": "demo"})
-    )
+    assert format_elicitation_result(
+        ElicitationResponsePayload(action="accept", data={"name": "demo"}),
+        has_schema=True,
+    ) == json.dumps({"name": "demo"})
     assert (
         format_elicitation_result(
             ElicitationResponsePayload(action="accept", data={"response": "hello"}),
@@ -128,9 +126,7 @@ def test_parse_elicitation_schema_and_format_result() -> None:
         == "hello"
     )
     assert (
-        format_elicitation_result(
-            ElicitationResponsePayload(action="decline"), has_schema=True
-        )
+        format_elicitation_result(ElicitationResponsePayload(action="decline"), has_schema=True)
         == "__DECLINED__"
     )
     assert (
@@ -140,9 +136,7 @@ def test_parse_elicitation_schema_and_format_result() -> None:
         == "__DISABLE_SERVER__"
     )
     assert (
-        format_elicitation_result(
-            ElicitationResponsePayload(action="cancel"), has_schema=True
-        )
+        format_elicitation_result(ElicitationResponsePayload(action="cancel"), has_schema=True)
         == "__CANCELLED__"
     )
 
@@ -562,6 +556,7 @@ async def test_hc_paste_trailing_enter_preserves_draft_and_does_not_submit_elici
         # Sheet must STILL be open and unresolved, and input value untouched!
         assert not elicit_task.done()
         assert store.active_elicitation is req
+        assert isinstance(sheet_widget.host.sheet, ElicitationInteractiveSheet)
         assert sheet_widget.host.sheet._values["env"] == "prod"
         assert len(store.queued_inputs) == 2
 
@@ -800,7 +795,7 @@ async def test_reasoning_widget_zero_doubling_and_markdown_table_in_workbench() 
         # While streaming in calm mode, body MUST stay hidden (zero doubling!)
         assert body.display is False
         hdr_plain = str(hdr.render())
-        assert "▸ thinking…" in hdr_plain
+        assert "▸" in hdr_plain and "thinking…" in hdr_plain
         assert "Guided Eagle past rocks" in hdr_plain
         assert "**" not in hdr_plain
 
@@ -848,7 +843,9 @@ async def test_workbench_opens_at_bottom_col0_composer_and_pill_hover_nav() -> N
                 streaming=False,
                 duration_s=1.2,
             ),
-            AssistantProseItem(item_id="a1", turn_id="t1", markdown_text=long_prose, finalized=True),
+            AssistantProseItem(
+                item_id="a1", turn_id="t1", markdown_text=long_prose, finalized=True
+            ),
         ],
     )
     t2 = TurnRecord(
@@ -870,7 +867,12 @@ async def test_workbench_opens_at_bottom_col0_composer_and_pill_hover_nav() -> N
                 result_summary="3 hits",
                 result_text="Hit 1: Sea of Tranquility coordinates",
             ),
-            AssistantProseItem(item_id="a2", turn_id="t2", markdown_text="Landed at Tranquility Base.", finalized=True),
+            AssistantProseItem(
+                item_id="a2",
+                turn_id="t2",
+                markdown_text="Landed at Tranquility Base.",
+                finalized=True,
+            ),
         ],
     )
     store.turns = [t1, t2]
@@ -898,12 +900,14 @@ async def test_workbench_opens_at_bottom_col0_composer_and_pill_hover_nav() -> N
         # 3. Hover highlights expandable pill to pill.active without mutating expansion
         tool_w = app.query_one(ToolRowWidget)
         idle_hdr = tool_w._render_header()
-        assert any("bright_black" in str(sp.style) and "reverse" in str(sp.style) for sp in idle_hdr.spans)
+        assert any("cyan" in str(sp.style) and "bold" not in str(sp.style) for sp in idle_hdr.spans)
+        assert not any("reverse" in str(sp.style) for sp in idle_hdr.spans)
         await pilot.hover(ToolRowWidget)
         await pilot.pause()
         assert tool_w._hovered is True
         active_hdr = tool_w._render_header()
-        assert any("cyan" in str(sp.style) and "reverse" in str(sp.style) for sp in active_hdr.spans)
+        assert any("bold" in str(sp.style) and "cyan" in str(sp.style) for sp in active_hdr.spans)
+        assert not any("reverse" in str(sp.style) for sp in active_hdr.spans)
 
         # 4. Keyboard Shift+Up -> focuses latest expandable pill; Up -> previous pill; Down -> latest -> Down -> composer!
         await pilot.press("shift+up")
@@ -914,7 +918,7 @@ async def test_workbench_opens_at_bottom_col0_composer_and_pill_hover_nav() -> N
         await pilot.press("enter")
         await pilot.pause()
         assert tool_w.item.expanded is True
-        assert "▾ search" in tool_w._render_header().plain
+        assert "▾" in tool_w._render_header().plain and "searched" in tool_w._render_header().plain
 
         await pilot.press("up")
         await pilot.pause()
@@ -966,10 +970,19 @@ async def test_final_answer_divider_after_machinery_and_failed_sandbox_fold() ->
         ended_at=2.0,
         items=[
             UserPromptItem(item_id="u2", turn_id="t2", text="check repo"),
-            AssistantProseItem(item_id="a_mid", turn_id="t2", markdown_text="Checking files first.", finalized=True),
+            AssistantProseItem(
+                item_id="a_mid", turn_id="t2", markdown_text="Checking files first.", finalized=True
+            ),
             failed_sbx,
-            ReasoningItem(item_id="th_zero", turn_id="t2", text="Quick", streaming=False, duration_s=0.0003),
-            AssistantProseItem(item_id="a_final", turn_id="t2", markdown_text="Final summary ready.", finalized=True),
+            ReasoningItem(
+                item_id="th_zero", turn_id="t2", text="Quick", streaming=False, duration_s=0.0003
+            ),
+            AssistantProseItem(
+                item_id="a_final",
+                turn_id="t2",
+                markdown_text="Final summary ready.",
+                finalized=True,
+            ),
         ],
     )
     store.turns = [t1, t2]
@@ -982,7 +995,7 @@ async def test_final_answer_divider_after_machinery_and_failed_sandbox_fold() ->
 
         # 1. Sub-5ms thought omits "0ms" and aligns with `──` rail anchor
         rw = app.query_one(ReasoningWidget)
-        assert rw._render_header().plain.strip() == "─ ▸ thought"
+        assert rw._render_header().plain.strip() == "▸ ∴ thought"
 
         # 2. Pre-tool prose is subdued, while concluding answer is bright with zero `▎◀` header clutter!
         prose_widgets = list(app.query(AssistantProseWidget))
@@ -1002,8 +1015,8 @@ async def test_final_answer_divider_after_machinery_and_failed_sandbox_fold() ->
         await pilot.pause()
         assert sbx_w.query_one("#sbx-code", PayloadStatic).display is False
         assert sbx_w.query_one("#sbx-error", PayloadStatic).display is False
-        assert sbx_w.query_one("#sbx-seal", ChromeStatic).display is True
-
+        assert sbx_w.query_one("#sbx-seal", ChromeStatic).display is False
+        assert "ZeroDivisionError" in sbx_w._render_header().plain
 
 
 @pytest.mark.asyncio
@@ -1043,7 +1056,9 @@ async def test_mcp_connect_and_connect_alias_dispatch(monkeypatch: pytest.Monkey
         if on_progress is not None:
             await on_progress(f"Starting MCP server {srv_name}…")
             if request.target.url:
-                await on_progress("Open this link to authorize: https://example.test/oauth/authorize?code=123")
+                await on_progress(
+                    "Open this link to authorize: https://example.test/oauth/authorize?code=123"
+                )
         out = CommandOutcome()
         out.add_message(
             f"Connected MCP server '{srv_name}' (3 tools attached).",
@@ -1102,7 +1117,9 @@ async def test_mcp_connect_and_connect_alias_dispatch(monkeypatch: pytest.Monkey
     assert res_url.handled is True
     assert len(connected_calls) == 2
     assert connected_calls[1]["trigger_oauth"] is True
-    assert any("https://example.test/oauth/authorize" in m.plain_text() for m in io.emitted_messages)
+    assert any(
+        "https://example.test/oauth/authorize" in m.plain_text() for m in io.emitted_messages
+    )
 
 
 @pytest.mark.asyncio
@@ -1269,21 +1286,17 @@ async def test_live_composer_rule_breaks_with_conduit_and_aligns_sandbox_and_tho
         sbx_seal = sbx_w._render_seal().plain
         rw_hdr = rw._render_header().plain
 
-        # Both headers anchor at col 0 with 1-char `─`, pills start at col 1, chevrons at col 2, labels at col 4
-        assert sbx_hdr.startswith("─ ▸ python (sandbox)")
-        assert rw_hdr.startswith("─ ▸ thought 37.3s")
-        assert sbx_hdr.index("python") == 4
-        assert rw_hdr.index("thought") == 4
+        # Both headers share the unified sympathetic step grammar: focus at 0, chevron at 1, glyph at 3
+        assert sbx_hdr.startswith(" ▸ ✓ read server.ts")
+        assert rw_hdr.startswith(" ▸ ∴ thought 37.3s")
+        assert sbx_hdr.index("✓") == 3
+        assert rw_hdr.index("∴") == 3
 
-        # Branch `╰─` and seal `✓` both sit at col 1, and their text (`stdout`, `189ms`) starts at col 4!
-        assert sbx_stdout.startswith(" ╰─ stdout")
-        assert sbx_stdout.index("╰") == 1
-        assert sbx_stdout.index("stdout") == 4
-        assert sbx_seal.startswith(" ✓  189ms · printed 67 lines")
-        assert sbx_seal.index("✓") == 1
-        assert sbx_seal.index("189ms") == 4
-        # ReasoningWidget has top margin=1 so it never collides flush against the sandbox seal
-        assert rw.styles.margin.top == 1
+        # Open sandbox seal carries stats without duplicate state glyph; closed ReasoningWidget sits tight (margin 0)
+        assert sbx_stdout.startswith(" ╰─ ▸ stdout")
+        assert sbx_seal.startswith("189ms · printed 67 lines")
+        assert sbx_w.has_class("-open")
+        assert rw.styles.margin.top == 0
 
 
 @pytest.mark.asyncio
@@ -1312,7 +1325,9 @@ async def test_final_prose_stays_bright_after_trailing_reasoning_and_rich_footer
         # -> finalize -> clickable rich footer (citations / Mermaid link)
         reducer.begin_turn("implement oauth scopes", agent_name="agent")
         with display.streaming_assistant_message(name="agent", model="gemini-4-carbon") as h:
-            h.update_chunk(StreamChunk(text="Let me inspect OAuthScopes.ts first.", is_reasoning=False))
+            h.update_chunk(
+                StreamChunk(text="Let me inspect OAuthScopes.ts first.", is_reasoning=False)
+            )
             await pilot.pause()
             h.handle_tool_event(
                 "start",
@@ -1424,7 +1439,9 @@ async def test_minimal_disclosure_mode_collapses_sandbox_code_in_workbench_and_s
         code='print(slice_file("src/fast_agent/ui/live/renderers.py", 1, 80))\nprint(slice_file("src/fast_agent/ui/live/widgets.py", 1, 80))\n',
         agent_name="agent",
     )
-    reducer.finish_sandbox_cell("sbx-1", result_text="lines...\n" * 160, is_error=False, duration_ms=220.0)
+    reducer.finish_sandbox_cell(
+        "sbx-1", result_text="lines...\n" * 160, is_error=False, duration_ms=220.0
+    )
 
     # Hop 2: thought + another read
     reducer.append_reasoning("Check stream_session too", agent_name="agent")
@@ -1434,18 +1451,26 @@ async def test_minimal_disclosure_mode_collapses_sandbox_code_in_workbench_and_s
         code='print(slice_file("src/fast_agent/ui/live/stream_session.py", 1, 50))\n',
         agent_name="agent",
     )
-    reducer.finish_sandbox_cell("sbx-2", result_text="lines...\n" * 50, is_error=False, duration_ms=140.0)
+    reducer.finish_sandbox_cell(
+        "sbx-2", result_text="lines...\n" * 50, is_error=False, duration_ms=140.0
+    )
 
     # Hop 3: thought + explicit file edits + shell test run
     reducer.append_reasoning("Apply edits and run pytest", agent_name="agent")
     reducer.seal_reasoning()
     reducer.start_sandbox_cell("sbx-3", code="# edit and test", agent_name="agent")
     reducer.start_sandbox_child_call(
-        "c-ed1", "edit_file", {"path": "src/fast_agent/ui/live/renderers.py"}, parent_tool_use_id="sbx-3"
+        "c-ed1",
+        "edit_file",
+        {"path": "src/fast_agent/ui/live/renderers.py"},
+        parent_tool_use_id="sbx-3",
     )
     reducer.finish_sandbox_child_call("c-ed1", duration_ms=30.0)
     reducer.start_sandbox_child_call(
-        "c-ed2", "edit_file", {"path": "src/fast_agent/ui/live/widgets.py"}, parent_tool_use_id="sbx-3"
+        "c-ed2",
+        "edit_file",
+        {"path": "src/fast_agent/ui/live/widgets.py"},
+        parent_tool_use_id="sbx-3",
     )
     reducer.finish_sandbox_child_call("c-ed2", duration_ms=30.0)
     reducer.start_sandbox_child_call(
@@ -1517,6 +1542,7 @@ async def test_minimal_disclosure_mode_collapses_sandbox_code_in_workbench_and_s
         await pilot.pause()
         assert app.disclosure == "calm"
         assert len(app.query(MinimalRollupWidget)) == 0
+
 
 @pytest.mark.asyncio
 async def test_single_bar_startup_dim_shortcuts_mcp_alerts_and_live_keymap_card() -> None:
@@ -1710,7 +1736,9 @@ async def test_wrapped_user_prompt_rail_hc_subagent_rollup_and_cache_warmth() ->
         rendered_strips = payload.render_lines(payload.size.region)
         assert len(rendered_strips) >= 8
         for strip in rendered_strips:
-            assert strip.text.startswith("▎ "), f"missing user rail on wrapped widget row: {strip.text!r}"
+            assert strip.text.startswith("▎ "), (
+                f"missing user rail on wrapped widget row: {strip.text!r}"
+            )
         for y in range(payload.size.height):
             assert "▎" not in payload.render_line(y).text
 
@@ -1720,9 +1748,13 @@ async def test_wrapped_user_prompt_rail_hc_subagent_rollup_and_cache_warmth() ->
     hc_reducer.begin_turn("coordinate workers", agent_name="agent")
 
     c1 = hc_reducer.start_sandbox_cell("sbx-1", code="", agent_name="agent")
-    hc_reducer.start_sandbox_child_call("c1a", "shell", {"command": "hc --skill"}, parent_tool_use_id="sbx-1")
+    hc_reducer.start_sandbox_child_call(
+        "c1a", "shell", {"command": "hc --skill"}, parent_tool_use_id="sbx-1"
+    )
     hc_reducer.finish_sandbox_child_call("c1a", duration_ms=50, result_text="skill docs")
-    hc_reducer.start_sandbox_child_call("c1b", "shell", {"command": "git status -sb"}, parent_tool_use_id="sbx-1")
+    hc_reducer.start_sandbox_child_call(
+        "c1b", "shell", {"command": "git status -sb"}, parent_tool_use_id="sbx-1"
+    )
     hc_reducer.finish_sandbox_child_call("c1b", duration_ms=60, result_text="## main")
     hc_reducer.finish_sandbox_cell("sbx-1", result_text="Script completed in 0.1s")
 
@@ -1731,24 +1763,34 @@ async def test_wrapped_user_prompt_rail_hc_subagent_rollup_and_cache_warmth() ->
         code="slice_file('src/console.py', 1, 50)\nslice_file('src/runner.py', 1, 50)",
         agent_name="agent",
     )
-    hc_reducer.start_sandbox_child_call("c2a", "shell", {"command": "hc templates"}, parent_tool_use_id="sbx-2")
+    hc_reducer.start_sandbox_child_call(
+        "c2a", "shell", {"command": "hc templates"}, parent_tool_use_id="sbx-2"
+    )
     hc_reducer.finish_sandbox_child_call("c2a", duration_ms=40, result_text="")
-    hc_reducer.start_sandbox_child_call("c2b", "shell", {"command": "hc ls --table"}, parent_tool_use_id="sbx-2")
+    hc_reducer.start_sandbox_child_call(
+        "c2b", "shell", {"command": "hc ls --table"}, parent_tool_use_id="sbx-2"
+    )
     hc_reducer.finish_sandbox_child_call("c2b", duration_ms=40, result_text="")
-    hc_reducer.finish_sandbox_cell("sbx-2", result_text="Script completed in 1.5s", duration_ms=1500)
+    hc_reducer.finish_sandbox_cell(
+        "sbx-2", result_text="Script completed in 1.5s", duration_ms=1500
+    )
 
     hc_reducer.start_sandbox_cell("sbx-3", code="", agent_name="agent")
     hc_reducer.start_sandbox_child_call(
         "c3a",
         "shell",
-        {"command": "hc run --bg --name w1-tty -- fast-agent go --name w1-tty --model copilot.gemini-4-neon"},
+        {
+            "command": "hc run --bg --name w1-tty -- fast-agent go --name w1-tty --model copilot.gemini-4-neon"
+        },
         parent_tool_use_id="sbx-3",
     )
     hc_reducer.finish_sandbox_child_call("c3a", duration_ms=120, result_text="started")
     hc_reducer.start_sandbox_child_call(
         "c3b",
         "shell",
-        {"command": "hc run --bg --name w2-tty -- fast-agent go --name w2-tty --model copilot.gemini-4-neon"},
+        {
+            "command": "hc run --bg --name w2-tty -- fast-agent go --name w2-tty --model copilot.gemini-4-neon"
+        },
         parent_tool_use_id="sbx-3",
     )
     hc_reducer.finish_sandbox_child_call("c3b", duration_ms=120, result_text="started")
@@ -1783,7 +1825,9 @@ async def test_wrapped_user_prompt_rail_hc_subagent_rollup_and_cache_warmth() ->
         duration_ms=30100,
         result_text="exit_code=None status=running process_id=process-31",
     )
-    hc_reducer.finish_sandbox_cell("sbx-5", result_text="Script completed in 30.1s", duration_ms=30100)
+    hc_reducer.finish_sandbox_cell(
+        "sbx-5", result_text="Script completed in 30.1s", duration_ms=30100
+    )
 
     hc_reducer.start_sandbox_cell("sbx-6", code="", agent_name="agent")
     hc_reducer.start_sandbox_child_call(
@@ -1797,7 +1841,9 @@ async def test_wrapped_user_prompt_rail_hc_subagent_rollup_and_cache_warmth() ->
 
     live_rollup = [
         r.plain
-        for r in render_minimal_machinery_rollup(hc_store.turns[0].items[1:], cols=100, no_color=True)
+        for r in render_minimal_machinery_rollup(
+            hc_store.turns[0].items[1:], cols=100, no_color=True
+        )
     ]
     assert live_rollup == [
         " ✓ ran git status -sb",
@@ -1808,7 +1854,9 @@ async def test_wrapped_user_prompt_rail_hc_subagent_rollup_and_cache_warmth() ->
     ]
 
     hc_reducer.finish_sandbox_child_call("c6", duration_ms=10000, result_text="idle")
-    hc_reducer.finish_sandbox_cell("sbx-6", result_text="Script completed in 10.0s", duration_ms=10000)
+    hc_reducer.finish_sandbox_cell(
+        "sbx-6", result_text="Script completed in 10.0s", duration_ms=10000
+    )
 
     hc_reducer.start_sandbox_cell("sbx-7", code="", agent_name="agent")
     hc_reducer.start_sandbox_child_call(
@@ -1820,12 +1868,17 @@ async def test_wrapped_user_prompt_rail_hc_subagent_rollup_and_cache_warmth() ->
     )
     hc_reducer.finish_sandbox_child_call("c7b", duration_ms=100, result_text="screen 2")
     hc_reducer.start_sandbox_child_call(
-        "c7c", "shell", {"command": "hc kill w1-tty w2-tty && hc rm w1-tty w2-tty"}, parent_tool_use_id="sbx-7"
+        "c7c",
+        "shell",
+        {"command": "hc kill w1-tty w2-tty && hc rm w1-tty w2-tty"},
+        parent_tool_use_id="sbx-7",
     )
     hc_reducer.finish_sandbox_child_call("c7c", duration_ms=100, result_text="removed")
     hc_reducer.finish_sandbox_cell("sbx-7", result_text="Script completed in 0.3s")
 
-    done_texts = render_minimal_machinery_rollup(hc_store.turns[0].items[1:], cols=100, no_color=False)
+    done_texts = render_minimal_machinery_rollup(
+        hc_store.turns[0].items[1:], cols=100, no_color=False
+    )
     done_plain = [r.plain for r in done_texts]
     assert done_plain == [
         " ✓ ran git status -sb",
@@ -2087,10 +2140,14 @@ async def test_minimal_rollup_inline_chevron_expand_and_collapse_handles() -> No
     reducer.begin_turn("Inspect and edit widgets", agent_name="dev")
     reducer.append_reasoning("Checking minimal rollup handles.", agent_name="dev")
     reducer.seal_reasoning(token_count=24)
-    reducer.start_tool_call("read", {"path": "src/fast_agent/ui/live/widgets.py"}, tool_use_id="t-1", agent_name="dev")
+    reducer.start_tool_call(
+        "read", {"path": "src/fast_agent/ui/live/widgets.py"}, tool_use_id="t-1", agent_name="dev"
+    )
     reducer.finish_tool_call("t-1", result_text="file contents", duration_ms=150.0)
     reducer.start_sandbox_cell("sbx-1", "print('ok')", agent_name="dev")
-    reducer.finish_sandbox_cell("sbx-1", result_text="Script completed in 0.4s\nOutput:\nok", duration_ms=400.0)
+    reducer.finish_sandbox_cell(
+        "sbx-1", result_text="Script completed in 0.4s\nOutput:\nok", duration_ms=400.0
+    )
     reducer.append_prose("Done updating minimal rollup handles.", agent_name="dev")
     reducer.finalize_prose(agent_name="dev")
     reducer.end_turn(exit_code=0)
@@ -2153,7 +2210,6 @@ async def test_minimal_rollup_inline_chevron_expand_and_collapse_handles() -> No
         await pilot.pause()
         assert rollup_w.expanded is False
         assert app.query_one("#live-composer", LiveComposer).text == ""
-
 
 
 @pytest.mark.asyncio
@@ -2307,7 +2363,8 @@ async def test_workbench_app_focus_restores_composer_when_unfocused() -> None:
             sync_calls += 1
             return False
 
-        app._driver._sync_pty_size = _fake_sync_pty_size  # type: ignore[attr-defined]
+        assert app._driver is not None
+        app._driver._sync_pty_size = _fake_sync_pty_size  # ty: ignore[missing-attribute]
         app._last_focused_on_app_blur = None
         app.screen.set_focus(None)
         await pilot.pause()
@@ -2329,9 +2386,9 @@ async def test_hangup_safe_driver_disables_mode_2048_and_resize_avoids_raw_clear
     if _HANGUP_SAFE_LINUX_DRIVER_CLS is not None:
         drv = _HANGUP_SAFE_LINUX_DRIVER_CLS.__new__(_HANGUP_SAFE_LINUX_DRIVER_CLS)
         written: list[str] = []
-        drv.write = written.append  # type: ignore[method-assign]
-        drv._query_in_band_window_resize()
-        drv._enable_in_band_window_resize()
+        drv.write = lambda data: written.append(data)
+        drv._query_in_band_window_resize()  # ty: ignore[missing-attribute]
+        drv._enable_in_band_window_resize()  # ty: ignore[missing-attribute]
         assert written == []
 
     # WorkbenchApp must not hook on_resize before App._on_resize, and _after_screen_resized
@@ -2347,6 +2404,7 @@ async def test_hangup_safe_driver_disables_mode_2048_and_resize_avoids_raw_clear
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
         written_on_resize: list[str] = []
+        assert app._driver is not None
         orig_write = app._driver.write
         monkeypatch.setattr(
             app._driver,
@@ -2453,6 +2511,8 @@ async def test_peer_card_minimal_mode_chevron_expand_collapse_and_f3_cycle() -> 
         assert "hc · worker-1" in str(calm_hdr_render)
         assert "◈" not in str(calm_hdr_render)
         assert any(getattr(sp.style, "reverse", False) for sp in calm_hdr_render.spans)
+
+
 @pytest.mark.asyncio
 async def test_keyboard_navigation_full_multiturn_tour() -> None:
     """Full multi-turn keyboard navigation tour: Tab/Shift+Tab, arrows/jk, Enter/Space/rl/lh, parent fold, Esc, type-anywhere."""
@@ -2688,7 +2748,15 @@ async def test_mouse_wheel_scrolling_over_child_widgets_releases_sticky_bottom()
 
         child_w.post_message(
             events.MouseScrollUp(
-                child_w, x=20, y=8, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+                child_w,
+                x=20,
+                y=8,
+                delta_x=0,
+                delta_y=0,
+                button=0,
+                shift=False,
+                meta=False,
+                ctrl=False,
             )
         )
         await pilot.pause(0.05)
@@ -2707,7 +2775,15 @@ async def test_mouse_wheel_scrolling_over_child_widgets_releases_sticky_bottom()
         composer_w = app.query_one("#live-composer")
         composer_w.post_message(
             events.MouseScrollUp(
-                composer_w, x=10, y=22, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+                composer_w,
+                x=10,
+                y=22,
+                delta_x=0,
+                delta_y=0,
+                button=0,
+                shift=False,
+                meta=False,
+                ctrl=False,
             )
         )
         await pilot.pause(0.05)
@@ -2718,7 +2794,15 @@ async def test_mouse_wheel_scrolling_over_child_widgets_releases_sticky_bottom()
         for _ in range(5):
             child_w.post_message(
                 events.MouseScrollDown(
-                    child_w, x=20, y=8, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+                    child_w,
+                    x=20,
+                    y=8,
+                    delta_x=0,
+                    delta_y=0,
+                    button=0,
+                    shift=False,
+                    meta=False,
+                    ctrl=False,
                 )
             )
         await pilot.pause(0.05)
@@ -2835,7 +2919,9 @@ async def test_idle_external_wake_refreshes_at_1hz(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.asyncio
-async def test_fallback_wheel_routing_outside_transcript_no_double_scroll_and_inspector_isolated() -> None:
+async def test_fallback_wheel_routing_outside_transcript_no_double_scroll_and_inspector_isolated() -> (
+    None
+):
     """Fallback wheel routing handles Screen/#keybar/out-of-bounds SGR coords without double-scrolling or hijacking #inspector-panel."""
     from textual import events
     from textual.containers import VerticalScroll
@@ -2861,7 +2947,15 @@ async def test_fallback_wheel_routing_outside_transcript_no_double_scroll_and_in
         y0 = scroll.scroll_y
         scroll.post_message(
             events.MouseScrollUp(
-                scroll, x=10, y=5, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+                scroll,
+                x=10,
+                y=5,
+                delta_x=0,
+                delta_y=0,
+                button=0,
+                shift=False,
+                meta=False,
+                ctrl=False,
             )
         )
         await pilot.pause(0.05)
@@ -2872,7 +2966,15 @@ async def test_fallback_wheel_routing_outside_transcript_no_double_scroll_and_in
         keybar = app.query_one("#keybar")
         keybar.post_message(
             events.MouseScrollUp(
-                keybar, x=5, y=0, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+                keybar,
+                x=5,
+                y=0,
+                delta_x=0,
+                delta_y=0,
+                button=0,
+                shift=False,
+                meta=False,
+                ctrl=False,
             )
         )
         await pilot.pause(0.05)
@@ -2882,7 +2984,15 @@ async def test_fallback_wheel_routing_outside_transcript_no_double_scroll_and_in
         # 3. Wheel scroll on Screen routes to #transcript-scroll
         app.screen.post_message(
             events.MouseScrollUp(
-                app.screen, x=0, y=0, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+                app.screen,
+                x=0,
+                y=0,
+                delta_x=0,
+                delta_y=0,
+                button=0,
+                shift=False,
+                meta=False,
+                ctrl=False,
             )
         )
         await pilot.pause(0.05)
@@ -2892,7 +3002,15 @@ async def test_fallback_wheel_routing_outside_transcript_no_double_scroll_and_in
         # 4. Out-of-bounds pre-resize SGR wheel coords posted to App still scroll transcript & keep focus
         app.post_message(
             events.MouseScrollUp(
-                app, x=220, y=60, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+                None,
+                x=220,
+                y=60,
+                delta_x=0,
+                delta_y=0,
+                button=0,
+                shift=False,
+                meta=False,
+                ctrl=False,
             )
         )
         await pilot.pause(0.05)
@@ -2903,7 +3021,15 @@ async def test_fallback_wheel_routing_outside_transcript_no_double_scroll_and_in
         # Out-of-bounds MouseScrollDown also scrolls back down
         app.post_message(
             events.MouseScrollDown(
-                app, x=220, y=60, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+                None,
+                x=220,
+                y=60,
+                delta_x=0,
+                delta_y=0,
+                button=0,
+                shift=False,
+                meta=False,
+                ctrl=False,
             )
         )
         await pilot.pause(0.05)
@@ -2917,12 +3043,28 @@ async def test_fallback_wheel_routing_outside_transcript_no_double_scroll_and_in
         y_before_inspector = scroll.scroll_y
         inspector.post_message(
             events.MouseScrollUp(
-                inspector, x=5, y=5, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+                inspector,
+                x=5,
+                y=5,
+                delta_x=0,
+                delta_y=0,
+                button=0,
+                shift=False,
+                meta=False,
+                ctrl=False,
             )
         )
         inspector.post_message(
             events.MouseScrollDown(
-                inspector, x=5, y=5, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+                inspector,
+                x=5,
+                y=5,
+                delta_x=0,
+                delta_y=0,
+                button=0,
+                shift=False,
+                meta=False,
+                ctrl=False,
             )
         )
         await pilot.pause(0.05)
@@ -2946,15 +3088,15 @@ def test_hangup_safe_driver_disables_focus_reporting_only_in_herdr(
     def _make_driver() -> tuple[Any, list[str]]:
         drv = _HANGUP_SAFE_LINUX_DRIVER_CLS.__new__(_HANGUP_SAFE_LINUX_DRIVER_CLS)
         written: list[str] = []
-        drv._hung_up = False
-        drv._suspended = False
-        drv._loop = None
-        drv._last_pty_size = None
-        drv._writer_thread = None
-        drv.write = written.append  # type: ignore[method-assign]
-        drv.flush = lambda: None  # type: ignore[method-assign]
-        drv._get_terminal_size = lambda: (100, 30)  # type: ignore[method-assign]
-        drv._sync_pty_size = lambda: False  # type: ignore[method-assign]
+        drv._hung_up = False  # ty: ignore[missing-attribute]
+        drv._suspended = False  # ty: ignore[missing-attribute]
+        drv._loop = None  # ty: ignore[invalid-assignment]
+        drv._last_pty_size = None  # ty: ignore[missing-attribute]
+        drv._writer_thread = None  # ty: ignore[missing-attribute]
+        drv.write = lambda data: written.append(data)
+        drv.flush = lambda: None
+        drv._get_terminal_size = lambda: (100, 30)  # ty: ignore[missing-attribute]
+        drv._sync_pty_size = lambda: False  # ty: ignore[missing-attribute]
         return drv, written
 
     monkeypatch.setenv("HC_TERMINAL_ID", "t999")
@@ -2974,7 +3116,9 @@ def test_hangup_safe_driver_disables_focus_reporting_only_in_herdr(
 
 
 @pytest.mark.asyncio
-async def test_tab_from_composer_on_long_reply_releases_sticky_bottom_and_stays_scrolled_up() -> None:
+async def test_tab_from_composer_on_long_reply_releases_sticky_bottom_and_stays_scrolled_up() -> (
+    None
+):
     """Tab from empty composer onto an off-screen expandable releases _sticky_bottom and stays scrolled up."""
     from textual.containers import VerticalScroll
 
@@ -2982,7 +3126,9 @@ async def test_tab_from_composer_on_long_reply_releases_sticky_bottom_and_stays_
     reducer = ActivityReducer(store)
 
     reducer.begin_turn("Inspect logs", agent_name="dev")
-    reducer.start_tool_call("read_file", {"path": "app.log"}, tool_use_id="call-1", agent_name="dev")
+    reducer.start_tool_call(
+        "read_file", {"path": "app.log"}, tool_use_id="call-1", agent_name="dev"
+    )
     reducer.finish_tool_call("call-1", result_text="ok")
     long_reply = "\n".join(f"Answer line {i}: detailed explanation content." for i in range(60))
     reducer.append_prose(long_reply, agent_name="dev")
@@ -3012,14 +3158,18 @@ async def test_tab_from_composer_on_long_reply_releases_sticky_bottom_and_stays_
 
 
 @pytest.mark.asyncio
-async def test_tab_walks_all_expandables_shift_tab_steps_forward_and_unfocused_tab_focuses_latest() -> None:
+async def test_tab_walks_all_expandables_shift_tab_steps_forward_and_unfocused_tab_focuses_latest() -> (
+    None
+):
     """Repeated Tab walks latest -> older -> ... -> composer; Shift+Tab steps forward; Tab with focused=None focuses latest."""
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
 
     for idx in range(1, 4):
         reducer.begin_turn(f"Turn {idx}", agent_name="dev")
-        reducer.start_tool_call("search", {"q": f"q{idx}"}, tool_use_id=f"c-{idx}", agent_name="dev")
+        reducer.start_tool_call(
+            "search", {"q": f"q{idx}"}, tool_use_id=f"c-{idx}", agent_name="dev"
+        )
         reducer.finish_tool_call(f"c-{idx}", result_text=f"res {idx}")
         reducer.append_prose(f"Reply {idx}.", agent_name="dev")
         reducer.finalize_prose(agent_name="dev")
@@ -3097,7 +3247,7 @@ async def test_composer_prompt_dimmed_and_nav_hint_shown_when_tabbed_outside_pro
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
         composer = app.query_one("#live-composer", LiveComposer)
-        inp = app.query_one("#composer-input")
+        inp = app.query_one("#composer-input", TextArea)
         assert app.focused is inp
 
         # Normal focused prompt: bright role.user_strong style, empty placeholder
@@ -3241,7 +3391,6 @@ async def test_keystroke_perf_o1_open_sheet_and_no_redundant_header_refreshes(
         assert await sheet_task is None
         assert app._open_sheet() is None
         assert query_calls == []
-
 
 
 @pytest.mark.asyncio
@@ -3397,9 +3546,7 @@ async def test_dom_windowing_60_turns_banner_expand_and_copy() -> None:
         assert banner.hidden_count == 20
         assert "↑ Show earlier 20 turns (Enter/click)" in str(banner.render())
 
-        mounted_turns = [
-            c for c in children if isinstance(c, widgets.TranscriptTurnContainer)
-        ]
+        mounted_turns = [c for c in children if isinstance(c, widgets.TranscriptTurnContainer)]
         assert len(mounted_turns) == WorkbenchApp.DEFAULT_DOM_WINDOW_TURNS == 40
         expected_initial_ids = [t.turn_id for t in store.turns[20:]]
         assert [c.turn.turn_id for c in mounted_turns] == expected_initial_ids
@@ -3435,9 +3582,7 @@ async def test_dom_windowing_60_turns_banner_expand_and_copy() -> None:
             c for c in all_children if isinstance(c, widgets.TranscriptTurnContainer)
         ]
         assert len(all_mounted_turns) == 60
-        assert [c.turn.turn_id for c in all_mounted_turns] == [
-            t.turn_id for t in store.turns
-        ]
+        assert [c.turn.turn_id for c in all_mounted_turns] == [t.turn_id for t in store.turns]
         # Turn 0 now has the model label; previously mounted sealed turns were NOT recreated
         assert all_mounted_turns[0].model_label == "claude-sonnet-4-6"
         for c in all_mounted_turns[20:]:

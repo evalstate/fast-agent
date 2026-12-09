@@ -4,8 +4,8 @@ import json
 import math
 import os
 import time
-from collections.abc import Callable, Iterable
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterable
+from contextlib import contextmanager, suppress
 from copy import copy
 from itertools import groupby
 from pathlib import Path
@@ -543,6 +543,7 @@ class RichProgressDisplay:
         self.console = console or default_console
         self.default_agent_name = default_agent_name
         self._lock = RLock()
+        self._observers: list[Callable[[ProgressEvent], None]] = []
         self._taskmap: dict[str, TaskID] = {}
         self._task_kind: dict[str, str] = {}
         self._folded_agent_progress: set[str] = set()
@@ -1360,8 +1361,21 @@ class RichProgressDisplay:
         # permanently pinning stale "Error" rows in the live progress board.
         self._drop_task(task_name, task_id)
 
+    @contextmanager
+    def observe(self, fn: Callable[[ProgressEvent], None]) -> Generator[None]:
+        """Register a read-only observer invoked on every progress event, even when stopped."""
+        self._observers.append(fn)
+        try:
+            yield
+        finally:
+            with suppress(ValueError):
+                self._observers.remove(fn)
+
     def update(self, event: ProgressEvent) -> None:
         """Update the progress display with a new event."""
+        for fn in tuple(self._observers):
+            with suppress(Exception):
+                fn(event)
         is_process_poll = self._is_process_poll_event(event)
         if (
             interactive_display_mode() == "monitor_only"

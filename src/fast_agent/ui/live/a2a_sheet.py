@@ -304,10 +304,7 @@ class A2AAgentSheet:
                 )
 
         if self._turn_active():
-            hints = (
-                "Enter switch (next turn) · t tasks · c card · x transport · "
-                "Space fold · Esc"
-            )
+            hints = "Enter switch (next turn) · t tasks · c card · x transport · Space fold · Esc"
         else:
             hints = (
                 "Enter switch · t tasks · c card · n connect · Space fold · "

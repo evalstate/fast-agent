@@ -281,11 +281,7 @@ def validate_custom_model_spec(raw_spec: str) -> CustomSpecValidation:
 
 def _normalize_terms(text: str) -> list[str]:
     cleaned = (
-        text.casefold()
-        .replace("_", " ")
-        .replace("-", " ")
-        .replace("/", " ")
-        .replace(".", " ")
+        text.casefold().replace("_", " ").replace("-", " ").replace("/", " ").replace(".", " ")
     )
     return [tok for tok in cleaned.split() if tok]
 
@@ -713,9 +709,7 @@ class ModelPickerController:
 
         terms = tuple(t for t in needle.split() if t)
         matched = tuple(
-            row
-            for row in tab_rows
-            if _haystack_matches(self._row_haystack(row), needle, terms)
+            row for row in tab_rows if _haystack_matches(self._row_haystack(row), needle, terms)
         )
         if matched:
             self._visible_cache_key = cache_key
@@ -727,9 +721,7 @@ class ModelPickerController:
         # Smart auto-widen: search across all providers when active tab has 0 matches.
         all_rows = self._all_provider_rows()
         widened = tuple(
-            row
-            for row in all_rows
-            if _haystack_matches(self._row_haystack(row), needle, terms)
+            row for row in all_rows if _haystack_matches(self._row_haystack(row), needle, terms)
         )
         is_widened = bool(widened)
         self._visible_cache_key = cache_key
@@ -966,9 +958,7 @@ class ModelPickerController:
         if target in (spec, preset_token):
             return True
         resolved_target_id = (
-            target_identity
-            if target_identity is not None
-            else self._get_model_identity(target)
+            target_identity if target_identity is not None else self._get_model_identity(target)
         )
         if resolved_target_id is None:
             return False

@@ -182,7 +182,9 @@ def _build_file_preview(
         decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
         decoded = decoder.decode(raw, final=not truncated)
     except UnicodeDecodeError:
-        summary = f"Binary or non-UTF-8 file ({size_label or 'unknown size'}) — press Ctrl+A to attach"
+        summary = (
+            f"Binary or non-UTF-8 file ({size_label or 'unknown size'}) — press Ctrl+A to attach"
+        )
         return ((Text(summary, style=muted_s),), size_label)
 
     raw_lines = decoded.splitlines()
@@ -327,9 +329,7 @@ class FindFileSheet:
 
         match_count = len(self._matches)
         match_label = (
-            f"{match_count}+ matches"
-            if match_count >= self._limit
-            else f"{match_count} matches"
+            f"{match_count}+ matches" if match_count >= self._limit else f"{match_count} matches"
         )
         summary = f"{match_label} · {self._index.file_count:,} files"
         if self._index.is_git:

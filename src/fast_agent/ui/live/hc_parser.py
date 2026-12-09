@@ -432,9 +432,7 @@ def parse_hc_shell_commands(raw_cmd: str) -> list[ParsedHcCommand] | None:
     """Parse a shell command string if (and only if) every chained segment is an `hc` command."""
     if not raw_cmd or not raw_cmd.strip():
         return None
-    segments = [
-        seg for seg in _split_shell_segments(raw_cmd) if not _PURE_CD_RE.match(seg)
-    ]
+    segments = [seg for seg in _split_shell_segments(raw_cmd) if not _PURE_CD_RE.match(seg)]
     if not segments:
         return None
     parsed: list[ParsedHcCommand] = []

@@ -290,9 +290,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         self._llamacpp_probe_gen = 0
         self._llamacpp_error = ""
 
-    def set_finish_callback(
-        self, callback: Callable[[ModelPickerOutcome | None], None]
-    ) -> None:
+    def set_finish_callback(self, callback: Callable[[ModelPickerOutcome | None], None]) -> None:
         self._finish_cb = callback
 
     def _turn_active(self) -> bool:
@@ -353,7 +351,9 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             sheet_rows.append(self._to_sheet_row(row, index=idx))
 
         selected = self.controller.selected_row()
-        detail = self._build_detail(selected) if (self._show_detail and selected is not None) else None
+        detail = (
+            self._build_detail(selected) if (self._show_detail and selected is not None) else None
+        )
 
         turn_active = self._turn_active()
         summary_parts: list[str] = []
@@ -855,9 +855,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             tall=True,
         )
 
-    def _handle_custom_spec(
-        self, event: InputEvent
-    ) -> SheetStep[ModelPickerOutcome | None] | None:
+    def _handle_custom_spec(self, event: InputEvent) -> SheetStep[ModelPickerOutcome | None] | None:
         self._status = ""
         is_enter = isinstance(event, KeyEvent) and event.name in ("enter", "return")
         if not is_enter:
@@ -996,8 +994,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                 return
             self._llamacpp_probing = False
             in_local_context = (
-                self._mode == "llamacpp"
-                or self.controller.active_tab.key == LOCAL_TAB_KEY
+                self._mode == "llamacpp" or self.controller.active_tab.key == LOCAL_TAB_KEY
             )
             if result.error and not result.models:
                 self._llamacpp_error = result.error
@@ -1024,9 +1021,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         if not q:
             return self._llamacpp_models
         return tuple(
-            m
-            for m in self._llamacpp_models
-            if q in m.model_id.casefold() or q in m.spec.casefold()
+            m for m in self._llamacpp_models if q in m.model_id.casefold() or q in m.spec.casefold()
         )
 
     def _llamacpp_frame(self) -> SheetFrame:
@@ -1141,9 +1136,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             tall=True,
         )
 
-    def _handle_llamacpp(
-        self, event: InputEvent
-    ) -> SheetStep[ModelPickerOutcome | None] | None:
+    def _handle_llamacpp(self, event: InputEvent) -> SheetStep[ModelPickerOutcome | None] | None:
         self._status = ""
 
         if isinstance(event, TextEvent):
@@ -1358,8 +1351,7 @@ async def run_live_model_selection(
 
         preflight_task: asyncio.Task[None] | None = None
         copilot_inactive = any(
-            opt.provider == Provider.COPILOT and not opt.active
-            for opt in snapshot.providers
+            opt.provider == Provider.COPILOT and not opt.active for opt in snapshot.providers
         )
         effective_preflight = (
             copilot_preflight_fn
@@ -1367,6 +1359,7 @@ async def run_live_model_selection(
             else (_default_copilot_preflight if snapshot_builder is None else None)
         )
         if not confirmed_copilot_auth and copilot_inactive and effective_preflight is not None:
+
             async def _run_preflight(
                 fn: Callable[[dict[str, object]], Awaitable[bool]] = effective_preflight,
                 payload: dict[str, object] = snapshot.config_payload,

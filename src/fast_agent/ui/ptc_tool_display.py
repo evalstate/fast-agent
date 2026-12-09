@@ -187,9 +187,7 @@ class PtcToolDisplay:
         self._tail = None
         self._shell_tail = None
 
-    def start_shell(
-        self, call_id: str, arguments: Mapping[str, object] | None = None
-    ) -> bool:
+    def start_shell(self, call_id: str, arguments: Mapping[str, object] | None = None) -> bool:
         """Defer a foreground shell header when compact aggregation is enabled."""
         _ = arguments
         if not (self._show_bash and self._settings.aggregate_parallel):

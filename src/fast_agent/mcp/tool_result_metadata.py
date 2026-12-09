@@ -23,6 +23,7 @@ _DISPLAY_META_KEY = "fast_agent/display"
 
 class ToolResultDisplayMetadata(TypedDict, total=False):
     suppress_display: bool
+    hide_output: bool
     exit_code: int
     output_line_count: int
     read_text_file_path: str

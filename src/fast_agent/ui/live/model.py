@@ -19,6 +19,7 @@ from fast_agent.ui.live.hc_parser import (
 from fast_agent.ui.live.hc_parser import (
     parse_hc_shell_commands as parse_hc_shell_commands,
 )
+from fast_agent.ui.tool_previews import FileEditPreview as FileEditPreview  # noqa: TC001
 
 if TYPE_CHECKING:
     import asyncio
@@ -58,6 +59,7 @@ type ToolVerb = Literal[
     "call",
     "delegate",
     "skill",
+    "start",
     "wait",
     "stop",
 ]
@@ -68,7 +70,18 @@ class CopyArtifact:
     """Pure, chrome-free payload selectable or copyable from a transcript block."""
 
     item_id: str
-    kind: Literal["script", "code_fence", "prose", "output", "command", "diff", "peer", "error"]
+    kind: Literal[
+        "script",
+        "code_fence",
+        "prose",
+        "output",
+        "command",
+        "diff",
+        "patch",
+        "session",
+        "peer",
+        "error",
+    ]
     label: str
     content: str
     language: str | None = None
@@ -187,6 +200,53 @@ class ToolRowItem:
     skybridge_uri: str | None = None
     skybridge_title: str | None = None
     grouped_subjects: list[str] = field(default_factory=list)
+    file_edit: FileEditPreview | None = None
+    anchor_line: int | None = None
+    result_preview: ToolResultSummary | None = None
+    expanded: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ToolResultSummary:
+    """Toolkit-free projection of ``ToolResultPreview`` for JSON tool result rows."""
+
+    status: str
+    labels: tuple[str, ...] = ()
+    remaining: int = 0
+    is_collection: bool = False
+
+
+@dataclass(slots=True)
+class SubagentRow:
+    """Live telemetry and completion receipt for one delegated subagent call."""
+
+    row_id: str
+    parent_tool_use_id: str | None = None
+    label: str = ""
+    child_agent: str = ""
+    model: str | None = None
+    state: str = "running"
+    turn: int = 0
+    context_pct: float | None = None
+    input_tokens: int = 0
+    cache_pct: float | None = None
+    output_tokens: int = 0
+    output_estimated: bool = False
+    activity: str = ""
+    started_at: float = field(default_factory=time.monotonic)
+    ended_at: float | None = None
+    child_session_id: str | None = None
+    result_line: str = ""
+
+
+@dataclass(slots=True)
+class SubagentGroupItem:
+    """Grouped parallel/sequential delegated subagent monitor card."""
+
+    item_id: str
+    turn_id: str
+    agent_name: str = "agent"
+    rows: dict[str, SubagentRow] = field(default_factory=dict)
     expanded: bool = False
 
 
@@ -228,6 +288,7 @@ class AssistantProseItem:
     streaming: bool = True
     finalized: bool = False
     code_fences: list[CodeFenceBlock] = field(default_factory=list)
+    footer_chips: list[str] = field(default_factory=list)
     rich_text: Any | None = None
 
 
@@ -255,16 +316,32 @@ class PeerReportItem:
     timestamp: float = field(default_factory=time.time)
 
 
+@dataclass(frozen=True, slots=True)
+class CompactionDelta:
+    """Structured before->after token and message delta for compaction whispers."""
+
+    tokens_before: int = 0
+    tokens_after: int | None = None
+    window: int | None = None
+    messages_before: int = 0
+    messages_after: int = 0
+    archive_file: str | None = None
+    strategy: str = ""
+    native: bool = False
+    checkpoint_bytes: int | None = None
+
+
 @dataclass(slots=True)
 class LifecycleNoticeItem:
     """Coalesced ``<hc>`` notice, compaction boundary, or MCP notification Whisper."""
 
     item_id: str
     turn_id: str | None
-    kind: Literal["hc_notice", "compaction", "mcp_notice", "info", "warning", "error"]
+    kind: Literal["hc_notice", "compaction", "mcp_notice", "web", "info", "warning", "error"]
     message: str
     count: int = 1
     timestamp: float = field(default_factory=time.time)
+    compaction: CompactionDelta | None = None
 
 
 @dataclass(slots=True)
@@ -342,6 +419,7 @@ type TranscriptItem = (
     | ReasoningItem
     | SandboxCellItem
     | ToolRowItem
+    | SubagentGroupItem
     | AssistantProseItem
     | ImageBlockItem
     | TurnReceiptItem
@@ -445,6 +523,7 @@ class WorldStateSnapshot:
     text_verbosity: str | None = None
     capabilities: str = ""
     cwd: str = ""
+    exec_cwd: str = ""
     version: str = ""
     service_tier: str | None = None
     service_tier_supported: bool = False
@@ -482,6 +561,13 @@ class WorldStateSnapshot:
     external_wake_summary: str = ""
     external_wake_count: int = 0
     external_wake_since: float | None = None
+    model_source: Literal["", "codex", "overlay", "copilot", "copilot_codex"] = ""
+    tdv_supported: tuple[bool, bool, bool] = (True, False, False)
+    tdv_alerts: frozenset[str] = frozenset()
+    draft_attachment_count: int = 0
+    draft_attachment_questionable: bool = False
+    draft_attachment_kinds: tuple[str, ...] = ()
+    last_compaction_pct: tuple[int, int] | None = None
 
 
 class SessionActivityStore:
@@ -542,6 +628,26 @@ class SessionActivityStore:
                 self._turns_by_id[turn_id] = candidate
                 return candidate
         return None
+
+    def set_draft_attachments(
+        self,
+        *,
+        count: int,
+        questionable: bool = False,
+        kinds: tuple[str, ...] = (),
+    ) -> bool:
+        """Update composer draft attachment state without bumping transcript version."""
+        w = self.world
+        changed = (
+            w.draft_attachment_count != count
+            or w.draft_attachment_questionable != questionable
+            or w.draft_attachment_kinds != kinds
+        )
+        if changed:
+            w.draft_attachment_count = count
+            w.draft_attachment_questionable = questionable
+            w.draft_attachment_kinds = kinds
+        return changed
 
     def record_recent_model(self, model_spec: str) -> None:
         """Record a successfully switched model spec (deduplicated, capped at 12)."""
@@ -636,6 +742,19 @@ class SessionActivityStore:
                         )
                     )
             elif isinstance(item, ToolRowItem):
+                if item.file_edit is not None and (
+                    item.file_edit.full_patch or item.file_edit.diff_lines
+                ):
+                    artifacts.append(
+                        CopyArtifact(
+                            item_id=f"{item.item_id}:patch",
+                            kind="patch",
+                            label=f"patch {item.subject}".strip(),
+                            content=item.file_edit.full_patch
+                            or "\n".join(item.file_edit.diff_lines),
+                            language="diff",
+                        )
+                    )
                 if item.result_text.strip():
                     artifacts.append(
                         CopyArtifact(
@@ -645,6 +764,17 @@ class SessionActivityStore:
                             content=item.result_text,
                         )
                     )
+            elif isinstance(item, SubagentGroupItem):
+                for row in item.rows.values():
+                    if row.child_session_id:
+                        artifacts.append(
+                            CopyArtifact(
+                                item_id=f"{item.item_id}:session:{row.row_id}",
+                                kind="session",
+                                label=f"subagent {row.label or row.child_agent} resume",
+                                content=f"fast-agent go --resume {row.child_session_id}",
+                            )
+                        )
             elif isinstance(item, PeerReportItem) and item.body.strip():
                 artifacts.append(
                     CopyArtifact(

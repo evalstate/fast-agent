@@ -15,6 +15,10 @@ from fast_agent.ui.live.stream_renderer import render_text_ansi16
 from fast_agent.ui.live.styles import resolve_style
 
 
+def _as_style(style: str | Style) -> Style:
+    return Style.parse(style) if isinstance(style, str) else style
+
+
 @pytest.mark.parametrize(
     ("term", "expected_bullet", "expected_bar", "expected_task_done", "expected_task_todo"),
     [
@@ -239,13 +243,7 @@ def test_github_callout_admonitions_styles_and_reset(
     bar = "| " if ascii_mode else "▎ "
     glyph = a_glyph if ascii_mode else u_glyph
 
-    md = (
-        f"> [!{tag}]\n"
-        "> First callout line\n"
-        "> Second callout line\n"
-        "\n"
-        "> Plain quote after reset"
-    )
+    md = f"> [!{tag}]\n> First callout line\n> Second callout line\n\n> Plain quote after reset"
     rendered = _render_markdown_prose_text(md, cols=80, no_color=False)
     lines = rendered.plain.splitlines()
     assert lines[0] == f"{bar}{glyph} {label}"
@@ -262,7 +260,7 @@ def test_github_callout_admonitions_styles_and_reset(
     def _style_at(offset: int) -> Style | None:
         for sp in rendered.spans:
             if sp.start <= offset < sp.end:
-                return sp.style
+                return _as_style(sp.style)
         return None
 
     line0_start = 0
@@ -282,7 +280,7 @@ def test_github_callout_admonitions_styles_and_reset(
     no_color_rendered = _render_markdown_prose_text(md, cols=80, no_color=True)
     assert no_color_rendered.plain == rendered.plain
     assert all(
-        sp.style.color is None and sp.style.bgcolor is None
+        _as_style(sp.style).color is None and _as_style(sp.style).bgcolor is None
         for sp in no_color_rendered.spans
     )
     # Callout header/bar line itself has no spans when no_color=True
@@ -311,11 +309,7 @@ def test_completed_task_items_dim_body_while_unchecked_stay_normal(
     term: str,
 ) -> None:
     monkeypatch.setenv("TERM", term)
-    md = (
-        "- [x] Finished lowercase task\n"
-        "- [X] Finished uppercase task\n"
-        "- [ ] Still pending task"
-    )
+    md = "- [x] Finished lowercase task\n- [X] Finished uppercase task\n- [ ] Still pending task"
     rendered = _render_markdown_prose_text(md, cols=80, no_color=False)
     ok_s = resolve_style("state.ok_tick", no_color=False)
     muted_s = resolve_style("muted", no_color=False)
@@ -326,7 +320,7 @@ def test_completed_task_items_dim_body_while_unchecked_stay_normal(
     todo_body_pos = plain.index("Still pending task")
 
     def _styles_at(offset: int) -> list[Style]:
-        return [sp.style for sp in rendered.spans if sp.start <= offset < sp.end]
+        return [_as_style(sp.style) for sp in rendered.spans if sp.start <= offset < sp.end]
 
     # Markers for checked tasks use ok_s; body uses muted_s
     assert ok_s in _styles_at(0)
@@ -341,7 +335,7 @@ def test_completed_task_items_dim_body_while_unchecked_stay_normal(
 
     no_color_rendered = _render_markdown_prose_text(md, cols=80, no_color=True)
     assert all(
-        sp.style.color is None and sp.style.bgcolor is None
+        _as_style(sp.style).color is None and _as_style(sp.style).bgcolor is None
         for sp in no_color_rendered.spans
     )
 
@@ -427,10 +421,11 @@ def test_kbd_keycap_rendering_styles_escaping_and_no_color(
     strong_s = resolve_style("strong", no_color=False)
 
     ctrl_open = rendered.plain.index("[Ctrl]")
+
     def _style_at(offset: int) -> Style | None:
         for sp in rendered.spans:
             if sp.start <= offset < sp.end:
-                return sp.style
+                return _as_style(sp.style)
         return None
 
     assert _style_at(ctrl_open) == muted_s
@@ -494,11 +489,16 @@ def test_table_subtle_row_dividers_only_on_multiline_wrapped_tables(
         if row_cross in ln and set(ln.replace(row_cross, "")) == {row_div_ch}
     ]
     assert len(body_dividers) == 2
-    assert not (row_cross in wrapped_lines[-1] and set(wrapped_lines[-1].replace(row_cross, "")) == {row_div_ch})
+    assert not (
+        row_cross in wrapped_lines[-1]
+        and set(wrapped_lines[-1].replace(row_cross, "")) == {row_div_ch}
+    )
 
     # Verify divider is styled with border_s and strict ANSI-16
     first_div_offset = wrapped.plain.index(body_dividers[0])
-    assert any(sp.start <= first_div_offset < sp.end and sp.style == border_s for sp in wrapped.spans)
+    assert any(
+        sp.start <= first_div_offset < sp.end and sp.style == border_s for sp in wrapped.spans
+    )
     ansi = render_text_ansi16(wrapped)
     assert "38;2;" not in ansi
     assert "48;2;" not in ansi
@@ -516,6 +516,6 @@ def test_table_subtle_row_dividers_only_on_multiline_wrapped_tables(
         ascii_mode=ascii_mode,
     )
     assert all(
-        sp.style.color is None and sp.style.bgcolor is None
+        _as_style(sp.style).color is None and _as_style(sp.style).bgcolor is None
         for sp in wrapped_nc.spans
     )

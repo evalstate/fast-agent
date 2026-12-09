@@ -190,7 +190,9 @@ async def test_handle_a2a_inspection_help_and_reset_actions() -> None:
     assert "  • researcher" in list_out.messages[0].plain_text()
     assert "local" not in list_out.messages[0].plain_text()
 
-    empty_list = await handle_a2a(action="list", current_agent="local", agents_map={"local": object()})
+    empty_list = await handle_a2a(
+        action="list", current_agent="local", agents_map={"local": object()}
+    )
     assert empty_list.messages[0].channel == "warning"
 
     status_out = await handle_a2a(action="status", current_agent="researcher", agents_map=agents)
@@ -555,7 +557,6 @@ def test_a2a_sheet_handle_never_returns_none() -> None:
         assert isinstance(res, SheetStep), f"Expected SheetStep for {ev!r}, got {res!r}"
 
 
-
 def test_a2a_sheet_invalid_ipv6_url_does_not_raise_value_error() -> None:
     from fast_agent.ui.live.sheet_host import CARET_SENTINEL
 
@@ -613,7 +614,9 @@ def test_a2a_sheet_facet_toggle_pageup_pagedown_mid_turn_and_hints() -> None:
     turn_active = False
     from fast_agent.ui.live.styles import resolve_glyph_set
 
-    rendered_72 = layout_frame(sheet.frame(), cols=72, max_rows=20, glyphs=resolve_glyph_set("unicode"))
+    rendered_72 = layout_frame(
+        sheet.frame(), cols=72, max_rows=20, glyphs=resolve_glyph_set("unicode")
+    )
     plains_72 = [ln.plain for ln, _ in rendered_72]
     assert any("n connect" in p for p in plains_72)
 

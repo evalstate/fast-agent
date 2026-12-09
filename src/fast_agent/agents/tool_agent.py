@@ -853,7 +853,9 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         if metadata:
             tool_metadata[planned_call.correlation_id] = metadata
 
-        if self._is_builtin_subagent_tool(metadata):
+        if self._is_builtin_subagent_tool(metadata) and not getattr(
+            self.display, "manages_terminal_viewport", False
+        ):
             self._show_subagent_message(planned_call.arguments)
             return None
 
@@ -922,7 +924,9 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         tool_call_id: str | None,
     ) -> ToolResultDisplayRequest | None:
         metadata = self._tool_display_metadata(planned_call.name)
-        if self._is_builtin_subagent_tool(metadata):
+        if self._is_builtin_subagent_tool(metadata) and not getattr(
+            self.display, "manages_terminal_viewport", False
+        ):
             await self._show_subagent_result(result)
             return None
         return ToolResultDisplayRequest(

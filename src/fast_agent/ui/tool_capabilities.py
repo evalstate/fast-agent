@@ -256,7 +256,11 @@ def build_tool_capability_model(
 
         for s in listing.model:
             st = surface_by_name.get(s.name)
-            ctx_tok = s.context_tokens if s.context_tokens is not None else (st.context_tokens if st else 0)
+            ctx_tok = (
+                s.context_tokens
+                if s.context_tokens is not None
+                else (st.context_tokens if st else 0)
+            )
             entry = ToolEntry(
                 tier="sent",
                 name=s.name,
@@ -281,7 +285,9 @@ def build_tool_capability_model(
             st = surface_by_py.get(py_name) or surface_by_name.get(s.name)
             is_deferred = st.deferred if st is not None else s.deferred
             tier: Tier = "searchable" if is_deferred else "callable"
-            raw_source = (st.source if st and st.source else None) or s.source or s.group or LOCAL_SOURCE
+            raw_source = (
+                (st.source if st and st.source else None) or s.source or s.group or LOCAL_SOURCE
+            )
             kind, g_key = _resolve_programmatic_group(
                 name=s.name,
                 py_name=py_name,
@@ -366,7 +372,10 @@ def build_tool_capability_model(
             seen_entry_names.add(st.tool.name)
 
         # Deferred first, matching tool_picker_items ordering
-        ordered_prog = sorted(prog_tools, key=lambda item: (not item.deferred, (item.source or LOCAL_SOURCE).casefold()))
+        ordered_prog = sorted(
+            prog_tools,
+            key=lambda item: (not item.deferred, (item.source or LOCAL_SOURCE).casefold()),
+        )
         for st in ordered_prog:
             py_name = st.python_name or st.tool.name
             tier = "searchable" if st.deferred else "callable"
@@ -400,7 +409,9 @@ def build_tool_capability_model(
     # are absent from the active surface.
     for p_state in plugin_states:
         bucket = grouped.setdefault(("plugin", p_state.plugin_name), [])
-        existing_in_bucket = {e.name for e in bucket} | {e.python_name for e in bucket if e.python_name}
+        existing_in_bucket = {e.name for e in bucket} | {
+            e.python_name for e in bucket if e.python_name
+        }
         if not p_state.enabled:
             for t_name in p_state.tool_names:
                 if t_name in existing_in_bucket:

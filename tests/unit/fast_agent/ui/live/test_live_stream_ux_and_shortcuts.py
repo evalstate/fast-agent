@@ -217,7 +217,9 @@ async def test_model_shortcuts_shift_tab_f6_f7_f8_f9_ctrl_t_and_f10() -> None:
         assert session._multiline_mode is True
         screen_txt = "\n".join(vt.non_empty_lines())
         assert "multiline" in screen_txt
-        mlt_rule = render_composer_rule(store.world, None, cols=110, multiline=True, no_color=True).plain
+        mlt_rule = render_composer_rule(
+            store.world, None, cols=110, multiline=True, no_color=True
+        ).plain
         assert "multiline · alt+enter send · ctrl+t" in mlt_rule
 
         await input_q.put(b"line one\rline two\x1b\r")
@@ -271,7 +273,9 @@ async def test_inline_menu_soft_wrap_and_steering_pop_up() -> None:
         assert "› /mcp" not in screen_menu
         assert "/model" in screen_menu
 
-        await input_q.put(b"\x1b[B\x1b[B\r")  # Down (row 0 /mcp) + Down (row 1 /model) + Enter -> /model
+        await input_q.put(
+            b"\x1b[B\x1b[B\r"
+        )  # Down (row 0 /mcp) + Down (row 1 /model) + Enter -> /model
         await asyncio.sleep(0.03)
         assert session.buffer == "/model "
         await input_q.put(b"\x03")
@@ -349,9 +353,7 @@ def test_progressive_paragraph_commit_and_quiet_recovered_child_failure() -> Non
     reducer3.start_sandbox_child_call(
         "c1", "shell", {"command": "false"}, parent_tool_use_id="tu-ok"
     )
-    reducer3.finish_sandbox_child_call(
-        "c1", result_text="exit 1", is_error=True, duration_ms=12.0
-    )
+    reducer3.finish_sandbox_child_call("c1", result_text="exit 1", is_error=True, duration_ms=12.0)
     reducer3.finish_sandbox_cell(
         "tu-ok", result_text="Script completed in 0.04s (1 call, 1 failed)", is_error=False
     )
@@ -527,4 +529,4 @@ async def test_live_image_paste_end_to_end_and_mouse_focus_quietness(
     p_red.finish_tool_call("t1", result_text="done")
     assert p_store.world.phase == "sending"
     p_red.append_reasoning("Evaluating output")
-    assert p_store.world.phase == "thinking" 
+    assert p_store.world.phase == "thinking"

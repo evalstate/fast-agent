@@ -381,6 +381,8 @@ class LlmAgent(LlmDecorator):
         if stop_reason in (None, LlmStopReason.END_TURN, LlmStopReason.CONTINUE):
             return segments
         if stop_reason == LlmStopReason.TOOL_USE:
+            if getattr(self.display, "manages_terminal_viewport", False):
+                return segments
             tool_use_message = build_tool_use_additional_message(
                 message,
                 shell_access=shell_only_tool_use,
@@ -461,9 +463,14 @@ class LlmAgent(LlmDecorator):
             additional_segments.append(sources_text)
 
         if badge_items:
-            additional_segments.append(
-                Text(f"\n\nWeb activity: {', '.join(badge_items)}", style="bright_cyan")
-            )
+            if getattr(self.display, "manages_terminal_viewport", False):
+                attach_chips = getattr(self.display, "attach_assistant_footer_chips", None)
+                if callable(attach_chips):
+                    attach_chips(badge_items, agent_name=self._name)
+            else:
+                additional_segments.append(
+                    Text(f"\n\nWeb activity: {', '.join(badge_items)}", style="bright_cyan")
+                )
             merged_bottom = list(bottom_items or [])
             for badge in badge_items:
                 if badge not in merged_bottom:
@@ -733,9 +740,7 @@ class LlmAgent(LlmDecorator):
                 hidden_label = format_count(hidden_issue_count, "more issue")
                 detail_lines.append(f"  - ... and {hidden_label}")
             if not elicitations:
-                detail_lines.append(
-                    "No valid URL elicitations could be extracted from error.data."
-                )
+                detail_lines.append("No valid URL elicitations could be extracted from error.data.")
 
             if getattr(self.display, "manages_terminal_viewport", False):
                 self.display.show_status_message(Text(header_text, style="yellow"))

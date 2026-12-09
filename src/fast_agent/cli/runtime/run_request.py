@@ -157,7 +157,9 @@ class AgentRunRequest:
                 self.live = True
         if self.live is True:
             if self.mode != "interactive" or not self.is_repl:
-                raise ValueError("--live requires interactive mode (cannot combine with --message, --prompt-file, or serve)")
+                raise ValueError(
+                    "--live requires interactive mode (cannot combine with --message, --prompt-file, or serve)"
+                )
             if self.quiet:
                 raise ValueError("--live cannot be combined with --quiet")
 

@@ -1749,7 +1749,10 @@ async def run_agent_request(request: AgentRunRequest) -> None:
         import os
         import sys
 
-        if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.environ.get("TERM", "").lower() == "dumb":
+        if (
+            not (sys.stdin.isatty() and sys.stdout.isatty())
+            or os.environ.get("TERM", "").lower() == "dumb"
+        ):
             typer.echo(
                 "--live requires an interactive TTY (non-dumb TERM with TTY stdin/stdout).",
                 err=True,

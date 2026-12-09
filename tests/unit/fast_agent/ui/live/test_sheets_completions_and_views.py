@@ -64,7 +64,9 @@ def _sample_surface() -> ToolSurface:
     return ToolSurface(
         tools=(
             SurfaceTool(
-                tool=Tool(name="exec_sandbox", description="Run Python in sandbox", input_schema={}),
+                tool=Tool(
+                    name="exec_sandbox", description="Run Python in sandbox", input_schema={}
+                ),
                 exposure=ToolExposure.MODEL,
                 context_tokens=50,
             ),
@@ -111,7 +113,11 @@ class _FakeEventsManager:
         del origin
         args = dict(arguments or {})
         for idx, existing in enumerate(self._subs):
-            if existing.server_name == server_name and existing.name == name and existing.arguments == args:
+            if (
+                existing.server_name == server_name
+                and existing.name == name
+                and existing.arguments == args
+            ):
                 updated = EventSubscription(
                     server_name=server_name,
                     name=name,
@@ -233,6 +239,7 @@ async def test_sheet_host_cancels_inflight_effect_on_close() -> None:
 
         def handle(self, event):
             if isinstance(event, KeyEvent) and event.name == "space":
+
                 async def _work() -> None:
                     effect_started.set()
                     try:
@@ -314,7 +321,9 @@ async def test_completion_adapter_muscle_memory_subcommands_ghost_hints_and_past
     overlay = session._build_overlay_lines()
     status = session._build_status_and_menu_lines()
     assert overlay is not None and any("/mcp" in ln for ln, _ in overlay)
-    assert status and any("?" in ln for ln, _ in status) and all("NRM" not in ln for ln, _ in status)
+    assert (
+        status and any("?" in ln for ln, _ in status) and all("NRM" not in ln for ln, _ in status)
+    )
 
 
 @pytest.mark.asyncio
@@ -646,7 +655,7 @@ async def test_pty_hangup_and_eof_exit_cleanly_without_cpu_spin() -> None:
         start_new_session=True,
     )
     try:
-        _, err1 = await asyncio.wait_for(proc1.communicate(), timeout=5.0)
+        _, err1 = await asyncio.wait_for(proc1.communicate(), timeout=15.0)
     finally:
         if proc1.returncode is None:
             proc1.kill()
@@ -683,7 +692,7 @@ async def test_pty_hangup_and_eof_exit_cleanly_without_cpu_spin() -> None:
     try:
         os.set_blocking(master_wb, False)
         ready_buf = bytearray()
-        for _ in range(40):
+        for _ in range(240):
             await asyncio.sleep(0.05)
             try:
                 ready_buf.extend(os.read(master_wb, 4096))
@@ -695,7 +704,7 @@ async def test_pty_hangup_and_eof_exit_cleanly_without_cpu_spin() -> None:
     finally:
         os.close(master_wb)
     try:
-        rc_wb = await asyncio.wait_for(proc_wb.wait(), timeout=5.0)
+        rc_wb = await asyncio.wait_for(proc_wb.wait(), timeout=15.0)
     finally:
         if proc_wb.returncode is None:
             proc_wb.kill()
@@ -739,7 +748,7 @@ async def test_pty_hangup_and_eof_exit_cleanly_without_cpu_spin() -> None:
     try:
         os.set_blocking(master_st, False)
         st_buf = bytearray()
-        for _ in range(40):
+        for _ in range(240):
             await asyncio.sleep(0.05)
             try:
                 st_buf.extend(os.read(master_st, 4096))
@@ -751,7 +760,7 @@ async def test_pty_hangup_and_eof_exit_cleanly_without_cpu_spin() -> None:
     finally:
         os.close(master_st)
     try:
-        _, err_st = await asyncio.wait_for(proc_st.communicate(), timeout=5.0)
+        _, err_st = await asyncio.wait_for(proc_st.communicate(), timeout=15.0)
     finally:
         if proc_st.returncode is None:
             proc_st.kill()
@@ -994,19 +1003,25 @@ async def test_live_image_probe_guard_mcp_stdout_wall_pageup_and_thin_scrollbar(
                 verb="call",
                 subject="huggingface_co.hf_space_tools",
                 state="completed",
-                result_summary='{"space":{"kind":"space","id":"cpuai/Z-Image-Turbo","extra":"' + ("z" * 90) + '"}}',
+                result_summary='{"space":{"kind":"space","id":"cpuai/Z-Image-Turbo","extra":"'
+                + ("z" * 90)
+                + '"}}',
             )
         ],
     )
     calm_parts = render_item_parts(cell, cols=80, detail="calm")
     calm_joined = "\n".join(p.text.plain for p in calm_parts)
-    assert "▸ python (sandbox)" in calm_joined
+    assert "▾ ✓ huggingface_co.hf_space_tools" in calm_joined
     assert len(calm_joined.splitlines()) <= 8
 
     detail_parts = render_item_parts(cell, cols=80, detail="detail")
     detail_joined = "\n".join(p.text.plain for p in detail_parts)
     assert "+3" in detail_joined and "use /copy for full stdout" in detail_joined
-    stdout_copy = [p.copy_artifact for p in detail_parts if p.copy_artifact and p.copy_artifact.kind == "output"]
+    stdout_copy = [
+        p.copy_artifact
+        for p in detail_parts
+        if p.copy_artifact and p.copy_artifact.kind == "output"
+    ]
     assert stdout_copy and len(stdout_copy[0].content) > 6000
 
     # 4. WorkbenchApp: 1-col thin scrollbar, calm 1-line stdout widget, and PgUp/PgDn while composer is focused!

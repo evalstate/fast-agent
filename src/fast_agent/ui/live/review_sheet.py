@@ -230,7 +230,9 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
         if is_single:
             summary = f"{self.request.plugin_name} · 1 call"
         else:
-            summary = f"{self.request.plugin_name} · {decided_count} decided · {remaining_count} left"
+            summary = (
+                f"{self.request.plugin_name} · {decided_count} decided · {remaining_count} left"
+            )
 
         rows: list[SheetRow] = []
         for idx, item in enumerate(self._items):

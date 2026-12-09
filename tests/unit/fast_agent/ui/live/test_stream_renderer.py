@@ -303,9 +303,7 @@ def test_differential_streaming_25_chunks_no_duplicates_or_orphans() -> None:
 
     cell = SandboxCellItem(item_id="s1", turn_id="t1", cell_number=1, state="streaming_code")
     store.register_item(turn, cell)
-    renderer = PrimaryStreamRenderer(
-        stream, cols=100, rows=16, no_color=False, disclosure="detail"
-    )
+    renderer = PrimaryStreamRenderer(stream, cols=100, rows=16, no_color=False, disclosure="detail")
 
     # Stream 25 chunks of Python code (exceeding rows - 4 so partial scrollback commits trigger!)
     code_lines = [f"step_{i:02d} = await shell(command='echo {i}')" for i in range(1, 26)]
@@ -618,7 +616,7 @@ async def test_keybindings_and_workbench_handoff() -> None:
         store,
         output_stream=stream,
         input_queue=input_q,
-        copy_fn=lambda txt: (copied.append(txt) or True),
+        copy_fn=lambda txt: copied.append(txt) or True,
         prompt_mark_fn=lambda _c: None,
         cols=90,
         rows=24,
@@ -988,4 +986,6 @@ def test_committable_prose_boundary_open_fence_linear_and_closes_cleanly() -> No
     four_bt_open = "````md\n```\n\nstill inside\n\n"
     assert PrimaryStreamRenderer._committable_prose_boundary(four_bt_open, 0) == 0
     four_bt_closed = four_bt_open + "````\n\noutside\n\n"
-    assert PrimaryStreamRenderer._committable_prose_boundary(four_bt_closed, 0) == len(four_bt_closed)
+    assert PrimaryStreamRenderer._committable_prose_boundary(four_bt_closed, 0) == len(
+        four_bt_closed
+    )

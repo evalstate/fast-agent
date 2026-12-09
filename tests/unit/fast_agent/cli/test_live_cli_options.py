@@ -131,7 +131,14 @@ def test_build_command_run_request_live_validation() -> None:
 
 
 def test_tui_settings_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
-    for env_key in ("TUI__LIVE", "TUI__LIVE_MODE", "TUI__DETAIL", "TUI__REASONING", "TUI__TOOLS_EXPAND", "TUI__GLYPHS"):
+    for env_key in (
+        "TUI__LIVE",
+        "TUI__LIVE_MODE",
+        "TUI__DETAIL",
+        "TUI__REASONING",
+        "TUI__TOOLS_EXPAND",
+        "TUI__GLYPHS",
+    ):
         monkeypatch.delenv(env_key, raising=False)
     settings = Settings()
     assert settings.tui.live is False
@@ -152,7 +159,9 @@ def test_program_resume_preserves_live_flags(tmp_path: Path) -> None:
         ["fast-agent", "--live", "--live-mode", "stream", "--shell"],
         cwd=tmp_path,
     )
-    req = build_command_run_request(**_base_request_kwargs(live=True, live_mode="stream", shell_enabled=True))
+    req = build_command_run_request(
+        **_base_request_kwargs(live=True, live_mode="stream", shell_enabled=True)
+    )
     cmd = build_cli_resume_command(req, "sess-123")
     assert cmd is not None
     assert "--live" in cmd.argv
@@ -162,7 +171,9 @@ def test_program_resume_preserves_live_flags(tmp_path: Path) -> None:
     assert "sess-123" in cmd.argv
 
 
-def test_use_tty_control_stream_survives_textual_stdout_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_use_tty_control_stream_survives_textual_stdout_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     real_tty = _FakeTty()
     textual_capture = _FakeCapture()
     monkeypatch.setenv("TERM", "xterm-256color")

@@ -59,7 +59,10 @@ def _make_detail_frame(
     detail = SheetDetail(
         title="^tool:list_repo_files",
         meta="github · 140 tok",
-        lines=tuple(Text(f"detail line {i:02d}: async def fn_{i}(path: str) -> list[str]") for i in range(detail_lines)),
+        lines=tuple(
+            Text(f"detail line {i:02d}: async def fn_{i}(path: str) -> list[str]")
+            for i in range(detail_lines)
+        ),
         scroll=scroll,
     )
     return SheetFrame(
@@ -105,7 +108,9 @@ def test_split_pane_120_cols_divider_width_scroll_and_trail() -> None:
 
     # Scrolling down advances visible detail lines and clamping past end hides overflow indicator
     scrolled_frame = _make_detail_frame(num_rows=8, cursor=2, detail_lines=20, scroll=5)
-    scrolled_plains = _plain_lines(layout_frame(scrolled_frame, cols=120, max_rows=18, glyphs=UNICODE_GLYPHS))
+    scrolled_plains = _plain_lines(
+        layout_frame(scrolled_frame, cols=120, max_rows=18, glyphs=UNICODE_GLYPHS)
+    )
     scrolled_right = [pl.split(" │ ", 1)[1] for pl in scrolled_plains if " │ " in pl]
     assert any("detail line 05:" in rp for rp in scrolled_right)
     assert not any("detail line 00:" in rp for rp in scrolled_right)
@@ -160,8 +165,7 @@ def test_narrow_72_col_stacked_drawer_and_40_col_resilience() -> None:
 
 def test_tabs_active_windowing_and_left_elided_echo_ordering() -> None:
     many_tabs = tuple(
-        SheetTab(label=f"provider_{i}", key=f"p{i}", badge=str(i * 3))
-        for i in range(10)
+        SheetTab(label=f"provider_{i}", key=f"p{i}", badge=str(i * 3)) for i in range(10)
     )
     long_echo = "^tool:alpha ^tool:beta ^tool:gamma ^tool:delta ^tool:final_latest_token"
     frame = SheetFrame(
@@ -203,7 +207,9 @@ def test_tabs_active_windowing_and_left_elided_echo_ordering() -> None:
         tabs=few_tabs,
         active_tab=1,
     )
-    wide_plains = _plain_lines(layout_frame(wide_frame, cols=110, max_rows=10, glyphs=UNICODE_GLYPHS))
+    wide_plains = _plain_lines(
+        layout_frame(wide_frame, cols=110, max_rows=10, glyphs=UNICODE_GLYPHS)
+    )
     filter_lines = [pl for pl in wide_plains if "filter: alp" in pl]
     assert len(filter_lines) == 1
     assert "[staged 2]" in filter_lines[0]
@@ -301,6 +307,7 @@ def test_textual_key_mapping_and_dead_shim_removal() -> None:
     with pytest.raises(AttributeError):
         _ = getattr(sheet_host, removed_name)
     assert not hasattr(WorkbenchSheetWidget, "_refresh_sheet")
+
 
 def test_wrap_meta_physical_windowing_keeps_cursor_visible_and_strict_row_budget() -> None:
     # Astra #6a: 9 wrapping rows, cursor=4, detail pane, cols=110, max_rows=12 -> cursor row 4 MUST be visible
@@ -419,7 +426,9 @@ def test_hints_priority_shedding_detail_meta_and_ultra_narrow_drawer_auto_shed()
             lines=(Text("body line 0"), Text("body line 1")),
         ),
     )
-    plains_meta = _plain_lines(layout_frame(meta_frame, cols=50, max_rows=14, glyphs=UNICODE_GLYPHS))
+    plains_meta = _plain_lines(
+        layout_frame(meta_frame, cols=50, max_rows=14, glyphs=UNICODE_GLYPHS)
+    )
     drawer_hdr = next(pl for pl in plains_meta if "^tool:list_repo_files_in_workspace" in pl)
     assert "hf" in drawer_hdr
     assert "+14…" not in drawer_hdr
@@ -450,7 +459,8 @@ def test_visual_alignment_col0_meta_tab_separators_and_detail_scroll_indicator()
 
     # Opus #5: scrolled detail indicator shows ↑scroll · ↓remaining more
     scrolled = _make_detail_frame(num_rows=6, cursor=1, detail_lines=20, scroll=5)
-    scrolled_plains = _plain_lines(layout_frame(scrolled, cols=120, max_rows=16, glyphs=UNICODE_GLYPHS))
+    scrolled_plains = _plain_lines(
+        layout_frame(scrolled, cols=120, max_rows=16, glyphs=UNICODE_GLYPHS)
+    )
     scrolled_right = [pl.split(" │ ", 1)[1] for pl in scrolled_plains if " │ " in pl]
     assert any("⋯ ↑5 · ↓" in rp and "more" in rp for rp in scrolled_right)
-

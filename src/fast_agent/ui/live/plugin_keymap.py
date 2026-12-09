@@ -223,7 +223,7 @@ def normalize_plugin_key(spec_key: str) -> tuple[str, ...]:
         if low in ("escape", "esc") and idx + 1 < len(raw_tokens):
             nxt = _normalize_single_token(raw_tokens[idx + 1])
             if nxt.startswith("ctrl_"):
-                out.append(f"ctrl_alt_{nxt[len('ctrl_'):]}")
+                out.append(f"ctrl_alt_{nxt[len('ctrl_') :]}")
             elif nxt.startswith("alt_"):
                 out.append(nxt)
             else:
@@ -241,13 +241,13 @@ def format_key_sequence(sequence: Sequence[str]) -> str:
     parts: list[str] = []
     for key in sequence:
         if key.startswith("ctrl_alt_"):
-            parts.append(f"ctrl+alt+{key[len('ctrl_alt_'):]}")
+            parts.append(f"ctrl+alt+{key[len('ctrl_alt_') :]}")
         elif key.startswith("ctrl_"):
-            parts.append(f"ctrl+{key[len('ctrl_'):]}")
+            parts.append(f"ctrl+{key[len('ctrl_') :]}")
         elif key.startswith("alt_"):
-            parts.append(f"alt+{key[len('alt_'):]}")
+            parts.append(f"alt+{key[len('alt_') :]}")
         elif key.startswith("shift_"):
-            parts.append(f"shift+{key[len('shift_'):]}")
+            parts.append(f"shift+{key[len('shift_') :]}")
         else:
             parts.append(key)
     return " ".join(parts)
@@ -515,9 +515,7 @@ class ChordMatcher:
             expired_keys = tuple(self._buffer)
             expired_events = tuple(e for e in self._events if e is not None)
             self._clear()
-            all_events = (
-                (*expired_events, raw_event) if raw_event is not None else expired_events
-            )
+            all_events = (*expired_events, raw_event) if raw_event is not None else expired_events
             return ChordMiss(
                 buffered_keys=(*expired_keys, key),
                 buffered_events=all_events,

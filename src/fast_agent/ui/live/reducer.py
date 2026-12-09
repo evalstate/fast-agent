@@ -10,6 +10,7 @@ import os
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
@@ -28,6 +29,7 @@ from fast_agent.ui.live.model import (
     AssistantProseItem,
     BackgroundTaskSnapshot,
     CodeFenceBlock,
+    CompactionDelta,
     ElicitationSheetRequest,
     ImageBlockItem,
     LifecycleNoticeItem,
@@ -38,12 +40,17 @@ from fast_agent.ui.live.model import (
     ReasoningItem,
     RequestInferenceMetrics,
     SandboxCellItem,
+    SandboxCellState,
     SandboxChildBatch,
     SandboxChildCall,
     SessionActivityStore,
+    SubagentGroupItem,
+    SubagentRow,
+    ToolResultSummary,
     ToolRowItem,
     ToolVerb,
     TranscriptItem,
+    TurnKind,
     TurnReceiptItem,
     TurnRecord,
     UserPromptItem,
@@ -52,6 +59,8 @@ from fast_agent.ui.live.styles import sanitize_display_text, sanitize_rich_text_
 
 if TYPE_CHECKING:
     from rich.text import Text
+
+    from fast_agent.event_progress import ProgressEvent
 
 
 _MODEL_DISPLAY_SUFFIX_RE = re.compile(r"(?:\s+(?:[↔↗]+|\(\d+(?:\.\d+)?%\+?\)))+\s*$")
@@ -159,6 +168,7 @@ def _extract_text_blocks(blocks: object) -> list[str]:
             parts.append(block.text)
     return parts
 
+
 _HC_ENVELOPE_RE = re.compile(
     r"""<hc(?:\s+from=["'](?P<sender>[^"']+)["'][^>]*|\s[^>]*)?>(?P<body>.*?)</hc>""",
     re.DOTALL,
@@ -210,7 +220,184 @@ def _compact_hc_notice_body(raw_body: str) -> str:
         if line:
             parts.append(line)
     return sanitize_display_text(" ".join(parts), preserve_newlines=False)
-_PROCESS_ID_RE = re.compile(r"process_id['\"\s:=]+(process-\d+)")
+
+
+_PROCESS_ID_RE = re.compile(r"process_id['\"\s:=]+((?:process|proc)[-_][A-Za-z0-9_-]+)")
+_SHELL_EXIT_FOOTER_RE = re.compile(r"^process exit code was (-?\d+)\s*$")
+_SHELL_PID_LINE_RE = re.compile(r"^process_id[:=]\s*(?:process|proc)[-_][A-Za-z0-9_-]+\s*$")
+_SHELL_BG_PID_LINE_RE = re.compile(r"(?i)^process_id[:=]\s*\S+\s*$")
+_SHELL_STATUS_RUNNING_RE = re.compile(r"(?im)^status:\s*running\s*$")
+_SHELL_COMMAND_TOOLS: frozenset[str] = frozenset(
+    {
+        "shell",
+        "bash",
+        "execute",
+        "exec",
+        "sh",
+        "zsh",
+        "pwsh",
+        "powershell",
+        "cmd",
+        "run_command",
+        "run_shell",
+    }
+)
+_PROCESS_LIFECYCLE_TOOLS: frozenset[str] = frozenset(
+    {"process", "poll_process", "terminate_process"}
+)
+
+
+def _clean_completed_shell_output(text: str) -> tuple[str, int | None]:
+    """Strip ``ShellRuntime`` exit-code/process-id trailer from completed shell output."""
+    if not text:
+        return "", None
+    lines = text.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return "", None
+    trailing_pid: str | None = None
+    if len(lines) >= 2 and _SHELL_PID_LINE_RE.match(lines[-1]):
+        trailing_pid = lines.pop()
+    m = _SHELL_EXIT_FOOTER_RE.match(lines[-1]) if lines else None
+    if m is None:
+        if trailing_pid is not None:
+            lines.append(trailing_pid)
+        return text, None
+    exit_code = int(m.group(1))
+    lines.pop()
+    if lines and _SHELL_PID_LINE_RE.match(lines[-1]):
+        lines.pop()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    cleaned = "\n".join(lines)
+    if cleaned.strip() == "(no output)":
+        cleaned = ""
+    return cleaned, exit_code
+
+
+def _strip_bg_shell_boilerplate(text: str) -> str:
+    """Strip pure process_id/status boilerplate lines from background shell output."""
+    if not text:
+        return ""
+    kept: list[str] = []
+    for line in text.splitlines():
+        if _SHELL_BG_PID_LINE_RE.match(line) or _SHELL_STATUS_RUNNING_RE.match(line):
+            continue
+        kept.append(line)
+    while kept and not kept[0].strip():
+        kept.pop(0)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return "\n".join(kept)
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectedToolResult:
+    """Normalized tool result payload shared by live display and history replay."""
+
+    text: str
+    is_error: bool
+    hide_output: bool = False
+    exit_code: int | None = None
+    process_id: str | None = None
+    process_status: str | None = None
+    result_preview: ToolResultSummary | None = None
+    subagent_meta: Mapping[str, Any] | None = None
+
+
+def project_tool_result_for_live(result: Any) -> ProjectedToolResult:
+    """Project a ``CallToolResult`` for live display or history replay."""
+    from fast_agent.constants import FAST_AGENT_SUBAGENT_RESULT_METADATA
+    from fast_agent.mcp.tool_result_metadata import tool_result_display_metadata
+
+    display_meta = tool_result_display_metadata(result) or {}
+    hide_output = bool(display_meta.get("hide_output", False))
+    raw_exit = display_meta.get("exit_code")
+    exit_code = raw_exit if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
+
+    if hasattr(result, "structured_content"):
+        structured = getattr(result, "structured_content", None)
+    else:
+        structured = getattr(result, "structuredContent", None)
+    meta = getattr(result, "meta", None) or getattr(result, "_meta", None)
+
+    process_id: str | None = None
+    process_status: str | None = None
+    if isinstance(structured, Mapping):
+        raw_pid = structured.get("process_id")
+        if isinstance(raw_pid, str) and raw_pid.strip():
+            process_id = raw_pid.strip()
+        raw_status = structured.get("status")
+        if isinstance(raw_status, str) and raw_status.strip():
+            process_status = raw_status.strip().lower()
+    if isinstance(meta, Mapping):
+        proc_meta = meta.get("fast-agent.process")
+        if isinstance(proc_meta, Mapping):
+            if process_id is None:
+                raw_pid = proc_meta.get("process_id")
+                if isinstance(raw_pid, str) and raw_pid.strip():
+                    process_id = raw_pid.strip()
+            if process_status is None:
+                raw_status = proc_meta.get("status")
+                if isinstance(raw_status, str) and raw_status.strip():
+                    process_status = raw_status.strip().lower()
+        if process_id is None:
+            raw_pid = meta.get("process_id")
+            if isinstance(raw_pid, str) and raw_pid.strip():
+                process_id = raw_pid.strip()
+
+    subagent_meta: Mapping[str, Any] | None = None
+    if isinstance(meta, Mapping):
+        raw_sub = meta.get(FAST_AGENT_SUBAGENT_RESULT_METADATA)
+        if isinstance(raw_sub, Mapping):
+            subagent_meta = raw_sub
+
+    raw_is_err = getattr(result, "is_error", None)
+    is_error = bool(raw_is_err if raw_is_err is not None else getattr(result, "isError", False))
+    if exit_code is not None and exit_code != 0:
+        is_error = True
+
+    if hide_output:
+        return ProjectedToolResult(
+            text="",
+            is_error=is_error,
+            hide_output=True,
+            exit_code=exit_code,
+            process_id=process_id,
+            process_status=process_status,
+            result_preview=None,
+            subagent_meta=subagent_meta,
+        )
+
+    text = ActivityReducer._extract_result_text(result)
+    result_preview: ToolResultSummary | None = None
+    try:
+        from fast_agent.ui.tool_result_preview import preview_tool_result
+
+        preview = preview_tool_result(result)
+        if preview is not None:
+            result_preview = ToolResultSummary(
+                status=preview.status,
+                labels=preview.labels,
+                remaining=preview.remaining,
+                is_collection=preview.is_collection,
+            )
+    except Exception:
+        result_preview = None
+
+    return ProjectedToolResult(
+        text=text,
+        is_error=is_error,
+        hide_output=False,
+        exit_code=exit_code,
+        process_id=process_id,
+        process_status=process_status,
+        result_preview=result_preview,
+        subagent_meta=subagent_meta,
+    )
+
+
 _PROCESS_SUMMARY_LINE_RE = re.compile(r"(?m)^\s*-\s*(process-\d+):\s*`([^`]+)`")
 _CODE_FENCE_RE = re.compile(
     r"(?:^|\n)[ ]{0,3}(`{3,}|~{3,})([a-zA-Z0-9_+.-]*)[^\n]*\n(.*?)\n[ ]{0,3}\1(?=\s*(?:\n|$))",
@@ -332,7 +519,7 @@ def _infer_tool_verb_and_subject(
     a = args or {}
     lower = tool_name.lower()
 
-    if lower in ("shell", "bash", "execute", "run_command", "run_shell"):
+    if lower in _SHELL_COMMAND_TOOLS:
         cmd = str(a.get("command") or a.get("cmd") or "").strip()
         hc_cmds = parse_hc_shell_commands(cmd)
         if hc_cmds:
@@ -360,11 +547,20 @@ def _infer_tool_verb_and_subject(
         first_line = _preview_shell_command_line(cmd, max_len=96) if cmd else tool_name
         return "run", first_line
 
-    if lower == "process":
-        action = str(a.get("action") or "status").lower()
+    if lower in _PROCESS_LIFECYCLE_TOOLS:
+        if lower == "poll_process":
+            action = "wait"
+        elif lower == "terminate_process":
+            action = "stop"
+        else:
+            action = str(a.get("action") or ("wait" if "wait_sec" in a else "status")).lower()
         pid = str(a.get("process_id") or "")
         origin_cmd = str(a.get("_origin_command") or "").strip()
-        verb: ToolVerb = "wait" if action == "wait" else ("stop" if action == "stop" else "run")
+        verb: ToolVerb = (
+            "wait"
+            if action == "wait"
+            else ("stop" if action == "stop" else ("read" if action == "read_output" else "run"))
+        )
         if origin_cmd:
             hc_orig = parse_hc_shell_commands(origin_cmd)
             if hc_orig:
@@ -377,8 +573,11 @@ def _infer_tool_verb_and_subject(
 
     if lower in ("slice_file", "read_text_file", "read_file", "view_file", "cat", "read"):
         path = str(a.get("path") or a.get("file_path") or a.get("filename") or "")
-        start = a.get("start") or a.get("start_line") or a.get("offset")
+        start = a.get("start") or a.get("start_line") or a.get("line") or a.get("offset")
         end = a.get("end") or a.get("end_line")
+        limit = a.get("limit")
+        if end is None and isinstance(start, int) and isinstance(limit, int) and limit > 0:
+            end = start + limit - 1
         if path and start is not None and end is not None:
             return "read", f"{path}:{start}-{end}"
         if path and start is not None:
@@ -579,6 +778,8 @@ class ActivityReducer:
         self._sandbox_raw_buffers: dict[str, str] = {}
         self._child_calls_by_id: dict[str, tuple[SandboxCellItem, SandboxChildCall]] = {}
         self._tool_rows_by_id: dict[str, ToolRowItem] = {}
+        self._subagent_rows_by_tool_use_id: dict[str, tuple[SubagentGroupItem, SubagentRow]] = {}
+        self._subagent_rows_by_id: dict[str, tuple[SubagentGroupItem, SubagentRow]] = {}
         self._process_commands: dict[str, str] = {}
         self._last_hop_by_agent_model: dict[tuple[str, str], RequestInferenceMetrics] = {}
         self._turn_image_digests: set[str] = set()
@@ -593,9 +794,7 @@ class ActivityReducer:
         if listener not in self._file_mutated_listeners:
             self._file_mutated_listeners.append(listener)
 
-    def _maybe_record_touched_file(
-        self, tool_name: str, args: Mapping[str, Any] | None
-    ) -> None:
+    def _maybe_record_touched_file(self, tool_name: str, args: Mapping[str, Any] | None) -> None:
         if (
             not self._file_touched_listeners and not self._file_mutated_listeners
         ) or not isinstance(args, Mapping):
@@ -686,7 +885,9 @@ class ActivityReducer:
                 return item
         return None
 
-    def _find_previous_failed_sandbox(self, current_cell: SandboxCellItem) -> SandboxCellItem | None:
+    def _find_previous_failed_sandbox(
+        self, current_cell: SandboxCellItem
+    ) -> SandboxCellItem | None:
         candidate_turns = self.store.turns[-2:] if len(self.store.turns) >= 2 else self.store.turns
         for turn in reversed(candidate_turns):
             for item in reversed(turn.items):
@@ -743,7 +944,9 @@ class ActivityReducer:
             uri=sanitize_display_text(uri, preserve_newlines=False) if uri else None,
             caption=sanitize_display_text(caption, preserve_newlines=False),
             digest_hex=digest,
-            metadata=tuple(sanitize_display_text(m, preserve_newlines=False) for m in metadata if m),
+            metadata=tuple(
+                sanitize_display_text(m, preserve_newlines=False) for m in metadata if m
+            ),
             width=width,
             height=height,
             role=role,
@@ -832,6 +1035,7 @@ class ActivityReducer:
     ) -> TurnRecord:
         """Start a turn, parsing ``<hc from="X">`` peer cards and coalescing bare ``<hc>`` notices."""
         self._turn_image_digests.clear()
+        self.store.world.last_compaction_pct = None
         self.store.world.agent_name = agent_name
 
         envelopes = _parse_hc_envelopes(prompt_text)
@@ -845,46 +1049,14 @@ class ActivityReducer:
                         self.store.notify()
                         return existing
 
-                turn_number = len(self.store.turns) + 1
-                turn = TurnRecord(
-                    turn_id=self._make_turn_id(turn_number),
-                    turn_number=turn_number,
-                    agent_name=agent_name,
-                    kind="wake",
-                    phase="sending",
-                )
-                self.store.append_turn(turn)
+                turn = self._append_new_turn(agent_name=agent_name, kind="wake")
                 for notice_text in notices:
-                    if (
-                        turn.items
-                        and isinstance(turn.items[-1], LifecycleNoticeItem)
-                        and turn.items[-1].kind == "hc_notice"
-                        and turn.items[-1].message == notice_text
-                    ):
-                        turn.items[-1].count += 1
-                        turn.items[-1].timestamp = time.time()
-                    else:
-                        notice = LifecycleNoticeItem(
-                            item_id=self._next_id("notice"),
-                            turn_id=turn.turn_id,
-                            kind="hc_notice",
-                            message=notice_text,
-                            count=1,
-                        )
-                        self.store.register_item(turn, notice)
+                    self._append_hc_notice_item(turn, notice_text)
                 self.set_phase("sending")
                 return turn
 
             # 2. One or more <hc from="SENDER">BODY</hc> (possibly mixed with bare <hc> notices)
-            turn_number = len(self.store.turns) + 1
-            turn = TurnRecord(
-                turn_id=self._make_turn_id(turn_number),
-                turn_number=turn_number,
-                agent_name=agent_name,
-                kind="peer",
-                phase="sending",
-            )
-            self.store.append_turn(turn)
+            turn = self._append_new_turn(agent_name=agent_name, kind="peer")
             for sender, raw_body in envelopes:
                 if sender is not None:
                     clean_sender = sanitize_display_text(sender.strip(), preserve_newlines=False)
@@ -898,37 +1070,12 @@ class ActivityReducer:
                     )
                     self.store.register_item(turn, peer_item)
                 else:
-                    notice_text = _compact_hc_notice_body(raw_body)
-                    if (
-                        turn.items
-                        and isinstance(turn.items[-1], LifecycleNoticeItem)
-                        and turn.items[-1].kind == "hc_notice"
-                        and turn.items[-1].message == notice_text
-                    ):
-                        turn.items[-1].count += 1
-                        turn.items[-1].timestamp = time.time()
-                    else:
-                        notice = LifecycleNoticeItem(
-                            item_id=self._next_id("notice"),
-                            turn_id=turn.turn_id,
-                            kind="hc_notice",
-                            message=notice_text,
-                            count=1,
-                        )
-                        self.store.register_item(turn, notice)
+                    self._append_hc_notice_item(turn, _compact_hc_notice_body(raw_body))
             self.set_phase("sending")
             return turn
 
         # 3. Regular user prompt
-        turn_number = len(self.store.turns) + 1
-        turn = TurnRecord(
-            turn_id=self._make_turn_id(turn_number),
-            turn_number=turn_number,
-            agent_name=agent_name,
-            kind="user",
-            phase="sending",
-        )
-        self.store.append_turn(turn)
+        turn = self._append_new_turn(agent_name=agent_name, kind="user")
         clean_prompt = sanitize_display_text(prompt_text, preserve_newlines=True)
         clean_attachments = [
             sanitize_display_text(a, preserve_newlines=False) for a in (attachments or ())
@@ -943,6 +1090,43 @@ class ActivityReducer:
 
         self.set_phase("sending")
         return turn
+
+    def _append_new_turn(
+        self,
+        *,
+        agent_name: str,
+        kind: TurnKind,
+        phase: LivePhase = "sending",
+    ) -> TurnRecord:
+        turn_number = len(self.store.turns) + 1
+        turn = TurnRecord(
+            turn_id=self._make_turn_id(turn_number),
+            turn_number=turn_number,
+            agent_name=agent_name,
+            kind=kind,
+            phase=phase,
+        )
+        self.store.append_turn(turn)
+        return turn
+
+    def _append_hc_notice_item(self, turn: TurnRecord, notice_text: str) -> None:
+        if (
+            turn.items
+            and isinstance(turn.items[-1], LifecycleNoticeItem)
+            and turn.items[-1].kind == "hc_notice"
+            and turn.items[-1].message == notice_text
+        ):
+            turn.items[-1].count += 1
+            turn.items[-1].timestamp = time.time()
+            return
+        notice = LifecycleNoticeItem(
+            item_id=self._next_id("notice"),
+            turn_id=turn.turn_id,
+            kind="hc_notice",
+            message=notice_text,
+            count=1,
+        )
+        self.store.register_item(turn, notice)
 
     def _coalesce_trailing_hc_notice(
         self, message: str, *, increment: int = 1
@@ -965,7 +1149,7 @@ class ActivityReducer:
 
     def add_notice(
         self,
-        kind: Literal["hc_notice", "compaction", "mcp_notice", "info", "warning", "error"],
+        kind: Literal["hc_notice", "compaction", "mcp_notice", "web", "info", "warning", "error"],
         message: str,
     ) -> LifecycleNoticeItem:
         """Append a lifecycle notice, coalescing identical consecutive notices."""
@@ -995,6 +1179,47 @@ class ActivityReducer:
             self.store.register_item(turn, notice)
         else:
             self.store.append_pre_turn_notice(notice)
+        self.store.notify()
+        return notice
+
+    def add_compaction_notice(
+        self,
+        delta: CompactionDelta,
+        *,
+        message: str = "",
+    ) -> LifecycleNoticeItem:
+        """Emit a structured compaction before->after whisper and update world context telemetry."""
+        if not message:
+            message = f"compacted {delta.messages_before}->{delta.messages_after} msgs"
+        clean_msg = sanitize_display_text(message, preserve_newlines=False)
+        turn = self.store.active_turn
+        notice = LifecycleNoticeItem(
+            item_id=self._next_id("notice"),
+            turn_id=turn.turn_id if turn is not None else None,
+            kind="compaction",
+            message=clean_msg,
+            count=1,
+            compaction=delta,
+        )
+        if turn is not None:
+            self.store.register_item(turn, notice)
+        else:
+            self.store.append_pre_turn_notice(notice)
+
+        world = self.store.world
+        if delta.window is not None and delta.window > 0:
+            world.context_window_max = delta.window
+            if delta.tokens_after is not None:
+                after_pct_f = (delta.tokens_after / delta.window) * 100.0
+                world.context_used_pct = after_pct_f
+                world.context_tokens_used = delta.tokens_after
+                if delta.tokens_before > 0:
+                    before_pct = int(round((delta.tokens_before / delta.window) * 100.0))
+                    after_pct = int(round(after_pct_f))
+                    world.last_compaction_pct = (before_pct, after_pct)
+        if world.phase == "compacting":
+            world.phase = "sending" if turn is not None else "idle"
+            world.phase_detail = ""
         self.store.notify()
         return notice
 
@@ -1156,9 +1381,7 @@ class ActivityReducer:
         """Update the ambient external-wake indicator without spurious idle redraws."""
         is_active = bool(active)
         clean_summary = (
-            sanitize_display_text(summary.strip(), preserve_newlines=False)
-            if is_active
-            else ""
+            sanitize_display_text(summary.strip(), preserve_newlines=False) if is_active else ""
         )
         if (
             self.store.world.external_wake_active == is_active
@@ -1449,6 +1672,8 @@ class ActivityReducer:
         self._sandbox_raw_buffers.clear()
         self._child_calls_by_id.clear()
         self._tool_rows_by_id.clear()
+        self._subagent_rows_by_tool_use_id.clear()
+        self._subagent_rows_by_id.clear()
         self._process_commands.clear()
         self._turn_image_digests.clear()
         if notify:
@@ -1508,18 +1733,20 @@ class ActivityReducer:
                 item.ended_at = now
                 if item.duration_s is None:
                     item.duration_s = max(0.0, now - item.started_at)
+            elif isinstance(item, SubagentGroupItem):
+                for sub_row in item.rows.values():
+                    if sub_row.ended_at is None or sub_row.state == "running":
+                        sub_row.state = terminal_state
+                        if sub_row.ended_at is None:
+                            sub_row.ended_at = now
 
         clean_error_summary = (
-            sanitize_display_text(error_summary, preserve_newlines=False)
-            if error_summary
-            else None
+            sanitize_display_text(error_summary, preserve_newlines=False) if error_summary else None
         )
         error_summary = clean_error_summary
         hop_duration_s = sum(max(0.0, h.duration_s) for h in turn.hops)
         sandbox_duration_s = sum(
-            max(0.0, it.duration_s or 0.0)
-            for it in turn.items
-            if isinstance(it, SandboxCellItem)
+            max(0.0, it.duration_s or 0.0) for it in turn.items if isinstance(it, SandboxCellItem)
         )
         wall_s = max(0.0, now - turn.started_at, hop_duration_s + sandbox_duration_s)
 
@@ -1541,6 +1768,8 @@ class ActivityReducer:
                     tool_call_total += max(1, it.call_count)
                 elif isinstance(it, ToolRowItem):
                     tool_call_total += max(1, len(it.grouped_subjects) or 1)
+                elif isinstance(it, SubagentGroupItem):
+                    tool_call_total += len(it.rows)
             receipt = TurnReceiptItem(
                 item_id=self._next_id("receipt"),
                 turn_id=turn.turn_id,
@@ -1679,6 +1908,51 @@ class ActivityReducer:
     # First-class PTC (exec_sandbox)
     # ------------------------------------------------------------------
 
+    def _prepare_sandbox_turn_and_find_cell(
+        self,
+        tool_use_id: str | None,
+        *,
+        agent_name: str,
+    ) -> tuple[TurnRecord, SandboxCellItem | None]:
+        self.seal_reasoning()
+        self._seal_active_prose()
+        turn = self._ensure_active_turn(agent_name=agent_name)
+        if tool_use_id and tool_use_id in self._sandbox_by_tool_use_id:
+            return turn, self._sandbox_by_tool_use_id[tool_use_id]
+        for item in reversed(turn.items):
+            if (
+                isinstance(item, SandboxCellItem)
+                and item.state == "streaming_code"
+                and (tool_use_id is None or item.tool_use_id in (None, tool_use_id))
+            ):
+                return turn, item
+        return turn, None
+
+    def _create_sandbox_cell(
+        self,
+        turn: TurnRecord,
+        *,
+        tool_use_id: str | None,
+        agent_name: str,
+        state: SandboxCellState,
+        code: str = "",
+    ) -> SandboxCellItem:
+        cell_num = self.store.next_sandbox_number
+        self.store.next_sandbox_number += 1
+        cell = SandboxCellItem(
+            item_id=self._next_id("sandbox"),
+            turn_id=turn.turn_id,
+            cell_number=cell_num,
+            tool_use_id=tool_use_id,
+            agent_name=agent_name,
+            state=state,
+            code=code,
+        )
+        self.store.register_item(turn, cell)
+        if tool_use_id:
+            self._sandbox_by_tool_use_id[tool_use_id] = cell
+        return cell
+
     def stream_sandbox_code_delta(
         self,
         tool_use_id: str | None,
@@ -1688,36 +1962,14 @@ class ActivityReducer:
         replace: bool = False,
     ) -> SandboxCellItem:
         """Incrementally stream ``exec_sandbox`` Python code (decoding partial JSON safely)."""
-        self.seal_reasoning()
-        self._seal_active_prose()
-        turn = self._ensure_active_turn(agent_name=agent_name)
-        cell: SandboxCellItem | None = None
-        if tool_use_id and tool_use_id in self._sandbox_by_tool_use_id:
-            cell = self._sandbox_by_tool_use_id[tool_use_id]
-        else:
-            for item in reversed(turn.items):
-                if (
-                    isinstance(item, SandboxCellItem)
-                    and item.state == "streaming_code"
-                    and (tool_use_id is None or item.tool_use_id in (None, tool_use_id))
-                ):
-                    cell = item
-                    break
-
+        turn, cell = self._prepare_sandbox_turn_and_find_cell(tool_use_id, agent_name=agent_name)
         if cell is None:
-            cell_num = self.store.next_sandbox_number
-            self.store.next_sandbox_number += 1
-            cell = SandboxCellItem(
-                item_id=self._next_id("sandbox"),
-                turn_id=turn.turn_id,
-                cell_number=cell_num,
+            cell = self._create_sandbox_cell(
+                turn,
                 tool_use_id=tool_use_id,
                 agent_name=agent_name,
                 state="streaming_code",
             )
-            self.store.register_item(turn, cell)
-            if tool_use_id:
-                self._sandbox_by_tool_use_id[tool_use_id] = cell
         elif tool_use_id and cell.tool_use_id is None:
             cell.tool_use_id = tool_use_id
             self._sandbox_by_tool_use_id[tool_use_id] = cell
@@ -1743,45 +1995,23 @@ class ActivityReducer:
         agent_name: str = "agent",
     ) -> SandboxCellItem:
         """Open or transition a ``SandboxCellItem`` to ``executing``, computing retry diffs."""
-        self.seal_reasoning()
-        self._seal_active_prose()
         code = sanitize_display_text(code, preserve_newlines=True)
-        turn = self._ensure_active_turn(agent_name=agent_name)
-        cell: SandboxCellItem | None = None
-        if tool_use_id and tool_use_id in self._sandbox_by_tool_use_id:
-            cell = self._sandbox_by_tool_use_id[tool_use_id]
-        else:
-            for item in reversed(turn.items):
-                if (
-                    isinstance(item, SandboxCellItem)
-                    and item.state == "streaming_code"
-                    and (tool_use_id is None or item.tool_use_id in (None, tool_use_id))
-                ):
-                    cell = item
-                    break
-
+        turn, cell = self._prepare_sandbox_turn_and_find_cell(tool_use_id, agent_name=agent_name)
         if cell is None:
-            cell_num = self.store.next_sandbox_number
-            self.store.next_sandbox_number += 1
-            cell = SandboxCellItem(
-                item_id=self._next_id("sandbox"),
-                turn_id=turn.turn_id,
-                cell_number=cell_num,
+            cell = self._create_sandbox_cell(
+                turn,
                 tool_use_id=tool_use_id,
                 agent_name=agent_name,
                 state="executing",
                 code=code,
             )
-            self.store.register_item(turn, cell)
         else:
             if code:
                 cell.code = code
             if tool_use_id:
                 cell.tool_use_id = tool_use_id
+                self._sandbox_by_tool_use_id[tool_use_id] = cell
             cell.state = "executing"
-
-        if tool_use_id:
-            self._sandbox_by_tool_use_id[tool_use_id] = cell
 
         prev_failed = self._find_previous_failed_sandbox(cell)
         if prev_failed is not None and cell.code and prev_failed.code != cell.code:
@@ -1795,9 +2025,7 @@ class ActivityReducer:
                     n=2,
                 )
             )
-            cell.retry_diff_lines = [
-                ln for ln in raw_diff if not ln.startswith(("---", "+++"))
-            ]
+            cell.retry_diff_lines = [ln for ln in raw_diff if not ln.startswith(("---", "+++"))]
 
         self.set_phase("running", detail=f"sandbox {cell.cell_number}")
         return cell
@@ -1814,9 +2042,7 @@ class ActivityReducer:
         """Record an inner tool call dispatched inside the owning ``SandboxCellItem``."""
         clean_tool = sanitize_display_text(tool_name, preserve_newlines=False)
         clean_server = (
-            sanitize_display_text(server_name, preserve_newlines=False)
-            if server_name
-            else None
+            sanitize_display_text(server_name, preserve_newlines=False) if server_name else None
         )
 
         enriched_args = self._enrich_process_args(clean_tool, args)
@@ -1954,7 +2180,7 @@ class ActivityReducer:
     ) -> dict[str, Any] | None:
         if not args:
             return args
-        if tool_name.lower() == "process":
+        if tool_name.lower() in _PROCESS_LIFECYCLE_TOOLS:
             pid = str(args.get("process_id") or "").strip()
             if pid and pid in self._process_commands and "_origin_command" not in args:
                 out = dict(args)
@@ -1962,16 +2188,19 @@ class ActivityReducer:
                 return out
         return args
 
+    def _record_process_command_from_pid(
+        self, tool_name: str, args: dict[str, Any] | None, pid: str | None
+    ) -> None:
+        if not pid or tool_name.lower() not in _SHELL_COMMAND_TOOLS:
+            return
+        cmd = str((args or {}).get("command") or (args or {}).get("cmd") or "").strip()
+        if cmd:
+            self._process_commands[pid] = cmd
+
     def _record_process_command_from_text(
         self, tool_name: str, args: dict[str, Any] | None, text: str
     ) -> None:
-        if not text or tool_name.lower() not in (
-            "shell",
-            "bash",
-            "execute",
-            "run_command",
-            "run_shell",
-        ):
+        if not text or tool_name.lower() not in _SHELL_COMMAND_TOOLS:
             return
         cmd = str((args or {}).get("command") or (args or {}).get("cmd") or "").strip()
         if not cmd:
@@ -2082,9 +2311,7 @@ class ActivityReducer:
                     call.duration_s = dur_ms / 1000.0
                 if call.state in ("queued", "running"):
                     call.state = (
-                        "cancelled"
-                        if rec_cancelled
-                        else ("failed" if rec_err else "completed")
+                        "cancelled" if rec_cancelled else ("failed" if rec_err else "completed")
                     )
             else:
                 synthetic_id = cid or self._next_id("ptc-call")
@@ -2189,6 +2416,33 @@ class ActivityReducer:
     # Standalone Tools (non-PTC)
     # ------------------------------------------------------------------
 
+    def _resolve_preview_cwd(self) -> Path | None:
+        raw_cwd = self.store.world.exec_cwd
+        if raw_cwd:
+            candidate = Path(raw_cwd)
+            if candidate.is_dir():
+                return candidate
+        try:
+            return Path.cwd()
+        except OSError:
+            return None
+
+    def _get_or_create_subagent_group(
+        self,
+        turn: TurnRecord,
+        *,
+        agent_name: str,
+    ) -> SubagentGroupItem:
+        if turn.items and isinstance(turn.items[-1], SubagentGroupItem):
+            return turn.items[-1]
+        group = SubagentGroupItem(
+            item_id=self._next_id("subagents"),
+            turn_id=turn.turn_id,
+            agent_name=agent_name,
+        )
+        self.store.register_item(turn, group)
+        return group
+
     def start_tool_call(
         self,
         tool_name: str,
@@ -2200,6 +2454,7 @@ class ActivityReducer:
         source_label: str | None = None,
         skybridge_uri: str | None = None,
         skybridge_title: str | None = None,
+        from_history: bool = False,
     ) -> ToolRowItem | None:
         """Record a standalone tool call; PTC inner calls route to the active ``SandboxCellItem``."""
         if source_label == "PTC":
@@ -2218,6 +2473,56 @@ class ActivityReducer:
         self._maybe_record_touched_file(tool_name, enriched_args)
         verb, raw_subject = _infer_tool_verb_and_subject(tool_name, enriched_args, server_name)
         subject = sanitize_display_text(raw_subject, preserve_newlines=False)
+
+        # Top-level subagent/delegate tool calls group into SubagentGroupItem
+        lower_tool = tool_name.lower()
+        if verb == "delegate" and ("subagent" in lower_tool or "delegate" in lower_tool):
+            group = self._get_or_create_subagent_group(turn, agent_name=agent_name)
+            args_map = enriched_args or {}
+            row_key = tool_use_id or self._next_id("subagent-row")
+            raw_label = str(
+                args_map.get("label")
+                or args_map.get("agent")
+                or args_map.get("name")
+                or args_map.get("target")
+                or subject
+                or tool_name
+            )
+            label = sanitize_display_text(raw_label, preserve_newlines=False)
+            raw_child = str(args_map.get("agent") or args_map.get("name") or label)
+            child_agent = sanitize_display_text(raw_child, preserve_newlines=False)
+            raw_model = args_map.get("model")
+            model_val = str(raw_model) if isinstance(raw_model, str) and raw_model.strip() else None
+            sub_row = SubagentRow(
+                row_id=row_key,
+                parent_tool_use_id=tool_use_id,
+                label=label,
+                child_agent=child_agent,
+                model=model_val,
+                state="running",
+            )
+            group.rows[row_key] = sub_row
+            self._subagent_rows_by_id[row_key] = (group, sub_row)
+            if tool_use_id:
+                self._subagent_rows_by_tool_use_id[tool_use_id] = (group, sub_row)
+            self.set_phase("running", detail=f"delegate {label}")
+            return None
+
+        from fast_agent.ui.tool_previews import build_tool_args_preview
+
+        preview = build_tool_args_preview(
+            tool_name,
+            enriched_args,
+            server_name=server_name,
+            cwd=self._resolve_preview_cwd(),
+            read_existing_files=not from_history,
+        )
+        file_edit = preview.file_edit
+        if file_edit is not None and file_edit.kind == "patch" and file_edit.paths:
+            if len(file_edit.paths) == 1:
+                subject = sanitize_display_text(file_edit.paths[0], preserve_newlines=False)
+            else:
+                subject = f"{len(file_edit.paths)} files"
 
         # Group consecutive read-only calls to the same (server_name, tool_name)
         if verb in ("read", "search") and turn.items and isinstance(turn.items[-1], ToolRowItem):
@@ -2249,6 +2554,7 @@ class ActivityReducer:
             state="running",
             skybridge_uri=skybridge_uri,
             skybridge_title=skybridge_title,
+            file_edit=file_edit,
         )
         self.store.register_item(turn, row)
         if tool_use_id:
@@ -2268,6 +2574,13 @@ class ActivityReducer:
         source_label: str | None = None,
         skybridge_uri: str | None = None,
         skybridge_title: str | None = None,
+        result_preview: ToolResultSummary | None = None,
+        anchor_line: int | None = None,
+        hide_output: bool = False,
+        exit_code: int | None = None,
+        process_id: str | None = None,
+        process_status: str | None = None,
+        subagent_meta: Mapping[str, Any] | None = None,
     ) -> ToolRowItem | None:
         if source_label == "PTC":
             if tool_use_id:
@@ -2276,8 +2589,60 @@ class ActivityReducer:
                     is_error=is_error,
                     cancelled=cancelled,
                     duration_ms=duration_ms,
-                    result_text=result_text,
+                    result_text="" if hide_output else result_text,
                 )
+            return None
+
+        sub_lookup_id: str | None = None
+        if tool_use_id and tool_use_id in self._subagent_rows_by_tool_use_id:
+            sub_lookup_id = tool_use_id
+        elif isinstance(subagent_meta, Mapping):
+            parent_id = subagent_meta.get("parent_tool_call_id")
+            if isinstance(parent_id, str) and parent_id in self._subagent_rows_by_tool_use_id:
+                sub_lookup_id = parent_id
+
+        if sub_lookup_id is not None:
+            _group, sub_row = self._subagent_rows_by_tool_use_id[sub_lookup_id]
+            if isinstance(subagent_meta, Mapping):
+                child_sid = subagent_meta.get("child_session_id")
+                if isinstance(child_sid, str) and child_sid.strip():
+                    sub_row.child_session_id = child_sid.strip()
+                model_spec = subagent_meta.get("model_spec")
+                if isinstance(model_spec, str) and model_spec.strip() and not sub_row.model:
+                    sub_row.model = model_spec.strip()
+                turn_count = subagent_meta.get("turn_count")
+                if (
+                    isinstance(turn_count, int)
+                    and not isinstance(turn_count, bool)
+                    and turn_count > 0
+                    and not sub_row.turn
+                ):
+                    sub_row.turn = turn_count
+                meta_label = subagent_meta.get("label") or subagent_meta.get("alias")
+                if isinstance(meta_label, str) and meta_label.strip():
+                    if (
+                        not sub_row.label
+                        or sub_row.label == sub_row.row_id
+                        or sub_row.label.strip().lower() in {"subagent", "delegate"}
+                    ):
+                        sub_row.label = sanitize_display_text(meta_label, preserve_newlines=False)
+            if sub_row.ended_at is None:
+                sub_row.ended_at = time.monotonic()
+            if cancelled:
+                sub_row.state = "cancelled"
+            elif is_error:
+                sub_row.state = "failed"
+            elif sub_row.state == "running":
+                sub_row.state = "done"
+            clean_res = (
+                "" if hide_output else sanitize_display_text(result_text, preserve_newlines=True)
+            )
+            if not sub_row.result_line and clean_res:
+                sub_row.result_line = _first_meaningful_line(clean_res, max_len=160)
+            if not self._has_running_operations() and self.store.world.phase == "running":
+                self.set_phase("sending")
+            else:
+                self.store.notify()
             return None
 
         row: ToolRowItem | None = None
@@ -2295,8 +2660,46 @@ class ActivityReducer:
         if row is None:
             return None
 
-        clean_result = sanitize_display_text(result_text, preserve_newlines=True)
-        self._record_process_command_from_text(row.tool_name, row.args, clean_result)
+        self._record_process_command_from_pid(row.tool_name, row.args, process_id)
+        if hide_output:
+            clean_result = ""
+            result_preview = None
+        else:
+            clean_result = sanitize_display_text(result_text, preserve_newlines=True)
+            self._record_process_command_from_text(row.tool_name, row.args, clean_result)
+
+        shell_exit_code: int | None = exit_code if isinstance(exit_code, int) else None
+        if row.tool_name.lower() in _SHELL_COMMAND_TOOLS:
+            cleaned_completed, parsed_exit = (
+                ("", None) if hide_output else _clean_completed_shell_output(clean_result)
+            )
+            is_bg_running = process_status == "running" or (
+                not hide_output
+                and parsed_exit is None
+                and bool(_SHELL_STATUS_RUNNING_RE.search(clean_result))
+            )
+            if is_bg_running:
+                row.verb = "start"
+                bg_pid = process_id
+                if not bg_pid and not hide_output:
+                    pid_match = _PROCESS_ID_RE.search(clean_result)
+                    if pid_match:
+                        bg_pid = pid_match.group(1)
+                if bg_pid:
+                    row.args["_bg_process_id"] = bg_pid
+                    self._record_process_command_from_pid(row.tool_name, row.args, bg_pid)
+                if not hide_output:
+                    clean_result = _strip_bg_shell_boilerplate(clean_result)
+            else:
+                if not hide_output:
+                    clean_result = cleaned_completed
+                if parsed_exit is not None:
+                    shell_exit_code = parsed_exit
+                if shell_exit_code is not None and shell_exit_code != 0:
+                    is_error = True
+        elif shell_exit_code is not None and shell_exit_code != 0:
+            is_error = True
+
         now = time.monotonic()
         row.ended_at = now
         row.duration_s = (
@@ -2305,7 +2708,15 @@ class ActivityReducer:
         row.state = "cancelled" if cancelled else ("failed" if is_error else "completed")
         row.result_text = clean_result
         row.result_summary = _first_meaningful_line(clean_result, max_len=72)
-        if is_error and clean_result:
+        if result_preview is not None:
+            row.result_preview = result_preview
+        elif hide_output:
+            row.result_preview = None
+        if anchor_line is not None:
+            row.anchor_line = anchor_line
+        if shell_exit_code is not None and shell_exit_code != 0:
+            row.error_text = f"exit {shell_exit_code}"
+        elif is_error and clean_result and not hide_output:
             row.error_text = _first_meaningful_line(clean_result, max_len=160)
 
         if skybridge_uri:
@@ -2327,6 +2738,214 @@ class ActivityReducer:
             self.store.notify()
         return row
 
+    def set_tool_anchor_line(self, item_id: str, anchor_line: int | None) -> None:
+        """Attach a verified 1-based anchor line to an existing ``ToolRowItem``."""
+        item = self.store.get_item(item_id)
+        if isinstance(item, ToolRowItem) and item.anchor_line != anchor_line:
+            item.anchor_line = anchor_line
+            self.store.notify()
+
+    def upsert_subagent_progress(self, event: ProgressEvent) -> SubagentRow:
+        """Update or create a ``SubagentRow`` from a ``subagent_monitor`` progress event."""
+        from fast_agent.event_progress import ProgressAction
+
+        inst_key = event.instance_name or event.correlation_id or self._next_id("subagent-row")
+        corr_id = event.correlation_id
+        existing: tuple[SubagentGroupItem, SubagentRow] | None = None
+        if inst_key in self._subagent_rows_by_id:
+            existing = self._subagent_rows_by_id[inst_key]
+        elif corr_id and corr_id in self._subagent_rows_by_tool_use_id:
+            existing = self._subagent_rows_by_tool_use_id[corr_id]
+
+        if existing is not None:
+            group, sub_row = existing
+            if event.instance_name and sub_row.row_id != event.instance_name:
+                old_key = sub_row.row_id
+                sub_row.row_id = event.instance_name
+                if old_key in group.rows and event.instance_name not in group.rows:
+                    group.rows[event.instance_name] = group.rows.pop(old_key)
+                self._subagent_rows_by_id[event.instance_name] = (group, sub_row)
+            if corr_id and corr_id not in self._subagent_rows_by_tool_use_id:
+                self._subagent_rows_by_tool_use_id[corr_id] = (group, sub_row)
+        else:
+            turn = self._ensure_active_turn(agent_name=self.store.world.agent_name)
+            group = self._get_or_create_subagent_group(
+                turn,
+                agent_name=self.store.world.agent_name,
+            )
+            sub_row = SubagentRow(
+                row_id=inst_key,
+                parent_tool_use_id=corr_id,
+                label=sanitize_display_text(event.target or inst_key, preserve_newlines=False),
+                child_agent=sanitize_display_text(
+                    event.agent_name or event.target or inst_key,
+                    preserve_newlines=False,
+                ),
+            )
+            group.rows[inst_key] = sub_row
+            self._subagent_rows_by_id[inst_key] = (group, sub_row)
+            if corr_id:
+                self._subagent_rows_by_tool_use_id[corr_id] = (group, sub_row)
+
+        if event.target:
+            sub_row.label = sanitize_display_text(event.target, preserve_newlines=False)
+        if event.agent_name:
+            sub_row.child_agent = sanitize_display_text(event.agent_name, preserve_newlines=False)
+        if event.activity:
+            sub_row.activity = sanitize_display_text(event.activity, preserve_newlines=False)
+
+        failed_states = {"failed", "error", "timeout", "timed_out"}
+        cancelled_states = {"cancelled", "canceled"}
+        done_states = {"done", "completed", "finished"}
+        lifecycle_terminal = {"done", "failed", "cancelled"}
+
+        def _map_terminal_state(raw: str) -> Literal["done", "failed", "cancelled"] | None:
+            low = raw.strip().lower()
+            if low in failed_states:
+                return "failed"
+            if low in cancelled_states:
+                return "cancelled"
+            if low in done_states:
+                return "done"
+            return None
+
+        snap = event.subagent_monitor
+        if snap is not None:
+            if snap.model is not None:
+                sub_row.model = snap.model
+            if snap.state:
+                mapped_state = _map_terminal_state(snap.state)
+                if mapped_state is not None:
+                    sub_row.state = mapped_state
+                else:
+                    if not event.activity:
+                        sub_row.activity = sanitize_display_text(
+                            snap.state, preserve_newlines=False
+                        )
+                    if sub_row.state not in lifecycle_terminal:
+                        sub_row.state = "running"
+            sub_row.turn = snap.turn
+            sub_row.context_pct = snap.context_percentage
+            sub_row.input_tokens = snap.input_tokens
+            sub_row.cache_pct = snap.cache_percentage
+            sub_row.output_tokens = snap.output_tokens
+            sub_row.output_estimated = snap.output_estimated
+
+        if event.action in (
+            ProgressAction.READY,
+            ProgressAction.FINISHED,
+            ProgressAction.FATAL_ERROR,
+        ):
+            details_lower = (event.details or "").strip().lower()
+            if event.action == ProgressAction.FATAL_ERROR or details_lower in failed_states:
+                sub_row.state = "failed"
+            elif details_lower in cancelled_states:
+                sub_row.state = "cancelled"
+            elif sub_row.state not in lifecycle_terminal:
+                sub_row.state = "done"
+            if sub_row.ended_at is None:
+                sub_row.ended_at = time.monotonic()
+        elif sub_row.state in lifecycle_terminal and sub_row.ended_at is None:
+            sub_row.ended_at = time.monotonic()
+
+        self.store.notify()
+        return sub_row
+
+    def attach_subagent_receipt(
+        self,
+        *,
+        label: str | None = None,
+        child_session_id: str | None = None,
+        result_line: str = "",
+        parent_tool_use_id: str | None = None,
+    ) -> bool:
+        """Fold a subagent's session receipt and summary line onto its ``SubagentRow``."""
+        clean_result = (
+            sanitize_display_text(result_line, preserve_newlines=False) if result_line else ""
+        )
+        matched_row: SubagentRow | None = None
+        fallback_row: SubagentRow | None = None
+
+        if parent_tool_use_id and parent_tool_use_id in self._subagent_rows_by_tool_use_id:
+            _group, matched_row = self._subagent_rows_by_tool_use_id[parent_tool_use_id]
+
+        if matched_row is None:
+            candidate_turns: list[TurnRecord] = []
+            active = self.store.active_turn
+            if active is not None:
+                candidate_turns.append(active)
+            elif self.store.turns:
+                candidate_turns.append(self.store.turns[-1])
+
+            clean_label = (label or "").strip().lower()
+            for turn in candidate_turns:
+                for item in reversed(turn.items):
+                    if not isinstance(item, SubagentGroupItem):
+                        continue
+                    rows = list(item.rows.values())
+                    if clean_label:
+                        for row in reversed(rows):
+                            child_lower = row.child_agent.strip().lower()
+                            if (
+                                row.label.strip().lower() == clean_label
+                                or child_lower == clean_label
+                                or child_lower.endswith(f"[{clean_label}]")
+                            ):
+                                matched_row = row
+                                break
+                    if matched_row is not None:
+                        break
+                    if fallback_row is None and not clean_label and len(rows) == 1:
+                        fallback_row = rows[0]
+                if matched_row is not None:
+                    break
+
+        target = matched_row or fallback_row
+        if target is None:
+            return False
+        if child_session_id:
+            target.child_session_id = child_session_id.strip()
+        if clean_result:
+            target.result_line = clean_result
+        if target.ended_at is None:
+            target.ended_at = time.monotonic()
+        if target.state == "running":
+            target.state = "done"
+        self.store.notify()
+        return True
+
+    def attach_assistant_footer_chips(
+        self,
+        chips: Sequence[str],
+        *,
+        agent_name: str | None = None,
+    ) -> bool:
+        """Attach typed footer chips onto the latest ``AssistantProseItem`` of the active/last turn."""
+        _ = agent_name
+        clean_chips = [
+            sanitize_display_text(str(c), preserve_newlines=False).strip()
+            for c in chips
+            if str(c).strip()
+        ]
+        if not clean_chips:
+            return False
+        turn = self.store.active_turn or (self.store.turns[-1] if self.store.turns else None)
+        if turn is None:
+            return False
+        for item in reversed(turn.items):
+            if isinstance(item, AssistantProseItem):
+                merged = list(item.footer_chips)
+                changed = False
+                for chip in clean_chips:
+                    if chip not in merged:
+                        merged.append(chip)
+                        changed = True
+                if changed:
+                    item.footer_chips = merged
+                    self.store.notify()
+                return True
+        return False
+
     def _has_running_operations(self) -> bool:
         turn = self.store.active_turn
         if turn is None:
@@ -2339,6 +2958,10 @@ class ActivityReducer:
             ):
                 return True
             if isinstance(it, ToolRowItem) and it.state == "running":
+                return True
+            if isinstance(it, SubagentGroupItem) and any(
+                r.ended_at is None and r.state == "running" for r in it.rows.values()
+            ):
                 return True
         return False
 
@@ -2427,6 +3050,7 @@ class ActivityReducer:
         full_text: str | None = None,
         *,
         agent_name: str = "agent",
+        footer_chips: Sequence[str] | None = None,
     ) -> AssistantProseItem | None:
         clean_full = (
             sanitize_display_text(full_text, preserve_newlines=True)
@@ -2441,7 +3065,7 @@ class ActivityReducer:
 
         last_tool_idx = -1
         for idx, candidate in enumerate(turn.items):
-            if isinstance(candidate, (SandboxCellItem, ToolRowItem)):
+            if isinstance(candidate, (SandboxCellItem, ToolRowItem, SubagentGroupItem)):
                 last_tool_idx = idx
         hop_prose = [
             candidate
@@ -2487,6 +3111,15 @@ class ActivityReducer:
             target.streaming = False
             target.finalized = True
             last_valid = target
+
+        if last_valid is not None and footer_chips:
+            cleaned_chips = [
+                sanitize_display_text(str(chip), preserve_newlines=False).strip()
+                for chip in footer_chips
+                if str(chip).strip()
+            ]
+            if cleaned_chips:
+                last_valid.footer_chips = cleaned_chips
 
         self.store.notify()
         return last_valid
@@ -2640,13 +3273,27 @@ class ActivityReducer:
             )
             agent = None
 
-        if not world.cwd:
-            try:
-                from fast_agent.utils.path_display import format_parent_current_path
+        working_dir: Path | None = None
+        try:
+            from fast_agent.ui.prompt.input import resolve_shell_working_dir
 
-                world.cwd = format_parent_current_path(os.getcwd())
+            working_dir = resolve_shell_working_dir(
+                agent_name=current_agent_name,
+                agent_provider=prompt_provider,
+            )
+        except Exception:
+            working_dir = None
+        if working_dir is None:
+            try:
+                working_dir = Path(os.getcwd())
             except OSError:
                 logger.debug("Failed to resolve current working directory", exc_info=True)
+        if working_dir is not None:
+            world.exec_cwd = str(working_dir)
+            if not world.cwd:
+                from fast_agent.utils.path_display import format_parent_current_path
+
+                world.cwd = format_parent_current_path(str(working_dir))
         if not world.version:
             try:
                 world.version = pkg_version("fast-agent-mcp")
@@ -2735,15 +3382,61 @@ class ActivityReducer:
                     tier = getattr(llm, "service_tier", None)
                     world.service_tier = str(tier) if tier else None
 
+                from fast_agent.commands.model_capabilities import resolve_resolved_model
+                from fast_agent.llm.model_info import ModelInfo
+                from fast_agent.llm.provider_types import Provider
+
+                raw_model_str = str(model_name).strip() if model_name else ""
+                is_copilot = provider == Provider.COPILOT or raw_model_str.startswith(
+                    ("copilot.", "copilot/")
+                )
+                is_codex = provider == Provider.CODEX_RESPONSES
+                resolved_model = resolve_resolved_model(llm)
+                is_overlay = (
+                    resolved_model.overlay is not None if resolved_model is not None else False
+                )
+                if is_copilot and is_codex:
+                    world.model_source = "copilot_codex"
+                elif is_codex:
+                    world.model_source = "codex"
+                elif is_overlay:
+                    world.model_source = "overlay"
+                elif is_copilot:
+                    world.model_source = "copilot"
+                else:
+                    world.model_source = ""
+
                 model_info = getattr(llm, "model_info", None)
+                if model_info is None and raw_model_str:
+                    model_info = ModelInfo.from_name(
+                        raw_model_str,
+                        provider=provider if isinstance(provider, Provider) else None,
+                    )
                 tdv = getattr(model_info, "tdv_flags", None) if model_info is not None else None
                 if isinstance(tdv, tuple) and len(tdv) == 3:
                     t_flag, d_flag, v_flag = tdv
+                    world.tdv_supported = (bool(t_flag), bool(d_flag), bool(v_flag))
                     world.capabilities = "".join(
                         ch for ok, ch in ((t_flag, "T"), (v_flag, "V"), (d_flag, "D")) if ok
                     )
+                else:
+                    world.tdv_supported = (True, False, False)
             except Exception:
                 logger.debug("Failed to sync LLM metadata into world state", exc_info=True)
+
+        # History TDV alert flags
+        try:
+            from fast_agent.ui.prompt.status_bar.alert_flags import (
+                resolve_alert_flags_from_history,
+            )
+
+            history = getattr(agent, "message_history", None)
+            if isinstance(history, (list, tuple)):
+                world.tdv_alerts = frozenset(resolve_alert_flags_from_history(history))
+            else:
+                world.tdv_alerts = frozenset()
+        except Exception:
+            logger.debug("Failed to resolve history TDV alert flags", exc_info=True)
 
         # Usage accumulator
         usage = getattr(agent, "usage_accumulator", None)
@@ -2841,6 +3534,8 @@ class ActivityReducer:
         self._sandbox_raw_buffers.clear()
         self._child_calls_by_id.clear()
         self._tool_rows_by_id.clear()
+        self._subagent_rows_by_tool_use_id.clear()
+        self._subagent_rows_by_id.clear()
         self._process_commands.clear()
         self._turn_image_digests.clear()
 
@@ -2999,11 +3694,6 @@ class ActivityReducer:
                     timings = _tool_timing_map(channels)
                     for tid, res in tool_results.items():
                         tid_str = str(tid)
-                        res_text = self._extract_result_text(res)
-                        raw_is_err = getattr(res, "is_error", None)
-                        is_err = bool(
-                            raw_is_err if raw_is_err is not None else getattr(res, "isError", False)
-                        )
                         dur_ms = timings.get(tid_str)
                         res_meta = getattr(res, "meta", None) or getattr(res, "_meta", None)
                         ptc_calls = (
@@ -3011,25 +3701,33 @@ class ActivityReducer:
                             if isinstance(res_meta, dict)
                             else None
                         )
+                        proj = project_tool_result_for_live(res)
                         if tid_str in self._sandbox_by_tool_use_id:
                             self.finish_sandbox_cell(
                                 tid_str,
-                                result_text=res_text,
-                                is_error=is_err,
+                                result_text=proj.text,
+                                is_error=proj.is_error,
                                 duration_ms=dur_ms,
                                 ptc_calls=ptc_calls if isinstance(ptc_calls, list) else None,
                             )
                         else:
                             self.finish_tool_call(
                                 tid_str,
-                                result_text=res_text,
-                                is_error=is_err,
+                                result_text=proj.text,
+                                is_error=proj.is_error,
                                 duration_ms=dur_ms,
+                                result_preview=proj.result_preview,
+                                hide_output=proj.hide_output,
+                                exit_code=proj.exit_code,
+                                process_id=proj.process_id,
+                                process_status=proj.process_status,
+                                subagent_meta=proj.subagent_meta,
                             )
-                        preview_blocks = get_tool_result_media_preview(res) or getattr(
-                            res, "content", None
-                        )
-                        _record_blocks_images(preview_blocks)
+                        if not proj.hide_output:
+                            preview_blocks = get_tool_result_media_preview(res) or getattr(
+                                res, "content", None
+                            )
+                            _record_blocks_images(preview_blocks)
                 else:
                     if self.store.active_turn is not None:
                         self.end_turn()
@@ -3049,14 +3747,34 @@ class ActivityReducer:
 
                 _record_blocks_images(getattr(msg, "content", None))
 
+                prose_item: AssistantProseItem | None = None
                 if text.strip():
-                    item = self.finalize_prose(text, agent_name=agent_name)
-                    if allow_non_tty_remote_images and item is not None and "![" in item.markdown_text:
+                    prose_item = self.finalize_prose(text, agent_name=agent_name)
+                    if (
+                        allow_non_tty_remote_images
+                        and prose_item is not None
+                        and "![" in prose_item.markdown_text
+                    ):
                         self._extract_markdown_local_images(
-                            item.markdown_text,
+                            prose_item.markdown_text,
                             agent_name=agent_name,
                             allow_non_tty_remote=True,
                         )
+
+                try:
+                    from fast_agent.ui.citation_display import (
+                        render_sources_additional_text,
+                        web_tool_badges,
+                    )
+
+                    src = render_sources_additional_text(msg)
+                    if src is not None:
+                        self.add_rich_block(src, agent_name=agent_name)
+                    badges = web_tool_badges(msg)
+                    if badges and prose_item is not None:
+                        prose_item.footer_chips = list(badges)
+                except Exception:
+                    logger.debug("Failed to hydrate assistant citations/web badges", exc_info=True)
 
                 tool_calls = getattr(msg, "tool_calls", None)
                 triggered_tools: list[str] = []
@@ -3070,7 +3788,9 @@ class ActivityReducer:
                         if raw_tname == "exec_sandbox":
                             self.start_sandbox_cell(
                                 str(tid),
-                                extract_sandbox_code_arg(targs if isinstance(targs, dict) else None),
+                                extract_sandbox_code_arg(
+                                    targs if isinstance(targs, dict) else None
+                                ),
                                 agent_name=agent_name,
                             )
                         elif raw_tname:
@@ -3087,14 +3807,28 @@ class ActivityReducer:
                                 tool_use_id=str(tid),
                                 server_name=srv_name,
                                 agent_name=agent_name,
+                                from_history=True,
                             )
 
                 _restore_hop_metrics(channels, triggered_tools)
+
+        try:
+            from fast_agent.ui.prompt.status_bar.alert_flags import (
+                resolve_alert_flags_from_history,
+            )
+
+            self.store.world.tdv_alerts = frozenset(resolve_alert_flags_from_history(messages))
+        except Exception:
+            logger.debug("Failed to resolve TDV alert flags from hydrated history", exc_info=True)
 
         if self.store.active_turn is not None:
             has_unanswered_tool = any(
                 (isinstance(it, SandboxCellItem) and it.state in ("streaming_code", "executing"))
                 or (isinstance(it, ToolRowItem) and it.state == "running")
+                or (
+                    isinstance(it, SubagentGroupItem)
+                    and any(r.ended_at is None and r.state == "running" for r in it.rows.values())
+                )
                 for it in self.store.active_turn.items
             )
             self.end_turn(cancelled=has_unanswered_tool)
@@ -3115,9 +3849,7 @@ class ActivityReducer:
         content = getattr(result, "content", None)
         if isinstance(content, list):
             parts = [
-                str(getattr(block, "text", ""))
-                for block in content
-                if getattr(block, "text", None)
+                str(getattr(block, "text", "")) for block in content if getattr(block, "text", None)
             ]
             return "\n".join(parts)
         return str(result or "")

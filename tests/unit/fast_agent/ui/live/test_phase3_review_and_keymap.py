@@ -809,12 +809,7 @@ def test_session_rules_server_isolation_compound_shell_and_multipath_patch(tmp_p
     )
 
     # Single-dir patch allows grant, but does NOT match a subsequent patch touching another dir
-    same_dir_patch = (
-        "*** Begin Patch\n"
-        "*** Update File: src/a.py\n"
-        "@@\n-1\n+2\n"
-        "*** End Patch\n"
-    )
+    same_dir_patch = "*** Begin Patch\n*** Update File: src/a.py\n@@\n-1\n+2\n*** End Patch\n"
     same_call = PluginToolCall(id="p2", name="apply_patch", arguments={"input": same_dir_patch})
     rules.add_for_item("dev", "guard", ToolReviewItem(call=same_call), cwd=tmp_path)
     assert rules.matches("dev", "guard", same_call, cwd=tmp_path) is True

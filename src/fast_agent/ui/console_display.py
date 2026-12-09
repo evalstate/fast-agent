@@ -1,6 +1,6 @@
 import json
 import re
-from collections.abc import Callable, Generator, Mapping, MutableMapping
+from collections.abc import Callable, Generator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from json import JSONDecodeError
@@ -293,6 +293,31 @@ class ConsoleDisplay:
             return
         console.ensure_blocking_console()
         console.console.print(content, markup=self._markup)
+
+    def show_compaction_result(
+        self,
+        result: Any,
+        *,
+        agent_name: str | None = None,
+    ) -> None:
+        """Display the structured outcome of a history compaction."""
+        _ = agent_name
+        if not display_status_enabled():
+            return
+        from fast_agent.ui.compaction_display import compaction_summary_lines
+
+        combined = Text("\n").join(compaction_summary_lines(result))
+        self.show_status_message(combined)
+
+    def attach_assistant_footer_chips(
+        self,
+        chips: Sequence[str],
+        *,
+        agent_name: str | None = None,
+    ) -> None:
+        """Attach typed post-turn footer chips to the latest assistant message (no-op on console)."""
+        _ = (chips, agent_name)
+        return None
 
     def show_stream_reprint_banner(self, *, label: str | None = None) -> None:
         """Display a bright banner before reprinting a streamed final response."""
@@ -1118,6 +1143,28 @@ class ConsoleDisplay:
             show_structured_content=True,
         )
 
+    def _render_tool_call(
+        self,
+        request: ToolCallDisplayRequest,
+        *,
+        request_count: int = 1,
+    ) -> None:
+        self._tool_display.show_tool_call(
+            request.tool_name,
+            request.tool_args,
+            bottom_items=request.bottom_items,
+            highlight_indexes=request.highlight_indexes,
+            max_item_length=request.max_item_length,
+            name=request.name,
+            metadata=request.metadata,
+            tool_call_id=request.tool_call_id,
+            type_label=request.type_label,
+            source_label=request.source_label,
+            server_name=request.server_name,
+            request_count=request_count,
+            show_hook_indicator=request.show_hook_indicator,
+        )
+
     def show_tool_call(
         self,
         tool_name: str,
@@ -1136,20 +1183,22 @@ class ConsoleDisplay:
     ) -> None:
         if not display_tools_enabled():
             return
-        self._tool_display.show_tool_call(
-            tool_name,
-            tool_args,
-            bottom_items=bottom_items,
-            highlight_indexes=highlight_indexes,
-            max_item_length=max_item_length,
-            name=name,
-            metadata=metadata,
-            tool_call_id=tool_call_id,
-            type_label="tool call" if type_label is None else type_label,
-            source_label=source_label,
-            server_name=server_name,
+        self._render_tool_call(
+            ToolCallDisplayRequest(
+                tool_name=tool_name,
+                tool_args=tool_args,
+                bottom_items=bottom_items,
+                highlight_indexes=highlight_indexes,
+                max_item_length=max_item_length,
+                name=name,
+                metadata=metadata,
+                tool_call_id=tool_call_id,
+                type_label="tool call" if type_label is None else type_label,
+                source_label=source_label,
+                server_name=server_name,
+                show_hook_indicator=show_hook_indicator,
+            ),
             request_count=request_count,
-            show_hook_indicator=show_hook_indicator,
         )
 
     def show_parallel_tool_calls(self, calls: list[ToolCallDisplayRequest]) -> None:

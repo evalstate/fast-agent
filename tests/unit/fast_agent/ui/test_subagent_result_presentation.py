@@ -29,6 +29,7 @@ def test_build_subagent_result_presentation_uses_result_metadata() -> None:
         model="provider.model",
         bottom_items=["session session-1"],
         highlight_indexes=[0],
+        child_session_id="session-1",
     )
 
 

@@ -53,7 +53,10 @@ def test_offset_to_line_col_single_multiline_and_clamping() -> None:
     ("cmd", "expected"),
     [
         (["nvim"], ["nvim", "+call cursor(3,7)", "/tmp/draft.md"]),
-        (["/usr/bin/vim", "-u", "NONE"], ["/usr/bin/vim", "-u", "NONE", "+call cursor(3,7)", "/tmp/draft.md"]),
+        (
+            ["/usr/bin/vim", "-u", "NONE"],
+            ["/usr/bin/vim", "-u", "NONE", "+call cursor(3,7)", "/tmp/draft.md"],
+        ),
         (["vi"], ["vi", "+call cursor(3,7)", "/tmp/draft.md"]),
         (["hx"], ["hx", "/tmp/draft.md:3:7"]),
         (["helix"], ["helix", "/tmp/draft.md:3:7"]),
@@ -559,7 +562,9 @@ def test_pop_last_user_queued_input_direct_and_with_reducers() -> None:
             return None
 
     items2 = _sample_queue()
-    assert pop_last_user_queued_input(items2, reducer=_IdReducer(items2)) == "then summarise the diff"
+    assert (
+        pop_last_user_queued_input(items2, reducer=_IdReducer(items2)) == "then summarise the diff"
+    )
     assert removed_ids == ["q3"]
     assert [m.queue_id for m in items2] == ["q1", "q2"]
 
@@ -567,5 +572,8 @@ def test_pop_last_user_queued_input_direct_and_with_reducers() -> None:
     store = SessionActivityStore()
     store.queued_inputs.extend(_sample_queue())
     reducer = ActivityReducer(store)
-    assert pop_last_user_queued_input(store.queued_inputs, reducer=reducer) == "then summarise the diff"
+    assert (
+        pop_last_user_queued_input(store.queued_inputs, reducer=reducer)
+        == "then summarise the diff"
+    )
     assert [m.queue_id for m in store.queued_inputs] == ["q1", "q2"]

@@ -72,6 +72,7 @@ def _populate_passive_probe_result() -> None:
         tgp=tgp_supported,
     )
 
+
 if TYPE_CHECKING:
     from collections.abc import Generator
 

@@ -25,16 +25,14 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
-_FENCE_TITLE_RE = re.compile(
-    r"""title\s*=\s*(?:\{([^}]+)\}|"([^"]+)"|'([^']+)'|(\S+))"""
-)
+_FENCE_TITLE_RE = re.compile(r"""title\s*=\s*(?:\{([^}]+)\}|"([^"]+)"|'([^']+)'|(\S+))""")
 _REF_DEF_RE = re.compile(
     r'^[ ]{0,3}\[([^\]\^]+)\]:\s*<?((?:https?|file|mailto):[^\s>]+)>?(?:\s+(?:"[^"]*"|\'[^\']*\'|\([^)]*\)))?\s*$'
 )
 PROSE_MAX_COLS = 100
 _AUTOLINK_RE = re.compile(r"^<((?:https?|file|mailto):[^\s<>]+)>")
 _KBD_RE = re.compile(r"^<kbd>([^\n<]+?)</kbd>", re.IGNORECASE)
-_BARE_URL_RE = re.compile(r'''^(?:https?|file)://[^\s<>"'`]+''')
+_BARE_URL_RE = re.compile(r"""^(?:https?|file)://[^\s<>"'`]+""")
 _ORDERED_LIST_RE = re.compile(r"^(\s*)(\d{1,4}[.)])\s+(.*)$")
 _UNORDERED_LIST_RE = re.compile(r"^(\s*)[-*+]\s+(.*)$")
 _TASK_BOX_RE = re.compile(r"^\[([ xX])\]\s+(.*)$")
@@ -309,7 +307,9 @@ def _find_closing_delim(line: str, delim: str, start: int, *, word_bounded: bool
             and not line[i - 1].isspace()
             and (i + dlen >= n or line[i + dlen] != dch)
         ):
-            if not word_bounded or (i + dlen >= n or not (line[i + dlen].isalnum() or line[i + dlen] == "_")):
+            if not word_bounded or (
+                i + dlen >= n or not (line[i + dlen].isalnum() or line[i + dlen] == "_")
+            ):
                 return i
         i += 1
     return -1
@@ -379,7 +379,12 @@ def _append_inline_md(
             if close_idx != -1:
                 _flush_plain(i)
                 code_inner = line[i + ticks : close_idx]
-                if len(code_inner) >= 2 and code_inner.startswith(" ") and code_inner.endswith(" ") and code_inner.strip():
+                if (
+                    len(code_inner) >= 2
+                    and code_inner.startswith(" ")
+                    and code_inner.endswith(" ")
+                    and code_inner.strip()
+                ):
                     code_inner = code_inner[1:-1]
                 out.append(code_inner, style=_combine_styles(base_style, code_s))
                 i = close_idx + ticks
@@ -403,7 +408,9 @@ def _append_inline_md(
                     label_str = alt_text.strip()
                     if not label_str:
                         path_part = unquote(urlparse(uri or raw_dest).path)
-                        label_str = Path(path_part).name if path_part else (uri or raw_dest or "image")
+                        label_str = (
+                            Path(path_part).name if path_part else (uri or raw_dest or "image")
+                        )
                     if uri:
                         out.append(
                             label_str,
@@ -607,7 +614,12 @@ def _append_inline_md(
 
         # 9. Word-bounded underscore emphasis: __bold__, _italic_ (never mangles snake_case)
         if ch == "_" and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
-            if line.startswith("__", i) and i + 2 < n and line[i + 2] != "_" and not line[i + 2].isspace():
+            if (
+                line.startswith("__", i)
+                and i + 2 < n
+                and line[i + 2] != "_"
+                and not line[i + 2].isspace()
+            ):
                 close_idx = _find_closing_delim(line, "__", i + 2, word_bounded=True)
                 if close_idx != -1:
                     _flush_plain(i)
@@ -799,9 +811,7 @@ def _allocate_table_col_widths(
 
     base_floor = max(6, min(14, avail // (num_cols + 1)))
     col_widths = [
-        natural_widths[c]
-        if natural_widths[c] <= 12
-        else min(natural_widths[c], base_floor)
+        natural_widths[c] if natural_widths[c] <= 12 else min(natural_widths[c], base_floor)
         for c in range(num_cols)
     ]
 
@@ -1129,7 +1139,9 @@ def _render_markdown_prose_text(
                         continue
                     out.append("\n")
                     callout_rest = trailing
-            bar_style = active_callout_bar_style if active_callout_bar_style is not None else border_s
+            bar_style = (
+                active_callout_bar_style if active_callout_bar_style is not None else border_s
+            )
             body_src = callout_rest if callout_rest is not None else q_body
             body_text = Text()
             _append_inline_md(
@@ -1159,7 +1171,11 @@ def _render_markdown_prose_text(
             tm = _TASK_BOX_RE.match(rest)
             if tm is not None:
                 checked = tm.group(1).lower() == "x"
-                box_str = ("[x] " if checked else "[ ] ") if ascii_mode else (f"{glyphs.done} " if checked else "☐ ")
+                box_str = (
+                    ("[x] " if checked else "[ ] ")
+                    if ascii_mode
+                    else (f"{glyphs.done} " if checked else "☐ ")
+                )
                 list_prefix = (
                     indent,
                     box_str,

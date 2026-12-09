@@ -2019,7 +2019,9 @@ class McpAgent(ABC, ToolAgent):
     ) -> ToolResultDisplayRequest | None:
         if display_metadata.get("suppress_display", False):
             return None
-        if self._is_builtin_subagent_tool(call.metadata):
+        if self._is_builtin_subagent_tool(call.metadata) and not getattr(
+            self.display, "manages_terminal_viewport", False
+        ):
             await self._show_subagent_result(result)
             return None
 
@@ -2146,9 +2148,13 @@ class McpAgent(ABC, ToolAgent):
         self,
         call: PlannedMcpToolCall,
     ) -> ToolCallDisplayRequest | None:
-        if is_read_text_file_tool_name(call.display_tool_name):
+        if is_read_text_file_tool_name(call.display_tool_name) and not getattr(
+            self.display, "manages_terminal_viewport", False
+        ):
             return None
-        if self._is_builtin_subagent_tool(call.metadata):
+        if self._is_builtin_subagent_tool(call.metadata) and not getattr(
+            self.display, "manages_terminal_viewport", False
+        ):
             self._show_subagent_message(call.tool_args)
             return None
         return ToolCallDisplayRequest(

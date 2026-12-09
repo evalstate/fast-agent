@@ -247,7 +247,9 @@ async def test_ctrl_e_external_editor_workbench_and_stream(
     ws = _make_sample_workspace(tmp_path)
     calls: list[tuple[str, int | None]] = []
 
-    def _fake_editor(initial_text: str = "", *, cursor: int | None = None, env: Any = None) -> EditorOutcome:
+    def _fake_editor(
+        initial_text: str = "", *, cursor: int | None = None, env: Any = None
+    ) -> EditorOutcome:
         _ = env
         calls.append((initial_text, cursor))
         updated = initial_text + " edited"
@@ -356,9 +358,15 @@ async def test_ctrl_r_history_up_queue_pop_and_queue_sheet(tmp_path: Path) -> No
         await pilot.pause()
         app.store.queued_inputs.extend(
             [
-                QueuedInputMessage(queue_id="q1", source="user", sender=None, text="queued user one"),
-                QueuedInputMessage(queue_id="q2", source="hc_peer", sender="t1", text="<hc from=\"t1\">peer msg</hc>"),
-                QueuedInputMessage(queue_id="q3", source="user", sender=None, text="queued user two"),
+                QueuedInputMessage(
+                    queue_id="q1", source="user", sender=None, text="queued user one"
+                ),
+                QueuedInputMessage(
+                    queue_id="q2", source="hc_peer", sender="t1", text='<hc from="t1">peer msg</hc>'
+                ),
+                QueuedInputMessage(
+                    queue_id="q3", source="user", sender=None, text="queued user two"
+                ),
             ]
         )
         await pilot.pause()
@@ -431,7 +439,9 @@ async def test_stream_editing_keys_highlighting_pill_and_agent_touched(tmp_path:
     async with app.run_test(size=(100, 30)) as pilot:
         comp = app.query_one("#live-composer", LiveComposer)
         ta = comp.query_one("#composer-input", _ComposerTextArea)
-        comp.apply_external_edit("check ^file:README.md and ^file:does_not_exist.py using ^tool:bash")
+        comp.apply_external_edit(
+            "check ^file:README.md and ^file:does_not_exist.py using ^tool:bash"
+        )
         await pilot.pause()
 
         styled_line = ta.get_line(0)

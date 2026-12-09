@@ -557,9 +557,7 @@ class EventsPickerController:
 
     def poll_item(self, sub: EventSubscription) -> None:
         ok = self.manager.poll_now(sub.key)
-        self.state.status_message = (
-            f"Polling {sub.key} now" if ok else f"Cannot poll {sub.key}"
-        )
+        self.state.status_message = f"Polling {sub.key} now" if ok else f"Cannot poll {sub.key}"
 
 
 class _EventsPicker:

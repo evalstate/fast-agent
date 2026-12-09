@@ -51,13 +51,15 @@ def _make_sample_surface_and_listing() -> tuple[ToolsListing, ToolSurface]:
         'async def list_repo_files(*, repo_id: str, revision: str = "main", '
         'repo_type: str = "model", path_prefix: str | None = None) -> list[str]:\n'
         '    """Tool `hf__list_repo_files`.\n\n'
-        '    List files in a Hub repository.\n'
+        "    List files in a Hub repository.\n"
         '    """\n'
-        '    ...'
+        "    ..."
     )
     surface_tools = (
         SurfaceTool(
-            tool=Tool(name="exec_sandbox", description="Execute Python in sandbox", input_schema={}),
+            tool=Tool(
+                name="exec_sandbox", description="Execute Python in sandbox", input_schema={}
+            ),
             exposure=ToolExposure.MODEL,
             context_tokens=1100,
             direct_reason="code tool",
@@ -69,7 +71,9 @@ def _make_sample_surface_and_listing() -> tuple[ToolsListing, ToolSurface]:
             direct_reason="search",
         ),
         SurfaceTool(
-            tool=Tool(name="hf__list_repo_files", description="List files in a Hub repo", input_schema={}),
+            tool=Tool(
+                name="hf__list_repo_files", description="List files in a Hub repo", input_schema={}
+            ),
             exposure=ToolExposure.PROGRAMMATIC,
             context_tokens=0,
             python_name="list_repo_files",
@@ -102,7 +106,11 @@ def _make_sample_surface_and_listing() -> tuple[ToolsListing, ToolSurface]:
             seen=True,
         ),
         SurfaceTool(
-            tool=Tool(name="github__search_repo_files", description="Search code on GitHub", input_schema={}),
+            tool=Tool(
+                name="github__search_repo_files",
+                description="Search code on GitHub",
+                input_schema={},
+            ),
             exposure=ToolExposure.PROGRAMMATIC,
             context_tokens=0,
             python_name="search_repo_files",
@@ -353,12 +361,12 @@ def test_format_stub_for_width_ast_reflow_and_fallback() -> None:
     """Long signatures explode onto one param per line while preserving docstring; invalid syntax falls back."""
     wide_stub = (
         'async def list_repo_files(*, repo_id: str, revision: str = "main", '
-        'path_prefix: str | None = None) -> list[str]:\n'
+        "path_prefix: str | None = None) -> list[str]:\n"
         '    """List files in a Hub repo.\n\n'
-        '    Args:\n'
-        '        repo_id: Repository identifier.\n'
+        "    Args:\n"
+        "        repo_id: Repository identifier.\n"
         '    """\n'
-        '    ...'
+        "    ..."
     )
     reflowed = format_stub_for_width(wide_stub, width=50)
     lines = reflowed.splitlines()
@@ -639,7 +647,6 @@ def test_layout_frame_responsive_120_72_40_honest_folds_and_ansi16() -> None:
     ):
         step = sheet.handle(ev)
         assert step is not None
-
 
 
 def test_find_partial_tool_mention_strict_grammar_preserves_punctuation() -> None:

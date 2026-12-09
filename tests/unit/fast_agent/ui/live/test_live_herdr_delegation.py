@@ -135,7 +135,9 @@ def test_mid_turn_hc_and_user_consumption_via_controller_and_reducer() -> None:
     )
 
     command_io = LiveCommandIO(store=store, reducer=reducer)
-    with patch("fast_agent.ui.live.reducer.report_queued_input", side_effect=reported_counts.append):
+    with patch(
+        "fast_agent.ui.live.reducer.report_queued_input", side_effect=reported_counts.append
+    ):
         exit_code = asyncio.run(
             controller.execute_turn(
                 "Coordinate the workers",
@@ -216,9 +218,7 @@ def test_live_ptc_start_shell_with_arguments_renders_hc_status_immediately() -> 
     )
     bridge2 = LivePtcToolTranscript(reducer)
     assert (
-        bridge2.start_shell(
-            "sh-2", {"command": "hc run --bg --name worker-b -- fast-agent go"}
-        )
+        bridge2.start_shell("sh-2", {"command": "hc run --bg --name worker-b -- fast-agent go"})
         is True
     )
     rows2 = _plain_rows([cell2])
@@ -401,7 +401,7 @@ def test_multiline_heredoc_ignores_body_prose_and_extracts_real_hc_send() -> Non
         item_id="sc-named",
         turn_id="t-1",
         cell_number=2,
-        code='await shell(command=\'hc send fable-arch "go"\')',
+        code="await shell(command='hc send fable-arch \"go\"')",
         state="completed",
         duration_s=0.4,
         calls=[
@@ -428,7 +428,7 @@ def test_python_write_before_hc_send_preserves_order_and_avoids_duration_double_
         code=(
             'with open("/tmp/hc-report-t25k.txt", "w") as fh:\n'
             '    fh.write("All tests pass.\\n")\n'
-            'await shell(command=\'hc send t25k "$(cat /tmp/hc-report-t25k.txt)"\')\n'
+            "await shell(command='hc send t25k \"$(cat /tmp/hc-report-t25k.txt)\"')\n"
         ),
         state="completed",
         duration_s=5.3,
@@ -653,4 +653,3 @@ def test_background_task_label_and_concurrent_process_isolation() -> None:
     asyncio.run(listener.handle_event(evt_p99))
     assert store.world.background_tasks["process-99"].label == "uv run python server.py"
     assert store.world.phase_detail == "wait hc worker-alpha, worker-beta · 1KB"
-

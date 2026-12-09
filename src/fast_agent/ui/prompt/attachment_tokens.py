@@ -249,9 +249,7 @@ def restage_tool_mentions(
 
     existing = set(tool_mention_names(text))
     tokens_to_add = [
-        tool_mention_token(name)
-        for name in dict.fromkeys(added)
-        if name and name not in existing
+        tool_mention_token(name) for name in dict.fromkeys(added) if name and name not in existing
     ]
     if tokens_to_add:
         caret_at_end = cur_caret == len(text)

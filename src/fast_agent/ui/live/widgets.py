@@ -11,7 +11,6 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from rich.cells import cell_len
 from rich.text import Text
 from textual.containers import Horizontal, Vertical, VerticalGroup
 from textual.css.query import NoMatches
@@ -43,6 +42,7 @@ from fast_agent.ui.live.model import (
     ReasoningItem,
     SandboxCellItem,
     SessionActivityStore,
+    SubagentGroupItem,
     ToolRowItem,
     TranscriptItem,
     TurnReceiptItem,
@@ -60,15 +60,21 @@ from fast_agent.ui.live.renderers import (
     build_expandable_pill,
     is_minimal_machinery_item,
     render_assistant_turn_header,
+    render_compaction_notice_lines,
     render_composer_rule,
+    render_footer_chips_line,
     render_inspector_lines,
     render_item_parts,
     render_minimal_machinery_rollup,
     render_minimal_peer_row,
     render_minimal_rollup_expanded_header,
+    render_step_rows,
+    render_subagent_group_parts,
+    render_tool_diff_parts,
     split_markdown_fences,
+    tool_row_body_text,
 )
-from fast_agent.ui.live.sheet_host import layout_frame
+from fast_agent.ui.live.sheet_host import layout_frame, should_keep_completion_dir_drill
 from fast_agent.ui.live.styles import (
     DisclosureLevel,
     agent_identity_color,
@@ -106,9 +112,9 @@ _DETAIL_PAYLOAD_CACHE: OrderedDict[tuple[int, int, int, int, int], tuple[str, in
 _EXPANDED_BODY_MAX_LINES = 2000
 _EXPANDED_BODY_MAX_CHARS = 256 * 1024
 _EXPANDED_PAYLOAD_CACHE_MAX = 16
-_EXPANDED_PAYLOAD_CACHE: OrderedDict[
-    tuple[int, int, int, int, int], tuple[str, str, int, int]
-] = OrderedDict()
+_EXPANDED_PAYLOAD_CACHE: OrderedDict[tuple[int, int, int, int, int], tuple[str, str, int, int]] = (
+    OrderedDict()
+)
 
 
 def _set_display(widget: Widget, show: bool) -> None:
@@ -146,9 +152,13 @@ def _cap_expanded_payload(
             raw_head = text[:head_chars_cap]
             raw_tail = text[-tail_chars_cap:]
             h_lines = raw_head.splitlines()
-            head_text = "\n".join(h_lines[:head_lines_cap]) if len(h_lines) > head_lines_cap else raw_head
+            head_text = (
+                "\n".join(h_lines[:head_lines_cap]) if len(h_lines) > head_lines_cap else raw_head
+            )
             t_lines = raw_tail.splitlines()
-            tail_text = "\n".join(t_lines[-tail_lines_cap:]) if len(t_lines) > tail_lines_cap else raw_tail
+            tail_text = (
+                "\n".join(t_lines[-tail_lines_cap:]) if len(t_lines) > tail_lines_cap else raw_tail
+            )
             mid_start = len(head_text)
             mid_end = max(mid_start, len(text) - len(tail_text))
             omitted_lines = text.count("\n", mid_start, mid_end)
@@ -266,6 +276,78 @@ class ChromeStatic(Static):
             event.stop()
 
 
+def _apply_hover_state(
+    widget: Any,
+    selector: str,
+    *,
+    hovered: bool,
+    sync_state_key: bool = True,
+) -> None:
+    widget._hovered = hovered
+    if _widget_ready(widget, selector):
+        widget.query_one(selector, ChromeStatic).update(widget._render_header())
+        if sync_state_key:
+            widget._last_state_key = widget._state_key()
+
+
+def _sync_header_focus(
+    widget: Any,
+    selector: str,
+    *,
+    focused: bool,
+    sync_state_key: bool = True,
+) -> None:
+    if _widget_ready(widget, selector):
+        widget.query_one(selector, ChromeStatic).update(widget._render_header(focused=focused))
+        if sync_state_key:
+            widget._last_state_key = widget._state_key(focused=focused)
+
+
+def _handle_expandable_card_key(
+    widget: Any,
+    event: events.Key,
+    *,
+    is_open: bool,
+    collapse_group_item_id: str | None = None,
+) -> bool:
+    if event.key in ("enter", "space"):
+        widget.toggle_expanded()
+        event.prevent_default()
+        event.stop()
+        return True
+    if event.key in ("right", "l"):
+        if not is_open:
+            widget.toggle_expanded()
+        event.prevent_default()
+        event.stop()
+        return True
+    if event.key in ("left", "h"):
+        if is_open:
+            widget.toggle_expanded()
+        elif collapse_group_item_id is not None and isinstance(
+            widget.parent, TranscriptTurnContainer
+        ):
+            widget.parent.collapse_minimal_group_for_item(collapse_group_item_id)
+        event.prevent_default()
+        event.stop()
+        return True
+    if event.key in ("up", "k", "tab"):
+        stepper = getattr(widget.app, "action_step_expandable", None)
+        if callable(stepper):
+            stepper(-1, wrap=(event.key == "tab"))
+        event.prevent_default()
+        event.stop()
+        return True
+    if event.key in ("down", "j", "shift+tab"):
+        stepper = getattr(widget.app, "action_step_expandable", None)
+        if callable(stepper):
+            stepper(1, wrap=(event.key == "shift+tab"))
+        event.prevent_default()
+        event.stop()
+        return True
+    return False
+
+
 class PayloadStatic(Static):
     """Pure column-0 selectable payload (scripts, code fences, tool outputs, prose)."""
 
@@ -317,20 +399,14 @@ def _format_user_prompt_body(
                     prose_text = prose_text[:-1]
                 lines = prose_text.split("\n")
                 for line_idx, line in enumerate(lines):
-                    if line_idx > 0 or (
-                        seg_idx > 0 and out.plain and not out.plain.endswith("\n")
-                    ):
+                    if line_idx > 0 or (seg_idx > 0 and out.plain and not out.plain.endswith("\n")):
                         out.append("\n")
                     m = _USER_BLOCKQUOTE_RE.match(line)
                     if m is not None:
                         out.append(quote_bar, style=muted_s)
-                        _append_inline_md(
-                            out, m.group(2), no_color=no_color, base_style=emph_s
-                        )
+                        _append_inline_md(out, m.group(2), no_color=no_color, base_style=emph_s)
                     else:
-                        _append_inline_md(
-                            out, line, no_color=no_color, base_style=strong_s
-                        )
+                        _append_inline_md(out, line, no_color=no_color, base_style=strong_s)
                 ended_with_fence = False
             else:
                 if out.plain and not out.plain.endswith("\n"):
@@ -457,12 +533,24 @@ class SandboxCellWidget(Widget):
     SandboxCellWidget {
         width: 100%;
         height: auto;
-        margin: 1 0 0 0;
+        margin: 0;
         padding: 0;
         background: ansi_default;
     }
+    SandboxCellWidget.-open {
+        margin: 0 0 1 0;
+    }
     SandboxCellWidget > .sandbox-header {
         pointer: pointer;
+    }
+    SandboxCellWidget > #sbx-stdout-lbl {
+        pointer: pointer;
+    }
+    SandboxCellWidget .step-body {
+        padding: 0 0 0 3;
+    }
+    SandboxCellWidget.-step-nested .step-body {
+        padding: 0 0 0 5;
     }
     """
 
@@ -479,23 +567,43 @@ class SandboxCellWidget(Widget):
         self._tick = 0
         self._hovered = False
         self._folded_by_user = False
+        self._stdout_expanded: bool = False
+        self._stdout_folded_by_user: bool = False
         self._last_state_key: tuple[Any, ...] | None = None
 
-    def compose(self) -> ComposeResult:
-        yield ChromeStatic(self._render_header(), id="sbx-header", classes="sandbox-header")
-        yield PayloadStatic(Text(), id="sbx-code", classes="sandbox-code")
-        yield ChromeStatic(Text(), id="sbx-code-elision", classes="sandbox-elision")
-        yield PayloadStatic(Text(), id="sbx-code-tail", classes="sandbox-code-tail")
-        yield ChromeStatic(
-            Text(), id="sbx-calls", classes="sandbox-calls multiline-chrome"
+    @property
+    def _depth(self) -> int:
+        return 1 if self.has_class("-step-nested") else 0
+
+    def has_expandable_body(self) -> bool:
+        item = self.item
+        return bool(
+            item.code.strip()
+            or item.calls
+            or item.batches
+            or item.stdout_text.strip()
+            or item.return_preview
+            or item.error_traceback
+            or item.error_headline
         )
-        yield ChromeStatic(Text(), id="sbx-stdout-lbl", classes="sandbox-output-label")
-        yield PayloadStatic(Text(), id="sbx-stdout", classes="sandbox-stdout")
-        yield ChromeStatic(Text(), id="sbx-result-lbl", classes="sandbox-output-label")
-        yield PayloadStatic(Text(), id="sbx-result", classes="sandbox-result")
-        yield ChromeStatic(Text(), id="sbx-error-lbl", classes="sandbox-output-label")
-        yield PayloadStatic(Text(), id="sbx-error", classes="sandbox-error")
-        yield ChromeStatic(Text(), id="sbx-seal", classes="sandbox-seal")
+
+    def compose(self) -> ComposeResult:
+        yield ChromeStatic(
+            self._render_header(), id="sbx-header", classes="sandbox-header multiline-chrome"
+        )
+        yield PayloadStatic(Text(), id="sbx-code", classes="sandbox-code step-body")
+        yield ChromeStatic(Text(), id="sbx-code-elision", classes="sandbox-elision step-body")
+        yield PayloadStatic(Text(), id="sbx-code-tail", classes="sandbox-code-tail step-body")
+        yield ChromeStatic(
+            Text(), id="sbx-calls", classes="sandbox-calls multiline-chrome step-body"
+        )
+        yield ChromeStatic(Text(), id="sbx-stdout-lbl", classes="sandbox-output-label step-body")
+        yield PayloadStatic(Text(), id="sbx-stdout", classes="sandbox-stdout step-body")
+        yield ChromeStatic(Text(), id="sbx-result-lbl", classes="sandbox-output-label step-body")
+        yield PayloadStatic(Text(), id="sbx-result", classes="sandbox-result step-body")
+        yield ChromeStatic(Text(), id="sbx-error-lbl", classes="sandbox-output-label step-body")
+        yield PayloadStatic(Text(), id="sbx-error", classes="sandbox-error step-body")
+        yield ChromeStatic(Text(), id="sbx-seal", classes="sandbox-seal step-body")
 
     def on_mount(self) -> None:
         self.refresh_from_item(self.item, disclosure=self.disclosure)
@@ -514,7 +622,9 @@ class SandboxCellWidget(Widget):
         )
 
     @staticmethod
-    def _cap_detail_payload(text: str, *, max_lines: int = 40, max_chars: int = 2400) -> tuple[str, int]:
+    def _cap_detail_payload(
+        text: str, *, max_lines: int = 40, max_chars: int = 2400
+    ) -> tuple[str, int]:
         """Bound automatic detail-mode payloads so giant MCP/JSON dumps stay navigable."""
         key = (id(text), len(text), hash(text), max_lines, max_chars)
         cached = _DETAIL_PAYLOAD_CACHE.get(key)
@@ -522,7 +632,9 @@ class SandboxCellWidget(Widget):
             _DETAIL_PAYLOAD_CACHE.move_to_end(key)
             return cached
 
-        sample = text if len(text) <= max_chars + max_lines + 1 else text[: max_chars + max_lines + 1]
+        sample = (
+            text if len(text) <= max_chars + max_lines + 1 else text[: max_chars + max_lines + 1]
+        )
         lines = sample.splitlines()
         clipped = text
         if len(lines) > max_lines:
@@ -545,7 +657,9 @@ class SandboxCellWidget(Widget):
             len(code_lines) > 12
             or bool(self.item.calls)
             or bool(self.item.return_preview)
-            or (bool(stdout_lines) and not self._stdout_is_compact(stdout_clean, stdout_lines, cols))
+            or (
+                bool(stdout_lines) and not self._stdout_is_compact(stdout_clean, stdout_lines, cols)
+            )
         )
 
     def _is_collapsed(self) -> bool:
@@ -567,13 +681,23 @@ class SandboxCellWidget(Widget):
             return True
         return not self._has_calm_elision()
 
-    def _state_key(self) -> tuple[Any, ...]:
+    def _is_stdout_open(self) -> bool:
+        if self._stdout_folded_by_user:
+            return False
+        if self._stdout_expanded:
+            return True
+        return self.disclosure == "detail"
+
+    def _state_key(self, *, focused: bool | None = None) -> tuple[Any, ...]:
         item = self.item
         cols = max(24, self.size.width or 80)
         animating = item.state in ("streaming_code", "executing")
+        is_focused = self.has_focus if focused is None else focused
         return (
             self.disclosure,
             self._folded_by_user,
+            self._stdout_expanded,
+            self._stdout_folded_by_user,
             cols,
             item.state,
             item.expanded,
@@ -607,8 +731,9 @@ class SandboxCellWidget(Widget):
                 )
                 for b in item.batches
             ),
+            self._depth,
             self._hovered,
-            self.has_focus,
+            is_focused,
             self._tick if animating else 0,
             _flashing_cursor_visible() if item.state == "streaming_code" else False,
         )
@@ -637,6 +762,7 @@ class SandboxCellWidget(Widget):
         g = resolve_glyph_set()
         collapsed = self._is_collapsed()
         expanded = self._is_expanded()
+        self.set_class((not collapsed) and self.has_expandable_body(), "-open")
 
         self.query_one("#sbx-header", ChromeStatic).update(self._render_header())
 
@@ -679,19 +805,34 @@ class SandboxCellWidget(Widget):
         stdout_w = self.query_one("#sbx-stdout", PayloadStatic)
         stdout_clean = item.stdout_text.rstrip("\n")
         stdout_lines = stdout_clean.splitlines() if stdout_clean.strip() else []
-        compact_stdout = self._stdout_is_compact(stdout_clean, stdout_lines, cols)
 
-        def _stdout_branch_header(label_text: str) -> Text:
+        def _stdout_branch_header(label_text: str, *, chevron: str | None = None) -> Text:
             hdr = Text()
             hdr.append(f" {g.tree_last} ", style=resolve_style("tree.branch"))
+            if chevron is not None:
+                hdr.append(f"{chevron} ", style=resolve_style("role.peer"))
             hdr.append(label_text, style=resolve_style("muted"))
             return hdr
 
         if (not collapsed) and bool(stdout_lines):
             word = "line" if len(stdout_lines) == 1 else "lines"
-            if expanded:
+            if item.state == "executing":
+                tail_slice = [
+                    truncate_text_cells(Text(ln), max(20, cols - 4)).plain
+                    for ln in stdout_lines[-6:]
+                ]
                 stdout_lbl.update(_stdout_branch_header(f"stdout · {len(stdout_lines)} {word}"))
-                if item.auto_expanded_reason == "user":
+                stdout_w.update(Text("\n".join(tail_slice), no_wrap=False))
+                _set_display(stdout_lbl, True)
+                _set_display(stdout_w, True)
+            elif self._is_stdout_open():
+                stdout_lbl.update(
+                    _stdout_branch_header(
+                        f"stdout · {len(stdout_lines)} {word}",
+                        chevron=g.expand_open,
+                    )
+                )
+                if self._stdout_expanded:
                     stdout_w.update(
                         _build_expanded_body_text(
                             stdout_clean,
@@ -704,34 +845,22 @@ class SandboxCellWidget(Widget):
                     body_t = Text(clipped_out, no_wrap=False)
                     if omitted_chars > 0:
                         body_t.append(
-                            f"\n {g.elision} +{omitted_chars} chars (click cell for full stdout, or press o / /copy)",
+                            f"\n {g.elision} +{omitted_chars} chars (click stdout or press s for full, or press o / /copy)",
                             style=resolve_style("muted"),
                         )
                     stdout_w.update(body_t)
                 _set_display(stdout_lbl, True)
                 _set_display(stdout_w, True)
-            elif item.state == "executing":
-                tail_slice = [
-                    truncate_text_cells(Text(ln), max(20, cols - 4)).plain
-                    for ln in stdout_lines[-6:]
-                ]
-                stdout_lbl.update(_stdout_branch_header(f"stdout · {len(stdout_lines)} {word}"))
-                stdout_w.update(Text("\n".join(tail_slice), no_wrap=False))
-                _set_display(stdout_lbl, True)
-                _set_display(stdout_w, True)
-            elif compact_stdout and not item.return_preview:
-                stdout_lbl.update(_stdout_branch_header(f"stdout · {len(stdout_lines)} {word}"))
-                stdout_w.update(Text(stdout_clean, no_wrap=False))
-                _set_display(stdout_lbl, True)
-                _set_display(stdout_w, True)
-            elif not item.return_preview:
-                # Large or long-line stdout in calm mode: show 1 crisp truncated preview row, never a wall!
+            elif expanded or item.state == "failed" or not item.return_preview:
                 first_out = next((ln.strip() for ln in stdout_lines if ln.strip()), "")
-                row_out = Text()
-                row_out.append(f" {g.tree_last} ", style=resolve_style("tree.branch"))
-                row_out.append("stdout  ", style=resolve_style("muted"))
-                row_out.append(first_out, style=resolve_style("text"))
-                stdout_lbl.update(truncate_text_cells(row_out, max(20, cols - 1)))
+                row_out = _stdout_branch_header(
+                    f"stdout · {len(stdout_lines)} {word}",
+                    chevron=g.expand_closed,
+                )
+                if first_out:
+                    row_out.append(" · ", style=resolve_style("muted"))
+                    row_out.append(first_out, style=resolve_style("text"))
+                stdout_lbl.update(truncate_text_cells(row_out, max(20, cols - 4)))
                 _set_display(stdout_lbl, True)
                 _set_display(stdout_w, False)
             else:
@@ -743,7 +872,7 @@ class SandboxCellWidget(Widget):
 
         # Child calls / folded batches (uses `╰─` on final row unless `╰─ stdout` follows below)
         calls_widget = self.query_one("#sbx-calls", ChromeStatic)
-        show_calls = not self._folded_by_user and (not collapsed or item.state == "executing")
+        show_calls = not collapsed
         calls_text = (
             self._render_calls(has_following_branch=bool(stdout_lbl.display))
             if show_calls
@@ -792,50 +921,30 @@ class SandboxCellWidget(Widget):
             _set_display(error_lbl, False)
             _set_display(error_w, False)
 
-        # Crisp bottom seal line
+        # Crisp bottom seal line (hidden when collapsed so closed sandbox is 1 step row)
         seal_w = self.query_one("#sbx-seal", ChromeStatic)
-        seal_text = self._render_seal()
+        seal_text = Text() if collapsed else self._render_seal()
         if seal_text.plain:
             seal_w.update(seal_text)
             _set_display(seal_w, True)
         else:
             _set_display(seal_w, False)
 
-    def _render_header(self) -> Text:
-        g = resolve_glyph_set()
-        item = self.item
+    def _render_header(self, *, focused: bool | None = None) -> Text:
         cols = max(24, self.size.width or 80)
-        meta_parts: list[str] = []
-        if item.code.strip():
-            line_count = len(item.code.rstrip("\n").splitlines())
-            word = "line" if line_count == 1 else "lines"
-            meta_parts.append(f"{line_count} {word}")
-        if item.retry_of_cell_number is not None:
-            meta_parts.append(f"retry of #{item.retry_of_cell_number}")
-        if item.state == "waiting_human":
-            meta_parts.append("waiting for input")
-        if item.stored_keys:
-            meta_parts.append(f"stored: {', '.join(item.stored_keys[:3])}")
-        has_body = bool(
-            item.code.strip()
-            or item.calls
-            or item.batches
-            or item.stdout_text.strip()
-            or item.return_preview
-            or item.error_traceback
-        )
-        arrow = g.expand_open if self._is_visually_open() else g.expand_closed
-        label_str = f"{arrow} python (sandbox)" if has_body else "python (sandbox)"
-        suffix_t = Text(" · ".join(meta_parts), style=resolve_style("muted")) if meta_parts else None
-        return _build_live_code_rule(
-            label_str,
+        is_focused = self.has_focus if focused is None else focused
+        rows = render_step_rows(
+            self.item,
             cols=cols,
-            interactive=has_body,
-            pill_active=bool(self._hovered or self.has_focus),
-            suffix=suffix_t,
-            glyphs=g,
+            depth=self._depth,
+            open_=self._is_visually_open(),
+            interactive=True,
+            active=bool(self._hovered or is_focused),
+            focused=is_focused,
+            tick=self._tick,
             no_color=False,
         )
+        return Text("\n").join(rows)
 
     def _render_seal(self) -> Text:
         item = self.item
@@ -844,8 +953,7 @@ class SandboxCellWidget(Widget):
         g = resolve_glyph_set()
         seal = Text()
         if item.state == "failed":
-            fail_pad = " " if cell_len(g.fail) >= 2 else "  "
-            seal.append(f" {g.fail}{fail_pad}failed", style=resolve_style("state.fail"))
+            seal.append("failed", style=resolve_style("state.fail"))
             if item.duration_s is not None:
                 dur = _fmt_duration(item.duration_s)
                 if dur:
@@ -854,16 +962,13 @@ class SandboxCellWidget(Widget):
                 seal.append(f" · {item.error_headline}", style=resolve_style("state.fail"))
             return seal
         if item.state == "cancelled":
-            cancel_pad = " " if cell_len(g.cancelled) >= 2 else "  "
-            seal.append(f" {g.cancelled}{cancel_pad}interrupted", style=resolve_style("muted"))
+            seal.append("interrupted", style=resolve_style("muted"))
             return seal
-        done_pad = " " if cell_len(g.done) >= 2 else "  "
-        seal.append(f" {g.done}", style=resolve_style("state.ok_tick"))
         has_stat = False
 
         def _append_seg(seg_text: str, *, style_slot: str = "muted") -> None:
             nonlocal has_stat
-            prefix = " · " if has_stat else done_pad
+            prefix = " · " if has_stat else ""
             seal.append(f"{prefix}{seg_text}", style=resolve_style(style_slot))
             has_stat = True
 
@@ -879,11 +984,13 @@ class SandboxCellWidget(Widget):
         if item.return_preview:
             preview = item.return_preview.splitlines()[0].strip()[:48]
             ret_arrow = "->" if g.turn_rule == "--" else "→"
-            prefix = f" · {ret_arrow} " if has_stat else f"{done_pad}{ret_arrow} "
+            prefix = f" · {ret_arrow} " if has_stat else f"{ret_arrow} "
             seal.append(prefix, style=resolve_style("muted"))
             seal.append(preview, style=resolve_style("text"))
             has_stat = True
-        stdout_lines = item.stdout_text.rstrip("\n").splitlines() if item.stdout_text.strip() else []
+        stdout_lines = (
+            item.stdout_text.rstrip("\n").splitlines() if item.stdout_text.strip() else []
+        )
         if stdout_lines:
             word = "line" if len(stdout_lines) == 1 else "lines"
             _append_seg(f"printed {len(stdout_lines)} {word}")
@@ -973,18 +1080,35 @@ class SandboxCellWidget(Widget):
             calls_widget = self.query_one("#sbx-calls", ChromeStatic)
             if calls_widget.display:
                 calls_widget.update(self._render_calls())
-            if not self._is_collapsed() and self.item.state == "streaming_code" and self.item.code.strip():
+            if (
+                not self._is_collapsed()
+                and self.item.state == "streaming_code"
+                and self.item.code.strip()
+            ):
                 g = resolve_glyph_set()
                 code_t = highlight_python_ansi16(self.item.code.rstrip("\n"))
                 append_streaming_cursor(code_t, glyphs=g, no_color=False)
                 self.query_one("#sbx-code", PayloadStatic).update(code_t)
             self._last_state_key = self._state_key()
 
+    def toggle_stdout(self) -> None:
+        if not self.item.stdout_text.strip():
+            return
+        if self._is_stdout_open():
+            self._stdout_expanded = False
+            self._stdout_folded_by_user = True
+        else:
+            self._stdout_folded_by_user = False
+            self._stdout_expanded = True
+        self.refresh_from_item(self.item, force=True)
+
     def toggle_expanded(self) -> None:
         if self._is_visually_open():
             self.item.expanded = False
             self.item.auto_expanded_reason = None
             self._folded_by_user = True
+            self._stdout_expanded = False
+            self._stdout_folded_by_user = False
         else:
             self._folded_by_user = False
             self.item.expanded = True
@@ -992,60 +1116,36 @@ class SandboxCellWidget(Widget):
         self.refresh_from_item(self.item)
 
     def on_click(self, event: events.Click) -> None:
+        if getattr(event.widget, "id", None) == "sbx-stdout-lbl":
+            self.toggle_stdout()
+            event.stop()
+            return
         if event.widget is self or getattr(event.widget, "id", None) in ("sbx-header", "sbx-seal"):
             self.toggle_expanded()
             event.stop()
 
     def on_enter(self, _event: events.Enter) -> None:
-        self._hovered = True
-        if _widget_ready(self, "#sbx-header"):
-            self.query_one("#sbx-header", ChromeStatic).update(self._render_header())
-            self._last_state_key = self._state_key()
+        _apply_hover_state(self, "#sbx-header", hovered=True)
 
     def on_leave(self, _event: events.Leave) -> None:
-        self._hovered = False
-        if _widget_ready(self, "#sbx-header"):
-            self.query_one("#sbx-header", ChromeStatic).update(self._render_header())
-            self._last_state_key = self._state_key()
+        _apply_hover_state(self, "#sbx-header", hovered=False)
 
     def on_focus(self, _event: events.Focus) -> None:
-        if _widget_ready(self, "#sbx-header"):
-            self.query_one("#sbx-header", ChromeStatic).update(self._render_header())
-            self._last_state_key = self._state_key()
+        _sync_header_focus(self, "#sbx-header", focused=True)
 
     def on_blur(self, _event: events.Blur) -> None:
-        if _widget_ready(self, "#sbx-header"):
-            self.query_one("#sbx-header", ChromeStatic).update(self._render_header())
-            self._last_state_key = self._state_key()
+        _sync_header_focus(self, "#sbx-header", focused=False)
 
     def on_key(self, event: events.Key) -> None:
-        if event.key in ("enter", "space"):
-            self.toggle_expanded()
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("right", "l"):
-            if not self._is_visually_open():
-                self.toggle_expanded()
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("left", "h"):
-            if self._is_visually_open():
-                self.toggle_expanded()
-            elif isinstance(self.parent, TranscriptTurnContainer):
-                self.parent.collapse_minimal_group_for_item(self.item.item_id)
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("up", "k", "tab"):
-            stepper = getattr(self.app, "action_step_expandable", None)
-            if callable(stepper):
-                stepper(-1, wrap=(event.key == "tab"))
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("down", "j", "shift+tab"):
-            stepper = getattr(self.app, "action_step_expandable", None)
-            if callable(stepper):
-                stepper(1, wrap=(event.key == "shift+tab"))
-            event.prevent_default()
+        if _handle_expandable_card_key(
+            self,
+            event,
+            is_open=self._is_visually_open(),
+            collapse_group_item_id=self.item.item_id,
+        ):
+            return
+        if event.key == "s":
+            self.toggle_stdout()
             event.stop()
         elif event.key == "c":
             content = self.item.code
@@ -1101,12 +1201,21 @@ class ToolRowWidget(Widget):
     ToolRowWidget {
         width: 100%;
         height: auto;
-        margin: 1 0 0 0;
+        margin: 0;
         padding: 0;
         background: ansi_default;
     }
+    ToolRowWidget.-open {
+        margin: 0 0 1 0;
+    }
     ToolRowWidget > .tool-header {
         pointer: pointer;
+    }
+    ToolRowWidget .step-body {
+        padding: 0 0 0 3;
+    }
+    ToolRowWidget.-step-nested .step-body {
+        padding: 0 0 0 5;
     }
     """
 
@@ -1122,35 +1231,59 @@ class ToolRowWidget(Widget):
         self.disclosure: DisclosureLevel = disclosure
         self._tick = 0
         self._hovered = False
+        self._fold_override: bool | None = None
         self._last_state_key: tuple[Any, ...] | None = None
         self._last_body_key: tuple[Any, ...] | None = None
 
-    def _body_key(self) -> tuple[Any, ...]:
+    @property
+    def _depth(self) -> int:
+        return 1 if self.has_class("-step-nested") else 0
+
+    def has_expandable_body(self) -> bool:
         item = self.item
+        return bool(
+            (item.file_edit is not None and bool(item.file_edit.diff_lines))
+            or tool_row_body_text(item)
+        )
+
+    def _body_key(self, *, focused: bool | None = None) -> tuple[Any, ...]:
+        item = self.item
+        is_focused = self.has_focus if focused is None else focused
         return (
+            self.disclosure,
             id(item.error_text) if item.error_text else 0,
             len(item.error_text) if item.error_text else 0,
             hash(item.error_text) if item.error_text else 0,
             id(item.result_text),
             len(item.result_text),
             hash(item.result_text),
+            item.file_edit,
+            item.anchor_line,
             item.expanded,
+            is_focused if item.file_edit is not None else False,
         )
 
-    def _state_key(self) -> tuple[Any, ...]:
+    def _state_key(self, *, focused: bool | None = None) -> tuple[Any, ...]:
         item = self.item
         cols = max(24, self.size.width or 80)
+        is_focused = self.has_focus if focused is None else focused
         return (
             self.disclosure,
+            self._depth,
             cols,
             item.state,
             item.verb,
             item.tool_name,
             item.subject,
+            tuple(item.grouped_subjects),
             item.server_name,
             item.result_summary,
+            item.result_preview,
+            item.file_edit,
+            item.anchor_line,
             item.duration_s,
             item.expanded,
+            self._fold_override,
             bool(item.error_text),
             id(item.error_text) if item.error_text else 0,
             len(item.error_text) if item.error_text else 0,
@@ -1162,13 +1295,15 @@ class ToolRowWidget(Widget):
             item.skybridge_title,
             self._show_body(),
             self._hovered,
-            self.has_focus,
+            is_focused,
             self._tick if item.state == "running" else 0,
         )
 
     def compose(self) -> ComposeResult:
-        yield ChromeStatic(self._render_header(), id="tool-header", classes="tool-header")
-        has_body = bool(self.item.result_text.strip() or self.item.error_text)
+        yield ChromeStatic(
+            self._render_header(), id="tool-header", classes="tool-header multiline-chrome"
+        )
+        has_body = self.has_expandable_body()
         if self._show_body() and has_body:
             body_text = self._render_body()
             self._last_body_key = self._body_key()
@@ -1176,7 +1311,7 @@ class ToolRowWidget(Widget):
             body_text = Text()
             self._last_body_key = None
         self._last_state_key = self._state_key()
-        yield PayloadStatic(body_text, id="tool-body", classes="tool-body")
+        yield PayloadStatic(body_text, id="tool-body", classes="tool-body step-body")
 
     def on_mount(self) -> None:
         self._sync_visibility()
@@ -1201,8 +1336,9 @@ class ToolRowWidget(Widget):
             return
         self._last_state_key = state_key
         self.query_one("#tool-header", ChromeStatic).update(self._render_header())
-        has_body = bool(item.result_text.strip() or item.error_text)
+        has_body = self.has_expandable_body()
         want_body = bool(self._show_body() and has_body)
+        self.set_class(want_body, "-open")
         body_widget = self.query_one("#tool-body", PayloadStatic)
         if want_body:
             body_key = self._body_key()
@@ -1212,59 +1348,35 @@ class ToolRowWidget(Widget):
         _set_display(body_widget, want_body)
 
     def _show_body(self) -> bool:
+        if self._fold_override is not None:
+            return self._fold_override
+        has_diff = self.item.file_edit is not None and bool(self.item.file_edit.diff_lines)
         return (
             self.item.expanded
             or self.disclosure == "detail"
-            or (self.disclosure == "calm" and self.item.state == "failed")
+            or (self.disclosure == "calm" and (self.item.state == "failed" or has_diff))
         )
 
     def _sync_visibility(self) -> None:
-        has_body = bool(self.item.result_text.strip() or self.item.error_text)
-        _set_display(self.query_one("#tool-body", PayloadStatic), bool(self._show_body() and has_body))
+        want_body = bool(self._show_body() and self.has_expandable_body())
+        self.set_class(want_body, "-open")
+        _set_display(self.query_one("#tool-body", PayloadStatic), want_body)
 
-    def _render_header(self) -> Text:
-        g = resolve_glyph_set()
-        item = self.item
-        glyph = {
-            "running": g.running,
-            "completed": g.done,
-            "failed": g.fail,
-            "cancelled": g.cancelled,
-            "queued": g.queued,
-        }.get(item.state, g.done)
-        slot = {
-            "running": "state.running",
-            "completed": "state.ok_tick",
-            "failed": "state.fail",
-            "cancelled": "muted",
-            "queued": "muted",
-        }.get(item.state, "muted")
-
-        has_body = bool(item.result_text.strip() or item.error_text)
-        hdr = build_expandable_pill(
-            item.verb or item.tool_name,
-            expanded=self._show_body(),
-            interactive=has_body,
-            active=bool(self._hovered or self.has_focus),
-            lead_rule=True,
-            glyphs=g,
-        )
-        hdr.append(f" {glyph}", style=resolve_style(slot))
-        if item.subject:
-            hdr.append(f" {item.subject}")
-        if item.server_name:
-            hdr.append(f" ({item.server_name})", style=resolve_style("muted"))
-        if item.result_summary:
-            hdr.append(f" · {item.result_summary}", style=resolve_style("muted"))
-        if item.duration_s is not None:
-            hdr.append(f" · {_fmt_duration(item.duration_s)}", style=resolve_style("muted"))
-        if item.skybridge_uri:
-            hdr.append(
-                f" · {g.ui_resource} {item.skybridge_title or item.skybridge_uri}",
-                style=resolve_style("role.peer"),
-            )
+    def _render_header(self, *, focused: bool | None = None) -> Text:
         cols = max(24, self.size.width or 80)
-        return truncate_text_cells(hdr, max(20, cols - 1))
+        is_focused = self.has_focus if focused is None else focused
+        rows = render_step_rows(
+            self.item,
+            cols=cols,
+            depth=self._depth,
+            open_=self._show_body(),
+            interactive=True,
+            active=bool(self._hovered or is_focused),
+            focused=is_focused,
+            tick=self._tick,
+            no_color=False,
+        )
+        return Text("\n").join(rows)
 
     def tick_animation(self, tick: int) -> None:
         self._tick = tick
@@ -1272,55 +1384,90 @@ class ToolRowWidget(Widget):
             self.query_one("#tool-header", ChromeStatic).update(self._render_header())
             self._last_state_key = self._state_key()
 
-    def _render_body(self) -> Text:
-        if self.item.error_text:
+    def _render_body(self, *, focused: bool | None = None) -> Text:
+        cols = max(24, (self.size.width or 80) - (5 if self._depth else 3))
+        is_focused = self.has_focus if focused is None else focused
+        if self.item.file_edit is not None and self.item.file_edit.diff_lines:
+            chunks: list[Text] = []
+            if self.item.state == "failed" and self.item.error_text:
+                chunks.append(
+                    _build_expanded_body_text(
+                        self.item.error_text.rstrip(),
+                        copy_hint="c copies full",
+                        style=resolve_style("state.fail"),
+                    )
+                )
+            diff_parts = render_tool_diff_parts(
+                self.item,
+                cols=cols,
+                detail=self.disclosure,
+                no_color=False,
+                interactive=True,
+                focused=is_focused,
+                indent=0,
+            )
+            for p in diff_parts:
+                chunks.append(p.text)
+            return Text("\n").join(chunks)
+        body_raw = tool_row_body_text(self.item)
+        if not body_raw:
+            return Text()
+        clean = body_raw.rstrip()
+        if self.item.state == "failed":
             return _build_expanded_body_text(
-                self.item.error_text.rstrip(),
+                clean,
                 copy_hint="c copies full",
                 style=resolve_style("state.fail"),
             )
-        if self.item.result_text:
-            clean = self.item.result_text.rstrip()
-            if self.item.expanded:
-                return _build_expanded_body_text(clean, copy_hint="c copies full")
-            clipped, omitted = SandboxCellWidget._cap_detail_payload(clean)
-            out = Text(clipped)
-            if omitted > 0:
-                g = resolve_glyph_set()
-                out.append(
-                    f"\n  {g.elision} +{omitted} chars (click row for full result, or press c / /copy)",
-                    style=resolve_style("muted"),
-                )
-            return out
-        return Text()
+        if self.item.expanded:
+            return _build_expanded_body_text(clean, copy_hint="c copies full")
+        clipped, omitted = SandboxCellWidget._cap_detail_payload(clean)
+        out = Text(clipped)
+        if omitted > 0:
+            g = resolve_glyph_set()
+            out.append(
+                f"\n  {g.elision} +{omitted} chars (click row for full result, or press c / /copy)",
+                style=resolve_style("muted"),
+            )
+        return out
 
     def toggle_expanded(self) -> None:
-        if not (self.item.result_text.strip() or self.item.error_text):
+        if not self.has_expandable_body():
             return
-        self.item.expanded = not self.item.expanded
-        self.refresh_from_item(self.item)
+        new_open = not self._show_body()
+        self._fold_override = new_open
+        self.item.expanded = new_open
+        self.refresh_from_item(self.item, force=True)
 
     def on_enter(self, _event: events.Enter) -> None:
-        self._hovered = True
-        if _widget_ready(self, "#tool-header"):
-            self.query_one("#tool-header", ChromeStatic).update(self._render_header())
-            self._last_state_key = self._state_key()
+        _apply_hover_state(self, "#tool-header", hovered=True)
 
     def on_leave(self, _event: events.Leave) -> None:
-        self._hovered = False
-        if _widget_ready(self, "#tool-header"):
-            self.query_one("#tool-header", ChromeStatic).update(self._render_header())
-            self._last_state_key = self._state_key()
+        _apply_hover_state(self, "#tool-header", hovered=False)
 
     def on_focus(self, _event: events.Focus) -> None:
         if _widget_ready(self, "#tool-header"):
-            self.query_one("#tool-header", ChromeStatic).update(self._render_header())
-            self._last_state_key = self._state_key()
+            self.query_one("#tool-header", ChromeStatic).update(self._render_header(focused=True))
+            if (
+                self._show_body()
+                and self.item.file_edit is not None
+                and _widget_ready(self, "#tool-body")
+            ):
+                self.query_one("#tool-body", PayloadStatic).update(self._render_body(focused=True))
+                self._last_body_key = self._body_key(focused=True)
+            self._last_state_key = self._state_key(focused=True)
 
     def on_blur(self, _event: events.Blur) -> None:
         if _widget_ready(self, "#tool-header"):
-            self.query_one("#tool-header", ChromeStatic).update(self._render_header())
-            self._last_state_key = self._state_key()
+            self.query_one("#tool-header", ChromeStatic).update(self._render_header(focused=False))
+            if (
+                self._show_body()
+                and self.item.file_edit is not None
+                and _widget_ready(self, "#tool-body")
+            ):
+                self.query_one("#tool-body", PayloadStatic).update(self._render_body(focused=False))
+                self._last_body_key = self._body_key(focused=False)
+            self._last_state_key = self._state_key(focused=False)
 
     def on_click(self, event: events.Click) -> None:
         if event.widget is self or getattr(event.widget, "id", None) == "tool-header":
@@ -1328,47 +1475,42 @@ class ToolRowWidget(Widget):
             event.stop()
 
     def on_key(self, event: events.Key) -> None:
-        if event.key in ("enter", "space"):
-            self.toggle_expanded()
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("right", "l"):
-            if not self.item.expanded:
-                self.toggle_expanded()
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("left", "h"):
-            if self.item.expanded:
-                self.toggle_expanded()
-            elif isinstance(self.parent, TranscriptTurnContainer):
-                self.parent.collapse_minimal_group_for_item(self.item.item_id)
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("up", "k", "tab"):
-            stepper = getattr(self.app, "action_step_expandable", None)
-            if callable(stepper):
-                stepper(-1, wrap=(event.key == "tab"))
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("down", "j", "shift+tab"):
-            stepper = getattr(self.app, "action_step_expandable", None)
-            if callable(stepper):
-                stepper(1, wrap=(event.key == "shift+tab"))
-            event.prevent_default()
-            event.stop()
-        elif event.key == "c":
-            content = self.item.result_text or self.item.error_text or ""
-            if content.strip():
+        if _handle_expandable_card_key(
+            self,
+            event,
+            is_open=self._show_body(),
+            collapse_group_item_id=self.item.item_id,
+        ):
+            return
+        if event.key == "c":
+            if self.item.file_edit is not None and (
+                self.item.file_edit.full_patch or self.item.file_edit.diff_lines
+            ):
                 self.post_message(
                     CopyArtifactRequested(
                         CopyArtifact(
-                            item_id=self.item.item_id,
-                            kind="output",
-                            label=f"{self.item.verb} {self.item.subject}".strip(),
-                            content=content,
+                            item_id=f"{self.item.item_id}:patch",
+                            kind="patch",
+                            label=f"patch {self.item.subject}".strip(),
+                            content=self.item.file_edit.full_patch
+                            or "\n".join(self.item.file_edit.diff_lines),
+                            language="diff",
                         )
                     )
                 )
+            else:
+                content = self.item.result_text or self.item.error_text or ""
+                if content.strip():
+                    self.post_message(
+                        CopyArtifactRequested(
+                            CopyArtifact(
+                                item_id=self.item.item_id,
+                                kind="output",
+                                label=f"{self.item.verb} {self.item.subject}".strip(),
+                                content=content,
+                            )
+                        )
+                    )
             event.stop()
 
 
@@ -1381,12 +1523,21 @@ class ReasoningWidget(Widget):
     ReasoningWidget {
         width: 100%;
         height: auto;
-        margin: 1 0 0 0;
+        margin: 0;
         padding: 0;
         background: ansi_default;
     }
+    ReasoningWidget.-open {
+        margin: 0 0 1 0;
+    }
     ReasoningWidget > .thought-header {
         pointer: pointer;
+    }
+    ReasoningWidget .step-body {
+        padding: 0 0 0 3;
+    }
+    ReasoningWidget.-step-nested .step-body {
+        padding: 0 0 0 5;
     }
     """
 
@@ -1404,12 +1555,21 @@ class ReasoningWidget(Widget):
         self._hovered = False
         self._last_state_key: tuple[Any, ...] | None = None
 
-    def _state_key(self) -> tuple[Any, ...]:
+    @property
+    def _depth(self) -> int:
+        return 1 if self.has_class("-step-nested") else 0
+
+    def has_expandable_body(self) -> bool:
+        return bool(self.item.text.strip())
+
+    def _state_key(self, *, focused: bool | None = None) -> tuple[Any, ...]:
         item = self.item
         cols = max(24, self.content_region.width or self.size.width or 80)
         show_body = self._show_body()
+        is_focused = self.has_focus if focused is None else focused
         return (
             self.disclosure,
+            self._depth,
             cols,
             id(item.text),
             len(item.text),
@@ -1421,16 +1581,20 @@ class ReasoningWidget(Widget):
             item.token_count,
             show_body,
             self._hovered,
-            self.has_focus,
+            is_focused,
             self._tick if item.streaming else 0,
             _flashing_cursor_visible() if (item.streaming and show_body) else False,
         )
 
     def compose(self) -> ComposeResult:
-        yield ChromeStatic(self._render_header(), id="thought-header", classes="thought-header")
-        body_text = self._render_body() if (self._show_body() and self.item.text.strip()) else Text()
+        yield ChromeStatic(
+            self._render_header(), id="thought-header", classes="thought-header multiline-chrome"
+        )
+        body_text = (
+            self._render_body() if (self._show_body() and self.item.text.strip()) else Text()
+        )
         self._last_state_key = self._state_key()
-        yield PayloadStatic(body_text, id="thought-body", classes="thought-body")
+        yield PayloadStatic(body_text, id="thought-body", classes="thought-body step-body")
 
     def on_mount(self) -> None:
         self._sync_visibility()
@@ -1463,39 +1627,25 @@ class ReasoningWidget(Widget):
         return self.item.expanded or self.disclosure == "detail"
 
     def _sync_visibility(self) -> None:
-        _set_display(
-            self.query_one("#thought-body", PayloadStatic),
-            bool(self._show_body() and self.item.text.strip()),
-        )
+        want_body = bool(self._show_body() and self.item.text.strip())
+        self.set_class(want_body, "-open")
+        _set_display(self.query_one("#thought-body", PayloadStatic), want_body)
 
-    def _render_header(self) -> Text:
-        g = resolve_glyph_set()
-        is_exp = self._show_body()
-        if self.item.streaming:
-            pill_lbl = "thinking…"
-        else:
-            dur_str = (
-                _fmt_duration(self.item.duration_s, omit_tiny=True)
-                if self.item.duration_s is not None
-                else ""
-            )
-            pill_lbl = f"thought {dur_str}".strip() if dur_str else "thought"
-        has_body = bool(self.item.text.strip())
-        hdr = build_expandable_pill(
-            pill_lbl,
-            expanded=is_exp,
-            interactive=has_body,
-            active=bool(self._hovered or self.has_focus),
-            lead_rule=True,
-            glyphs=g,
+    def _render_header(self, *, focused: bool | None = None) -> Text:
+        cols = max(24, self.content_region.width or self.size.width or 80)
+        is_focused = self.has_focus if focused is None else focused
+        rows = render_step_rows(
+            self.item,
+            cols=cols,
+            depth=self._depth,
+            open_=self._show_body(),
+            interactive=True,
+            active=bool(self._hovered or is_focused),
+            focused=is_focused,
+            tick=self._tick,
+            no_color=False,
         )
-        if not is_exp and self.item.summary_line and (self.item.streaming or self.item.duration_s is None):
-            clean_sum = self.item.summary_line.replace("**", "").strip()
-            if clean_sum:
-                hdr.append(f"  {clean_sum}", style=resolve_style("muted_emph"))
-        if not self.item.streaming and self.item.token_count:
-            hdr.append(f" · {_fmt_tokens(self.item.token_count)} tok", style=resolve_style("muted"))
-        return hdr
+        return Text("\n").join(rows)
 
     def _render_body(self) -> Text:
         cols = max(24, self.content_region.width or self.size.width or 80)
@@ -1520,26 +1670,16 @@ class ReasoningWidget(Widget):
         self.refresh_from_item(self.item)
 
     def on_enter(self, _event: events.Enter) -> None:
-        self._hovered = True
-        if _widget_ready(self, "#thought-header"):
-            self.query_one("#thought-header", ChromeStatic).update(self._render_header())
-            self._last_state_key = self._state_key()
+        _apply_hover_state(self, "#thought-header", hovered=True)
 
     def on_leave(self, _event: events.Leave) -> None:
-        self._hovered = False
-        if _widget_ready(self, "#thought-header"):
-            self.query_one("#thought-header", ChromeStatic).update(self._render_header())
-            self._last_state_key = self._state_key()
+        _apply_hover_state(self, "#thought-header", hovered=False)
 
     def on_focus(self, _event: events.Focus) -> None:
-        if _widget_ready(self, "#thought-header"):
-            self.query_one("#thought-header", ChromeStatic).update(self._render_header())
-            self._last_state_key = self._state_key()
+        _sync_header_focus(self, "#thought-header", focused=True)
 
     def on_blur(self, _event: events.Blur) -> None:
-        if _widget_ready(self, "#thought-header"):
-            self.query_one("#thought-header", ChromeStatic).update(self._render_header())
-            self._last_state_key = self._state_key()
+        _sync_header_focus(self, "#thought-header", focused=False)
 
     def on_click(self, event: events.Click) -> None:
         if event.widget is self or getattr(event.widget, "id", None) == "thought-header":
@@ -1547,35 +1687,14 @@ class ReasoningWidget(Widget):
             event.stop()
 
     def on_key(self, event: events.Key) -> None:
-        if event.key in ("enter", "space"):
-            self.toggle_expanded()
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("right", "l"):
-            if not self.item.expanded:
-                self.toggle_expanded()
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("left", "h"):
-            if self.item.expanded:
-                self.toggle_expanded()
-            elif isinstance(self.parent, TranscriptTurnContainer):
-                self.parent.collapse_minimal_group_for_item(self.item.item_id)
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("up", "k", "tab"):
-            stepper = getattr(self.app, "action_step_expandable", None)
-            if callable(stepper):
-                stepper(-1, wrap=(event.key == "tab"))
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("down", "j", "shift+tab"):
-            stepper = getattr(self.app, "action_step_expandable", None)
-            if callable(stepper):
-                stepper(1, wrap=(event.key == "shift+tab"))
-            event.prevent_default()
-            event.stop()
-        elif event.key == "c":
+        if _handle_expandable_card_key(
+            self,
+            event,
+            is_open=self.item.expanded,
+            collapse_group_item_id=self.item.item_id,
+        ):
+            return
+        if event.key == "c":
             if self.item.text.strip():
                 self.post_message(
                     CopyArtifactRequested(
@@ -1611,11 +1730,13 @@ class AssistantProseWidget(Widget):
     }
     """
 
-    def __init__(self, item: AssistantProseItem, *, subdued: bool = False, id: str | None = None) -> None:
+    def __init__(
+        self, item: AssistantProseItem, *, subdued: bool = False, id: str | None = None
+    ) -> None:
         super().__init__(id=id)
         self.item = item
         self._subdued: bool = subdued
-        self._last_state_key: tuple[str, bool, bool, int, bool] | None = None
+        self._last_state_key: tuple[str, bool, bool, int, bool, tuple[str, ...]] | None = None
         self._segment_sig: list[tuple[str, str]] = []
         self._segment_widgets: list[Static] = []
 
@@ -1631,11 +1752,23 @@ class AssistantProseWidget(Widget):
         cols: int,
         cursor_on: bool,
     ) -> list[tuple[str, str, Text]]:
+        g = resolve_glyph_set()
         if item.rich_text is not None:
             rich_t = sanitize_rich_text_ansi16(item.rich_text, no_color=False)
             if self._subdued:
                 rich_t.stylize(resolve_style("muted"))
-            return [("prose", "rich", rich_t)]
+            out_rich: list[tuple[str, str, Text]] = [("prose", "rich", rich_t)]
+            if item.footer_chips:
+                out_rich.append(
+                    (
+                        "footer_chips",
+                        "",
+                        render_footer_chips_line(
+                            item.footer_chips, cols=cols, glyphs=g, no_color=False
+                        ),
+                    )
+                )
+            return out_rich
 
         raw = item.markdown_text or item.plain_text
         is_streaming = bool(item.streaming and not item.finalized)
@@ -1660,7 +1793,6 @@ class AssistantProseWidget(Widget):
                         segments.append(("fence_hdr", rule_label, ""))
                     segments.append(("fence_code", seg.language, seg.text))
 
-        g = resolve_glyph_set()
         rendered: list[tuple[str, str, Text]] = []
         last_idx = len(segments) - 1
         for idx, (kind, lang, body) in enumerate(segments):
@@ -1689,6 +1821,16 @@ class AssistantProseWidget(Widget):
                 if is_streaming and idx == last_idx:
                     append_streaming_cursor(t, glyphs=g, no_color=False, visible=cursor_on)
                 rendered.append((kind, lang, t))
+        if item.footer_chips and not is_streaming:
+            rendered.append(
+                (
+                    "footer_chips",
+                    "",
+                    render_footer_chips_line(
+                        item.footer_chips, cols=cols, glyphs=g, no_color=False
+                    ),
+                )
+            )
         return rendered
 
     def _effective_cols(self) -> int:
@@ -1710,14 +1852,23 @@ class AssistantProseWidget(Widget):
         is_streaming = bool(self.item.streaming and not self.item.finalized)
         cursor_on = _flashing_cursor_visible() if is_streaming else False
         raw = self.item.markdown_text or self.item.plain_text
-        self._last_state_key = (raw, is_streaming, cursor_on, cols, self._subdued)
+        self._last_state_key = (
+            raw,
+            is_streaming,
+            cursor_on,
+            cols,
+            self._subdued,
+            tuple(self.item.footer_chips),
+        )
         rendered = self._build_rendered_segments(self.item, cols=cols, cursor_on=cursor_on)
         self._segment_sig = [(kind, lang) for kind, lang, _ in rendered]
         self._segment_widgets = []
         with VerticalGroup(id="prose-segments"):
             for kind, _, text_obj in rendered:
                 w: Static = (
-                    ChromeStatic(text_obj) if kind == "fence_hdr" else PayloadStatic(text_obj)
+                    ChromeStatic(text_obj)
+                    if kind in ("fence_hdr", "footer_chips")
+                    else PayloadStatic(text_obj)
                 )
                 self._segment_widgets.append(w)
                 yield w
@@ -1741,7 +1892,14 @@ class AssistantProseWidget(Widget):
         cols = self._effective_cols()
         is_streaming = bool(item.streaming and not item.finalized)
         cursor_on = _flashing_cursor_visible() if is_streaming else False
-        state_key = (raw, is_streaming, cursor_on, cols, self._subdued)
+        state_key = (
+            raw,
+            is_streaming,
+            cursor_on,
+            cols,
+            self._subdued,
+            tuple(item.footer_chips),
+        )
         if not force and state_key == self._last_state_key:
             return
         self._last_state_key = state_key
@@ -1753,7 +1911,10 @@ class AssistantProseWidget(Widget):
         if (
             new_sig == self._segment_sig
             and len(self._segment_widgets) == len(rendered)
-            and all(w.parent is container and not getattr(w, "_pruning", False) for w in self._segment_widgets)
+            and all(
+                w.parent is container and not getattr(w, "_pruning", False)
+                for w in self._segment_widgets
+            )
         ):
             for widget, (_, _, text_obj) in zip(self._segment_widgets, rendered, strict=True):
                 widget.update(text_obj)
@@ -1763,7 +1924,9 @@ class AssistantProseWidget(Widget):
         new_widgets: list[Static] = []
         for kind, _, text_obj in rendered:
             w: Static = (
-                ChromeStatic(text_obj) if kind == "fence_hdr" else PayloadStatic(text_obj)
+                ChromeStatic(text_obj)
+                if kind in ("fence_hdr", "footer_chips")
+                else PayloadStatic(text_obj)
             )
             new_widgets.append(w)
         if new_widgets:
@@ -1856,16 +2019,17 @@ class PeerCardWidget(Widget):
         else:
             elision.display = False
 
-    def _render_header(self) -> Text:
+    def _render_header(self, *, focused: bool | None = None) -> Text:
         g = resolve_glyph_set()
-        active = bool(self._hovered or self.has_focus)
+        is_focused = self.has_focus if focused is None else focused
+        active = bool(self._hovered or is_focused)
         if self.disclosure == "minimal":
             return render_minimal_peer_row(
                 self.item,
                 cols=self._effective_width(),
                 expanded=self.item.expanded,
                 active=active,
-                focused=self.has_focus,
+                focused=is_focused,
                 glyphs=g,
                 no_color=False,
             )
@@ -1891,22 +2055,16 @@ class PeerCardWidget(Widget):
         self.refresh_from_item(self.item)
 
     def on_enter(self, _event: events.Enter) -> None:
-        self._hovered = True
-        if _widget_ready(self, "#peer-header"):
-            self.query_one("#peer-header", ChromeStatic).update(self._render_header())
+        _apply_hover_state(self, "#peer-header", hovered=True, sync_state_key=False)
 
     def on_leave(self, _event: events.Leave) -> None:
-        self._hovered = False
-        if _widget_ready(self, "#peer-header"):
-            self.query_one("#peer-header", ChromeStatic).update(self._render_header())
+        _apply_hover_state(self, "#peer-header", hovered=False, sync_state_key=False)
 
     def on_focus(self, _event: events.Focus) -> None:
-        if _widget_ready(self, "#peer-header"):
-            self.query_one("#peer-header", ChromeStatic).update(self._render_header())
+        _sync_header_focus(self, "#peer-header", focused=True, sync_state_key=False)
 
     def on_blur(self, _event: events.Blur) -> None:
-        if _widget_ready(self, "#peer-header"):
-            self.query_one("#peer-header", ChromeStatic).update(self._render_header())
+        _sync_header_focus(self, "#peer-header", focused=False, sync_state_key=False)
 
     def on_click(self, event: events.Click) -> None:
         if event.widget is self or getattr(event.widget, "id", None) == "peer-header":
@@ -1914,33 +2072,9 @@ class PeerCardWidget(Widget):
             event.stop()
 
     def on_key(self, event: events.Key) -> None:
-        if event.key in ("enter", "space"):
-            self.toggle_expanded()
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("right", "l"):
-            if not self.item.expanded:
-                self.toggle_expanded()
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("left", "h"):
-            if self.item.expanded:
-                self.toggle_expanded()
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("up", "k", "tab"):
-            stepper = getattr(self.app, "action_step_expandable", None)
-            if callable(stepper):
-                stepper(-1, wrap=(event.key == "tab"))
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("down", "j", "shift+tab"):
-            stepper = getattr(self.app, "action_step_expandable", None)
-            if callable(stepper):
-                stepper(1, wrap=(event.key == "shift+tab"))
-            event.prevent_default()
-            event.stop()
-        elif event.key == "c":
+        if _handle_expandable_card_key(self, event, is_open=self.item.expanded):
+            return
+        if event.key == "c":
             if self.item.body.strip():
                 self.post_message(
                     CopyArtifactRequested(
@@ -1958,21 +2092,54 @@ class PeerCardWidget(Widget):
 class LifecycleWhisperWidget(ChromeStatic):
     """Compact wrapping lifecycle/notice whisper (never clips horizontally)."""
 
-    def __init__(self, item: LifecycleNoticeItem, *, id: str | None = None) -> None:
-        super().__init__(self._format(item), id=id, classes="multiline-chrome")
+    def __init__(
+        self,
+        item: LifecycleNoticeItem,
+        *,
+        disclosure: DisclosureLevel = "calm",
+        id: str | None = None,
+    ) -> None:
         self.item = item
+        self.disclosure: DisclosureLevel = disclosure
+        super().__init__(
+            self._format(item, disclosure=disclosure, cols=80),
+            id=id,
+            classes="multiline-chrome",
+        )
 
-    def refresh_from_item(self, item: LifecycleNoticeItem) -> None:
+    def refresh_from_item(
+        self,
+        item: LifecycleNoticeItem,
+        *,
+        disclosure: DisclosureLevel | None = None,
+    ) -> None:
         self.item = item
-        self.update(self._format(item))
+        if disclosure is not None:
+            self.disclosure = disclosure
+        cols = max(24, self.size.width or 80)
+        self.update(self._format(item, disclosure=self.disclosure, cols=cols))
 
     @staticmethod
-    def _format(item: LifecycleNoticeItem) -> Text:
+    def _format(
+        item: LifecycleNoticeItem,
+        *,
+        disclosure: DisclosureLevel = "calm",
+        cols: int = 80,
+    ) -> Text:
+        if item.compaction is not None:
+            lines = render_compaction_notice_lines(
+                item,
+                cols=cols,
+                detail=disclosure,
+                no_color=False,
+            )
+            return Text("\n").join(lines)
         g = resolve_glyph_set()
         glyph, slot = {
             "hc_notice": (g.wake, "role.peer"),
             "compaction": (g.compacted, "muted"),
             "mcp_notice": (g.done_dot, "role.tool"),
+            "web": (g.attach, "role.peer"),
             "info": (g.done_dot, "muted"),
             "warning": (g.needs_you, "state.attention"),
             "error": (g.fail, "state.fail"),
@@ -1981,7 +2148,7 @@ class LifecycleWhisperWidget(ChromeStatic):
         out.append(f"{glyph} ", style=resolve_style(slot))
         out.append(
             item.message,
-            style=resolve_style(slot if item.kind in ("warning", "error") else "muted"),
+            style=resolve_style(slot if item.kind in ("warning", "error", "web") else "muted"),
         )
         if item.count > 1:
             out.append(f" ×{item.count}", style=resolve_style("muted"))
@@ -2146,6 +2313,194 @@ class ImageBlockWidget(Widget):
         yield ChromeStatic(cap, classes="image-caption")
 
 
+class SubagentGroupWidget(Widget):
+    """Responsive live/sealed delegated subagent group card."""
+
+    can_focus = True
+
+    DEFAULT_CSS = """
+    SubagentGroupWidget {
+        width: 100%;
+        height: auto;
+        margin: 0;
+        padding: 0;
+        background: ansi_default;
+    }
+    SubagentGroupWidget.-open {
+        margin: 0 0 1 0;
+    }
+    SubagentGroupWidget > .subagent-body {
+        pointer: pointer;
+    }
+    """
+
+    def __init__(
+        self,
+        item: SubagentGroupItem,
+        *,
+        disclosure: DisclosureLevel = "calm",
+        id: str | None = None,
+    ) -> None:
+        super().__init__(id=id)
+        self.item = item
+        self.disclosure: DisclosureLevel = disclosure
+        self._tick = 0
+        self._hovered = False
+        self._last_state_key: tuple[Any, ...] | None = None
+
+    def has_expandable_body(self) -> bool:
+        return bool(self.item.rows)
+
+    def _is_open(self) -> bool:
+        return bool(self.item.rows) and (self.item.expanded or self.disclosure != "minimal")
+
+    def _state_key(self, *, focused: bool | None = None) -> tuple[Any, ...]:
+        cols = max(24, self.size.width or 80)
+        is_focused = self.has_focus if focused is None else focused
+        rows_sig = tuple(
+            (
+                r.row_id,
+                r.label,
+                r.model,
+                r.state,
+                r.turn,
+                r.context_pct,
+                r.input_tokens,
+                r.cache_pct,
+                r.output_tokens,
+                r.output_estimated,
+                r.activity,
+                r.ended_at is not None,
+                r.child_session_id,
+                r.result_line,
+            )
+            for r in self.item.rows.values()
+        )
+        running = any(
+            r.ended_at is None and r.state in ("running", "queued", "starting", "pending")
+            for r in self.item.rows.values()
+        )
+        return (
+            self.disclosure,
+            cols,
+            self.item.expanded,
+            rows_sig,
+            self._hovered,
+            is_focused,
+            self._tick if running else 0,
+        )
+
+    def _render_group_text(self, *, focused: bool | None = None) -> Text:
+        cols = max(24, self.size.width or 80)
+        is_focused = self.has_focus if focused is None else focused
+        parts = render_subagent_group_parts(
+            self.item,
+            cols=cols,
+            detail=self.disclosure,
+            focused=is_focused,
+            active=bool(self._hovered or is_focused),
+            tick=self._tick,
+            no_color=False,
+            show_chevron=True,
+        )
+        return Text("\n").join(p.text for p in parts)
+
+    def compose(self) -> ComposeResult:
+        self._last_state_key = self._state_key()
+        yield ChromeStatic(
+            self._render_group_text(),
+            id="subagent-body",
+            classes="subagent-body multiline-chrome",
+        )
+
+    def on_mount(self) -> None:
+        self.set_class(self._is_open(), "-open")
+
+    def on_resize(self, _event: events.Resize) -> None:
+        self.refresh_from_item(self.item, disclosure=self.disclosure, force=True)
+
+    def refresh_from_item(
+        self,
+        item: SubagentGroupItem,
+        *,
+        disclosure: DisclosureLevel | None = None,
+        force: bool = False,
+    ) -> None:
+        self.item = item
+        if disclosure is not None:
+            self.disclosure = disclosure
+        if not _widget_ready(self, "#subagent-body"):
+            return
+        state_key = self._state_key()
+        if not force and state_key == self._last_state_key:
+            return
+        self._last_state_key = state_key
+        self.set_class(self._is_open(), "-open")
+        self.query_one("#subagent-body", ChromeStatic).update(self._render_group_text())
+
+    def tick_animation(self, tick: int) -> None:
+        self._tick = tick
+        if _widget_ready(self, "#subagent-body") and any(
+            r.ended_at is None and r.state in ("running", "queued", "starting", "pending")
+            for r in self.item.rows.values()
+        ):
+            self.refresh_from_item(self.item)
+
+    def toggle_expanded(self) -> None:
+        if not self.has_expandable_body():
+            return
+        self.item.expanded = not self.item.expanded
+        self.refresh_from_item(self.item, force=True)
+
+    def on_enter(self, _event: events.Enter) -> None:
+        self._hovered = True
+        self.refresh_from_item(self.item)
+
+    def on_leave(self, _event: events.Leave) -> None:
+        self._hovered = False
+        self.refresh_from_item(self.item)
+
+    def on_focus(self, _event: events.Focus) -> None:
+        if _widget_ready(self, "#subagent-body"):
+            self._last_state_key = self._state_key(focused=True)
+            self.query_one("#subagent-body", ChromeStatic).update(
+                self._render_group_text(focused=True)
+            )
+
+    def on_blur(self, _event: events.Blur) -> None:
+        if _widget_ready(self, "#subagent-body"):
+            self._last_state_key = self._state_key(focused=False)
+            self.query_one("#subagent-body", ChromeStatic).update(
+                self._render_group_text(focused=False)
+            )
+
+    def on_click(self, event: events.Click) -> None:
+        self.toggle_expanded()
+        event.stop()
+
+    def on_key(self, event: events.Key) -> None:
+        if _handle_expandable_card_key(self, event, is_open=self.item.expanded):
+            return
+        if event.key == "c":
+            sessions = [
+                f"fast-agent go --resume {r.child_session_id}"
+                for r in self.item.rows.values()
+                if r.child_session_id
+            ]
+            if sessions:
+                self.post_message(
+                    CopyArtifactRequested(
+                        CopyArtifact(
+                            item_id=f"{self.item.item_id}:session",
+                            kind="session",
+                            label="resume subagent session",
+                            content="\n".join(sessions),
+                        )
+                    )
+                )
+            event.stop()
+
+
 def build_item_widget(
     item: TranscriptItem,
     *,
@@ -2161,6 +2516,8 @@ def build_item_widget(
         return ToolRowWidget(item, disclosure=disclosure, id=wid)
     if isinstance(item, ReasoningItem):
         return ReasoningWidget(item, disclosure=disclosure, id=wid)
+    if isinstance(item, SubagentGroupItem):
+        return SubagentGroupWidget(item, disclosure=disclosure, id=wid)
     if isinstance(item, AssistantProseItem):
         return AssistantProseWidget(item, id=wid)
     if isinstance(item, ImageBlockItem):
@@ -2168,8 +2525,11 @@ def build_item_widget(
     if isinstance(item, PeerReportItem):
         return PeerCardWidget(item, disclosure=disclosure, id=wid)
     if isinstance(item, LifecycleNoticeItem):
-        return LifecycleWhisperWidget(item, id=wid)
+        return LifecycleWhisperWidget(item, disclosure=disclosure, id=wid)
     return TurnReceiptWidget(item, id=wid)
+
+
+create_transcript_widget = build_item_widget
 
 
 class MinimalRollupWidget(Widget):
@@ -2213,15 +2573,16 @@ class MinimalRollupWidget(Widget):
         app_w = getattr(self.app.size, "width", 80) if self.is_attached else 80
         return max(24, self.content_region.width or self.size.width or app_w or 80)
 
-    def _render_lines(self) -> Text:
-        active = bool(self._hovered or self.has_focus)
+    def _render_lines(self, *, focused: bool | None = None) -> Text:
+        is_focused = self.has_focus if focused is None else focused
+        active = bool(self._hovered or is_focused)
         if self.expanded:
             return render_minimal_rollup_expanded_header(
                 self.items,
                 cols=self._effective_width(),
                 no_color=False,
                 active=active,
-                focused=self.has_focus,
+                focused=is_focused,
             )
         rows = render_minimal_machinery_rollup(
             self.items,
@@ -2230,7 +2591,7 @@ class MinimalRollupWidget(Widget):
             no_color=False,
             interactive=True,
             active=active,
-            focused=self.has_focus,
+            focused=is_focused,
         )
         out = Text()
         for idx, r in enumerate(rows):
@@ -2239,9 +2600,9 @@ class MinimalRollupWidget(Widget):
             out.append_text(r)
         return out
 
-    def _refresh_display(self) -> None:
+    def _refresh_display(self, *, focused: bool | None = None) -> None:
         if _widget_ready(self, "#rollup-lines"):
-            rendered = self._render_lines()
+            rendered = self._render_lines(focused=focused)
             key = _text_cache_key(rendered)
             if key != self._last_render_key:
                 self._last_render_key = key
@@ -2274,7 +2635,10 @@ class MinimalRollupWidget(Widget):
             return
         has_active = any(
             (isinstance(it, ReasoningItem) and it.streaming)
-            or (isinstance(it, SandboxCellItem) and it.state in ("streaming_code", "executing", "waiting_human"))
+            or (
+                isinstance(it, SandboxCellItem)
+                and it.state in ("streaming_code", "executing", "waiting_human")
+            )
             or (isinstance(it, ToolRowItem) and it.state == "running")
             for it in self.items
         )
@@ -2301,42 +2665,17 @@ class MinimalRollupWidget(Widget):
         self._refresh_display()
 
     def on_focus(self, _event: events.Focus) -> None:
-        self._refresh_display()
+        self._refresh_display(focused=True)
 
     def on_blur(self, _event: events.Blur) -> None:
-        self._refresh_display()
+        self._refresh_display(focused=False)
 
     def on_click(self, event: events.Click) -> None:
         self.toggle_expanded()
         event.stop()
 
     def on_key(self, event: events.Key) -> None:
-        if event.key in ("enter", "space"):
-            self.toggle_expanded()
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("right", "l"):
-            if not self.expanded:
-                self.toggle_expanded()
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("left", "h"):
-            if self.expanded:
-                self.toggle_expanded()
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("up", "k", "tab"):
-            stepper = getattr(self.app, "action_step_expandable", None)
-            if callable(stepper):
-                stepper(-1, wrap=(event.key == "tab"))
-            event.prevent_default()
-            event.stop()
-        elif event.key in ("down", "j", "shift+tab"):
-            stepper = getattr(self.app, "action_step_expandable", None)
-            if callable(stepper):
-                stepper(1, wrap=(event.key == "shift+tab"))
-            event.prevent_default()
-            event.stop()
+        _handle_expandable_card_key(self, event, is_open=self.expanded)
 
 
 class TranscriptTurnContainer(Vertical):
@@ -2401,14 +2740,13 @@ class TranscriptTurnContainer(Vertical):
                 has_any_machinery_before[it.item_id] = seen_machinery
 
         intermediate = {
-            it.item_id
-            for i, it in prose_indices
-            if i < last_tool_idx and it.rich_text is None
+            it.item_id for i, it in prose_indices if i < last_tool_idx and it.rich_text is None
         }
         post_tool = [
             it
             for i, it in prose_indices
-            if i > last_tool_idx and (it.markdown_text.strip() or it.plain_text.strip() or it.streaming)
+            if i > last_tool_idx
+            and (it.markdown_text.strip() or it.plain_text.strip() or it.streaming)
         ]
         if not post_tool:
             return None, False, intermediate
@@ -2444,7 +2782,9 @@ class TranscriptTurnContainer(Vertical):
             widget = build_item_widget(item, disclosure=self.disclosure)
             if isinstance(widget, AssistantProseWidget):
                 widget.set_subdued(item.item_id in intermediate_ids)
-                if item.item_id == target_id and bool(self._render_asst_hdr(after_machinery=after_mach).plain):
+                if item.item_id == target_id and bool(
+                    self._render_asst_hdr(after_machinery=after_mach).plain
+                ):
                     widget.add_class("has-answer-lead")
             self._widgets_by_id[item.item_id] = widget
             yield widget
@@ -2513,6 +2853,27 @@ class TranscriptTurnContainer(Vertical):
             first_w.scroll_visible(animate=False)
 
     def collapse_minimal_group(self, group_key: str) -> None:
+        rw_prev = self._rollup_widgets.get(group_key)
+        if rw_prev is not None:
+            for it in rw_prev.items:
+                w = self._widgets_by_id.get(it.item_id)
+                if isinstance(it, SandboxCellItem):
+                    it.expanded = False
+                    it.auto_expanded_reason = None
+                    if isinstance(w, SandboxCellWidget):
+                        w._folded_by_user = False
+                        w._stdout_expanded = False
+                        w._stdout_folded_by_user = False
+                        w.refresh_from_item(it, disclosure=self.disclosure, force=True)
+                elif isinstance(it, ToolRowItem):
+                    it.expanded = False
+                    if isinstance(w, ToolRowWidget):
+                        w._fold_override = None
+                        w.refresh_from_item(it, disclosure=self.disclosure, force=True)
+                elif isinstance(it, ReasoningItem):
+                    it.expanded = False
+                    if isinstance(w, ReasoningWidget):
+                        w.refresh_from_item(it, disclosure=self.disclosure, force=True)
         self._expanded_minimal_groups.discard(group_key)
         self._sync_minimal_rollups()
         rw = self._rollup_widgets.get(group_key)
@@ -2541,9 +2902,30 @@ class TranscriptTurnContainer(Vertical):
             self._rollup_widgets.clear()
             for item in self.turn.items:
                 w = self._widgets_by_id.get(item.item_id)
-                if w is not None and isinstance(w, (SandboxCellWidget, ToolRowWidget)):
+                if (
+                    w is not None
+                    and isinstance(w, SandboxCellWidget)
+                    and isinstance(item, SandboxCellItem)
+                ):
+                    if w.has_class("-step-nested"):
+                        w.set_class(False, "-step-nested")
+                        w.refresh_from_item(item, disclosure=self.disclosure)
                     w.display = True
-                elif w is not None and isinstance(w, ReasoningWidget) and isinstance(item, ReasoningItem):
+                elif (
+                    w is not None and isinstance(w, ToolRowWidget) and isinstance(item, ToolRowItem)
+                ):
+                    if w.has_class("-step-nested"):
+                        w.set_class(False, "-step-nested")
+                        w.refresh_from_item(item, disclosure=self.disclosure)
+                    w.display = True
+                elif (
+                    w is not None
+                    and isinstance(w, ReasoningWidget)
+                    and isinstance(item, ReasoningItem)
+                ):
+                    if w.has_class("-step-nested"):
+                        w.set_class(False, "-step-nested")
+                        w.refresh_from_item(item, disclosure=self.disclosure)
                     has_thought = bool(
                         item.streaming
                         or item.token_count
@@ -2563,6 +2945,7 @@ class TranscriptTurnContainer(Vertical):
 
         active_group_keys: set[str] = set()
         hidden_item_ids: set[str] = set()
+        nested_item_ids: set[str] = set()
         idx = 0
         n_items = len(self.turn.items)
         while idx < n_items:
@@ -2582,6 +2965,9 @@ class TranscriptTurnContainer(Vertical):
                 if not is_expanded:
                     for it in grp:
                         hidden_item_ids.add(it.item_id)
+                else:
+                    for it in grp:
+                        nested_item_ids.add(it.item_id)
                 anchor_w = self._widgets_by_id.get(g_key)
                 rw = self._rollup_widgets.get(g_key)
                 if rw is None:
@@ -2608,6 +2994,19 @@ class TranscriptTurnContainer(Vertical):
             w = self._widgets_by_id.get(item.item_id)
             if w is None:
                 continue
+            want_nested = item.item_id in nested_item_ids
+            if isinstance(w, SandboxCellWidget) and isinstance(item, SandboxCellItem):
+                if w.has_class("-step-nested") != want_nested:
+                    w.set_class(want_nested, "-step-nested")
+                    w.refresh_from_item(item, disclosure=self.disclosure)
+            elif isinstance(w, ToolRowWidget) and isinstance(item, ToolRowItem):
+                if w.has_class("-step-nested") != want_nested:
+                    w.set_class(want_nested, "-step-nested")
+                    w.refresh_from_item(item, disclosure=self.disclosure)
+            elif isinstance(w, ReasoningWidget) and isinstance(item, ReasoningItem):
+                if w.has_class("-step-nested") != want_nested:
+                    w.set_class(want_nested, "-step-nested")
+                    w.refresh_from_item(item, disclosure=self.disclosure)
             if item.item_id in hidden_item_ids:
                 w.display = False
             elif isinstance(w, (SandboxCellWidget, ToolRowWidget)):
@@ -2669,12 +3068,20 @@ class TranscriptTurnContainer(Vertical):
                     existing.refresh_from_item(item, disclosure=self.disclosure)
                 elif isinstance(existing, ReasoningWidget) and isinstance(item, ReasoningItem):
                     existing.refresh_from_item(item, disclosure=self.disclosure)
-                elif isinstance(existing, AssistantProseWidget) and isinstance(item, AssistantProseItem):
+                elif isinstance(existing, AssistantProseWidget) and isinstance(
+                    item, AssistantProseItem
+                ):
                     existing.refresh_from_item(item)
+                elif isinstance(existing, SubagentGroupWidget) and isinstance(
+                    item, SubagentGroupItem
+                ):
+                    existing.refresh_from_item(item, disclosure=self.disclosure)
                 elif isinstance(existing, PeerCardWidget) and isinstance(item, PeerReportItem):
                     existing.refresh_from_item(item, disclosure=self.disclosure)
-                elif isinstance(existing, LifecycleWhisperWidget) and isinstance(item, LifecycleNoticeItem):
-                    existing.refresh_from_item(item)
+                elif isinstance(existing, LifecycleWhisperWidget) and isinstance(
+                    item, LifecycleNoticeItem
+                ):
+                    existing.refresh_from_item(item, disclosure=self.disclosure)
                 elif isinstance(existing, TurnReceiptWidget) and isinstance(item, TurnReceiptItem):
                     existing.refresh_from_item(item)
         self._sync_minimal_rollups()
@@ -2689,7 +3096,13 @@ class TranscriptTurnContainer(Vertical):
         for widget in self._widgets_by_id.values():
             if widget.display and isinstance(
                 widget,
-                (SandboxCellWidget, ToolRowWidget, ReasoningWidget, AssistantProseWidget),
+                (
+                    SandboxCellWidget,
+                    ToolRowWidget,
+                    ReasoningWidget,
+                    SubagentGroupWidget,
+                    AssistantProseWidget,
+                ),
             ):
                 widget.tick_animation(tick)
 
@@ -2737,7 +3150,7 @@ class InspectorPanel(Widget):
     def __init__(self, store: SessionActivityStore, *, id: str | None = None) -> None:
         super().__init__(id=id or "inspector-panel")
         self.store = store
-        self.active_tab: Literal[1, 2, 3] = 1
+        self.active_tab: Literal[1, 2, 3, 4] = 1
         self._turn_offset: int = 0
 
     def compose(self) -> ComposeResult:
@@ -2749,7 +3162,7 @@ class InspectorPanel(Widget):
         )
         yield ChromeStatic(
             Text(
-                "1 Inference · 2 MCP & PTC · 3 Tasks · [ ] turn · c copy JSON · F4 close",
+                "1 Inference · 2 MCP & PTC · 3 Tasks · 4 Agents · [ ] turn · c copy JSON · F4 close",
                 style=resolve_style("muted"),
             ),
             classes="inspector-footer",
@@ -2758,7 +3171,7 @@ class InspectorPanel(Widget):
     def on_resize(self, _event: events.Resize) -> None:
         self.refresh_view()
 
-    def set_tab(self, tab: Literal[1, 2, 3]) -> None:
+    def set_tab(self, tab: Literal[1, 2, 3, 4]) -> None:
         self.active_tab = tab
         self.refresh_view()
 
@@ -2782,7 +3195,7 @@ class InspectorPanel(Widget):
         return self.store.turns[idx]
 
     def _render_tabs(self) -> Text:
-        tabs = [(1, "1 Inference"), (2, "2 MCP & PTC"), (3, "3 Tasks & Queue")]
+        tabs = [(1, "1 Inference"), (2, "2 MCP & PTC"), (3, "3 Tasks & Queue"), (4, "4 Agents")]
         out = Text()
         for num, label in tabs:
             if num > 1:
@@ -2794,9 +3207,13 @@ class InspectorPanel(Widget):
         return out
 
     def _render_body(self) -> Text:
-        tab_name: Literal["inference", "mcp", "tasks"] = (
-            "inference" if self.active_tab == 1 else ("mcp" if self.active_tab == 2 else "tasks")
-        )
+        tab_map: dict[int, Literal["inference", "mcp", "tasks", "agents"]] = {
+            1: "inference",
+            2: "mcp",
+            3: "tasks",
+            4: "agents",
+        }
+        tab_name = tab_map.get(self.active_tab, "inference")
         cols = max(32, (self.size.width - 2) if self.size.width > 4 else 60)
         lines = render_inspector_lines(
             self.store,
@@ -2821,6 +3238,9 @@ class InspectorPanel(Widget):
             event.stop()
         elif event.key == "3":
             self.set_tab(3)
+            event.stop()
+        elif event.key == "4":
+            self.set_tab(4)
             event.stop()
         elif event.key == "[":
             self.step_turn(1)
@@ -3050,9 +3470,7 @@ class _ComposerTextArea(TextArea):
                     return
         if event.key == "ctrl+w":
             cur = LiveComposer._cursor_offset(self)
-            new_buf, new_cur, consumed = CompletionAdapter.pop_path_segment_backward(
-                self.text, cur
-            )
+            new_buf, new_cur, consumed = CompletionAdapter.pop_path_segment_backward(self.text, cur)
             if consumed:
                 event.prevent_default()
                 event.stop()
@@ -3134,7 +3552,11 @@ class _ComposerTextArea(TextArea):
             comp.mark_paste_in_progress()
         row, col = self.cursor_location
         lines = self.text.split("\n")
-        before_char = lines[row][col - 1] if (0 <= row < len(lines) and col > 0 and col <= len(lines[row])) else ""
+        before_char = (
+            lines[row][col - 1]
+            if (0 <= row < len(lines) and col > 0 and col <= len(lines[row]))
+            else ""
+        )
         lead = " " if before_char and not before_char.isspace() else ""
         snippet = f"{lead}{' '.join(tokens)} "
         self.insert(snippet)
@@ -3177,7 +3599,9 @@ class _ComposerTextArea(TextArea):
             if not literal_context and (comp is None or comp.image_paste_enabled):
                 event.prevent_default()
                 event.stop()
-                self.run_worker(self._paste_clipboard_image_async(quiet_if_empty=True), exclusive=False)
+                self.run_worker(
+                    self._paste_clipboard_image_async(quiet_if_empty=True), exclusive=False
+                )
             return
         if not literal_context:
             with suppress(Exception):
@@ -3350,9 +3774,7 @@ class LiveComposer(Widget):
         prompt_t = self._render_prompt("")
         self._last_prompt_key = (prompt_t.plain, str(prompt_t.style))
         with Horizontal(classes="composer-row"):
-            yield ChromeStatic(
-                prompt_t, id="composer-prompt", classes="composer-prompt"
-            )
+            yield ChromeStatic(prompt_t, id="composer-prompt", classes="composer-prompt")
             yield _ComposerTextArea(
                 soft_wrap=True,
                 show_line_numbers=False,
@@ -3690,9 +4112,7 @@ class LiveComposer(Widget):
             if callable(toast_fn):
                 toast_fn("^A attaches files only")
             return True
-        edit = CompletionAdapter.resolve_attach_upgrade(
-            old_text, cur_offset, cands, self._menu_idx
-        )
+        edit = CompletionAdapter.resolve_attach_upgrade(old_text, cur_offset, cands, self._menu_idx)
         if edit is None:
             return False
         rep_start, rep_end, replacement = edit
@@ -3775,19 +4195,7 @@ class LiveComposer(Widget):
         if edit is None:
             return
         rep_start, rep_end, replacement = edit
-        eff_idx = 0 if self._menu_idx is None else (self._menu_idx % len(cands))
-        accepted_cand = cands[eff_idx]
-        is_lcp_step = (
-            len(cands) > 1 and self._menu_idx is None and replacement != accepted_cand.text
-        )
-        if is_lcp_step:
-            keep_dir_drill = replacement.endswith("/") or any(
-                c.kind == "file" or c.is_dir for c in cands
-            )
-        else:
-            keep_dir_drill = CompletionAdapter.is_directory_candidate(accepted_cand) or (
-                replacement.endswith("/") and not replacement.lstrip().startswith("/")
-            )
+        keep_dir_drill = should_keep_completion_dir_drill(cands, self._menu_idx, replacement)
         new_cur = rep_start + len(replacement)
         self._menu_idx = None
         self._menu_dismissed_buf = None

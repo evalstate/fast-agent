@@ -126,7 +126,11 @@ def summarize_a2a_agent(name: str, remote_agent: A2ARemoteAgent) -> A2AAgentSumm
 
     active_transport = (
         diagnostics.transport
-        or (interfaces[0].protocol_binding if interfaces and interfaces[0].protocol_binding else None)
+        or (
+            interfaces[0].protocol_binding
+            if interfaces and interfaces[0].protocol_binding
+            else None
+        )
         or "auto"
     )
     card_resolved = card is not None
@@ -293,8 +297,7 @@ def build_a2a_transport_outcome(
         lines.append("  Advertised interfaces:")
         for interface in card.supported_interfaces:
             lines.append(
-                f"    • {interface.protocol_binding} "
-                f"{interface.protocol_version}: {interface.url}"
+                f"    • {interface.protocol_binding} {interface.protocol_version}: {interface.url}"
             )
     outcome.add_message(
         "\n".join(lines),
@@ -384,9 +387,7 @@ async def connect_a2a_remote_agent(
     if auth_token and auth_token.strip():
         headers["Authorization"] = f"Bearer {auth_token.strip()}"
 
-    factory = agent_factory or (
-        lambda cfg, a2a_cfg: A2ARemoteAgent(config=cfg, a2a_config=a2a_cfg)
-    )
+    factory = agent_factory or (lambda cfg, a2a_cfg: A2ARemoteAgent(config=cfg, a2a_config=a2a_cfg))
     remote_agent = factory(
         AgentConfig(name=name, agent_type=AgentType.A2A, use_history=True),
         A2AAgentConfig(

@@ -78,6 +78,8 @@ from fast_agent.ui.live.sheet_host import (
     TextEvent,
     layout_frame,
     make_copy_picker_sheet,
+    notify_questionable_attachment,
+    should_keep_completion_dir_drill,
 )
 from fast_agent.ui.live.stream_renderer import (
     CURSOR_MARKER,
@@ -112,6 +114,8 @@ except ImportError:  # pragma: no cover - non-POSIX
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
+    type _CycleCallback = Callable[[], str | None]
+
 # Terminal mode sequences (NEVER alt-screen, NEVER mouse tracking, NEVER CSI 2J).
 BRACKETED_PASTE_ON = "\x1b[?2004h"
 BRACKETED_PASTE_OFF = "\x1b[?2004l"
@@ -135,7 +139,7 @@ TERMINAL_CLEANUP_SEQ = (
 
 _PASTE_START = "\x1b[200~"
 _PASTE_END = "\x1b[201~"
-_HC_FROM_RE = re.compile(r'''<hc\s+from=["']([^"']+)["']''')
+_HC_FROM_RE = re.compile(r"""<hc\s+from=["']([^"']+)["']""")
 
 # Slash command completions & descriptions come from AgentCompleter + LIVE_EXTRA_COMMANDS
 
@@ -406,9 +410,6 @@ def _classify_hc_paste(text: str) -> tuple[Literal["hc_peer", "hc_notice"], str 
     return ("hc_notice", None)
 
 
-
-
-
 def _default_copy_text(text: str, stream: TextIO, *, label: str = "snippet") -> tuple[bool, str]:
     try:
         from fast_agent.ui.live.clipboard import copy_text_with_fallback_file
@@ -459,7 +460,6 @@ class _LiveStderrCapture:
         return getattr(self._real, name)
 
 
-
 class StreamSession:
     """Async primary-screen interactive session for ``--live-mode stream``."""
 
@@ -481,12 +481,12 @@ class StreamSession:
         initial_multiline: bool = False,
         initial_history: Sequence[str] = (),
         immediate_slash_handler: Callable[[str], Awaitable[None]] | None = None,
-        on_cycle_service_tier: Callable[[], str | None] | None = None,
-        on_cycle_agent_mode: Callable[[], str | None] | None = None,
-        on_cycle_reasoning: Callable[[], str | None] | None = None,
-        on_cycle_verbosity: Callable[[], str | None] | None = None,
-        on_cycle_web_search: Callable[[], str | None] | None = None,
-        on_cycle_web_fetch: Callable[[], str | None] | None = None,
+        on_cycle_service_tier: _CycleCallback | None = None,
+        on_cycle_agent_mode: _CycleCallback | None = None,
+        on_cycle_reasoning: _CycleCallback | None = None,
+        on_cycle_verbosity: _CycleCallback | None = None,
+        on_cycle_web_search: _CycleCallback | None = None,
+        on_cycle_web_fetch: _CycleCallback | None = None,
         editor_fn: Callable[[str], str] | None = None,
         enable_clipboard_image_paste: bool = True,
         copy_fn: Callable[[str], bool] | None = None,
@@ -540,7 +540,9 @@ class StreamSession:
                 cwd=Path.cwd(),
                 live_extra_commands=LIVE_EXTRA_COMMANDS,
                 custom_command_completions=command_completions,
-                file_completer=(lambda p: list(file_completer(p))) if file_completer is not None else None,
+                file_completer=(lambda p: list(file_completer(p)))
+                if file_completer is not None
+                else None,
             )
         )
         self._async_comp_task: asyncio.Task[Any] | None = None
@@ -589,6 +591,11 @@ class StreamSession:
         self._missing_checked_text: str = ""
         self._missing_pending_text: str | None = None
         self._missing_check_task: asyncio.Task[None] | None = None
+        self._attachment_checked_key: tuple[str, str | None, str] | None = None
+        self._attachment_pending_key: tuple[str, str | None, str] | None = None
+        self._attachment_gen: int = 0
+        self._attachment_check_task: asyncio.Task[None] | None = None
+        self._questionable_attachment_toasted: bool = False
         if self.reducer is not None and hasattr(self.reducer, "add_file_touched_listener"):
             self.reducer.add_file_touched_listener(self._completion_adapter.record_agent_touched)
         if self.reducer is not None and hasattr(self.reducer, "add_file_mutated_listener"):
@@ -789,11 +796,7 @@ class StreamSession:
                 # Clear CR/LF translations (ICRNL so Return arrives as \r, not \n) and
                 # flow control (IXON/IXOFF), plus cbreak/no-echo/no-ISIG.
                 mode[0] &= ~(
-                    termios.ICRNL
-                    | termios.INLCR
-                    | termios.IGNCR
-                    | termios.IXON
-                    | termios.IXOFF
+                    termios.ICRNL | termios.INLCR | termios.IGNCR | termios.IXON | termios.IXOFF
                 )
                 mode[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
                 mode[6][termios.VMIN] = 1
@@ -884,7 +887,11 @@ class StreamSession:
             sys.stderr = self._saved_stderr
             self._saved_stderr = None
 
-        if self._saved_termios is not None and self._active_tty_fd is not None and termios is not None:
+        if (
+            self._saved_termios is not None
+            and self._active_tty_fd is not None
+            and termios is not None
+        ):
             with suppress(Exception):
                 termios.tcsetattr(self._active_tty_fd, termios.TCSADRAIN, self._saved_termios)
             self._saved_termios = None
@@ -1078,21 +1085,16 @@ class StreamSession:
         prompt_slot = (
             ("state.fail" if busy else "state.critical")
             if is_bang
-            else (
-                "role.peer"
-                if external_wake_idle
-                else ("muted" if busy else "role.user_strong")
-            )
+            else ("role.peer" if external_wake_idle else ("muted" if busy else "role.user_strong"))
         )
         prompt_style = resolve_style(prompt_slot, no_color=self._no_color)
         safe_cols = max(2, self.renderer.cols - 1)
         is_mlt = self._multiline_mode or ("\n" in self._buffer)
         self.renderer.set_multiline(self._multiline_mode)
-        prompt_glyph = (
-            ("~" if g is ASCII_GLYPHS else g.queued) if external_wake_idle else g.prompt
-        )
+        prompt_glyph = ("~" if g is ASCII_GLYPHS else g.queued) if external_wake_idle else g.prompt
 
         if not self._buffer:
+            self._clear_draft_attachments_state(redraw=False)
             prefix_t = Text(f"{prompt_glyph} ", style=prompt_style)
             prefix_ansi = render_text_ansi16(prefix_t, no_color=self._no_color)
             if busy:
@@ -1103,6 +1105,7 @@ class StreamSession:
             return [(f"{prefix_ansi}{CURSOR_MARKER}", True)]
 
         self._schedule_missing_file_check()
+        self._schedule_draft_attachment_check()
 
         def _build_styled_line(
             segment: str,
@@ -1120,9 +1123,7 @@ class StreamSession:
             ):
                 if tok.start > pos:
                     dst.append(segment[pos : tok.start], style=text_s)
-                tok_style = resolve_style(
-                    draft_token_style_slot(tok.kind), no_color=self._no_color
-                )
+                tok_style = resolve_style(draft_token_style_slot(tok.kind), no_color=self._no_color)
                 dst.append(segment[tok.start : tok.end], style=tok_style)
                 pos = tok.end
             if pos < len(segment):
@@ -1223,10 +1224,7 @@ class StreamSession:
                 glyphs=self._glyphs,
                 no_color=self._no_color,
             )
-            out.extend(
-                (render_text_ansi16(r, no_color=self._no_color), True)
-                for r in card_rows
-            )
+            out.extend((render_text_ansi16(r, no_color=self._no_color), True) for r in card_rows)
 
         # 2. Ultra-quiet 1-line status bar (with dim keyboard shortcuts on fresh session start)
         show_startup = not self.store.turns and not self._buffer and not self._help_open
@@ -1487,6 +1485,7 @@ class StreamSession:
         ``kind="user"`` replaces any other user picker; ``kind="blocking"`` stacks on top
         of any open user picker so the picker resumes intact when the blocking sheet closes.
         """
+
         def _default_receipt(msg: str) -> None:
             if self.reducer is not None:
                 self.reducer.add_notice("info", msg)
@@ -1531,9 +1530,7 @@ class StreamSession:
             self._redraw(force=True)
             return await host.future
         finally:
-            self._sheet_stack = [
-                (h, k) for (h, k) in self._sheet_stack if h is not host
-            ]
+            self._sheet_stack = [(h, k) for (h, k) in self._sheet_stack if h is not host]
             host.finish(None)
             self._redraw(force=True)
 
@@ -1590,19 +1587,7 @@ class StreamSession:
         if edit is None:
             return
         start, end, replacement = edit
-        eff_idx = 0 if self._menu_idx is None else (self._menu_idx % len(cands))
-        accepted_cand = cands[eff_idx]
-        is_lcp_step = (
-            len(cands) > 1 and self._menu_idx is None and replacement != accepted_cand.text
-        )
-        if is_lcp_step:
-            keep_dir_drill = replacement.endswith("/") or any(
-                c.kind == "file" or c.is_dir for c in cands
-            )
-        else:
-            keep_dir_drill = CompletionAdapter.is_directory_candidate(accepted_cand) or (
-                replacement.endswith("/") and not replacement.lstrip().startswith("/")
-            )
+        keep_dir_drill = should_keep_completion_dir_drill(cands, self._menu_idx, replacement)
         new_buf = self._buffer[:start] + replacement + self._buffer[end:]
         new_cur = start + len(replacement)
         if new_buf != self._buffer:
@@ -1640,6 +1625,7 @@ class StreamSession:
             self._record_undo()
             self._buffer = cleared
             self._cursor = min(self._cursor, len(self._buffer))
+            self._clear_draft_attachments_state(redraw=False)
             self._flash_toast("attachments cleared")
             self._redraw(force=True)
 
@@ -1706,6 +1692,87 @@ class StreamSession:
 
         with suppress(RuntimeError):
             self._missing_check_task = asyncio.create_task(_check())
+
+    def _clear_draft_attachments_state(self, *, redraw: bool = False) -> None:
+        self._attachment_gen += 1
+        if self._attachment_check_task is not None and not self._attachment_check_task.done():
+            self._attachment_check_task.cancel()
+        self._attachment_check_task = None
+        self._attachment_checked_key = None
+        self._attachment_pending_key = None
+        self._questionable_attachment_toasted = False
+        changed = self.store.set_draft_attachments(count=0, questionable=False, kinds=())
+        if changed and redraw:
+            self._redraw(force=True)
+
+    def _apply_draft_attachment_summary(
+        self, key: tuple[str, str | None, str], summary: Any
+    ) -> bool:
+        self._attachment_checked_key = key
+        model_name = key[1]
+        if summary is None:
+            self._questionable_attachment_toasted = False
+            return self.store.set_draft_attachments(count=0, questionable=False, kinds=())
+        changed = self.store.set_draft_attachments(
+            count=summary.count,
+            questionable=summary.any_questionable,
+            kinds=summary.mime_types,
+        )
+        self._questionable_attachment_toasted, toasted = notify_questionable_attachment(
+            summary,
+            model_name,
+            already_toasted=self._questionable_attachment_toasted,
+            notify_fn=self._flash_toast,
+        )
+        return True if toasted else changed
+
+    def _schedule_draft_attachment_check(self, *, debounce_s: float = 0.15) -> None:
+        buf = self._buffer
+        cwd = self._completion_adapter.path_index.cwd
+        model_name = self.store.world.model or None
+        key = (buf, model_name, str(cwd))
+        if "^" not in buf:
+            self._clear_draft_attachments_state(redraw=False)
+            self._attachment_checked_key = key
+            return
+        if key == self._attachment_checked_key or key == self._attachment_pending_key:
+            return
+        self._attachment_gen += 1
+        gen = self._attachment_gen
+        if self._attachment_check_task is not None and not self._attachment_check_task.done():
+            self._attachment_check_task.cancel()
+        snap = buf
+        self._attachment_pending_key = key
+
+        async def _check() -> None:
+            try:
+                if debounce_s > 0:
+                    await asyncio.sleep(debounce_s)
+                if self._stopping or gen != self._attachment_gen or self._buffer != snap:
+                    return
+                from fast_agent.ui.prompt.status_bar.attachment import summarize_draft_attachments
+
+                summary = await asyncio.to_thread(
+                    summarize_draft_attachments,
+                    snap,
+                    model_name=model_name,
+                    cwd=cwd,
+                )
+                if self._stopping or gen != self._attachment_gen or self._buffer != snap:
+                    return
+                if self._apply_draft_attachment_summary(key, summary) and self._running:
+                    self._redraw(force=True)
+            finally:
+                if gen == self._attachment_gen:
+                    self._attachment_pending_key = None
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            if gen == self._attachment_gen:
+                self._attachment_pending_key = None
+            return
+        self._attachment_check_task = loop.create_task(_check())
 
     def _apply_editor_outcome(self, outcome: Any) -> None:
         from fast_agent.ui.prompt.editor import EditorOutcome
@@ -1848,11 +1915,11 @@ class StreamSession:
         n_lines = max(1, len(latest.content.splitlines()))
         if self._copy_fn is not None:
             ok = self._copy_fn(latest.content)
-            msg = f"copied {latest.label} ({n_lines} lines)" if ok else f"copy failed: {latest.label}"
-        else:
-            _, msg = _default_copy_text(
-                latest.content, self._output_stream, label=latest.label
+            msg = (
+                f"copied {latest.label} ({n_lines} lines)" if ok else f"copy failed: {latest.label}"
             )
+        else:
+            _, msg = _default_copy_text(latest.content, self._output_stream, label=latest.label)
         self._flash_toast(msg)
         self._redraw(force=True)
 
@@ -1871,7 +1938,11 @@ class StreamSession:
                 n_lines = max(1, len(chosen.content.splitlines()))
                 if self._copy_fn is not None:
                     ok = self._copy_fn(chosen.content)
-                    msg = f"copied {chosen.label} ({n_lines} lines)" if ok else f"copy failed: {chosen.label}"
+                    msg = (
+                        f"copied {chosen.label} ({n_lines} lines)"
+                        if ok
+                        else f"copy failed: {chosen.label}"
+                    )
                 else:
                     _, msg = _default_copy_text(
                         chosen.content, self._output_stream, label=chosen.label
@@ -2063,9 +2134,7 @@ class StreamSession:
         history = self._collected_history()
 
         async def _pick() -> None:
-            sel = await self.run_sheet(
-                HistorySearchSheet(history, initial_query=initial_query)
-            )
+            sel = await self.run_sheet(HistorySearchSheet(history, initial_query=initial_query))
             if isinstance(sel, HistorySelection):
                 self._record_undo()
                 self._buffer = sel.text
@@ -2207,6 +2276,7 @@ class StreamSession:
         self._last_composer_input_at = 0.0
         self._buffer = ""
         self._cursor = 0
+        self._clear_draft_attachments_state(redraw=False)
         self._menu_idx = None
         self._menu_dismissed_buf = None
         self._force_path_menu = False
@@ -2423,9 +2493,7 @@ class StreamSession:
 
         if name == "down":
             self._menu_idx = (
-                0
-                if self._menu_idx is None
-                else (self._menu_idx + 1) % len(menu_candidates)
+                0 if self._menu_idx is None else (self._menu_idx + 1) % len(menu_candidates)
             )
             self._redraw(force=True)
             return True
@@ -2490,7 +2558,11 @@ class StreamSession:
                 self._warmed_completions = None
                 if not self._buffer:
                     self._force_path_menu = False
-                elif deleted_ch == "/" and self._cursor > 0 and not self._buffer[self._cursor - 1].isspace():
+                elif (
+                    deleted_ch == "/"
+                    and self._cursor > 0
+                    and not self._buffer[self._cursor - 1].isspace()
+                ):
                     self._force_path_menu = True
                 elif self._force_path_menu and (
                     self._cursor == 0 or self._buffer[self._cursor - 1].isspace()
@@ -2894,14 +2966,10 @@ class StreamSession:
                     self._flash_toast(None)
                     self._redraw(force=True)
                     return
-                step = self._chord_matcher.feed(
-                    chord_key, raw_event=event, now=time.monotonic()
-                )
+                step = self._chord_matcher.feed(chord_key, raw_event=event, now=time.monotonic())
                 if isinstance(step, ChordPending):
                     self._flash_toast(
-                        format_chord_pending(
-                            step, max_cols=max(32, self.renderer.cols - 4)
-                        ),
+                        format_chord_pending(step, max_cols=max(32, self.renderer.cols - 4)),
                         duration=max(2.5, DEFAULT_CHORD_TIMEOUT_S + 0.5),
                     )
                     self._redraw(force=True)
@@ -3080,6 +3148,11 @@ class StreamSession:
             if self._unsubscribe_store is not None:
                 self._unsubscribe_store()
                 self._unsubscribe_store = None
+            self._attachment_gen += 1
+            if self._attachment_check_task is not None and not self._attachment_check_task.done():
+                self._attachment_check_task.cancel()
+            self._attachment_check_task = None
+            self._attachment_pending_key = None
             if self._async_comp_task is not None and not self._async_comp_task.done():
                 self._async_comp_task.cancel()
             if self._active_turn_task is not None and not self._active_turn_task.done():

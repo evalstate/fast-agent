@@ -135,7 +135,9 @@ def _make_stream_controller_and_session(
         on_plugin_shortcut=on_plugin_shortcut,
         no_color=True,
     )
-    view = _StreamFrontendView(renderer=renderer, command_io=LiveCommandIO(store=store, reducer=reducer))
+    view = _StreamFrontendView(
+        renderer=renderer, command_io=LiveCommandIO(store=store, reducer=reducer)
+    )
     view.bind(session)
     controller.attach_view(view)
     return store, reducer, controller, session
@@ -400,7 +402,9 @@ async def test_tool_review_sheet_e2e_stream_and_workbench() -> None:
     call_2 = PluginToolCall(id="call-2", name="bash", arguments={"command": "pytest -q"})
     call_3 = PluginToolCall(id="call-3", name="rm_file", arguments={"path": "important.txt"})
 
-    def _review_ctx(calls: tuple[PluginToolCall, ...], prompter: Any) -> PluginToolCallReviewContext:
+    def _review_ctx(
+        calls: tuple[PluginToolCall, ...], prompter: Any
+    ) -> PluginToolCallReviewContext:
         return PluginToolCallReviewContext(
             plugin_name="safety-guard",
             agent_name="dev",
@@ -603,7 +607,9 @@ async def test_plugin_completer_receives_cwd_and_runs_on_owner_loop(tmp_path: Pa
         owner_loop=owner_loop,
     )
     # Bypass dynamic module import and inject our async completer directly
-    cast("Any", adapter._completer)._get_plugin_command_completer = lambda _spec, _base: _fake_completer
+    cast("Any", adapter._completer)._get_plugin_command_completer = lambda _spec, _base: (
+        _fake_completer
+    )
 
     assert adapter.needs_async_warmup("/foo ba") is True
     cands, _err = await adapter.refresh(
@@ -633,18 +639,14 @@ async def test_workbench_sheet_stacking_no_duplicate_ids_and_buried_cancel() -> 
         await pilot.pause(0.05)
         assert len(app.query(sheets.WorkbenchSheetWidget)) == 1
 
-        block1_task = asyncio.create_task(
-            app.run_sheet(TextSheet("Blocking 1"), kind="blocking")
-        )
+        block1_task = asyncio.create_task(app.run_sheet(TextSheet("Blocking 1"), kind="blocking"))
         await pilot.pause(0.05)
         assert len(app.query(sheets.WorkbenchSheetWidget)) == 2
         top = app._open_sheet()
         assert top is not None
         assert top.host.sheet.frame().title == "Blocking 1"
 
-        block2_task = asyncio.create_task(
-            app.run_sheet(TextSheet("Blocking 2"), kind="blocking")
-        )
+        block2_task = asyncio.create_task(app.run_sheet(TextSheet("Blocking 2"), kind="blocking"))
         await pilot.pause(0.05)
         assert len(app.query(sheets.WorkbenchSheetWidget)) == 3
         top = app._open_sheet()
@@ -776,7 +778,7 @@ async def test_stream_execute_turn_plugins_review_clear_revokes_rule_and_headles
 @pytest.mark.asyncio
 async def test_real_sdk_url_elicitation_handler_routes_to_live_sheet() -> None:
     """Real SDK `make_forms_elicitation_handler` + `ElicitRequestURLParams` opens URL consent sheet."""
-    from mcp_types import ElicitRequestURLParams
+    from mcp_types import ElicitRequestURLParams, ElicitResult
 
     from fast_agent.human_input.elicitation_handler import use_live_elicitation_prompt
     from fast_agent.human_input.elicitation_state import elicitation_state
@@ -796,7 +798,7 @@ async def test_real_sdk_url_elicitation_handler_routes_to_live_sheet() -> None:
         mode="url",
         message="Authorize GitHub access",
         url="https://github.com/login/oauth/authorize?client_id=abc",
-        elicitationId="elicit-url-1",
+        elicitation_id="elicit-url-1",
     )
 
     with use_live_elicitation_prompt(controller.handle_elicitation):
@@ -808,6 +810,7 @@ async def test_real_sdk_url_elicitation_handler_routes_to_live_sheet() -> None:
         assert session._active_sheet.sheet.request.mode == "url"
         await session.handle_event(KeyEvent("escape"))
         res1 = await t1
+        assert isinstance(res1, ElicitResult)
         assert res1.action in ("cancel", "decline")
 
         # 2. Accept via Enter (handles both 1-step open&accept and 2-step open->done)
@@ -818,6 +821,7 @@ async def test_real_sdk_url_elicitation_handler_routes_to_live_sheet() -> None:
         if not t2.done():
             await session.handle_event(KeyEvent("enter"))
         res2 = await t2
+        assert isinstance(res2, ElicitResult)
         assert res2.action == "accept"
 
         # 3. Disable server via Ctrl+X (two-press confirm if armed, or single press)
@@ -828,6 +832,7 @@ async def test_real_sdk_url_elicitation_handler_routes_to_live_sheet() -> None:
         if not t3.done():
             await session.handle_event(KeyEvent("ctrl_x"))
         res3 = await t3
+        assert isinstance(res3, ElicitResult)
         assert res3.action == "cancel"
         assert elicitation_state.is_disabled(server_name)
     elicitation_state.disabled_servers.discard(server_name)
@@ -923,7 +928,9 @@ async def test_cancel_sheet_editor_terminates_child_before_host_resumes(
             yield
         finally:
             pid = int(pid_file.read_text().strip())
-            assert not _pid_alive(pid), "Editor child must be dead BEFORE Workbench exits suspend()!"
+            assert not _pid_alive(pid), (
+                "Editor child must be dead BEFORE Workbench exits suspend()!"
+            )
             wb_events.append("suspend_exit")
 
     monkeypatch.setattr(app, "suspend", _fake_suspend)
@@ -971,7 +978,9 @@ async def test_stream_idle_plugin_chord_opens_blocking_sheet_without_deadlock() 
         return 0
 
     async def _immediate_slash(_cmd: str) -> None:
-        raise AssertionError("Idle plugin chord must not block handle_event via immediate_slash_handler")
+        raise AssertionError(
+            "Idle plugin chord must not block handle_event via immediate_slash_handler"
+        )
 
     session = StreamSession(
         store,
@@ -1032,7 +1041,9 @@ async def test_composer_type_ahead_guard_protects_blocking_sheet() -> None:
     # 2. Recent composer keystroke (<450ms) drops TextEvent("a") during 400ms arming window
     await session.handle_event(TextEvent("x"))
     assert session.buffer == "x"
-    t_typed = asyncio.create_task(session.run_sheet(TextSheet("Type-ahead blocker"), kind="blocking"))
+    t_typed = asyncio.create_task(
+        session.run_sheet(TextSheet("Type-ahead blocker"), kind="blocking")
+    )
     await asyncio.sleep(0)
     assert session._active_sheet is not None
     # Immediately send "a" -> must be dropped by arm_delay_s

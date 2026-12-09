@@ -184,9 +184,7 @@ def test_validate_field_rules() -> None:
     assert validate_field(req_str, "").error is not None
 
     # min_length / max_length Old-TUI wording
-    len_str = ElicitationFieldSpec(
-        name="s", title="S", kind="string", min_length=5, max_length=8
-    )
+    len_str = ElicitationFieldSpec(name="s", title="S", kind="string", min_length=5, max_length=8)
     assert validate_field(len_str, "ab").error == "Need 3 more chars"
     assert validate_field(len_str, "1234567890").error == "Too long by 2 chars"
     assert validate_field(len_str, "12345") == FieldVerdict("12345")
@@ -215,14 +213,10 @@ def test_validate_field_rules() -> None:
 
     dt_spec = ElicitationFieldSpec(name="dt", title="DT", kind="string", format="date-time")
     assert validate_field(dt_spec, "bad-dt").error is not None
-    assert validate_field(dt_spec, "2026-12-09T10:30:00Z") == FieldVerdict(
-        "2026-12-09T10:30:00Z"
-    )
+    assert validate_field(dt_spec, "2026-12-09T10:30:00Z") == FieldVerdict("2026-12-09T10:30:00Z")
 
     # Integer rejecting bool + bounds
-    int_spec = ElicitationFieldSpec(
-        name="n", title="N", kind="integer", minimum=1, maximum=10
-    )
+    int_spec = ElicitationFieldSpec(name="n", title="N", kind="integer", minimum=1, maximum=10)
     assert validate_field(int_spec, True).error is not None
     assert validate_field(int_spec, "0").error == "Must be ≥ 1"
     assert validate_field(int_spec, "11").error == "Must be ≤ 10"
@@ -238,7 +232,11 @@ def test_validate_field_rules() -> None:
 
     # Optional unset enum -> omit=True; required unset enum -> error
     opt_enum = ElicitationFieldSpec(
-        name="env", title="Env", kind="enum", required=False, options=[("dev", "Dev"), ("prod", "Prod")]
+        name="env",
+        title="Env",
+        kind="enum",
+        required=False,
+        options=[("dev", "Dev"), ("prod", "Prod")],
     )
     assert validate_field(opt_enum, None) == FieldVerdict(None, omit=True)
     assert validate_field(opt_enum, "") == FieldVerdict(None, omit=True)
@@ -282,8 +280,12 @@ def test_elicitation_sheet_vertical_multi_enum_and_honest_folding() -> None:
         message="Pick labels",
         mode="form",
         fields=[
-            ElicitationFieldSpec(name="small", title="Small", kind="multi_enum", options=small_opts),
-            ElicitationFieldSpec(name="large", title="Large", kind="multi_enum", options=large_opts),
+            ElicitationFieldSpec(
+                name="small", title="Small", kind="multi_enum", options=small_opts
+            ),
+            ElicitationFieldSpec(
+                name="large", title="Large", kind="multi_enum", options=large_opts
+            ),
         ],
     )
     sheet = ElicitationInteractiveSheet(req)

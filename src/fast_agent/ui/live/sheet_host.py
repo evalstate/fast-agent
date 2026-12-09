@@ -235,9 +235,7 @@ def _format_sheet_row(
         cur_len = cell_len(line.plain)
         rem = left_limit - cur_len
         if rem >= 4:
-            meta_style = (
-                cursor_s if selected else resolve_style(row.meta_slot, no_color=no_color)
-            )
+            meta_style = cursor_s if selected else resolve_style(row.meta_slot, no_color=no_color)
             if CARET_SENTINEL in row.meta:
                 has_caret = True
                 before, _, after = row.meta.partition(CARET_SENTINEL)
@@ -648,7 +646,7 @@ def _layout_list_body(
             body_lines.append(
                 (
                     truncate_text_cells(
-                        Text(f"  {glyphs.elision} {" · ".join(more_parts)}", style=muted_s),
+                        Text(f"  {glyphs.elision} {' · '.join(more_parts)}", style=muted_s),
                         width,
                     ),
                     False,
@@ -852,9 +850,7 @@ def layout_frame(
         if vis_after:
             inp_line.append(vis_after, style=text_s)
         elif not val and frame.input_placeholder:
-            ph_fit = truncate_text_cells(
-                Text(frame.input_placeholder), max(4, avail - 1)
-            ).plain
+            ph_fit = truncate_text_cells(Text(frame.input_placeholder), max(4, avail - 1)).plain
             inp_line.append(ph_fit, style=muted_s)
         if right_elide:
             inp_line.append(right_elide, style=muted_s)
@@ -1131,14 +1127,10 @@ class SheetHost(Generic[T]):
         self._tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
         self._effect_error = ""
-        self._armed_at: float = (
-            time.monotonic() + float(arm_delay_s) if arm_delay_s > 0.0 else 0.0
-        )
+        self._armed_at: float = time.monotonic() + float(arm_delay_s) if arm_delay_s > 0.0 else 0.0
         self._arm_timer: asyncio.TimerHandle | None = None
         if arm_delay_s > 0.0:
-            self._arm_timer = effective_loop.call_later(
-                float(arm_delay_s), self._on_arm_expired
-            )
+            self._arm_timer = effective_loop.call_later(float(arm_delay_s), self._on_arm_expired)
         bind_finish = getattr(sheet, "set_finish_callback", None)
         if callable(bind_finish):
             bind_finish(self.finish)
@@ -1320,7 +1312,7 @@ class ListSheet(Generic[T]):
         )
 
     def handle(self, event: InputEvent) -> SheetStep[T] | None:
-        self._status = "" 
+        self._status = ""
         if isinstance(event, PasteEvent):
             clean = event.text.replace("\r", " ").replace("\n", " ").strip()
             if clean:
@@ -1415,43 +1407,11 @@ class TextSheet:
             return SheetStep()
         if isinstance(event, KeyEvent):
             k = event.name
-            if k == "left":
-                self._caret = max(0, self._caret - 1)
-                return SheetStep()
-            if k == "right":
-                self._caret = min(len(self._value), self._caret + 1)
-                return SheetStep()
-            if k in ("home", "ctrl_a"):
-                self._caret = 0
-                return SheetStep()
-            if k in ("end", "ctrl_e"):
-                self._caret = len(self._value)
-                return SheetStep()
-            if k == "backspace":
-                if self._caret > 0:
-                    self._value = self._value[: self._caret - 1] + self._value[self._caret :]
-                    self._caret -= 1
+            edited = apply_single_line_edit_key(self._value, self._caret, k)
+            if edited is not None:
+                self._value, self._caret, mutated = edited
+                if mutated and k in ("backspace", "delete", "ctrl_u"):
                     self._error = ""
-                return SheetStep()
-            if k == "delete":
-                if self._caret < len(self._value):
-                    self._value = self._value[: self._caret] + self._value[self._caret + 1 :]
-                    self._error = ""
-                return SheetStep()
-            if k == "ctrl_u":
-                self._value = self._value[self._caret :]
-                self._caret = 0
-                self._error = ""
-                return SheetStep()
-            if k == "ctrl_k":
-                self._value = self._value[: self._caret]
-                return SheetStep()
-            if k == "ctrl_w":
-                before = self._value[: self._caret].rstrip()
-                idx = before.rfind(" ")
-                new_before = before[: idx + 1] if idx != -1 else ""
-                self._value = new_before + self._value[self._caret :]
-                self._caret = len(new_before)
                 return SheetStep()
             if k == "enter":
                 if not self._value.strip() and not self._allow_empty:
@@ -1685,9 +1645,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             opt_word = "option" if len(fld.options) == 1 else "options"
             if is_folded and selected:
                 sel_labels = [
-                    opt_lbl or opt_val
-                    for opt_val, opt_lbl in fld.options
-                    if opt_val in selected
+                    opt_lbl or opt_val for opt_val, opt_lbl in fld.options if opt_val in selected
                 ]
                 shown_lbls = ", ".join(sel_labels[:3])
                 if len(sel_labels) > 3:
@@ -1858,7 +1816,11 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             title = f"{self.request.server_name} needs input"
             n_fields = len(self.request.fields)
             field_word = "1 field" if n_fields == 1 else f"{n_fields} fields"
-            summary = f"{self.request.agent_name} · {field_word}" if self.request.agent_name else field_word
+            summary = (
+                f"{self.request.agent_name} · {field_word}"
+                if self.request.agent_name
+                else field_word
+            )
 
             if self.request.message:
                 preview.append(Text(self.request.message))
@@ -1960,9 +1922,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
                     self._multi_cursors[bad_fld.name] = 0
             count = len(new_errors)
             summary_err = (
-                "1 field needs attention"
-                if count == 1
-                else f"{count} fields need attention"
+                "1 field needs attention" if count == 1 else f"{count} fields need attention"
             )
             return None, summary_err
 
@@ -2088,6 +2048,28 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             return True
         return False
 
+    def _insert_field_text(
+        self,
+        fld: ElicitationFieldSpec,
+        chunk: str,
+    ) -> SheetStep[ElicitationResponsePayload]:
+        val = str(self._values.get(fld.name, ""))
+        caret = max(0, min(self._carets.get(fld.name, len(val)), len(val)))
+        self._values[fld.name] = val[:caret] + chunk + val[caret:]
+        self._carets[fld.name] = caret + len(chunk)
+        self._clear_field_error(fld.name)
+        return SheetStep()
+
+    def _activate_multi_enum_field(
+        self,
+        fld: ElicitationFieldSpec,
+    ) -> SheetStep[ElicitationResponsePayload]:
+        if len(fld.options) > 6 and self._multi_folded.get(fld.name, False):
+            self._multi_folded[fld.name] = False
+        else:
+            self._toggle_multi_enum_option(fld)
+        return SheetStep()
+
     def _toggle_multi_enum_option(self, fld: ElicitationFieldSpec) -> None:
         if not fld.options:
             return
@@ -2164,9 +2146,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
                     return None
                 if not self._confirm_disable:
                     self._confirm_disable = True
-                    self._status = (
-                        f"Press Ctrl+X again to disable {self.request.server_name}"
-                    )
+                    self._status = f"Press Ctrl+X again to disable {self.request.server_name}"
                     self._status_kind = "warning"
                     return SheetStep()
                 self._confirm_disable = False
@@ -2207,12 +2187,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
 
             if k in ("alt_enter", "ctrl_j", "shift_enter"):
                 if fld.kind == "string" and fld.multiline:
-                    val = str(self._values.get(fld.name, ""))
-                    caret = max(0, min(self._carets.get(fld.name, len(val)), len(val)))
-                    self._values[fld.name] = val[:caret] + "\n" + val[caret:]
-                    self._carets[fld.name] = caret + 1
-                    self._clear_field_error(fld.name)
-                    return SheetStep()
+                    return self._insert_field_text(fld, "\n")
                 if k in ("alt_enter", "ctrl_j"):
                     return self._submit()
                 return SheetStep()
@@ -2223,7 +2198,9 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             if k in ("up", "down"):
                 if fld.kind == "multi_enum":
                     collapsible = len(fld.options) > 6
-                    is_folded = bool(self._multi_folded.get(fld.name, False)) if collapsible else False
+                    is_folded = (
+                        bool(self._multi_folded.get(fld.name, False)) if collapsible else False
+                    )
                     if not is_folded and fld.options:
                         sub_idx = self._multi_cursors.get(fld.name, 0) % len(fld.options)
                         if k == "down" and sub_idx + 1 < len(fld.options):
@@ -2262,19 +2239,9 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
 
             if k == "enter":
                 if fld.kind == "string" and fld.multiline:
-                    val = str(self._values.get(fld.name, ""))
-                    caret = max(0, min(self._carets.get(fld.name, len(val)), len(val)))
-                    self._values[fld.name] = val[:caret] + "\n" + val[caret:]
-                    self._carets[fld.name] = caret + 1
-                    self._clear_field_error(fld.name)
-                    return SheetStep()
+                    return self._insert_field_text(fld, "\n")
                 if fld.kind == "multi_enum":
-                    collapsible = len(fld.options) > 6
-                    if collapsible and self._multi_folded.get(fld.name, False):
-                        self._multi_folded[fld.name] = False
-                    else:
-                        self._toggle_multi_enum_option(fld)
-                    return SheetStep()
+                    return self._activate_multi_enum_field(fld)
                 if self._focus_idx == n - 1:
                     return self._submit()
                 self._move_focus(self._focus_idx + 1, direction="down")
@@ -2289,18 +2256,8 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
                     self._cycle_enum(fld, 1)
                     return SheetStep()
                 if fld.kind == "multi_enum":
-                    collapsible = len(fld.options) > 6
-                    if collapsible and self._multi_folded.get(fld.name, False):
-                        self._multi_folded[fld.name] = False
-                    else:
-                        self._toggle_multi_enum_option(fld)
-                    return SheetStep()
-                val = str(self._values.get(fld.name, ""))
-                caret = max(0, min(self._carets.get(fld.name, len(val)), len(val)))
-                self._values[fld.name] = val[:caret] + " " + val[caret:]
-                self._carets[fld.name] = caret + 1
-                self._clear_field_error(fld.name)
-                return SheetStep()
+                    return self._activate_multi_enum_field(fld)
+                return self._insert_field_text(fld, " ")
 
             if fld.kind == "boolean":
                 if k in ("left", "right"):
@@ -2371,21 +2328,97 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
 
             if fld.kind == "multi_enum":
                 if chunk == " ":
-                    collapsible = len(fld.options) > 6
-                    if collapsible and self._multi_folded.get(fld.name, False):
-                        self._multi_folded[fld.name] = False
-                    else:
-                        self._toggle_multi_enum_option(fld)
+                    return self._activate_multi_enum_field(fld)
                 return SheetStep()
 
-            val = str(self._values.get(fld.name, ""))
-            caret = max(0, min(self._carets.get(fld.name, len(val)), len(val)))
-            self._values[fld.name] = val[:caret] + chunk + val[caret:]
-            self._carets[fld.name] = caret + len(chunk)
-            self._clear_field_error(fld.name)
-            return SheetStep()
+            return self._insert_field_text(fld, chunk)
 
         return None
+
+
+def apply_single_line_edit_key(
+    value: str,
+    caret: int,
+    key: str,
+    *,
+    clear_all_at_zero_ctrl_u: bool = False,
+) -> tuple[str, int, bool] | None:
+    """Apply standard single-line navigation/editing key, returning ``(new_value, new_caret, mutated)``."""
+    if key == "left":
+        return value, max(0, caret - 1), False
+    if key == "right":
+        return value, min(len(value), caret + 1), False
+    if key in ("home", "ctrl_a"):
+        return value, 0, False
+    if key in ("end", "ctrl_e"):
+        return value, len(value), False
+    if key == "backspace":
+        if caret > 0:
+            return value[: caret - 1] + value[caret:], caret - 1, True
+        return value, caret, False
+    if key == "delete":
+        if caret < len(value):
+            return value[:caret] + value[caret + 1 :], caret, True
+        return value, caret, False
+    if key == "ctrl_u":
+        if caret == 0 and clear_all_at_zero_ctrl_u:
+            return "", 0, True
+        return value[caret:], 0, True
+    if key == "ctrl_k":
+        return value[:caret], caret, True
+    if key == "ctrl_w":
+        before = value[:caret].rstrip()
+        idx = before.rfind(" ")
+        new_before = before[: idx + 1] if idx != -1 else ""
+        return new_before + value[caret:], len(new_before), True
+    return None
+
+
+def should_keep_completion_dir_drill(
+    cands: Sequence[Any],
+    menu_idx: int | None,
+    replacement: str,
+) -> bool:
+    """Return True when accepting a completion edit should keep directory drill-down open."""
+    from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
+
+    eff_idx = 0 if menu_idx is None else (menu_idx % len(cands))
+    accepted_cand = cands[eff_idx]
+    is_lcp_step = len(cands) > 1 and menu_idx is None and replacement != accepted_cand.text
+    if is_lcp_step:
+        return replacement.endswith("/") or any(c.kind == "file" or c.is_dir for c in cands)
+    return CompletionAdapter.is_directory_candidate(accepted_cand) or (
+        replacement.endswith("/") and not replacement.lstrip().startswith("/")
+    )
+
+
+def notify_questionable_attachment(
+    summary: Any,
+    model_name: str | None,
+    *,
+    already_toasted: bool,
+    notify_fn: Callable[[str], None],
+) -> tuple[bool, bool]:
+    """Toast once when a draft attachment MIME is unsupported by ``model_name``."""
+    if not summary.any_questionable:
+        return False, False
+    if already_toasted:
+        return True, False
+    from fast_agent.llm.model_info import ModelInfo
+    from fast_agent.ui.prompt.status_bar.attachment import UNKNOWN_ATTACHMENT_MIME
+
+    model_info = ModelInfo.from_name(model_name) if model_name else None
+    bad_mime = summary.mime_types[0] if summary.mime_types else "attachment"
+    for mime in summary.mime_types:
+        if mime == UNKNOWN_ATTACHMENT_MIME or (
+            model_info is not None
+            and not model_info.supports_mime(mime, resource_source="embedded")
+        ):
+            bad_mime = mime
+            break
+    model_label = model_name or "model"
+    notify_fn(f"{bad_mime} not supported by {model_label} · F10 clears attachments")
+    return True, True
 
 
 __all__ = [
@@ -2405,8 +2438,10 @@ __all__ = [
     "SheetTab",
     "TextEvent",
     "TextSheet",
+    "apply_single_line_edit_key",
     "layout_frame",
     "make_copy_picker_sheet",
     "make_selection_sheet",
+    "notify_questionable_attachment",
+    "should_keep_completion_dir_drill",
 ]
-

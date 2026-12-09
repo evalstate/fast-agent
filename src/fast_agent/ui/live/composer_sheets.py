@@ -36,10 +36,7 @@ def _strip_md_heading_prefix(text: str) -> str:
 
 def _collapse_multiline(text: str) -> str:
     """Collapse a potentially multi-line prompt into a single-line summary."""
-    lines = [
-        sanitize_display_text(ln, preserve_newlines=False).strip()
-        for ln in text.splitlines()
-    ]
+    lines = [sanitize_display_text(ln, preserve_newlines=False).strip() for ln in text.splitlines()]
     non_empty = [ln for ln in lines if ln]
     if non_empty:
         return " ↵ ".join(non_empty)
@@ -108,11 +105,7 @@ class HistorySearchSheet:
     def _filtered_entries(self) -> list[tuple[int, str]]:
         if not self._query.strip():
             return self._entries
-        return [
-            item
-            for item in self._entries
-            if _matches_history_query(item[1], self._query)
-        ]
+        return [item for item in self._entries if _matches_history_query(item[1], self._query)]
 
     def _clamp_cursor(self, count: int) -> None:
         if count <= 0:
@@ -408,7 +401,10 @@ class QueueSheet:
             self._on_remove(idx, item)
             removed = item
         elif self._static_list is not None:
-            if 0 <= idx < len(self._static_list) and self._static_list[idx].queue_id == item.queue_id:
+            if (
+                0 <= idx < len(self._static_list)
+                and self._static_list[idx].queue_id == item.queue_id
+            ):
                 removed = self._static_list.pop(idx)
             else:
                 removed = None

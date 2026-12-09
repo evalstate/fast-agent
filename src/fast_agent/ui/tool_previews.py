@@ -35,7 +35,9 @@ DEFAULT_MAX_FILE_BYTES = 256 * 1024
 _EDIT_TOOL_NAMES = frozenset({"edit_file", "replace_in_file", "str_replace"})
 _WRITE_TOOL_NAMES = frozenset({"write_text_file", "write_file", "create_file", "save_file"})
 _PATCH_TOOL_NAMES = frozenset({"apply_patch", "patch_file"})
-_READ_TOOL_NAMES = frozenset({"read_text_file", "read_file", "view_file", "slice_file", "cat", "read"})
+_READ_TOOL_NAMES = frozenset(
+    {"read_text_file", "read_file", "view_file", "slice_file", "cat", "read"}
+)
 _SEARCH_TOOL_NAMES = frozenset({"grep", "rg", "ripgrep", "find", "glob", "search", "search_files"})
 
 
@@ -62,6 +64,7 @@ class FileEditPreview:
     summary: str
     truncated_lines: int = 0
     hunks: tuple[FileEditHunk, ...] = ()
+    full_patch: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,16 +86,22 @@ def _resolve_target_path(path_str: str, cwd: Path | None) -> Path:
     return target
 
 
-def _read_regular_text_file(
+def read_regular_text_file(
     path: Path,
     *,
     max_bytes: int = DEFAULT_MAX_FILE_BYTES,
 ) -> str | None:
     """Safely read a regular UTF-8 text file without blocking on FIFOs or special files."""
+    try:
+        path_str = os.fspath(path)
+    except (TypeError, ValueError):
+        return None
+    if "\x00" in path_str:
+        return None
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(os.fspath(path), flags)
-    except OSError:
+        fd = os.open(path_str, flags)
+    except (OSError, ValueError):
         return None
     try:
         st = os.fstat(fd)
@@ -121,6 +130,9 @@ def _read_regular_text_file(
     if b"\x00" in raw:
         return None
     return raw.decode("utf-8", errors="replace")
+
+
+_read_regular_text_file = read_regular_text_file
 
 
 def _extract_hunks(diff_lines: list[str]) -> tuple[FileEditHunk, ...]:
@@ -207,6 +219,7 @@ def _build_edit_preview(
     *,
     cwd: Path | None,
     max_diff_lines: int,
+    read_existing_files: bool = True,
 ) -> FileEditPreview | None:
     path = arguments.get("path") or arguments.get("file_path") or arguments.get("filename")
     old_str = arguments["old_string"] if "old_string" in arguments else arguments.get("old_str")
@@ -222,7 +235,7 @@ def _build_edit_preview(
         return None
 
     target = _resolve_target_path(path, cwd)
-    existing = _read_regular_text_file(target)
+    existing = read_regular_text_file(target) if read_existing_files else None
 
     if existing is not None and old_str and old_str in existing:
         updated = (
@@ -238,6 +251,7 @@ def _build_edit_preview(
     removed = sum(1 for ln in all_diff if ln.startswith("-") and not ln.startswith("---"))
     hunks = _extract_hunks(all_diff)
     hunk_count = len(hunks)
+    full_patch = "\n".join(all_diff)
     capped, truncated = _cap_lines(all_diff, max_diff_lines)
     return FileEditPreview(
         kind="edit",
@@ -249,6 +263,7 @@ def _build_edit_preview(
         summary=_format_single_file_summary(added, removed, hunk_count),
         truncated_lines=truncated,
         hunks=hunks,
+        full_patch=full_patch,
     )
 
 
@@ -257,6 +272,7 @@ def _build_write_preview(
     *,
     cwd: Path | None,
     max_diff_lines: int,
+    read_existing_files: bool = True,
 ) -> FileEditPreview | None:
     path = arguments.get("path") or arguments.get("file_path") or arguments.get("filename")
     content = arguments["content"] if "content" in arguments else arguments.get("text")
@@ -264,7 +280,7 @@ def _build_write_preview(
         return None
 
     target = _resolve_target_path(path, cwd)
-    existing = _read_regular_text_file(target)
+    existing = read_regular_text_file(target) if read_existing_files else None
     new_lines = content.splitlines()
 
     if existing is not None:
@@ -273,6 +289,7 @@ def _build_write_preview(
         removed = sum(1 for ln in all_diff if ln.startswith("-") and not ln.startswith("---"))
         hunks = _extract_hunks(all_diff)
         hunk_count = len(hunks)
+        full_patch = "\n".join(all_diff)
         capped, truncated = _cap_lines(all_diff, max_diff_lines)
         return FileEditPreview(
             kind="write",
@@ -284,23 +301,33 @@ def _build_write_preview(
             summary=_format_single_file_summary(added, removed, hunk_count),
             truncated_lines=truncated,
             hunks=hunks,
+            full_patch=full_patch,
         )
 
     added = len(new_lines)
     header = f"@@ -0,0 +1,{added} @@"
     all_diff = [header, *(f"+{ln}" for ln in new_lines)]
     hunks = _extract_hunks(all_diff)
+    full_patch = "\n".join(all_diff)
     capped, truncated = _cap_lines(all_diff, max_diff_lines)
+    kind: Literal["write", "create"] = "create" if read_existing_files else "write"
+    hunk_count = 1 if added > 0 else 0
+    summary = (
+        f"+{added} new"
+        if read_existing_files
+        else _format_single_file_summary(added, 0, hunk_count)
+    )
     return FileEditPreview(
-        kind="create",
+        kind=kind,
         paths=(path,),
         added_lines=added,
         removed_lines=0,
-        hunk_count=1 if added > 0 else 0,
+        hunk_count=hunk_count,
         diff_lines=capped,
-        summary=f"+{added} new",
+        summary=summary,
         truncated_lines=truncated,
         hunks=hunks,
+        full_patch=full_patch,
     )
 
 
@@ -344,6 +371,7 @@ def _build_patch_preview(
     *,
     cwd: Path | None,
     max_diff_lines: int,
+    read_existing_files: bool = True,
 ) -> FileEditPreview | None:
     if not patch_text.strip():
         return None
@@ -382,6 +410,7 @@ def _build_patch_preview(
         if not paths and not all_diff:
             return None
         hunks = _extract_hunks(all_diff)
+        full_patch = "\n".join(all_diff)
         capped, truncated = _cap_lines(all_diff, max_diff_lines)
         return FileEditPreview(
             kind="patch",
@@ -390,9 +419,12 @@ def _build_patch_preview(
             removed_lines=removed,
             hunk_count=hunk_count or len(hunks),
             diff_lines=capped,
-            summary=_format_multi_file_summary(len(paths), added, removed, hunk_count or len(hunks)),
+            summary=_format_multi_file_summary(
+                len(paths), added, removed, hunk_count or len(hunks)
+            ),
             truncated_lines=truncated,
             hunks=hunks,
+            full_patch=full_patch,
         )
 
     for hunk in parsed.hunks:
@@ -408,7 +440,11 @@ def _build_patch_preview(
                 added += 1
         elif isinstance(hunk, DeleteFileHunk):
             all_diff.append(f"*** Delete File: {p_str}")
-            existing = _read_regular_text_file(_resolve_target_path(p_str, cwd))
+            existing = (
+                read_regular_text_file(_resolve_target_path(p_str, cwd))
+                if read_existing_files
+                else None
+            )
             if existing is not None:
                 old_lines = existing.splitlines()
                 all_diff.append(f"@@ -1,{len(old_lines)} +0,0 @@")
@@ -438,6 +474,7 @@ def _build_patch_preview(
                         removed += 1
 
     hunks = _extract_hunks(all_diff)
+    full_patch = "\n".join(all_diff)
     capped, truncated = _cap_lines(all_diff, max_diff_lines)
     return FileEditPreview(
         kind="patch",
@@ -449,6 +486,7 @@ def _build_patch_preview(
         summary=_format_multi_file_summary(len(paths), added, removed, hunk_count),
         truncated_lines=truncated,
         hunks=hunks,
+        full_patch=full_patch,
     )
 
 
@@ -464,15 +502,21 @@ def _infer_verb_and_subject(
         return "run", first_line[:96]
 
     if base in _READ_TOOL_NAMES:
-        path = str(arguments.get("path") or arguments.get("file_path") or arguments.get("filename") or "")
+        path = str(
+            arguments.get("path") or arguments.get("file_path") or arguments.get("filename") or ""
+        )
         return "read", path or tool_name
 
     if base in _EDIT_TOOL_NAMES or base in _PATCH_TOOL_NAMES:
-        path = str(arguments.get("path") or arguments.get("file_path") or arguments.get("filename") or "")
+        path = str(
+            arguments.get("path") or arguments.get("file_path") or arguments.get("filename") or ""
+        )
         return "edit", path or tool_name
 
     if base in _WRITE_TOOL_NAMES:
-        path = str(arguments.get("path") or arguments.get("file_path") or arguments.get("filename") or "")
+        path = str(
+            arguments.get("path") or arguments.get("file_path") or arguments.get("filename") or ""
+        )
         return "write", path or tool_name
 
     if base in _SEARCH_TOOL_NAMES or "search" in base:
@@ -524,6 +568,7 @@ def build_tool_args_preview(
     server_name: str | None = None,
     cwd: Path | None = None,
     max_diff_lines: int = DEFAULT_MAX_DIFF_LINES,
+    read_existing_files: bool = True,
 ) -> ToolArgsPreview:
     """Build a toolkit-neutral diff or JSON preview for a tool call."""
     args: Mapping[str, object] = arguments if isinstance(arguments, Mapping) else {}
@@ -535,29 +580,39 @@ def build_tool_args_preview(
     verb, subject = _infer_verb_and_subject(tool_name, args)
 
     if is_local and base in _EDIT_TOOL_NAMES:
-        file_edit = _build_edit_preview(args, cwd=cwd, max_diff_lines=max_diff_lines)
+        file_edit = _build_edit_preview(
+            args,
+            cwd=cwd,
+            max_diff_lines=max_diff_lines,
+            read_existing_files=read_existing_files,
+        )
         if file_edit is not None:
             verb = "edit"
             subject = file_edit.paths[0]
     elif is_local and base in _WRITE_TOOL_NAMES:
-        file_edit = _build_write_preview(args, cwd=cwd, max_diff_lines=max_diff_lines)
+        file_edit = _build_write_preview(
+            args,
+            cwd=cwd,
+            max_diff_lines=max_diff_lines,
+            read_existing_files=read_existing_files,
+        )
         if file_edit is not None:
             verb = "write"
             subject = file_edit.paths[0]
     elif is_local and base in _PATCH_TOOL_NAMES:
-        patch_raw = (
-            args.get("patch")
-            or args.get("input")
-            or args.get("text")
-            or args.get("diff")
-        )
+        patch_raw = args.get("patch") or args.get("input") or args.get("text") or args.get("diff")
         if not isinstance(patch_raw, str):
             for val in args.values():
                 if isinstance(val, str) and BEGIN_PATCH_MARKER in val:
                     patch_raw = val
                     break
         if isinstance(patch_raw, str):
-            file_edit = _build_patch_preview(patch_raw, cwd=cwd, max_diff_lines=max_diff_lines)
+            file_edit = _build_patch_preview(
+                patch_raw,
+                cwd=cwd,
+                max_diff_lines=max_diff_lines,
+                read_existing_files=read_existing_files,
+            )
             if file_edit is not None:
                 verb = "edit"
                 if len(file_edit.paths) == 1:
@@ -570,7 +625,12 @@ def build_tool_args_preview(
             embedded = _extract_embedded_patch_text(cmd)
             if embedded is not None:
                 shell_command = cmd
-                file_edit = _build_patch_preview(embedded, cwd=cwd, max_diff_lines=max_diff_lines)
+                file_edit = _build_patch_preview(
+                    embedded,
+                    cwd=cwd,
+                    max_diff_lines=max_diff_lines,
+                    read_existing_files=read_existing_files,
+                )
 
     json_lines = (
         ()
@@ -595,4 +655,5 @@ __all__ = [
     "FileEditPreview",
     "ToolArgsPreview",
     "build_tool_args_preview",
+    "read_regular_text_file",
 ]

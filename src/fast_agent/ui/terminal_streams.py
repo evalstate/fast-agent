@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Protocol, TypeGuard, runtime_checkable
 from rich.file_proxy import FileProxy
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator
 
 _CONTROL_LOCK = threading.RLock()
 _ACTIVE_TTY_CONTROL_STREAM: TtyCapableStream | None = None
@@ -89,7 +89,9 @@ def ensure_blocking_tty_outputs() -> None:
 
             if dedicated_fd is None:
                 tty_path = device_paths.get(device_key)
-                candidates = [(tty_path, False), ("/dev/tty", True)] if tty_path else [("/dev/tty", True)]
+                candidates = (
+                    [(tty_path, False), ("/dev/tty", True)] if tty_path else [("/dev/tty", True)]
+                )
                 for path, is_fallback in candidates:
                     try:
                         opened = os.open(path, os.O_WRONLY | os.O_NOCTTY)
@@ -167,7 +169,9 @@ def unwrap_tty_stream(
 
 
 @contextmanager
-def use_tty_control_stream(stream: object | None = None) -> Iterator[TtyCapableStream | None]:
+def use_tty_control_stream(
+    stream: object | None = None,
+) -> Generator[TtyCapableStream | None, None, None]:
     """Preserve access to the real TTY control stream across stdout capture (e.g. Textual)."""
     global _ACTIVE_TTY_CONTROL_STREAM
 
@@ -181,7 +185,9 @@ def use_tty_control_stream(stream: object | None = None) -> Iterator[TtyCapableS
 
 
 @contextmanager
-def use_tty_control_writer(writer: Callable[[str], object] | None) -> Iterator[None]:
+def use_tty_control_writer(
+    writer: Callable[[str], object] | None,
+) -> Generator[None, None, None]:
     """Route out-of-band OSC control sequences through an active TUI driver writer queue."""
     global _ACTIVE_TTY_CONTROL_WRITER
 

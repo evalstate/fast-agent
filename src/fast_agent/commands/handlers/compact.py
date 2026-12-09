@@ -71,13 +71,18 @@ async def handle_compact(
 
     await persist_compacted_session(agent, no_home=ctx.no_home)
 
-    body = Text("\n").join(compaction_summary_lines(result))
-    outcome.add_message(
-        body,
-        channel="info",
-        title="History compacted",
-        agent_name=agent_name,
-    )
+    display = getattr(agent, "display", None)
+    show_compaction = getattr(display, "show_compaction_result", None)
+    if getattr(display, "manages_terminal_viewport", False) and callable(show_compaction):
+        show_compaction(result, agent_name=agent_name)
+    else:
+        body = Text("\n").join(compaction_summary_lines(result))
+        outcome.add_message(
+            body,
+            channel="info",
+            title="History compacted",
+            agent_name=agent_name,
+        )
     kept = "Summary" if not result.is_native else "Provider checkpoint"
     outcome.add_message(
         f"{kept} kept in history (see /history). Restore with /history load <archive> if needed.",

@@ -31,6 +31,7 @@ def cycle_disclosure_level(current: DisclosureLevel) -> DisclosureLevel:
         return "detail"
     return "minimal"
 
+
 # Semantic ANSI-16 + SGR style table (zero 24-bit RGB, zero background fills except focus/needs_you).
 LIVE_STYLES: dict[str, str] = {
     "text": "default",
@@ -315,9 +316,7 @@ def truncate_text_cells(text: Text, max_cells: int, *, ellipsis: str = "…") ->
     return copied
 
 
-_ANSI_ESCAPE_RE = re.compile(
-    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])"
-)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
 
 
 def sanitize_osc_text(value: str) -> str:
@@ -374,7 +373,7 @@ _ALLOWED_ANSI16_COLOR_NAMES = frozenset(
     }
 )
 
-_AUTO_URL_RE = re.compile(r'''(?:https?|file)://[^\s<>"'`]+''')
+_AUTO_URL_RE = re.compile(r"""(?:https?|file)://[^\s<>"'`]+""")
 
 
 def make_link_style(
@@ -839,7 +838,7 @@ def highlight_code_ansi16(
             text.stylize(type_s, m.start(), m.end())
         for m in re.finditer(r"(?:-->|==>|-.->|-->>|->>|--x|--o|<-->|---)", code):
             text.stylize(arrow_s, m.start(), m.end())
-        for m in re.finditer(r'''("[^"\n]*")''', code):
+        for m in re.finditer(r"""("[^"\n]*")""", code):
             text.stylize(str_s, m.start(), m.end())
         for m in re.finditer(r"(?m)^\s*(%%.*)$", code):
             text.stylize(com_s, m.start(1), m.end(1))

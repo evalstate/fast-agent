@@ -175,11 +175,7 @@ async def test_mermaid_links_and_post_turn_plugin_render_images_and_links(tmp_pa
     )
 
     mermaid_reply = (
-        "Diagram below:\n\n"
-        "```mermaid title={Pipeline}\n"
-        "flowchart LR\n"
-        "  User --> Agent\n"
-        "```"
+        "Diagram below:\n\n```mermaid title={Pipeline}\nflowchart LR\n  User --> Agent\n```"
     )
 
     store = SessionActivityStore()
@@ -416,19 +412,25 @@ def test_hydrate_from_history_restores_remote_markdown_image_ptc_calls_and_strip
         )
         asst_step = PromptMessageExtended(
             role="assistant",
-            content=[TextContent(type="text", text="I'll look for a Space that can draw a kitten.")],
+            content=[
+                TextContent(type="text", text="I'll look for a Space that can draw a kitten.")
+            ],
             tool_calls={
                 "call_sbx_1": CallToolRequest(
                     method="tools/call",
                     params=CallToolRequestParams(
                         name="exec_sandbox",
-                        arguments={"code": "r = await huggingface_co__hf_space_invoke(prompt='kitten')"},
+                        arguments={
+                            "code": "r = await huggingface_co__hf_space_invoke(prompt='kitten')"
+                        },
                     ),
                 )
             },
         )
         sbx_result = CallToolResult(
-            content=[TextContent(type="text", text="Script completed in 11.04s (1 call)\nOutput:\nok")],
+            content=[
+                TextContent(type="text", text="Script completed in 11.04s (1 call)\nOutput:\nok")
+            ],
             is_error=False,
             _meta={
                 FAST_AGENT_PTC_CALLS: [
@@ -484,7 +486,9 @@ def test_hydrate_from_history_restores_remote_markdown_image_ptc_calls_and_strip
         assert "fastagent:tool-sources" not in user_items[0].text
 
         # 2. Narration prose precedes sandbox cell chronologically
-        first_prose_idx = next(i for i, it in enumerate(items) if isinstance(it, AssistantProseItem))
+        first_prose_idx = next(
+            i for i, it in enumerate(items) if isinstance(it, AssistantProseItem)
+        )
         sbx_idx = next(i for i, it in enumerate(items) if isinstance(it, SandboxCellItem))
         assert first_prose_idx < sbx_idx
 
@@ -588,7 +592,11 @@ async def test_live_history_overview_turn_review_and_verbatim_markdown() -> None
             content=[],
             tool_results={
                 "c1": CallToolResult(
-                    content=[TextContent(type="text", text="Script completed in 0.3s (1 call)\nOutput:\nfound 3")],
+                    content=[
+                        TextContent(
+                            type="text", text="Script completed in 0.3s (1 call)\nOutput:\nfound 3"
+                        )
+                    ],
                     is_error=False,
                     _meta={
                         FAST_AGENT_PTC_CALLS: [
@@ -603,7 +611,9 @@ async def test_live_history_overview_turn_review_and_verbatim_markdown() -> None
                 )
             },
             channels={
-                FAST_AGENT_TOOL_TIMING: [TextContent(type="text", text='{"c1": {"timing_ms": 300.0}}')]
+                FAST_AGENT_TOOL_TIMING: [
+                    TextContent(type="text", text='{"c1": {"timing_ms": 300.0}}')
+                ]
             },
         ),
         PromptMessageExtended(
@@ -661,7 +671,9 @@ async def test_live_history_overview_turn_review_and_verbatim_markdown() -> None
 
 
 @pytest.mark.asyncio
-async def test_sandbox_child_call_tree_uses_rounded_closing_branch_in_workbench_and_stream() -> None:
+async def test_sandbox_child_call_tree_uses_rounded_closing_branch_in_workbench_and_stream() -> (
+    None
+):
     """Sandbox child calls must close with `╰─` unless a `╰─ stdout` branch follows below."""
     from fast_agent.ui.live.widgets import ChromeStatic, SandboxCellWidget
 
@@ -669,7 +681,9 @@ async def test_sandbox_child_call_tree_uses_rounded_closing_branch_in_workbench_
     store1 = SessionActivityStore()
     red1 = ActivityReducer(store1)
     red1.begin_turn("draw", agent_name="agent")
-    red1.start_sandbox_cell("sbx-1", "res = await hf_co__hf_space_invoke()\nres", agent_name="agent")
+    red1.start_sandbox_cell(
+        "sbx-1", "res = await hf_co__hf_space_invoke()\nres", agent_name="agent"
+    )
     red1.start_sandbox_child_call(
         "sbx-1::ptc-1",
         "hf_space_invoke",
@@ -704,7 +718,9 @@ async def test_sandbox_child_call_tree_uses_rounded_closing_branch_in_workbench_
     red2 = ActivityReducer(store2)
     red2.begin_turn("list", agent_name="agent")
     red2.start_sandbox_cell("sbx-2", "print(await search_tools(query='x'))", agent_name="agent")
-    red2.start_sandbox_child_call("sbx-2::ptc-1", "search_tools", {"query": "x"}, parent_tool_use_id="sbx-2")
+    red2.start_sandbox_child_call(
+        "sbx-2::ptc-1", "search_tools", {"query": "x"}, parent_tool_use_id="sbx-2"
+    )
     red2.finish_sandbox_child_call("sbx-2::ptc-1", duration_ms=200.0)
     long_out = "\n".join(f"line {i}: " + ("x" * 60) for i in range(6))
     red2.finish_sandbox_cell(
@@ -722,7 +738,7 @@ async def test_sandbox_child_call_tree_uses_rounded_closing_branch_in_workbench_
         calls_txt2 = str(cell_w2.query_one("#sbx-calls", ChromeStatic).render())
         stdout_lbl2 = str(cell_w2.query_one("#sbx-stdout-lbl", ChromeStatic).render())
         assert "├─ search_tools" in calls_txt2
-        assert "╰─ stdout" in stdout_lbl2
+        assert "╰─ ▸ stdout" in stdout_lbl2
 
 
 def test_streaming_markdown_table_partial_hyperlink_does_not_expand_columns() -> None:
@@ -756,4 +772,3 @@ def test_streaming_markdown_table_partial_hyperlink_does_not_expand_columns() ->
     # Finalized (non-streaming) text still preserves literal unclosed brackets/parens
     literal_out = _render_markdown_prose_text(partial, cols=100, no_color=True, streaming=False)
     assert "https://huggingface.co/unsloth/Qwen4-35B-A3B-GG" in literal_out.plain
-

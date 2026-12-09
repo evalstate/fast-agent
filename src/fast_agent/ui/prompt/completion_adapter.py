@@ -35,6 +35,7 @@ from fast_agent.ui.sheet_primitives import SheetFrame, SheetRow
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
+
 def _format_at_path_whisper(tok: str) -> str:
     return f'no agent "{tok}" · Tab → #files'
 
@@ -296,9 +297,9 @@ class CompletionAdapter:
             cwd,
             bool(no_home_mode),
         )
-        self._last_warmed: (
-            tuple[int, str, bool, list[CompletionCandidate], str | None] | None
-        ) = None
+        self._last_warmed: tuple[int, str, bool, list[CompletionCandidate], str | None] | None = (
+            None
+        )
         self._custom_command_completions = (
             tuple(custom_command_completions) if custom_command_completions is not None else None
         )
@@ -402,7 +403,11 @@ class CompletionAdapter:
         )
         if cmd_text.startswith(("/tools ", "/events ", "/mcp ", "/prompts ", "/skills ")):
             return True
-        if cmd_text.startswith("/") and " " not in cmd_text and self._completer.agent_provider is not None:
+        if (
+            cmd_text.startswith("/")
+            and " " not in cmd_text
+            and self._completer.agent_provider is not None
+        ):
             return True
         if cmd_text.startswith("/") and " " in cmd_text:
             head = cmd_text[1:].split(" ", 1)[0]
@@ -419,7 +424,9 @@ class CompletionAdapter:
         if isinstance(val, str):
             return val
         if isinstance(val, list):
-            return "".join(str(part[1]) for part in val if isinstance(part, tuple) and len(part) >= 2)
+            return "".join(
+                str(part[1]) for part in val if isinstance(part, tuple) and len(part) >= 2
+            )
         plain = getattr(val, "value", None)
         if isinstance(plain, str):
             return plain
@@ -508,7 +515,9 @@ class CompletionAdapter:
             match_spans=match.spans,
         )
 
-    def _query_custom_commands(self, full_before: str, line_before: str) -> list[CompletionCandidate]:
+    def _query_custom_commands(
+        self, full_before: str, line_before: str
+    ) -> list[CompletionCandidate]:
         assert self._custom_command_completions is not None
         tok = line_before.strip()
         start = len(full_before) - len(tok)
@@ -615,9 +624,7 @@ class CompletionAdapter:
             line_offset == 0 and tok_start == 0 and active_tok.startswith("##")
         ):
             needle = active_tok[1:]
-            is_col0_agent = (
-                line_offset == 0 and tok_start == 0 and self._matches_any_agent(needle)
-            )
+            is_col0_agent = line_offset == 0 and tok_start == 0 and self._matches_any_agent(needle)
             if not is_col0_agent:
                 path_matches = self._search_paths_or_children(needle, limit=30)
                 cands = [
@@ -638,9 +645,9 @@ class CompletionAdapter:
         # Fuzzy repo search for `^file:<query>` (relative workspace queries & empty recents)
         if active_tok.lower().startswith("^file:"):
             needle = active_tok[6:]
-            is_explicit_local = needle.startswith(("/", "~/", "./", "../")) or needle.lower().startswith(
-                "file://"
-            )
+            is_explicit_local = needle.startswith(
+                ("/", "~/", "./", "../")
+            ) or needle.lower().startswith("file://")
             if not is_explicit_local:
                 path_matches = self._search_paths_or_children(needle, limit=30)
                 cands = [
@@ -679,7 +686,8 @@ class CompletionAdapter:
                             CompletionCandidate(
                                 text=final_text,
                                 display=f"^file:{raw_rel}",
-                                meta=self._plain_text(comp.display_meta) or ("dir" if is_dir else ""),
+                                meta=self._plain_text(comp.display_meta)
+                                or ("dir" if is_dir else ""),
                                 start=rep_token_start,
                                 end=len(full_before),
                                 kind="file",
@@ -782,7 +790,9 @@ class CompletionAdapter:
                     return (converted, whisper)
                 return ([], whisper)
 
-        ghost = hint_from_completer or (derive_ghost_hint(line_before) if line_offset == 0 else None)
+        ghost = hint_from_completer or (
+            derive_ghost_hint(line_before) if line_offset == 0 else None
+        )
         return (candidates, ghost)
 
     async def refresh(self, q: CompletionQuery) -> tuple[list[CompletionCandidate], str | None]:
@@ -839,7 +849,9 @@ class CompletionAdapter:
         selected_idx: int | None = None,
     ) -> bool:
         """Return True when cursor is at a path token whose active candidate is a directory."""
-        sel = CompletionAdapter._active_candidate_at_cursor(buffer, cursor, candidates, selected_idx)
+        sel = CompletionAdapter._active_candidate_at_cursor(
+            buffer, cursor, candidates, selected_idx
+        )
         if sel is None:
             return False
         return CompletionAdapter.is_directory_candidate(sel)
@@ -852,7 +864,9 @@ class CompletionAdapter:
         selected_idx: int | None,
     ) -> tuple[int, int, str] | None:
         """Convert an active file candidate at ``cursor`` into a ``^file:<encoded> `` edit (``Ctrl+A``)."""
-        sel = CompletionAdapter._active_candidate_at_cursor(buffer, cursor, candidates, selected_idx)
+        sel = CompletionAdapter._active_candidate_at_cursor(
+            buffer, cursor, candidates, selected_idx
+        )
         if sel is None:
             return None
         if CompletionAdapter.is_directory_candidate(sel):

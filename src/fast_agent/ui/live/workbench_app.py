@@ -85,6 +85,7 @@ from fast_agent.ui.live.sheet_host import (
     TextSheet,
     make_copy_picker_sheet,
     make_selection_sheet,
+    notify_questionable_attachment,
 )
 from fast_agent.ui.live.sheets import WorkbenchSheetWidget
 from fast_agent.ui.live.styles import resolve_style
@@ -126,6 +127,7 @@ def _text_cache_key(text: Text) -> tuple[str, str, tuple[tuple[int, int, str], .
         str(text.style),
         tuple((s.start, s.end, str(s.style)) for s in text._spans),
     )
+
 
 _HC_FROM_RE = re.compile(r'<hc\s+from="(?P<sender>[^"]*)"', re.S)
 _KITTY_APC_ACK_RE = re.compile(r"\x1b_G[^\x1b]*\x1b\\")
@@ -189,9 +191,7 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
                 return False
             width, height = self._get_terminal_size()
             app_size = getattr(self._app, "size", None)
-            app_dims = (
-                (int(app_size.width), int(app_size.height)) if app_size is not None else None
-            )
+            app_dims = (int(app_size.width), int(app_size.height)) if app_size is not None else None
             if self._last_pty_size == (width, height) and app_dims == (width, height):
                 return False
             self._last_pty_size = (width, height)
@@ -268,6 +268,7 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
             # LinuxDriver ignores SIGWINCH once DEC Mode 2048 (_in_band_window_resize) is
             # negotiated, which drops TIOCSWINSZ-only resizes on multiplexer viewer switches.
             if hasattr(signal, "SIGWINCH") and self._writer_thread is not None:
+
                 def _on_sigwinch(_signum: int, _frame: Any) -> None:
                     self._sync_pty_size()
 
@@ -656,9 +657,13 @@ class WorkbenchApp(App[str | None]):
         Binding("pageup", "scroll_transcript_page(-1)", "Page up", show=False, priority=True),
         Binding("pagedown", "scroll_transcript_page(1)", "Page down", show=False, priority=True),
         Binding("shift+pageup", "scroll_transcript_page(-1)", "Page up", show=False, priority=True),
-        Binding("shift+pagedown", "scroll_transcript_page(1)", "Page down", show=False, priority=True),
+        Binding(
+            "shift+pagedown", "scroll_transcript_page(1)", "Page down", show=False, priority=True
+        ),
         Binding("ctrl+up", "scroll_transcript_lines(-4)", "Scroll up", show=False, priority=True),
-        Binding("ctrl+down", "scroll_transcript_lines(4)", "Scroll down", show=False, priority=True),
+        Binding(
+            "ctrl+down", "scroll_transcript_lines(4)", "Scroll down", show=False, priority=True
+        ),
         Binding("ctrl+home", "scroll_transcript_top", "Top", show=False, priority=True),
         Binding("ctrl+end", "scroll_to_live", "Live bottom", show=False, priority=True),
         Binding("end", "scroll_to_live", "Live bottom", show=False),
@@ -849,6 +854,11 @@ class WorkbenchApp(App[str | None]):
         self._sheet_kinds: dict[WorkbenchSheetWidget, Literal["user", "blocking"]] = {}
         self._last_composer_input_at: float = 0.0
         self._last_keybar_key: tuple[str, str, tuple[tuple[int, int, str], ...]] | None = None
+        self._attachment_check_task: asyncio.Task[None] | None = None
+        self._attachment_checked_key: tuple[str, str | None, str] | None = None
+        self._attachment_pending_key: tuple[str, str | None, str] | None = None
+        self._attachment_gen: int = 0
+        self._questionable_attachment_toasted: bool = False
         self._editor_fn = editor_fn
 
         from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
@@ -975,21 +985,14 @@ class WorkbenchApp(App[str | None]):
         if not self._ui_mounted:
             return
         driver = getattr(self, "_driver", None)
-        if (
-            not self.is_headless
-            and driver is not None
-            and not getattr(driver, "is_inline", False)
-        ):
+        if not self.is_headless and driver is not None and not getattr(driver, "is_inline", False):
             with suppress(Exception):
                 driver.write("\x1b[2J")
         self.refresh(repaint=True, layout=True)
 
     def get_driver_class(self) -> type[Driver]:
         cls = super().get_driver_class()
-        if (
-            _HANGUP_SAFE_LINUX_DRIVER_CLS is not None
-            and cls.__name__ == "LinuxDriver"
-        ):
+        if _HANGUP_SAFE_LINUX_DRIVER_CLS is not None and cls.__name__ == "LinuxDriver":
             return _HANGUP_SAFE_LINUX_DRIVER_CLS
         return cls
 
@@ -1090,6 +1093,11 @@ class WorkbenchApp(App[str | None]):
             comp = self.query_one("#live-composer", LiveComposer)
             self.saved_history = comp.get_history()
         self._begin_shutdown()
+        self._attachment_gen += 1
+        if self._attachment_check_task is not None and not self._attachment_check_task.done():
+            self._attachment_check_task.cancel()
+        self._attachment_check_task = None
+        self._attachment_pending_key = None
         self._sync_scheduler.close()
         self._ui_mounted = False
         if self._unsubscribe_store is not None:
@@ -1148,10 +1156,7 @@ class WorkbenchApp(App[str | None]):
         sync_fn = getattr(self._driver, "_sync_pty_size", None)
         if callable(sync_fn):
             sync_fn()
-        if (
-            self.focused is None
-            and getattr(self, "_last_focused_on_app_blur", None) is None
-        ):
+        if self.focused is None and getattr(self, "_last_focused_on_app_blur", None) is None:
             self._restore_composer_focus_on_app_focus()
         self.call_after_refresh(self._restore_composer_focus_on_app_focus)
 
@@ -1481,7 +1486,10 @@ class WorkbenchApp(App[str | None]):
             keybar_widget = self.query_one("#keybar", ChromeStatic)
         except NoMatches:
             return
-        cols = max(24, keybar_widget.content_region.width or (self.size.width if self.size.width > 4 else 80))
+        cols = max(
+            24,
+            keybar_widget.content_region.width or (self.size.width if self.size.width > 4 else 80),
+        )
 
         ribbon_widget = self.query_one("#phase-ribbon", ChromeStatic)
         ribbon_widget.display = False
@@ -1629,7 +1637,119 @@ class WorkbenchApp(App[str | None]):
             return
         self._enqueue_or_run(text)
 
+    def _clear_draft_attachments_state(self, *, refresh: bool = False) -> None:
+        self._attachment_gen += 1
+        if self._attachment_check_task is not None and not self._attachment_check_task.done():
+            self._attachment_check_task.cancel()
+        self._attachment_check_task = None
+        self._attachment_checked_key = None
+        self._attachment_pending_key = None
+        self._questionable_attachment_toasted = False
+        changed = self.store.set_draft_attachments(count=0, questionable=False, kinds=())
+        if changed and refresh and self._ui_mounted:
+            self._refresh_header_and_phase()
+
+    def _apply_draft_attachment_summary(
+        self,
+        key: tuple[str, str | None, str],
+        summary: Any,
+    ) -> None:
+        self._attachment_checked_key = key
+        model_name = key[1]
+        if summary is None:
+            self._questionable_attachment_toasted = False
+            changed = self.store.set_draft_attachments(count=0, questionable=False, kinds=())
+            if changed and self._ui_mounted:
+                self._refresh_header_and_phase()
+            return
+        changed = self.store.set_draft_attachments(
+            count=summary.count,
+            questionable=summary.any_questionable,
+            kinds=summary.mime_types,
+        )
+        self._questionable_attachment_toasted, toasted = notify_questionable_attachment(
+            summary,
+            model_name,
+            already_toasted=self._questionable_attachment_toasted,
+            notify_fn=self.set_toast,
+        )
+        if (changed or toasted) and self._ui_mounted:
+            self._refresh_header_and_phase()
+
+    def _schedule_draft_attachment_check(self, text: str, *, debounce_s: float = 0.15) -> None:
+        model_name = self.store.world.model or None
+        cwd = self.completion_adapter.path_index.cwd
+        key = (text, model_name, str(cwd))
+        if "^" not in text:
+            self._clear_draft_attachments_state(refresh=True)
+            self._attachment_checked_key = key
+            return
+        if key == self._attachment_checked_key or key == self._attachment_pending_key:
+            return
+        self._attachment_gen += 1
+        gen = self._attachment_gen
+        if self._attachment_check_task is not None and not self._attachment_check_task.done():
+            self._attachment_check_task.cancel()
+        snap = text
+        self._attachment_pending_key = key
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop is None:
+            try:
+                if debounce_s <= 0 and not self._stopping:
+                    from fast_agent.ui.prompt.status_bar.attachment import (
+                        summarize_draft_attachments,
+                    )
+
+                    summary = summarize_draft_attachments(snap, model_name=model_name, cwd=cwd)
+                    if not self._stopping and gen == self._attachment_gen:
+                        self._apply_draft_attachment_summary(key, summary)
+            finally:
+                if gen == self._attachment_gen:
+                    self._attachment_pending_key = None
+            return
+
+        async def _check() -> None:
+            try:
+                if debounce_s > 0:
+                    await asyncio.sleep(debounce_s)
+                if self._stopping or gen != self._attachment_gen:
+                    return
+                if self._ui_mounted:
+                    with suppress(Exception):
+                        if self.query_one("#live-composer", LiveComposer).text != snap:
+                            return
+                from fast_agent.ui.prompt.status_bar.attachment import summarize_draft_attachments
+
+                summary = await asyncio.to_thread(
+                    summarize_draft_attachments,
+                    snap,
+                    model_name=model_name,
+                    cwd=cwd,
+                )
+                if self._stopping or gen != self._attachment_gen:
+                    return
+                if self._ui_mounted:
+                    with suppress(Exception):
+                        if self.query_one("#live-composer", LiveComposer).text != snap:
+                            return
+                self._apply_draft_attachment_summary(key, summary)
+            finally:
+                if gen == self._attachment_gen:
+                    self._attachment_pending_key = None
+
+        self._attachment_check_task = loop.create_task(_check())
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id == "composer-input":
+            self._schedule_draft_attachment_check(event.text_area.text)
+
     def on_live_composer_submitted(self, event: LiveComposer.Submitted) -> None:
+        self._clear_draft_attachments_state(refresh=False)
         self._submit_text_direct(event.text)
 
     def handle_hc_paste(self, raw_text: str) -> None:
@@ -2100,16 +2220,13 @@ class WorkbenchApp(App[str | None]):
                 _restore_top_or_composer(widget)
                 self._sync_scheduler.flush_if_dirty()
 
-
     async def _prompt_text_sheet(
         self,
         prompt: str,
         default: str | None,
         allow_empty: bool,
     ) -> str | None:
-        return await self.run_sheet(
-            TextSheet(prompt, default=default, allow_empty=allow_empty)
-        )
+        return await self.run_sheet(TextSheet(prompt, default=default, allow_empty=allow_empty))
 
     async def _prompt_selection_sheet(
         self,
@@ -2134,9 +2251,8 @@ class WorkbenchApp(App[str | None]):
             return
         with suppress(NoMatches, Exception):
             composer = self.query_one("#live-composer", LiveComposer)
-            nav_active = (
-                self._open_sheet() is None
-                and isinstance(self.focused, _EXPANDABLE_WIDGET_TYPES)
+            nav_active = self._open_sheet() is None and isinstance(
+                self.focused, _EXPANDABLE_WIDGET_TYPES
             )
             composer.set_transcript_navigation_active(nav_active)
 
@@ -2222,11 +2338,7 @@ class WorkbenchApp(App[str | None]):
                 event.stop()
                 self._invoke_shortcut(self._on_cycle_service_tier)
                 return
-        if (
-            self._open_sheet() is None
-            and event.key == "tab"
-            and self.focused is None
-        ):
+        if self._open_sheet() is None and event.key == "tab" and self.focused is None:
             event.prevent_default()
             event.stop()
             self.action_focus_or_toggle_latest()
@@ -2566,7 +2678,11 @@ class WorkbenchApp(App[str | None]):
             and not getattr(driver, "_hung_up", False)
         )
         editor_callable = self._editor_fn or edit_text_in_editor
-        if not can_suspend and self._editor_fn is None and edit_text_in_editor is _REAL_EDIT_TEXT_IN_EDITOR:
+        if (
+            not can_suspend
+            and self._editor_fn is None
+            and edit_text_in_editor is _REAL_EDIT_TEXT_IN_EDITOR
+        ):
             ta.action_cursor_line_end()
             return
 
@@ -2598,9 +2714,7 @@ class WorkbenchApp(App[str | None]):
                 raise reraise_exc
         else:
             try:
-                outcome = await asyncio.to_thread(
-                    editor_callable, draft, cursor=cursor_offset
-                )
+                outcome = await asyncio.to_thread(editor_callable, draft, cursor=cursor_offset)
             except Exception as exc:
                 err_msg = f"editor error: {exc}"
             if not self._stopping and self.is_running:
@@ -2652,12 +2766,23 @@ class WorkbenchApp(App[str | None]):
         self.sync_from_store()
 
     def _list_expandable_widgets(self) -> list[Widget]:
+        from fast_agent.ui.live import widgets as _w
+
+        extra_subagent = getattr(_w, "SubagentGroupWidget", None)
+        expandable_types: tuple[type, ...] = (
+            (*_EXPANDABLE_WIDGET_TYPES, extra_subagent)
+            if isinstance(extra_subagent, type)
+            else _EXPANDABLE_WIDGET_TYPES
+        )
         scroll = self.query_one("#transcript-scroll", VerticalScroll)
         expandables: list[Widget] = []
         for widget in scroll.walk_children():
             if not widget.display:
                 continue
-            if isinstance(widget, _EXPANDABLE_WIDGET_TYPES):
+            if isinstance(widget, expandable_types):
+                has_body_fn = getattr(widget, "has_expandable_body", None)
+                if callable(has_body_fn) and not has_body_fn():
+                    continue
                 if isinstance(widget, PeerCardWidget):
                     body_lines = widget.item.body.strip().splitlines()
                     if widget.disclosure == "minimal":
@@ -3121,6 +3246,7 @@ class WorkbenchApp(App[str | None]):
         composer = self.query_one("#live-composer", LiveComposer)
         if composer.text.strip():
             composer.clear_text()
+            self._clear_draft_attachments_state(refresh=False)
             self.set_toast("composer cleared")
             return
         now = time.monotonic()

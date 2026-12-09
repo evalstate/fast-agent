@@ -89,7 +89,6 @@ def parse_elicitation_schema(
     return parse_elicitation_field_specs(schema, default_prompt=default_prompt)
 
 
-
 def format_elicitation_result(
     payload: ElicitationResponsePayload,
     *,
@@ -130,7 +129,9 @@ class LiveCommandIO:
     ) -> None:
         self.store = store
         self.reducer: ActivityReducer | None = (
-            reducer if reducer is not None else (ActivityReducer(store) if store is not None else None)
+            reducer
+            if reducer is not None
+            else (ActivityReducer(store) if store is not None else None)
         )
         self._emit_callback = emit_callback
         self._prompt_text_callback = prompt_text_callback
@@ -398,9 +399,7 @@ class LiveCommandIO:
 
         if message.verbatim:
             raw_verbatim = (
-                message.text.plain
-                if isinstance(message.text, Text)
-                else str(message.text)
+                message.text.plain if isinstance(message.text, Text) else str(message.text)
             ).strip("\n")
             if not raw_verbatim.strip():
                 return
@@ -600,8 +599,7 @@ class LiveCommandIO:
                     await self.emit(
                         CommandMessage(
                             text=(
-                                f"Open {device.verification_uri} and enter code "
-                                f"{device.user_code}."
+                                f"Open {device.verification_uri} and enter code {device.user_code}."
                             ),
                             channel="info",
                             agent_name=self.agent_name,
@@ -1090,9 +1088,7 @@ def _format_history_turn_markdown(
                         else None
                     )
                     ptc_calls = (
-                        res_meta.get(FAST_AGENT_PTC_CALLS)
-                        if isinstance(res_meta, dict)
-                        else None
+                        res_meta.get(FAST_AGENT_PTC_CALLS) if isinstance(res_meta, dict) else None
                     )
                     ptc_list = ptc_calls if isinstance(ptc_calls, list) else []
                     status_badge = "✗ failed" if failed else "✓ ok"
@@ -1108,9 +1104,7 @@ def _format_history_turn_markdown(
                         + calls_badge
                     ]
                     if code:
-                        code_preview = _truncate_lines_and_chars(
-                            code, max_lines=24, max_chars=1800
-                        )
+                        code_preview = _truncate_lines_and_chars(code, max_lines=24, max_chars=1800)
                         f_py = _safe_fence(code_preview)
                         step_lines.append(f"{f_py}python\n{code_preview}\n{f_py}")
                     if ptc_list:
@@ -1128,17 +1122,13 @@ def _format_history_turn_markdown(
                                 if isinstance(p_dur, (int, float))
                                 else ""
                             )
-                            step_lines.append(
-                                f"- {'✗' if p_err else '✓'} `{disp_pt}`{p_dur_s}"
-                            )
+                            step_lines.append(f"- {'✗' if p_err else '✓'} `{disp_pt}`{p_dur_s}")
                     out_body = (
                         str(parsed_m["error_headline"] or "")
                         if failed and parsed_m["error_headline"]
                         else str(parsed_m["stdout_text"] or "")
                     )
-                    out_preview = _truncate_lines_and_chars(
-                        out_body, max_lines=6, max_chars=480
-                    )
+                    out_preview = _truncate_lines_and_chars(out_body, max_lines=6, max_chars=480)
                     if out_preview:
                         f_txt = _safe_fence(out_preview)
                         step_lines.append(f"{f_txt}text\n{out_preview}\n{f_txt}")
@@ -1153,9 +1143,7 @@ def _format_history_turn_markdown(
                     ]
                     cmd_arg = args_dict.get("command")
                     if isinstance(cmd_arg, str) and cmd_arg.strip():
-                        cmd_prev = _truncate_lines_and_chars(
-                            cmd_arg, max_lines=8, max_chars=500
-                        )
+                        cmd_prev = _truncate_lines_and_chars(cmd_arg, max_lines=8, max_chars=500)
                         f_sh = _safe_fence(cmd_prev)
                         step_lines.append(f"{f_sh}bash\n{cmd_prev}\n{f_sh}")
                     elif args_dict:
@@ -1163,9 +1151,7 @@ def _format_history_turn_markdown(
                             f"{k}={repr(v)[:60]}" for k, v in list(args_dict.items())[:4]
                         )
                         step_lines.append(f"Args: {markdown_code_span(compact_args)}")
-                    out_preview = _truncate_lines_and_chars(
-                        res_text, max_lines=6, max_chars=480
-                    )
+                    out_preview = _truncate_lines_and_chars(res_text, max_lines=6, max_chars=480)
                     if out_preview:
                         f_txt = _safe_fence(out_preview)
                         step_lines.append(f"{f_txt}text\n{out_preview}\n{f_txt}")
@@ -1443,14 +1429,8 @@ def scan_draft_tokens(
             ckind = (m.group("caret_kind") or "").lower()
             cval = m.group("caret_val") or ""
             if ckind == "file":
-                under_cursor = (
-                    cursor_offset is not None and m.start() <= cursor_offset <= m.end()
-                )
-                is_missing = (
-                    not under_cursor
-                    and missing_refs is not None
-                    and cval in missing_refs
-                )
+                under_cursor = cursor_offset is not None and m.start() <= cursor_offset <= m.end()
+                is_missing = not under_cursor and missing_refs is not None and cval in missing_refs
                 tokens.append(
                     DraftToken(
                         start=m.start(),
@@ -1706,10 +1686,7 @@ def _live_help_markdown(
     if bindings:
         from fast_agent.ui.live.plugin_keymap import format_key_sequence
 
-        parts = [
-            f"`{format_key_sequence(b.sequence)}` `{b.command}`"
-            for b in bindings
-        ]
+        parts = [f"`{format_key_sequence(b.sequence)}` `{b.command}`" for b in bindings]
         plugin_line = "\n- Plugin shortcuts: " + " · ".join(parts)
     if mode == "stream":
         return (
@@ -1992,7 +1969,9 @@ async def _try_execute_plugin_command(
     if not command_name:
         return None
 
-    get_agent = getattr(prompt_provider, "get_agent", None) or getattr(prompt_provider, "_agent", None)
+    get_agent = getattr(prompt_provider, "get_agent", None) or getattr(
+        prompt_provider, "_agent", None
+    )
     if not callable(get_agent):
         return None
     with suppress(Exception):
@@ -2184,7 +2163,9 @@ async def _handle_live_shell_command(
                 if (payload.interactive or saw_alt)
                 else sanitize_display_text(shell_outcome.result.stdout).rstrip()
             )
-            include_fence = not (mode == "stream" and used_pty) and not payload.interactive and not saw_alt
+            include_fence = (
+                not (mode == "stream" and used_pty) and not payload.interactive and not saw_alt
+            )
             return _format_shell_command_outcome(
                 cmd=cmd,
                 code=code,
@@ -2227,9 +2208,7 @@ async def _handle_live_shell_command(
                 except ProcessLookupError:
                     pass
         raise
-    output = sanitize_display_text(
-        (stdout_bytes or b"").decode("utf-8", errors="replace")
-    ).rstrip()
+    output = sanitize_display_text((stdout_bytes or b"").decode("utf-8", errors="replace")).rstrip()
     code = int(proc.returncode or 0)
     if extra_meta is not None:
         extra_meta["shell_exit_code"] = code
@@ -2269,9 +2248,7 @@ async def dispatch_live_slash_command(
     )
 
     phase_active_at_entry = (
-        bool(is_turn_active)
-        and store is not None
-        and store.world.phase not in _INACTIVE_PHASES
+        bool(is_turn_active) and store is not None and store.world.phase not in _INACTIVE_PHASES
     )
 
     def _live_is_turn_active() -> bool:
@@ -2347,9 +2324,7 @@ async def dispatch_live_slash_command(
         return LiveSlashOutcome(handled=True, toggle_inspector=True)
 
     if head_lower in ("/minimal", "/calm", "/detail"):
-        disclosure_mode = cast(
-            'Literal["minimal", "calm", "detail"]', head_lower.lstrip("/")
-        )
+        disclosure_mode = cast('Literal["minimal", "calm", "detail"]', head_lower.lstrip("/"))
         return LiveSlashOutcome(handled=True, disclosure=disclosure_mode)
 
     if head_lower == "/copy":
@@ -2433,7 +2408,9 @@ async def dispatch_live_slash_command(
                 joined = ", ".join(f"`{p}`" for p in patterns)
                 lines.append(f"- **{ag_name}** · `{plug_name}`: {joined}")
             await io.emit(
-                CommandMessage(text="\n".join(lines), title="Plugin Review Rules", render_markdown=True)
+                CommandMessage(
+                    text="\n".join(lines), title="Plugin Review Rules", render_markdown=True
+                )
             )
             return LiveSlashOutcome(handled=True)
 
@@ -2827,9 +2804,7 @@ def _read_agent_plugin_states(agent_obj: Any) -> tuple[Any, ...]:
         states: list[PluginToolsState] = []
         for pname in names:
             tool_names = tuple(
-                spec.name
-                for spec in plugin_tools
-                if getattr(spec, "plugin_name", None) == pname
+                spec.name for spec in plugin_tools if getattr(spec, "plugin_name", None) == pname
             )
             default_enabled = manifest_defaults.get(pname, True)
             eff_enabled = bool(tools_enabled_map.get(pname, default_enabled))
@@ -2870,8 +2845,10 @@ def tool_sheet_has_disabled_plugin_tools(sheet: Any) -> bool:
         return False
     for group in getattr(model, "groups", ()):
         plugin = getattr(group, "plugin", None)
-        if plugin is not None and not plugin.enabled and (
-            getattr(plugin, "tool_names", ()) or getattr(group, "entries", ())
+        if (
+            plugin is not None
+            and not plugin.enabled
+            and (getattr(plugin, "tool_names", ()) or getattr(group, "entries", ()))
         ):
             return True
     return False
@@ -2977,9 +2954,7 @@ async def build_live_tool_capability_sheet(
 
     partial = find_partial_tool_mention_at_caret(draft, caret) if caret is not None else None
     stageable_names = {
-        entry.python_name
-        for entry in model.entries
-        if entry.stageable and entry.python_name
+        entry.python_name for entry in model.entries if entry.stageable and entry.python_name
     }
     if partial is not None and partial[2] in stageable_names:
         partial = None
@@ -3011,7 +2986,9 @@ async def build_live_tool_capability_sheet(
 
     async def _on_refresh_mcp_cache(server_name: str) -> tuple[bool, Any, str]:
         aggregator = getattr(agent_obj, "aggregator", None) if agent_obj is not None else None
-        refresh_fn = getattr(aggregator, "refresh_tool_cache", None) if aggregator is not None else None
+        refresh_fn = (
+            getattr(aggregator, "refresh_tool_cache", None) if aggregator is not None else None
+        )
         if not callable(refresh_fn):
             return (False, None, f"MCP cache refresh unavailable for '{server_name}'.")
         try:
@@ -3029,7 +3006,9 @@ async def build_live_tool_capability_sheet(
 
         for item in items:
             if getattr(item, "ok", True) is False:
-                err = getattr(item, "error", None) or f"MCP cache refresh failed for '{server_name}'."
+                err = (
+                    getattr(item, "error", None) or f"MCP cache refresh failed for '{server_name}'."
+                )
                 return (False, None, str(err))
 
         refreshed_model = await _build_model(force_refresh=False)
@@ -3181,7 +3160,9 @@ def _build_register_agent_fn(
     available_agents: list[str],
     meta: dict[str, Any],
 ) -> Callable[[str, Any], None] | None:
-    reg_method = getattr(prompt_provider, "register_agent", None) if prompt_provider is not None else None
+    reg_method = (
+        getattr(prompt_provider, "register_agent", None) if prompt_provider is not None else None
+    )
     raw_agents = getattr(prompt_provider, "_agents", None) if prompt_provider is not None else None
     if not callable(reg_method) and not isinstance(raw_agents, dict):
         return None
@@ -3215,7 +3196,9 @@ async def _live_a2a(payload: A2ACommand, args: _LiveDispatchArgs) -> CommandOutc
         outcome.add_message(payload.error, channel="error", right_info="a2a")
         return outcome
 
-    provider = args.prompt_provider if args.prompt_provider is not None else args.context.agent_provider
+    provider = (
+        args.prompt_provider if args.prompt_provider is not None else args.context.agent_provider
+    )
     agents_map = _extract_agents_map(provider, args.available_agents)
     register_agent = _build_register_agent_fn(
         provider, agents_map, args.available_agents, args.meta
@@ -3437,7 +3420,9 @@ async def _live_unknown_command(payload: UnknownCommand, args: _LiveDispatchArgs
     )
     if plugin_outcome is not None:
         if plugin_outcome.requires_refresh:
-            _refresh_live_agents(args.prompt_provider, args.current_agent, plugin_outcome, args.meta)
+            _refresh_live_agents(
+                args.prompt_provider, args.current_agent, plugin_outcome, args.meta
+            )
         return plugin_outcome
     outcome = CommandOutcome()
     outcome.add_message(f"Unknown command: {payload.command}", channel="warning")
@@ -3543,7 +3528,9 @@ async def _execute_payload(
     extra_meta: dict[str, Any] | None = None,
 ) -> CommandOutcome | None:
     meta = extra_meta if extra_meta is not None else {}
-    live_active_fn = is_turn_active_fn if is_turn_active_fn is not None else (lambda: is_turn_active)
+    live_active_fn = (
+        is_turn_active_fn if is_turn_active_fn is not None else (lambda: is_turn_active)
+    )
     override = _LIVE_PAYLOAD_OVERRIDES.get(type(payload))
     if override is not None:
         return await override(

@@ -204,7 +204,7 @@ def elide_path_segments(
         elided_base = _middle_elide_basename(basename, base_budget)
     else:
         elided_base = _right_truncate_cells(basename, base_budget)
-    return f"{prefix}{elided_base}" 
+    return f"{prefix}{elided_base}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,7 +251,9 @@ def _parse_gitignore(path: Path) -> list[_IgnoreRule]:
     return rules
 
 
-def _matches_gitignore(rel_posix: str, name: str, is_dir: bool, rules: Sequence[_IgnoreRule]) -> bool:
+def _matches_gitignore(
+    rel_posix: str, name: str, is_dir: bool, rules: Sequence[_IgnoreRule]
+) -> bool:
     ignored = False
     for rule in rules:
         if rule.dir_only and not is_dir:

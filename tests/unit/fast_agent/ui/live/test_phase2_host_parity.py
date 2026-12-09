@@ -84,7 +84,9 @@ def _make_sample_surface() -> ToolSurface:
                 context_tokens=0,
             ),
             SurfaceTool(
-                tool=Tool(name="hf__list_files", description="List repository files", input_schema={}),
+                tool=Tool(
+                    name="hf__list_files", description="List repository files", input_schema={}
+                ),
                 exposure=ToolExposure.PROGRAMMATIC,
                 python_name="list_files",
                 source="hf",
@@ -113,7 +115,9 @@ class _FakeToolAgent:
     def __init__(self, name: str, surface: ToolSurface | None) -> None:
         self.name = name
         self._surface = surface
-        self.llm = SimpleNamespace(provider=SimpleNamespace(config_name="anthropic"), model_name="claude-sonnet-4-5")
+        self.llm = SimpleNamespace(
+            provider=SimpleNamespace(config_name="anthropic"), model_name="claude-sonnet-4-5"
+        )
         self.aggregator = None
 
     async def resolve_tool_surface(self) -> ToolSurface:
@@ -280,7 +284,7 @@ async def test_alt_t_non_destructive_staging_and_undo_stream_and_workbench(
     # Rows in searchable tab: group header (hf), then entries in order: old_fn, new_fn, list_files.
     # Cursor starts on first leaf (old_fn).
     await session.handle_event(KeyEvent("space"))  # uncheck old_fn
-    await session.handle_event(KeyEvent("down"))   # move to new_fn
+    await session.handle_event(KeyEvent("down"))  # move to new_fn
     await session.handle_event(KeyEvent("space"))  # check new_fn
     await session.handle_event(KeyEvent("enter"))
     await asyncio.sleep(0.05)
@@ -306,7 +310,7 @@ async def test_alt_t_non_destructive_staging_and_undo_stream_and_workbench(
         assert "old_fn" in host.sheet._staged
 
         await pilot.press("space")  # uncheck old_fn
-        await pilot.press("down")   # move to new_fn
+        await pilot.press("down")  # move to new_fn
         await pilot.press("space")  # check new_fn
         await pilot.press("enter")
         await pilot.pause()
@@ -674,6 +678,8 @@ async def test_mid_turn_slash_policy_parity_stream_and_workbench(
         finally:
             wb_release.set()
             await pilot.pause()
+
+
 # ---------------------------------------------------------------------------
 # 6. Phase 2 host-parity regression tests (Stream keys, caret forwarding,
 #    Alt+T draft race, mid-turn commit-time transition, slash policy, A2A)
@@ -767,7 +773,9 @@ async def test_alt_t_live_draft_race_and_single_flight_stream_and_workbench(
 
 
 @pytest.mark.asyncio
-async def test_tool_sheet_prefers_cached_surface_and_reports_refresh_failure_and_disabled_plugins() -> None:
+async def test_tool_sheet_prefers_cached_surface_and_reports_refresh_failure_and_disabled_plugins() -> (
+    None
+):
     from mcp_types import ListToolsResult
 
     from fast_agent.command_actions.runtime import PluginToolsState
@@ -1001,7 +1009,9 @@ async def test_mid_turn_a2a_enter_queues_agent_switch_and_respects_visibility() 
     assert outcome.switch_agent is None
     assert outcome.requeue_text == "@remote_helper"
     assert seen_summary_names == [["remote_helper"]]
-    assert any("Queued switch to @remote_helper" in m.plain_text() for m in io_adapter.emitted_messages)
+    assert any(
+        "Queued switch to @remote_helper" in m.plain_text() for m in io_adapter.emitted_messages
+    )
 
     # Verify _build_register_agent_fn calls _apply_agent_registry
     from fast_agent.ui.live.command_io import _build_register_agent_fn

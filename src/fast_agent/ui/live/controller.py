@@ -579,7 +579,9 @@ async def idle_cache_and_wake_status_pump(
                         and reducer.store.world.cache_warm_lapses_at > time.time()
                     )
                     while is_idle() and get_agent_name() == agent_name:
-                        cur_armed = getattr(warmer, "armed_until", None) if warmer is not None else None
+                        cur_armed = (
+                            getattr(warmer, "armed_until", None) if warmer is not None else None
+                        )
                         if cur_armed != armed_until:
                             break
                         cur_resuming = current_hc_attachments().resuming
@@ -589,7 +591,9 @@ async def idle_cache_and_wake_status_pump(
                         ticks += 1
                         lapses_at = reducer.store.world.cache_warm_lapses_at
                         now_ts = time.time()
-                        just_expired = bool(was_warm and lapses_at is not None and lapses_at <= now_ts)
+                        just_expired = bool(
+                            was_warm and lapses_at is not None and lapses_at <= now_ts
+                        )
                         if just_expired:
                             was_warm = False
                         # Refresh faster (every 5s = 20 ticks) when under 10m remaining so `cache M:SS` stays crisp
@@ -683,11 +687,7 @@ async def background_wake_pump(
 
 def _extract_legacy_system_error_detail(response: str) -> str:
     return next(
-        (
-            ln.strip()
-            for ln in response.splitlines()
-            if ln.strip().startswith("Error details:")
-        ),
+        (ln.strip() for ln in response.splitlines() if ln.strip().startswith("Error details:")),
         "Agent failed after repeated attempts.",
     )
 
@@ -791,10 +791,12 @@ class LiveSessionController:
 
     def sync_world(self) -> None:
         if self.prompt_provider is None:
+            self.store.world.exec_cwd = str(self.resolve_active_cwd())
             self.store.notify()
             return
         with suppress(Exception):
             sid, stitle = _current_session_meta(self.session_manager, self.harness_session)
+            self.store.world.exec_cwd = str(self.resolve_active_cwd())
             self.reducer.sync_world_from_provider(
                 self.prompt_provider,
                 self.current_agent,
@@ -833,6 +835,8 @@ class LiveSessionController:
         command_io: LiveCommandIO | None = None,
     ) -> None:
         self.current_agent = new_agent
+        active_cwd = self.resolve_active_cwd(new_agent)
+        self.store.world.exec_cwd = str(active_cwd)
         self.reducer.set_active_agent(new_agent)
         if command_io is not None:
             command_io.agent_name = new_agent
@@ -840,7 +844,7 @@ class LiveSessionController:
             self.active_view.set_agents(
                 self.available_agents,
                 current_agent=new_agent,
-                cwd=self.resolve_active_cwd(new_agent),
+                cwd=active_cwd,
             )
             self.active_view.set_image_paste_enabled(
                 supports_live_image_paste(self.prompt_provider, new_agent)
@@ -1037,9 +1041,7 @@ class LiveSessionController:
         )
         if prompted_any:
             approved = sum(
-                1
-                for d in outcome.decisions.values()
-                if d.verdict in ("approve", "approve_session")
+                1 for d in outcome.decisions.values() if d.verdict in ("approve", "approve_session")
             )
             denied = sum(
                 1 for d in outcome.decisions.values() if d.verdict in ("deny", "deny_with_note")
@@ -1170,7 +1172,9 @@ class LiveSessionController:
             is_turn_active=is_turn_active,
             is_turn_active_fn=is_turn_active_fn,
         )
-        still_active = bool(is_turn_active_fn()) if is_turn_active_fn is not None else is_turn_active
+        still_active = (
+            bool(is_turn_active_fn()) if is_turn_active_fn is not None else is_turn_active
+        )
         forwarded = self.apply_slash_outcome(
             outcome, command_io=command_io, from_mid_turn=still_active
         )
@@ -1316,4 +1320,6 @@ class LiveSessionController:
                 cancelled=cancelled,
                 error_summary=error_summary,
             )
+            if self.prompt_provider is not None:
+                self.sync_world()
         return exit_code

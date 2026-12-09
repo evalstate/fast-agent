@@ -9,6 +9,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from fast_agent.command_actions.models import (
+    PluginCommandActionSpec,
+    PluginCommandCompletion,
+    PluginCommandCompletionContext,
+)
 from fast_agent.ui.live.command_io import (
     LIVE_EXTRA_COMMANDS,
     LiveCommandIO,
@@ -168,8 +173,18 @@ def test_completion_adapter_shell_plain_path_cwd_multiline_and_plugin_warmup(
     assert new_cur == len(new_buf)
 
     # 5. Plugin command async warmup (`B7`): returns True when `/plugin_cmd arg` matches a registered plugin command
-    adapter._completer._current_plugin_command_spec = (  # type: ignore[method-assign]
-        lambda head: (SimpleNamespace(completer="dummy"), dir_a) if head == "myplug" else None
+    adapter._completer._current_plugin_command_spec = lambda command_name: (
+        (
+            PluginCommandActionSpec(
+                name="myplug",
+                description="dummy",
+                handler="fake:run",
+                completer="dummy",
+            ),
+            dir_a,
+        )
+        if command_name == "myplug"
+        else None
     )
     assert adapter.needs_async_warmup("/myplug foo") is True
     assert adapter.needs_async_warmup("/myplug\nfoo") is True
@@ -399,10 +414,10 @@ async def test_mid_turn_slash_policy_parity_between_stream_and_workbench(
         available_agents=["dev", "other"],
     )
 
-    async def _capture_slash(line: str) -> None:
-        w_immediate.append(line)
+    async def _capture_slash(raw_line: str) -> None:
+        w_immediate.append(raw_line)
 
-    app._handle_slash_command = _capture_slash  # type: ignore[method-assign]
+    app._handle_slash_command = _capture_slash
 
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
@@ -445,7 +460,10 @@ async def test_async_plugin_warmup_is_lock_free_and_publishes_results(tmp_path: 
         live_extra_commands=LIVE_EXTRA_COMMANDS,
     )
 
-    async def _plugin_hook(_ctx: object) -> list[str]:
+    async def _plugin_hook(
+        ctx: PluginCommandCompletionContext,
+    ) -> list[PluginCommandCompletion | str]:
+        del ctx
         nonlocal hook_calls
         assert asyncio.get_running_loop() is loop
         hook_calls += 1
@@ -453,11 +471,21 @@ async def test_async_plugin_warmup_is_lock_free_and_publishes_results(tmp_path: 
         await asyncio.sleep(0.06)
         return ["answer"]
 
-    adapter._completer._current_plugin_command_spec = (  # type: ignore[method-assign]
-        lambda head: (SimpleNamespace(completer="fake:hook"), tmp_path) if head == "myplug" else None
+    adapter._completer._current_plugin_command_spec = lambda command_name: (
+        (
+            PluginCommandActionSpec(
+                name="myplug",
+                description="dummy",
+                handler="fake:run",
+                completer="fake:hook",
+            ),
+            tmp_path,
+        )
+        if command_name == "myplug"
+        else None
     )
-    adapter._completer._get_plugin_command_completer = (  # type: ignore[method-assign]
-        lambda _ref, _base: _plugin_hook
+    adapter._completer._get_plugin_command_completer = lambda completer_spec, base_path: (
+        _plugin_hook
     )
 
     q = CompletionQuery(text_before_cursor="/myplug a", requested=False, inserted=True)
@@ -468,7 +496,9 @@ async def test_async_plugin_warmup_is_lock_free_and_publishes_results(tmp_path: 
 
     # Non-mutating update_context while refresh is in flight must not block for 1.5s!
     t0 = time.monotonic()
-    changed_noop = adapter.update_context(agents=["dev", "other"], current_agent="dev", cwd=tmp_path)
+    changed_noop = adapter.update_context(
+        agents=["dev", "other"], current_agent="dev", cwd=tmp_path
+    )
     elapsed_noop = time.monotonic() - t0
     assert changed_noop is False
     assert elapsed_noop < 0.25
@@ -576,7 +606,9 @@ async def test_strict_mid_turn_subcommand_whitelist_and_early_dispatch_guard() -
         "/subagents status",
         "/tools\nlist",
     ):
-        assert classify_live_slash_input(immediate_cmd, is_turn_active=True) == "IMMEDIATE", immediate_cmd
+        assert classify_live_slash_input(immediate_cmd, is_turn_active=True) == "IMMEDIATE", (
+            immediate_cmd
+        )
 
     store = SessionActivityStore()
     io_obj = LiveCommandIO(store=store, agent_name="dev")

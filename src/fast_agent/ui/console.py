@@ -318,9 +318,7 @@ def ensure_blocking_console() -> None:
     if current_is_nonblocking and current_fd is not None:
         current_device = _tty_device_key(current_fd)
         blocking_stream = (
-            _blocking_console_files.get(current_device)
-            if current_device is not None
-            else None
+            _blocking_console_files.get(current_device) if current_device is not None else None
         )
         if blocking_stream is None or blocking_stream.closed:
             blocking_stream = _open_blocking_tty(current_file)
@@ -425,6 +423,7 @@ server_console: Console = SurrogateSafeConsole(
     style="dim blue",  # Or whatever style makes server output distinct
     theme=_DEFAULT_THEME,
 )
+
 
 @contextmanager
 def capture_console_for_live(on_line: LiveConsoleSinkCallback) -> Generator[None]:

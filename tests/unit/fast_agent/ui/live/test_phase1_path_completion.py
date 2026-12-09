@@ -32,8 +32,7 @@ def _make_sample_workspace(tmp_path: Path, *, init_git: bool = False) -> Path:
             '"""Sheet host module."""\n'
             "from __future__ import annotations\n\n"
             "def layout_frame(cols: int) -> int:\n"
-            "    return cols\n"
-            + "".join(f"# line {i}\n" for i in range(6, 45))
+            "    return cols\n" + "".join(f"# line {i}\n" for i in range(6, 45))
         ),
         "src/fast_agent/ui/live/stream_session.py": "class StreamSession:\n    pass\n",
         "src/fast_agent/ui/live/sheets.py": "class BaseSheet:\n    pass\n",
@@ -55,7 +54,9 @@ def _make_sample_workspace(tmp_path: Path, *, init_git: bool = False) -> Path:
 
     if init_git:
         subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True
+        )
         subprocess.run(["git", "config", "user.name", "Test User"], cwd=tmp_path, check=True)
         subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=tmp_path, check=True)
@@ -203,9 +204,7 @@ async def test_completion_adapter_fuzzy_hash_file_mention_at_whisper_and_helpers
     assert buf_after_at == "ask #src/fast_agent/ui/live/sheet_host.py "
 
     # `@zzz` (neither path-like nor basename/stem prefix) must NOT convert to a random file on Tab
-    at_rand_cands, _ = adapter.query(
-        CompletionQuery(text_before_cursor="ask @st", requested=True)
-    )
+    at_rand_cands, _ = adapter.query(CompletionQuery(text_before_cursor="ask @st", requested=True))
     # `st` matches `stream_session.py` basename prefix -> allowed
     assert any(c.rel_path == "src/fast_agent/ui/live/stream_session.py" for c in at_rand_cands)
     at_subseq_cands, _ = adapter.query(
@@ -213,9 +212,7 @@ async def test_completion_adapter_fuzzy_hash_file_mention_at_whisper_and_helpers
     )
     assert at_subseq_cands == []
     # Subsequence-only non-prefix token (e.g. `sho` in `sheet_host.py`) must NOT convert on Tab
-    at_subseq2, _ = adapter.query(
-        CompletionQuery(text_before_cursor="ask @sho", requested=True)
-    )
+    at_subseq2, _ = adapter.query(CompletionQuery(text_before_cursor="ask @sho", requested=True))
     assert at_subseq2 == []
 
     # Ctrl+A upgrade converts file candidate at cursor to `^file:... `, ignores directories,

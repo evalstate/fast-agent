@@ -26,6 +26,7 @@ from fast_agent.ui.live.model import (
     ReasoningItem,
     SandboxCellItem,
     SessionActivityStore,
+    SubagentGroupItem,
     ToolRowItem,
     TranscriptItem,
     TurnReceiptItem,
@@ -37,6 +38,7 @@ from fast_agent.ui.live.renderers import (
     is_minimal_machinery_item,
     render_assistant_turn_header,
     render_composer_rule,
+    render_footer_chips_line,
     render_inspector_lines,
     render_item_parts,
     render_minimal_machinery_rollup,
@@ -127,6 +129,11 @@ def _is_item_sealed(item: TranscriptItem) -> bool:
         return item.state in ("completed", "failed", "cancelled")
     if isinstance(item, SandboxCellItem):
         return item.state in ("completed", "failed", "cancelled")
+    if isinstance(item, SubagentGroupItem):
+        return bool(item.rows) and all(
+            r.ended_at is not None or r.state not in ("running", "queued", "starting", "pending")
+            for r in item.rows.values()
+        )
     if isinstance(item, AssistantProseItem):
         return item.finalized or not item.streaming
     return True
@@ -181,6 +188,7 @@ class PrimaryStreamRenderer:
         self._committed_turn_headers: set[str] = set()
         self._last_header_model: str = ""
         self._has_committed_anything: bool = False
+        self._last_commit_kind: Literal["none", "closed_step", "open_step", "other"] = "none"
         self._committed_pre_turn_count: int = 0
         self._first_uncommitted_turn_idx: int = 0
         self._last_committed_turn_id: str | None = None
@@ -313,17 +321,24 @@ class PrimaryStreamRenderer:
             show_chevron=False,
         )
         lines: list[str] = []
-        if self._has_committed_anything and isinstance(
-            item,
-            (
-                UserPromptItem,
-                PeerReportItem,
-                SandboxCellItem,
-                ReasoningItem,
-                ToolRowItem,
-                AssistantProseItem,
-                ImageBlockItem,
-            ),
+        is_closed_step = self._is_closed_step_item(item)
+        if (
+            self._has_committed_anything
+            and not (is_closed_step and self._last_commit_kind == "closed_step")
+            and isinstance(
+                item,
+                (
+                    UserPromptItem,
+                    PeerReportItem,
+                    SandboxCellItem,
+                    ReasoningItem,
+                    ToolRowItem,
+                    SubagentGroupItem,
+                    LifecycleNoticeItem,
+                    AssistantProseItem,
+                    ImageBlockItem,
+                ),
+            )
         ):
             lines.append("")
 
@@ -366,6 +381,24 @@ class PrimaryStreamRenderer:
                 for subline in safe.split("\n"):
                     out.append(self._render_chrome(subline))
         return out
+
+    def _is_closed_step_item(self, item: TranscriptItem) -> bool:
+        if isinstance(item, ReasoningItem):
+            return not item.expanded and self._disclosure != "detail"
+        if isinstance(item, ToolRowItem):
+            has_diff = item.file_edit is not None and bool(item.file_edit.diff_lines)
+            is_open = (
+                item.expanded
+                or self._disclosure == "detail"
+                or (self._disclosure == "calm" and (item.state == "failed" or has_diff))
+            )
+            return not is_open
+        if isinstance(item, SandboxCellItem):
+            user_exp = item.expanded and item.auto_expanded_reason == "user"
+            return self._disclosure == "minimal" and not user_exp
+        if isinstance(item, SubagentGroupItem):
+            return self._disclosure == "minimal" and not item.expanded
+        return False
 
     @staticmethod
     def _is_assistant_output_item(item: TranscriptItem) -> bool:
@@ -447,10 +480,7 @@ class PrimaryStreamRenderer:
                     self._last_committed_turn_id is not None
                     and prev_turn.turn_id != self._last_committed_turn_id
                 )
-                or (
-                    prev_turn.items
-                    and prev_turn.items[0].item_id not in self._committed_item_ids
-                )
+                or (prev_turn.items and prev_turn.items[0].item_id not in self._committed_item_ids)
             ):
                 self._first_uncommitted_turn_idx = 0
                 self._last_committed_turn_id = None
@@ -482,6 +512,7 @@ class PrimaryStreamRenderer:
         if turn_id:
             self._committed_turn_headers.add(turn_id)
         self._has_committed_anything = True
+        self._last_commit_kind = "other"
 
     def _collect_commits_and_active(
         self,
@@ -570,6 +601,7 @@ class PrimaryStreamRenderer:
                             )
                             to_commit.append(render_text_ansi16(trunc, no_color=self._no_color))
                         self._has_committed_anything = True
+                        self._last_commit_kind = "other"
                     for it in entry:
                         self._committed_item_ids.add(it.item_id)
                 else:
@@ -590,7 +622,18 @@ class PrimaryStreamRenderer:
                 if is_cmd_turn
                 else (f"{turn_id}:{item.item_id}" if after_mach else (turn_id or ""))
             )
-            if can_commit and _is_item_sealed(item):
+            is_growable_tail = (
+                store.active_turn is not None
+                and turn_obj is store.active_turn
+                and turn_obj.ended_at is None
+                and bool(turn_obj.items)
+                and turn_obj.items[-1] is item
+                and (
+                    isinstance(item, SubagentGroupItem)
+                    or (isinstance(item, ToolRowItem) and item.verb in ("read", "search"))
+                )
+            )
+            if can_commit and _is_item_sealed(item) and not is_growable_tail:
                 if is_cmd_turn and self._has_committed_anything:
                     to_commit.append("")
                 if self._is_assistant_output_item(item):
@@ -603,13 +646,38 @@ class PrimaryStreamRenderer:
                         after_machinery=after_mach,
                     )
 
-                if isinstance(item, AssistantProseItem) and item.item_id in self._partial_prose_chars:
+                if (
+                    isinstance(item, AssistantProseItem)
+                    and item.item_id in self._partial_prose_chars
+                ):
                     prev_chars = self._partial_prose_chars.pop(item.item_id, 0)
                     rem_text = item.markdown_text[prev_chars:].strip("\n")
                     rem_lines = self._format_prose_slice_for_commit(item, rem_text)
                     to_commit.extend(rem_lines)
+                    if item.footer_chips:
+                        chip_t = render_footer_chips_line(
+                            item.footer_chips,
+                            cols=self._last_cols,
+                            glyphs=self._glyphs,
+                            no_color=self._no_color,
+                        )
+                        to_commit.append(
+                            render_text_ansi16(
+                                _sanitize_text_object(chip_t), no_color=self._no_color
+                            )
+                        )
+                    self._last_commit_kind = "other"
                 else:
                     to_commit.extend(self._format_sealed_item(item))
+                    if isinstance(
+                        item,
+                        (SandboxCellItem, ReasoningItem, ToolRowItem, SubagentGroupItem),
+                    ):
+                        self._last_commit_kind = (
+                            "closed_step" if self._is_closed_step_item(item) else "open_step"
+                        )
+                    else:
+                        self._last_commit_kind = "other"
                 self._committed_item_ids.add(item.item_id)
                 self._has_committed_anything = True
             else:
@@ -637,6 +705,7 @@ class PrimaryStreamRenderer:
                                 to_commit.append("")
                             to_commit.extend(chunk_lines)
                             self._has_committed_anything = True
+                            self._last_commit_kind = "other"
                         self._partial_prose_chars[item.item_id] = new_boundary
                 can_commit = False
                 active_entries.append(item)
@@ -722,7 +791,9 @@ class PrimaryStreamRenderer:
 
         return best
 
-    def _format_prose_slice_for_commit(self, item: AssistantProseItem, slice_text: str) -> list[str]:
+    def _format_prose_slice_for_commit(
+        self, item: AssistantProseItem, slice_text: str
+    ) -> list[str]:
         if not slice_text.strip():
             return []
         synthetic = AssistantProseItem(
@@ -1041,7 +1112,9 @@ class PrimaryStreamRenderer:
                 hdr_t = render_assistant_turn_header(
                     turn_agent,
                     cols=self._last_cols,
-                    model=store.world.model if store.world.model != self._last_header_model else None,
+                    model=store.world.model
+                    if store.world.model != self._last_header_model
+                    else None,
                     after_machinery=after_mach,
                     glyphs=self._glyphs,
                     no_color=self._no_color,
@@ -1066,7 +1139,10 @@ class PrimaryStreamRenderer:
                         ImageBlockItem,
                     ),
                 )
-                and not (isinstance(item, AssistantProseItem) and item.item_id in self._partial_prose_chars)
+                and not (
+                    isinstance(item, AssistantProseItem)
+                    and item.item_id in self._partial_prose_chars
+                )
             ):
                 body_tail.append(self._render_chrome(Text("")))
 

@@ -1102,9 +1102,7 @@ class AgentApp:
         turn_usage, session_usage = self._collect_plugin_usage(agent, turn_start_indices)
         terminal_image_settings = self._configured_terminal_images(agent)
         agent_display = getattr(agent, "display", None)
-        is_live_display = bool(
-            getattr(agent_display, "consumes_streamed_assistant_message", False)
-        )
+        is_live_display = bool(getattr(agent_display, "consumes_streamed_assistant_message", False))
         live_post_turn_line = getattr(agent_display, "show_plugin_post_user_turn", None)
         live_post_turn_images = getattr(agent_display, "show_plugin_post_user_turn_images", None)
 

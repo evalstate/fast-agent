@@ -355,7 +355,9 @@ async def test_background_wake_capable_agent_clean_shutdown_in_stream_and_screen
 
     async def _quick_headless_wb(self: WorkbenchApp, **_kw: Any) -> Any:
         async with self.run_test(size=(90, 28)) as pilot:
-            await pilot.pause(0.05)  # Let wake_task evaluate app.current_agent & app.is_turn_active!
+            await pilot.pause(
+                0.05
+            )  # Let wake_task evaluate app.current_agent & app.is_turn_active!
             await pilot.press("ctrl+d")
             await pilot.pause()
         return self.return_value
@@ -470,7 +472,7 @@ async def test_ctrl_o_interactive_screen_mode_sends_prompts_resizes_and_returns_
             narrow_w = turn_w.size.width
             resize_widths_observed.append((wide_w, narrow_w))
             assert narrow_w < wide_w
-            assert "python (sandbox)" in str(sbx_w.query_one("#sbx-header").render())
+            assert "ran python step" in str(sbx_w.query_one("#sbx-header").render())
 
             # Type a partial draft in full-screen mode and press Ctrl+O to switch back to stream!
             await pilot.press("d", "r", "a", "f", "t")
@@ -958,4 +960,3 @@ async def test_run_live_interactive_restores_displays_on_startup_error(
 
     assert agent.display is orig_agent_display
     assert agent.llm.display is orig_llm_display
-

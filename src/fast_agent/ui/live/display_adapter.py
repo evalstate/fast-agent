@@ -23,8 +23,8 @@ from fast_agent.ui.display_suppression import (
     display_tools_enabled,
 )
 from fast_agent.ui.live.hc_parser import parse_hc_shell_commands
-from fast_agent.ui.live.model import ImageBlockItem
-from fast_agent.ui.live.reducer import extract_sandbox_code_arg
+from fast_agent.ui.live.model import CompactionDelta, ImageBlockItem
+from fast_agent.ui.live.reducer import extract_sandbox_code_arg, project_tool_result_for_live
 from fast_agent.ui.live.styles import (
     make_link_style,
     render_trusted_markup_ansi16,
@@ -38,6 +38,8 @@ from fast_agent.ui.mermaid_utils import (
     detect_diagram_type,
     extract_mermaid_diagrams,
 )
+from fast_agent.ui.tool_previews import read_regular_text_file
+from fast_agent.utils.tool_names import normalize_tool_name
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
@@ -189,6 +191,32 @@ def _extract_call_tool_result_text(result: Any) -> str:
     if pid and pid not in base_text:
         return f"{base_text}\nprocess_id={pid}" if base_text else f"process_id={pid}"
     return base_text
+
+
+_LOCAL_EDIT_SERVERS: frozenset[str | None] = frozenset({None, "", "local", "acp_terminal"})
+_LOCAL_EDIT_TOOLS: frozenset[str] = frozenset({"edit_file", "replace_in_file", "str_replace"})
+_ANCHOR_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _locate_edit_anchor_line(
+    path_str: str,
+    new_string: str,
+    *,
+    cwd: Path | None = None,
+) -> int | None:
+    """Return 1-based start line of ``new_string`` in a regular file iff it appears exactly once."""
+    if not path_str or not new_string or "\x00" in path_str:
+        return None
+    target = Path(path_str)
+    if not target.is_absolute() and cwd is not None:
+        target = cwd / target
+    content = read_regular_text_file(target, max_bytes=_ANCHOR_MAX_BYTES)
+    if content is None:
+        return None
+    first_idx = content.find(new_string)
+    if first_idx == -1 or content.find(new_string, first_idx + 1) != -1:
+        return None
+    return 1 + content[:first_idx].count("\n")
 
 
 def _extract_message_text(message: Any) -> str:
@@ -391,9 +419,7 @@ class LivePtcToolTranscript:
             _record_result_images(self._reducer, result)
         return False
 
-    def start_shell(
-        self, call_id: str, arguments: Mapping[str, object] | None = None
-    ) -> bool:
+    def start_shell(self, call_id: str, arguments: Mapping[str, object] | None = None) -> bool:
         self._active_call_ids.add(call_id)
         self._reducer.start_sandbox_child_call(
             call_id,
@@ -508,59 +534,39 @@ class LiveDisplay(ConsoleDisplay):
             return None
         return LivePtcToolTranscript(self.reducer)
 
-    def show_tool_call(
+    def _render_tool_call(
         self,
-        tool_name: str,
-        tool_args: dict[str, Any] | None,
-        bottom_items: list[str] | None = None,
-        highlight_indexes: list[int] | None = None,
-        max_item_length: int | None = None,
-        name: str | None = None,
-        metadata: dict[str, Any] | None = None,
-        tool_call_id: str | None = None,
-        type_label: str | None = None,
-        source_label: str | None = None,
-        server_name: str | None = None,
+        request: ToolCallDisplayRequest,
+        *,
         request_count: int = 1,
-        show_hook_indicator: bool = False,
     ) -> None:
-        _ = (
-            bottom_items,
-            highlight_indexes,
-            max_item_length,
-            metadata,
-            type_label,
-            request_count,
-            show_hook_indicator,
-        )
-        if not display_tools_enabled():
-            return
-        agent = name or self.store.world.agent_name
-        if tool_name == PTC_TOOL_NAME:
-            code = extract_sandbox_code_arg(tool_args)
-            self.reducer.start_sandbox_cell(tool_call_id, code=code, agent_name=agent)
+        _ = request_count
+        agent = request.name or self.store.world.agent_name
+        if request.tool_name == PTC_TOOL_NAME:
+            code = extract_sandbox_code_arg(request.tool_args)
+            self.reducer.start_sandbox_cell(request.tool_call_id, code=code, agent_name=agent)
             return
 
-        if source_label == "PTC":
-            call_id = tool_call_id or f"ptc-{tool_name}"
+        if request.source_label == "PTC":
+            call_id = request.tool_call_id or f"ptc-{request.tool_name}"
             outer = outer_tool_call_id(call_id)
             parent_id = outer if outer != call_id else None
             self.reducer.start_sandbox_child_call(
                 call_id,
-                tool_name,
-                tool_args,
-                server_name=server_name,
+                request.tool_name,
+                request.tool_args,
+                server_name=request.server_name,
                 parent_tool_use_id=parent_id,
             )
             return
 
         self.reducer.start_tool_call(
-            tool_name,
-            tool_args,
-            tool_use_id=tool_call_id,
+            request.tool_name,
+            request.tool_args,
+            tool_use_id=request.tool_call_id,
             agent_name=agent,
-            server_name=server_name,
-            source_label=source_label,
+            server_name=request.server_name,
+            source_label=request.source_label,
         )
 
     def show_tool_result(
@@ -582,7 +588,6 @@ class LiveDisplay(ConsoleDisplay):
             app_integration_config,
             type_label,
             truncate_content,
-            server_name,
             show_hook_indicator,
         )
         if not display_tools_enabled():
@@ -612,15 +617,40 @@ class LiveDisplay(ConsoleDisplay):
                 )
             return
 
-        self.reducer.finish_tool_call(
+        proj = project_tool_result_for_live(result)
+        row = self.reducer.finish_tool_call(
             tool_call_id,
             tool_name=tool_name,
-            result_text=text,
-            is_error=is_error,
+            result_text=proj.text,
+            is_error=proj.is_error,
             duration_ms=timing_ms,
             source_label=source_label,
+            result_preview=proj.result_preview,
+            hide_output=proj.hide_output,
+            exit_code=proj.exit_code,
+            process_id=proj.process_id,
+            process_status=proj.process_status,
+            subagent_meta=proj.subagent_meta,
         )
-        if not is_error:
+        if row is not None and not proj.is_error:
+            effective_server = server_name if server_name is not None else row.server_name
+            base_tool = normalize_tool_name(row.tool_name) or row.tool_name.lower()
+            if effective_server in _LOCAL_EDIT_SERVERS and base_tool in _LOCAL_EDIT_TOOLS:
+                new_str = row.args.get("new_string") or row.args.get("new_text")
+                path_val = (
+                    row.args.get("path")
+                    or row.args.get("file_path")
+                    or (row.file_edit.paths[0] if row.file_edit and row.file_edit.paths else None)
+                )
+                if isinstance(new_str, str) and new_str and isinstance(path_val, str) and path_val:
+                    anchor = _locate_edit_anchor_line(
+                        path_val,
+                        new_str,
+                        cwd=self.reducer._resolve_preview_cwd(),
+                    )
+                    if anchor is not None:
+                        self.reducer.set_tool_anchor_line(row.item_id, anchor)
+        if not proj.is_error and not proj.hide_output:
             _record_result_images(
                 self.reducer,
                 result,
@@ -656,7 +686,10 @@ class LiveDisplay(ConsoleDisplay):
         if active_cell is not None and active_cell.state == "executing":
             cid = tool_call_id or "search_tools"
             self.reducer.start_sandbox_child_call(
-                cid, "search_tools", arguments, parent_tool_use_id=parent_id or active_cell.tool_use_id
+                cid,
+                "search_tools",
+                arguments,
+                parent_tool_use_id=parent_id or active_cell.tool_use_id,
             )
             self.reducer.finish_sandbox_child_call(cid, result_text=result_text)
         else:
@@ -778,7 +811,6 @@ class LiveDisplay(ConsoleDisplay):
         show_reprint_banner: bool = False,
     ) -> None:
         _ = (
-            bottom_items,
             highlight_indexes,
             max_item_length,
             render_markdown,
@@ -787,22 +819,79 @@ class LiveDisplay(ConsoleDisplay):
         )
         if not display_chat_enabled():
             return
+        text = _extract_message_text(message_text)
+        if isinstance(name, str) and (name == "subagent" or name.startswith("subagent:")):
+            sub_label = name[len("subagent:") :].strip() if name.startswith("subagent:") else None
+            child_session_id: str | None = None
+            for entry in bottom_items or ():
+                cleaned = str(entry).strip()
+                if cleaned.lower().startswith("session "):
+                    sid = cleaned[len("session ") :].strip()
+                    if sid:
+                        child_session_id = sid
+                        break
+            first_line = ""
+            for raw_line in text.splitlines():
+                stripped = raw_line.strip()
+                if stripped:
+                    first_line = stripped[:160]
+                    break
+            if self.reducer.attach_subagent_receipt(
+                label=sub_label,
+                child_session_id=child_session_id,
+                result_line=first_line,
+            ):
+                return
         target_agent = name or self.store.world.agent_name
         if model:
             self.reducer.set_model(model, notify=False)
         if isinstance(pre_content, Text) and pre_content.plain.strip():
             self.reducer.add_rich_block(pre_content, agent_name=target_agent)
-        text = _extract_message_text(message_text)
+        web_chips: list[str] = []
+        for item in bottom_items or ():
+            clean_chip = str(item).strip()
+            if (
+                clean_chip.lower().startswith(("web_search", "web_fetch"))
+                and clean_chip not in web_chips
+            ):
+                web_chips.append(clean_chip)
+        try:
+            from fast_agent.types import PromptMessageExtended as _PME
+            from fast_agent.ui.citation_display import web_tool_badges
+
+            if isinstance(message_text, _PME):
+                for badge in web_tool_badges(message_text):
+                    if badge not in web_chips:
+                        web_chips.append(badge)
+        except Exception:
+            pass
         if text:
-            self.reducer.finalize_prose(text, agent_name=target_agent)
+            self.reducer.finalize_prose(
+                text,
+                agent_name=target_agent,
+                footer_chips=web_chips or None,
+            )
         _record_message_images(
             self.reducer,
             message_text,
             agent_name=target_agent,
         )
         if isinstance(additional_message, Text) and additional_message.plain.strip():
-            self.reducer.add_rich_block(additional_message, agent_name=target_agent)
+            add_plain = additional_message.plain.strip()
+            if add_plain != "The assistant requested shell access":
+                if web_chips and text and add_plain.lower().startswith("web activity:"):
+                    pass
+                else:
+                    self.reducer.add_rich_block(additional_message, agent_name=target_agent)
         self.show_mermaid_diagrams_from_message_text(message_text)
+
+    def attach_assistant_footer_chips(
+        self,
+        chips: Sequence[str],
+        *,
+        agent_name: str | None = None,
+    ) -> None:
+        self.reducer.attach_assistant_footer_chips(chips, agent_name=agent_name)
 
     def show_system_message(
         self,
@@ -827,9 +916,16 @@ class LiveDisplay(ConsoleDisplay):
             plain = sanitized.plain.strip()
             if not plain:
                 return
+            if plain == "The assistant requested shell access":
+                return
+            if plain.startswith("Agents have shell (") and " | " in plain:
+                plain = plain.replace(" | ", " · ")
+                sanitized = Text(sanitized.plain.replace(" | ", " · "), style=sanitized.style)
             plain_lower = plain.lower()
             is_auto_compact = "auto-compact" in plain_lower
-            has_links = any(bool(s.style and getattr(s.style, "link", None)) for s in sanitized.spans)
+            has_links = any(
+                bool(s.style and getattr(s.style, "link", None)) for s in sanitized.spans
+            )
             if "\n" in plain or has_links:
                 self.reducer.add_rich_block(sanitized, agent_name=self.store.world.agent_name)
                 if is_auto_compact:
@@ -840,6 +936,9 @@ class LiveDisplay(ConsoleDisplay):
                             "sending" if self.store.active_turn is not None else "idle",
                             "",
                         )
+                return
+            if plain_lower.startswith("web activity:"):
+                self.reducer.add_notice("web", plain)
                 return
             if is_auto_compact:
                 self.reducer.add_notice("compaction", plain)
@@ -856,6 +955,9 @@ class LiveDisplay(ConsoleDisplay):
         text = _extract_message_text(content).strip()
         if text:
             text_lower = text.lower()
+            if text_lower.startswith("web activity:"):
+                self.reducer.add_notice("web", text)
+                return
             if "auto-compact" in text_lower:
                 self.reducer.add_notice("compaction", text)
                 if "compacting history" in text_lower:
@@ -867,6 +969,40 @@ class LiveDisplay(ConsoleDisplay):
                     )
                 return
             self.reducer.add_notice("info", text)
+
+    def show_compaction_result(
+        self,
+        result: Any,
+        *,
+        agent_name: str | None = None,
+    ) -> None:
+        _ = agent_name
+        if not display_status_enabled():
+            return
+        is_native = bool(getattr(result, "is_native", False))
+        tokens_before = int(getattr(result, "tokens_before", None) or 0)
+        tokens_after_raw = getattr(result, "tokens_after_estimate", None)
+        tokens_after = None if is_native or tokens_after_raw is None else int(tokens_after_raw)
+        window_raw = getattr(result, "context_window", None)
+        window = int(window_raw) if window_raw is not None else None
+        archive_raw = getattr(result, "archive_file", None) or getattr(result, "archive_path", None)
+        strategy_raw = getattr(result, "strategy", "")
+        strategy = (
+            str(strategy_raw.value) if hasattr(strategy_raw, "value") else str(strategy_raw or "")
+        )
+        checkpoint_raw = getattr(result, "checkpoint_bytes", None)
+        delta = CompactionDelta(
+            tokens_before=tokens_before,
+            tokens_after=tokens_after,
+            window=window,
+            messages_before=int(getattr(result, "messages_before", 0) or 0),
+            messages_after=int(getattr(result, "messages_after", 0) or 0),
+            archive_file=str(archive_raw) if archive_raw else None,
+            strategy=strategy,
+            native=is_native,
+            checkpoint_bytes=int(checkpoint_raw) if checkpoint_raw is not None else None,
+        )
+        self.reducer.add_compaction_notice(delta)
 
     def show_mcp_ui_links(self, links: Sequence[Any]) -> None:
         g = resolve_glyph_set()
@@ -1096,9 +1232,8 @@ class LiveProgressBusListener(EventListener):
                     )
                 else:
                     progress_text = ""
-                known_cmd = (
-                    (progress_event.process_command or "").strip()
-                    or (self.reducer.get_process_command(pid) or "")
+                known_cmd = (progress_event.process_command or "").strip() or (
+                    self.reducer.get_process_command(pid) or ""
                 )
                 self.reducer.upsert_background_task(
                     pid,

@@ -44,7 +44,12 @@ def prompt_mark_sequence(
     if not code:
         return ""
 
-    if unwrap_tty_stream(sys.stdout if stream is None else stream, allow_control_fallback=stream is None) is None:
+    if (
+        unwrap_tty_stream(
+            sys.stdout if stream is None else stream, allow_control_fallback=stream is None
+        )
+        is None
+    ):
         return ""
 
     resolved_settings = settings or get_settings()

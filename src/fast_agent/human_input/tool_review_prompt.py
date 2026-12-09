@@ -356,7 +356,9 @@ def build_session_rule(
         stripped = _strip_tool_prefix(explicit, tool_base)
         if stripped != canonical:
             return None
-    prefix_label = f"{server_key}:{tool_base}" if server_key not in _LOCAL_SERVER_KEYS else tool_base
+    prefix_label = (
+        f"{server_key}:{tool_base}" if server_key not in _LOCAL_SERVER_KEYS else tool_base
+    )
     return SessionRule(
         plugin_name=plugin_name,
         server_key=server_key,

@@ -149,8 +149,10 @@ async def test_preconnected_mcp_callback_routes_only_to_owning_live_session(
         aggregator=cast("Any", agg_other),
         context=shared_ctx,
     )
-    assert runtime_live.elicitation_callback is not None
-    assert runtime_other.elicitation_callback is not None
+    cb_live = runtime_live.elicitation_callback
+    cb_other = runtime_other.elicitation_callback
+    assert cb_live is not None
+    assert cb_other is not None
 
     # Simulate MCP client background receive tasks started BEFORE Live entered.
     trigger_live = asyncio.Event()
@@ -158,7 +160,7 @@ async def test_preconnected_mcp_callback_routes_only_to_owning_live_session(
     trigger_after_exit = asyncio.Event()
     params = ElicitRequestFormParams(
         message="Enter value",
-        requestedSchema={
+        requested_schema={
             "type": "object",
             "properties": {"value": {"type": "string"}},
             "required": ["value"],
@@ -167,14 +169,14 @@ async def test_preconnected_mcp_callback_routes_only_to_owning_live_session(
 
     async def recv_loop_live() -> tuple[Any, Any]:
         await trigger_live.wait()
-        first = await runtime_live.elicitation_callback(cast("Any", None), params)
+        first = await cb_live(cast("Any", None), params)
         await trigger_after_exit.wait()
-        second = await runtime_live.elicitation_callback(cast("Any", None), params)
+        second = await cb_live(cast("Any", None), params)
         return first, second
 
     async def recv_loop_other() -> Any:
         await trigger_other.wait()
-        return await runtime_other.elicitation_callback(cast("Any", None), params)
+        return await cb_other(cast("Any", None), params)
 
     task_live = asyncio.create_task(recv_loop_live())
     task_other = asyncio.create_task(recv_loop_other())
@@ -243,12 +245,13 @@ async def test_callback_runtime_without_explicit_owner_does_not_match_global_con
         aggregator=None,
         context=None,
     )
-    assert runtime.elicitation_callback is not None
+    cb = runtime.elicitation_callback
+    assert cb is not None
 
     ready = asyncio.Event()
     params = ElicitRequestFormParams(
         message="Prompt",
-        requestedSchema={
+        requested_schema={
             "type": "object",
             "properties": {"value": {"type": "string"}},
             "required": ["value"],
@@ -257,7 +260,7 @@ async def test_callback_runtime_without_explicit_owner_does_not_match_global_con
 
     async def bg_receive() -> Any:
         await ready.wait()
-        return await runtime.elicitation_callback(cast("Any", None), params)
+        return await cb(cast("Any", None), params)
 
     task = asyncio.create_task(bg_receive())
     await asyncio.sleep(0)

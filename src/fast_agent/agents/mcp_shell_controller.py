@@ -1059,9 +1059,8 @@ class McpShellController:
                 with suppress(Exception):
                     notice = format_shell_notice(self.shell_access_modes, self.shell_runtime)
                     host_display = getattr(self._host, "display", None)
-                    if (
-                        host_display is not None
-                        and getattr(host_display, "manages_terminal_viewport", False)
+                    if host_display is not None and getattr(
+                        host_display, "manages_terminal_viewport", False
                     ):
                         host_display.show_status_message(notice)
                     else:

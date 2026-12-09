@@ -188,6 +188,113 @@ def _smart_post_edit_cursor(initial_text: str, edited_text: str, prev_cursor: in
     return len(edited_text) - suffix
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedEditorLaunch:
+    clamped_cursor: int
+    editor_bin: str
+    editor_label: str
+    temp_file_path: str
+    argv: list[str]
+
+
+def _aborted_editor_outcome(
+    initial_text: str,
+    clamped_cursor: int,
+    *,
+    editor_label: str,
+    error: str | None = None,
+) -> EditorOutcome:
+    return EditorOutcome(
+        text=initial_text,
+        cursor=clamped_cursor,
+        changed=False,
+        aborted=True,
+        error=error,
+        editor_label=editor_label,
+    )
+
+
+def _prepare_editor_launch(
+    initial_text: str,
+    *,
+    cursor: int | None,
+    env: Mapping[str, str] | None,
+) -> _PreparedEditorLaunch | EditorOutcome:
+    clamped_cursor = len(initial_text) if cursor is None else max(0, min(len(initial_text), cursor))
+
+    editor_cmd, cmd_error, editor_label = _resolve_editor_command(env)
+    if editor_cmd is None:
+        return _aborted_editor_outcome(
+            initial_text,
+            clamped_cursor,
+            editor_label=editor_label,
+            error=cmd_error,
+        )
+
+    temp_file_path, tmp_error = _create_editor_temp_file(initial_text)
+    if temp_file_path is None:
+        return _aborted_editor_outcome(
+            initial_text,
+            clamped_cursor,
+            editor_label=editor_label,
+            error=tmp_error,
+        )
+
+    line, col = offset_to_line_col(initial_text, clamped_cursor)
+    _, byte_col = offset_to_line_byte_col(initial_text, clamped_cursor)
+    argv = build_editor_argv(editor_cmd, temp_file_path, line=line, col=col, byte_col=byte_col)
+    return _PreparedEditorLaunch(
+        clamped_cursor=clamped_cursor,
+        editor_bin=editor_cmd[0],
+        editor_label=editor_label,
+        temp_file_path=temp_file_path,
+        argv=argv,
+    )
+
+
+def _extract_editor_error_outcome(
+    exc: Exception,
+    *,
+    initial_text: str,
+    launch: _PreparedEditorLaunch,
+) -> EditorOutcome:
+    if isinstance(exc, FileNotFoundError):
+        error_msg = (
+            f"Error: Editor command '{launch.editor_bin}' not found. "
+            f"Please set $VISUAL or $EDITOR correctly, or install '{launch.editor_bin}'."
+        )
+    elif isinstance(exc, OSError):
+        error_msg = f"Error: Could not launch editor '{launch.editor_bin}': {exc}"
+    else:
+        error_msg = f"An unexpected error occurred while launching or using the editor: {exc}"
+    return _aborted_editor_outcome(
+        initial_text,
+        launch.clamped_cursor,
+        editor_label=launch.editor_label,
+        error=error_msg,
+    )
+
+
+def _finalize_editor_outcome(
+    initial_text: str,
+    raw_edited: str,
+    launch: _PreparedEditorLaunch,
+) -> EditorOutcome:
+    edited = _normalize_editor_output(raw_edited, initial_text)
+    changed = edited != initial_text
+    cleared = bool(initial_text.strip() and not edited.strip())
+    next_cursor = _smart_post_edit_cursor(initial_text, edited, launch.clamped_cursor)
+    return EditorOutcome(
+        text=edited,
+        cursor=next_cursor,
+        changed=changed,
+        aborted=False,
+        cleared=cleared,
+        error=None,
+        editor_label=launch.editor_label,
+    )
+
+
 def edit_text_in_editor(
     initial_text: str = "",
     *,
@@ -199,83 +306,23 @@ def edit_text_in_editor(
     Never prints to stdout/stderr so raw-TTY stream sessions and alt-screen apps
     can render errors calmly in their own status/toast surface.
     """
-    clamped_cursor = (
-        len(initial_text) if cursor is None else max(0, min(len(initial_text), cursor))
-    )
-
-    editor_cmd, cmd_error, editor_label = _resolve_editor_command(env)
-    if editor_cmd is None:
-        return EditorOutcome(
-            text=initial_text,
-            cursor=clamped_cursor,
-            changed=False,
-            aborted=True,
-            error=cmd_error,
-            editor_label=editor_label,
-        )
-
-    temp_file_path, tmp_error = _create_editor_temp_file(initial_text)
-    if temp_file_path is None:
-        return EditorOutcome(
-            text=initial_text,
-            cursor=clamped_cursor,
-            changed=False,
-            aborted=True,
-            error=tmp_error,
-            editor_label=editor_label,
-        )
-
-    line, col = offset_to_line_col(initial_text, clamped_cursor)
-    _, byte_col = offset_to_line_byte_col(initial_text, clamped_cursor)
-    argv = build_editor_argv(editor_cmd, temp_file_path, line=line, col=col, byte_col=byte_col)
+    prepared = _prepare_editor_launch(initial_text, cursor=cursor, env=env)
+    if isinstance(prepared, EditorOutcome):
+        return prepared
 
     proc: subprocess.Popen[bytes] | None = None
     try:
-        if env is None:
-            proc = subprocess.Popen(argv)
-        else:
-            proc = subprocess.Popen(argv, env=dict(env))
-        returncode = proc.wait()
-        if returncode != 0:
-            return EditorOutcome(
-                text=initial_text,
-                cursor=clamped_cursor,
-                changed=False,
-                aborted=True,
-                error=None,
-                editor_label=editor_label,
+        proc_env = None if env is None else dict(env)
+        proc = subprocess.Popen(prepared.argv, env=proc_env)
+        if proc.wait() != 0:
+            return _aborted_editor_outcome(
+                initial_text,
+                prepared.clamped_cursor,
+                editor_label=prepared.editor_label,
             )
-        raw_edited = Path(temp_file_path).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return EditorOutcome(
-            text=initial_text,
-            cursor=clamped_cursor,
-            changed=False,
-            aborted=True,
-            error=(
-                f"Error: Editor command '{editor_cmd[0]}' not found. "
-                f"Please set $VISUAL or $EDITOR correctly, or install '{editor_cmd[0]}'."
-            ),
-            editor_label=editor_label,
-        )
-    except OSError as exc:
-        return EditorOutcome(
-            text=initial_text,
-            cursor=clamped_cursor,
-            changed=False,
-            aborted=True,
-            error=f"Error: Could not launch editor '{editor_cmd[0]}': {exc}",
-            editor_label=editor_label,
-        )
+        raw_edited = Path(prepared.temp_file_path).read_text(encoding="utf-8")
     except Exception as exc:
-        return EditorOutcome(
-            text=initial_text,
-            cursor=clamped_cursor,
-            changed=False,
-            aborted=True,
-            error=f"An unexpected error occurred while launching or using the editor: {exc}",
-            editor_label=editor_label,
-        )
+        return _extract_editor_error_outcome(exc, initial_text=initial_text, launch=prepared)
     finally:
         if proc is not None and proc.poll() is None:
             try:
@@ -287,22 +334,9 @@ def edit_text_in_editor(
                     proc.wait(timeout=1.0)
                 except Exception:
                     pass
-        _remove_editor_temp_file(temp_file_path)
+        _remove_editor_temp_file(prepared.temp_file_path)
 
-    edited = _normalize_editor_output(raw_edited, initial_text)
-    changed = edited != initial_text
-    cleared = bool(initial_text.strip() and not edited.strip())
-    next_cursor = _smart_post_edit_cursor(initial_text, edited, clamped_cursor)
-
-    return EditorOutcome(
-        text=edited,
-        cursor=next_cursor,
-        changed=changed,
-        aborted=False,
-        cleared=cleared,
-        error=None,
-        editor_label=editor_label,
-    )
+    return _finalize_editor_outcome(initial_text, raw_edited, prepared)
 
 
 async def _terminate_async_process(proc: asyncio.subprocess.Process) -> None:
@@ -344,102 +378,29 @@ async def edit_in_external_editor_async(
     is terminated (and killed if needed) and reaped BEFORE ``CancelledError`` escapes,
     so a suspended TUI never resumes raw mode while the editor still owns stdin.
     """
-    clamped_cursor = (
-        len(initial_text) if cursor is None else max(0, min(len(initial_text), cursor))
-    )
-
-    editor_cmd, cmd_error, editor_label = _resolve_editor_command(env)
-    if editor_cmd is None:
-        return EditorOutcome(
-            text=initial_text,
-            cursor=clamped_cursor,
-            changed=False,
-            aborted=True,
-            error=cmd_error,
-            editor_label=editor_label,
-        )
-
-    temp_file_path, tmp_error = _create_editor_temp_file(initial_text)
-    if temp_file_path is None:
-        return EditorOutcome(
-            text=initial_text,
-            cursor=clamped_cursor,
-            changed=False,
-            aborted=True,
-            error=tmp_error,
-            editor_label=editor_label,
-        )
-
-    line, col = offset_to_line_col(initial_text, clamped_cursor)
-    _, byte_col = offset_to_line_byte_col(initial_text, clamped_cursor)
-    argv = build_editor_argv(editor_cmd, temp_file_path, line=line, col=col, byte_col=byte_col)
+    prepared = _prepare_editor_launch(initial_text, cursor=cursor, env=env)
+    if isinstance(prepared, EditorOutcome):
+        return prepared
 
     proc: asyncio.subprocess.Process | None = None
     try:
-        if env is None:
-            proc = await asyncio.create_subprocess_exec(*argv)
-        else:
-            proc = await asyncio.create_subprocess_exec(*argv, env=dict(env))
-        returncode = await proc.wait()
-        if returncode != 0:
-            return EditorOutcome(
-                text=initial_text,
-                cursor=clamped_cursor,
-                changed=False,
-                aborted=True,
-                error=None,
-                editor_label=editor_label,
+        proc_env = None if env is None else dict(env)
+        proc = await asyncio.create_subprocess_exec(*prepared.argv, env=proc_env)
+        if await proc.wait() != 0:
+            return _aborted_editor_outcome(
+                initial_text,
+                prepared.clamped_cursor,
+                editor_label=prepared.editor_label,
             )
-        raw_edited = Path(temp_file_path).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return EditorOutcome(
-            text=initial_text,
-            cursor=clamped_cursor,
-            changed=False,
-            aborted=True,
-            error=(
-                f"Error: Editor command '{editor_cmd[0]}' not found. "
-                f"Please set $VISUAL or $EDITOR correctly, or install '{editor_cmd[0]}'."
-            ),
-            editor_label=editor_label,
-        )
-    except OSError as exc:
-        return EditorOutcome(
-            text=initial_text,
-            cursor=clamped_cursor,
-            changed=False,
-            aborted=True,
-            error=f"Error: Could not launch editor '{editor_cmd[0]}': {exc}",
-            editor_label=editor_label,
-        )
+        raw_edited = Path(prepared.temp_file_path).read_text(encoding="utf-8")
     except Exception as exc:
-        return EditorOutcome(
-            text=initial_text,
-            cursor=clamped_cursor,
-            changed=False,
-            aborted=True,
-            error=f"An unexpected error occurred while launching or using the editor: {exc}",
-            editor_label=editor_label,
-        )
+        return _extract_editor_error_outcome(exc, initial_text=initial_text, launch=prepared)
     finally:
         if proc is not None and proc.returncode is None:
             await _terminate_async_process(proc)
-        _remove_editor_temp_file(temp_file_path)
+        _remove_editor_temp_file(prepared.temp_file_path)
 
-    edited = _normalize_editor_output(raw_edited, initial_text)
-    changed = edited != initial_text
-    cleared = bool(initial_text.strip() and not edited.strip())
-    next_cursor = _smart_post_edit_cursor(initial_text, edited, clamped_cursor)
-
-    return EditorOutcome(
-        text=edited,
-        cursor=next_cursor,
-        changed=changed,
-        aborted=False,
-        cleared=cleared,
-        error=None,
-        editor_label=editor_label,
-    )
+    return _finalize_editor_outcome(initial_text, raw_edited, prepared)
 
 
 def get_text_from_editor(initial_text: str = "") -> str:

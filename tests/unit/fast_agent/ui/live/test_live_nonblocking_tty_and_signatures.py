@@ -168,7 +168,9 @@ async def test_assistant_prose_inplace_streaming_cursor_and_resize_reflow() -> N
         await pilot.pause()
 
         same_payload = prose_widget.query_one(PayloadStatic)
-        assert id(same_payload) == first_id, "PayloadStatic should update in-place without remove_children/mount churn"
+        assert id(same_payload) == first_id, (
+            "PayloadStatic should update in-place without remove_children/mount churn"
+        )
 
         # Resize window mid-stream from 110 cols -> 64 cols -> 96 cols and ensure app stays responsive
         await pilot.resize_terminal(64, 24)
@@ -281,8 +283,12 @@ def test_authentic_braille_pulse_and_flashing_dot_signatures() -> None:
     assert "─" not in cloud_peak.plain
     assert cloud_peak.plain.startswith("▏⣿⣿⣿⣿⣿⣿⣿▕ running · ")
     # Mid-condensation frames in cycle 0 vs cycle 1 take freshly seeded organic paths
-    c0 = render_phase_ribbon(store.world, store.active_turn, cols=90, tick=10, glyphs=UNICODE_GLYPHS)
-    c1 = render_phase_ribbon(store.world, store.active_turn, cols=90, tick=10 + 59, glyphs=UNICODE_GLYPHS)
+    c0 = render_phase_ribbon(
+        store.world, store.active_turn, cols=90, tick=10, glyphs=UNICODE_GLYPHS
+    )
+    c1 = render_phase_ribbon(
+        store.world, store.active_turn, cols=90, tick=10 + 59, glyphs=UNICODE_GLYPHS
+    )
     assert c0 is not None and c1 is not None
     assert c0.plain[:9] != c1.plain[:9]
 
@@ -371,7 +377,9 @@ async def test_normal_bracketed_paste_into_composer_and_transcript_never_crashes
         await asyncio.wait_for(sheet_task, timeout=2.0)
 
 
-def test_stream_session_exact_hardware_cursor_and_ptc_inline_image(tmp_path: os.PathLike[str]) -> None:
+def test_stream_session_exact_hardware_cursor_and_ptc_inline_image(
+    tmp_path: os.PathLike[str],
+) -> None:
     """Verify exact (row, col) cursor placement in `--live=stream` and inline PTC image extraction."""
     import base64
     from io import BytesIO
@@ -421,7 +429,9 @@ def test_stream_session_exact_hardware_cursor_and_ptc_inline_image(tmp_path: os.
     session._buffer = ""
     session._cursor = 0
     reducer.begin_turn("make a cat", agent_name="dev")
-    reducer.start_sandbox_cell("tu-1", code="r = await generate_image(prompt='cat')", agent_name="dev")
+    reducer.start_sandbox_cell(
+        "tu-1", code="r = await generate_image(prompt='cat')", agent_name="dev"
+    )
     # Simulate active turn task
     import fast_agent.ui.live.stream_renderer as sr_mod
 
@@ -446,10 +456,14 @@ def test_stream_session_exact_hardware_cursor_and_ptc_inline_image(tmp_path: os.
 
     display = LiveDisplay(store, reducer)
     ptc_tx = display.ptc_tool_display("dev")
-    ptc_tx.start(SimpleNamespace(destination=None, name="generate_image"), None, {"prompt": "cat"}, "c-img")
+    ptc_tx.start(
+        SimpleNamespace(destination=None, name="generate_image"), None, {"prompt": "cat"}, "c-img"
+    )
     ptc_tx.finish(
         "c-img",
-        result=CallToolResult(content=[ImageContent(type="image", data=png_b64, mimeType="image/png")]),
+        result=CallToolResult(
+            content=[ImageContent(type="image", data=png_b64, mimeType="image/png")]
+        ),
         timing_ms=120.0,
     )
     reducer.finish_sandbox_cell(

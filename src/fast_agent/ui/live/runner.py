@@ -550,6 +550,29 @@ async def run_live_interactive(
                 reducer.hydrate_from_history(history, agent_name=default_agent)
 
         progress_display.stop()
+        loop = asyncio.get_running_loop()
+
+        observer_active = True
+
+        def _deliver_subagent_progress(event: Any) -> None:
+            if not observer_active:
+                return
+            reducer.upsert_subagent_progress(event)
+
+        def _on_progress_event(event: Any) -> None:
+            if not observer_active or getattr(event, "tool_event", None) != "subagent_monitor":
+                return
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                _deliver_subagent_progress(event)
+            else:
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_deliver_subagent_progress, event)
+
+        stack.enter_context(progress_display.observe(_on_progress_event))
         ensure_blocking_tty_outputs()
         ensure_blocking_console()
         # Pre-warm terminal graphics capabilities (Kitty TGP / Sixel / cell size) BEFORE
@@ -665,9 +688,13 @@ async def run_live_interactive(
                     with suppress(OSError, ValueError):
                         if sys.stdout.isatty():
                             real_sz = os.get_terminal_size(sys.stdout.fileno())
-                            if "LINES" in os.environ and os.environ.get("LINES") != str(real_sz.lines):
+                            if "LINES" in os.environ and os.environ.get("LINES") != str(
+                                real_sz.lines
+                            ):
                                 os.environ.pop("LINES", None)
-                            if "COLUMNS" in os.environ and os.environ.get("COLUMNS") != str(real_sz.columns):
+                            if "COLUMNS" in os.environ and os.environ.get("COLUMNS") != str(
+                                real_sz.columns
+                            ):
                                 os.environ.pop("COLUMNS", None)
 
                     wb_shortcuts = controller.build_shortcut_callbacks()
@@ -690,9 +717,11 @@ async def run_live_interactive(
                             prompt_provider=prompt_provider,
                             reducer=reducer,
                             get_agent_name=lambda: controller.current_agent,
-                            is_idle=lambda: not app.is_turn_active
-                            and not app.is_suspended_for_shell
-                            and store.active_elicitation is None,
+                            is_idle=lambda: (
+                                not app.is_turn_active
+                                and not app.is_suspended_for_shell
+                                and store.active_elicitation is None
+                            ),
                             dispatch_wake_payload=app.dispatch_wake_payload,
                         )
                     )
@@ -739,6 +768,7 @@ async def run_live_interactive(
                     final_exit_reason = wb_res
                     break
         finally:
+            observer_active = False
             with suppress(Exception):
                 event_bus.remove_listener(progress_listener_name)
             if wake_task is not None and not wake_task.done():
@@ -908,9 +938,11 @@ async def _run_stream_mode(
             prompt_provider=controller.prompt_provider,
             reducer=controller.reducer,
             get_agent_name=lambda: controller.current_agent,
-            is_idle=lambda: not stream_session.is_turn_active
-            and not stream_session._suspended_for_overlay
-            and controller.store.active_elicitation is None,
+            is_idle=lambda: (
+                not stream_session.is_turn_active
+                and not stream_session._suspended_for_overlay
+                and controller.store.active_elicitation is None
+            ),
             dispatch_wake_payload=lambda payload: stream_session._start_turn(payload),
         )
     )

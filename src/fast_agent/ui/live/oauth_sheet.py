@@ -20,6 +20,7 @@ from fast_agent.ui.live.sheet_host import (
     PasteEvent,
     SheetStep,
     TextEvent,
+    apply_single_line_edit_key,
 )
 from fast_agent.ui.live.styles import make_link_style, resolve_glyph_set, resolve_style
 from fast_agent.ui.sheet_primitives import SheetFrame, SheetRow
@@ -273,49 +274,13 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
                 return self._open_auth_url()
             if k == "ctrl_y":
                 return self._copy_auth_url()
-            if k == "left":
-                self._caret = max(0, self._caret - 1)
-                return SheetStep()
-            if k == "right":
-                self._caret = min(len(self._value), self._caret + 1)
-                return SheetStep()
-            if k in ("home", "ctrl_a"):
-                self._caret = 0
-                return SheetStep()
-            if k in ("end", "ctrl_e"):
-                self._caret = len(self._value)
-                return SheetStep()
-            if k == "backspace":
-                if self._caret > 0:
-                    self._value = self._value[: self._caret - 1] + self._value[self._caret :]
-                    self._caret -= 1
+            edited = apply_single_line_edit_key(
+                self._value, self._caret, k, clear_all_at_zero_ctrl_u=True
+            )
+            if edited is not None:
+                self._value, self._caret, mutated = edited
+                if mutated:
                     self._clear_feedback()
-                return SheetStep()
-            if k == "delete":
-                if self._caret < len(self._value):
-                    self._value = self._value[: self._caret] + self._value[self._caret + 1 :]
-                    self._clear_feedback()
-                return SheetStep()
-            if k == "ctrl_u":
-                if self._caret > 0:
-                    self._value = self._value[self._caret :]
-                    self._caret = 0
-                else:
-                    self._value = ""
-                    self._caret = 0
-                self._clear_feedback()
-                return SheetStep()
-            if k == "ctrl_k":
-                self._value = self._value[: self._caret]
-                self._clear_feedback()
-                return SheetStep()
-            if k == "ctrl_w":
-                before = self._value[: self._caret].rstrip()
-                idx = before.rfind(" ")
-                new_before = before[: idx + 1] if idx != -1 else ""
-                self._value = new_before + self._value[self._caret :]
-                self._caret = len(new_before)
-                self._clear_feedback()
                 return SheetStep()
             return None
 
