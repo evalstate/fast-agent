@@ -233,10 +233,20 @@ When upgrading any dependency listed below:
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
 
 - **Targeted Monty gap hints (`src/fast_agent/ptc/runtime.py`)**
-  - `_sandbox_gap_hint()` and `_syntax_error_result()` emit targeted hints for
-    `Path.home()`, `open(..., "x")` exclusive creation mode, and
-    `Source is too deeply nested`.
-  - Check on upgrade: remove individual hints as upstream Monty adds `Path.home()`,
-    exclusive file creation mode, or raises the parser nesting limit.
+  - `_sandbox_gap_hint()` and `_syntax_error_result()` match `pydantic-monty 1.7.0`
+    error strings and emit concise 1-line hints for:
+    - `Path.home()`, `open(..., "x")` exclusive creation mode, and
+      `Source is too deeply nested`;
+    - `ModuleNotFoundError: No module named 'subprocess'` (`type_check=False`) and
+      unavailable stdlib imports (`io`, `string`, `difflib`, `heapq`, `struct`);
+    - `NotImplementedError: The monty syntax parser does not yet support ...`
+      (`del`, `yield`, method decorators `classmethod`/`staticmethod`/`property`,
+      `async for`, `try*/except*`);
+    - `Name \`super\`/\`staticmethod\`/\`classmethod\` used when not defined` and
+      `NameError: name 'super'/'staticmethod'/'classmethod' is not defined`;
+    - `TypeError: Monty does not support subclassing ...`.
+  - Check on upgrade: re-run the real-Monty hint tests and remove or narrow
+    individual matchers as upstream Monty adds support for those constructs or
+    changes its error wording.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`,
     `tests/unit/fast_agent/ptc/test_ptc_runtime.py`.

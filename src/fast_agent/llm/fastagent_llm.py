@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import json
 import os
+import random
 import sys
 import time
 import traceback
@@ -120,6 +121,7 @@ _RETRYABLE_PROVIDER_KEY_ERROR_TERMS = (
 )
 _NON_RETRYABLE_CONTEXT_ERROR_CODES = ("context_length_exceeded",)
 _NON_RETRYABLE_REQUEST_ERROR_CODES = (*_NON_RETRYABLE_CONTEXT_ERROR_CODES, "model_not_supported")
+_RETRYABLE_CLIENT_ERROR_STATUSES = frozenset({408, 409, 429})
 
 # Forward reference for type annotations
 if TYPE_CHECKING:
@@ -279,6 +281,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         self._stream_listeners_muted = False
         self.retry_count = self._resolve_retry_count()
         self.retry_backoff_seconds: float = 10.0
+        self._retry_jitter: Callable[[float, float], float] = random.uniform
         self._provider_managed_mcp_state = ProviderManagedMCPState()
 
     @staticmethod
@@ -796,7 +799,11 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 if provider_policy_code(e):
                     last_error = e
                     break
-                if self._is_fatal_retry_error(e):
+                if self._is_fatal_retry_error(
+                    e,
+                    provider=getattr(self, "provider", None),
+                    stream_events_received=self._stream_failure_events_received,
+                ):
                     raise
 
                 last_error = e
@@ -815,7 +822,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                             stream_events_received=self._stream_failure_events_received,
                         )
                     )
-                    await self._wait_before_retry(e, attempt=attempt, retries=retries)
+                    await self._wait_before_retry(
+                        e, attempt=attempt, retries=retries, wait_time=wait_seconds
+                    )
             else:
                 self._notify_stream_listeners(StreamChunk(event="commit"))
                 self._append_retry_telemetry(result, retry_records)
@@ -925,7 +934,31 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         return False
 
     @staticmethod
-    def _is_fatal_retry_error(error: Exception) -> bool:
+    def _classify_client_http_status(
+        status: int,
+        *,
+        provider: Provider | None = None,
+        stream_events_received: int | None = None,
+    ) -> bool | None:
+        if status == 413:
+            return False
+        if status == 404:
+            if provider == Provider.GENERIC and not (
+                stream_events_received is not None and stream_events_received > 0
+            ):
+                return False
+            return True
+        if 400 <= status < 500:
+            return status not in _RETRYABLE_CLIENT_ERROR_STATUSES
+        return None
+
+    @staticmethod
+    def _is_fatal_retry_error(
+        error: Exception,
+        *,
+        provider: Provider | None = None,
+        stream_events_received: int | None = None,
+    ) -> bool:
         if isinstance(
             error, (KeyboardInterrupt, AgentConfigError, ModelConfigError, ServerConfigError)
         ):
@@ -935,25 +968,41 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         from fast_agent.llm.provider.openai.responses_websocket import ResponsesWebSocketError
 
         if isinstance(error, ResponsesWebSocketError):
-            if error.status == 400:
-                return True
             if (
                 error.error_code
                 and casefold_text(error.error_code) in _NON_RETRYABLE_REQUEST_ERROR_CODES
             ):
                 return True
+            if error.status is not None:
+                classified = FastAgentLLM._classify_client_http_status(
+                    error.status,
+                    provider=provider,
+                    stream_events_received=stream_events_received,
+                )
+                if classified is True:
+                    return True
 
         exception_module_roots = {
             exception_type.__module__.partition(".")[0] for exception_type in type(error).__mro__
         }
         if "anthropic" in exception_module_roots:
+            from anthropic import APIStatusError as AnthropicAPIStatusError
             from anthropic import BadRequestError as AnthropicBadRequestError
 
             if isinstance(error, AnthropicBadRequestError):
                 return True
+            if isinstance(error, AnthropicAPIStatusError):
+                classified = FastAgentLLM._classify_client_http_status(
+                    error.status_code,
+                    provider=provider,
+                    stream_events_received=stream_events_received,
+                )
+                if classified is True:
+                    return True
 
         if "openai" in exception_module_roots:
             from openai import APIError as OpenAIAPIError
+            from openai import APIStatusError as OpenAIAPIStatusError
             from openai import BadRequestError as OpenAIBadRequestError
 
             if isinstance(error, OpenAIBadRequestError):
@@ -962,6 +1011,27 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 code = casefold_text(error.code)
                 if code in _NON_RETRYABLE_REQUEST_ERROR_CODES:
                     return True
+            if isinstance(error, OpenAIAPIStatusError):
+                classified = FastAgentLLM._classify_client_http_status(
+                    error.status_code,
+                    provider=provider,
+                    stream_events_received=stream_events_received,
+                )
+                if classified is True:
+                    return True
+
+        status_code = getattr(error, "status_code", None)
+        if not isinstance(status_code, int):
+            response = getattr(error, "response", None)
+            status_code = getattr(response, "status_code", None)
+        if isinstance(status_code, int):
+            classified = FastAgentLLM._classify_client_http_status(
+                status_code,
+                provider=provider,
+                stream_events_received=stream_events_received,
+            )
+            if classified is True:
+                return True
 
         message = casefold_text(str(error))
         if any(code in message for code in _NON_RETRYABLE_CONTEXT_ERROR_CODES):
@@ -977,20 +1047,26 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         *,
         attempt: int,
         retries: int,
+        wait_time: float | None = None,
     ) -> None:
-        wait_time = self._retry_wait_seconds(attempt)
+        if wait_time is None:
+            wait_time = self._retry_wait_seconds(attempt)
         self._log_retry_webdebug(error, attempt=attempt, retries=retries)
 
         with self._paused_progress_display():
             error_console.print(f"\n[yellow]▲ Provider Error: {str(error)[:300]}...[/yellow]")
             error_console.print(
-                f"[dim]⟳ Retrying in {wait_time}s... (Attempt {attempt + 1}/{retries + 1})[/dim]"
+                f"[dim]⟳ Retrying in {wait_time:g}s... (Attempt {attempt + 1}/{retries + 1})[/dim]"
             )
 
         await asyncio.sleep(wait_time)
 
     def _retry_wait_seconds(self, attempt: int) -> float:
-        return self.retry_backoff_seconds * (attempt + 1)
+        base = self.retry_backoff_seconds
+        if base <= 0:
+            return 0.0
+        exponential = base * (2**attempt)
+        return round(exponential * self._retry_jitter(0.75, 1.25), 3)
 
     @staticmethod
     def _log_retry_webdebug(error: Exception, *, attempt: int, retries: int) -> None:

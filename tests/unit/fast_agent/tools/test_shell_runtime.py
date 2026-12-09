@@ -2477,6 +2477,97 @@ async def test_local_persistent_process_survives_runtime_close(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(platform.system() == "Windows", reason="Unix process persistence")
+@pytest.mark.parametrize("use_durable_root", [True, False], ids=["durable-root", "no-home"])
+async def test_ptc_shell_background_survives_close_while_foreground_terminates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_durable_root: bool,
+) -> None:
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.mcp_shell_controller import McpShellController
+    from fast_agent.core.logging.logger import get_logger
+
+    bg_pid_path = tmp_path / "bg_server.pid"
+    fg_pid_path = tmp_path / "fg_worker.pid"
+    bg_script = tmp_path / "bg_server.py"
+    fg_script = tmp_path / "fg_worker.py"
+    for script_path, pid_path in ((bg_script, bg_pid_path), (fg_script, fg_pid_path)):
+        script_path.write_text(
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid()))\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(shell_runtime_module, "BACKGROUND_LAUNCH_SETTLE_SECONDS", 0.05)
+
+    runtime = _runtime(
+        working_directory=tmp_path,
+        durable_process_root=tmp_path / "processes" if use_durable_root else None,
+        idle_yield_seconds=0.02,
+        foreground_yield_seconds=1,
+        foreground_auto_await_max_seconds=0.05,
+    )
+    runtime.set_tool_profile("luna_exec", canonical_ptc=True)
+
+    controller = McpShellController(
+        name="test-agent",
+        config=AgentConfig(name="test-agent", shell=True, cwd=tmp_path),
+        context=None,
+        logger=get_logger(__name__),
+        host=cast("Any", object()),
+        record_warning=lambda message, *, surface=None: None,
+    )
+    controller.shell_runtime = runtime
+    controller.shell_runtime_enabled = True
+
+    try:
+        bg_result = await runtime.execute(
+            {"command": f'"{sys.executable}" "{bg_script}"', "background": True}
+        )
+        assert not bg_result.is_error
+
+        fg_result = await runtime.execute(
+            {"command": f'"{sys.executable}" "{fg_script}"', "background": False}
+        )
+        assert not fg_result.is_error
+        fg_meta = shell_runtime_module.process_result_metadata(fg_result)
+        assert fg_meta is not None
+        assert fg_meta.get("process_status") == "running"
+        assert fg_meta.get("lifecycle") == "session"
+
+        for pid_path in (bg_pid_path, fg_pid_path):
+            for _ in range(100):
+                if pid_path.exists():
+                    break
+                await asyncio.sleep(0.01)
+            assert pid_path.exists()
+
+        bg_pid = int(bg_pid_path.read_text(encoding="utf-8"))
+        fg_pid = int(fg_pid_path.read_text(encoding="utf-8"))
+
+        await controller.close()
+
+        # Background persistent process survives close().
+        os.kill(bg_pid, 0)
+
+        # Auto-yielded foreground (background=false) process is terminated on close().
+        fg_exited = False
+        for _ in range(100):
+            try:
+                os.kill(fg_pid, 0)
+            except ProcessLookupError:
+                fg_exited = True
+                break
+            await asyncio.sleep(0.02)
+        assert fg_exited is True
+    finally:
+        _terminate_pid(bg_pid_path)
+        _terminate_pid(fg_pid_path)
+
+
+@pytest.mark.asyncio
 async def test_execute_rejects_invalid_argument_payloads() -> None:
     runtime = _runtime()
 

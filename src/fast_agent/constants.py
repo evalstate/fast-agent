@@ -96,6 +96,12 @@ DEFAULT_STREAMING_TIMEOUT = 150.0
 DEFAULT_HIGH_REASONING_STREAMING_TIMEOUT = 300.0
 """Default stream idle timeout for high, xhigh, and max reasoning effort."""
 
+DEFAULT_GENERIC_STREAMING_TIMEOUT = 300.0
+"""Default mid-stream idle timeout floor in seconds for Provider.GENERIC."""
+
+DEFAULT_GENERIC_STREAM_START_TIMEOUT = 600.0
+"""Default stream-start / TTFT timeout floor in seconds for Provider.GENERIC."""
+
 MIN_PROCESS_POLL_WAIT_SECONDS = 10
 """Minimum positive managed-process wait exposed to models."""
 
