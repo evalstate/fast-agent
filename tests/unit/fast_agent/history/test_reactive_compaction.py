@@ -103,7 +103,10 @@ class _ReactiveFakeLLM:
     resolved_model: Any = None
     model_name: str = "fake-qwen"
     provider: Any = None
+    model_info: Any = None
+    default_max_tokens: int | None = None
     calls: list[list[PromptMessageExtended]] = field(default_factory=list)
+    call_params: list[RequestParams | None] = field(default_factory=list)
     stream_listeners: list[Any] = field(default_factory=list)
     usage_accumulator: UsageAccumulator = field(init=False)
 
@@ -116,7 +119,7 @@ class _ReactiveFakeLLM:
 
     @property
     def default_request_params(self) -> RequestParams:
-        return RequestParams(model="fake-qwen", use_history=True)
+        return RequestParams(model="fake-qwen", use_history=True, max_tokens=self.default_max_tokens)
 
     def get_request_params(self, request_params: RequestParams | None = None) -> RequestParams:
         return request_params or self.default_request_params
@@ -137,6 +140,7 @@ class _ReactiveFakeLLM:
         tools: Any = None,
     ) -> PromptMessageExtended:
         self.calls.append(list(messages))
+        self.call_params.append(request_params)
         item = self.responses.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -370,3 +374,198 @@ class TestReactiveCompactionEndToEnd:
         payload = json.loads(blocks[0].text)
         assert payload["trigger"] == "reactive_overflow"
         assert FAST_AGENT_COMPACTION_CHANNEL not in (boundaries[0].channels or {})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop_reason", (LlmStopReason.ERROR, LlmStopReason.CANCELLED))
+    async def test_error_or_cancelled_summary_response_leaves_history_untouched_and_raises_overflow(
+        self, stop_reason: LlmStopReason
+    ) -> None:
+        overflow = _openai_400(
+            "This model's maximum context length is 65536 tokens. Requested 70000 tokens.",
+            body={"error": {"code": "context_length_exceeded"}},
+        )
+        llm = _ReactiveFakeLLM(
+            responses=[
+                overflow,
+                Prompt.assistant("Provider 503 service unavailable", stop_reason=stop_reason),
+            ],
+            context_window=128_000,
+            current_context_tokens=60_000,
+        )
+        agent = _make_agent(llm)
+        initial_history = [
+            Prompt.user("turn 1 question"),
+            Prompt.assistant("turn 1 answer"),
+            Prompt.user("turn 2 question"),
+            Prompt.assistant("turn 2 answer"),
+        ]
+        agent.load_message_history(initial_history)
+
+        with pytest.raises(OpenAIBadRequestError, match="maximum context length"):
+            await agent.generate([Prompt.user("turn 3 question")])
+
+        assert len(llm.calls) == 2
+        assert [m.last_text() for m in agent.message_history] == [
+            m.last_text() for m in initial_history
+        ]
+        assert not any(is_compaction_message(m) for m in agent.message_history)
+
+    @pytest.mark.asyncio
+    async def test_client_summary_caps_max_tokens_to_model_and_default_ceilings(self) -> None:
+        from types import SimpleNamespace
+
+        from fast_agent.history.compaction import _client_summary
+
+        source = [Prompt.user("hello"), Prompt.assistant("world")]
+
+        llm_model_cap = _ReactiveFakeLLM(
+            responses=[Prompt.assistant("summary 1")],
+            context_window=128_000,
+            model_info=SimpleNamespace(max_output_tokens=4_096),
+        )
+        await _client_summary(
+            cast("Any", llm_model_cap),
+            source,
+            "Summarize",
+            "Summarize",
+            context_window=128_000,
+        )
+        assert llm_model_cap.call_params[-1] is not None
+        assert llm_model_cap.call_params[-1].max_tokens == 4_096
+
+        llm_param_cap = _ReactiveFakeLLM(
+            responses=[Prompt.assistant("summary 2")],
+            context_window=128_000,
+            model_info=SimpleNamespace(max_output_tokens=16_384),
+            default_max_tokens=2_048,
+        )
+        await _client_summary(
+            cast("Any", llm_param_cap),
+            source,
+            "Summarize",
+            "Summarize",
+            context_window=128_000,
+        )
+        assert llm_param_cap.call_params[-1] is not None
+        assert llm_param_cap.call_params[-1].max_tokens == 2_048
+
+    def test_trim_summary_source_trims_reasoning_channel_without_mutating_original(self) -> None:
+        from fast_agent.constants import REASONING
+        from fast_agent.history.compaction import (
+            _trim_summary_source_for_budget,
+            estimate_tokens,
+        )
+
+        huge_reasoning = "r" * 40_000
+        assistant_msg = Prompt.assistant("concise answer")
+        assistant_msg.channels = {REASONING: [TextContent(type="text", text=huge_reasoning)]}
+        summary_source = [Prompt.user("question"), assistant_msg]
+
+        trimmed = _trim_summary_source_for_budget(
+            summary_source,
+            "Summarize this conversation.",
+            context_window=8_192,
+            summary_max_tokens=1_024,
+        )
+        budget = max(int(8_192 * 0.5), 8_192 - 1_024 - 2_048)
+        request_tokens = estimate_tokens([Prompt.user("Summarize this conversation.")])
+        assert estimate_tokens(trimmed) + request_tokens <= budget
+
+        # Original pre-compaction message must remain untouched.
+        assert assistant_msg.channels is not None
+        orig_block = assistant_msg.channels[REASONING][0]
+        assert isinstance(orig_block, TextContent)
+        assert orig_block.text == huge_reasoning
+
+    def test_trim_summary_source_drops_oldest_messages_preserving_tool_pairs(self) -> None:
+        from fast_agent.history.compaction import (
+            _trim_summary_source_for_budget,
+            estimate_tokens,
+        )
+
+        tool_call_msg = Prompt.assistant("calling tool", stop_reason=LlmStopReason.TOOL_USE)
+        tool_call_msg.tool_calls = {
+            "call_1": CallToolRequest(
+                method="tools/call",
+                params=CallToolRequestParams(name="read_file", arguments={"path": "x.py"}),
+            )
+        }
+        tool_res_msg = PromptMessageExtended(
+            role="user",
+            tool_results={
+                "call_1": CallToolResult(
+                    content=[TextContent(type="text", text="ok")],
+                    is_error=False,
+                )
+            },
+        )
+        # Build many messages so even after text truncation Pass 4 must drop oldest messages.
+        summary_source = [
+            tool_call_msg,
+            tool_res_msg,
+            *[Prompt.user("u " + "a" * 450) for _ in range(30)],
+            Prompt.assistant("final kept reply"),
+        ]
+
+        trimmed = _trim_summary_source_for_budget(
+            summary_source,
+            "Summarize",
+            context_window=2_048,
+            summary_max_tokens=512,
+        )
+        budget = max(int(2_048 * 0.5), 2_048 - 512 - 2_048)
+        request_tokens = estimate_tokens([Prompt.user("Summarize")])
+        assert estimate_tokens(trimmed) + request_tokens <= budget
+        # Head message must never be an orphaned tool_results message.
+        if trimmed:
+            assert not trimmed[0].tool_results
+
+    @pytest.mark.asyncio
+    async def test_structured_impl_recovers_from_overflow_via_reactive_compaction(self) -> None:
+        from pydantic import BaseModel
+
+        class _Answer(BaseModel):
+            value: str
+
+        overflow = _openai_400(
+            "This model's maximum context length is 65536 tokens. Requested 70000 tokens.",
+            body={"error": {"code": "context_length_exceeded"}},
+        )
+
+        class _StructuredReactiveLLM(_ReactiveFakeLLM):
+            async def structured(
+                self,
+                messages: list[PromptMessageExtended],
+                model: type[Any],
+                request_params: RequestParams | None = None,
+            ) -> tuple[Any, PromptMessageExtended]:
+                self.calls.append(list(messages))
+                item = self.responses.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return model(value="recovered"), item
+
+        llm = _StructuredReactiveLLM(
+            responses=[
+                overflow,
+                Prompt.assistant("Compacted summary for structured call."),
+                Prompt.assistant('{"value": "recovered"}'),
+            ],
+            context_window=128_000,
+            current_context_tokens=60_000,
+        )
+        agent = _make_agent(llm)
+        agent.load_message_history(
+            [
+                Prompt.user("turn 1"),
+                Prompt.assistant("reply 1"),
+                Prompt.user("turn 2"),
+                Prompt.assistant("reply 2"),
+            ]
+        )
+
+        parsed, message = await agent.structured([Prompt.user("extract")], _Answer)
+        assert parsed == _Answer(value="recovered")
+        assert message.last_text() == '{"value": "recovered"}'
+        assert len(llm.calls) == 3
+        assert any(is_compaction_message(m) for m in agent.message_history)

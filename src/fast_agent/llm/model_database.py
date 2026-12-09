@@ -1413,6 +1413,7 @@ class ModelDatabase:
         compaction_trigger_tokens=300_000,
         default_provider=Provider.HUGGINGFACE,
         default_temperature=1.0,
+        ptc_enabled=True,
     )
 
     # Groq-hosted Qwen3.6-27B. Groq's OpenAI-compatible API returns reasoning in

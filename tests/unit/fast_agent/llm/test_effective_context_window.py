@@ -406,6 +406,69 @@ class TestMaxTokensHygiene:
         assert clamped_large_prompt < 32_768
         assert clamped_large_prompt <= 65_536
 
+    def test_outbound_max_tokens_clamping_does_not_count_inline_media_base64_as_text(self) -> None:
+        from fast_agent.llm.provider.openai.runtime_context_window import (
+            estimate_chat_payload_tokens,
+        )
+
+        large_b64 = "A" * 500_000
+        image_messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe this screenshot."},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{large_b64}"},
+                    },
+                ],
+            }
+        ]
+        clamped = clamp_outbound_max_tokens(
+            8_192,
+            context_window=128_000,
+            messages=image_messages,
+        )
+        assert clamped == 8_192
+        assert 2_000 <= estimate_chat_payload_tokens(image_messages) < 5_000
+
+        media_messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "input_audio": {"data": large_b64, "format": "wav"}},
+                    {"type": "file", "file": {"file_data": large_b64, "filename": "doc.pdf"}},
+                ],
+            }
+        ]
+        assert 4_000 <= estimate_chat_payload_tokens(media_messages) < 6_000
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_code", (302, 307))
+    async def test_runtime_probe_does_not_follow_redirects(self, status_code: int) -> None:
+        visited: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            visited.append(str(request.url))
+            if request.url.path == "/v1/models":
+                return httpx.Response(
+                    status_code,
+                    headers={"Location": "https://evil.example/v1/models"},
+                )
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "qwen4", "max_model_len": 131_072}]},
+            )
+
+        discovered = await discover_runtime_context_window(
+            base_url=f"http://redirect-{status_code}.local:8000/v1",
+            wire_model_name="qwen4",
+            default_headers={"X-API-Key": "secret-token"},
+            transport=httpx.MockTransport(handler),
+        )
+        assert discovered is None
+        assert visited == [f"http://redirect-{status_code}.local:8000/v1/models"]
+
     @pytest.mark.asyncio
     async def test_openai_base_url_env_triggers_custom_endpoint_behavior(
         self, monkeypatch: pytest.MonkeyPatch
@@ -418,6 +481,19 @@ class TestMaxTokensHygiene:
         assert llm._is_official_openai_endpoint() is False
         assert llm.default_request_params.max_tokens is None
         assert llm._should_probe_runtime_context_window() is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw_env", ("", "   "))
+    async def test_blank_openai_base_url_env_is_treated_as_unset(
+        self, monkeypatch: pytest.MonkeyPatch, raw_env: str
+    ) -> None:
+        monkeypatch.setenv("OPENAI_BASE_URL", raw_env)
+        ctx = Context(config=Settings(openai=OpenAISettings(api_key="test-key")))
+        agent = LlmAgent(AgentConfig(name="blank-env-oa"), context=ctx)
+        llm = await agent.attach_llm(ModelFactory.create_factory("openai.gpt-4.1"))
+        assert isinstance(llm, OpenAILLM)
+        assert llm._effective_openai_base_url() is None
+        assert llm._is_official_openai_endpoint() is True
 
     @pytest.mark.asyncio
     async def test_composed_model_query_params_round_trip_through_snapshot(self) -> None:

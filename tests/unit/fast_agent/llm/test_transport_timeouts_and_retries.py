@@ -31,19 +31,32 @@ if TYPE_CHECKING:
     from fast_agent.types import PromptMessageExtended
 
 
-def test_openai_client_disables_sdk_retries_and_read_timeout_ceiling() -> None:
+def test_openai_client_disables_sdk_retries_and_scopes_read_none_to_streaming() -> None:
+    from fast_agent.llm.provider.openai.llm_openai import _openai_streaming_timeout
+
     llm = OpenAILLM(context=Context(), model="gpt-4o-mini", api_key="test-key")
     client = llm._openai_client()
 
     assert client.max_retries == 0
     assert isinstance(client.timeout, Timeout)
     assert client.timeout.connect == 5.0
-    assert client.timeout.read is None
-    req = client._build_request(
-        FinalRequestOptions.construct(method="post", url="/chat/completions")
+    assert client.timeout.read is not None and client.timeout.read > 0
+
+    # Unguarded helper requests keep the SDK's finite default read timeout.
+    files_req = client._build_request(FinalRequestOptions.construct(method="post", url="/files"))
+    assert files_req.extensions["timeout"]["read"] == client.timeout.read
+
+    # Guarded streaming requests pass _openai_streaming_timeout() with read=None.
+    stream_timeout = _openai_streaming_timeout()
+    assert stream_timeout.connect == 5.0
+    assert stream_timeout.read is None
+    stream_req = client._build_request(
+        FinalRequestOptions.construct(
+            method="post", url="/chat/completions", timeout=stream_timeout
+        )
     )
-    assert req.extensions["timeout"]["read"] is None
-    assert req.extensions["timeout"]["connect"] == 5.0
+    assert stream_req.extensions["timeout"]["read"] is None
+    assert stream_req.extensions["timeout"]["connect"] == 5.0
 
 
 @pytest.mark.asyncio

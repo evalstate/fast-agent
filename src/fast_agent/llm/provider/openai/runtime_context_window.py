@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 DEFAULT_RUNTIME_PROBE_TIMEOUT_SECONDS = 2.0
 _MIN_CLAMPED_MAX_TOKENS_FLOOR = 256
 _MIN_SAFETY_MARGIN_TOKENS = 1_024
+_MEDIA_PLACEHOLDER_TOKENS = 2_000
 
 _RUNTIME_CONTEXT_WINDOW_CACHE: dict[tuple[str, str], int | None] = {}
 _IN_FLIGHT_PROBES: dict[tuple[str, str], asyncio.Future[int | None]] = {}
@@ -187,7 +188,7 @@ async def _probe_endpoint_once(
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_seconds),
             transport=transport,
-            follow_redirects=True,
+            follow_redirects=False,
         ) as client:
             response = await client.get(models_url, headers=headers)
             if response.status_code != 200:
@@ -271,21 +272,50 @@ async def discover_runtime_context_window(
             _IN_FLIGHT_PROBES.pop(cache_key, None)
 
 
-def _approx_payload_chars(value: object) -> int:
+def _is_base64_data_uri(value: str) -> bool:
+    return value.startswith("data:") and ";base64," in value[:128]
+
+
+def _is_media_part(mapping: Mapping[object, object]) -> bool:
+    part_type = mapping.get("type")
+    if part_type in ("image_url", "image", "input_audio"):
+        return True
+    if part_type == "file":
+        if "file_data" in mapping:
+            return True
+        file_obj = mapping.get("file")
+        return isinstance(file_obj, dict) and "file_data" in file_obj
+    return False
+
+
+def _approx_payload_chars_and_media(value: object) -> tuple[int, int]:
     if value is None:
-        return 0
+        return 0, 0
     if isinstance(value, str):
-        return len(value)
+        if _is_base64_data_uri(value):
+            return 0, 1
+        return len(value), 0
     if isinstance(value, (int, float, bool)):
-        return 4
+        return 4, 0
     if isinstance(value, dict):
-        total = 2
+        if _is_media_part(value):
+            return 0, 1
+        total_chars = 2
+        total_media = 0
         for k, v in value.items():
-            total += len(str(k)) + _approx_payload_chars(v) + 3
-        return total
+            chars, media = _approx_payload_chars_and_media(v)
+            total_chars += len(str(k)) + chars + 3
+            total_media += media
+        return total_chars, total_media
     if isinstance(value, (list, tuple)):
-        return sum(_approx_payload_chars(item) for item in value) + 2
-    return len(str(value))
+        total_chars = 2
+        total_media = 0
+        for item in value:
+            chars, media = _approx_payload_chars_and_media(item)
+            total_chars += chars
+            total_media += media
+        return total_chars, total_media
+    return len(str(value)), 0
 
 
 def estimate_chat_payload_tokens(
@@ -293,10 +323,13 @@ def estimate_chat_payload_tokens(
     tools: Sequence[object] | None = None,
 ) -> int:
     """Fast conservative prompt-token estimate for outbound OpenAI chat payloads."""
-    chars = _approx_payload_chars(messages)
+    chars, media_items = _approx_payload_chars_and_media(messages)
     if tools:
-        chars += _approx_payload_chars(tools)
-    return max(1, int(chars / 3.5)) + (4 * len(messages))
+        tool_chars, tool_media = _approx_payload_chars_and_media(tools)
+        chars += tool_chars
+        media_items += tool_media
+    estimated = int(chars / 3.5) + (media_items * _MEDIA_PLACEHOLDER_TOKENS)
+    return max(1, estimated) + (4 * len(messages))
 
 
 def clamp_outbound_max_tokens(

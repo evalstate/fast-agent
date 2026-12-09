@@ -16,6 +16,8 @@ PTC defaults to **on** for these catalog model IDs, including aliases that resol
 - `kimi-k3.1-pro`
 - `moonshotai/kimi-k3.1-pro`
 - `qwen/qwen3.8-2.4t-a95b`
+- `qwen/qwen4-35b-a3b`
+- `qwen/qwen4-35b-a3b-fp8`
 - `tencent/hy4`
 - `tencent/hy4-flash`
 - `zai-org/glm-5.3-flash`

@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from mcp_types import ContentBlock, EmbeddedResource, ImageContent, ResourceLink, TextContent
 
-from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL
+from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL, REASONING
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
 from fast_agent.history.turns import is_user_prompt, total_user_turns, user_turn_starts
@@ -704,7 +704,59 @@ def _trim_summary_source_for_budget(
         if estimate_tokens(trimmed) + request_tokens <= budget:
             return trimmed
 
+    # Pass 3: shrink and, if needed, drop oldest channels[REASONING] blocks on the copy.
+    for char_limit in (4_000, 1_500, 500):
+        for msg in trimmed:
+            if not msg.channels or REASONING not in msg.channels:
+                continue
+            for block in msg.channels[REASONING]:
+                if isinstance(block, TextContent) and len(block.text) > char_limit:
+                    block.text = _truncate_text_block(block.text, char_limit)
+        if estimate_tokens(trimmed) + request_tokens <= budget:
+            return trimmed
+
+    for msg in trimmed:
+        if not msg.channels or REASONING not in msg.channels:
+            continue
+        reasoning_blocks = list(msg.channels[REASONING])
+        updated_channels = dict(msg.channels)
+        while reasoning_blocks:
+            reasoning_blocks.pop(0)
+            if reasoning_blocks:
+                updated_channels[REASONING] = list(reasoning_blocks)
+            else:
+                updated_channels.pop(REASONING, None)
+            msg.channels = updated_channels or None
+            if estimate_tokens(trimmed) + request_tokens <= budget:
+                return trimmed
+
+    # Pass 4: drop oldest messages while keeping valid tool-call/result pairs.
+    while trimmed and estimate_tokens(trimmed) + request_tokens > budget:
+        trimmed.pop(0)
+        while trimmed and trimmed[0].tool_results:
+            trimmed.pop(0)
+
     return trimmed
+
+
+def _resolve_summary_max_tokens(
+    llm: "FastAgentLLMProtocol",
+    context_window: int | None,
+) -> int:
+    summary_max_tokens = (
+        min(DEFAULT_COMPACTION_SUMMARY_MAX_TOKENS, max(1_024, context_window // 4))
+        if context_window is not None and context_window > 0
+        else DEFAULT_COMPACTION_SUMMARY_MAX_TOKENS
+    )
+    model_info = getattr(llm, "model_info", None)
+    default_params = getattr(llm, "default_request_params", None)
+    for ceiling in (
+        getattr(model_info, "max_output_tokens", None),
+        getattr(default_params, "max_tokens", None),
+    ):
+        if isinstance(ceiling, int) and not isinstance(ceiling, bool) and ceiling > 0:
+            summary_max_tokens = min(summary_max_tokens, ceiling)
+    return summary_max_tokens
 
 
 async def _client_summary(
@@ -716,11 +768,7 @@ async def _client_summary(
     context_window: int | None = None,
 ) -> _CheckpointContent:
     """Summarize with a side-channel call to the agent's own model (no tools)."""
-    summary_max_tokens = (
-        min(DEFAULT_COMPACTION_SUMMARY_MAX_TOKENS, max(1_024, context_window // 4))
-        if context_window is not None and context_window > 0
-        else DEFAULT_COMPACTION_SUMMARY_MAX_TOKENS
-    )
+    summary_max_tokens = _resolve_summary_max_tokens(llm, context_window)
     prepared_source = _trim_summary_source_for_budget(
         summary_source,
         request_text,
@@ -731,6 +779,10 @@ async def _client_summary(
     with _compacting(llm):
         response = await llm.generate(
             prepared_source + [Prompt.user(request_text)], summary_params, tools=None
+        )
+    if response.stop_reason in {LlmStopReason.ERROR, LlmStopReason.CANCELLED}:
+        raise CompactionError(
+            f"Compaction model returned {response.stop_reason.value}; history unchanged."
         )
     summary_text = (response.last_text() or "").strip()
     if not summary_text:

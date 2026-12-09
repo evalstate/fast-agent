@@ -206,26 +206,14 @@ def resolve_compact_at(
     return CompactAt(fraction=DEFAULT_COMPACTION_THRESHOLD)
 
 
-DEFAULT_COMPACTION_OUTPUT_HEADROOM = 32_768
-DEFAULT_COMPACTION_HEADROOM_FRACTION = 0.15
-
-
 def safe_window_ceiling(context_window: int) -> int:
     """Safe upper bound on input tokens before compaction must fire for a window.
 
-    Uses ``DEFAULT_COMPACTION_THRESHOLD`` (85% of the window) and ensures bounded
-    output headroom (capped at 15% of the window so small/medium windows keep
-    proportional headroom rather than subtracting raw ``max_output_tokens``).
+    Uses ``DEFAULT_COMPACTION_THRESHOLD`` (85% of the window).
     """
-    fraction_ceiling = CompactAt(fraction=DEFAULT_COMPACTION_THRESHOLD).trigger_tokens(
-        context_window
-    )
-    assert fraction_ceiling is not None
-    reserved_headroom = min(
-        DEFAULT_COMPACTION_OUTPUT_HEADROOM,
-        int(context_window * DEFAULT_COMPACTION_HEADROOM_FRACTION),
-    )
-    return min(fraction_ceiling, max(1, context_window - reserved_headroom))
+    ceiling = CompactAt(fraction=DEFAULT_COMPACTION_THRESHOLD).trigger_tokens(context_window)
+    assert ceiling is not None
+    return ceiling
 
 
 def compaction_trigger_tokens(

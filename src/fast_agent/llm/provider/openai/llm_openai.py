@@ -221,8 +221,8 @@ class _OpenAIStopResult:
     requested_tool_calls: dict[str, CallToolRequest] | None = None
 
 
-def _openai_client_timeout() -> Any:
-    """Disable the SDK 600s read-timeout ceiling so streaming_timeouts is the sole authority."""
+def _openai_streaming_timeout() -> Any:
+    """Per-request timeout for guarded streaming calls where streaming_timeouts owns read deadlines."""
     from openai import Timeout
 
     return Timeout(connect=5.0, read=None, write=600.0, pool=600.0)
@@ -256,7 +256,6 @@ def build_async_openai_client(
         "base_url": base_url,
         "http_client": http_client,
         "max_retries": 0,
-        "timeout": _openai_client_timeout(),
     }
     if effective_headers:
         kwargs["default_headers"] = dict(effective_headers)
@@ -615,9 +614,7 @@ class OpenAILLM(
         """
         from openai import DefaultAioHttpClient
 
-        return _build_provider_client(
-            self, lambda: DefaultAioHttpClient(timeout=_openai_client_timeout())
-        )
+        return _build_provider_client(self, DefaultAioHttpClient)
 
     def _emit_tool_notification_fallback(
         self,
@@ -704,7 +701,7 @@ class OpenAILLM(
         if base_url:
             return base_url
         if type(self) is OpenAILLM and self.provider == Provider.OPENAI:
-            return os.getenv("OPENAI_BASE_URL")
+            return (os.getenv("OPENAI_BASE_URL") or "").strip() or None
         return None
 
     def _is_official_openai_endpoint(self) -> bool:
@@ -1497,7 +1494,9 @@ class OpenAILLM(
         streamed = True
         try:
             stream = await await_stream_start(
-                client.chat.completions.create(**request.arguments),
+                client.chat.completions.create(
+                    **request.arguments, timeout=_openai_streaming_timeout()
+                ),
                 timeout_seconds=start_timeout,
                 timeout_message=f"OpenAI stream did not start within {start_timeout} seconds.",
             )
@@ -1534,7 +1533,8 @@ class OpenAILLM(
             )
             response = await await_stream_start(
                 client.chat.completions.create(
-                    **self._prepare_non_streaming_request(request.arguments)
+                    **self._prepare_non_streaming_request(request.arguments),
+                    timeout=_openai_streaming_timeout(),
                 ),
                 timeout_seconds=timeout,
                 timeout_message=(

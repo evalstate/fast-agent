@@ -82,6 +82,7 @@ from fast_agent.utils.count_display import plural_label
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 LLM = TypeVar("LLM", bound=FastAgentLLMProtocol)
+_ReactiveResultT = TypeVar("_ReactiveResultT")
 
 
 logger = get_logger(__name__)
@@ -837,14 +838,12 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Returns:
             The LLM's response as a PromptMessageExtended
         """
-        try:
-            response, _ = await self._generate_with_summary(messages, request_params, tools)
-            return response
-        except Exception as exc:
-            if not await self._try_reactive_compaction(exc, messages, request_params):
-                raise
-            response, _ = await self._generate_with_summary(messages, request_params, tools)
-            return response
+        response, _ = await self._with_reactive_compaction(
+            messages,
+            request_params,
+            lambda: self._generate_with_summary(messages, request_params, tools),
+        )
+        return response
 
     async def apply_prompt_template(
         self,
@@ -991,7 +990,11 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Returns:
             A tuple of (parsed model instance or None, assistant response message)
         """
-        result, _ = await self._structured_with_summary(messages, model, request_params)
+        result, _ = await self._with_reactive_compaction(
+            messages,
+            request_params,
+            lambda: self._structured_with_summary(messages, model, request_params),
+        )
         return result
 
     async def structured_schema_impl(
@@ -1003,10 +1006,28 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """
         Implementation method for structured_schema.
         """
-        result, _ = await self._structured_schema_via_generate_with_summary(
-            messages, schema, request_params
+        result, _ = await self._with_reactive_compaction(
+            messages,
+            request_params,
+            lambda: self._structured_schema_via_generate_with_summary(
+                messages, schema, request_params
+            ),
         )
         return result
+
+    async def _with_reactive_compaction(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None,
+        op: Callable[[], Awaitable[_ReactiveResultT]],
+    ) -> _ReactiveResultT:
+        """Run an LLM operation with one-shot reactive compaction recovery on overflow."""
+        try:
+            return await op()
+        except Exception as exc:
+            if not await self._try_reactive_compaction(exc, messages, request_params):
+                raise
+            return await op()
 
     async def _try_reactive_compaction(
         self,

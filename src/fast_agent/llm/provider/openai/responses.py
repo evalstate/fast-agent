@@ -1849,8 +1849,10 @@ class ResponsesLLM(
         arguments: dict[str, Any],
         timeout_seconds: float | None = None,
     ):
+        from fast_agent.llm.provider.openai.llm_openai import _openai_streaming_timeout
+
         async with enter_stream_with_timeout(
-            client.responses.stream(**arguments),
+            client.responses.stream(**arguments, timeout=_openai_streaming_timeout()),
             timeout_seconds=timeout_seconds,
             timeout_message=f"Responses stream did not start within {timeout_seconds} seconds.",
         ) as stream:

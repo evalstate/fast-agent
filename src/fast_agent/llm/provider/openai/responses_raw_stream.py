@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
+from fast_agent.llm.provider.openai.llm_openai import _openai_streaming_timeout
 from fast_agent.llm.provider.openai.responses_events import is_responses_terminal_event
 from fast_agent.llm.provider.streaming_timeouts import await_stream_start
 
@@ -68,7 +69,7 @@ async def open_raw_responses_stream(
     label: str,
 ) -> AsyncGenerator[RawResponsesStream]:
     raw_stream = await await_stream_start(
-        client.responses.create(**arguments, stream=True),
+        client.responses.create(**arguments, stream=True, timeout=_openai_streaming_timeout()),
         timeout_seconds=timeout_seconds,
         timeout_message=f"{label} stream did not start within {timeout_seconds} seconds.",
     )
