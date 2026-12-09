@@ -21,6 +21,7 @@ from fast_agent.llm.provider.openai.llm_openrouter import OpenRouterLLM
 from fast_agent.llm.provider_types import Provider
 
 FLASH = "minimax/minimax-m3.1-flash:free"
+M4 = "minimax/minimax-m4"
 M3 = "minimax/minimax-m3"
 LEGACY = "minimax/minimax-m2.7"
 MEDIA = "minimax/image-test"
@@ -41,7 +42,7 @@ def catalog_http(
                 "output_modalities": ["image"] if model == MEDIA else ["text"],
             },
         }
-        for model in [LEGACY, OTHER, M3, MEDIA, FLASH]
+        for model in [LEGACY, OTHER, M3, M4, MEDIA, FLASH]
     ]
     requests: list[httpx.Request] = []
 
@@ -90,7 +91,7 @@ def test_catalog_refresh_preserves_metadata_without_resurfacing_legacy(catalog_h
     config = {"openrouter": {"api_key": "fixture-key"}}
     for _ in range(2):
         models = ModelSelectionCatalog.list_all_models(Provider.OPENROUTER, config)
-        assert models == [f"openrouter.{model}" for model in [FLASH, M3, OTHER, MEDIA]]
+        assert models == [f"openrouter.{model}" for model in [FLASH, M4, M3, OTHER, MEDIA]]
     legacy = ModelDatabase.get_model_params(f"openrouter.{LEGACY}")
     assert legacy is not None
     assert legacy.context_window == 123456
@@ -113,12 +114,12 @@ def test_saved_overlay_remains_available(catalog_http, tmp_path: Path) -> None:
         home=home,
         start_path=tmp_path,
     )
-    assert models == [f"openrouter.{model}" for model in [LEGACY, FLASH, M3, OTHER, MEDIA]]
+    assert models == [f"openrouter.{model}" for model in [LEGACY, FLASH, M4, M3, OTHER, MEDIA]]
 
 
 def test_missing_current_routes_are_not_synthesized(catalog_http) -> None:
     models, _ = catalog_http
-    models[:] = [entry for entry in models if entry["id"] not in {FLASH, M3}]
+    models[:] = [entry for entry in models if entry["id"] not in {FLASH, M4, M3}]
     assert list_openrouter_model_specs_sync("fixture-key") == [
         f"openrouter.{OTHER}",
         f"openrouter.{MEDIA}",
@@ -134,7 +135,7 @@ def test_custom_gateway_retains_its_own_catalog(catalog_http) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "selection", ["catalog", M3, LEGACY, "minimax/private-custom", OTHER, "saved", "preset"]
+    "selection", ["catalog", M4, M3, LEGACY, "minimax/private-custom", OTHER, "saved", "preset"]
 )
 async def test_selected_and_explicit_models_reach_sdk_unchanged(
     catalog_http, selection: str
