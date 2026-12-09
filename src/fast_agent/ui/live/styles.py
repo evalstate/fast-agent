@@ -1,0 +1,875 @@
+"""ANSI-16 semantic palette, glyph vocabulary, width tiers, and pure syntax highlighting for `--live`."""
+
+from __future__ import annotations
+
+import functools
+import io
+import os
+import re
+import tokenize
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+from rich.cells import cell_len, set_cell_size
+from rich.errors import MarkupError
+from rich.style import Style
+from rich.text import Span, Text
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
+
+type WidthTier = Literal["xs", "s", "m", "l"]
+type GlyphMode = Literal["auto", "unicode", "ascii"]
+type DisclosureLevel = Literal["minimal", "calm", "detail"]
+
+
+def cycle_disclosure_level(current: DisclosureLevel) -> DisclosureLevel:
+    """Cycle progressive disclosure: ``minimal`` -> ``calm`` -> ``detail`` -> ``minimal``."""
+    if current == "minimal":
+        return "calm"
+    if current == "calm":
+        return "detail"
+    return "minimal"
+
+# Semantic ANSI-16 + SGR style table (zero 24-bit RGB, zero background fills except focus/needs_you).
+LIVE_STYLES: dict[str, str] = {
+    "text": "default",
+    "strong": "bold",
+    "muted": "dim",
+    "structure": "bright_black",
+    "emph": "italic",
+    "muted_emph": "dim italic",
+    "link": "cyan underline",
+    "struck": "strike",
+    "role.user": "blue",
+    "role.user_strong": "bold blue",
+    "role.assistant": "green",
+    "role.assistant_strong": "bold green",
+    "role.tool": "magenta",
+    "role.tool_strong": "bold magenta",
+    "role.peer": "cyan",
+    "role.peer_strong": "bold cyan",
+    "role.system": "yellow",
+    "state.running": "yellow",
+    "state.pulse": "green",
+    "state.cursor": "bold bright_green",
+    "state.ok": "dim",
+    "state.ok_dim": "dim green",
+    "state.warn_dim": "dim yellow",
+    "state.fail_dim": "dim red",
+    "state.ok_tick": "green",
+    "state.fail": "red",
+    "state.attention": "bold yellow",
+    "state.critical": "bold red",
+    "focus": "bold cyan",
+    "row.cursor": "reverse",
+    "code.edge": "bright_black",
+    "code.pill": "bright_black reverse",
+    "pill.idle": "bright_black reverse",
+    "pill.active": "bold cyan reverse",
+    "tree.branch": "dim magenta",
+    "needs_you": "reverse yellow",
+    "diff.add": "green",
+    "diff.del": "red",
+    "diff.word": "bold",
+    "syntax.keyword": "magenta",
+    "syntax.string": "green",
+    "syntax.number": "yellow",
+    "syntax.comment": "bright_black italic",
+    "syntax.function": "blue",
+    "syntax.type": "cyan",
+    "syntax.decorator": "cyan",
+    "syntax.operator": "cyan",
+    "syntax.sandbox_call": "bold blue",
+}
+
+AGENT_IDENTITY_HUES: tuple[str, ...] = ("green", "cyan", "yellow", "magenta", "blue")
+
+
+@dataclass(frozen=True, slots=True)
+class GlyphSet:
+    rail: str
+    user_arrow: str
+    assistant_arrow: str
+    idle: str
+    running: str
+    done: str
+    done_dot: str
+    fail: str
+    cancelled: str
+    needs_you: str
+    thought: str
+    wake: str
+    background: str
+    ui_resource: str
+    compacted: str
+    attach: str
+    queued: str
+    tree_mid: str
+    tree_last: str
+    expand_closed: str
+    expand_open: str
+    turn_rule: str
+    elision: str
+    ext_link: str
+    spinner_frames: tuple[str, ...]
+    braille_pulse_frames: tuple[str, ...] = (
+        "⠆      ",
+        "⠶      ",
+        "⠰⠆     ",
+        " ⠶     ",
+        " ⠰⠆    ",
+        "  ⠶    ",
+        "  ⠰⠆   ",
+        "   ⠶   ",
+        "   ⠰⠆  ",
+        "    ⠶  ",
+        "    ⠰⠆ ",
+        "     ⠶ ",
+        "     ⠰⠆",
+        "      ⠶",
+        "      ⠰",
+        "       ",
+    )
+    braille_pulse_reverse_frames: tuple[str, ...] = (
+        "      ⠰",
+        "      ⠶",
+        "     ⠰⠆",
+        "     ⠶ ",
+        "    ⠰⠆ ",
+        "    ⠶  ",
+        "   ⠰⠆  ",
+        "   ⠶   ",
+        "  ⠰⠆   ",
+        "  ⠶    ",
+        " ⠰⠆    ",
+        " ⠶     ",
+        "⠰⠆     ",
+        "⠶      ",
+        "⠆      ",
+        "       ",
+    )
+    compacting_frames: tuple[str, ...] = (
+        "⣿⣿⣿⣿⣿⣿⣿",
+        "⣶⣶⣶⣶⣶⣶⣶",
+        "⣤⣤⣤⣤⣤⣤⣤",
+        "⣀⣀⣀⣀⣀⣀⣀",
+        "       ",
+    )
+    conduit_border_left: str = "▏"
+    conduit_border_right: str = "▕"
+    stream_cursor: str = "●"
+    prompt: str = "❯"
+    queued_rail: str = "┋"
+    menu_cursor: str = "›"
+
+
+UNICODE_GLYPHS = GlyphSet(
+    rail="▎",
+    user_arrow="▶",
+    assistant_arrow="◀",
+    idle="○",
+    running="●",
+    done="✓",
+    done_dot="●",
+    fail="✗",
+    cancelled="×",
+    needs_you="◆",
+    thought="∴",
+    wake="↻",
+    background="▷",
+    ui_resource="▣",
+    compacted="⇣",
+    attach="⊕",
+    queued="⧗",
+    tree_mid="├─",
+    tree_last="╰─",
+    expand_closed="▸",
+    expand_open="▾",
+    turn_rule="──",
+    elision="⋯",
+    ext_link="↗",
+    spinner_frames=("●",),
+)
+
+ASCII_GLYPHS = GlyphSet(
+    rail="|",
+    user_arrow=">",
+    assistant_arrow="<",
+    idle="o",
+    running="*",
+    done="ok",
+    done_dot="*",
+    fail="x",
+    cancelled="x",
+    needs_you="!",
+    thought="~",
+    wake="@",
+    background=">",
+    ui_resource="#",
+    compacted="v",
+    attach="+",
+    queued="..",
+    tree_mid="|-",
+    tree_last="\\-",
+    expand_closed=">",
+    expand_open="v",
+    turn_rule="--",
+    elision="...",
+    ext_link="^",
+    spinner_frames=("*",),
+    braille_pulse_frames=("|----", "-|---", "--|--", "---|--", "----|", "-----"),
+    braille_pulse_reverse_frames=("----|", "---|--", "--|--", "-|---", "|----", "-----"),
+    compacting_frames=("#" * 5, "=" * 5, "-" * 5, "." * 5, " " * 5),
+    conduit_border_left="[",
+    conduit_border_right="]",
+    stream_cursor="*",
+    prompt=">",
+    queued_rail=":",
+    menu_cursor=">",
+)
+
+
+def no_color_enabled(env: dict[str, str] | None = None) -> bool:
+    source = os.environ if env is None else env
+    return bool(source.get("NO_COLOR"))
+
+
+def resolve_glyph_set(mode: GlyphMode = "auto", *, env: dict[str, str] | None = None) -> GlyphSet:
+    if mode == "ascii":
+        return ASCII_GLYPHS
+    if mode == "unicode":
+        return UNICODE_GLYPHS
+    source = os.environ if env is None else env
+    term = source.get("TERM", "").lower()
+    if term in ("linux", "vt100", "vt220", "dumb"):
+        return ASCII_GLYPHS
+    return UNICODE_GLYPHS
+
+
+def resolve_style(slot: str, *, no_color: bool | None = None) -> Style:
+    is_no_color = no_color_enabled() if no_color is None else no_color
+    raw = LIVE_STYLES.get(slot, slot)
+    if not is_no_color:
+        return Style.parse(raw)
+    # Preserve typographic weight/emphasis/reverse while stripping hue in NO_COLOR mode.
+    keep = [
+        part
+        for part in raw.split()
+        if part in ("bold", "dim", "italic", "underline", "reverse", "strike")
+    ]
+    return Style.parse(" ".join(keep)) if keep else Style()
+
+
+def agent_identity_color(agent_name: str, *, no_color: bool | None = None) -> str:
+    if no_color if no_color is not None else no_color_enabled():
+        return "bold"
+    digest = sum((idx + 1) * ord(ch) for idx, ch in enumerate(agent_name))
+    return AGENT_IDENTITY_HUES[digest % len(AGENT_IDENTITY_HUES)]
+
+
+def width_tier(cols: int) -> WidthTier:
+    if cols < 60:
+        return "xs"
+    if cols < 80:
+        return "s"
+    if cols < 120:
+        return "m"
+    return "l"
+
+
+def render_context_gauge(
+    percent: float | None,
+    *,
+    tier: WidthTier,
+    ascii_mode: bool = False,
+) -> str:
+    if percent is None:
+        return ""
+    clamped = max(0.0, min(100.0, percent))
+    cells = 3 if tier in ("xs", "s") else 5
+    if ascii_mode:
+        filled = round((clamped / 100.0) * cells)
+        return "[" + ("#" * filled) + ("-" * (cells - filled)) + "]"
+    braille_steps = ("⠀", "⡀", "⡄", "⡆", "⡇", "⣇", "⣧", "⣷", "⣿")
+    total_units = cells * 8
+    filled_units = round((clamped / 100.0) * total_units)
+    out: list[str] = []
+    for i in range(cells):
+        cell_units = max(0, min(8, filled_units - i * 8))
+        out.append(braille_steps[cell_units])
+    return "".join(out)
+
+
+def truncate_text_cells(text: Text, max_cells: int, *, ellipsis: str = "…") -> Text:
+    if max_cells <= 0:
+        return Text()
+    plain_cells = cell_len(text.plain)
+    if plain_cells <= max_cells:
+        return text.copy()
+    ell_cells = cell_len(ellipsis)
+    if max_cells <= ell_cells:
+        return Text(set_cell_size(ellipsis, max_cells), style="dim")
+    copied = text.copy()
+    copied.truncate(max_cells, overflow="ellipsis")
+    return copied
+
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])"
+)
+
+
+def sanitize_osc_text(value: str) -> str:
+    """Strip C0, DEL, and C1 control bytes so untrusted text can never inject OSC/CSI."""
+    return "".join(
+        ch for ch in value if ord(ch) >= 0x20 and ord(ch) != 0x7F and not (0x80 <= ord(ch) <= 0x9F)
+    )
+
+
+def sanitize_display_text(value: str, *, preserve_newlines: bool = True, tab_size: int = 4) -> str:
+    """Strip untrusted ANSI escapes, CR, C0, DEL, and C1 controls at payload boundaries."""
+    if not value:
+        return ""
+    cleaned = _ANSI_ESCAPE_RE.sub("", value.replace("\r\n", "\n").replace("\r", "\n"))
+    if tab_size > 0 and "\t" in cleaned:
+        cleaned = cleaned.expandtabs(tab_size)
+    out: list[str] = []
+    for ch in cleaned:
+        code = ord(ch)
+        if ch == "\n":
+            out.append("\n" if preserve_newlines else " ")
+        elif code >= 0x20 and code != 0x7F and not (0x80 <= code <= 0x9F):
+            out.append(ch)
+    return "".join(out)
+
+
+def format_osc8_link(uri: str, label: str) -> str:
+    safe_uri = sanitize_osc_text(uri)
+    safe_label = sanitize_osc_text(label)
+    if not safe_uri or not safe_label:
+        return safe_label
+    return f"\x1b]8;;{safe_uri}\x1b\\{safe_label}\x1b]8;;\x1b\\"
+
+
+_ALLOWED_ANSI16_COLOR_NAMES = frozenset(
+    {
+        "default",
+        "black",
+        "red",
+        "green",
+        "yellow",
+        "blue",
+        "magenta",
+        "cyan",
+        "white",
+        "bright_black",
+        "bright_red",
+        "bright_green",
+        "bright_yellow",
+        "bright_blue",
+        "bright_magenta",
+        "bright_cyan",
+        "bright_white",
+    }
+)
+
+_AUTO_URL_RE = re.compile(r'''(?:https?|file)://[^\s<>"'`]+''')
+
+
+def make_link_style(
+    uri: str,
+    *,
+    base_style: Style | None = None,
+    no_color: bool | None = None,
+) -> Style:
+    """Create an ANSI-16 link ``Style`` with a sanitized OSC-8 target URI."""
+    is_no_color = no_color_enabled() if no_color is None else no_color
+    safe_uri = sanitize_osc_text(uri).strip()
+    visual = base_style if base_style is not None else resolve_style("link", no_color=is_no_color)
+    if not safe_uri:
+        return visual
+    return visual + Style(underline=True, link=safe_uri)
+
+
+def sanitize_style_ansi16(style: Style | str | None, *, no_color: bool = False) -> Style:
+    """Coerce an arbitrary Rich ``Style`` to strict ANSI-16 + sanitized OSC-8 link (zero RGB)."""
+    if style is None:
+        return Style()
+    if isinstance(style, str):
+        if not style.strip():
+            return Style()
+        try:
+            parsed = Style.parse(style)
+        except Exception:
+            return Style()
+    else:
+        parsed = style
+
+    safe_link = sanitize_osc_text(parsed.link).strip() if parsed.link else None
+    fg_color: str | None = None
+    if not no_color and parsed.color is not None:
+        cname = parsed.color.name
+        if cname in _ALLOWED_ANSI16_COLOR_NAMES:
+            fg_color = cname
+        elif safe_link:
+            fg_color = "cyan"
+
+    if not no_color and safe_link and fg_color is None:
+        fg_color = "cyan"
+
+    return Style(
+        color=fg_color,
+        bold=parsed.bold,
+        dim=parsed.dim,
+        italic=parsed.italic,
+        underline=True if safe_link else parsed.underline,
+        strike=parsed.strike,
+        reverse=parsed.reverse,
+        link=safe_link or None,
+    )
+
+
+def _trim_auto_url(raw: str) -> tuple[str, str]:
+    """Split trailing sentence punctuation and unbalanced closing brackets from a bare URL."""
+    url = raw
+    trailing = ""
+    while url:
+        last = url[-1]
+        if last in ".,;:!?":
+            trailing = last + trailing
+            url = url[:-1]
+            continue
+        if last == ")" and url.count(")") > url.count("("):
+            trailing = last + trailing
+            url = url[:-1]
+            continue
+        if last == "]" and url.count("]") > url.count("["):
+            trailing = last + trailing
+            url = url[:-1]
+            continue
+        break
+    return url, trailing
+
+
+def sanitize_rich_text_ansi16(
+    text: Text,
+    *,
+    no_color: bool | None = None,
+    auto_link_urls: bool = True,
+) -> Text:
+    """Sanitize a Rich ``Text`` to strict ANSI-16 styles while preserving/auto-linking URLs."""
+    is_no_color = no_color_enabled() if no_color is None else no_color
+    raw_plain = text.plain
+    if not raw_plain:
+        return Text()
+
+    # Fast path when no control characters need stripping from plain text
+    if "\x1b" not in raw_plain and "\r" not in raw_plain and "\t" not in raw_plain:
+        base = sanitize_style_ansi16(text.style, no_color=is_no_color)
+        out = Text(raw_plain, style=base, no_wrap=text.no_wrap)
+        linked_ranges: list[tuple[int, int]] = []
+        for span in text.spans:
+            if span.end <= span.start:
+                continue
+            s_style = sanitize_style_ansi16(span.style, no_color=is_no_color)
+            if s_style:
+                out.spans.append(Span(span.start, span.end, s_style))
+            if s_style.link:
+                linked_ranges.append((span.start, span.end))
+        if auto_link_urls and "://" in raw_plain:
+            for m in _AUTO_URL_RE.finditer(raw_plain):
+                url, _ = _trim_auto_url(m.group(0))
+                if not url:
+                    continue
+                start = m.start()
+                end = start + len(url)
+                if any(ls < end and le > start for ls, le in linked_ranges):
+                    continue
+                out.stylize(make_link_style(url, no_color=is_no_color), start, end)
+        return out
+
+    cleaned = sanitize_display_text(raw_plain, preserve_newlines=True)
+    out = Text(
+        cleaned,
+        style=sanitize_style_ansi16(text.style, no_color=is_no_color),
+        no_wrap=text.no_wrap,
+    )
+    if auto_link_urls and "://" in cleaned:
+        for m in _AUTO_URL_RE.finditer(cleaned):
+            url, _ = _trim_auto_url(m.group(0))
+            if url:
+                out.stylize(
+                    make_link_style(url, no_color=is_no_color),
+                    m.start(),
+                    m.start() + len(url),
+                )
+    return out
+
+
+def render_trusted_markup_ansi16(
+    markup: str,
+    *,
+    no_color: bool | None = None,
+    auto_link_urls: bool = True,
+) -> Text:
+    """Parse trusted Rich markup (e.g. plugin/command links) into strict ANSI-16 ``Text``."""
+    cleaned_src = sanitize_display_text(markup, preserve_newlines=True)
+    if not cleaned_src:
+        return Text()
+    try:
+        parsed = Text.from_markup(cleaned_src)
+    except MarkupError:
+        parsed = Text(cleaned_src)
+    return sanitize_rich_text_ansi16(parsed, no_color=no_color, auto_link_urls=auto_link_urls)
+
+
+_STRING_TOKEN_TYPES = frozenset(
+    {
+        tokenize.STRING,
+        *{
+            t
+            for name in ("FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END")
+            if (t := getattr(tokenize, name, None)) is not None
+        },
+    }
+)
+
+_PYTHON_KEYWORDS = frozenset(
+    {
+        "False",
+        "None",
+        "True",
+        "and",
+        "as",
+        "assert",
+        "async",
+        "await",
+        "break",
+        "class",
+        "continue",
+        "def",
+        "del",
+        "elif",
+        "else",
+        "except",
+        "finally",
+        "for",
+        "from",
+        "global",
+        "if",
+        "import",
+        "in",
+        "is",
+        "lambda",
+        "match",
+        "case",
+        "nonlocal",
+        "not",
+        "or",
+        "pass",
+        "raise",
+        "return",
+        "try",
+        "while",
+        "with",
+        "yield",
+    }
+)
+
+_PYTHON_BUILTINS = frozenset(
+    {
+        "dict",
+        "list",
+        "set",
+        "tuple",
+        "str",
+        "int",
+        "float",
+        "bool",
+        "bytes",
+        "len",
+        "range",
+        "enumerate",
+        "zip",
+        "sorted",
+        "min",
+        "max",
+        "sum",
+        "any",
+        "all",
+        "open",
+        "print",
+        "Exception",
+        "RuntimeError",
+        "ValueError",
+        "TypeError",
+        "KeyError",
+    }
+)
+
+_DEFAULT_SANDBOX_CALLS = frozenset(
+    {
+        "shell",
+        "bash",
+        "process",
+        "write_text_file",
+        "edit_file",
+        "read_text_file",
+        "apply_patch",
+        "attach_media",
+        "store",
+        "load",
+        "stored",
+        "show",
+        "slice_file",
+        "settle",
+        "search_tools",
+        "sessions_open",
+        "sessions_read",
+        "sessions_search",
+    }
+)
+
+_PYGMENTS_LANG_ALIASES: dict[str, str] = {
+    "sh": "bash",
+    "shell": "bash",
+    "zsh": "bash",
+    "jsonl": "json",
+    "yml": "yaml",
+    "js": "javascript",
+    "ts": "typescript",
+    "md": "markdown",
+    "pwsh": "powershell",
+    "ps1": "powershell",
+}
+
+
+@functools.lru_cache(maxsize=64)
+def _resolve_pygments_lexer(lang: str) -> object | None:
+    """Return a Pygments lexer for ``lang``, or ``None`` for unknown languages."""
+    from pygments.lexer import Lexer
+    from pygments.lexers import get_lexer_by_name
+    from pygments.util import ClassNotFound
+
+    from fast_agent.ui.syntax_highlighting import shell_syntax_lexer
+
+    normalized = _PYGMENTS_LANG_ALIASES.get(lang, lang)
+    if not normalized:
+        return None
+    spec = shell_syntax_lexer(normalized)
+    if isinstance(spec, Lexer):
+        return spec
+    try:
+        return get_lexer_by_name(spec, stripnl=False, ensurenl=False)
+    except ClassNotFound:
+        return None
+
+
+def _pygments_token_slot(ttype: object) -> str | None:
+    """Map a Pygments token type strictly onto a ``syntax.*`` ANSI-16 semantic slot."""
+    from pygments.token import Comment, Keyword, Name, Number, Operator, String
+
+    if ttype in Comment:
+        return "syntax.comment"
+    if ttype in Keyword:
+        return "syntax.keyword"
+    if ttype in String:
+        return "syntax.string"
+    if ttype in Number:
+        return "syntax.number"
+    if ttype in Name.Decorator:
+        return "syntax.decorator"
+    if ttype in Name.Builtin or ttype in Name.Function:
+        return "syntax.function"
+    if (
+        ttype in Name.Class
+        or ttype in Name.Namespace
+        or ttype in Name.Tag
+        or ttype in Name.Attribute
+        or ttype in Name.Exception
+    ):
+        return "syntax.type"
+    if ttype in Operator.Word:
+        return "syntax.keyword"
+    if ttype in Operator:
+        return "syntax.operator"
+    return None
+
+
+def highlight_python_ansi16(
+    source: str,
+    *,
+    sandbox_functions: Collection[str] = (),
+    no_color: bool | None = None,
+) -> Text:
+    """Highlight Python code strictly using ANSI-16 semantic styles (zero 24-bit RGB).
+
+    Highlights known PTC sandbox functions and ``await <fn>(`` calls with ``syntax.sandbox_call``.
+    Gracefully handles incomplete streaming Python tails without raising.
+    """
+    is_no_color = no_color_enabled() if no_color is None else no_color
+    text = Text(source, no_wrap=False)
+    if not source or is_no_color:
+        return text
+
+    known_sandbox = _DEFAULT_SANDBOX_CALLS | set(sandbox_functions)
+    lines = source.splitlines(keepends=True)
+    line_offsets: list[int] = [0]
+    for line in lines:
+        line_offsets.append(line_offsets[-1] + len(line))
+
+    def to_offset(pos: tuple[int, int]) -> int:
+        row, col = pos
+        if row < 1 or row > len(lines):
+            return len(source)
+        return min(len(source), line_offsets[row - 1] + col)
+
+    tokens_list: list[tokenize.TokenInfo] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            tokens_list.append(tok)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+
+    kw_style = resolve_style("syntax.keyword", no_color=is_no_color)
+    str_style = resolve_style("syntax.string", no_color=is_no_color)
+    num_style = resolve_style("syntax.number", no_color=is_no_color)
+    com_style = resolve_style("syntax.comment", no_color=is_no_color)
+    fn_style = resolve_style("syntax.function", no_color=is_no_color)
+    type_style = resolve_style("syntax.type", no_color=is_no_color)
+    sbx_style = resolve_style("syntax.sandbox_call", no_color=is_no_color)
+
+    prev_significant: tokenize.TokenInfo | None = None
+    for idx, tok in enumerate(tokens_list):
+        start = to_offset(tok.start)
+        end = to_offset(tok.end)
+        if end <= start:
+            continue
+        next_tok = tokens_list[idx + 1] if idx + 1 < len(tokens_list) else None
+        is_call = next_tok is not None and next_tok.exact_type == tokenize.LPAR
+
+        if tok.type == tokenize.COMMENT:
+            text.stylize(com_style, start, end)
+        elif tok.type in _STRING_TOKEN_TYPES:
+            text.stylize(str_style, start, end)
+        elif tok.type == tokenize.NUMBER:
+            text.stylize(num_style, start, end)
+        elif tok.type == tokenize.OP and tok.string == "@":
+            text.stylize(type_style, start, end)
+        elif tok.type == tokenize.NAME:
+            s = tok.string
+            if s in _PYTHON_KEYWORDS:
+                text.stylize(kw_style, start, end)
+            elif prev_significant is not None and prev_significant.string == "def":
+                text.stylize(fn_style, start, end)
+            elif prev_significant is not None and prev_significant.string == "class":
+                text.stylize(type_style, start, end)
+            elif is_call and (
+                s in known_sandbox
+                or (prev_significant is not None and prev_significant.string == "await")
+            ):
+                text.stylize(sbx_style, start, end)
+            elif s in _PYTHON_BUILTINS:
+                text.stylize(fn_style, start, end)
+            elif is_call:
+                text.stylize(fn_style, start, end)
+
+        if tok.type not in (
+            tokenize.NL,
+            tokenize.NEWLINE,
+            tokenize.INDENT,
+            tokenize.DEDENT,
+            tokenize.COMMENT,
+        ):
+            prev_significant = tok
+
+    return text
+
+
+def highlight_code_ansi16(
+    code: str,
+    language: str | None = None,
+    *,
+    sandbox_functions: Collection[str] = (),
+    no_color: bool | None = None,
+) -> Text:
+    """Highlight code fences using strictly ANSI-16 semantic styles."""
+    is_no_color = no_color_enabled() if no_color is None else no_color
+    lang = (language or "").strip().lower()
+    if lang in ("py", "python", "python3"):
+        return highlight_python_ansi16(
+            code,
+            sandbox_functions=sandbox_functions,
+            no_color=is_no_color,
+        )
+    text = Text(code, no_wrap=False)
+    if not code or is_no_color:
+        return text
+    if lang in ("diff", "patch"):
+        add_s = resolve_style("diff.add", no_color=is_no_color)
+        del_s = resolve_style("diff.del", no_color=is_no_color)
+        muted_s = resolve_style("muted", no_color=is_no_color)
+        pos = 0
+        for line in code.splitlines(keepends=True):
+            end = pos + len(line)
+            if line.startswith("+") and not line.startswith("+++"):
+                text.stylize(add_s, pos, end)
+            elif line.startswith("-") and not line.startswith("---"):
+                text.stylize(del_s, pos, end)
+            elif line.startswith(("@@", "---", "+++")):
+                text.stylize(muted_s, pos, end)
+            pos = end
+        return text
+    if lang in ("mermaid", "mmd"):
+        kw_s = resolve_style("syntax.keyword", no_color=is_no_color)
+        type_s = resolve_style("syntax.type", no_color=is_no_color)
+        str_s = resolve_style("syntax.string", no_color=is_no_color)
+        com_s = resolve_style("syntax.comment", no_color=is_no_color)
+        arrow_s = resolve_style("role.peer", no_color=is_no_color)
+        for m in re.finditer(
+            r"\b(?:flowchart|graph|sequenceDiagram|stateDiagram(?:-v2)?|classDiagram|"
+            r"erDiagram|gantt|pie|mindmap|timeline|gitGraph|journey|quadrantChart|"
+            r"subgraph|end|participant|actor|Note|loop|alt|else|opt|par|rect|"
+            r"direction|classDef|class|style|click|autonumber)\b",
+            code,
+        ):
+            text.stylize(kw_s, m.start(), m.end())
+        for m in re.finditer(r"\b(?:TD|TB|BT|RL|LR)\b", code):
+            text.stylize(type_s, m.start(), m.end())
+        for m in re.finditer(r"(?:-->|==>|-.->|-->>|->>|--x|--o|<-->|---)", code):
+            text.stylize(arrow_s, m.start(), m.end())
+        for m in re.finditer(r'''("[^"\n]*")''', code):
+            text.stylize(str_s, m.start(), m.end())
+        for m in re.finditer(r"(?m)^\s*(%%.*)$", code):
+            text.stylize(com_s, m.start(1), m.end(1))
+        return text
+
+    if not lang:
+        return text
+
+    lexer = _resolve_pygments_lexer(lang)
+    if lexer is None:
+        return text
+
+    from pygments.lexer import Lexer
+
+    if not isinstance(lexer, Lexer):
+        return text
+
+    style_cache: dict[str, Style] = {}
+    try:
+        for start, ttype, value in lexer.get_tokens_unprocessed(code):
+            if not value:
+                continue
+            slot = _pygments_token_slot(ttype)
+            if slot is None:
+                continue
+            sty = style_cache.get(slot)
+            if sty is None:
+                sty = resolve_style(slot, no_color=is_no_color)
+                style_cache[slot] = sty
+            text.stylize(sty, start, start + len(value))
+    except Exception:
+        return Text(code, no_wrap=False)
+    return text

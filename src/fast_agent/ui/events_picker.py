@@ -458,7 +458,9 @@ class EventsPickerState:
         return ("subscribe", None)
 
 
-class _EventsPicker:
+class EventsPickerController:
+    """Toolkit-neutral async mutation controller shared by prompt_toolkit and live sheets."""
+
     def __init__(
         self,
         *,
@@ -477,6 +479,101 @@ class _EventsPicker:
             display_server_name=display_fn,
             can_push=manager.can_push,
         )
+        self._mutation_in_flight = False
+
+    @property
+    def mutation_in_flight(self) -> bool:
+        return self._mutation_in_flight
+
+    async def subscribe_item(self, item: EventsPickerItem) -> EventsPickerResult | None:
+        if self._mutation_in_flight:
+            return None
+        self._mutation_in_flight = True
+        try:
+            return await self._subscribe_item_impl(item)
+        finally:
+            self._mutation_in_flight = False
+
+    async def _subscribe_item_impl(self, item: EventsPickerItem) -> EventsPickerResult | None:
+        try:
+            sub = await self.manager.subscribe(
+                item.server_name, item.name, {}, wake=True, origin="user"
+            )
+        except Exception as exc:
+            self.state.status_message = f"Subscribe failed: {exc}"
+            return None
+        self.state.refresh_subscriptions(self.manager.subscriptions())
+        display_server = self.state.display_server_name(sub.server_name)
+        message = f"Subscribed to `{sub.name}` on `{display_server}` as `{sub.key}`."
+        self.state.status_message = f"Subscribed to {display_server}/{sub.name}"
+        return EventsPickerResult(message=message)
+
+    async def toggle_wake_item(self, sub: EventSubscription) -> None:
+        if self._mutation_in_flight:
+            return
+        self._mutation_in_flight = True
+        try:
+            await self._toggle_wake_impl(sub)
+        finally:
+            self._mutation_in_flight = False
+
+    async def _toggle_wake_impl(self, sub: EventSubscription) -> None:
+        try:
+            updated = await self.manager.subscribe(
+                sub.server_name,
+                sub.name,
+                dict(sub.arguments),
+                wake=not sub.wake,
+                once=sub.once,
+                min_poll_ms=sub.min_poll_ms,
+                origin="user",
+            )
+        except Exception as exc:
+            self.state.status_message = f"Wake toggle failed: {exc}"
+            return
+        self.state.refresh_subscriptions(self.manager.subscriptions())
+        mode = "wake" if updated.wake else "passive"
+        self.state.status_message = f"{updated.key}: {mode}"
+
+    async def unsubscribe_item(self, key: str) -> None:
+        if self._mutation_in_flight:
+            return
+        self._mutation_in_flight = True
+        try:
+            await self._unsubscribe_impl(key)
+        finally:
+            self._mutation_in_flight = False
+
+    async def _unsubscribe_impl(self, key: str) -> None:
+        try:
+            removed = await self.manager.unsubscribe(key)
+        except Exception as exc:
+            self.state.status_message = f"Unsubscribe failed: {exc}"
+            return
+        self.state.refresh_subscriptions(self.manager.subscriptions())
+        self.state.status_message = (
+            f"Removed subscription {key}" if removed else f"Subscription {key} not found"
+        )
+
+    def poll_item(self, sub: EventSubscription) -> None:
+        ok = self.manager.poll_now(sub.key)
+        self.state.status_message = (
+            f"Polling {sub.key} now" if ok else f"Cannot poll {sub.key}"
+        )
+
+
+class _EventsPicker:
+    def __init__(
+        self,
+        *,
+        manager: EventsPickerManager,
+        descriptors_by_server: Mapping[str, Sequence[EventDescriptor]],
+    ) -> None:
+        self.controller = EventsPickerController(
+            manager=manager, descriptors_by_server=descriptors_by_server
+        )
+        self.manager = manager
+        self.state = self.controller.state
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._mutation_in_flight = False
         self.list_control = FormattedTextControl(
@@ -569,55 +666,19 @@ class _EventsPicker:
             self.app.invalidate()
 
     async def _subscribe_item(self, item: EventsPickerItem, *, exit_after: bool) -> None:
-        try:
-            sub = await self.manager.subscribe(
-                item.server_name, item.name, {}, wake=True, origin="user"
-            )
-        except Exception as exc:
-            self.state.status_message = f"Subscribe failed: {exc}"
-            self._invalidate_if_running()
-            return
-        self.state.refresh_subscriptions(self.manager.subscriptions())
-        display_server = self.state.display_server_name(sub.server_name)
-        message = f"Subscribed to `{sub.name}` on `{display_server}` as `{sub.key}`."
-        self.state.status_message = f"Subscribed to {display_server}/{sub.name}"
-        if exit_after:
+        res = await self.controller.subscribe_item(item)
+        if res is not None and exit_after:
             if self.app.is_running:
-                self.app.exit(result=EventsPickerResult(message=message))
+                self.app.exit(result=res)
         else:
             self._invalidate_if_running()
 
     async def _toggle_wake_item(self, sub: EventSubscription) -> None:
-        try:
-            updated = await self.manager.subscribe(
-                sub.server_name,
-                sub.name,
-                dict(sub.arguments),
-                wake=not sub.wake,
-                once=sub.once,
-                min_poll_ms=sub.min_poll_ms,
-                origin="user",
-            )
-        except Exception as exc:
-            self.state.status_message = f"Wake toggle failed: {exc}"
-            self._invalidate_if_running()
-            return
-        self.state.refresh_subscriptions(self.manager.subscriptions())
-        mode = "wake" if updated.wake else "passive"
-        self.state.status_message = f"{updated.key}: {mode}"
+        await self.controller.toggle_wake_item(sub)
         self._invalidate_if_running()
 
     async def _unsubscribe_item(self, key: str) -> None:
-        try:
-            removed = await self.manager.unsubscribe(key)
-        except Exception as exc:
-            self.state.status_message = f"Unsubscribe failed: {exc}"
-            self._invalidate_if_running()
-            return
-        self.state.refresh_subscriptions(self.manager.subscriptions())
-        self.state.status_message = (
-            f"Removed subscription {key}" if removed else f"Subscription {key} not found"
-        )
+        await self.controller.unsubscribe_item(key)
         self._invalidate_if_running()
 
     async def run_async(self) -> EventsPickerResult | None:
@@ -740,10 +801,7 @@ class _EventsPicker:
                         self._spawn(self._toggle_wake_item(sub))
                         return
                     if data == "p":
-                        ok = self.manager.poll_now(sub.key)
-                        state.status_message = (
-                            f"Polling {sub.key} now" if ok else f"Cannot poll {sub.key}"
-                        )
+                        self.controller.poll_item(sub)
                         return
             if data.isprintable() and not data.isspace():
                 state.type_text(data)

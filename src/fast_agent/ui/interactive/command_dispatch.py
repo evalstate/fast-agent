@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from rich.text import Text
 
@@ -20,25 +20,23 @@ from fast_agent.command_actions import (
     PluginRuntimeFacade,
 )
 from fast_agent.command_actions.config import normalize_plugin_command_name
-from fast_agent.commands.context import CommandContext
 from fast_agent.commands.handlers import agent_cards as agent_card_handlers
-from fast_agent.commands.handlers import cards_manager as cards_handlers
 from fast_agent.commands.handlers import compact as compact_handlers
-from fast_agent.commands.handlers import display as display_handlers
-from fast_agent.commands.handlers import events as events_handlers
 from fast_agent.commands.handlers import history as history_handlers
-from fast_agent.commands.handlers import mcp_runtime as mcp_runtime_handlers
-from fast_agent.commands.handlers import model as model_handlers
-from fast_agent.commands.handlers import models_manager as models_manager_handlers
-from fast_agent.commands.handlers import plugins as plugins_handlers
 from fast_agent.commands.handlers import prompts as prompt_handlers
 from fast_agent.commands.handlers import session_export as session_export_handlers
 from fast_agent.commands.handlers import sessions as sessions_handlers
-from fast_agent.commands.handlers import skills as skills_handlers
 from fast_agent.commands.handlers import subagents as subagents_handlers
-from fast_agent.commands.handlers import tasks as tasks_handlers
-from fast_agent.commands.handlers import tools as tools_handlers
 from fast_agent.commands.handlers import warm as warm_handlers
+from fast_agent.commands.payload_routes import (
+    OUTCOME_ROUTES,
+    OUTCOME_ROUTES_BY_PAYLOAD_TYPE,
+    CommandOutcomeHandler,
+    CommandOutcomeRoute,
+    CommandRouteGroup,
+    build_route_handler,
+    lookup_outcome_route,
+)
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.commands.session_export_help import render_session_export_help_markdown
 from fast_agent.commands.shared_command_intents import should_default_export_agent
@@ -50,16 +48,12 @@ from fast_agent.ui.command_payloads import (
     AgentCommand,
     AttachCommand,
     CardCommand,
-    CheckCommand,
     ClearCommand,
     ClearSessionsCommand,
     CommandError,
     CommandPayload,
-    CommandsCommand,
     CompactCommand,
     CreateSessionCommand,
-    EnvironmentCommand,
-    EventsCommand,
     ExportSessionCommand,
     ForkSessionCommand,
     HashAgentCommand,
@@ -71,8 +65,6 @@ from fast_agent.ui.command_payloads import (
     InterruptCommand,
     ListPromptsCommand,
     ListSessionsCommand,
-    ListSkillsCommand,
-    ListToolsCommand,
     LoadHistoryCommand,
     LoadPromptCommand,
     McpAttachCommand,
@@ -80,33 +72,14 @@ from fast_agent.ui.command_payloads import (
     McpDisconnectCommand,
     McpListCommand,
     McpReconnectCommand,
-    ModelFastCommand,
-    ModelManagerCommand,
-    ModelReasoningCommand,
-    ModelStatusCommand,
-    ModelSwitchCommand,
-    ModelTaskBudgetCommand,
-    ModelVerbosityCommand,
-    ModelWebFetchCommand,
-    ModelWebSearchCommand,
-    ModelXSearchCommand,
-    PacksCommand,
     PinSessionCommand,
-    PluginsCommand,
-    ProcessCommand,
     ReloadAgentsCommand,
     ResumeSessionCommand,
     SaveHistoryCommand,
     SelectPromptCommand,
     ShellCommand,
-    ShowMarkdownCommand,
-    ShowMcpStatusCommand,
-    ShowSystemCommand,
-    ShowUsageCommand,
-    SkillsCommand,
     SubagentsCommand,
     SwitchAgentCommand,
-    TasksCommand,
     TitleSessionCommand,
     UnknownCommand,
     UnpinSessionCommand,
@@ -133,6 +106,7 @@ if TYPE_CHECKING:
 
     from fast_agent.a2a.remote_agent import A2ARemoteAgent
     from fast_agent.command_actions.models import PluginCommandAgentProtocol
+    from fast_agent.commands.context import CommandContext
     from fast_agent.core.agent_app import AgentApp
     from fast_agent.session.session_manager import SessionManager
     from fast_agent.ui.interactive_prompt import InteractivePrompt
@@ -206,117 +180,10 @@ class _DispatchRequest:
 _PayloadDispatcher = Callable[[CommandPayload, _DispatchRequest], Awaitable[DispatchResult | None]]
 
 
-CommandOutcomeHandler = Callable[[CommandContext], Awaitable[CommandOutcome]]
-CommandHandlerFunction = Callable[..., Awaitable[CommandOutcome]]
-CatalogActionCommand = SkillsCommand | PacksCommand | PluginsCommand | ModelManagerCommand
-_CommandRouteGroup = Literal["catalog", "display", "mcp", "model"]
-_CommandRouteKind = Literal[
-    "agent_name",
-    "argument",
-    "catalog_action",
-    "mcp_list",
-    "mcp_server",
-    "process_view",
-    "value",
-]
-
-
-@dataclass(frozen=True)
-class _CommandOutcomeRoute:
-    payload_type: type[CommandPayload]
-    group: _CommandRouteGroup
-    kind: _CommandRouteKind
-    handler: CommandHandlerFunction
-
-
-_COMMAND_OUTCOME_ROUTES: tuple[_CommandOutcomeRoute, ...] = (
-    _CommandOutcomeRoute(ListToolsCommand, "catalog", "argument", tools_handlers.handle_list_tools),
-    _CommandOutcomeRoute(
-        ListSkillsCommand, "catalog", "agent_name", skills_handlers.handle_list_skills
-    ),
-    _CommandOutcomeRoute(
-        SkillsCommand, "catalog", "catalog_action", skills_handlers.handle_skills_command
-    ),
-    _CommandOutcomeRoute(
-        PacksCommand, "catalog", "catalog_action", cards_handlers.handle_cards_command
-    ),
-    _CommandOutcomeRoute(
-        PluginsCommand, "catalog", "catalog_action", plugins_handlers.handle_plugins_command
-    ),
-    _CommandOutcomeRoute(
-        ModelManagerCommand,
-        "catalog",
-        "catalog_action",
-        models_manager_handlers.handle_models_command,
-    ),
-    _CommandOutcomeRoute(
-        ShowUsageCommand, "display", "agent_name", display_handlers.handle_show_usage
-    ),
-    _CommandOutcomeRoute(
-        ShowSystemCommand, "display", "agent_name", display_handlers.handle_show_system
-    ),
-    _CommandOutcomeRoute(
-        ShowMarkdownCommand, "display", "agent_name", display_handlers.handle_show_markdown
-    ),
-    _CommandOutcomeRoute(
-        ShowMcpStatusCommand, "display", "agent_name", display_handlers.handle_show_mcp_status
-    ),
-    _CommandOutcomeRoute(
-        EnvironmentCommand, "display", "agent_name", display_handlers.handle_environment
-    ),
-    _CommandOutcomeRoute(
-        ProcessCommand, "display", "process_view", display_handlers.handle_processes
-    ),
-    _CommandOutcomeRoute(EventsCommand, "display", "argument", events_handlers.handle_events),
-    _CommandOutcomeRoute(CheckCommand, "display", "argument", display_handlers.handle_check),
-    _CommandOutcomeRoute(CommandsCommand, "display", "argument", display_handlers.handle_commands),
-    _CommandOutcomeRoute(McpListCommand, "mcp", "mcp_list", mcp_runtime_handlers.handle_mcp_list),
-    _CommandOutcomeRoute(
-        McpAttachCommand, "mcp", "mcp_server", mcp_runtime_handlers.handle_mcp_attach
-    ),
-    _CommandOutcomeRoute(
-        McpDisconnectCommand, "mcp", "mcp_server", mcp_runtime_handlers.handle_mcp_disconnect
-    ),
-    _CommandOutcomeRoute(
-        McpReconnectCommand, "mcp", "mcp_server", mcp_runtime_handlers.handle_mcp_reconnect
-    ),
-    _CommandOutcomeRoute(
-        TasksCommand,
-        "display",
-        "argument",
-        tasks_handlers.handle_tasks,
-    ),
-    _CommandOutcomeRoute(
-        CheckCommand,
-        "display",
-        "argument",
-        display_handlers.handle_check,
-    ),
-    _CommandOutcomeRoute(ModelStatusCommand, "model", "value", model_handlers.handle_model_status),
-    _CommandOutcomeRoute(
-        ModelReasoningCommand, "model", "value", model_handlers.handle_model_reasoning
-    ),
-    _CommandOutcomeRoute(
-        ModelTaskBudgetCommand, "model", "value", model_handlers.handle_model_task_budget
-    ),
-    _CommandOutcomeRoute(
-        ModelVerbosityCommand, "model", "value", model_handlers.handle_model_verbosity
-    ),
-    _CommandOutcomeRoute(ModelFastCommand, "model", "value", model_handlers.handle_model_fast),
-    _CommandOutcomeRoute(
-        ModelWebSearchCommand, "model", "value", model_handlers.handle_model_web_search
-    ),
-    _CommandOutcomeRoute(
-        ModelXSearchCommand, "model", "value", model_handlers.handle_model_x_search
-    ),
-    _CommandOutcomeRoute(
-        ModelWebFetchCommand, "model", "value", model_handlers.handle_model_web_fetch
-    ),
-    _CommandOutcomeRoute(ModelSwitchCommand, "model", "value", model_handlers.handle_model_switch),
-)
-_COMMAND_OUTCOME_ROUTE_BY_PAYLOAD_TYPE: dict[type[CommandPayload], _CommandOutcomeRoute] = {
-    route.payload_type: route for route in _COMMAND_OUTCOME_ROUTES
-}
+_CommandOutcomeRoute = CommandOutcomeRoute
+_CommandRouteGroup = CommandRouteGroup
+_COMMAND_OUTCOME_ROUTES = OUTCOME_ROUTES
+_COMMAND_OUTCOME_ROUTE_BY_PAYLOAD_TYPE = OUTCOME_ROUTES_BY_PAYLOAD_TYPE
 
 
 def _without_context(
@@ -328,19 +195,12 @@ def _without_context(
     return run
 
 
-def _is_catalog_action_command(payload: CommandPayload) -> TypeGuard[CatalogActionCommand]:
-    return isinstance(payload, (SkillsCommand, PacksCommand, PluginsCommand, ModelManagerCommand))
-
-
 def _command_route(
     payload: CommandPayload,
     *,
     group: _CommandRouteGroup,
 ) -> _CommandOutcomeRoute | None:
-    route = _COMMAND_OUTCOME_ROUTE_BY_PAYLOAD_TYPE.get(type(payload))
-    if route is None or route.group != group:
-        return None
-    return route
+    return lookup_outcome_route(payload, group=group)
 
 
 def _command_route_handler(
@@ -350,58 +210,13 @@ def _command_route_handler(
     prompt_provider: "AgentApp",
     agent: str,
 ) -> CommandOutcomeHandler | None:
-    if route.kind == "agent_name":
-        return partial(route.handler, agent_name=agent)
-
-    if route.kind == "argument":
-        argument_payload = cast("Any", payload)
-        return partial(
-            route.handler,
-            agent_name=agent,
-            argument=argument_payload.argument,
-        )
-
-    if route.kind == "catalog_action":
-        if not _is_catalog_action_command(payload):
-            return None
-        return partial(
-            route.handler,
-            agent_name=agent,
-            action=payload.action,
-            argument=payload.argument,
-        )
-
-    if route.kind == "mcp_list":
-        return partial(
-            route.handler,
-            manager=prompt_provider,
-            agent_name=agent,
-        )
-
-    if route.kind == "mcp_server":
-        server_payload = cast("Any", payload)
-        if message := _mcp_server_command_error(server_payload.server_name, server_payload.error):
-            _print_styled(message, "red")
-            return None
-        return partial(
-            route.handler,
-            manager=prompt_provider,
-            agent_name=agent,
-            server_name=cast("str", server_payload.server_name),
-        )
-
-    if route.kind == "process_view":
-        process_payload = cast("ProcessCommand", payload)
-        return partial(
-            route.handler,
-            agent_name=agent,
-            show_history=process_payload.show_history,
-            attach_process_id=process_payload.attach_process_id,
-            terminate_process_id=process_payload.terminate_process_id,
-        )
-
-    value_payload = cast("Any", payload)
-    return partial(route.handler, agent_name=agent, value=value_payload.value)
+    return build_route_handler(
+        payload,
+        route=route,
+        prompt_provider=prompt_provider,
+        agent=agent,
+        on_mcp_error=lambda message: _print_styled(message, "red"),
+    )
 
 
 def _group_route_handler(
@@ -981,14 +796,6 @@ async def _dispatch_mcp_connect_command(
     if outcome is not None:
         await emit_command_outcome(context, outcome)
     return result
-
-
-def _mcp_server_command_error(server_name: str | None, error: str | None) -> str | None:
-    if error:
-        return error
-    if not server_name:
-        return "Server name is required"
-    return None
 
 
 async def _dispatch_warm_payload(
@@ -1610,9 +1417,16 @@ def _plugin_command_context(
         is_tui=True,
         user_turn_usage=with_hc_child_user_turn_usage(
             prompt_provider.user_turn_usage,
-            context.resolve_session_manager(),
+            _optional_session_manager(context),
         ),
     )
+
+
+def _optional_session_manager(context: CommandContext) -> Any:
+    try:
+        return context.resolve_session_manager()
+    except RuntimeError:
+        return None
 
 
 async def _execute_plugin_command_action(

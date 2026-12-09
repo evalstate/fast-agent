@@ -38,6 +38,7 @@ dependencies = [
     "pyperclip==1.11.0",
     "keyring==25.7.0",
     "pillow>=13.0.0",
+    "textual==8.2.8",
     "textual-image>=0.14.4",
     "python-frontmatter==1.3.0",
     "watchfiles==1.3.0",
@@ -67,7 +68,7 @@ tensorzero = [
     "tensorzero>=2026.6.0"
 ]
 textual = [
-    "textual>=6.2.1",
+    "textual==8.2.8",
 ]
 batch-parquet = [
     "duckdb>=1.4",

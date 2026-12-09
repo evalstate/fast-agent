@@ -4,18 +4,51 @@ RESUME_LATEST_SENTINEL = "__latest__"
 MODEL_PICKER_SENTINEL = "__picker__"
 
 
+def option_value_step(args: list[str], index: int) -> int:
+    """Return the token advance (1 or 2) for ``args[index]`` when skipping option values.
+
+    Required-value options always consume ``args[index + 1]`` in Click/Typer even when
+    the value looks like an option (e.g. ``--message --live=off``). Optional-value
+    options (``--model``, ``--models``, ``--resume``) consume ``args[index + 1]`` only
+    when it does not start with ``-``.
+    """
+    arg = args[index]
+    if arg.startswith("--"):
+        if "=" in arg:
+            return 1
+        if arg in LONG_OPTIONS_WITH_OPTIONAL_VALUES:
+            if index + 1 < len(args) and not args[index + 1].startswith("-"):
+                return 2
+            return 1
+        if arg in LONG_OPTIONS_WITH_VALUES:
+            return 2
+        return 1
+
+    if arg.startswith("-") and arg != "-":
+        for pos, ch in enumerate(arg[1:], start=1):
+            short_opt = f"-{ch}"
+            if short_opt in SHORT_OPTIONS_WITH_VALUES:
+                return 2 if pos == len(arg) - 1 else 1
+            if short_opt not in _SHORT_OPTIONS_WITHOUT_VALUES:
+                return 1
+        return 1
+
+    return 1
+
+
 def normalize_convenience_flag_args(args: list[str], *, start_index: int = 0) -> None:
     """Expand exact convenience flags before command routing and option parsing."""
     index = start_index
     while index < len(args):
-        if args[index] == "--":
+        arg = args[index]
+        if arg == "--":
             return
-        if args[index] == "-xx":
+        if arg == "-xx":
             args[index : index + 1] = ["--shell", "--subagents"]
             index += 2
             continue
-        if args[index].startswith("--image-gen="):
-            value = args[index].split("=", 1)[1].strip()
+        if arg.startswith("--image-gen="):
+            value = arg.split("=", 1)[1].strip()
             if value:
                 args[index : index + 1] = ["--image-gen-model", value]
                 index += 2
@@ -23,23 +56,40 @@ def normalize_convenience_flag_args(args: list[str], *, start_index: int = 0) ->
                 args[index] = "--image-gen"
                 index += 1
             continue
-        index += 1
+        if arg.startswith("--live="):
+            value = arg.split("=", 1)[1].strip()
+            lowered = value.casefold()
+            if lowered in ("true", "1", "yes", "on", ""):
+                args[index] = "--live"
+                index += 1
+            elif lowered in ("false", "0", "no", "off"):
+                args[index] = "--no-live"
+                index += 1
+            else:
+                args[index : index + 1] = ["--live", "--live-mode", value]
+                index += 3
+            continue
+        index += option_value_step(args, index)
 
 
 def normalize_resume_flag_args(args: list[str], *, start_index: int = 0) -> None:
     index = start_index
     while index < len(args):
         arg = args[index]
+        if arg == "--":
+            return
         if arg == "--resume=":
             args[index] = "--resume"
             args.insert(index + 1, RESUME_LATEST_SENTINEL)
-            index += 1
-        elif arg == "--resume":
+            index += 2
+            continue
+        if arg == "--resume":
             next_arg = args[index + 1] if index + 1 < len(args) else None
             if next_arg is None or next_arg.startswith("-"):
                 args.insert(index + 1, RESUME_LATEST_SENTINEL)
-                index += 1
-        index += 1
+            index += 2
+            continue
+        index += option_value_step(args, index)
 
 
 def normalize_model_flag_args(args: list[str], *, start_index: int = 0) -> None:
@@ -57,9 +107,9 @@ def normalize_model_flag_args(args: list[str], *, start_index: int = 0) -> None:
             next_arg = args[index + 1] if index + 1 < len(args) else None
             if next_arg is None or next_arg.startswith("-"):
                 args.insert(index + 1, MODEL_PICKER_SENTINEL)
-                index += 2
-                continue
-        index += 1
+            index += 2
+            continue
+        index += option_value_step(args, index)
 
 
 # Options that should automatically route to the 'go' command
@@ -129,7 +179,83 @@ GO_SPECIFIC_OPTIONS = {
     "--watch",
     "--reload",
     "--resume",
+    "--live",
+    "--no-live",
+    "--live-mode",
 }
+
+_OPTIONS_WITHOUT_VALUES = frozenset(
+    {
+        "--local",
+        "--no-home",
+        "--isolated",
+        "--shell",
+        "--no-shell",
+        "--subagents",
+        "--no-subagents",
+        "--image-gen",
+        "--no-image-gen",
+        "--watch",
+        "--reload",
+        "--a2a-oauth",
+        "--no-a2a-oauth",
+        "--ptc",
+        "--no-ptc",
+        "--ptc-all",
+        "--ptc-search",
+        "--live",
+        "--no-live",
+        "-x",
+    }
+)
+
+LONG_OPTIONS_WITH_OPTIONAL_VALUES = frozenset(
+    {
+        "--model",
+        "--models",
+        "--resume",
+    }
+)
+
+_EXTRA_LONG_OPTIONS_WITH_VALUES = frozenset(
+    {
+        "--base-url",
+        "--timeout",
+        "--transport",
+        "--host",
+        "--port",
+        "--description",
+        "--instance-scope",
+        "--missing-shell-cwd",
+        "--output",
+        "--prompt",
+        "--input",
+    }
+)
+
+LONG_OPTIONS_WITH_VALUES = frozenset(
+    {
+        option
+        for option in GO_SPECIFIC_OPTIONS
+        if option.startswith("--")
+        and option not in _OPTIONS_WITHOUT_VALUES
+        and option not in LONG_OPTIONS_WITH_OPTIONAL_VALUES
+    }
+    | _EXTRA_LONG_OPTIONS_WITH_VALUES
+)
+
+SHORT_OPTIONS_WITH_VALUES = frozenset(
+    {
+        option
+        for option in GO_SPECIFIC_OPTIONS
+        if option.startswith("-")
+        and not option.startswith("--")
+        and option not in _OPTIONS_WITHOUT_VALUES
+    }
+    | {"-t", "-d", "-o"}
+)
+
+_SHORT_OPTIONS_WITHOUT_VALUES = frozenset({"-x", "-q", "-v", "-f", "-y", "-s", "-h"})
 
 # Known subcommands that should not trigger auto-routing
 KNOWN_SUBCOMMANDS = {

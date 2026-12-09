@@ -827,6 +827,8 @@ def go(
         help="Enable manual AgentCard reloads (/reload)",
     ),
     watch: bool = CommonAgentOptions.watch(),
+    live: bool | None = CommonAgentOptions.live(),
+    live_mode: str | None = CommonAgentOptions.live_mode(),
     quiet: bool = typer.Option(
         False,
         "--quiet",
@@ -1049,6 +1051,8 @@ def go(
         watch=watch,
         quiet=quiet,
         timeout_seconds=timeout,
+        live=live,
+        live_mode=live_mode,
     )
 
     from fast_agent.cli.runtime.hc_recovery import should_check_hc_recovery

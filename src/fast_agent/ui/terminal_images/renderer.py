@@ -4,6 +4,7 @@ import base64
 import mimetypes
 import os
 import shutil
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import import_module
@@ -214,6 +215,53 @@ def _artifact_from_content(item: object, index: int) -> ImageArtifact | None:
         )
 
     return None
+
+
+def read_markdown_image_source(
+    source: str,
+    *,
+    config: Settings | None = None,
+    base_dir: Path | None = None,
+    allow_non_tty_remote: bool = False,
+) -> ImageArtifact | None:
+    """Load a local or remote Markdown ``![alt](source)`` image when assistant images are enabled."""
+    clean = source.strip()
+    if not clean:
+        return None
+    if clean.startswith("sandbox:"):
+        clean = clean[len("sandbox:") :]
+
+    parsed = urlparse(clean)
+    is_remote = parsed.scheme in ("http", "https")
+    if is_remote:
+        settings = _assistant_settings(config)
+        if settings is None:
+            return None
+        is_live_tty = (
+            any(
+                hasattr(stream, "isatty") and stream.isatty()
+                for stream in (sys.stdout, getattr(sys, "__stdout__", None))
+                if stream is not None
+            )
+            and "PYTEST_CURRENT_TEST" not in os.environ
+        )
+        if not allow_non_tty_remote and settings.backend == "auto" and not is_live_tty:
+            return None
+
+    data, mime_type = _read_image_source(clean, base_dir=base_dir, mime_type=None)
+    if data is None or mime_type is None:
+        return None
+    if _read_image_pixel_size(data) is None:
+        return None
+
+    name = Path(unquote(parsed.path)).name if parsed.path else clean
+    label_name = name or "image"
+    return ImageArtifact(
+        data=data,
+        mime_type=mime_type,
+        label=f"[IMAGE: {label_name}, {mime_type}, {len(data)} bytes]",
+        uri=clean if is_remote else None,
+    )
 
 
 def _artifact_from_plugin_image(

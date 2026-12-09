@@ -1,0 +1,1142 @@
+"""Primary-screen differential stream renderer (`--live-mode stream`).
+
+Guarantees 100% native terminal scrollback and mouse selection, zero-probe
+``hc read`` compatibility, synchronized output (``?2026h``/``?2026l``),
+strict ANSI-16 SGR (zero 24-bit RGB), zero ``CSI 2J`` (preserving Ghostty
+OSC 133 prompt marks), and reflow-safe soft-wrapped scrollback commits.
+"""
+
+from __future__ import annotations
+
+import io
+import re
+import shutil
+from typing import TYPE_CHECKING, Literal, TextIO
+
+from rich.cells import cell_len
+from rich.console import Console
+from rich.text import Text
+
+from fast_agent.ui.live.model import (
+    AssistantProseItem,
+    ImageBlockItem,
+    LifecycleNoticeItem,
+    PeerReportItem,
+    ReasoningItem,
+    SandboxCellItem,
+    SessionActivityStore,
+    ToolRowItem,
+    TranscriptItem,
+    TurnReceiptItem,
+    TurnRecord,
+    UserPromptItem,
+)
+from fast_agent.ui.live.renderers import (
+    current_spinner_tick,
+    is_minimal_machinery_item,
+    render_assistant_turn_header,
+    render_composer_rule,
+    render_inspector_lines,
+    render_item_parts,
+    render_minimal_machinery_rollup,
+    render_phase_ribbon,
+    split_markdown_fences,
+)
+from fast_agent.ui.live.styles import (
+    DisclosureLevel,
+    GlyphMode,
+    GlyphSet,
+    cycle_disclosure_level,
+    no_color_enabled,
+    resolve_glyph_set,
+    resolve_style,
+    sanitize_display_text,
+    truncate_text_cells,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+# Terminal control sequences (strictly primary screen, zero alt-screen, zero CSI 2J, zero mouse).
+BSU = "\x1b[?2026h"
+ESU = "\x1b[?2026l"
+AUTOWRAP_OFF = "\x1b[?7l"
+AUTOWRAP_ON = "\x1b[?7h"
+ERASE_TO_END = "\x1b[J"
+CURSOR_HIDE = "\x1b[?25l"
+CURSOR_SHOW = "\x1b[?25h"
+# Zero-width APC sentinel marking exact hardware cursor (row, col) inside the mutable tail.
+CURSOR_MARKER = "\x1b_fa:c\x07"
+
+# Strip CSI, OSC, APC/DCS (BEL or ST terminated), and 2-byte ESC sequences before measuring cell width.
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b[\]_P^X][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b\[[0-9;?]*[ -/]*[@-~]"
+    r"|\x1b[@-Z\\-_]"
+)
+
+type TailLine = tuple[str, bool]  # (rendered_ansi_line, is_chrome_single_row)
+
+
+def strip_ansi(value: str) -> str:
+    """Remove ANSI CSI/OSC escape sequences so ``cell_len`` measures visible columns only."""
+    if "\x1b" not in value:
+        return value
+    return _ANSI_ESCAPE_RE.sub("", value)
+
+
+def measure_physical_rows(line: str, cols: int, *, autowrap: bool = True) -> int:
+    """Return the exact number of physical terminal rows occupied by ``line`` at ``cols``."""
+    if not autowrap or cols <= 0:
+        return 1
+    visible_cells = cell_len(strip_ansi(line))
+    if visible_cells <= 0:
+        return 1
+    return ((visible_cells - 1) // cols) + 1
+
+
+def render_text_ansi16(text: Text, *, no_color: bool = False) -> str:
+    """Serialize a Rich ``Text`` strictly to ANSI-16 SGR with zero 24-bit RGB and zero padding."""
+    if not text.plain:
+        return ""
+    if no_color and not text.spans and not text.style:
+        return text.plain
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        color_system=None if no_color else "standard",
+        force_terminal=not no_color,
+        no_color=no_color,
+        width=100_000,
+        legacy_windows=False,
+        soft_wrap=True,
+    )
+    console.print(text, end="", overflow="ignore", crop=False)
+    return buf.getvalue()
+
+
+def _is_item_sealed(item: TranscriptItem) -> bool:
+    if isinstance(
+        item,
+        (UserPromptItem, PeerReportItem, LifecycleNoticeItem, ImageBlockItem, TurnReceiptItem),
+    ):
+        return True
+    if isinstance(item, ReasoningItem):
+        return not item.streaming
+    if isinstance(item, ToolRowItem):
+        return item.state in ("completed", "failed", "cancelled")
+    if isinstance(item, SandboxCellItem):
+        return item.state in ("completed", "failed", "cancelled")
+    if isinstance(item, AssistantProseItem):
+        return item.finalized or not item.streaming
+    return True
+
+
+def _sanitize_text_object(text: Text) -> Text:
+    """Ensure no raw escape sequences leaked directly into a Rich ``Text`` payload."""
+    plain = text.plain
+    if "\x1b" not in plain and "\r" not in plain:
+        return text
+    cleaned = sanitize_display_text(plain, preserve_newlines=True)
+    return Text(cleaned, style=text.style, no_wrap=text.no_wrap)
+
+
+class PrimaryStreamRenderer:
+    """Differential primary-screen renderer for ``--live-mode stream``.
+
+    Commits completed items permanently to native terminal scrollback using
+    ``renderers.render_item_parts(..., show_chevron=False)`` above a bounded,
+    resize-safe mutable tail wrapped in ``?2026h`` ... ``?2026l`` where every
+    mutable tail line is truncated to ``cols`` under ``?7l``...``?7h``.
+    """
+
+    def __init__(
+        self,
+        stream: TextIO,
+        *,
+        cols: int | None = None,
+        rows: int | None = None,
+        glyph_mode: GlyphMode = "auto",
+        no_color: bool | None = None,
+        disclosure: DisclosureLevel = "minimal",
+    ) -> None:
+        self._stream = stream
+        size = shutil.get_terminal_size((100, 30))
+        self._last_cols: int = max(1, cols if cols is not None else size.columns)
+        self._last_rows: int = max(2, rows if rows is not None else size.lines)
+        self._glyphs: GlyphSet = resolve_glyph_set(glyph_mode)
+        self._no_color: bool = no_color_enabled() if no_color is None else no_color
+        self._disclosure: DisclosureLevel = disclosure
+
+        # Mutable tail geometry tracking (1 logical tail line == 1 physical row under ?7l)
+        self._tail_line_count: int = 0
+        self._cursor_row_offset: int = 0
+        self._cursor_hidden: bool = False
+        self._last_tail_lines: list[TailLine] = []
+        self._last_hide_cursor: bool = False
+
+        # Permanent scrollback commit tracking (O(active uncommitted) cursors)
+        self._committed_item_ids: set[str] = set()
+        self._partial_prose_chars: dict[str, int] = {}
+        self._committed_turn_headers: set[str] = set()
+        self._last_header_model: str = ""
+        self._has_committed_anything: bool = False
+        self._committed_pre_turn_count: int = 0
+        self._first_uncommitted_turn_idx: int = 0
+        self._last_committed_turn_id: str | None = None
+        self._cursor_store: SessionActivityStore | None = None
+
+        # Animation & cached context for on_resize()
+        self._spinner_tick: int = 0
+        self._last_store: SessionActivityStore | None = None
+        self._last_composer_lines: list[TailLine] | None = None
+        self._last_elicitation_lines: list[TailLine] | None = None
+        self._last_inspector_lines: list[TailLine] | None = None
+        self._last_status_lines: list[TailLine] | None = None
+        self._status_toast: str | None = None
+        self._multiline: bool = False
+
+    @property
+    def cols(self) -> int:
+        return self._last_cols
+
+    @property
+    def rows(self) -> int:
+        return self._last_rows
+
+    @property
+    def tail_line_count(self) -> int:
+        return self._tail_line_count
+
+    @property
+    def disclosure(self) -> DisclosureLevel:
+        return self._disclosure
+
+    @disclosure.setter
+    def disclosure(self, value: DisclosureLevel) -> None:
+        self._disclosure = value
+
+    def toggle_disclosure(self) -> DisclosureLevel:
+        self._disclosure = cycle_disclosure_level(self._disclosure)
+        return self._disclosure
+
+    def set_status_toast(self, message: str | None) -> None:
+        self._status_toast = (
+            sanitize_display_text(message, preserve_newlines=False) if message else None
+        )
+
+    # ------------------------------------------------------------------
+    # Unified item formatting (delegated to renderers.py)
+    # ------------------------------------------------------------------
+
+    def _render_chrome(self, text: Text) -> TailLine:
+        safe = _sanitize_text_object(text)
+        # Keep 1-cell right margin on mutable tail rows to avoid rightmost-column pending-wrap quirks.
+        safe_cols = max(1, self._last_cols - 1) if self._last_cols > 1 else 1
+        truncated = truncate_text_cells(safe, safe_cols)
+        return (render_text_ansi16(truncated, no_color=self._no_color), True)
+
+    def _render_image_scrollback_lines(self, item: ImageBlockItem) -> list[str]:
+        """Render an inline terminal image (Kitty TGP, Sixel, or Halfcell) into primary scrollback."""
+        out: list[str] = []
+        try:
+            from fast_agent.config import get_settings
+            from fast_agent.ui.terminal_images.renderer import (
+                ImageArtifact,
+                _active_terminal_image_settings,
+                _render_artifact,
+            )
+
+            settings = _active_terminal_image_settings(get_settings())
+            if settings is not None:
+                art = ImageArtifact(
+                    data=item.data,
+                    mime_type=item.mime_type,
+                    label=item.label or item.caption or item.mime_type,
+                    uri=item.uri,
+                    width=item.width,
+                    height=item.height,
+                )
+                renderable = _render_artifact(art, settings)
+                if renderable is not None:
+                    buf = io.StringIO()
+                    img_console = Console(
+                        file=buf,
+                        force_terminal=True,
+                        color_system="truecolor",
+                        width=max(20, self._last_cols),
+                        legacy_windows=False,
+                    )
+                    img_console.print(renderable, end="")
+                    raw = buf.getvalue().rstrip("\n")
+                    if raw:
+                        out.extend(raw.split("\n"))
+        except Exception:
+            pass
+        return out
+
+    def _format_sealed_item(self, item: TranscriptItem) -> list[str]:
+        """Render a sealed item for permanent scrollback commit.
+
+        Chrome parts are strictly truncated to ``self.cols`` (never soft-wrap).
+        Payload parts are emitted as column-0 logical lines so native terminal
+        reflow and drag-copy work cleanly at any width.
+        """
+        if isinstance(item, ImageBlockItem):
+            lines_img: list[str] = []
+            if self._has_committed_anything:
+                lines_img.append("")
+            rendered_img = self._render_image_scrollback_lines(item)
+            if rendered_img:
+                lines_img.extend(rendered_img)
+            parts = render_item_parts(
+                item,
+                cols=self._last_cols,
+                detail=self._disclosure,
+                glyphs=self._glyphs,
+                no_color=self._no_color,
+                show_chevron=False,
+            )
+            for p in parts:
+                truncated = truncate_text_cells(_sanitize_text_object(p.text), self._last_cols)
+                lines_img.append(render_text_ansi16(truncated, no_color=self._no_color))
+            return lines_img
+
+        parts = render_item_parts(
+            item,
+            cols=self._last_cols,
+            detail=self._disclosure,
+            glyphs=self._glyphs,
+            focused=False,
+            tick=self._spinner_tick,
+            no_color=self._no_color,
+            show_chevron=False,
+        )
+        lines: list[str] = []
+        if self._has_committed_anything and isinstance(
+            item,
+            (
+                UserPromptItem,
+                PeerReportItem,
+                SandboxCellItem,
+                ReasoningItem,
+                ToolRowItem,
+                AssistantProseItem,
+                ImageBlockItem,
+            ),
+        ):
+            lines.append("")
+
+        for part in parts:
+            safe = _sanitize_text_object(part.text)
+            if part.kind == "chrome":
+                truncated = truncate_text_cells(safe, self._last_cols)
+                lines.append(render_text_ansi16(truncated, no_color=self._no_color))
+            else:
+                rendered = render_text_ansi16(safe, no_color=self._no_color)
+                if rendered == "":
+                    lines.append("")
+                else:
+                    lines.extend(rendered.split("\n"))
+        if isinstance(item, TurnReceiptItem):
+            if self._has_committed_anything:
+                lines.insert(0, "")
+            lines.append("")
+
+        return lines
+
+    def _format_active_item_tail(self, item: TranscriptItem) -> list[TailLine]:
+        """Render an unsealed item into resize-safe single-row tail lines (under ``?7l``)."""
+        parts = render_item_parts(
+            item,
+            cols=self._last_cols,
+            detail=self._disclosure,
+            glyphs=self._glyphs,
+            focused=False,
+            tick=self._spinner_tick,
+            no_color=self._no_color,
+            show_chevron=False,
+        )
+        out: list[TailLine] = []
+        for part in parts:
+            safe = _sanitize_text_object(part.text)
+            if part.kind == "chrome":
+                out.append(self._render_chrome(safe))
+            else:
+                for subline in safe.split("\n"):
+                    out.append(self._render_chrome(subline))
+        return out
+
+    @staticmethod
+    def _is_assistant_output_item(item: TranscriptItem) -> bool:
+        if isinstance(item, AssistantProseItem):
+            return True
+        if isinstance(item, ImageBlockItem):
+            return item.role != "user"
+        return False
+
+    @staticmethod
+    def _is_command_turn(turn_id: str | None, turn_obj: TurnRecord | None) -> bool:
+        return bool(
+            (turn_obj is not None and getattr(turn_obj, "is_command_turn", False))
+            or (turn_obj is not None and getattr(turn_obj, "kind", None) == "command")
+            or (turn_id and str(turn_id).startswith("cmdturn-"))
+        )
+
+    @staticmethod
+    def _turn_info_for_item(
+        store: SessionActivityStore,
+        item: TranscriptItem,
+        turn_map: dict[str, TurnRecord],
+    ) -> tuple[str | None, TurnRecord | None, str]:
+        raw_tid = getattr(item, "turn_id", None)
+        if not raw_tid:
+            return None, None, store.world.agent_name
+        turn_id = str(raw_tid)
+        turn_obj = turn_map.get(turn_id)
+        agent_name = (
+            turn_obj.agent_name
+            if turn_obj is not None and turn_obj.agent_name
+            else store.world.agent_name
+        )
+        return turn_id, turn_obj, agent_name
+
+    def _advance_commit_cursors(self, store: SessionActivityStore) -> None:
+        pre_notices = store.pre_turn_notices
+        while (
+            self._committed_pre_turn_count < len(pre_notices)
+            and pre_notices[self._committed_pre_turn_count].item_id in self._committed_item_ids
+        ):
+            self._committed_pre_turn_count += 1
+
+        turns = store.turns
+        while self._first_uncommitted_turn_idx < len(turns):
+            turn = turns[self._first_uncommitted_turn_idx]
+            if turn.ended_at is not None and all(
+                it.item_id in self._committed_item_ids for it in turn.items
+            ):
+                self._last_committed_turn_id = turn.turn_id
+                self._first_uncommitted_turn_idx += 1
+            else:
+                break
+
+    def _sync_commit_cursors(self, store: SessionActivityStore) -> None:
+        if self._cursor_store is not store:
+            self._committed_pre_turn_count = 0
+            self._first_uncommitted_turn_idx = 0
+            self._last_committed_turn_id = None
+            self._cursor_store = store
+
+        pre_notices = store.pre_turn_notices
+        if len(pre_notices) < self._committed_pre_turn_count or (
+            self._committed_pre_turn_count > 0
+            and pre_notices[self._committed_pre_turn_count - 1].item_id
+            not in self._committed_item_ids
+        ):
+            self._committed_pre_turn_count = 0
+
+        turns = store.turns
+        if len(turns) < self._first_uncommitted_turn_idx:
+            self._first_uncommitted_turn_idx = 0
+            self._last_committed_turn_id = None
+        elif self._first_uncommitted_turn_idx > 0:
+            prev_turn = turns[self._first_uncommitted_turn_idx - 1]
+            if (
+                prev_turn.ended_at is None
+                or (
+                    self._last_committed_turn_id is not None
+                    and prev_turn.turn_id != self._last_committed_turn_id
+                )
+                or (
+                    prev_turn.items
+                    and prev_turn.items[0].item_id not in self._committed_item_ids
+                )
+            ):
+                self._first_uncommitted_turn_idx = 0
+                self._last_committed_turn_id = None
+
+        self._advance_commit_cursors(store)
+
+    def _maybe_emit_assistant_header(
+        self,
+        to_commit: list[str],
+        *,
+        hdr_key: str,
+        turn_id: str | None,
+        turn_agent: str,
+        model: str,
+        after_machinery: bool,
+    ) -> None:
+        if not hdr_key or hdr_key in self._committed_turn_headers:
+            return
+        hdr_str = self._assistant_header_str(
+            turn_agent,
+            model=model,
+            after_machinery=after_machinery,
+        )
+        if hdr_str:
+            if self._has_committed_anything:
+                to_commit.append("")
+            to_commit.append(hdr_str)
+        self._committed_turn_headers.add(hdr_key)
+        if turn_id:
+            self._committed_turn_headers.add(turn_id)
+        self._has_committed_anything = True
+
+    def _collect_commits_and_active(
+        self,
+        store: SessionActivityStore,
+        *,
+        allow_progressive_prose: bool = True,
+    ) -> tuple[
+        list[str],
+        list[TranscriptItem | list[TranscriptItem]],
+        dict[str, TurnRecord],
+        dict[str, bool],
+    ]:
+        self._sync_commit_cursors(store)
+
+        active_turns = store.turns[self._first_uncommitted_turn_idx :]
+        turn_map: dict[str, TurnRecord] = {t.turn_id: t for t in active_turns}
+        follows_machinery: dict[str, bool] = {}
+        uncommitted: list[TranscriptItem] = [
+            it
+            for it in store.pre_turn_notices[self._committed_pre_turn_count :]
+            if it.item_id not in self._committed_item_ids
+        ]
+        for turn in active_turns:
+            seen_machinery_since_prose = False
+            for candidate in turn.items:
+                if self._is_assistant_output_item(candidate):
+                    follows_machinery[candidate.item_id] = seen_machinery_since_prose
+                if isinstance(candidate, (ReasoningItem, SandboxCellItem, ToolRowItem)):
+                    seen_machinery_since_prose = True
+                elif isinstance(candidate, AssistantProseItem):
+                    seen_machinery_since_prose = False
+                if candidate.item_id not in self._committed_item_ids:
+                    uncommitted.append(candidate)
+
+        # Group contiguous minimal-mode machinery items within the same turn so consecutive
+        # thought/read/compute hops coalesce into one live rollup before committing.
+        grouped_entries: list[TranscriptItem | list[TranscriptItem]] = []
+        if self._disclosure == "minimal":
+            idx_u = 0
+            while idx_u < len(uncommitted):
+                cur = uncommitted[idx_u]
+                if is_minimal_machinery_item(cur):
+                    cur_tid = getattr(cur, "turn_id", None)
+                    run_grp: list[TranscriptItem] = [cur]
+                    idx_u += 1
+                    while (
+                        idx_u < len(uncommitted)
+                        and is_minimal_machinery_item(uncommitted[idx_u])
+                        and getattr(uncommitted[idx_u], "turn_id", None) == cur_tid
+                    ):
+                        run_grp.append(uncommitted[idx_u])
+                        idx_u += 1
+                    grouped_entries.append(run_grp)
+                else:
+                    grouped_entries.append(cur)
+                    idx_u += 1
+        else:
+            grouped_entries.extend(uncommitted)
+
+        to_commit: list[str] = []
+        active_entries: list[TranscriptItem | list[TranscriptItem]] = []
+        can_commit = True
+        for e_idx, entry in enumerate(grouped_entries):
+            if isinstance(entry, list):
+                has_following = e_idx + 1 < len(grouped_entries)
+                grp_tid = getattr(entry[0], "turn_id", None)
+                grp_turn = turn_map.get(str(grp_tid)) if grp_tid else None
+                turn_finished = bool(grp_turn is not None and grp_turn.ended_at is not None) or (
+                    store.world.phase == "idle"
+                )
+                all_sealed = all(_is_item_sealed(it) for it in entry)
+                if can_commit and all_sealed and (has_following or turn_finished):
+                    rollup_rows = render_minimal_machinery_rollup(
+                        entry,
+                        cols=self._last_cols,
+                        tick=self._spinner_tick,
+                        glyphs=self._glyphs,
+                        no_color=self._no_color,
+                    )
+                    if rollup_rows:
+                        if self._has_committed_anything:
+                            to_commit.append("")
+                        for r_txt in rollup_rows:
+                            trunc = truncate_text_cells(
+                                _sanitize_text_object(r_txt), self._last_cols
+                            )
+                            to_commit.append(render_text_ansi16(trunc, no_color=self._no_color))
+                        self._has_committed_anything = True
+                    for it in entry:
+                        self._committed_item_ids.add(it.item_id)
+                else:
+                    can_commit = False
+                    active_entries.append(entry)
+                continue
+
+            item = entry
+            turn_id, turn_obj, turn_agent = self._turn_info_for_item(store, item, turn_map)
+            after_mach = (
+                follows_machinery.get(item.item_id, False)
+                if self._is_assistant_output_item(item)
+                else False
+            )
+            is_cmd_turn = self._is_command_turn(turn_id, turn_obj)
+            hdr_key = (
+                ""
+                if is_cmd_turn
+                else (f"{turn_id}:{item.item_id}" if after_mach else (turn_id or ""))
+            )
+            if can_commit and _is_item_sealed(item):
+                if is_cmd_turn and self._has_committed_anything:
+                    to_commit.append("")
+                if self._is_assistant_output_item(item):
+                    self._maybe_emit_assistant_header(
+                        to_commit,
+                        hdr_key=hdr_key,
+                        turn_id=turn_id,
+                        turn_agent=turn_agent,
+                        model=store.world.model,
+                        after_machinery=after_mach,
+                    )
+
+                if isinstance(item, AssistantProseItem) and item.item_id in self._partial_prose_chars:
+                    prev_chars = self._partial_prose_chars.pop(item.item_id, 0)
+                    rem_text = item.markdown_text[prev_chars:].strip("\n")
+                    rem_lines = self._format_prose_slice_for_commit(item, rem_text)
+                    to_commit.extend(rem_lines)
+                else:
+                    to_commit.extend(self._format_sealed_item(item))
+                self._committed_item_ids.add(item.item_id)
+                self._has_committed_anything = True
+            else:
+                if (
+                    allow_progressive_prose
+                    and can_commit
+                    and isinstance(item, AssistantProseItem)
+                    and item.streaming
+                ):
+                    prev_chars = self._partial_prose_chars.get(item.item_id, 0)
+                    new_boundary = self._committable_prose_boundary(item.markdown_text, prev_chars)
+                    if new_boundary > prev_chars:
+                        self._maybe_emit_assistant_header(
+                            to_commit,
+                            hdr_key=hdr_key,
+                            turn_id=turn_id,
+                            turn_agent=turn_agent,
+                            model=store.world.model,
+                            after_machinery=after_mach,
+                        )
+                        chunk_md = item.markdown_text[prev_chars:new_boundary].strip("\n")
+                        chunk_lines = self._format_prose_slice_for_commit(item, chunk_md)
+                        if chunk_lines:
+                            if prev_chars == 0 and self._has_committed_anything:
+                                to_commit.append("")
+                            to_commit.extend(chunk_lines)
+                            self._has_committed_anything = True
+                        self._partial_prose_chars[item.item_id] = new_boundary
+                can_commit = False
+                active_entries.append(item)
+
+        self._advance_commit_cursors(store)
+        return to_commit, active_entries, turn_map, follows_machinery
+
+    def _assistant_header_str(
+        self,
+        agent_name: str,
+        *,
+        model: str,
+        after_machinery: bool = False,
+    ) -> str | None:
+        show_model = model if (model and model != self._last_header_model) else None
+        if model:
+            self._last_header_model = model
+        hdr = render_assistant_turn_header(
+            agent_name,
+            cols=self._last_cols,
+            model=show_model,
+            after_machinery=after_machinery,
+            glyphs=self._glyphs,
+            no_color=self._no_color,
+        )
+        if not hdr.plain:
+            return None
+        return render_text_ansi16(hdr, no_color=self._no_color)
+
+    @staticmethod
+    def _committable_prose_boundary(markdown_text: str, start_idx: int) -> int:
+        """Find the furthest ``\n\n`` paragraph boundary >= start_idx outside unclosed fences."""
+        best = start_idx
+        search_pos = start_idx
+        while True:
+            nn = markdown_text.find("\n\n", search_pos)
+            if nn == -1:
+                break
+            candidate_end = nn + 2
+            prefix = markdown_text[:candidate_end]
+            segs = split_markdown_fences(prefix, streaming=True)
+            in_open_fence = bool(segs and segs[-1].kind == "fence" and not segs[-1].complete)
+            if not in_open_fence and markdown_text[:nn].strip():
+                best = candidate_end
+            search_pos = nn + 2
+        return best
+
+    def _format_prose_slice_for_commit(self, item: AssistantProseItem, slice_text: str) -> list[str]:
+        if not slice_text.strip():
+            return []
+        synthetic = AssistantProseItem(
+            item_id=item.item_id,
+            turn_id=item.turn_id,
+            agent_name=item.agent_name,
+            markdown_text=slice_text,
+            streaming=False,
+            finalized=True,
+        )
+        parts = render_item_parts(
+            synthetic,
+            cols=self._last_cols,
+            detail=self._disclosure,
+            glyphs=self._glyphs,
+            focused=False,
+            tick=self._spinner_tick,
+            no_color=self._no_color,
+            show_chevron=False,
+        )
+        lines: list[str] = []
+        for part in parts:
+            safe = _sanitize_text_object(part.text)
+            if part.kind == "chrome":
+                truncated = truncate_text_cells(safe, self._last_cols)
+                lines.append(render_text_ansi16(truncated, no_color=self._no_color))
+            else:
+                rendered = render_text_ansi16(safe, no_color=self._no_color)
+                lines.extend(rendered.split("\n") if rendered else [""])
+        return lines
+
+    def _format_phase_ribbon(self, store: SessionActivityStore) -> TailLine | None:
+        avail_cols = max(1, self._last_cols - 1) if self._last_cols > 1 else 1
+        ribbon = render_phase_ribbon(
+            store.world,
+            store.active_turn,
+            cols=avail_cols,
+            tick=self._spinner_tick,
+            glyphs=self._glyphs,
+            no_color=self._no_color,
+            active_elicitation=store.active_elicitation,
+        )
+        if ribbon is None:
+            if self._status_toast and not self._last_status_lines:
+                return self._render_chrome(
+                    Text(self._status_toast, style=resolve_style("muted", no_color=self._no_color))
+                )
+            return None
+        return self._render_chrome(ribbon)
+
+    def set_multiline(self, multiline: bool) -> None:
+        self._multiline = multiline
+
+    def _format_composer_rule(self, store: SessionActivityStore) -> TailLine:
+        avail_cols = max(1, self._last_cols - 1) if self._last_cols > 1 else 1
+        toast = self._status_toast if (self._status_toast and not self._last_status_lines) else None
+        rule = render_composer_rule(
+            store.world,
+            store.active_turn,
+            cols=avail_cols,
+            tick=self._spinner_tick,
+            multiline=self._multiline,
+            glyphs=self._glyphs,
+            no_color=self._no_color,
+            active_elicitation=store.active_elicitation,
+            toast=toast,
+        )
+        return self._render_chrome(rule)
+
+    def _format_queued_lines(self, store: SessionActivityStore) -> list[TailLine]:
+        if not store.queued_inputs:
+            return []
+        muted = resolve_style("muted", no_color=self._no_color)
+        rail = self._glyphs.queued_rail
+        out: list[TailLine] = []
+        shown = store.queued_inputs[:2]
+        for q in shown:
+            raw_one = sanitize_display_text(q.text, preserve_newlines=False).strip()
+            if q.source == "hc_peer" and q.sender:
+                # Strip XML wrapper if present for clean preview
+                body = re.sub(r"</?hc[^>]*>", "", raw_one).strip() or raw_one
+                preview = f"{q.sender}: {body}"
+            elif q.source == "hc_notice":
+                body = re.sub(r"</?hc[^>]*>", "", raw_one).strip() or raw_one
+                preview = f"hc: {body}"
+            else:
+                preview = raw_one
+            row = Text(f"{rail} {preview}", style=muted)
+            out.append(self._render_chrome(row))
+        extra = len(store.queued_inputs) - len(shown)
+        if extra > 0:
+            out.append(self._render_chrome(Text(f"{rail} +{extra} more queued", style=muted)))
+        return out
+
+    def render_inspector_tail(
+        self,
+        store: SessionActivityStore,
+        *,
+        tab: Literal["inference", "mcp", "tasks"] = "inference",
+    ) -> list[TailLine]:
+        """Render the F4 Inspector as mutable tail lines (never sprayed into scrollback)."""
+        texts = render_inspector_lines(
+            store,
+            cols=self._last_cols,
+            tab=tab,
+            glyphs=self._glyphs,
+            no_color=self._no_color,
+        )
+        out: list[TailLine] = [self._render_chrome(t) for t in texts]
+        hint = Text("F4 / esc close", style=resolve_style("muted", no_color=self._no_color))
+        out.append(self._render_chrome(hint))
+        return out
+
+    def render_inspector(
+        self,
+        store: SessionActivityStore,
+        *,
+        tab: Literal["inference", "mcp", "tasks"] = "inference",
+    ) -> list[str]:
+        """Render the F4 Inspector as ANSI-16 strings (for callers/tests needing plain lines)."""
+        return [line for line, _ in self.render_inspector_tail(store, tab=tab)]
+
+    # ------------------------------------------------------------------
+    # Tail bounding & differential frame writer
+    # ------------------------------------------------------------------
+
+    def _cap_tail_lines(
+        self,
+        body_tail: list[TailLine],
+        pinned_bottom: list[TailLine],
+    ) -> list[TailLine]:
+        max_rows = max(2, self._last_rows - 2)
+        if len(pinned_bottom) >= max_rows:
+            cur_idx = next(
+                (i for i, (ln, _) in enumerate(pinned_bottom) if CURSOR_MARKER in ln),
+                None,
+            )
+            if cur_idx is not None and max_rows >= 3:
+                # Keep bottom status line pinned while sliding window so CURSOR_MARKER stays visible!
+                win = max_rows - 1
+                pool = pinned_bottom[:-1]
+                if cur_idx < len(pool):
+                    start = max(0, min(cur_idx - win // 2, len(pool) - win))
+                    return [*pool[start : start + win], pinned_bottom[-1]]
+            return pinned_bottom[-max_rows:]
+        budget = max_rows - len(pinned_bottom)
+        if len(body_tail) <= budget:
+            return body_tail + pinned_bottom
+        if budget <= 1:
+            return pinned_bottom
+        kept = body_tail[-(budget - 1) :]
+        hidden = len(body_tail) - len(kept)
+        elision = self._render_chrome(
+            Text(
+                f"{self._glyphs.elision} +{hidden} earlier lines",
+                style=resolve_style("muted", no_color=self._no_color),
+            )
+        )
+        return [elision, *kept, *pinned_bottom]
+
+    def _write_frame(
+        self,
+        to_commit: Sequence[str],
+        tail_lines: Sequence[TailLine],
+        *,
+        hide_cursor: bool = False,
+        force: bool = False,
+    ) -> bool:
+        if (
+            not to_commit
+            and list(tail_lines) == self._last_tail_lines
+            and hide_cursor == self._last_hide_cursor
+            and not force
+        ):
+            return False
+
+        parts: list[str] = [BSU]
+
+        # Erase previous mutable tail in place (NEVER CSI 2J!).
+        if self._cursor_row_offset > 0:
+            parts.append(f"\x1b[{self._cursor_row_offset}A")
+        if self._tail_line_count > 0:
+            parts.append("\r" + ERASE_TO_END)
+
+        # Permanently commit sealed items with natural soft-wrapping.
+        for committed_line in to_commit:
+            parts.append(committed_line)
+            parts.append("\n")
+
+        # Draw bounded mutable tail below committed scrollback and locate CURSOR_MARKER if present.
+        total_physical_rows = 0
+        marker_target: tuple[int, int] | None = None
+        for idx, (raw_line, is_chrome) in enumerate(tail_lines):
+            if idx > 0:
+                parts.append("\n")
+            line_start_row = total_physical_rows
+            line = raw_line
+            if CURSOR_MARKER in line:
+                m_idx = line.index(CURSOR_MARKER)
+                prefix_cells = cell_len(strip_ansi(line[:m_idx]))
+                line = line.replace(CURSOR_MARKER, "")
+                if is_chrome or self._last_cols <= 0:
+                    marker_target = (
+                        line_start_row,
+                        min(prefix_cells, max(0, self._last_cols - 1)),
+                    )
+                else:
+                    wrap_row = prefix_cells // self._last_cols
+                    wrap_col = prefix_cells % self._last_cols
+                    marker_target = (line_start_row + wrap_row, wrap_col)
+
+            if is_chrome:
+                parts.append(AUTOWRAP_OFF)
+                parts.append(line)
+                parts.append(AUTOWRAP_ON)
+                total_physical_rows += 1
+            else:
+                parts.append(line)
+                total_physical_rows += measure_physical_rows(line, self._last_cols, autowrap=True)
+
+        bottom_row = max(0, total_physical_rows - 1)
+        if marker_target is not None and total_physical_rows > 0:
+            target_row, target_col = marker_target
+            target_row = max(0, min(target_row, bottom_row))
+            up_rows = bottom_row - target_row
+            if up_rows > 0:
+                parts.append(f"\x1b[{up_rows}A")
+            parts.append("\r")
+            if target_col > 0:
+                parts.append(f"\x1b[{target_col}C")
+            final_cursor_row = target_row
+        else:
+            final_cursor_row = bottom_row
+
+        if hide_cursor and not self._cursor_hidden:
+            parts.append(CURSOR_HIDE)
+            self._cursor_hidden = True
+        elif not hide_cursor and self._cursor_hidden:
+            parts.append(CURSOR_SHOW)
+            self._cursor_hidden = False
+
+        parts.append(ESU)
+
+        self._stream.write("".join(parts))
+        self._stream.flush()
+
+        self._tail_line_count = total_physical_rows
+        self._cursor_row_offset = final_cursor_row
+        self._last_tail_lines = list(tail_lines)
+        self._last_hide_cursor = hide_cursor
+        return True
+
+    def render(
+        self,
+        store: SessionActivityStore,
+        *,
+        composer_lines: Sequence[TailLine] | None = None,
+        elicitation_lines: Sequence[TailLine] | None = None,
+        inspector_lines: Sequence[TailLine] | None = None,
+        status_lines: Sequence[TailLine] | None = None,
+        hide_cursor: bool = False,
+        force: bool = False,
+    ) -> bool:
+        """Diff ``store`` against committed scrollback and paint one atomic ``?2026h`` frame."""
+        self._spinner_tick = current_spinner_tick()
+        self._last_store = store
+        self._last_composer_lines = list(composer_lines) if composer_lines is not None else None
+        self._last_elicitation_lines = (
+            list(elicitation_lines) if elicitation_lines is not None else None
+        )
+        self._last_inspector_lines = list(inspector_lines) if inspector_lines is not None else None
+        self._last_status_lines = list(status_lines) if status_lines is not None else None
+
+        to_commit, active_entries, turn_map, follows_machinery = self._collect_commits_and_active(
+            store,
+            allow_progressive_prose=True,
+        )
+
+        body_tail: list[TailLine] = []
+        shown_tail_headers: set[str] = set()
+        for entry in active_entries:
+            if isinstance(entry, list):
+                rollup_rows = render_minimal_machinery_rollup(
+                    entry,
+                    cols=self._last_cols,
+                    tick=self._spinner_tick,
+                    glyphs=self._glyphs,
+                    no_color=self._no_color,
+                )
+                if rollup_rows:
+                    if body_tail or self._has_committed_anything:
+                        body_tail.append(self._render_chrome(Text("")))
+                    for r_txt in rollup_rows:
+                        body_tail.append(self._render_chrome(r_txt))
+                continue
+
+            item = entry
+            turn_id, turn_obj, turn_agent = self._turn_info_for_item(store, item, turn_map)
+            is_cmd_turn = self._is_command_turn(turn_id, turn_obj)
+            after_mach = (
+                follows_machinery.get(item.item_id, False)
+                if self._is_assistant_output_item(item)
+                else False
+            )
+            hdr_key = (
+                ""
+                if is_cmd_turn
+                else (f"{turn_id}:{item.item_id}" if after_mach else (turn_id or ""))
+            )
+            if (
+                hdr_key
+                and hdr_key not in self._committed_turn_headers
+                and hdr_key not in shown_tail_headers
+                and self._is_assistant_output_item(item)
+            ):
+                hdr_t = render_assistant_turn_header(
+                    turn_agent,
+                    cols=self._last_cols,
+                    model=store.world.model if store.world.model != self._last_header_model else None,
+                    after_machinery=after_mach,
+                    glyphs=self._glyphs,
+                    no_color=self._no_color,
+                )
+                if hdr_t.plain:
+                    if body_tail or self._has_committed_anything:
+                        body_tail.append(self._render_chrome(Text("")))
+                    body_tail.append(self._render_chrome(hdr_t))
+                shown_tail_headers.add(hdr_key)
+
+            if (
+                (body_tail or self._has_committed_anything)
+                and isinstance(
+                    item,
+                    (
+                        UserPromptItem,
+                        PeerReportItem,
+                        SandboxCellItem,
+                        ReasoningItem,
+                        ToolRowItem,
+                        AssistantProseItem,
+                        ImageBlockItem,
+                    ),
+                )
+                and not (isinstance(item, AssistantProseItem) and item.item_id in self._partial_prose_chars)
+            ):
+                body_tail.append(self._render_chrome(Text("")))
+
+            if isinstance(item, AssistantProseItem) and item.item_id in self._partial_prose_chars:
+                offset = self._partial_prose_chars[item.item_id]
+                rem_md = item.markdown_text[offset:].lstrip("\n")
+                tail_item = AssistantProseItem(
+                    item_id=item.item_id,
+                    turn_id=item.turn_id,
+                    agent_name=item.agent_name,
+                    markdown_text=rem_md,
+                    streaming=item.streaming,
+                    finalized=item.finalized,
+                )
+                body_tail.extend(self._format_active_item_tail(tail_item))
+            else:
+                body_tail.extend(self._format_active_item_tail(item))
+
+        pinned_bottom: list[TailLine] = []
+        has_above_content = bool(body_tail or self._has_committed_anything)
+        if not composer_lines:
+            ribbon = self._format_phase_ribbon(store)
+            if ribbon is not None:
+                if has_above_content:
+                    pinned_bottom.append(self._render_chrome(Text("")))
+                pinned_bottom.append(ribbon)
+        queued_rows = self._format_queued_lines(store)
+        if queued_rows:
+            pinned_bottom.extend(queued_rows)
+        if inspector_lines:
+            pinned_bottom.extend(inspector_lines)
+        if composer_lines:
+            if has_above_content and not pinned_bottom:
+                pinned_bottom.append(self._render_chrome(Text("")))
+            rule_line = self._format_composer_rule(store)
+            if strip_ansi(rule_line[0]).strip():
+                pinned_bottom.append(rule_line)
+        if elicitation_lines:
+            pinned_bottom.extend(elicitation_lines)
+        if composer_lines:
+            pinned_bottom.extend(composer_lines)
+        if status_lines:
+            pinned_bottom.extend(status_lines)
+
+        tail_lines = self._cap_tail_lines(body_tail, pinned_bottom)
+        return self._write_frame(to_commit, tail_lines, hide_cursor=hide_cursor, force=force)
+
+    def commit_lines(self, lines: Sequence[str]) -> None:
+        """Commit arbitrary pre-rendered lines permanently to scrollback, preserving the tail."""
+        if not lines:
+            return
+        self._has_committed_anything = True
+        self._write_frame(lines, self._last_tail_lines, force=True)
+
+    def clear_tail(self) -> None:
+        """Erase the mutable tail cleanly inside a synchronized frame (leaving cursor at col 0)."""
+        if self._tail_line_count == 0 and not self._last_tail_lines and not self._cursor_hidden:
+            return
+        self._write_frame([], [], hide_cursor=False, force=True)
+
+    def flush_sealed(self, store: SessionActivityStore) -> None:
+        """Commit all newly sealed items and clear the mutable tail so cursor rests at col 0."""
+        self._spinner_tick = current_spinner_tick()
+        self._last_store = store
+        to_commit, _, _, _ = self._collect_commits_and_active(
+            store,
+            allow_progressive_prose=False,
+        )
+        if to_commit or self._tail_line_count > 0 or self._last_tail_lines or self._cursor_hidden:
+            self._write_frame(to_commit, [], hide_cursor=False, force=True)
+
+    def on_resize(
+        self,
+        cols: int,
+        rows: int,
+        *,
+        store: SessionActivityStore | None = None,
+        composer_lines: Sequence[TailLine] | None = None,
+        elicitation_lines: Sequence[TailLine] | None = None,
+        inspector_lines: Sequence[TailLine] | None = None,
+        status_lines: Sequence[TailLine] | None = None,
+    ) -> None:
+        """Recompute mutable tail geometry for ``(cols, rows)`` and redraw cleanly."""
+        self._last_cols = max(1, cols)
+        self._last_rows = max(2, rows)
+        self._cursor_row_offset = min(self._cursor_row_offset, max(0, self._last_rows - 1))
+
+        target_store = store if store is not None else self._last_store
+        target_composer = (
+            composer_lines if composer_lines is not None else self._last_composer_lines
+        )
+        target_elicitation = (
+            elicitation_lines if elicitation_lines is not None else self._last_elicitation_lines
+        )
+        target_inspector = (
+            inspector_lines if inspector_lines is not None else self._last_inspector_lines
+        )
+        target_status = status_lines if status_lines is not None else self._last_status_lines
+        if target_store is not None:
+            self.render(
+                target_store,
+                composer_lines=target_composer,
+                elicitation_lines=target_elicitation,
+                inspector_lines=target_inspector,
+                status_lines=target_status,
+                hide_cursor=self._last_hide_cursor,
+                force=True,
+            )
+        elif self._last_tail_lines:
+            capped = self._cap_tail_lines(self._last_tail_lines, [])
+            self._write_frame([], capped, force=True)

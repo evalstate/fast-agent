@@ -12,16 +12,65 @@ to our initial probe, not a permanent library patch.
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from textual_image import _terminal as terminal
 
 from fast_agent.ui.prompt.turn_input import suspend_turn_input
+
+_LIVE_STDIN_OWNERS = 0
+
+
+def mark_live_stdin_owner(delta: int) -> None:
+    """Track active raw-stdin UI owners (e.g. StreamSession) so probes never race fd 0."""
+    global _LIVE_STDIN_OWNERS
+    _LIVE_STDIN_OWNERS = max(0, _LIVE_STDIN_OWNERS + delta)
+
+
+def _live_ui_owns_stdin() -> bool:
+    if _LIVE_STDIN_OWNERS > 0:
+        return True
+    with suppress(Exception):
+        from textual._context import active_app
+
+        app = active_app.get()
+        if app is not None and not getattr(app, "is_headless", False):
+            return True
+    return False
+
+
+def _populate_passive_probe_result() -> None:
+    """Populate `probe_terminal._result` passively via ioctl + env when stdin is already owned."""
+    cell_w, cell_h = 9, 18
+    with suppress(OSError, ValueError, ZeroDivisionError):
+        rows, cols, width_px, height_px = terminal.get_tiocgwinsz()
+        if rows > 0 and cols > 0 and width_px > 0 and height_px > 0:
+            cw = int(width_px / cols)
+            ch = int(height_px / rows)
+            if cw > 0 and ch > 0:
+                cell_w, cell_h = cw, ch
+    term_prog = os.environ.get("TERM_PROGRAM", "").lower()
+    term_name = os.environ.get("TERM", "").lower()
+    tgp_supported = bool(
+        os.environ.get("HERDR_ENV") == "1"
+        or os.environ.get("HC_TERMINAL_ID")
+        or os.environ.get("KITTY_WINDOW_ID")
+        or os.environ.get("GHOSTTY_RESOURCES_DIR")
+        or term_prog in {"ghostty", "kitty"}
+        or "kitty" in term_name
+        or "ghostty" in term_name
+    )
+    cast("Any", terminal.probe_terminal)._result = terminal.TerminalCapabilities(
+        cell_size=terminal.CellSize(cell_w, cell_h),
+        sixel=False,
+        tgp=tgp_supported,
+    )
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -96,14 +145,20 @@ def prepare_terminal_image_probe() -> None:
     """Populate the library cache before renderable import selects a backend.
 
     Use textual-image's platform-specific IO and parser, preserving its tmux,
-    Windows and cell-size handling. Never probe redirected/noninteractive IO.
+    Windows and cell-size handling. Never probe redirected/noninteractive IO,
+    and never send escape queries if a live raw-stdin TUI already owns fd 0.
     """
+    if hasattr(terminal.probe_terminal, "_result"):
+        return
     if not (
         sys.__stdout__ is not None
         and sys.__stdout__.isatty()
         and sys.__stdin__ is not None
         and sys.__stdin__.isatty()
     ):
+        return
+    if _live_ui_owns_stdin():
+        _populate_passive_probe_result()
         return
     original_capture = terminal.capture_until_primary_da
     terminal.capture_until_primary_da = _capture_replies

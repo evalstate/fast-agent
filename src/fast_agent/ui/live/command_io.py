@@ -1,0 +1,2460 @@
+"""Live CommandIO adapter, MCP Elicitation schema normalization, and slash-command dispatch."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import shutil
+import time
+import uuid
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from dataclasses import dataclass, fields
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+from rich.text import Text
+
+from fast_agent.commands.context import AgentProvider, CommandContext, StaticAgentProvider
+from fast_agent.commands.handlers import events as events_handlers
+from fast_agent.commands.handlers import mcp_runtime as mcp_runtime_handlers
+from fast_agent.commands.handlers import tools as tools_handlers
+from fast_agent.commands.payload_routes import dispatch_standard_command_payload
+from fast_agent.commands.results import CommandMessage, CommandOutcome
+from fast_agent.config import get_settings
+from fast_agent.ui.command_payloads import (
+    A2ACommand,
+    AttachCommand,
+    ClearCommand,
+    CommandError,
+    CommandPayload,
+    CompactCommand,
+    CreateSessionCommand,
+    EventsCommand,
+    HashAgentCommand,
+    HistoryRewindCommand,
+    InterruptCommand,
+    ListToolsCommand,
+    LoadHistoryCommand,
+    McpConnectCommand,
+    ResumeSessionCommand,
+    ShellCommand,
+    ShowMcpStatusCommand,
+    SwitchAgentCommand,
+    SwitchSessionCommand,
+    UnknownCommand,
+    WarmCommand,
+)
+from fast_agent.ui.enhanced_prompt import parse_special_input
+from fast_agent.ui.live.model import (
+    AssistantProseItem,
+    ElicitationFieldSpec,
+    ElicitationResponsePayload,
+    ImageBlockItem,
+    LifecycleNoticeItem,
+    LivePhase,
+    SessionActivityStore,
+    TurnRecord,
+)
+from fast_agent.ui.live.reducer import ActivityReducer
+from fast_agent.ui.live.styles import (
+    render_trusted_markup_ansi16,
+    sanitize_display_text,
+    sanitize_rich_text_ansi16,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from fast_agent.llm.usage_tracking import UsageAccumulator
+    from fast_agent.types import PromptMessageExtended
+
+
+def _extract_enum_options(schema: dict[str, Any]) -> list[tuple[str, str]]:
+    """Extract (value, label) pairs from enum / oneOf / anyOf JSON Schema definitions."""
+    raw_enum = schema.get("enum")
+    if isinstance(raw_enum, list) and raw_enum:
+        enum_names = schema.get("enumNames")
+        options: list[tuple[str, str]] = []
+        for idx, value in enumerate(raw_enum):
+            val_str = str(value)
+            if isinstance(enum_names, list) and idx < len(enum_names):
+                label = str(enum_names[idx])
+            else:
+                label = val_str
+            options.append((val_str, label))
+        return options
+
+    for combinator in ("oneOf", "anyOf"):
+        variants = schema.get(combinator)
+        if not isinstance(variants, list) or not variants:
+            continue
+        options = []
+        for entry in variants:
+            if not isinstance(entry, dict):
+                continue
+            if "const" in entry:
+                val_str = str(entry["const"])
+                label = str(entry.get("title") or val_str)
+                options.append((val_str, label))
+            elif isinstance(entry.get("enum"), list) and len(entry["enum"]) == 1:
+                val_str = str(entry["enum"][0])
+                label = str(entry.get("title") or val_str)
+                options.append((val_str, label))
+        if options:
+            return options
+
+    return []
+
+
+def parse_elicitation_schema(
+    schema: dict[str, Any] | None,
+    *,
+    default_prompt: str = "",
+) -> list[ElicitationFieldSpec]:
+    """Convert an MCP Elicitation JSON Schema into normalized ``ElicitationFieldSpec`` items."""
+    if schema is None:
+        return [
+            ElicitationFieldSpec(
+                name="response",
+                title="Response",
+                kind="string",
+                description=default_prompt,
+                required=True,
+            )
+        ]
+
+    properties = schema.get("properties")
+    if not isinstance(properties, dict) or not properties:
+        return [
+            ElicitationFieldSpec(
+                name="response",
+                title="Response",
+                kind="string",
+                description=default_prompt or str(schema.get("description") or ""),
+                required=True,
+            )
+        ]
+
+    raw_required = schema.get("required")
+    required_set: set[str] = (
+        {str(name) for name in raw_required} if isinstance(raw_required, list) else set()
+    )
+
+    fields: list[ElicitationFieldSpec] = []
+    for prop_name, raw_prop in properties.items():
+        if not isinstance(raw_prop, dict):
+            continue
+        name = str(prop_name)
+        title = str(raw_prop.get("title") or name)
+        description = str(raw_prop.get("description") or "")
+        is_required = name in required_set
+        default = raw_prop.get("default")
+        minimum_raw = raw_prop.get("minimum")
+        maximum_raw = raw_prop.get("maximum")
+        minimum = float(minimum_raw) if isinstance(minimum_raw, (int, float)) else None
+        maximum = float(maximum_raw) if isinstance(maximum_raw, (int, float)) else None
+        fmt_raw = raw_prop.get("format")
+        fmt = str(fmt_raw) if isinstance(fmt_raw, str) else None
+
+        raw_type = raw_prop.get("type")
+        if isinstance(raw_type, list):
+            non_null = [t for t in raw_type if t != "null"]
+            prop_type = str(non_null[0]) if non_null else "string"
+        else:
+            prop_type = str(raw_type or "")
+
+        options = _extract_enum_options(raw_prop)
+        if prop_type == "array":
+            items = raw_prop.get("items")
+            item_options = _extract_enum_options(items) if isinstance(items, dict) else []
+            if item_options:
+                fields.append(
+                    ElicitationFieldSpec(
+                        name=name,
+                        title=title,
+                        kind="multi_enum",
+                        description=description,
+                        required=is_required,
+                        default=default,
+                        options=item_options,
+                        minimum=minimum,
+                        maximum=maximum,
+                        format=fmt,
+                    )
+                )
+                continue
+
+        if options:
+            fields.append(
+                ElicitationFieldSpec(
+                    name=name,
+                    title=title,
+                    kind="enum",
+                    description=description,
+                    required=is_required,
+                    default=default,
+                    options=options,
+                    minimum=minimum,
+                    maximum=maximum,
+                    format=fmt,
+                )
+            )
+            continue
+
+        if prop_type == "boolean":
+            kind = "boolean"
+        elif prop_type == "integer":
+            kind = "integer"
+        elif prop_type == "number":
+            kind = "number"
+        else:
+            kind = "string"
+
+        fields.append(
+            ElicitationFieldSpec(
+                name=name,
+                title=title,
+                kind=kind,
+                description=description,
+                required=is_required,
+                default=default,
+                options=[],
+                minimum=minimum,
+                maximum=maximum,
+                format=fmt,
+            )
+        )
+
+    if not fields:
+        return [
+            ElicitationFieldSpec(
+                name="response",
+                title="Response",
+                kind="string",
+                description=default_prompt,
+                required=True,
+            )
+        ]
+    return fields
+
+
+def format_elicitation_result(
+    payload: ElicitationResponsePayload,
+    *,
+    has_schema: bool,
+) -> str:
+    """Format an inline ``ElicitationResponsePayload`` for ``elicitation_handler.py``."""
+    if payload.action == "accept":
+        data = payload.data or {}
+        if has_schema:
+            return json.dumps(data)
+        return str(data.get("response", ""))
+    if payload.action == "decline":
+        return "__DECLINED__"
+    if payload.action == "disable_server":
+        return "__DISABLE_SERVER__"
+    return "__CANCELLED__"
+
+
+class LiveCommandIO:
+    """``CommandIO`` implementation bridging shared command handlers into the live UI."""
+
+    def __init__(
+        self,
+        *,
+        store: SessionActivityStore | None = None,
+        reducer: ActivityReducer | None = None,
+        emit_callback: Callable[[CommandMessage], Awaitable[None] | None] | None = None,
+        prompt_text_callback: (
+            Callable[[str, str | None, bool], Awaitable[str | None]] | None
+        ) = None,
+        prompt_selection_callback: (
+            Callable[[str, Sequence[str], bool, str | None], Awaitable[str | None]] | None
+        ) = None,
+        run_sheet_callback: Callable[[Any], Awaitable[Any]] | None = None,
+        interactive_shell_callback: Callable[[ShellCommand], Awaitable[Any]] | None = None,
+        terminal_width_provider: Callable[[], int] | None = None,
+        agent_name: str = "fast-agent",
+    ) -> None:
+        self.store = store
+        self.reducer: ActivityReducer | None = (
+            reducer if reducer is not None else (ActivityReducer(store) if store is not None else None)
+        )
+        self._emit_callback = emit_callback
+        self._prompt_text_callback = prompt_text_callback
+        self._prompt_selection_callback = prompt_selection_callback
+        self._run_sheet_callback = run_sheet_callback
+        self._interactive_shell_callback = interactive_shell_callback
+        self._terminal_width_provider = terminal_width_provider
+        self.agent_name = agent_name
+        self.emitted_messages: list[CommandMessage] = []
+        self._suppress_history_overview: bool = False
+
+    @property
+    def prompt_text_callback(
+        self,
+    ) -> Callable[[str, str | None, bool], Awaitable[str | None]] | None:
+        return self._prompt_text_callback
+
+    @property
+    def has_sheet_host(self) -> bool:
+        return self._run_sheet_callback is not None
+
+    @property
+    def terminal_width(self) -> int:
+        if self._terminal_width_provider is not None:
+            with suppress(Exception):
+                return max(40, int(self._terminal_width_provider()))
+        return max(40, shutil.get_terminal_size((80, 24)).columns)
+
+    async def run_sheet(self, sheet: Any) -> Any:
+        if self._run_sheet_callback is None:
+            return None
+        return await self._run_sheet_callback(sheet)
+
+    async def run_interactive_shell(self, payload: ShellCommand) -> Any:
+        if self._interactive_shell_callback is None:
+            return None
+        return await self._interactive_shell_callback(payload)
+
+    async def pick_tools(self, surface: Any) -> Sequence[str] | None:
+        if self._run_sheet_callback is None:
+            return None
+        from fast_agent.ui.live.picker_sheets import ToolPickerSheet
+
+        discovered = self.store.discovered_tools if self.store is not None else ()
+        return await self._run_sheet_callback(
+            ToolPickerSheet.from_surface(surface, discovered_tools=discovered)
+        )
+
+    async def pick_events(
+        self,
+        *,
+        manager: Any,
+        descriptors_by_server: Any,
+    ) -> events_handlers.EventsPickerResult | None:
+        if self._run_sheet_callback is None:
+            return None
+        from fast_agent.ui.live.picker_sheets import EventsPickerSheet
+
+        return await self._run_sheet_callback(
+            EventsPickerSheet(manager=manager, descriptors_by_server=descriptors_by_server)
+        )
+
+    async def emit(self, message: CommandMessage) -> None:
+        self.emitted_messages.append(message)
+        if self._emit_callback is not None:
+            result = self._emit_callback(message)
+            if result is not None:
+                await result
+            return
+        if self.store is None:
+            return
+        self._append_to_store(message)
+
+    def _get_or_create_cmd_turn(self, agent_name: str) -> TurnRecord:
+        assert self.store is not None
+        now = time.monotonic()
+        turn_kwargs: dict[str, Any] = {
+            "turn_id": f"cmdturn-{uuid.uuid4().hex[:8]}",
+            "turn_number": 0,
+            "agent_name": agent_name,
+            "phase": "done",
+            "started_at": now,
+            "ended_at": now,
+        }
+        if any(f.name == "kind" for f in fields(TurnRecord)):
+            turn_kwargs["kind"] = "command"
+        cmd_turn = TurnRecord(**turn_kwargs)
+        self.store.turns.append(cmd_turn)
+        return cmd_turn
+
+    def _record_command_image(
+        self,
+        *,
+        agent_name: str,
+        data: bytes,
+        mime_type: str,
+        label: str,
+        uri: str | None,
+        caption: str,
+        width: int | str | None = None,
+        height: int | str | None = None,
+        target_turn: TurnRecord | None = None,
+    ) -> TurnRecord | None:
+        assert self.store is not None
+        if self.reducer is not None and target_turn is None:
+            item = self.reducer.record_command_image(
+                data,
+                mime_type,
+                label=label,
+                uri=uri,
+                agent_name=agent_name,
+                notify=False,
+            )
+            if caption:
+                item.caption = sanitize_display_text(caption, preserve_newlines=False)
+            if width is not None:
+                item.width = width
+            if height is not None:
+                item.height = height
+            return self.store.turns[-1] if self.store.turns else None
+        if target_turn is None:
+            target_turn = self._get_or_create_cmd_turn(agent_name)
+        img_item = ImageBlockItem(
+            item_id=f"cmd-img-{uuid.uuid4().hex[:8]}",
+            turn_id=target_turn.turn_id,
+            data=data,
+            mime_type=mime_type,
+            label=sanitize_display_text(label, preserve_newlines=False),
+            uri=sanitize_display_text(uri, preserve_newlines=False) if uri else None,
+            caption=sanitize_display_text(caption, preserve_newlines=False),
+            width=width,
+            height=height,
+        )
+        self.store.register_item(target_turn, img_item)
+        return target_turn
+
+    def _record_command_markdown(
+        self,
+        *,
+        agent_name: str,
+        markdown_text: str,
+        plain_text: str,
+        rich_text: Text | None = None,
+        target_turn: TurnRecord | None = None,
+    ) -> TurnRecord | None:
+        assert self.store is not None
+        if rich_text is None and self.reducer is not None and target_turn is None:
+            self.reducer.record_command_markdown(
+                markdown_text,
+                agent_name=agent_name,
+                notify=False,
+            )
+            return self.store.turns[-1] if self.store.turns else None
+        if target_turn is None:
+            target_turn = self._get_or_create_cmd_turn(agent_name)
+        from fast_agent.ui.live.reducer import _extract_code_fences
+
+        item = AssistantProseItem(
+            item_id=f"cmd-{uuid.uuid4().hex[:8]}",
+            turn_id=target_turn.turn_id,
+            agent_name=agent_name,
+            markdown_text=markdown_text,
+            plain_text=plain_text,
+            code_fences=[] if rich_text is not None else _extract_code_fences(markdown_text),
+            streaming=False,
+            finalized=True,
+            rich_text=rich_text,
+        )
+        self.store.register_item(target_turn, item)
+        return target_turn
+
+    def _record_command_notice(
+        self,
+        *,
+        agent_name: str,
+        kind: Literal["info", "warning", "error"],
+        notice_text: str,
+    ) -> None:
+        assert self.store is not None
+        active_turn = self.store.active_turn
+        if self.reducer is not None:
+            if active_turn is None and not self.store.turns:
+                self.reducer.add_notice(kind, notice_text)
+            else:
+                self.reducer.record_command_notice(kind, notice_text, agent_name=agent_name)
+            return
+        if active_turn is not None:
+            notice = LifecycleNoticeItem(
+                item_id=f"cmd-{uuid.uuid4().hex[:8]}",
+                turn_id=active_turn.turn_id,
+                kind=kind,
+                message=notice_text,
+            )
+            self.store.register_item(active_turn, notice)
+        elif self.store.turns:
+            cmd_turn = self._get_or_create_cmd_turn(agent_name)
+            notice = LifecycleNoticeItem(
+                item_id=f"cmd-{uuid.uuid4().hex[:8]}",
+                turn_id=cmd_turn.turn_id,
+                kind=kind,
+                message=notice_text,
+            )
+            self.store.register_item(cmd_turn, notice)
+        else:
+            self.store.pre_turn_notices.append(
+                LifecycleNoticeItem(
+                    item_id=f"cmd-{uuid.uuid4().hex[:8]}",
+                    turn_id=None,
+                    kind=kind,
+                    message=notice_text,
+                )
+            )
+        self.store.notify()
+
+    def _append_to_store(self, message: CommandMessage) -> None:
+        assert self.store is not None
+        target_agent = message.agent_name or self.agent_name
+        active_turn = self.store.active_turn
+        plugin_images = message.metadata.get("plugin_images")
+        plugin_base_dir = message.metadata.get("plugin_base_dir")
+        target_turn: TurnRecord | None = active_turn
+
+        if isinstance(plugin_images, list) and plugin_images:
+            from fast_agent.ui.terminal_images.renderer import _artifact_from_plugin_image
+
+            resolved_base = plugin_base_dir if isinstance(plugin_base_dir, Path) else Path.cwd()
+            for img in plugin_images:
+                art = _artifact_from_plugin_image(img, base_dir=resolved_base)
+                if art is None:
+                    continue
+                target_turn = self._record_command_image(
+                    agent_name=target_agent,
+                    data=art.data,
+                    mime_type=art.mime_type,
+                    label=art.label,
+                    uri=art.uri,
+                    caption=getattr(img, "label", None) or art.label,
+                    width=art.width,
+                    height=art.height,
+                    target_turn=target_turn,
+                )
+            self.store.notify()
+
+        history_images = message.metadata.get("history_images")
+
+        def _append_history_images(dest_turn: TurnRecord | None) -> None:
+            if not isinstance(history_images, list) or not history_images:
+                return
+            for art in history_images:
+                data = getattr(art, "data", None)
+                if not isinstance(data, (bytes, bytearray)) or not data:
+                    continue
+                dest_turn = self._record_command_image(
+                    agent_name=target_agent,
+                    data=bytes(data),
+                    mime_type=str(getattr(art, "mime_type", None) or "image/png"),
+                    label=str(getattr(art, "label", "") or ""),
+                    uri=str(art.uri) if getattr(art, "uri", None) else None,
+                    caption="",
+                    target_turn=dest_turn,
+                )
+
+        if message.verbatim:
+            raw_verbatim = (
+                message.text.plain
+                if isinstance(message.text, Text)
+                else str(message.text)
+            ).strip("\n")
+            if not raw_verbatim.strip():
+                return
+            max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", raw_verbatim)), default=2)
+            fence = "`" * max(3, max_ticks + 1)
+            header = f"**{message.title}**\n\n" if message.title else ""
+            body = f"{header}{fence}markdown\n{raw_verbatim}\n{fence}"
+            self._record_command_markdown(
+                agent_name=target_agent,
+                markdown_text=body,
+                plain_text=raw_verbatim,
+                target_turn=target_turn,
+            )
+            self.store.notify()
+            return
+
+        is_rich_markup = bool(message.metadata.get("rich_markup"))
+        is_styled_text = isinstance(message.text, Text) and (
+            not message.render_markdown or bool(message.text.spans)
+        )
+        if is_styled_text or is_rich_markup:
+            rich_t = (
+                sanitize_rich_text_ansi16(message.text)
+                if isinstance(message.text, Text)
+                else render_trusted_markup_ansi16(str(message.text))
+            )
+            plain_rich = rich_t.plain.strip("\n")
+            if not plain_rich.strip():
+                return
+            if rich_t.plain != plain_rich:
+                lead = len(rich_t.plain) - len(rich_t.plain.lstrip("\n"))
+                rich_t = rich_t[lead : lead + len(plain_rich)]
+            if message.title:
+                titled = Text()
+                titled.append(f"{message.title}\n\n", style="bold")
+                titled.append_text(rich_t)
+                rich_t = sanitize_rich_text_ansi16(titled)
+                plain_rich = rich_t.plain
+            self._record_command_markdown(
+                agent_name=target_agent,
+                markdown_text=plain_rich,
+                plain_text=plain_rich,
+                rich_text=rich_t,
+                target_turn=target_turn,
+            )
+            self.store.notify()
+            return
+
+        if message.render_markdown:
+            raw_text = (
+                message.text.plain.strip()
+                if isinstance(message.text, Text)
+                else str(message.text).strip()
+            )
+        else:
+            raw_text = message.plain_text().strip()
+        plain = message.plain_text().strip()
+        if not plain and message.title:
+            plain = message.title
+            raw_text = message.title
+        if not plain:
+            return
+
+        if message.render_markdown or "\n" in plain:
+            header = f"**{message.title}**\n\n" if message.title else ""
+            body = f"{header}{raw_text}"
+            target_turn = self._record_command_markdown(
+                agent_name=target_agent,
+                markdown_text=body,
+                plain_text=plain,
+                target_turn=target_turn,
+            )
+            _append_history_images(target_turn)
+            self.store.notify()
+            return
+
+        _append_history_images(target_turn)
+        notice_text = f"{message.title}: {plain}" if message.title else plain
+        self._record_command_notice(
+            agent_name=target_agent,
+            kind=self._channel_to_notice_kind(message.channel),
+            notice_text=notice_text,
+        )
+
+    @staticmethod
+    def _channel_to_notice_kind(
+        channel: str,
+    ) -> Literal["info", "warning", "error"]:
+        if channel == "warning":
+            return "warning"
+        if channel == "error":
+            return "error"
+        return "info"
+
+    async def prompt_text(
+        self,
+        prompt: str,
+        *,
+        default: str | None = None,
+        allow_empty: bool = True,
+    ) -> str | None:
+        if self._prompt_text_callback is not None:
+            return await self._prompt_text_callback(prompt, default, allow_empty)
+        return None
+
+    async def prompt_selection(
+        self,
+        prompt: str,
+        *,
+        options: Sequence[str],
+        allow_cancel: bool = False,
+        default: str | None = None,
+    ) -> str | None:
+        if self._prompt_selection_callback is not None:
+            return await self._prompt_selection_callback(prompt, options, allow_cancel, default)
+        return None
+
+    async def prompt_model_selection(
+        self,
+        *,
+        initial_provider: str | None = None,
+        default_model: str | None = None,
+    ) -> str | None:
+        prompt = "Model spec"
+        if initial_provider:
+            prompt = f"Model spec ({initial_provider})"
+        return await self.prompt_text(prompt, default=default_model, allow_empty=False)
+
+    async def prompt_argument(
+        self,
+        arg_name: str,
+        *,
+        description: str | None = None,
+        required: bool = True,
+    ) -> str | None:
+        label = f"{arg_name}: {description}" if description else f"Enter {arg_name}"
+        return await self.prompt_text(label, default=None, allow_empty=not required)
+
+    async def display_history_turn(
+        self,
+        agent_name: str,
+        turn: list[PromptMessageExtended],
+        *,
+        turn_index: int | None = None,
+        total_turns: int | None = None,
+    ) -> None:
+        heading = f"History turn {turn_index or '?'}"
+        if total_turns:
+            heading += f" of {total_turns}"
+        body, artifacts = _format_history_turn_markdown(turn)
+        metadata: dict[str, Any] = {}
+        if artifacts:
+            metadata["history_images"] = artifacts
+        await self.emit(
+            CommandMessage(
+                text=body or "(empty turn)",
+                title=f"{heading} ({agent_name})",
+                agent_name=agent_name,
+                render_markdown=True,
+                metadata=metadata,
+            )
+        )
+
+    async def display_history_overview(
+        self,
+        agent_name: str,
+        history: list[PromptMessageExtended],
+        usage: UsageAccumulator | None = None,
+    ) -> None:
+        if self._suppress_history_overview:
+            return
+        body = _format_history_overview_markdown(agent_name, history, usage)
+        await self.emit(
+            CommandMessage(
+                text=body,
+                title=f"History ({agent_name})",
+                agent_name=agent_name,
+                render_markdown=True,
+            )
+        )
+
+    async def display_usage_report(self, agents: dict[str, object]) -> None:
+        body = _format_usage_report_markdown(agents)
+        await self.emit(
+            CommandMessage(
+                text=body,
+                title="Usage",
+                render_markdown=True,
+            )
+        )
+
+    async def display_system_prompt(
+        self,
+        agent_name: str,
+        system_prompt: str,
+        *,
+        server_count: int = 0,
+    ) -> None:
+        title = f"System prompt ({agent_name}"
+        if server_count:
+            title += f", {server_count} MCP servers"
+        title += ")"
+        await self.emit(
+            CommandMessage(
+                text=system_prompt or "(empty system prompt)",
+                title=title,
+                agent_name=agent_name,
+                render_markdown=True,
+            )
+        )
+
+
+def _safe_fence(text: str) -> str:
+    max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=2)
+    return "`" * max(3, max_ticks + 1)
+
+
+def _fmt_ms_compact(ms: float | None) -> str:
+    if ms is None or ms <= 0:
+        return "—"
+    if ms < 1000.0:
+        return f"{int(round(ms))}ms"
+    secs = ms / 1000.0
+    if secs < 60.0:
+        return f"{secs:.1f}s"
+    mins = int(secs // 60)
+    return f"{mins}m{secs - mins * 60:.0f}s"
+
+
+def _truncate_lines_and_chars(text: str, *, max_lines: int = 8, max_chars: int = 600) -> str:
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    raw_lines = cleaned.splitlines()
+    truncated_lines = len(raw_lines) > max_lines
+    kept = raw_lines[:max_lines]
+    joined = "\n".join(kept)
+    if len(joined) > max_chars:
+        joined = joined[: max_chars - 1].rstrip() + "…"
+    elif truncated_lines:
+        joined += f"\n… (+{len(raw_lines) - max_lines} more lines)"
+    return joined
+
+
+def _extract_history_user_text(msg: Any) -> tuple[str, list[str]]:
+    content = getattr(msg, "content", None)
+    if isinstance(content, list) and content:
+        try:
+            from fast_agent.ui.message_display_helpers import build_user_message_display
+
+            disp, att = build_user_message_display([msg])
+            clean_disp = re.sub(
+                r"\s*<fastagent:tool-sources>.*?</fastagent:tool-sources>\s*",
+                "",
+                disp,
+                flags=re.DOTALL,
+            ).strip()
+            if clean_disp and clean_disp != "<no text>":
+                return clean_disp, list(att or ())
+            return "", list(att or ())
+        except Exception:
+            pass
+        try:
+            from fast_agent.ptc.context_blocks import user_authored_text
+
+            authored = user_authored_text(content)
+            if authored is not None:
+                return authored.strip(), []
+        except Exception:
+            pass
+    all_text_fn = getattr(msg, "all_text", None)
+    if callable(all_text_fn):
+        return str(all_text_fn() or "").strip(), []
+    last_text_fn = getattr(msg, "last_text", None)
+    if callable(last_text_fn):
+        return str(last_text_fn() or "").strip(), []
+    if isinstance(content, str):
+        return content.strip(), []
+    return "", []
+
+
+def _extract_history_assistant_text(msg: Any) -> str:
+    content = getattr(msg, "content", None)
+    if isinstance(content, list) and content:
+        try:
+            from fast_agent.ptc.context_blocks import user_authored_text
+
+            authored = user_authored_text(content)
+            if authored is not None:
+                return authored.strip()
+        except Exception:
+            pass
+    all_text_fn = getattr(msg, "all_text", None)
+    if callable(all_text_fn):
+        return str(all_text_fn() or "").strip()
+    last_text_fn = getattr(msg, "last_text", None)
+    if callable(last_text_fn):
+        return str(last_text_fn() or "").strip()
+    return ""
+
+
+def _format_history_turn_markdown(
+    turn: Sequence[Any],
+) -> tuple[str, list[Any]]:
+    import hashlib as _hashlib
+
+    from fast_agent.constants import FAST_AGENT_PTC_CALLS, FAST_AGENT_TOOL_TIMING, REASONING
+    from fast_agent.mcp.tool_result_metadata import get_tool_result_media_preview
+    from fast_agent.ui.live.reducer import _parse_monty_output, extract_sandbox_code_arg
+    from fast_agent.ui.terminal_images import (
+        extract_image_render_items,
+        read_markdown_image_source,
+    )
+    from fast_agent.utils.markdown import markdown_code_span
+
+    if not turn:
+        return "(empty turn)", []
+
+    seen_digests: set[str] = set()
+    artifacts: list[Any] = []
+
+    def _collect_blocks_images(blocks: Any) -> None:
+        if not isinstance(blocks, (list, tuple)) or not blocks:
+            return
+        with suppress(Exception):
+            for item in extract_image_render_items(blocks):
+                art = item.artifact
+                digest = _hashlib.sha256(art.data).hexdigest()
+                if digest not in seen_digests:
+                    seen_digests.add(digest)
+                    artifacts.append(art)
+
+    def _collect_markdown_images(md_text: str) -> None:
+        if "![" not in md_text:
+            return
+        cfg = get_settings()
+        for m in re.finditer(r"!\[([^\]]*)\]\(([^)]+)\)", md_text):
+            target = m.group(2).strip()
+            with suppress(Exception):
+                art = read_markdown_image_source(target, config=cfg)
+                if art is not None:
+                    digest = _hashlib.sha256(art.data).hexdigest()
+                    if digest not in seen_digests:
+                        seen_digests.add(digest)
+                        artifacts.append(art)
+
+    results_by_id: dict[str, Any] = {}
+    timings_by_id: dict[str, float] = {}
+    for msg in turn:
+        if getattr(msg, "role", None) != "user":
+            continue
+        t_res = getattr(msg, "tool_results", None)
+        if isinstance(t_res, dict) and t_res:
+            for tid, res in t_res.items():
+                results_by_id[str(tid)] = res
+                _collect_blocks_images(
+                    get_tool_result_media_preview(res) or getattr(res, "content", None)
+                )
+        channels = getattr(msg, "channels", None)
+        if isinstance(channels, dict):
+            for block in channels.get(FAST_AGENT_TOOL_TIMING) or ():
+                raw_txt = getattr(block, "text", None)
+                if isinstance(raw_txt, str) and raw_txt:
+                    with suppress(Exception):
+                        pdata = json.loads(raw_txt)
+                        if isinstance(pdata, dict):
+                            for cid, entry in pdata.items():
+                                if isinstance(entry, dict) and isinstance(
+                                    entry.get("timing_ms"), (int, float)
+                                ):
+                                    timings_by_id[str(cid)] = float(entry["timing_ms"])
+
+    sections: list[str] = []
+    step_no = 0
+    has_steps = any(bool(getattr(m, "tool_calls", None)) for m in turn)
+
+    for msg in turn:
+        role = getattr(msg, "role", None)
+        if role == "user":
+            t_res = getattr(msg, "tool_results", None)
+            if isinstance(t_res, dict) and t_res:
+                continue
+            _collect_blocks_images(getattr(msg, "content", None))
+            u_text, attachments = _extract_history_user_text(msg)
+            att_suffix = (
+                f" *(attachments: {', '.join(markdown_code_span(a) for a in attachments)})*"
+                if attachments
+                else ""
+            )
+            if u_text:
+                quoted = "\n".join(f"> {ln}" if ln else ">" for ln in u_text.splitlines())
+                sections.append(f"**Prompt**{att_suffix}\n{quoted}")
+            elif att_suffix:
+                sections.append(f"**Prompt**{att_suffix}")
+            continue
+
+        if role != "assistant":
+            continue
+
+        _collect_blocks_images(getattr(msg, "content", None))
+        channels = getattr(msg, "channels", None)
+        if isinstance(channels, dict) and REASONING in channels:
+            r_parts = [
+                str(getattr(b, "text", ""))
+                for b in (channels.get(REASONING) or ())
+                if getattr(b, "text", None)
+            ]
+            r_text = "\n".join(r_parts).strip()
+            if r_text:
+                r_short = _truncate_lines_and_chars(r_text, max_lines=3, max_chars=240)
+                r_flat = " ".join(r_short.split())
+                sections.append(f"*Reasoning:* {r_flat}")
+
+        a_text = _extract_history_assistant_text(msg)
+        tool_calls = getattr(msg, "tool_calls", None)
+        has_calls = isinstance(tool_calls, dict) and bool(tool_calls)
+
+        if a_text and has_calls:
+            _collect_markdown_images(a_text)
+            sections.append(a_text)
+
+        if has_calls and isinstance(tool_calls, dict):
+            for tid, call in tool_calls.items():
+                step_no += 1
+                tid_str = str(tid)
+                params = getattr(call, "params", call)
+                tname = str(getattr(params, "name", "") or tid_str)
+                targs = getattr(params, "arguments", None)
+                args_dict = targs if isinstance(targs, dict) else {}
+                res = results_by_id.get(tid_str)
+                raw_is_err = getattr(res, "is_error", None)
+                is_err = bool(
+                    raw_is_err if raw_is_err is not None else getattr(res, "isError", False)
+                )
+                dur_ms = timings_by_id.get(tid_str)
+
+                res_text = ""
+                if res is not None:
+                    res_content = getattr(res, "content", None)
+                    if isinstance(res_content, list):
+                        res_text = "\n".join(
+                            str(getattr(b, "text", ""))
+                            for b in res_content
+                            if getattr(b, "text", None)
+                        )
+                    elif isinstance(res, str):
+                        res_text = res
+
+                if tname == "exec_sandbox":
+                    code = extract_sandbox_code_arg(args_dict).strip()
+                    parsed_m = _parse_monty_output(res_text, is_error=is_err)
+                    failed = is_err or bool(parsed_m["header_failed"])
+                    if dur_ms is None and parsed_m["header_duration_s"] is not None:
+                        dur_ms = float(parsed_m["header_duration_s"]) * 1000.0
+                    res_meta = (
+                        (getattr(res, "meta", None) or getattr(res, "_meta", None))
+                        if res is not None
+                        else None
+                    )
+                    ptc_calls = (
+                        res_meta.get(FAST_AGENT_PTC_CALLS)
+                        if isinstance(res_meta, dict)
+                        else None
+                    )
+                    ptc_list = ptc_calls if isinstance(ptc_calls, list) else []
+                    status_badge = "✗ failed" if failed else "✓ ok"
+                    dur_str = _fmt_ms_compact(dur_ms)
+                    calls_badge = (
+                        f" · {len(ptc_list)} call{'s' if len(ptc_list) != 1 else ''}"
+                        if ptc_list
+                        else ""
+                    )
+                    step_lines = [
+                        f"**Step {step_no} · `python (sandbox)`** — {status_badge}"
+                        + (f" ({dur_str})" if dur_str != "—" else "")
+                        + calls_badge
+                    ]
+                    if code:
+                        code_preview = _truncate_lines_and_chars(
+                            code, max_lines=24, max_chars=1800
+                        )
+                        f_py = _safe_fence(code_preview)
+                        step_lines.append(f"{f_py}python\n{code_preview}\n{f_py}")
+                    if ptc_list:
+                        for p_rec in ptc_list:
+                            if not isinstance(p_rec, dict):
+                                continue
+                            raw_pt = str(p_rec.get("tool") or p_rec.get("function") or "tool")
+                            disp_pt = raw_pt.replace("__", ".")
+                            p_err = bool(p_rec.get("is_error"))
+                            p_dur = p_rec.get("timing_ms")
+                            if p_dur is None:
+                                p_dur = p_rec.get("duration_ms")
+                            p_dur_s = (
+                                f" ({_fmt_ms_compact(float(p_dur))})"
+                                if isinstance(p_dur, (int, float))
+                                else ""
+                            )
+                            step_lines.append(
+                                f"- {'✗' if p_err else '✓'} `{disp_pt}`{p_dur_s}"
+                            )
+                    out_body = (
+                        str(parsed_m["error_headline"] or "")
+                        if failed and parsed_m["error_headline"]
+                        else str(parsed_m["stdout_text"] or "")
+                    )
+                    out_preview = _truncate_lines_and_chars(
+                        out_body, max_lines=6, max_chars=480
+                    )
+                    if out_preview:
+                        f_txt = _safe_fence(out_preview)
+                        step_lines.append(f"{f_txt}text\n{out_preview}\n{f_txt}")
+                    sections.append("\n".join(step_lines))
+                else:
+                    disp_name = tname.replace("__", ".")
+                    status_badge = "✗ failed" if is_err else "✓ ok"
+                    dur_str = _fmt_ms_compact(dur_ms)
+                    step_lines = [
+                        f"**Step {step_no} · {markdown_code_span(disp_name)}** — {status_badge}"
+                        + (f" ({dur_str})" if dur_str != "—" else "")
+                    ]
+                    cmd_arg = args_dict.get("command")
+                    if isinstance(cmd_arg, str) and cmd_arg.strip():
+                        cmd_prev = _truncate_lines_and_chars(
+                            cmd_arg, max_lines=8, max_chars=500
+                        )
+                        f_sh = _safe_fence(cmd_prev)
+                        step_lines.append(f"{f_sh}bash\n{cmd_prev}\n{f_sh}")
+                    elif args_dict:
+                        compact_args = ", ".join(
+                            f"{k}={repr(v)[:60]}" for k, v in list(args_dict.items())[:4]
+                        )
+                        step_lines.append(f"Args: {markdown_code_span(compact_args)}")
+                    out_preview = _truncate_lines_and_chars(
+                        res_text, max_lines=6, max_chars=480
+                    )
+                    if out_preview:
+                        f_txt = _safe_fence(out_preview)
+                        step_lines.append(f"{f_txt}text\n{out_preview}\n{f_txt}")
+                    sections.append("\n".join(step_lines))
+
+        if a_text and not has_calls:
+            _collect_markdown_images(a_text)
+            if has_steps:
+                sections.append(f"**Response**\n\n{a_text}")
+            else:
+                sections.append(a_text)
+
+    if not sections:
+        return "(empty turn)", artifacts
+    return "\n\n".join(sections), artifacts
+
+
+def _format_history_overview_markdown(
+    agent_name: str,
+    history: list[PromptMessageExtended],
+    usage: UsageAccumulator | None = None,
+) -> str:
+    from fast_agent.commands.history_summaries import build_history_turn_report
+    from fast_agent.constants import FAST_AGENT_PTC_CALLS
+    from fast_agent.types.conversation_summary import ConversationSummary
+    from fast_agent.utils.markdown import escape_markdown_table_cell
+    from fast_agent.utils.timing_display import format_duration_ms, format_rate_per_second
+
+    if not history:
+        return f"Agent `{agent_name}` has no messages in history yet."
+
+    report = build_history_turn_report(history)
+    conv = ConversationSummary(messages=history)
+
+    ptc_inner_calls = 0
+    ptc_inner_errors = 0
+    for msg in history:
+        t_res = getattr(msg, "tool_results", None)
+        if not isinstance(t_res, dict):
+            continue
+        for res in t_res.values():
+            meta = getattr(res, "meta", None) or getattr(res, "_meta", None)
+            if isinstance(meta, dict):
+                p_calls = meta.get(FAST_AGENT_PTC_CALLS)
+                if isinstance(p_calls, list):
+                    for rec in p_calls:
+                        if isinstance(rec, dict):
+                            ptc_inner_calls += 1
+                            if rec.get("is_error"):
+                                ptc_inner_errors += 1
+
+    total_tools = report.total_tool_calls
+    total_errs = report.total_tool_errors
+    tool_detail = f"**{total_tools}** tool step{'s' if total_tools != 1 else ''}"
+    if ptc_inner_calls:
+        tool_detail += f" ({ptc_inner_calls} sandbox call{'s' if ptc_inner_calls != 1 else ''})"
+    if total_errs or ptc_inner_errors:
+        err_sum = max(total_errs, ptc_inner_errors)
+        tool_detail += f", {err_sum} error{'s' if err_sum != 1 else ''}"
+
+    lines: list[str] = [
+        (
+            f"**{report.turn_count} turn{'s' if report.turn_count != 1 else ''}** · "
+            f"{conv.message_count} messages "
+            f"({conv.user_message_count} user, {conv.assistant_message_count} assistant) · "
+            f"{tool_detail}"
+        )
+    ]
+
+    if usage is not None:
+        inp = int(getattr(usage, "cumulative_input_tokens", 0) or 0)
+        out = int(getattr(usage, "cumulative_output_tokens", 0) or 0)
+        cached = int(getattr(usage, "cumulative_cache_read_tokens", 0) or 0)
+        ctx_pct = getattr(usage, "context_usage_percentage", None)
+        total_tok = inp + out
+        if total_tok > 0:
+            tok_parts = [f"in `{inp:,}`"]
+            if cached > 0:
+                tok_parts.append(f"cached `{cached:,}`")
+            tok_parts.append(f"out `{out:,}`")
+            if isinstance(ctx_pct, (int, float)):
+                tok_parts.append(f"ctx `{ctx_pct:.1f}%`")
+            lines.append(f"Tokens: **{total_tok:,}** ({', '.join(tok_parts)})")
+
+    if report.total_turn_time_ms > 0 or report.total_llm_time_ms > 0:
+        t_parts: list[str] = []
+        if report.total_turn_time_ms > 0:
+            t_parts.append(f"turn `{format_duration_ms(report.total_turn_time_ms)}`")
+        if report.total_llm_time_ms > 0:
+            t_parts.append(f"llm `{format_duration_ms(report.total_llm_time_ms)}`")
+        if report.total_tool_time_ms > 0:
+            t_parts.append(f"tools `{format_duration_ms(report.total_tool_time_ms)}`")
+        if report.average_ttft_ms is not None and report.average_ttft_ms > 0:
+            t_parts.append(f"avg ttft `{format_duration_ms(report.average_ttft_ms)}`")
+        if report.average_tps is not None and report.average_tps > 0:
+            t_parts.append(f"`{format_rate_per_second(report.average_tps)} tok/s`")
+        if t_parts:
+            lines.append("Timing: " + " · ".join(t_parts))
+
+    if report.turns:
+        lines.extend(
+            [
+                "",
+                "| # | User | Assistant | Steps | Time |",
+                "| ---: | --- | --- | ---: | ---: |",
+            ]
+        )
+        for t in report.turns:
+            u_cell = escape_markdown_table_cell(t.user_snippet or "—")
+            a_cell = escape_markdown_table_cell(t.assistant_snippet or "—")
+            steps_cell = (
+                f"{t.tool_calls} ({t.tool_errors}✗)" if t.tool_errors else str(t.tool_calls)
+            )
+            lines.append(
+                f"| {t.turn_index} | {u_cell} | {a_cell} | {steps_cell} | "
+                f"{format_duration_ms(t.turn_time_ms)} |"
+            )
+        lines.extend(
+            [
+                "",
+                "Use `/history review <turn>` to inspect steps & code, or `/history rewind <turn>` to roll back.",
+            ]
+        )
+
+    return "\n".join(lines)
+
+
+def _format_usage_report_markdown(agents: dict[str, object]) -> str:
+    if not agents:
+        return "No agents loaded."
+
+    rows: list[str] = []
+    for name, agent in agents.items():
+        usage = getattr(agent, "usage_accumulator", None)
+        llm = getattr(agent, "llm", None)
+        model = (
+            getattr(usage, "model", None)
+            or getattr(llm, "model_name", None)
+            or getattr(agent, "model", None)
+            or "—"
+        )
+        if usage is None:
+            rows.append(f"| `{name}` | `{model}` | 0 | 0 | 0 | 0 | — |")
+            continue
+        inp = int(getattr(usage, "cumulative_input_tokens", 0) or 0)
+        cached = int(getattr(usage, "cumulative_cache_read_tokens", 0) or 0)
+        out = int(getattr(usage, "cumulative_output_tokens", 0) or 0)
+        turns = int(getattr(usage, "turn_count", 0) or 0)
+        ctx_pct = getattr(usage, "context_usage_percentage", None)
+        ctx_str = f"{ctx_pct:.1f}%" if isinstance(ctx_pct, (int, float)) else "—"
+        rows.append(
+            f"| `{name}` | `{model}` | {turns} | {inp:,} | {cached:,} | {out:,} | {ctx_str} |"
+        )
+
+    return "\n".join(
+        [
+            "| Agent | Model | Turns | Input | Cached | Output | Context |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+            *rows,
+        ]
+    )
+
+
+def _resolve_agent_provider(prompt_provider: Any) -> AgentProvider:
+    if prompt_provider is not None and hasattr(prompt_provider, "_agent"):
+        return cast("AgentProvider", prompt_provider)
+    return StaticAgentProvider()
+
+
+def _resolve_no_home(prompt_provider: Any) -> bool:
+    if prompt_provider is None:
+        return False
+    return bool(
+        getattr(prompt_provider, "no_home_mode", getattr(prompt_provider, "_no_home_mode", False))
+    )
+
+
+LIVE_EXTRA_COMMANDS: dict[str, str] = {
+    "copy": "Copy latest code or response block (Alt+Y for picker)",
+    "clear": "Clear conversation history and transcript",
+    "inspector": "Toggle live inspector drawer (F4)",
+    "minimal": "Switch to minimal disclosure mode, collapsing sandbox code (F3)",
+    "calm": "Switch to calm disclosure mode (F3)",
+    "detail": "Switch to detail disclosure mode (F3)",
+    "status": "Show live session status summary",
+    "exit": "Exit fast-agent",
+    "quit": "Exit fast-agent",
+}
+
+
+def _live_help_markdown(mode: Literal["workbench", "stream"] = "stream") -> str:
+    common_cmds = (
+        "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/minimal` / `/calm` / `/detail` or `F3` disclosure · `/copy` or `Ctrl+Y` copy latest · `/exit` quit\n"
+        "- MCP: `/mcp` status · `/mcp list` · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>`\n"
+        "- Standard commands: `/model`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/tools`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins`, `/reload`, `/attach`, `!` / `!cmd` / `!!` / `!!!cmd`\n"
+        "- Model shortcuts: `Shift+Tab` service tier · `F5` agent mode · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch\n"
+    )
+    if mode == "stream":
+        return (
+            "Live stream commands & keys:\n"
+            + common_cmds
+            + "- Keys: `Ctrl+O` full-screen view · `Ctrl+T` multiline · `Ctrl+E` editor · `F3` view mode · `F4` inspector · `Ctrl+Y` copy latest · `Ctrl+L` redraw · `Esc` stop/close"
+        )
+    return (
+        "Live transcript / workbench commands & keys:\n"
+        + common_cmds
+        + "- Keys: `Ctrl+O` stream view · `F3` view mode · `F4` inspector · `Ctrl+Y` copy latest · `Alt+Y` copy picker · `Ctrl+L` clear screen · `Ctrl+G`/`F5` cycle agent · `Tab` expand/focus · `Esc` stop/close"
+    )
+
+
+@dataclass(slots=True)
+class LiveSlashOutcome:
+    """Typed result of ``dispatch_live_slash_command`` with dict-like access compatibility."""
+
+    handled: bool = True
+    should_exit: bool = False
+    switch_agent: str | None = None
+    available_agents: list[str] | None = None
+    send_message: str | None = None
+    buffer_prefill: str | None = None
+    append_prefill: bool = False
+    stop_turn: bool = False
+    disclosure: Literal["minimal", "calm", "detail"] | None = None
+    copy_latest: bool = False
+    toggle_inspector: bool = False
+    shell_exit_code: int = 0
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in _LIVE_SLASH_OUTCOME_FIELDS:
+            return getattr(self, key)
+        return default
+
+    def __getitem__(self, key: str) -> Any:
+        if key in _LIVE_SLASH_OUTCOME_FIELDS:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and key in _LIVE_SLASH_OUTCOME_FIELDS
+
+
+_LIVE_SLASH_OUTCOME_FIELDS: frozenset[str] = frozenset(f.name for f in fields(LiveSlashOutcome))
+
+
+async def _emit_outcome(
+    io: LiveCommandIO,
+    outcome: CommandOutcome,
+    *,
+    extra: dict[str, Any] | None = None,
+) -> LiveSlashOutcome:
+    for msg in outcome.messages:
+        await io.emit(msg)
+    kwargs: dict[str, Any] = {
+        "handled": outcome.handled,
+        "should_exit": bool(outcome.halt_loop),
+        "switch_agent": outcome.switch_agent,
+        "send_message": outcome.direct_response,
+        "buffer_prefill": outcome.buffer_prefill,
+    }
+    if extra:
+        for key, value in extra.items():
+            if key in _LIVE_SLASH_OUTCOME_FIELDS:
+                kwargs[key] = value
+    return LiveSlashOutcome(**kwargs)
+
+
+async def _handle_live_mcp_status(
+    context: CommandContext,
+    *,
+    prompt_provider: Any,
+    agent_name: str,
+    is_turn_active: bool = False,
+    extra_meta: dict[str, Any] | None = None,
+) -> CommandOutcome:
+    outcome = CommandOutcome()
+    agent_obj: Any = None
+    with suppress(Exception):
+        agent_obj = context.agent_provider._agent(agent_name)
+
+    if (
+        agent_obj is not None
+        and isinstance(context.io, LiveCommandIO)
+        and context.io.has_sheet_host
+        and not is_turn_active
+        and callable(getattr(agent_obj, "get_server_status", None))
+    ):
+        with suppress(Exception):
+            statuses = await agent_obj.get_server_status()
+            if isinstance(statuses, dict):
+                from fast_agent.ui.live.picker_sheets import McpServerSheet
+
+                async def _reconnect(srv: str) -> str | None:
+                    rec_out = await mcp_runtime_handlers.handle_mcp_reconnect(
+                        context,
+                        manager=prompt_provider,
+                        agent_name=agent_name,
+                        server_name=srv,
+                    )
+                    for m in rec_out.messages:
+                        txt = m.plain_text().strip()
+                        if txt:
+                            return txt
+                    return f"reconnected {srv}"
+
+                followup = await context.io.run_sheet(
+                    McpServerSheet(
+                        statuses,
+                        refresh_status=agent_obj.get_server_status,
+                        reconnect_server=_reconnect,
+                    )
+                )
+                if isinstance(followup, str) and followup.strip() and extra_meta is not None:
+                    extra_meta["followup_command"] = followup.strip()
+                return outcome
+
+    if agent_obj is not None:
+        with suppress(Exception):
+            from fast_agent.ui.mcp_display import render_mcp_status_text
+
+            live_width = (
+                context.io.terminal_width
+                if isinstance(context.io, LiveCommandIO)
+                else max(40, shutil.get_terminal_size((80, 24)).columns)
+            )
+            rendered = await render_mcp_status_text(agent_obj, width=live_width)
+            if rendered and "No MCP status available" not in rendered:
+                outcome.add_message(
+                    f"```\n{rendered}\n```",
+                    agent_name=agent_name,
+                    render_markdown=True,
+                )
+                return outcome
+    return await mcp_runtime_handlers.handle_mcp_list(
+        context, manager=prompt_provider, agent_name=agent_name
+    )
+
+
+def _set_live_phase(
+    store: SessionActivityStore | None,
+    reducer: Any | None,
+    phase: LivePhase,
+    detail: str,
+) -> None:
+    if reducer is not None and hasattr(reducer, "set_phase"):
+        reducer.set_phase(phase, detail)
+        return
+    if store is not None:
+        store.world.phase = phase
+        store.world.phase_detail = detail
+        store.notify()
+
+
+async def _handle_live_mcp_connect(
+    payload: McpConnectCommand,
+    *,
+    raw_input: str = "",
+    context: CommandContext,
+    prompt_provider: Any,
+    current_agent: str,
+    store: SessionActivityStore | None,
+    reducer: Any | None = None,
+) -> CommandOutcome:
+    outcome = CommandOutcome()
+    is_bare_connect = raw_input.strip().lower() in ("/connect", "/mcp connect")
+    if (
+        is_bare_connect
+        and isinstance(context.io, LiveCommandIO)
+        and context.io.prompt_text_callback is not None
+    ):
+        entered = await context.io.prompt_text(
+            "Connect MCP server (URL, npx/uvx command, or configured name)",
+            allow_empty=False,
+        )
+        if not entered or not entered.strip():
+            return outcome
+        reparsed = parse_special_input(
+            f"/connect {entered.strip()}"
+            if payload.resolve_configured_name
+            else f"/mcp connect {entered.strip()}"
+        )
+        if isinstance(reparsed, McpConnectCommand):
+            payload = reparsed
+
+    if payload.error:
+        outcome.add_message(payload.error, channel="error", right_info="mcp")
+        return outcome
+    if payload.request is None:
+        outcome.add_message("Connection target is required.", channel="error", right_info="mcp")
+        return outcome
+
+    from fast_agent.mcp.connect_targets import infer_server_name
+
+    request = payload.request
+    label = request.target.server_name or infer_server_name(request.target)
+    attached_before: set[str] = set()
+    with suppress(Exception):
+        attached_before = set(await prompt_provider.list_attached_mcp_servers(current_agent))
+
+    oauth_shown = False
+    prev_phase = store.world.phase if store is not None else "idle"
+    prev_detail = store.world.phase_detail if store is not None else ""
+
+    async def _on_progress(msg: str) -> None:
+        nonlocal oauth_shown
+        if msg.startswith("Open this link to authorize:"):
+            auth_url = msg.split(":", 1)[1].strip()
+            if auth_url:
+                oauth_shown = True
+                await context.io.emit(
+                    CommandMessage(
+                        text=f"**Open this link to authorize:**\n{auth_url}",
+                        channel="info",
+                        agent_name=current_agent,
+                        render_markdown=True,
+                    )
+                )
+                return
+        _set_live_phase(store, reducer, "waiting", msg)
+
+    _set_live_phase(store, reducer, "waiting", f"Connecting MCP server '{label}'…")
+
+    try:
+        connect_outcome = await mcp_runtime_handlers.handle_mcp_connect(
+            context,
+            manager=prompt_provider,
+            agent_name=current_agent,
+            request=request,
+            resolve_configured_name=payload.resolve_configured_name,
+            on_progress=_on_progress,
+        )
+    except asyncio.CancelledError:
+        if label and label not in attached_before:
+            with suppress(Exception, asyncio.CancelledError):
+                await prompt_provider.detach_mcp_server(current_agent, label)
+        cancel_out = CommandOutcome()
+        cancel_out.add_message("MCP connect cancelled.", channel="warning", right_info="mcp")
+        return cancel_out
+    finally:
+        _set_live_phase(store, reducer, prev_phase, prev_detail)
+
+    if oauth_shown:
+        connect_outcome.messages = [
+            m
+            for m in connect_outcome.messages
+            if not str(m.text).startswith("OAuth authorization link:")
+        ]
+    return connect_outcome
+
+
+def _optional_session_manager(context: CommandContext) -> Any:
+    try:
+        return context.resolve_session_manager()
+    except RuntimeError:
+        return None
+
+
+async def _try_execute_plugin_command(
+    payload: UnknownCommand,
+    *,
+    context: CommandContext,
+    prompt_provider: Any,
+    current_agent: str,
+) -> CommandOutcome | None:
+    if prompt_provider is None:
+        return None
+    from fast_agent.command_actions import (
+        PluginCommandActionContext,
+        PluginCommandActionRegistry,
+        PluginRuntimeFacade,
+    )
+    from fast_agent.command_actions.config import normalize_plugin_command_name
+    from fast_agent.commands.handlers.plugins import (
+        get_plugin_tools_state,
+        set_plugin_tools_enabled,
+    )
+    from fast_agent.session.subagent_runs import with_hc_child_user_turn_usage
+
+    raw_cmd = payload.command.strip()
+    if not raw_cmd.startswith("/"):
+        return None
+    cmd_head, _, arguments = raw_cmd[1:].partition(" ")
+    command_name = normalize_plugin_command_name(cmd_head)
+    if not command_name:
+        return None
+
+    get_agent = getattr(prompt_provider, "get_agent", None) or getattr(prompt_provider, "_agent", None)
+    if not callable(get_agent):
+        return None
+    with suppress(Exception):
+        agent_obj = get_agent(current_agent)
+    if agent_obj is None:
+        return None
+
+    spec = None
+    base_path: Path | None = None
+    agent_cfg = getattr(agent_obj, "config", None)
+    agent_cmds = getattr(agent_cfg, "commands", None) if agent_cfg is not None else None
+    if agent_cmds is not None:
+        spec = agent_cmds.get(command_name)
+        source_path = getattr(agent_cfg, "source_path", None) if agent_cfg is not None else None
+        if spec is not None and isinstance(source_path, Path):
+            base_path = source_path.parent
+    if spec is None:
+        plugin_cmds = getattr(prompt_provider, "plugin_commands", None)
+        if plugin_cmds is not None:
+            spec = plugin_cmds.get(command_name)
+            base_path = getattr(prompt_provider, "plugin_command_base_path", None)
+    if spec is None:
+        return None
+
+    runtime = PluginRuntimeFacade(
+        current_agent_name=getattr(agent_obj, "name", current_agent),
+        attach_mcp_server_callback=prompt_provider.attach_mcp_server,
+        detach_mcp_server_callback=prompt_provider.detach_mcp_server,
+        list_attached_mcp_servers_callback=prompt_provider.list_attached_mcp_servers,
+        list_configured_detached_mcp_servers_callback=(
+            prompt_provider.list_configured_detached_mcp_servers
+        ),
+        get_plugin_tools_state_callback=lambda plugin_name: get_plugin_tools_state(
+            context, plugin_name=plugin_name
+        ),
+        set_plugin_tools_enabled_callback=lambda plugin_name, enabled: set_plugin_tools_enabled(
+            context, plugin_name=plugin_name, enabled=enabled
+        ),
+    )
+    plugin_ctx = PluginCommandActionContext(
+        command_name=command_name,
+        arguments=arguments.strip(),
+        agent=agent_obj,
+        settings=context.settings,
+        session_cwd=Path.cwd(),
+        runtime=runtime,
+        is_tui=True,
+        user_turn_usage=with_hc_child_user_turn_usage(
+            getattr(prompt_provider, "user_turn_usage", ()),
+            _optional_session_manager(context),
+        ),
+    )
+    registry = PluginCommandActionRegistry.from_specs({command_name: spec}, base_path=base_path)
+    action_result = await registry.execute(command_name, plugin_ctx)
+    if action_result is None:
+        return CommandOutcome()
+    outcome = CommandOutcome(
+        buffer_prefill=action_result.buffer_prefill,
+        switch_agent=action_result.switch_agent,
+        requires_refresh=action_result.refresh_agents,
+    )
+    img_meta: dict[str, object] = {}
+    if action_result.images:
+        img_meta["plugin_images"] = list(action_result.images)
+        img_meta["plugin_base_dir"] = plugin_ctx.session_cwd
+
+    if action_result.markdown:
+        outcome.add_message(
+            action_result.markdown,
+            render_markdown=True,
+            markdown_styles=action_result.markdown_styles,
+            metadata=img_meta or None,
+        )
+    elif action_result.message:
+        outcome.add_message(
+            action_result.message,
+            metadata={**img_meta, "rich_markup": True},
+        )
+    elif img_meta:
+        outcome.add_message("", metadata=img_meta)
+    return outcome
+
+
+def _format_shell_command_outcome(
+    *,
+    cmd: str,
+    code: int,
+    output: str,
+    output_to_prompt: bool,
+    include_output_fence: bool,
+) -> CommandOutcome:
+    import re
+
+    outcome = CommandOutcome()
+    if output_to_prompt:
+        outcome.buffer_prefill = f"$ {cmd}\n{output}".strip() if output else f"$ {cmd}"
+        outcome.add_message(
+            f"`!{cmd}` exit {code} (copied output into prompt draft).",
+            channel="info" if code == 0 else "warning",
+            render_markdown=True,
+        )
+        return outcome
+    body = f"**`$ {cmd}`** · exit {code}"
+    if include_output_fence and output:
+        max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", output)), default=2)
+        fence = "`" * max(3, max_ticks + 1)
+        body += f"\n\n{fence}text\n{output}\n{fence}"
+    outcome.add_message(
+        body,
+        channel="info" if code == 0 else "warning",
+        render_markdown=True,
+    )
+    return outcome
+
+
+def _resolve_nonlocal_shell_runtime(prompt_provider: Any, current_agent: str) -> Any | None:
+    getter = getattr(prompt_provider, "_agent", None) or getattr(prompt_provider, "get_agent", None)
+    if not callable(getter):
+        return None
+    with suppress(Exception):
+        agent_obj = getter(current_agent)
+        shell_runtime = getattr(agent_obj, "shell_runtime", None)
+        runtime_info_fn = getattr(shell_runtime, "runtime_info", None)
+        exec_fn = getattr(shell_runtime, "execute_direct_shell", None)
+        if callable(runtime_info_fn) and callable(exec_fn):
+            info = runtime_info_fn()
+            if getattr(info, "kind", "local") != "local":
+                return shell_runtime
+    return None
+
+
+async def _handle_live_shell_command(
+    payload: ShellCommand,
+    *,
+    io: LiveCommandIO | None = None,
+    prompt_provider: Any = None,
+    current_agent: str = "fast-agent",
+    mode: Literal["workbench", "stream"] = "stream",
+    extra_meta: dict[str, Any] | None = None,
+) -> CommandOutcome:
+    from fast_agent.ui.live.styles import sanitize_display_text
+
+    outcome = CommandOutcome()
+    cmd = payload.command.strip()
+    if not cmd:
+        outcome.add_message("No shell command specified.", channel="warning")
+        return outcome
+
+    if not payload.local:
+        remote_runtime = _resolve_nonlocal_shell_runtime(prompt_provider, current_agent)
+        if remote_runtime is not None:
+            info = remote_runtime.runtime_info()
+            if payload.interactive:
+                env_label = (
+                    getattr(info, "environment_name", None)
+                    or getattr(info, "provider", None)
+                    or getattr(info, "kind", "remote")
+                )
+                outcome.add_message(
+                    f"Interactive shell is not available for `{env_label}`, use `!!` to start a local shell.",
+                    channel="warning",
+                    render_markdown=True,
+                )
+                return outcome
+            remote_res = await remote_runtime.execute_direct_shell(cmd)
+            remote_out = sanitize_display_text(
+                remote_res.stdout.rstrip() or remote_res.stderr.rstrip()
+            ).rstrip()
+            if extra_meta is not None:
+                extra_meta["shell_exit_code"] = int(remote_res.exit_code or 0)
+            return _format_shell_command_outcome(
+                cmd=cmd,
+                code=int(remote_res.exit_code or 0),
+                output=remote_out,
+                output_to_prompt=payload.output_to_prompt,
+                include_output_fence=True,
+            )
+
+    if io is not None:
+        shell_outcome = await io.run_interactive_shell(payload)
+        if shell_outcome is not None:
+            code = int(shell_outcome.result.exit_code or 0)
+            if extra_meta is not None:
+                extra_meta["shell_exit_code"] = code
+            saw_alt = bool(shell_outcome.saw_alt_screen)
+            used_pty = bool(shell_outcome.used_pty)
+            clean_output = (
+                ""
+                if (payload.interactive or saw_alt)
+                else sanitize_display_text(shell_outcome.result.stdout).rstrip()
+            )
+            include_fence = not (mode == "stream" and used_pty) and not payload.interactive and not saw_alt
+            return _format_shell_command_outcome(
+                cmd=cmd,
+                code=code,
+                output=clean_output,
+                output_to_prompt=payload.output_to_prompt,
+                include_output_fence=include_fence,
+            )
+
+    if payload.interactive:
+        outcome.add_message(
+            "Interactive shell requires an attached TTY. Pass a command, e.g. `!git status`.",
+            channel="warning",
+            render_markdown=True,
+        )
+        return outcome
+
+    import os
+    import signal
+
+    proc = await asyncio.create_subprocess_shell(
+        cmd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        start_new_session=True,
+    )
+    try:
+        stdout_bytes, _ = await proc.communicate()
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=0.5)
+            except TimeoutError:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        raise
+    output = sanitize_display_text(
+        (stdout_bytes or b"").decode("utf-8", errors="replace")
+    ).rstrip()
+    code = int(proc.returncode or 0)
+    if extra_meta is not None:
+        extra_meta["shell_exit_code"] = code
+    return _format_shell_command_outcome(
+        cmd=cmd,
+        code=code,
+        output=output,
+        output_to_prompt=payload.output_to_prompt,
+        include_output_fence=True,
+    )
+
+
+async def dispatch_live_slash_command(
+    raw_line: str,
+    *,
+    prompt_provider: Any,
+    current_agent: str,
+    available_agents: list[str],
+    io: LiveCommandIO,
+    session_manager: Any | None = None,
+    store: SessionActivityStore | None = None,
+    reducer: Any | None = None,
+    quiet_send_func: Callable[[Any, str], Awaitable[str]] | None = None,
+    is_turn_active: bool = False,
+    mode: Literal["workbench", "stream"] = "stream",
+) -> LiveSlashOutcome:
+    """Dispatch built-in live commands and standard fast-agent slash commands."""
+    effective_reducer = reducer if reducer is not None else io.reducer
+    stripped = raw_line.strip()
+    if not stripped:
+        return LiveSlashOutcome(handled=False)
+
+    lower = stripped.lower()
+    head, _, rest = stripped.partition(" ")
+    head_lower = head.lower()
+
+    if head_lower in ("/exit", "/quit"):
+        return LiveSlashOutcome(handled=True, should_exit=True)
+
+    if head_lower == "/stop" and not rest.strip():
+        return LiveSlashOutcome(handled=True, stop_turn=True)
+
+    if head_lower == "/clear" and not rest.strip():
+        if is_turn_active:
+            await io.emit(
+                CommandMessage(
+                    text="Cannot clear history while a turn is active (press Esc to stop first).",
+                    channel="warning",
+                )
+            )
+            return LiveSlashOutcome(handled=True)
+        if prompt_provider is None:
+            _clear_transcript(store, effective_reducer)
+            await io.emit(CommandMessage(text="Transcript cleared.", channel="info"))
+            return LiveSlashOutcome(handled=True)
+
+    if head_lower in ("/inspector", "/f4"):
+        if effective_reducer is not None and hasattr(effective_reducer, "toggle_inspector"):
+            effective_reducer.toggle_inspector()
+        elif store is not None:
+            store.inspector_open = not store.inspector_open
+            store.notify()
+        return LiveSlashOutcome(handled=True, toggle_inspector=True)
+
+    if head_lower in ("/minimal", "/calm", "/detail"):
+        disclosure_mode = cast(
+            'Literal["minimal", "calm", "detail"]', head_lower.lstrip("/")
+        )
+        return LiveSlashOutcome(handled=True, disclosure=disclosure_mode)
+
+    if head_lower == "/copy":
+        return LiveSlashOutcome(handled=True, copy_latest=True)
+
+    if head_lower == "/status" and not rest.strip():
+        w = store.world if store is not None else None
+        if w is not None:
+            mcp_summary = (
+                ", ".join(f"{name} ({srv.state})" for name, srv in w.mcp_servers.items())
+                if w.mcp_servers
+                else "none"
+            )
+            status_md = (
+                f"- **Agent**: `{w.agent_name}` · **Model**: `{w.model or 'default'}`"
+                + (f" (`{w.reasoning_effort}`)" if w.reasoning_effort else "")
+                + f"\n- **MCP servers**: {mcp_summary}"
+                + (f"\n- **Session**: `{w.session_id}`" if w.session_id else "")
+                + f"\n- **Workspace**: `{w.cwd}`"
+            )
+            await io.emit(CommandMessage(text=status_md, title="Status", render_markdown=True))
+            return LiveSlashOutcome(handled=True)
+
+    if head_lower == "/help" and (not rest.strip() or rest.strip().lower() == "status"):
+        await io.emit(
+            CommandMessage(text=_live_help_markdown(mode=mode), title="Help", render_markdown=True)
+        )
+        return LiveSlashOutcome(handled=True)
+
+    if stripped.startswith("@"):
+        at_body = stripped[1:].strip()
+        target, _, msg_rest = at_body.partition(" ")
+        msg_rest = msg_rest.strip()
+        if target in available_agents:
+            await io.emit(CommandMessage(text=f"Switched agent to {target}.", channel="info"))
+            return LiveSlashOutcome(
+                handled=True,
+                switch_agent=target,
+                send_message=msg_rest or None,
+            )
+        if not msg_rest:
+            await io.emit(CommandMessage(text=f"Agent '{target}' not found.", channel="warning"))
+            return LiveSlashOutcome(handled=True)
+        return LiveSlashOutcome(handled=False)
+
+    if not stripped.startswith(("/", "!")) and not (
+        stripped.startswith("#") and not stripped.startswith("###")
+    ):
+        return LiveSlashOutcome(handled=False)
+
+    parsed = parse_special_input(stripped)
+    if isinstance(parsed, str):
+        if parsed == "EXIT":
+            return LiveSlashOutcome(handled=True, should_exit=True)
+        if parsed == "STOP":
+            return LiveSlashOutcome(handled=True, stop_turn=True)
+        if parsed in ("HELP", "HELP:STATUS"):
+            await io.emit(
+                CommandMessage(
+                    text=_live_help_markdown(mode=mode), title="Help", render_markdown=True
+                )
+            )
+            return LiveSlashOutcome(handled=True)
+        if lower.startswith("/"):
+            await io.emit(CommandMessage(text=f"Unknown command: {head}", channel="warning"))
+            return LiveSlashOutcome(handled=True)
+        return LiveSlashOutcome(handled=False)
+
+    if is_turn_active and isinstance(parsed, ShellCommand):
+        await io.emit(
+            CommandMessage(
+                text="Wait for the active turn to finish (or press Esc) before running a shell command.",
+                channel="warning",
+            )
+        )
+        return LiveSlashOutcome(handled=True)
+
+    if is_turn_active and isinstance(
+        parsed,
+        (
+            ClearCommand,
+            CreateSessionCommand,
+            ResumeSessionCommand,
+            SwitchSessionCommand,
+            HistoryRewindCommand,
+            LoadHistoryCommand,
+            CompactCommand,
+        ),
+    ):
+        await io.emit(
+            CommandMessage(
+                text="Wait for the active turn to finish (or press Esc) before modifying history/session.",
+                channel="warning",
+            )
+        )
+        return LiveSlashOutcome(handled=True)
+
+    context = CommandContext(
+        agent_provider=_resolve_agent_provider(prompt_provider),
+        current_agent_name=current_agent,
+        io=io,
+        settings=get_settings(),
+        no_home=_resolve_no_home(prompt_provider),
+        session_manager=session_manager,
+    )
+
+    is_manual_compact = isinstance(parsed, CompactCommand) and parsed.action == "run"
+    if (
+        is_manual_compact
+        and effective_reducer is not None
+        and hasattr(effective_reducer, "set_phase")
+    ):
+        effective_reducer.set_phase("compacting", "")
+    extra_meta: dict[str, Any] = {}
+    try:
+        outcome = await _execute_payload(
+            parsed,
+            raw_input=stripped,
+            context=context,
+            prompt_provider=prompt_provider,
+            current_agent=current_agent,
+            available_agents=available_agents,
+            store=store,
+            reducer=effective_reducer,
+            quiet_send_func=quiet_send_func,
+            is_turn_active=is_turn_active,
+            mode=mode,
+            extra_meta=extra_meta,
+        )
+    except Exception as exc:
+        await io.emit(CommandMessage(text=f"Command failed: {exc}", channel="error"))
+        return LiveSlashOutcome(handled=True)
+    finally:
+        target_store = store if store is not None else getattr(effective_reducer, "store", None)
+        if (
+            is_manual_compact
+            and target_store is not None
+            and target_store.world.phase == "compacting"
+            and effective_reducer is not None
+            and hasattr(effective_reducer, "set_phase")
+        ):
+            effective_reducer.set_phase("idle", "")
+
+    if outcome is None:
+        return LiveSlashOutcome(handled=False)
+    followup = extra_meta.pop("followup_command", None)
+    emitted = await _emit_outcome(io, outcome, extra=extra_meta)
+    if isinstance(followup, str) and followup.strip():
+        return await dispatch_live_slash_command(
+            followup.strip(),
+            prompt_provider=prompt_provider,
+            current_agent=current_agent,
+            available_agents=available_agents,
+            io=io,
+            session_manager=session_manager,
+            store=store,
+            reducer=effective_reducer,
+            quiet_send_func=quiet_send_func,
+            is_turn_active=is_turn_active,
+            mode=mode,
+        )
+    return emitted
+
+
+def _refresh_live_agents(
+    prompt_provider: Any,
+    current_agent: str,
+    outcome: CommandOutcome,
+    extra_meta: dict[str, Any],
+) -> None:
+    visible_fn = getattr(prompt_provider, "visible_agent_names", None)
+    if not callable(visible_fn):
+        return
+    with suppress(Exception):
+        names = list(visible_fn())
+        if names:
+            extra_meta["available_agents"] = names
+            if outcome.switch_agent is None and current_agent not in names:
+                outcome.switch_agent = names[0]
+
+
+def _clear_transcript(
+    store: SessionActivityStore | None,
+    reducer: Any | None,
+) -> None:
+    if reducer is not None and hasattr(reducer, "clear_transcript"):
+        reducer.clear_transcript()
+        return
+    if store is None:
+        return
+    store.turns.clear()
+    store.pre_turn_notices.clear()
+    store.notify()
+
+
+def _rehydrate_store_from_agent(
+    prompt_provider: Any,
+    agent_name: str,
+    store: SessionActivityStore | None,
+    reducer: Any | None,
+) -> None:
+    if reducer is not None and hasattr(reducer, "rehydrate_from_agent"):
+        reducer.rehydrate_from_agent(prompt_provider, agent_name)
+        return
+    if store is None or reducer is None or not hasattr(reducer, "hydrate_from_history"):
+        return
+    _clear_transcript(store, reducer)
+    getter = getattr(prompt_provider, "_agent", None)
+    if callable(getter):
+        with suppress(Exception):
+            agent_obj = getter(agent_name)
+            history = getattr(agent_obj, "message_history", None)
+            if isinstance(history, (list, tuple)) and history:
+                reducer.hydrate_from_history(history, agent_name=agent_name)
+    store.notify()
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveDispatchArgs:
+    context: CommandContext
+    prompt_provider: Any
+    current_agent: str
+    available_agents: list[str]
+    raw_input: str
+    store: SessionActivityStore | None
+    reducer: Any | None
+    quiet_send_func: Callable[[Any, str], Awaitable[str]] | None
+    is_turn_active: bool
+    mode: Literal["workbench", "stream"]
+    meta: dict[str, Any]
+
+
+_LivePayloadHandler = Callable[[Any, _LiveDispatchArgs], Awaitable[CommandOutcome | None]]
+
+
+async def _live_switch_agent(
+    payload: SwitchAgentCommand, args: _LiveDispatchArgs
+) -> CommandOutcome:
+    target = payload.agent_name
+    outcome = CommandOutcome()
+    if target in args.available_agents:
+        outcome.switch_agent = target
+        outcome.add_message(f"Switched agent to {target}.", channel="info")
+    else:
+        outcome.add_message(f"Agent '{target}' not found.", channel="warning")
+    return outcome
+
+
+async def _live_hash_agent(payload: HashAgentCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    outcome = CommandOutcome()
+    if payload.agent_name not in args.available_agents:
+        outcome.add_message(f"Agent '{payload.agent_name}' not found.", channel="warning")
+        return outcome
+    if not payload.message:
+        outcome.switch_agent = payload.agent_name
+        outcome.add_message(f"Switched agent to {payload.agent_name}.", channel="info")
+        return outcome
+    if args.quiet_send_func is None:
+        outcome.add_message(
+            f"`#{payload.agent_name}` delegation requires an active session runner.",
+            channel="warning",
+            render_markdown=True,
+        )
+        return outcome
+    reply = await args.quiet_send_func(payload.message, payload.agent_name)
+    if not payload.quiet and reply:
+        outcome.buffer_prefill = reply
+    outcome.add_message(
+        f" queried `{payload.agent_name}`"
+        + (" (response placed in prompt draft)." if (not payload.quiet and reply) else "."),
+        channel="info",
+        render_markdown=True,
+    )
+    return outcome
+
+
+async def _live_shell_command(payload: ShellCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    return await _handle_live_shell_command(
+        payload,
+        io=args.context.io if isinstance(args.context.io, LiveCommandIO) else None,
+        prompt_provider=args.prompt_provider,
+        current_agent=args.current_agent,
+        mode=args.mode,
+        extra_meta=args.meta,
+    )
+
+
+async def _live_show_mcp_status(
+    _payload: ShowMcpStatusCommand, args: _LiveDispatchArgs
+) -> CommandOutcome:
+    return await _handle_live_mcp_status(
+        args.context,
+        prompt_provider=args.prompt_provider,
+        agent_name=args.current_agent,
+        is_turn_active=args.is_turn_active,
+        extra_meta=args.meta,
+    )
+
+
+async def _live_mcp_connect(payload: McpConnectCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    return await _handle_live_mcp_connect(
+        payload,
+        raw_input=args.raw_input,
+        context=args.context,
+        prompt_provider=args.prompt_provider,
+        current_agent=args.current_agent,
+        store=args.store,
+        reducer=args.reducer,
+    )
+
+
+async def _live_events(payload: EventsCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    ev_arg = payload.argument
+    if (
+        not (ev_arg or "").strip()
+        and isinstance(args.context.io, LiveCommandIO)
+        and args.context.io.has_sheet_host
+        and not args.is_turn_active
+    ):
+        ev_arg = "select"
+    return await events_handlers.handle_events(
+        args.context, agent_name=args.current_agent, argument=ev_arg
+    )
+
+
+async def _live_list_tools(payload: ListToolsCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    if (
+        not (payload.argument or "").strip()
+        and isinstance(args.context.io, LiveCommandIO)
+        and args.context.io.has_sheet_host
+        and not args.is_turn_active
+    ):
+        agent_obj = None
+        with suppress(Exception):
+            agent_obj = args.context.agent_provider._agent(args.current_agent)
+        if agent_obj is not None:
+            from fast_agent.commands.tool_summaries import build_tools_listing
+            from fast_agent.tools.tool_surface import resolve_tool_surface
+            from fast_agent.ui.live.picker_sheets import ToolPickerSheet
+
+            surface = None
+            listing = None
+            with suppress(Exception):
+                surface = await resolve_tool_surface(agent_obj)
+                listing = build_tools_listing(agent_obj, surface)
+            if listing is not None and not listing.is_empty:
+                discovered = args.store.discovered_tools if args.store is not None else ()
+                chosen = await args.context.io.run_sheet(
+                    ToolPickerSheet.from_listing(
+                        listing,
+                        surface=surface,
+                        discovered_tools=discovered,
+                    )
+                )
+                if not chosen:
+                    return CommandOutcome()
+                out = await tools_handlers.handle_list_tools(
+                    args.context,
+                    agent_name=args.current_agent,
+                    argument=f"select {' '.join(chosen)}",
+                )
+                if out.buffer_prefill:
+                    args.meta["append_prefill"] = True
+                return out
+    out = await tools_handlers.handle_list_tools(
+        args.context, agent_name=args.current_agent, argument=payload.argument
+    )
+    if out.buffer_prefill:
+        args.meta["append_prefill"] = True
+    return out
+
+
+async def _live_attach(payload: AttachCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    outcome = CommandOutcome()
+    if payload.error:
+        outcome.add_message(payload.error, channel="error")
+        return outcome
+    if payload.clear:
+        outcome.buffer_prefill = ""
+        outcome.add_message("Cleared prompt attachments.", channel="info")
+        return outcome
+    paths = list(payload.paths)
+    if not paths:
+        prompted = await args.context.io.prompt_text(
+            "Attach file path or HTTP(S) URL:", allow_empty=False
+        )
+        if not prompted:
+            return outcome
+        paths = [prompted.strip()]
+
+    from fast_agent.ui.prompt.attachment_tokens import (
+        build_local_attachment_token,
+        build_remote_attachment_token,
+        is_remote_attachment_reference,
+    )
+
+    tokens: list[str] = []
+    for raw_p in paths:
+        with suppress(Exception):
+            tok = (
+                build_remote_attachment_token(raw_p)
+                if is_remote_attachment_reference(raw_p)
+                else build_local_attachment_token(raw_p)
+            )
+            if tok:
+                tokens.append(tok)
+                continue
+        tokens.append(
+            f"^url:{raw_p}" if raw_p.startswith(("http://", "https://")) else f"^file:{raw_p}"
+        )
+    outcome.buffer_prefill = " ".join(tokens)
+    args.meta["append_prefill"] = True
+    outcome.add_message(f"Staged {len(tokens)} attachment(s) in prompt draft.", channel="info")
+    return outcome
+
+
+async def _live_a2a(payload: A2ACommand, _args: _LiveDispatchArgs) -> CommandOutcome:
+    outcome = CommandOutcome()
+    if payload.error:
+        outcome.add_message(payload.error, channel="error")
+        return outcome
+    outcome.add_message(
+        "Command '/a2a' is not yet supported in live mode.",
+        channel="warning",
+    )
+    return outcome
+
+
+async def _live_unknown_command(payload: UnknownCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    plugin_outcome = await _try_execute_plugin_command(
+        payload,
+        context=args.context,
+        prompt_provider=args.prompt_provider,
+        current_agent=args.current_agent,
+    )
+    if plugin_outcome is not None:
+        if plugin_outcome.requires_refresh:
+            _refresh_live_agents(args.prompt_provider, args.current_agent, plugin_outcome, args.meta)
+        return plugin_outcome
+    outcome = CommandOutcome()
+    outcome.add_message(f"Unknown command: {payload.command}", channel="warning")
+    return outcome
+
+
+async def _live_command_error(payload: CommandError, _args: _LiveDispatchArgs) -> CommandOutcome:
+    outcome = CommandOutcome()
+    outcome.add_message(payload.message, channel="error")
+    return outcome
+
+
+async def _live_interrupt(_payload: InterruptCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    args.meta["stop_turn"] = True
+    return CommandOutcome()
+
+
+async def _live_resume_or_switch_session(
+    payload: ResumeSessionCommand | SwitchSessionCommand,
+    args: _LiveDispatchArgs,
+) -> CommandOutcome | None:
+    will_rehydrate = (
+        args.store is not None
+        and args.reducer is not None
+        and (
+            hasattr(args.reducer, "rehydrate_from_agent")
+            or hasattr(args.reducer, "hydrate_from_history")
+        )
+    )
+    live_io = args.context.io if isinstance(args.context.io, LiveCommandIO) else None
+    if will_rehydrate and live_io is not None:
+        live_io._suppress_history_overview = True
+    try:
+        out = await dispatch_standard_command_payload(
+            payload,
+            context=args.context,
+            prompt_provider=args.prompt_provider,
+            current_agent=args.current_agent,
+            quiet_send_func=args.quiet_send_func,
+            on_history_mutated=lambda agent_name: _rehydrate_store_from_agent(
+                args.prompt_provider, agent_name, args.store, args.reducer
+            ),
+        )
+    finally:
+        if live_io is not None:
+            live_io._suppress_history_overview = False
+    if out is not None and will_rehydrate and args.store is not None and args.store.turns:
+        out.messages = [
+            m
+            for m in out.messages
+            if (m.title or "").strip().lower() != "last assistant message"
+            and not m.plain_text().strip().startswith("Agents have shell")
+        ]
+    return out
+
+
+async def _live_warm(payload: WarmCommand, args: _LiveDispatchArgs) -> CommandOutcome | None:
+    out = await dispatch_standard_command_payload(
+        payload,
+        context=args.context,
+        prompt_provider=args.prompt_provider,
+        current_agent=args.current_agent,
+    )
+    if args.reducer is not None and hasattr(args.reducer, "sync_world_from_provider"):
+        args.reducer.sync_world_from_provider(args.prompt_provider, args.current_agent)
+    return out
+
+
+_LIVE_PAYLOAD_OVERRIDES: dict[type[CommandPayload], _LivePayloadHandler] = {
+    SwitchAgentCommand: _live_switch_agent,
+    HashAgentCommand: _live_hash_agent,
+    ShellCommand: _live_shell_command,
+    ShowMcpStatusCommand: _live_show_mcp_status,
+    McpConnectCommand: _live_mcp_connect,
+    EventsCommand: _live_events,
+    ListToolsCommand: _live_list_tools,
+    AttachCommand: _live_attach,
+    A2ACommand: _live_a2a,
+    UnknownCommand: _live_unknown_command,
+    CommandError: _live_command_error,
+    InterruptCommand: _live_interrupt,
+    ResumeSessionCommand: _live_resume_or_switch_session,
+    SwitchSessionCommand: _live_resume_or_switch_session,
+    WarmCommand: _live_warm,
+}
+
+
+async def _execute_payload(
+    payload: CommandPayload,
+    *,
+    context: CommandContext,
+    prompt_provider: Any,
+    current_agent: str,
+    available_agents: list[str],
+    raw_input: str = "",
+    store: SessionActivityStore | None = None,
+    reducer: Any | None = None,
+    quiet_send_func: Callable[[Any, str], Awaitable[str]] | None = None,
+    is_turn_active: bool = False,
+    mode: Literal["workbench", "stream"] = "stream",
+    extra_meta: dict[str, Any] | None = None,
+) -> CommandOutcome | None:
+    meta = extra_meta if extra_meta is not None else {}
+    override = _LIVE_PAYLOAD_OVERRIDES.get(type(payload))
+    if override is not None:
+        return await override(
+            payload,
+            _LiveDispatchArgs(
+                context=context,
+                prompt_provider=prompt_provider,
+                current_agent=current_agent,
+                available_agents=available_agents,
+                raw_input=raw_input,
+                store=store,
+                reducer=reducer,
+                quiet_send_func=quiet_send_func,
+                is_turn_active=is_turn_active,
+                mode=mode,
+                meta=meta,
+            ),
+        )
+
+    outcome = await dispatch_standard_command_payload(
+        payload,
+        context=context,
+        prompt_provider=prompt_provider,
+        current_agent=current_agent,
+        quiet_send_func=quiet_send_func,
+        on_agents_refreshed=lambda out: _refresh_live_agents(
+            prompt_provider, current_agent, out, meta
+        ),
+        on_history_mutated=lambda agent_name: _rehydrate_store_from_agent(
+            prompt_provider, agent_name, store, reducer
+        ),
+        on_history_cleared_all=lambda _agent_name: _clear_transcript(store, reducer),
+    )
+    if outcome is not None:
+        return outcome
+
+    fallback = CommandOutcome()
+    fallback.add_message(
+        f"Command '{type(payload).__name__}' is not yet supported in live mode.",
+        channel="warning",
+    )
+    return fallback

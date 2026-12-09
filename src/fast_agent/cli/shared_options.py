@@ -289,3 +289,23 @@ class CommonAgentOptions:
     @staticmethod
     def watch():
         return typer.Option(False, "--watch", help="Watch AgentCard paths and reload automatically")
+
+    @staticmethod
+    def live():
+        return typer.Option(
+            None,
+            "--live/--no-live",
+            help=(
+                "Launch the terminal-native live TUI with ANSI-16 styling, first-class PTC cells, "
+                "reflow on resize, and Herdr integration."
+            ),
+        )
+
+    @staticmethod
+    def live_mode():
+        return typer.Option(
+            None,
+            "--live-mode",
+            metavar="<stream|screen|workbench>",
+            help="Live renderer mode: 'stream' (default primary-screen scrollback) or 'screen'/'workbench' (full-screen interactive reflow on window resize; Ctrl+O toggles live).",
+        )

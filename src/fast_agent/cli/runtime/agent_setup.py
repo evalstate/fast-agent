@@ -891,10 +891,16 @@ async def _run_interactive_with_interrupt_recovery(
     while True:
         try:
             write_interactive_trace("cli.interactive.enter", agent=request.target_agent_name)
+            live_kwargs: dict[str, Any] = {}
+            if request.live is not None:
+                live_kwargs["live"] = request.live
+            if request.live_mode is not None:
+                live_kwargs["live_mode"] = request.live_mode
             await agent_app.interactive(
                 agent_name=request.target_agent_name,
                 session_manager=session_manager,
                 harness_session=harness_session,
+                **live_kwargs,
             )
             write_interactive_trace("cli.interactive.return", agent=request.target_agent_name)
             return
@@ -1521,6 +1527,8 @@ async def _run_parallel_cli_flow(
             pretty_print_parallel=True,
             session_manager=session_manager,
             harness_session=harness_session,
+            live=request.live,
+            live_mode=request.live_mode,
         )
 
     await _export_result_histories(
@@ -1736,6 +1744,17 @@ async def run_agent_request(request: AgentRunRequest) -> None:
         clear_program_resume,
         configure_program_resume,
     )
+
+    if request.live is True:
+        import os
+        import sys
+
+        if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.environ.get("TERM", "").lower() == "dumb":
+            typer.echo(
+                "--live requires an interactive TTY (non-dumb TERM with TTY stdin/stdout).",
+                err=True,
+            )
+            raise SystemExit(1)
 
     if request.mode == "interactive" and request.is_repl and not request.no_home:
         configure_program_resume(lambda session_id: build_cli_resume_command(request, session_id))

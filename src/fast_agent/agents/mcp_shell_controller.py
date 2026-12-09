@@ -1057,9 +1057,15 @@ class McpShellController:
             if show_shell_notice and self.allow_shell_notice and not self.notice_emitted:
                 self.notice_emitted = True
                 with suppress(Exception):
-                    console.console.print(
-                        format_shell_notice(self.shell_access_modes, self.shell_runtime)
-                    )
+                    notice = format_shell_notice(self.shell_access_modes, self.shell_runtime)
+                    host_display = getattr(self._host, "display", None)
+                    if (
+                        host_display is not None
+                        and getattr(host_display, "manages_terminal_viewport", False)
+                    ):
+                        host_display.show_status_message(notice)
+                    else:
+                        console.console.print(notice)
 
     def current_shell_session_id(self) -> str | None:
         context = self._context

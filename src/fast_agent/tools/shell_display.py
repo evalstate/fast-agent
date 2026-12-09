@@ -1,7 +1,7 @@
 """Live shell output rendering, truncation/timeout notices, and result display controller."""
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from mcp_types import CallToolResult
 from rich.text import Text
@@ -25,19 +25,32 @@ from fast_agent.ui.shell_output_truncation import (
 class ShellDisplayController:
     """Owns live shell output rendering, truncation/timeout notices, and display finalization."""
 
-    def __init__(self, *, config: Settings | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        config: Settings | None = None,
+        display_provider: Callable[[], ConsoleDisplay | None] | None = None,
+    ) -> None:
         self._has_config = config is not None
         self._console_display = ConsoleDisplay(config=config)
+        self._display_provider = display_provider
         shell_config = config.shell_execution if config is not None else None
         self.output_display_lines: int | None = (
             shell_config.output_display_lines if shell_config is not None else None
         )
         self.show_bash_output: bool = shell_config.show_bash if shell_config is not None else True
 
+    @property
+    def display(self) -> ConsoleDisplay:
+        if self._display_provider is not None and (resolved := self._display_provider()) is not None:
+            return resolved
+        return self._console_display
+
     def compact_summary_only(self) -> bool:
+        display = self.display
         return self._has_config and (
-            self._console_display.tool_display_layout == "compact"
-            and self._console_display.tool_display_settings.results != "all"
+            display.tool_display_layout == "compact"
+            and display.tool_display_settings.results != "all"
         )
 
     def build_state(
@@ -53,6 +66,7 @@ class ShellDisplayController:
             and not defer_display_to_tool_result
             and not compact_summary
             and display_tools_enabled()
+            and not getattr(self.display, "manages_terminal_viewport", False)
         )
         state = ShellDisplayState(
             use_live_shell_display=use_live_shell_display,
@@ -269,7 +283,7 @@ class ShellDisplayController:
     ) -> CallToolResult:
         self.flush_live_tail(display_state)
         if display_state.use_live_shell_display:
-            self._console_display.show_shell_exit_code(
+            self.display.show_shell_exit_code(
                 shell_result.exit_code,
                 no_output=not output_state.had_stream_output,
                 output_line_count=output_state.output_line_count
@@ -307,7 +321,7 @@ class ShellDisplayController:
         if defer_display_to_tool_result:
             update_tool_result_display_metadata(result, {"suppress_display": False})
             return
-        self._console_display.show_managed_process_status(
+        self.display.show_managed_process_status(
             process_id=process_id,
             status="running",
             reason=reason,
@@ -321,6 +335,40 @@ class ShellDisplayController:
         running_managed: Sequence[ManagedShellProcess],
         running_durable: Sequence[DurableProcessSnapshot],
     ) -> None:
+        if getattr(self.display, "manages_terminal_viewport", False):
+            lines: list[str] = []
+            if running_managed:
+                lines.append(
+                    f"Warning: {len(running_managed)} background process"
+                    f"{'es are' if len(running_managed) != 1 else ' is'} still running "
+                    "at fast-agent shutdown:"
+                )
+                for process in running_managed:
+                    os_pid = process.callbacks.os_process_id
+                    pid_details = f", os_pid={os_pid}" if os_pid is not None else ""
+                    lines.append(
+                        f"  {process.process_id}{pid_details}, "
+                        f"lifecycle={process.lifecycle}"
+                        + (
+                            f", output_spool={process.request.output_spool_path}"
+                            if process.request.output_spool_path is not None
+                            else ""
+                        )
+                    )
+            if running_durable:
+                lines.append(
+                    f"{len(running_durable)} durable background process"
+                    f"{'es remain' if len(running_durable) != 1 else ' remains'} available "
+                    "for a later fast-agent invocation:"
+                )
+                for snapshot in running_durable:
+                    lines.append(
+                        f"  {snapshot.spec.process_id}, os_pid={snapshot.status.child_pid}, "
+                        "lifecycle=persistent"
+                    )
+            if lines:
+                self.display.show_status_message(Text("\n".join(lines), style="yellow"))
+            return
         if running_managed:
             console.console.print(
                 f"Warning: {len(running_managed)} background process"

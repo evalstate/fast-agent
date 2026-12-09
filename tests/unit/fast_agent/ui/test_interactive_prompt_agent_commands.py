@@ -587,7 +587,7 @@ async def test_prompt_loop_exit_signal_reports_session(
     output = capsys.readouterr().out
     assert expected_notice in output
     if with_session:
-        assert "Resume with: fast-agent --resume session-123" in output
+        assert "Resume with:\nfast-agent --resume session-123" in output
     else:
         assert "Resume with:" not in output
 

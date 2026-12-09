@@ -237,6 +237,7 @@ class McpAgent(ABC, ToolAgent):
             **kwargs,
             agent_sampling_target_resolver=self._active_sampling_target,
         )
+        self._aggregator.display = self.display
         self._provider_managed_server_names = tuple(
             self._aggregator.server_display_name(name)
             for name in self._provider_managed_server_keys
@@ -1352,9 +1353,7 @@ class McpAgent(ABC, ToolAgent):
                 ],
             )
         except Exception as e:
-            import traceback
-
-            print(f"Error in _call_human_input_tool: {traceback.format_exc()}")
+            self.logger.error("Error in _call_human_input_tool", exc_info=True)
             return CallToolResult(
                 is_error=True,
                 content=[TextContent(type="text", text=f"Error requesting human input: {e!s}")],

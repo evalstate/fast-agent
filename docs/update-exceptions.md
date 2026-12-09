@@ -24,7 +24,9 @@ When upgrading any dependency listed below:
     one blank line below the prompt (`Dimension(min=2)`) and expand to
     `reserve_space_for_menu` only when `complete_state.completions` is non-empty.
   - `_install_resilient_resize_handler()` wraps `session.app._on_resize` with a
-    50 ms debounce, skips redundant resize notifications when
+    50 ms debounce, flushes any pending/unprocessed PTY resize synchronously on
+    `session.app.key_processor.before_key_press` (so viewer-switch resizes apply
+    before echoing the first keystroke), skips redundant resize notifications when
     `renderer.output.get_size() == renderer._last_size`, drains
     `renderer._waiting_for_cpr_futures`, zeros `renderer._min_available_height`,
     and wraps `erase()` + redraw in a single DEC Mode 2026 synchronized frame.
@@ -63,12 +65,60 @@ When upgrading any dependency listed below:
 
 ---
 
+## `textual`
+
+- **Live workbench alt-screen resize, sticky scroll & PTY-hangup driver (`src/fast_agent/ui/live/workbench_app.py`)**
+  - `_HangupSafeLinuxDriver` subclasses `textual.drivers.linux_driver.LinuxDriver`
+    (using `XTermParser`, `ParseError`, `self.fileno`, `self.exit_event`,
+    `self._writer_thread`, and `self._app._post_message`) so:
+    1. stdin EOF (`b""` on `/dev/null` or revoked PTY) and `OSError` (`EIO` on closed
+       PTY master) exit the input thread immediately and shut down `WorkbenchApp`
+       instead of spinning `LinuxDriver.run_input_thread` at 100% CPU or blocking on
+       a dead `WriterThread` queue; and
+    2. `_get_terminal_size()` reads `os.get_terminal_size(self.fileno)` (`TIOCGWINSZ`)
+       directly before falling back to `shutil.get_terminal_size()`, `SIGWINCH` /
+       stdin reads / `on_app_focus` reconcile PTY dimensions when `TIOCGWINSZ` actually
+       changes, and in-band DEC Mode 2048 (`\x1b[48;...t`) sequences are filtered when
+       `TIOCGWINSZ` is available so multi-screen multiplexer viewers (`herdr`, `tmux`)
+       do not ping-pong sizes; and
+    3. `_enable_mouse_support()` / `_disable_mouse_support()` use button-event mouse
+       tracking (`?1002h`) instead of any-event free-motion tracking (`?1003h`) so
+       hovering/moving the mouse without pressing a button does not emit terminal input
+       traffic across shared sessions.
+  - `WorkbenchApp` triggers `self._check_resize()` inside a short post-mount timer
+    so real PTY dimensions override any stale `$LINES`/`$COLUMNS` captured on frame 0.
+  - `_clear_and_repaint_alt_screen()` writes `\x1b[2J` through `self._driver.write(...)`
+    before `refresh(repaint=True, layout=True)` when exiting an external overlay so
+    residual terminal glyphs do not bleed behind `ansi_default` regions.
+  - `sync_from_store()` / scroll actions inspect `VerticalScroll._anchored` together
+    with `not getattr(scroll, "_anchor_released", False)` (in Textual 8.2.8,
+    `ScrollView.release_anchor()` sets `_anchor_released = True` while leaving
+    `_anchored = True`) and clear both via `release_anchor()` / `_anchored = False`
+    alongside `scroll_end(animate=False)` so manual upward wheel/page scrolls do not
+    snap back to the bottom on subsequent ticks.
+  - Check on upgrade: verify `App._check_resize`, `App._driver.write`, and
+    `VerticalScroll._anchored` / `_anchor_released` behavior or migrate to public
+    Textual APIs if added.
+  - `suspend_application_mode()` / `resume_application_mode()` track `_suspended` so
+    `App.suspend()` (used for `!` interactive subshells and fullscreen TTY commands)
+    suppresses hangup false-positives while `_writer_thread` is stopped and re-syncs
+    PTY dimensions upon resume.
+  - Tests: `tests/unit/fast_agent/ui/live/test_workbench_app.py`,
+    `tests/unit/fast_agent/ui/live/test_sheets_completions_and_views.py`,
+    `tests/unit/fast_agent/ui/live/test_live_runner.py`.
+
+---
+
 ## `textual-image`
 
 - **Private `_terminal` probe & cell-size helpers (`src/fast_agent/ui/terminal_images/probe.py`, `renderer.py`, `sixel.py`, `halfcell.py`, `src/fast_agent/cli/checks/terminal.py`)**
   - Imports private module `textual_image._terminal` (`probe_terminal`,
-    `get_cell_size`, `CellSize`, `TerminalError`) and temporarily scopes a
-    compatibility wrapper around its batched terminal probe in `probe.py`.
+    `get_cell_size`, `CellSize`, `TerminalCapabilities`, `TerminalError`) and
+    temporarily scopes a compatibility wrapper around its batched terminal probe
+    in `probe.py`; if a live Textual `active_app` (`textual._context.active_app`)
+    or `StreamSession` already owns raw `stdin`, `probe.py` populates
+    `probe_terminal._result` passively from `get_tiocgwinsz()` and terminal env
+    variables instead of racing `fd 0` for escape replies.
   - Why: `textual-image 0.14.2` treats primary DA as an end marker during its
     batched probe and does not absorb duplicate Kitty graphics replies (which
     multiplexers such as `herdr-core` can emit), causing false negatives or

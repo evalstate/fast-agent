@@ -115,6 +115,9 @@ class ConsoleDisplay:
     This centralizes the UI display logic used by LLM implementations.
     """
 
+    consumes_streamed_assistant_message: bool = False
+    manages_terminal_viewport: bool = False
+
     def __init__(
         self,
         config: Any | None = None,

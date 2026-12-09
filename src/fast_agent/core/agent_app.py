@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import time
 import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol, TypeGuard, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeGuard, runtime_checkable
 
 from rich.markup import escape
 
@@ -29,7 +30,7 @@ from fast_agent.ui.display_suppression import display_usage_enabled
 from fast_agent.utils.text import strip_to_none
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
     from pathlib import Path
 
     from mcp_types import GetPromptResult, PromptMessage
@@ -37,7 +38,7 @@ if TYPE_CHECKING:
     from fast_agent.agents.agent_types import AgentType
     from fast_agent.agents.workflow.parallel_agent import ParallelAgent
     from fast_agent.cli.runtime.shell_cwd_policy import MissingShellCwdPolicy
-    from fast_agent.command_actions import PluginCommandActionSpec
+    from fast_agent.command_actions import PluginCommandActionImage, PluginCommandActionSpec
     from fast_agent.config import MCPServerSettings, TerminalImageSettings
     from fast_agent.context import Context
     from fast_agent.core.harness import HarnessSession
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
     from fast_agent.plugins.models import PluginPostUserTurnSpec
     from fast_agent.session.session_manager import ResumeSessionAgentsResult, SessionManager
     from fast_agent.types import PromptMessageExtended, RequestParams
+    from fast_agent.ui.console_display import ConsoleDisplay
     from fast_agent.ui.interactive_prompt import PromptLoopResult
     from fast_agent.ui.turn_usage_display import (
         CacheTTLDisplay,
@@ -84,7 +86,16 @@ class AgentCardLoadResult:
     attached_names: list[str] = field(default_factory=list)
 
 
-def _format_interactive_final_error(error: Exception) -> str:
+class InteractiveTurnFailure(RuntimeError):
+    """Structured failure raised when an interactive turn fails after retries in live mode."""
+
+    def __init__(self, *, detail: str, formatted_message: str) -> None:
+        super().__init__(detail)
+        self.detail: str = detail
+        self.formatted_message: str = formatted_message
+
+
+def _extract_interactive_error_detail(error: Exception) -> str:
     detail_candidates = [str(arg) for arg in error.args]
     detail_candidates.extend([str(error), repr(error), type(error).__name__])
 
@@ -103,7 +114,11 @@ def _format_interactive_final_error(error: Exception) -> str:
     clean_detail = detail.replace("\n", " ")
     if len(clean_detail) > 300:
         clean_detail = clean_detail[:297] + "..."
-    clean_detail = escape(clean_detail)
+    return clean_detail
+
+
+def _format_interactive_final_error(error: Exception) -> str:
+    clean_detail = escape(_extract_interactive_error_detail(error))
     return (
         f"▲ **System Error:** The agent failed after repeated attempts.\n"
         f"Error details: {clean_detail}\n"
@@ -205,30 +220,106 @@ class AgentApp:
         self._session_restore_result: ResumeSessionAgentsResult | None = None
         self._no_home_mode = no_home_mode
         self._missing_shell_cwd_policy_override: "MissingShellCwdPolicy | None" = None
+        self._display_override: ConsoleDisplay | None = None
+        self._display_override_snapshots: dict[int, tuple[Any, Any]] | None = None
         self._apply_agent_registry()
+
+    def _bind_display_override(self, agent: AgentProtocol | None) -> None:
+        display = self._display_override
+        snapshots = self._display_override_snapshots
+        if display is None or snapshots is None or agent is None:
+            return
+        agent_target: Any = agent
+        aggregator: Any = getattr(agent_target, "_aggregator", None)
+        if aggregator is not None and hasattr(aggregator, "display"):
+            aggregator_key = id(aggregator)
+            if aggregator_key not in snapshots:
+                prev_aggregator_display = getattr(aggregator, "display", None)
+                if prev_aggregator_display is not display:
+                    snapshots[aggregator_key] = (aggregator, prev_aggregator_display)
+        agent_key = id(agent_target)
+        if agent_key not in snapshots:
+            prev_agent_display = getattr(agent_target, "display", None)
+            if prev_agent_display is not display:
+                snapshots[agent_key] = (agent_target, prev_agent_display)
+        try:
+            agent_target.display = display
+        except Exception:
+            pass
+        if aggregator is not None and hasattr(aggregator, "display"):
+            try:
+                aggregator.display = display
+            except Exception:
+                pass
+        llm: Any = getattr(agent_target, "llm", None)
+        if llm is not None:
+            llm_key = id(llm)
+            if llm_key not in snapshots:
+                prev_llm_display = getattr(llm, "display", None)
+                if prev_llm_display is not display:
+                    snapshots[llm_key] = (llm, prev_llm_display)
+            try:
+                llm.display = display
+            except Exception:
+                pass
+
+    def _apply_display_override(self) -> None:
+        if self._display_override is None:
+            return
+        for agent in self._agents.values():
+            self._bind_display_override(agent)
+
+    @contextmanager
+    def use_display(self, display: ConsoleDisplay) -> Generator[None]:
+        """Bind ``display`` onto all active (and newly created) agents and LLMs, restoring on exit."""
+        prev_override = self._display_override
+        prev_snapshots = self._display_override_snapshots
+        snapshots: dict[int, tuple[Any, Any]] = {}
+        self._display_override = display
+        self._display_override_snapshots = snapshots
+        try:
+            self._apply_display_override()
+            yield
+        finally:
+            for target, orig_display in snapshots.values():
+                if orig_display is not None:
+                    try:
+                        target.display = orig_display
+                    except Exception:
+                        pass
+            self._display_override = prev_override
+            self._display_override_snapshots = prev_snapshots
 
     def _apply_agent_registry(self) -> None:
         for agent in self._agents.values():
             registry_setter = getattr(agent, "set_agent_registry", None)
             if callable(registry_setter):
                 registry_setter(self._agents)
+        self._apply_display_override()
 
     def __getitem__(self, key: str) -> AgentProtocol:
         """Allow access to agents using dictionary syntax."""
         if key not in self._agents:
             raise KeyError(f"Agent '{key}' not found")
-        return self._agents[key]
+        agent = self._agents[key]
+        self._bind_display_override(agent)
+        return agent
 
     def get_agent(self, name: str) -> AgentProtocol | None:
         """Return the named agent if available, else None."""
-        return self._agents.get(name)
+        agent = self._agents.get(name)
+        if agent is not None:
+            self._bind_display_override(agent)
+        return agent
 
     def resolve_agent(self, name: str | None = None) -> AgentProtocol:
         """Return the resolved target agent, raising when no target is available."""
         resolved_agent_name = self.resolve_target_agent_name(name)
         if resolved_agent_name is None:
             raise ValueError("No agents provided!")
-        return self._agents[resolved_agent_name]
+        agent = self._agents[resolved_agent_name]
+        self._bind_display_override(agent)
+        return agent
 
     @property
     def plugin_commands(self) -> dict[str, PluginCommandActionSpec] | None:
@@ -273,7 +364,9 @@ class AgentApp:
     def __getattr__(self, name: str) -> AgentProtocol:
         """Allow access to agents using attribute syntax."""
         if name in self._agents:
-            return self._agents[name]
+            agent = self._agents[name]
+            self._bind_display_override(agent)
+            return agent
         raise AttributeError(f"Agent '{name}' not found")
 
     async def __call__(
@@ -479,6 +572,7 @@ class AgentApp:
             return False
         result = await self._reload_callback()
         self._last_refresh_result = result
+        self._apply_display_override()
         return result.changed
 
     def can_reload_agents(self) -> bool:
@@ -502,7 +596,9 @@ class AgentApp:
     ) -> AgentCardLoadResult:
         """Load an AgentCard source and refresh active instances when available."""
         callback = _require_callback(self._load_card_callback, "Agent card loading")
-        return await callback(source, parent_agent)
+        result = await callback(source, parent_agent)
+        self._apply_display_override()
+        return result
 
     async def attach_agent_tools(self, parent_agent: str, child_agents: Sequence[str]) -> list[str]:
         """Attach agents as tools to a parent agent."""
@@ -731,6 +827,8 @@ class AgentApp:
         request_params: RequestParams | None = None,
         session_manager: "SessionManager | None" = None,
         harness_session: "HarnessSession | None" = None,
+        live: bool | None = None,
+        live_mode: Literal["workbench", "stream"] | None = None,
     ) -> PromptLoopResult:
         """
         Interactive prompt for sending messages with advanced features.
@@ -771,7 +869,13 @@ class AgentApp:
                 return harness_session.id or None
             return None
 
-        async def send_with_error_handling(message, agent_name, *, show_usage: bool) -> str:
+        async def send_with_error_handling(
+            message,
+            agent_name,
+            *,
+            show_usage: bool,
+            reraise_turn_failure: bool = False,
+        ) -> str:
             if harness_session is not None:
                 try:
                     turn_start_indices = self._capture_turn_start_indices(agent_name)
@@ -798,7 +902,13 @@ class AgentApp:
                         error=str(e),
                         error_type=type(e).__name__,
                     )
-                    return _format_interactive_final_error(e)
+                    formatted = _format_interactive_final_error(e)
+                    if reraise_turn_failure:
+                        raise InteractiveTurnFailure(
+                            detail=_extract_interactive_error_detail(e),
+                            formatted_message=formatted,
+                        ) from e
+                    return formatted
 
             return await self._send_interactive_message(
                 message,
@@ -806,9 +916,12 @@ class AgentApp:
                 request_params=request_params,
                 show_usage=show_usage,
                 session_manager=session_manager,
+                reraise_turn_failure=reraise_turn_failure,
             )
 
-        async def send_wrapper(message, agent_name) -> str:
+        async def _send_with_session_reporting(
+            message, agent_name, *, reraise_turn_failure: bool
+        ) -> str:
             if session_manager is not None and session_manager.current_session is not None:
                 prompt_text = session_manager.current_session.set_last_user_prompt(message)
                 if prompt_text is not None:
@@ -819,7 +932,12 @@ class AgentApp:
                         agent=self._agent(agent_name),
                     )
             try:
-                return await send_with_error_handling(message, agent_name, show_usage=True)
+                return await send_with_error_handling(
+                    message,
+                    agent_name,
+                    show_usage=True,
+                    reraise_turn_failure=reraise_turn_failure,
+                )
             finally:
                 if session_manager is not None and session_manager.current_session is not None:
                     from fast_agent.integrations.herdr_session import report_session
@@ -829,8 +947,59 @@ class AgentApp:
                         agent=self._agent(agent_name),
                     )
 
+        async def send_wrapper(message, agent_name) -> str:
+            return await _send_with_session_reporting(
+                message, agent_name, reraise_turn_failure=False
+            )
+
+        async def live_send_wrapper(message, agent_name) -> str:
+            return await _send_with_session_reporting(
+                message, agent_name, reraise_turn_failure=True
+            )
+
         async def quiet_send_wrapper(message, agent_name) -> str:
             return await send_with_error_handling(message, agent_name, show_usage=False)
+
+        from fast_agent.config import get_settings
+
+        settings = get_settings()
+        tui_settings = settings.tui
+        use_live = tui_settings.live if live is None else live
+        if use_live:
+            import os
+            import sys
+
+            is_interactive_tty = (
+                sys.stdin.isatty()
+                and sys.stdout.isatty()
+                and os.environ.get("TERM", "").lower() != "dumb"
+            )
+            if not is_interactive_tty:
+                if live is True:
+                    raise ValueError(
+                        "live interactive mode requires a non-dumb TTY stdin and stdout"
+                    )
+                use_live = False
+
+        if use_live:
+            from fast_agent.ui.live.runner import run_live_interactive
+
+            resolved_mode: Literal["workbench", "stream"] = (
+                live_mode if live_mode is not None else tui_settings.live_mode
+            )
+            return await run_live_interactive(
+                prompt_provider=self,
+                send_func=live_send_wrapper,
+                quiet_send_func=quiet_send_wrapper,
+                default_agent=target_name,
+                available_agents=available_names,
+                agent_types=agent_types,
+                pinned_agent=agent_name,
+                default_prompt=default_prompt,
+                session_manager=session_manager,
+                harness_session=harness_session,
+                live_mode=resolved_mode,
+            )
 
         return await prompt.prompt_loop(
             send_func=send_wrapper,
@@ -852,6 +1021,7 @@ class AgentApp:
         show_usage: bool,
         session_id: str | None = None,
         session_manager: "SessionManager | None" = None,
+        reraise_turn_failure: bool = False,
     ) -> str:
         try:
             # The LLM layer will handle the 10s/20s/30s retries internally.
@@ -883,7 +1053,13 @@ class AgentApp:
                 error=str(e),
                 error_type=type(e).__name__,
             )
-            return _format_interactive_final_error(e)
+            formatted = _format_interactive_final_error(e)
+            if reraise_turn_failure:
+                raise InteractiveTurnFailure(
+                    detail=_extract_interactive_error_detail(e),
+                    formatted_message=formatted,
+                ) from e
+            return formatted
 
     def _show_turn_usage(
         self, agent_name: str | None, turn_start_indices: dict[str, int] | None = None
@@ -893,6 +1069,8 @@ class AgentApp:
             return
         agent = self._agents.get(agent_name)
         if not agent:
+            return
+        if getattr(getattr(agent, "display", None), "consumes_streamed_assistant_message", False):
             return
 
         if _is_parallel_agent(agent):
@@ -923,6 +1101,39 @@ class AgentApp:
 
         turn_usage, session_usage = self._collect_plugin_usage(agent, turn_start_indices)
         terminal_image_settings = self._configured_terminal_images(agent)
+        agent_display = getattr(agent, "display", None)
+        is_live_display = bool(
+            getattr(agent_display, "consumes_streamed_assistant_message", False)
+        )
+        live_post_turn_line = getattr(agent_display, "show_plugin_post_user_turn", None)
+        live_post_turn_images = getattr(agent_display, "show_plugin_post_user_turn_images", None)
+
+        def _noop_line(_line: str) -> None:
+            return None
+
+        def _noop_images(_images: Sequence[PluginCommandActionImage]) -> None:
+            return None
+
+        def _live_images(images: Sequence[PluginCommandActionImage]) -> None:
+            assert callable(live_post_turn_images)
+            live_post_turn_images(images, settings=terminal_image_settings)
+
+        def _classic_images(images: Sequence[PluginCommandActionImage]) -> None:
+            display_plugin_post_user_turn_images(images, settings=terminal_image_settings)
+
+        if callable(live_post_turn_line):
+            plugin_display_cb = live_post_turn_line
+        elif is_live_display:
+            plugin_display_cb = _noop_line
+        else:
+            plugin_display_cb = display_plugin_post_user_turn
+
+        if callable(live_post_turn_images):
+            plugin_images_cb = _live_images
+        elif is_live_display:
+            plugin_images_cb = _noop_images
+        else:
+            plugin_images_cb = _classic_images
         # The last turn, not a start offset: poll folding rewrites history mid-turn.
         turns = split_into_turns(agent.message_history)
         await run_plugin_post_user_turn(
@@ -931,12 +1142,9 @@ class AgentApp:
             turn_usage=turn_usage,
             session_usage=session_usage,
             config=self._plugin_config,
-            display=display_plugin_post_user_turn,
+            display=plugin_display_cb,
             report_session_usage=report_session_usage,
-            display_images=lambda images: display_plugin_post_user_turn_images(
-                images,
-                settings=terminal_image_settings,
-            ),
+            display_images=plugin_images_cb,
             turn_messages=tuple(turns[-1]) if turns else (),
             session_id=session_id,
         )

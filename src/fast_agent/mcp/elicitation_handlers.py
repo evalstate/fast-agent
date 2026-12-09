@@ -82,6 +82,7 @@ class _ElicitationContextInfo:
     server_name: str
     server_info: dict[str, str] | None
     queue_url_elicitation: URLElicitationQueue | None
+    owner: object | None = None
 
 
 def _required_schema_fields(requested_schema: dict[str, Any]) -> list[str]:
@@ -201,12 +202,14 @@ def _elicitation_context_info(
     server_name: str,
     server_info: dict[str, str] | None = None,
     queue_url_elicitation: URLElicitationQueue | None = None,
+    owner: object | None = None,
 ) -> _ElicitationContextInfo:
     return _ElicitationContextInfo(
         agent_name=agent_name,
         server_name=server_name,
         server_info=server_info,
         queue_url_elicitation=queue_url_elicitation,
+        owner=owner,
     )
 
 
@@ -298,6 +301,7 @@ async def _handle_form_elicitation(
         agent_name=context_info.agent_name,
         server_name=context_info.server_name,
         server_info=context_info.server_info,
+        owner=context_info.owner,
     )
 
     response_data = response.response.strip()
@@ -316,6 +320,7 @@ def make_forms_elicitation_handler(
     server_name: str,
     server_info: dict[str, str] | None = None,
     queue_url_elicitation: URLElicitationQueue | None = None,
+    owner: object | None = None,
 ) -> "ElicitationFnT":
     """Build a forms handler without relying on SDK session-attached state."""
     context_info = _elicitation_context_info(
@@ -323,6 +328,7 @@ def make_forms_elicitation_handler(
         server_name=server_name,
         server_info=server_info,
         queue_url_elicitation=queue_url_elicitation,
+        owner=owner,
     )
 
     async def handler(

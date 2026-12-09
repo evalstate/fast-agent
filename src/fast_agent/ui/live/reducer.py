@@ -1,0 +1,2904 @@
+"""Causal event reducer mapping LLM/tool/PTC/Herdr events into ``SessionActivityStore``."""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import time
+from collections.abc import Mapping, Sequence
+from enum import Enum
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as pkg_version
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from urllib.parse import unquote, urlparse
+
+from fast_agent.core.logging.logger import get_logger
+from fast_agent.integrations.herdr_lifecycle import report_queued_input
+from fast_agent.tools.apply_patch_tool import (
+    APPLY_PATCH_INPUT_FIELD as FREEFORM_TOOL_INPUT_FIELD,
+)
+from fast_agent.tools.invocation_context import outer_tool_call_id
+from fast_agent.ui.live.hc_parser import parse_hc_shell_commands
+from fast_agent.ui.live.model import (
+    AssistantProseItem,
+    BackgroundTaskSnapshot,
+    CodeFenceBlock,
+    ElicitationSheetRequest,
+    ImageBlockItem,
+    LifecycleNoticeItem,
+    LivePhase,
+    MCPServerHealth,
+    PeerReportItem,
+    QueuedInputMessage,
+    ReasoningItem,
+    RequestInferenceMetrics,
+    SandboxCellItem,
+    SandboxChildBatch,
+    SandboxChildCall,
+    SessionActivityStore,
+    ToolRowItem,
+    ToolVerb,
+    TurnReceiptItem,
+    TurnRecord,
+    UserPromptItem,
+)
+from fast_agent.ui.live.styles import sanitize_display_text, sanitize_rich_text_ansi16
+
+if TYPE_CHECKING:
+    from rich.text import Text
+
+
+@runtime_checkable
+class _ProviderBoundary(Protocol):
+    """External boundary for prompt providers exposing agents by name."""
+
+    def agent_names(self) -> Sequence[str]: ...
+
+
+@runtime_checkable
+class _AgentGetterBoundary(Protocol):
+    """External boundary for prompt providers exposing ``_agent(name)``."""
+
+    def _agent(self, name: str) -> Any: ...
+
+
+@runtime_checkable
+class _AgentsMapBoundary(Protocol):
+    """External boundary for prompt providers exposing an ``agents`` mapping."""
+
+    agents: Mapping[str, Any]
+
+
+@runtime_checkable
+class _AgentBoundary(Protocol):
+    """External boundary for agent instances queried during world sync/rehydration."""
+
+    @property
+    def llm(self) -> Any: ...
+
+
+@runtime_checkable
+class _MessageHistoryBoundary(Protocol):
+    """External boundary for agents exposing ``message_history``."""
+
+    message_history: Sequence[Any]
+
+
+@runtime_checkable
+class _CacheWarmerBoundary(Protocol):
+    """External boundary for prompt-cache warmers exposing ``status()``."""
+
+    def status(self) -> Any: ...
+
+
+@runtime_checkable
+class _TextBlockBoundary(Protocol):
+    """External boundary for content/channel blocks with a ``text`` attribute."""
+
+    text: str | None
+
+
+def _enum_or_str(value: object) -> str:
+    if isinstance(value, Enum):
+        return str(value.value)
+    raw = getattr(value, "value", None)
+    if raw is not None and not callable(raw):
+        return str(raw)
+    return str(value)
+
+
+def _resolve_provider_agent_names(prompt_provider: object) -> list[str]:
+    if isinstance(prompt_provider, _ProviderBoundary):
+        return [str(name) for name in prompt_provider.agent_names()]
+    raw_names = getattr(prompt_provider, "agent_names", None)
+    if isinstance(raw_names, Sequence) and not isinstance(raw_names, (str, bytes)):
+        return [str(name) for name in raw_names]
+    if isinstance(prompt_provider, _AgentsMapBoundary) and isinstance(
+        prompt_provider.agents, Mapping
+    ):
+        return [str(name) for name in prompt_provider.agents.keys()]
+    return []
+
+
+def _resolve_provider_agent(prompt_provider: object, agent_name: str) -> Any:
+    if isinstance(prompt_provider, _AgentGetterBoundary):
+        try:
+            return prompt_provider._agent(agent_name)
+        except (KeyError, LookupError, ValueError):
+            return None
+    if isinstance(prompt_provider, _AgentsMapBoundary) and isinstance(
+        prompt_provider.agents, Mapping
+    ):
+        return prompt_provider.agents.get(agent_name)
+    return None
+
+
+def _extract_text_blocks(blocks: object) -> list[str]:
+    if not isinstance(blocks, Sequence) or isinstance(blocks, (str, bytes)):
+        return []
+    parts: list[str] = []
+    for block in blocks:
+        if isinstance(block, _TextBlockBoundary) and isinstance(block.text, str) and block.text:
+            parts.append(block.text)
+    return parts
+
+_HC_ENVELOPE_RE = re.compile(
+    r"""<hc(?:\s+from=["'](?P<sender>[^"']+)["'][^>]*|\s[^>]*)?>(?P<body>.*?)</hc>""",
+    re.DOTALL,
+)
+_BOX_BORDER_ONLY_RE = re.compile(r"^[\s─━═╭╮╯╰┌┐┘└├┤┬┴┼│┃║|+=-]+$")
+_BOX_TITLE_BORDER_RE = re.compile(
+    r"^(?:[╭┌├╔╞╠][\s─━═]*|[─━═]{2,}\s*)(?P<title>.+?)(?:[\s─━═]*[╮┐┤╗╡╣]|\s*[─━═]{2,})$"
+)
+_BOX_SIDE_RAIL_RE = re.compile(r"^[\s│┃║|]+|[\s│┃║|]+$")
+_BOX_RULE_RUN_RE = re.compile(r"[─━═]{4,}")
+
+
+def _parse_hc_envelopes(raw_text: str) -> list[tuple[str | None, str]] | None:
+    """Parse one or more ``<hc>`` / ``<hc from="...">`` blocks separated only by whitespace."""
+    if not raw_text or not raw_text.strip():
+        return None
+    envelopes: list[tuple[str | None, str]] = []
+    pos = 0
+    for match in _HC_ENVELOPE_RE.finditer(raw_text):
+        if raw_text[pos : match.start()].strip():
+            return None
+        envelopes.append((match.group("sender"), match.group("body")))
+        pos = match.end()
+    if not envelopes or raw_text[pos:].strip():
+        return None
+    return envelopes
+
+
+def _compact_hc_notice_body(raw_body: str) -> str:
+    """Compact a bare ``<hc>`` notice body, stripping TUI/Rich box borders cleanly."""
+    clean_raw = sanitize_display_text(raw_body, preserve_newlines=True)
+    parts: list[str] = []
+    for raw_line in clean_raw.splitlines():
+        line = raw_line.strip()
+        if not line or _BOX_BORDER_ONLY_RE.match(line):
+            continue
+        title_match = _BOX_TITLE_BORDER_RE.match(line)
+        if title_match is not None:
+            title = title_match.group("title").strip(" ─━═╭╮╯╰┌┐┘└├┤┬┴┼│┃║")
+            title = re.sub(r"\s+", " ", title).strip()
+            if title:
+                parts.append(title if title.endswith((":", ".", "!", "?")) else f"{title}:")
+            continue
+        line = _BOX_SIDE_RAIL_RE.sub("", line).strip()
+        if not line or _BOX_BORDER_ONLY_RE.match(line):
+            continue
+        line = _BOX_RULE_RUN_RE.sub(" ", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            parts.append(line)
+    return sanitize_display_text(" ".join(parts), preserve_newlines=False)
+_PROCESS_ID_RE = re.compile(r"process_id['\"\s:=]+(process-\d+)")
+_CODE_FENCE_RE = re.compile(
+    r"(?:^|\n)[ ]{0,3}(`{3,}|~{3,})([a-zA-Z0-9_+.-]*)[^\n]*\n(.*?)\n[ ]{0,3}\1(?=\s*(?:\n|$))",
+    re.DOTALL,
+)
+_MONTY_HEADER_RE = re.compile(
+    r"^Script\s+(completed|failed)\s+in\s+(\d+(?:\.\d+)?)s\s+\((\d+)\s+calls?(?:,\s*(\d+)\s+failed)?\)",
+)
+_TRACEBACK_LINE_RE = re.compile(r'File\s+"<[^"]+>",\s+line\s+(\d+)')
+_GENERIC_LINE_RE = re.compile(r"\bline\s+(\d+)\b")
+_SKYBRIDGE_URI_RE = re.compile(r"""ui://[^\s\)\]"'>]+""")
+_CODE_KEY_RE = re.compile(r'"code"\s*:\s*"')
+_MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
+
+_ESCAPES: dict[str, str] = {
+    "n": "\n",
+    "t": "\t",
+    "r": "\r",
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+}
+
+
+def _extract_streaming_code(raw_buf: str) -> str:
+    """Incrementally decode the ``"code"`` string from partial JSON or pass raw code through."""
+    stripped = raw_buf.lstrip()
+    if not stripped:
+        return ""
+    if not stripped.startswith("{"):
+        return raw_buf
+
+    match = _CODE_KEY_RE.search(stripped)
+    if match is None:
+        return ""
+
+    out: list[str] = []
+    i = match.end()
+    n = len(stripped)
+    while i < n:
+        ch = stripped[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                break
+            nxt = stripped[i + 1]
+            if nxt == "u":
+                if i + 6 > n:
+                    break
+                hex_part = stripped[i + 2 : i + 6]
+                try:
+                    out.append(chr(int(hex_part, 16)))
+                except ValueError:
+                    out.append(stripped[i : i + 6])
+                i += 6
+                continue
+            out.append(_ESCAPES.get(nxt, nxt))
+            i += 2
+            continue
+        if ch == '"':
+            break
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _first_meaningful_line(text: str, *, max_len: int = 120) -> str:
+    for line in text.splitlines():
+        cleaned = line.strip()
+        if cleaned:
+            cleaned = cleaned.strip("#*-•>_` ").strip()
+            if cleaned:
+                return cleaned[:max_len]
+    return ""
+
+
+def extract_sandbox_code_arg(tool_args: dict[str, Any] | None) -> str:
+    """Extract Python source from ``exec_sandbox`` args (``code`` or freeform input field)."""
+    if not tool_args:
+        return ""
+    for key in ("code", FREEFORM_TOOL_INPUT_FIELD, "input", "__freeform__"):
+        val = tool_args.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def _compact_val(val: Any, *, max_len: int = 48) -> str:
+    if val is None:
+        return "None"
+    if isinstance(val, str):
+        clean = sanitize_display_text(val, preserve_newlines=True)
+        first = clean.splitlines()[0].strip() if clean else ""
+        return first[:max_len] + ("…" if len(first) > max_len else "")
+    rendered = sanitize_display_text(repr(val), preserve_newlines=False)
+    return rendered[:max_len] + ("…" if len(rendered) > max_len else "")
+
+
+def _preview_shell_command_line(cmd: str, *, max_len: int) -> str:
+    if "\n" not in cmd:
+        return cmd.strip()[:max_len]
+    first_line = cmd.splitlines()[0].strip()
+    if first_line.count("'") % 2 == 1:
+        preview = f"{first_line}…'"
+    elif first_line.count('"') % 2 == 1:
+        preview = f'{first_line}…"'
+    else:
+        preview = f"{first_line} …"
+    return preview[:max_len]
+
+
+def _infer_tool_verb_and_subject(
+    tool_name: str,
+    args: dict[str, Any] | None,
+    server_name: str | None = None,
+) -> tuple[ToolVerb, str]:
+    """Map a tool name + arguments to a concise verb and subject for calm rendering."""
+    a = args or {}
+    lower = tool_name.lower()
+
+    if lower in ("shell", "bash", "execute", "run_command", "run_shell"):
+        cmd = str(a.get("command") or a.get("cmd") or "").strip()
+        hc_cmds = parse_hc_shell_commands(cmd)
+        if hc_cmds:
+            p0 = hc_cmds[0]
+            all_targets: list[str] = []
+            for pc in hc_cmds:
+                for t in pc.targets:
+                    if t and t not in all_targets:
+                        all_targets.append(t)
+            t_str = ", ".join(all_targets[:3])
+            if len(all_targets) > 3:
+                t_str += f", +{len(all_targets) - 3}"
+            if p0.kind == "spawn":
+                mod_s = f" ({p0.model})" if p0.model else ""
+                return "delegate", f"hc spawn {t_str or 'worker'}{mod_s}"[:96]
+            if p0.kind == "send":
+                return "delegate", f"hc send {t_str or 'worker'}"[:96]
+            if p0.kind == "wait":
+                return "wait", f"hc wait {t_str or 'workers'}"[:96]
+            if p0.kind == "read":
+                return "delegate", f"hc read {t_str or 'worker'}"[:96]
+            if p0.kind == "cleanup":
+                return "stop", f"hc cleanup {t_str or 'workers'}"[:96]
+            return "run", f"hc {p0.subcmd}"[:96]
+        first_line = _preview_shell_command_line(cmd, max_len=96) if cmd else tool_name
+        return "run", first_line
+
+    if lower == "process":
+        action = str(a.get("action") or "status").lower()
+        pid = str(a.get("process_id") or "")
+        origin_cmd = str(a.get("_origin_command") or "").strip()
+        verb: ToolVerb = "wait" if action == "wait" else ("stop" if action == "stop" else "run")
+        if origin_cmd:
+            hc_orig = parse_hc_shell_commands(origin_cmd)
+            if hc_orig:
+                t_orig = ", ".join(hc_orig[0].targets[:2]) or "workers"
+                return verb, f"{action} hc {t_orig}"[:96]
+            short_orig = _preview_shell_command_line(origin_cmd, max_len=56)
+            return verb, f"{action} {short_orig}"[:96]
+        subj = f"{action} {pid}".strip() if pid else action
+        return verb, subj
+
+    if lower in ("slice_file", "read_text_file", "read_file", "view_file", "cat", "read"):
+        path = str(a.get("path") or a.get("file_path") or a.get("filename") or "")
+        start = a.get("start") or a.get("start_line") or a.get("offset")
+        end = a.get("end") or a.get("end_line")
+        if path and start is not None and end is not None:
+            return "read", f"{path}:{start}-{end}"
+        if path and start is not None:
+            return "read", f"{path}:{start}"
+        return "read", path or tool_name
+
+    if lower in ("edit_file", "apply_patch", "replace_in_file", "patch_file", "str_replace"):
+        path = str(a.get("path") or a.get("file_path") or a.get("filename") or "")
+        return "edit", path or tool_name
+
+    if lower in ("write_text_file", "write_file", "create_file", "save_file"):
+        path = str(a.get("path") or a.get("file_path") or a.get("filename") or "")
+        return "write", path or tool_name
+
+    if "search" in lower or lower in ("grep", "rg", "find", "glob", "ripgrep"):
+        q = str(a.get("query") or a.get("pattern") or a.get("q") or a.get("text") or "")
+        return "search", q[:80] if q else tool_name
+
+    if "fetch" in lower or lower.startswith(("http", "web_", "get_url")):
+        url = str(a.get("url") or a.get("uri") or "")
+        return "fetch", url[:96] if url else tool_name
+
+    if "subagent" in lower or "delegate" in lower:
+        target = str(a.get("agent") or a.get("name") or a.get("target") or tool_name)
+        return "delegate", target
+
+    if "skill" in lower:
+        skill_name = str(a.get("name") or a.get("skill") or tool_name)
+        return "skill", skill_name
+
+    prefix = f"{server_name}.{tool_name}" if server_name else tool_name
+    for key in ("path", "query", "url", "command", "name", "id", "session_id", "repo"):
+        if key in a and a[key] is not None:
+            return "call", f"{prefix} {_compact_val(a[key], max_len=60)}"
+    return "call", prefix
+
+
+def _recompute_batch_summary(batch: SandboxChildBatch) -> None:
+    """Compute ``shared_args``, ``varying_key``, and ``varying_values`` for a child batch."""
+    if len(batch.calls) < 2:
+        batch.shared_args = {}
+        batch.varying_key = None
+        batch.varying_values = []
+        return
+
+    all_keys: list[str] = []
+    seen_keys: set[str] = set()
+    for call in batch.calls:
+        for k in call.args:
+            if k not in seen_keys:
+                seen_keys.add(k)
+                all_keys.append(k)
+
+    shared: dict[str, Any] = {}
+    varying: list[str] = []
+    for key in all_keys:
+        vals = [c.args.get(key) for c in batch.calls]
+        first = vals[0]
+        if all(v == first for v in vals[1:]):
+            shared[key] = first
+        else:
+            varying.append(key)
+
+    batch.shared_args = shared
+    if len(varying) == 1:
+        vk = varying[0]
+        batch.varying_key = vk
+        batch.varying_values = [_compact_val(c.args.get(vk)) for c in batch.calls]
+    else:
+        batch.varying_key = None
+        batch.varying_values = []
+
+
+def _extract_code_fences(markdown_text: str) -> list[CodeFenceBlock]:
+    fences: list[CodeFenceBlock] = []
+    for idx, match in enumerate(_CODE_FENCE_RE.finditer(markdown_text)):
+        lang = match.group(2).strip()
+        code = match.group(3)
+        fences.append(CodeFenceBlock(fence_index=idx, language=lang, code=code))
+    return fences
+
+
+def _parse_monty_output(
+    result_text: str,
+    *,
+    is_error: bool,
+) -> dict[str, Any]:
+    """Parse Monty PTC output envelope (or raw text fallback) into structured fields."""
+    parsed: dict[str, Any] = {
+        "header_failed": False,
+        "header_duration_s": None,
+        "stdout_text": "",
+        "stdout_line_count": 0,
+        "return_preview": None,
+        "error_headline": None,
+        "error_traceback": None,
+        "error_line_no": None,
+    }
+    if not result_text:
+        return parsed
+
+    lines = result_text.splitlines()
+    first = lines[0].strip() if lines else ""
+    header_match = _MONTY_HEADER_RE.match(first)
+
+    if header_match:
+        parsed["header_failed"] = header_match.group(1) == "failed"
+        try:
+            parsed["header_duration_s"] = float(header_match.group(2))
+        except ValueError:
+            pass
+
+        section: str | None = None
+        stdout_lines: list[str] = []
+        result_lines: list[str] = []
+        error_lines: list[str] = []
+
+        for line in lines[1:]:
+            if line in ("Output:", "Output before the error:"):
+                section = "stdout"
+                continue
+            if line == "Result:":
+                section = "result"
+                continue
+            if line == "Error:":
+                section = "error"
+                continue
+            if line.startswith(
+                (
+                    "Calls that completed",
+                    "Note:",
+                    "Attached ",
+                    "(no output;",
+                )
+            ):
+                section = None
+                continue
+
+            if section == "stdout":
+                stdout_lines.append(line)
+            elif section == "result":
+                result_lines.append(line)
+            elif section == "error":
+                error_lines.append(line)
+            elif line.startswith("→ ") and not result_lines:
+                result_lines.append(line[2:].strip())
+
+        if stdout_lines:
+            parsed["stdout_text"] = "\n".join(stdout_lines)
+            parsed["stdout_line_count"] = len(stdout_lines)
+        if result_lines:
+            preview = " ".join(part.strip() for part in result_lines if part.strip())
+            parsed["return_preview"] = preview[:160] if preview else None
+        if error_lines:
+            tb = "\n".join(error_lines)
+            parsed["error_traceback"] = tb
+            non_empty = [ln.strip() for ln in error_lines if ln.strip()]
+            if non_empty:
+                parsed["error_headline"] = non_empty[-1][:160]
+            lm = _TRACEBACK_LINE_RE.search(tb) or _GENERIC_LINE_RE.search(tb)
+            if lm:
+                parsed["error_line_no"] = int(lm.group(1))
+        return parsed
+
+    # Non-Monty or syntax error envelope fallback
+    if is_error or first.startswith("Syntax error"):
+        parsed["header_failed"] = True
+        parsed["error_traceback"] = result_text
+        non_empty = [ln.strip() for ln in lines if ln.strip()]
+        if non_empty:
+            parsed["error_headline"] = non_empty[-1][:160]
+        lm = _TRACEBACK_LINE_RE.search(result_text) or _GENERIC_LINE_RE.search(result_text)
+        if lm:
+            parsed["error_line_no"] = int(lm.group(1))
+    else:
+        parsed["stdout_text"] = result_text
+        parsed["stdout_line_count"] = len(lines)
+    return parsed
+
+
+class ActivityReducer:
+    """Stateful event reducer updating ``SessionActivityStore`` from agent/display/PTC events."""
+
+    def __init__(
+        self,
+        store: SessionActivityStore,
+        *,
+        tools_expand: Literal["failures", "never", "always"] = "failures",
+        reasoning_mode: Literal["collapse", "show", "hide"] = "collapse",
+    ) -> None:
+        self.store = store
+        self.tools_expand: Literal["failures", "never", "always"] = tools_expand
+        self.reasoning_mode: Literal["collapse", "show", "hide"] = reasoning_mode
+
+        self._item_seq = 0
+        self._turn_epoch = 0
+        self._sandbox_by_tool_use_id: dict[str, SandboxCellItem] = {}
+        self._sandbox_raw_buffers: dict[str, str] = {}
+        self._child_calls_by_id: dict[str, tuple[SandboxCellItem, SandboxChildCall]] = {}
+        self._tool_rows_by_id: dict[str, ToolRowItem] = {}
+        self._process_commands: dict[str, str] = {}
+        self._last_hop_by_agent_model: dict[tuple[str, str], RequestInferenceMetrics] = {}
+        self._turn_image_digests: set[str] = set()
+
+    def _next_id(self, prefix: str) -> str:
+        self._item_seq += 1
+        return f"{prefix}-{self._item_seq}"
+
+    def _make_turn_id(self, turn_number: int) -> str:
+        if self._turn_epoch > 0:
+            return f"turn-{self._turn_epoch}-{turn_number}"
+        return f"turn-{turn_number}"
+
+    def _ensure_active_turn(self, *, agent_name: str = "agent") -> TurnRecord:
+        turn = self.store.active_turn
+        if turn is not None:
+            return turn
+        turn_number = len(self.store.turns) + 1
+        turn = TurnRecord(
+            turn_id=self._make_turn_id(turn_number),
+            turn_number=turn_number,
+            agent_name=agent_name,
+            phase="sending",
+        )
+        self.store.append_turn(turn)
+        self.store.world.agent_name = agent_name
+        return turn
+
+    def _active_sandbox_cell(self, tool_use_id: str | None = None) -> SandboxCellItem | None:
+        if tool_use_id:
+            if tool_use_id in self._sandbox_by_tool_use_id:
+                return self._sandbox_by_tool_use_id[tool_use_id]
+            turn = self.store.active_turn
+            if turn is not None:
+                for item in reversed(turn.items):
+                    if isinstance(item, SandboxCellItem) and item.tool_use_id == tool_use_id:
+                        self._sandbox_by_tool_use_id[tool_use_id] = item
+                        return item
+                # Only fall back to an anonymous (tool_use_id is None) active cell
+                for item in reversed(turn.items):
+                    if (
+                        isinstance(item, SandboxCellItem)
+                        and item.tool_use_id is None
+                        and item.state in ("streaming_code", "executing", "waiting_human")
+                    ):
+                        return item
+            return None
+        turn = self.store.active_turn
+        if turn is None:
+            return None
+        for item in reversed(turn.items):
+            if isinstance(item, SandboxCellItem) and item.state in (
+                "streaming_code",
+                "executing",
+                "waiting_human",
+            ):
+                return item
+        return None
+
+    def _find_previous_failed_sandbox(self, current_cell: SandboxCellItem) -> SandboxCellItem | None:
+        candidate_turns = self.store.turns[-2:] if len(self.store.turns) >= 2 else self.store.turns
+        for turn in reversed(candidate_turns):
+            for item in reversed(turn.items):
+                if (
+                    isinstance(item, SandboxCellItem)
+                    and item.item_id != current_cell.item_id
+                    and item.state == "failed"
+                    and item.code.strip()
+                ):
+                    return item
+        return None
+
+    # ------------------------------------------------------------------
+    # Turn lifecycle & Herdr XML parsing
+    # ------------------------------------------------------------------
+
+    def _seal_active_prose(self) -> None:
+        turn = self.store.active_turn
+        if turn is None:
+            return
+        for item in turn.items:
+            if isinstance(item, AssistantProseItem) and item.streaming:
+                item.streaming = False
+                item.finalized = True
+
+    def add_image_block(
+        self,
+        data: bytes,
+        mime_type: str = "image/png",
+        *,
+        label: str = "",
+        uri: str | None = None,
+        caption: str = "",
+        metadata: Sequence[str] = (),
+        width: int | str | None = None,
+        height: int | str | None = None,
+        agent_name: str = "agent",
+        role: Literal["user", "assistant"] = "assistant",
+    ) -> ImageBlockItem | None:
+        """Register an inline terminal image on the active turn (deduplicated by SHA-256)."""
+        if not data:
+            return None
+        digest = hashlib.sha256(data).hexdigest()
+        if digest in self._turn_image_digests:
+            return None
+        self._turn_image_digests.add(digest)
+        turn = self._ensure_active_turn(agent_name=agent_name)
+        item = ImageBlockItem(
+            item_id=self._next_id("image"),
+            turn_id=turn.turn_id,
+            data=data,
+            mime_type=mime_type or "image/png",
+            label=sanitize_display_text(label, preserve_newlines=False),
+            uri=sanitize_display_text(uri, preserve_newlines=False) if uri else None,
+            caption=sanitize_display_text(caption, preserve_newlines=False),
+            digest_hex=digest,
+            metadata=tuple(sanitize_display_text(m, preserve_newlines=False) for m in metadata if m),
+            width=width,
+            height=height,
+            role=role,
+        )
+        self.store.register_item(turn, item)
+        self.store.notify()
+        return item
+
+    def _extract_markdown_local_images(
+        self,
+        markdown_text: str,
+        *,
+        agent_name: str = "agent",
+        allow_non_tty_remote: bool = False,
+    ) -> str:
+        """Rewrite `sandbox:/path` image links and attach local or remote Markdown images not yet rendered."""
+        if "![" not in markdown_text:
+            return markdown_text
+
+        def _replace(match: re.Match[str]) -> str:
+            alt = match.group(1).strip()
+            raw_target = match.group(2).strip()
+            clean_target = raw_target
+            if clean_target.startswith("sandbox:"):
+                clean_target = clean_target[len("sandbox:") :]
+            parsed = urlparse(clean_target)
+            if parsed.scheme in ("http", "https"):
+                try:
+                    from fast_agent.config import get_settings
+                    from fast_agent.ui.terminal_images import read_markdown_image_source
+
+                    artifact = read_markdown_image_source(
+                        clean_target,
+                        config=get_settings(),
+                        allow_non_tty_remote=allow_non_tty_remote,
+                    )
+                    if artifact is not None:
+                        self.add_image_block(
+                            artifact.data,
+                            artifact.mime_type,
+                            label=artifact.label,
+                            uri=artifact.uri or clean_target,
+                            caption="",
+                            agent_name=agent_name,
+                        )
+                except Exception:
+                    get_logger(__name__).debug(
+                        f"Failed to fetch markdown image source: {clean_target}", exc_info=True
+                    )
+                return f"![{alt}]({clean_target})" if clean_target != raw_target else match.group(0)
+
+            local_path: Path | None = None
+            if parsed.scheme == "file":
+                local_path = Path(unquote(parsed.path))
+            elif not parsed.scheme:
+                local_path = Path(clean_target).expanduser()
+            if local_path is not None:
+                try:
+                    resolved = local_path.resolve()
+                    if resolved.is_file() and resolved.stat().st_size <= 25 * 1024 * 1024:
+                        mime = mimetypes.guess_type(resolved.as_posix())[0] or ""
+                        if mime.startswith("image/"):
+                            self.add_image_block(
+                                resolved.read_bytes(),
+                                mime,
+                                label=resolved.name,
+                                uri=resolved.as_posix(),
+                                caption=alt,
+                                agent_name=agent_name,
+                            )
+                            file_uri = resolved.as_uri()
+                            link_label = alt or resolved.name
+                            return f"[{link_label}]({file_uri})"
+                except OSError:
+                    pass
+            return f"![{alt}]({clean_target})" if clean_target != raw_target else match.group(0)
+
+        return _MARKDOWN_IMAGE_RE.sub(_replace, markdown_text)
+
+    def begin_turn(
+        self,
+        prompt_text: str,
+        *,
+        agent_name: str = "agent",
+        attachments: list[str] | None = None,
+    ) -> TurnRecord:
+        """Start a turn, parsing ``<hc from="X">`` peer cards and coalescing bare ``<hc>`` notices."""
+        self._turn_image_digests.clear()
+        self.store.world.agent_name = agent_name
+
+        envelopes = _parse_hc_envelopes(prompt_text)
+        if envelopes is not None:
+            # 1. All bare <hc>NOTICE</hc> envelopes
+            if all(sender is None for sender, _ in envelopes):
+                notices = [_compact_hc_notice_body(body) for _, body in envelopes]
+                if notices and all(n == notices[0] for n in notices):
+                    existing = self._coalesce_trailing_hc_notice(notices[0], increment=len(notices))
+                    if existing is not None:
+                        self.store.notify()
+                        return existing
+
+                turn_number = len(self.store.turns) + 1
+                turn = TurnRecord(
+                    turn_id=self._make_turn_id(turn_number),
+                    turn_number=turn_number,
+                    agent_name=agent_name,
+                    kind="wake",
+                    phase="sending",
+                )
+                self.store.append_turn(turn)
+                for notice_text in notices:
+                    if (
+                        turn.items
+                        and isinstance(turn.items[-1], LifecycleNoticeItem)
+                        and turn.items[-1].kind == "hc_notice"
+                        and turn.items[-1].message == notice_text
+                    ):
+                        turn.items[-1].count += 1
+                        turn.items[-1].timestamp = time.time()
+                    else:
+                        notice = LifecycleNoticeItem(
+                            item_id=self._next_id("notice"),
+                            turn_id=turn.turn_id,
+                            kind="hc_notice",
+                            message=notice_text,
+                            count=1,
+                        )
+                        self.store.register_item(turn, notice)
+                self.set_phase("sending")
+                return turn
+
+            # 2. One or more <hc from="SENDER">BODY</hc> (possibly mixed with bare <hc> notices)
+            turn_number = len(self.store.turns) + 1
+            turn = TurnRecord(
+                turn_id=self._make_turn_id(turn_number),
+                turn_number=turn_number,
+                agent_name=agent_name,
+                kind="peer",
+                phase="sending",
+            )
+            self.store.append_turn(turn)
+            for sender, raw_body in envelopes:
+                if sender is not None:
+                    clean_sender = sanitize_display_text(sender.strip(), preserve_newlines=False)
+                    clean_body = sanitize_display_text(raw_body.strip(), preserve_newlines=True)
+                    peer_item = PeerReportItem(
+                        item_id=self._next_id("peer"),
+                        turn_id=turn.turn_id,
+                        sender=clean_sender,
+                        body=clean_body,
+                        summary_line=_first_meaningful_line(clean_body),
+                    )
+                    self.store.register_item(turn, peer_item)
+                else:
+                    notice_text = _compact_hc_notice_body(raw_body)
+                    if (
+                        turn.items
+                        and isinstance(turn.items[-1], LifecycleNoticeItem)
+                        and turn.items[-1].kind == "hc_notice"
+                        and turn.items[-1].message == notice_text
+                    ):
+                        turn.items[-1].count += 1
+                        turn.items[-1].timestamp = time.time()
+                    else:
+                        notice = LifecycleNoticeItem(
+                            item_id=self._next_id("notice"),
+                            turn_id=turn.turn_id,
+                            kind="hc_notice",
+                            message=notice_text,
+                            count=1,
+                        )
+                        self.store.register_item(turn, notice)
+            self.set_phase("sending")
+            return turn
+
+        # 3. Regular user prompt
+        turn_number = len(self.store.turns) + 1
+        turn = TurnRecord(
+            turn_id=self._make_turn_id(turn_number),
+            turn_number=turn_number,
+            agent_name=agent_name,
+            kind="user",
+            phase="sending",
+        )
+        self.store.append_turn(turn)
+        clean_prompt = sanitize_display_text(prompt_text, preserve_newlines=True)
+        clean_attachments = [
+            sanitize_display_text(a, preserve_newlines=False) for a in (attachments or ())
+        ]
+        user_item = UserPromptItem(
+            item_id=self._next_id("user"),
+            turn_id=turn.turn_id,
+            text=clean_prompt,
+            attachments=clean_attachments,
+        )
+        self.store.register_item(turn, user_item)
+
+        self.set_phase("sending")
+        return turn
+
+    def _coalesce_trailing_hc_notice(
+        self, message: str, *, increment: int = 1
+    ) -> TurnRecord | None:
+        if not self.store.turns:
+            return None
+        last_turn = self.store.turns[-1]
+        if not last_turn.items:
+            return None
+        tail = last_turn.items[-1]
+        if (
+            isinstance(tail, LifecycleNoticeItem)
+            and tail.kind == "hc_notice"
+            and tail.message == message
+        ):
+            tail.count += increment
+            tail.timestamp = time.time()
+            return last_turn
+        return None
+
+    def add_notice(
+        self,
+        kind: Literal["hc_notice", "compaction", "mcp_notice", "info", "warning", "error"],
+        message: str,
+    ) -> LifecycleNoticeItem:
+        """Append a lifecycle notice, coalescing identical consecutive notices."""
+        clean_msg = sanitize_display_text(message, preserve_newlines=False)
+        turn = self.store.active_turn
+        target_list = turn.items if turn is not None else self.store.pre_turn_notices
+        if target_list:
+            tail = target_list[-1]
+            if (
+                isinstance(tail, LifecycleNoticeItem)
+                and tail.kind == kind
+                and tail.message == clean_msg
+            ):
+                tail.count += 1
+                tail.timestamp = time.time()
+                self.store.notify()
+                return tail
+
+        notice = LifecycleNoticeItem(
+            item_id=self._next_id("notice"),
+            turn_id=turn.turn_id if turn is not None else None,
+            kind=kind,
+            message=clean_msg,
+            count=1,
+        )
+        if turn is not None:
+            self.store.register_item(turn, notice)
+        else:
+            self.store.append_pre_turn_notice(notice)
+        self.store.notify()
+        return notice
+
+    # ------------------------------------------------------------------
+    # Single-writer store mutation gateway
+    # ------------------------------------------------------------------
+
+    def create_command_turn(
+        self,
+        *,
+        agent_name: str | None = None,
+        notify: bool = True,
+    ) -> TurnRecord:
+        """Create and append a sealed command turn for slash-command / local output."""
+        now = time.monotonic()
+        target_agent = agent_name or self.store.world.agent_name
+        turn = TurnRecord(
+            turn_id=self._next_id("cmdturn"),
+            turn_number=0,
+            agent_name=target_agent,
+            kind="command",
+            phase="done",
+            started_at=now,
+            ended_at=now,
+            exit_code=0,
+        )
+        self.store.append_turn(turn)
+        if notify:
+            self.store.notify()
+        return turn
+
+    def record_command_markdown(
+        self,
+        markdown_text: str,
+        *,
+        title: str | None = None,
+        agent_name: str | None = None,
+        notify: bool = True,
+    ) -> AssistantProseItem:
+        """Record finalized markdown output from a slash command or local action."""
+        target_agent = agent_name or self.store.world.agent_name
+        turn = self.store.active_turn or self.create_command_turn(
+            agent_name=target_agent, notify=False
+        )
+        clean_title = sanitize_display_text(title, preserve_newlines=False) if title else None
+        body = f"**{clean_title}**\n\n{markdown_text}" if clean_title else markdown_text
+        item = AssistantProseItem(
+            item_id=self._next_id("cmd"),
+            turn_id=turn.turn_id,
+            agent_name=target_agent,
+            markdown_text=body,
+            plain_text=sanitize_display_text(markdown_text, preserve_newlines=True),
+            code_fences=_extract_code_fences(body),
+            streaming=False,
+            finalized=True,
+        )
+        self.store.register_item(turn, item)
+        if notify:
+            self.store.notify()
+        return item
+
+    def record_command_notice(
+        self,
+        level: Literal["info", "warning", "error"],
+        message: str,
+        *,
+        agent_name: str | None = None,
+        notify: bool = True,
+    ) -> LifecycleNoticeItem:
+        """Record a lifecycle notice emitted by a slash command or local action."""
+        target_agent = agent_name or self.store.world.agent_name
+        clean_msg = sanitize_display_text(message, preserve_newlines=False)
+        turn = self.store.active_turn or self.create_command_turn(
+            agent_name=target_agent, notify=False
+        )
+        if turn.items:
+            tail = turn.items[-1]
+            if (
+                isinstance(tail, LifecycleNoticeItem)
+                and tail.kind == level
+                and tail.message == clean_msg
+            ):
+                tail.count += 1
+                tail.timestamp = time.time()
+                if notify:
+                    self.store.notify()
+                return tail
+        notice = LifecycleNoticeItem(
+            item_id=self._next_id("notice"),
+            turn_id=turn.turn_id,
+            kind=level,
+            message=clean_msg,
+            count=1,
+        )
+        self.store.register_item(turn, notice)
+        if notify:
+            self.store.notify()
+        return notice
+
+    def record_command_image(
+        self,
+        data: bytes,
+        mime_type: str,
+        *,
+        label: str = "",
+        uri: str | None = None,
+        metadata: Any = None,
+        agent_name: str | None = None,
+        notify: bool = True,
+    ) -> ImageBlockItem:
+        """Record an inline image produced by a slash command or plugin action."""
+        target_agent = agent_name or self.store.world.agent_name
+        turn = self.store.active_turn or self.create_command_turn(
+            agent_name=target_agent, notify=False
+        )
+        meta_tuple: tuple[str, ...] = ()
+        if isinstance(metadata, Sequence) and not isinstance(metadata, (str, bytes)):
+            meta_tuple = tuple(
+                sanitize_display_text(str(m), preserve_newlines=False) for m in metadata if m
+            )
+        digest = hashlib.sha256(data).hexdigest() if data else ""
+        item = ImageBlockItem(
+            item_id=self._next_id("cmd-img"),
+            turn_id=turn.turn_id,
+            data=data,
+            mime_type=mime_type or "image/png",
+            label=sanitize_display_text(label, preserve_newlines=False),
+            uri=sanitize_display_text(uri, preserve_newlines=False) if uri else None,
+            digest_hex=digest,
+            metadata=meta_tuple,
+        )
+        self.store.register_item(turn, item)
+        if notify:
+            self.store.notify()
+        return item
+
+    def set_phase(self, phase: LivePhase, detail: str = "", *, notify: bool = True) -> None:
+        if self.store.world.phase != phase:
+            self.store.world.phase = phase
+            self.store.world.phase_started_at = time.monotonic()
+        self.store.world.phase_detail = sanitize_display_text(detail, preserve_newlines=False)
+        turn = self.store.active_turn
+        if turn is not None:
+            turn.phase = phase
+            if phase not in ("idle", "done", "error") and (
+                not turn.phases_seen or turn.phases_seen[-1] != phase
+            ):
+                turn.phases_seen.append(phase)
+        if notify:
+            self.store.notify()
+
+    def set_external_wake(
+        self,
+        active: bool,
+        summary: str = "",
+        *,
+        notify: bool = True,
+    ) -> None:
+        """Update the ambient external-wake indicator without spurious idle redraws."""
+        is_active = bool(active)
+        clean_summary = (
+            sanitize_display_text(summary.strip(), preserve_newlines=False)
+            if is_active
+            else ""
+        )
+        if (
+            self.store.world.external_wake_active == is_active
+            and self.store.world.external_wake_summary == clean_summary
+        ):
+            return
+        self.store.world.external_wake_active = is_active
+        self.store.world.external_wake_summary = clean_summary
+        if notify:
+            self.store.notify()
+
+    def set_active_agent(
+        self,
+        agent_name: str,
+        *,
+        available_agents: Sequence[str] | None = None,
+        notify: bool = True,
+    ) -> None:
+        self.store.world.agent_name = agent_name
+        if available_agents is not None:
+            self.store.world.available_agents = list(available_agents)
+        if notify:
+            self.store.notify()
+
+    def set_available_agents(
+        self,
+        agents: Sequence[str],
+        *,
+        notify: bool = True,
+    ) -> None:
+        self.store.world.available_agents = list(agents)
+        if notify:
+            self.store.notify()
+
+    def set_model(self, model: str | None, *, notify: bool = True) -> None:
+        if not model:
+            return
+        self.store.world.model = model
+        if notify:
+            self.store.notify()
+
+    def set_inspector_open(self, open_state: bool, *, notify: bool = True) -> None:
+        self.store.inspector_open = bool(open_state)
+        if notify:
+            self.store.notify()
+
+    def toggle_inspector(self, *, notify: bool = True) -> bool:
+        self.store.inspector_open = not self.store.inspector_open
+        if notify:
+            self.store.notify()
+        return self.store.inspector_open
+
+    def set_raw_stream_mode(self, enabled: bool, *, notify: bool = True) -> None:
+        self.store.raw_stream_mode = bool(enabled)
+        if notify:
+            self.store.notify()
+
+    def begin_elicitation(
+        self,
+        request: ElicitationSheetRequest,
+        *,
+        notify: bool = True,
+    ) -> tuple[LivePhase, str]:
+        prev_phase = self.store.world.phase
+        prev_detail = self.store.world.phase_detail
+        self.store.active_elicitation = request
+        self.set_phase("waiting", detail=f"{request.server_name} needs input", notify=notify)
+        return prev_phase, prev_detail
+
+    def end_elicitation(
+        self,
+        *,
+        restore_phase: LivePhase = "idle",
+        restore_detail: str = "",
+        notify: bool = True,
+    ) -> None:
+        self.store.active_elicitation = None
+        self.set_phase(restore_phase, detail=restore_detail, notify=notify)
+
+    def enqueue_input(self, message: QueuedInputMessage, *, notify: bool = True) -> int:
+        self.store.queued_inputs.append(message)
+        count = len(self.store.queued_inputs)
+        report_queued_input(count)
+        if notify:
+            self.store.notify()
+        return count
+
+    def pop_next_queued_text(self, *, notify: bool = True) -> str | None:
+        if not self.store.queued_inputs:
+            report_queued_input(0)
+            return None
+        first = self.store.queued_inputs.pop(0)
+        if first.source == "hc_notice":
+            coalesced = [first.text]
+            while self.store.queued_inputs and self.store.queued_inputs[0].source == "hc_notice":
+                coalesced.append(self.store.queued_inputs.pop(0).text)
+            text = "\n".join(coalesced)
+        else:
+            text = first.text
+        report_queued_input(len(self.store.queued_inputs))
+        if notify:
+            self.store.notify()
+        return text
+
+    def remove_queued_input(
+        self,
+        index: int,
+        *,
+        notify: bool = True,
+    ) -> QueuedInputMessage | None:
+        if index < 0 or index >= len(self.store.queued_inputs):
+            return None
+        removed = self.store.queued_inputs.pop(index)
+        report_queued_input(len(self.store.queued_inputs))
+        if notify:
+            self.store.notify()
+        return removed
+
+    def attach_to_active_user_prompt(
+        self,
+        attachments: Sequence[str],
+        *,
+        notify: bool = True,
+    ) -> bool:
+        """Append sanitized attachment labels to the active turn's ``UserPromptItem``."""
+        active = self.store.active_turn
+        if active is None or not attachments:
+            return False
+        clean_att = [sanitize_display_text(a, preserve_newlines=False) for a in attachments]
+        for item in active.items:
+            if isinstance(item, UserPromptItem):
+                changed = False
+                for att in clean_att:
+                    if att and att not in item.attachments:
+                        item.attachments.append(att)
+                        changed = True
+                if changed and notify:
+                    self.store.notify()
+                return changed
+        return False
+
+    def clear_transcript(self, *, notify: bool = True) -> None:
+        self.store.clear_transcript_data()
+        self._sandbox_by_tool_use_id.clear()
+        self._sandbox_raw_buffers.clear()
+        self._child_calls_by_id.clear()
+        self._tool_rows_by_id.clear()
+        self._process_commands.clear()
+        self._turn_image_digests.clear()
+        if notify:
+            self.store.notify()
+
+    def rehydrate_from_agent(
+        self,
+        prompt_provider: Any,
+        agent_name: str,
+        *,
+        notify: bool = True,
+    ) -> None:
+        self.clear_transcript(notify=False)
+        agent = _resolve_provider_agent(prompt_provider, agent_name)
+        history: Sequence[Any] | None = None
+        if isinstance(agent, _MessageHistoryBoundary):
+            history = agent.message_history
+        if isinstance(history, Sequence) and not isinstance(history, (str, bytes)) and history:
+            self.hydrate_from_history(history, agent_name=agent_name)
+        if notify:
+            self.store.notify()
+
+    def end_turn(
+        self,
+        *,
+        receipt: TurnReceiptItem | None = None,
+        exit_code: int = 0,
+        cancelled: bool = False,
+        error_summary: str | None = None,
+    ) -> TurnReceiptItem | None:
+        turn = self.store.active_turn
+        if turn is None:
+            self.set_phase("idle")
+            return None
+
+        self.seal_reasoning()
+        self.finalize_prose()
+
+        now = time.monotonic()
+        terminal_state: Literal["cancelled", "failed"] = "cancelled" if cancelled else "failed"
+        for item in turn.items:
+            if isinstance(item, SandboxCellItem):
+                for child in item.calls:
+                    if child.state in ("queued", "running"):
+                        child.state = terminal_state
+                        child.ended_at = now
+                        if child.duration_s is None:
+                            child.duration_s = max(0.0, now - child.started_at)
+                if item.state in ("streaming_code", "executing", "waiting_human"):
+                    item.state = terminal_state
+                    item.ended_at = now
+                    if item.duration_s is None:
+                        item.duration_s = max(0.0, now - item.started_at)
+                    self._sandbox_raw_buffers.pop(item.item_id, None)
+            elif isinstance(item, ToolRowItem) and item.state == "running":
+                item.state = terminal_state
+                item.ended_at = now
+                if item.duration_s is None:
+                    item.duration_s = max(0.0, now - item.started_at)
+
+        clean_error_summary = (
+            sanitize_display_text(error_summary, preserve_newlines=False)
+            if error_summary
+            else None
+        )
+        error_summary = clean_error_summary
+        hop_duration_s = sum(max(0.0, h.duration_s) for h in turn.hops)
+        sandbox_duration_s = sum(
+            max(0.0, it.duration_s or 0.0)
+            for it in turn.items
+            if isinstance(it, SandboxCellItem)
+        )
+        wall_s = max(0.0, now - turn.started_at, hop_duration_s + sandbox_duration_s)
+
+        if receipt is None:
+            in_tok = sum(h.input_tokens for h in turn.hops)
+            cached_tok = sum(h.cached_input_tokens for h in turn.hops)
+            cache_write_tok = sum(h.cache_write_tokens for h in turn.hops)
+            out_tok = sum(h.output_tokens for h in turn.hops)
+            reason_tok = sum(h.reasoning_tokens for h in turn.hops)
+            cache_hit_pct = (cached_tok / in_tok * 100.0) if in_tok > 0 else None
+            cache_busted = any(h.cache_busted for h in turn.hops)
+            reason_pct = (reason_tok / out_tok * 100.0) if out_tok > 0 and reason_tok > 0 else None
+            ttfts = [h.ttft_s for h in turn.hops if h.ttft_s is not None]
+            tps_vals = [h.output_tok_per_s for h in turn.hops if h.output_tok_per_s is not None]
+            costs = [h.cost_usd for h in turn.hops if h.cost_usd is not None]
+            tool_call_total = 0
+            for it in turn.items:
+                if isinstance(it, SandboxCellItem):
+                    tool_call_total += max(1, it.call_count)
+                elif isinstance(it, ToolRowItem):
+                    tool_call_total += max(1, len(it.grouped_subjects) or 1)
+            receipt = TurnReceiptItem(
+                item_id=self._next_id("receipt"),
+                turn_id=turn.turn_id,
+                wall_time_s=wall_s,
+                hop_count=max(1, len(turn.hops)),
+                tool_calls=tool_call_total,
+                input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
+                cache_write_tokens=cache_write_tok,
+                cache_hit_pct=cache_hit_pct,
+                cache_busted=cache_busted,
+                output_tokens=out_tok,
+                reasoning_tokens=reason_tok,
+                reasoning_pct=reason_pct,
+                ttft_s=ttfts[0] if ttfts else None,
+                output_tok_per_s=(sum(tps_vals) / len(tps_vals)) if tps_vals else None,
+                context_used_pct=self.store.world.context_used_pct,
+                cost_usd=sum(costs) if costs else None,
+                cancelled=cancelled,
+                error_summary=error_summary,
+            )
+
+        turn.receipt = receipt
+        turn.ended_at = now
+        turn.exit_code = exit_code
+        turn.phase = "error" if (error_summary or exit_code != 0) else "done"
+        self.store.register_item(turn, receipt)
+
+        self.store.world.phase = "idle"
+        self.store.world.phase_detail = ""
+        self.store.notify()
+        return receipt
+
+    # ------------------------------------------------------------------
+    # Reasoning
+    # ------------------------------------------------------------------
+
+    def append_reasoning(
+        self,
+        delta: str,
+        *,
+        agent_name: str = "agent",
+    ) -> ReasoningItem | None:
+        clean_delta = sanitize_display_text(delta, preserve_newlines=True)
+        active_turn = self.store.active_turn
+        has_active_reasoning = bool(
+            active_turn is not None
+            and active_turn.items
+            and isinstance(active_turn.items[-1], ReasoningItem)
+            and active_turn.items[-1].streaming
+        )
+        if not has_active_reasoning and not clean_delta.strip():
+            return None
+        if self.reasoning_mode == "hide":
+            return None
+        self._seal_active_prose()
+        turn = self._ensure_active_turn(agent_name=agent_name)
+        item: ReasoningItem | None = None
+        if turn.items and isinstance(turn.items[-1], ReasoningItem) and turn.items[-1].streaming:
+            item = turn.items[-1]
+        if item is None:
+            item = ReasoningItem(
+                item_id=self._next_id("reason"),
+                turn_id=turn.turn_id,
+                agent_name=agent_name,
+                streaming=True,
+                expanded=(self.reasoning_mode == "show"),
+            )
+            self.store.register_item(turn, item)
+
+        item.text += clean_delta
+        if not item.summary_line:
+            item.summary_line = _first_meaningful_line(item.text, max_len=100)
+        self.set_phase("thinking")
+        return item
+
+    def replace_reasoning(
+        self,
+        text: str,
+        *,
+        agent_name: str = "agent",
+    ) -> ReasoningItem | None:
+        """Replace the active streaming reasoning buffer (handles rollback/snapshot chunks)."""
+        if self.reasoning_mode == "hide":
+            return None
+        clean_text = sanitize_display_text(text, preserve_newlines=True)
+        turn = self._ensure_active_turn(agent_name=agent_name)
+        item: ReasoningItem | None = None
+        if turn.items and isinstance(turn.items[-1], ReasoningItem) and turn.items[-1].streaming:
+            item = turn.items[-1]
+        if item is None:
+            if not clean_text:
+                return None
+            item = ReasoningItem(
+                item_id=self._next_id("reason"),
+                turn_id=turn.turn_id,
+                agent_name=agent_name,
+                streaming=True,
+                expanded=(self.reasoning_mode == "show"),
+            )
+            self.store.register_item(turn, item)
+
+        item.text = clean_text
+        item.summary_line = _first_meaningful_line(item.text, max_len=100)
+        self.set_phase("thinking")
+        return item
+
+    def seal_reasoning(self, *, token_count: int | None = None) -> ReasoningItem | None:
+        turn = self.store.active_turn
+        if turn is None:
+            return None
+        item: ReasoningItem | None = None
+        for candidate in reversed(turn.items):
+            if isinstance(candidate, ReasoningItem) and candidate.streaming:
+                item = candidate
+                break
+        if item is None:
+            return None
+        if not item.text.strip() and token_count is None:
+            self.store.remove_item(turn, item)
+            self.store.notify()
+            return None
+
+        now = time.monotonic()
+        item.ended_at = now
+        item.duration_s = max(0.0, now - item.started_at)
+        item.streaming = False
+        if token_count is not None:
+            item.token_count = token_count
+        item.summary_line = _first_meaningful_line(item.text, max_len=100)
+        item.expanded = self.reasoning_mode == "show"
+        self.store.notify()
+        return item
+
+    # ------------------------------------------------------------------
+    # First-class PTC (exec_sandbox)
+    # ------------------------------------------------------------------
+
+    def stream_sandbox_code_delta(
+        self,
+        tool_use_id: str | None,
+        raw_json_or_code_delta: str,
+        *,
+        agent_name: str = "agent",
+        replace: bool = False,
+    ) -> SandboxCellItem:
+        """Incrementally stream ``exec_sandbox`` Python code (decoding partial JSON safely)."""
+        self.seal_reasoning()
+        self._seal_active_prose()
+        turn = self._ensure_active_turn(agent_name=agent_name)
+        cell: SandboxCellItem | None = None
+        if tool_use_id and tool_use_id in self._sandbox_by_tool_use_id:
+            cell = self._sandbox_by_tool_use_id[tool_use_id]
+        else:
+            for item in reversed(turn.items):
+                if (
+                    isinstance(item, SandboxCellItem)
+                    and item.state == "streaming_code"
+                    and (tool_use_id is None or item.tool_use_id in (None, tool_use_id))
+                ):
+                    cell = item
+                    break
+
+        if cell is None:
+            cell_num = self.store.next_sandbox_number
+            self.store.next_sandbox_number += 1
+            cell = SandboxCellItem(
+                item_id=self._next_id("sandbox"),
+                turn_id=turn.turn_id,
+                cell_number=cell_num,
+                tool_use_id=tool_use_id,
+                agent_name=agent_name,
+                state="streaming_code",
+            )
+            self.store.register_item(turn, cell)
+            if tool_use_id:
+                self._sandbox_by_tool_use_id[tool_use_id] = cell
+        elif tool_use_id and cell.tool_use_id is None:
+            cell.tool_use_id = tool_use_id
+            self._sandbox_by_tool_use_id[tool_use_id] = cell
+
+        raw_buf = (
+            raw_json_or_code_delta
+            if replace
+            else self._sandbox_raw_buffers.get(cell.item_id, "") + raw_json_or_code_delta
+        )
+        self._sandbox_raw_buffers[cell.item_id] = raw_buf
+        decoded = sanitize_display_text(_extract_streaming_code(raw_buf), preserve_newlines=True)
+        if replace or decoded or not cell.code:
+            cell.code = decoded
+
+        self.set_phase("scripting", detail=f"sandbox {cell.cell_number}")
+        return cell
+
+    def start_sandbox_cell(
+        self,
+        tool_use_id: str | None,
+        code: str,
+        *,
+        agent_name: str = "agent",
+    ) -> SandboxCellItem:
+        """Open or transition a ``SandboxCellItem`` to ``executing``, computing retry diffs."""
+        self.seal_reasoning()
+        self._seal_active_prose()
+        code = sanitize_display_text(code, preserve_newlines=True)
+        turn = self._ensure_active_turn(agent_name=agent_name)
+        cell: SandboxCellItem | None = None
+        if tool_use_id and tool_use_id in self._sandbox_by_tool_use_id:
+            cell = self._sandbox_by_tool_use_id[tool_use_id]
+        else:
+            for item in reversed(turn.items):
+                if (
+                    isinstance(item, SandboxCellItem)
+                    and item.state == "streaming_code"
+                    and (tool_use_id is None or item.tool_use_id in (None, tool_use_id))
+                ):
+                    cell = item
+                    break
+
+        if cell is None:
+            cell_num = self.store.next_sandbox_number
+            self.store.next_sandbox_number += 1
+            cell = SandboxCellItem(
+                item_id=self._next_id("sandbox"),
+                turn_id=turn.turn_id,
+                cell_number=cell_num,
+                tool_use_id=tool_use_id,
+                agent_name=agent_name,
+                state="executing",
+                code=code,
+            )
+            self.store.register_item(turn, cell)
+        else:
+            if code:
+                cell.code = code
+            if tool_use_id:
+                cell.tool_use_id = tool_use_id
+            cell.state = "executing"
+
+        if tool_use_id:
+            self._sandbox_by_tool_use_id[tool_use_id] = cell
+
+        prev_failed = self._find_previous_failed_sandbox(cell)
+        if prev_failed is not None and cell.code and prev_failed.code != cell.code:
+            cell.previous_code = prev_failed.code
+            cell.retry_of_cell_number = prev_failed.cell_number
+            raw_diff = list(
+                difflib.unified_diff(
+                    prev_failed.code.splitlines(),
+                    cell.code.splitlines(),
+                    lineterm="",
+                    n=2,
+                )
+            )
+            cell.retry_diff_lines = [
+                ln for ln in raw_diff if not ln.startswith(("---", "+++"))
+            ]
+
+        self.set_phase("running", detail=f"sandbox {cell.cell_number}")
+        return cell
+
+    def start_sandbox_child_call(
+        self,
+        call_id: str,
+        tool_name: str,
+        args: dict[str, Any] | None = None,
+        *,
+        server_name: str | None = None,
+        parent_tool_use_id: str | None = None,
+    ) -> SandboxChildCall:
+        """Record an inner tool call dispatched inside the owning ``SandboxCellItem``."""
+        clean_tool = sanitize_display_text(tool_name, preserve_newlines=False)
+        clean_server = (
+            sanitize_display_text(server_name, preserve_newlines=False)
+            if server_name
+            else None
+        )
+
+        enriched_args = self._enrich_process_args(clean_tool, args)
+        if call_id in self._child_calls_by_id:
+            cell_existing, existing = self._child_calls_by_id[call_id]
+            if clean_server and not existing.server_name:
+                existing.server_name = clean_server
+            if enriched_args and not existing.args:
+                existing.args = dict(enriched_args)
+                verb, subject = _infer_tool_verb_and_subject(
+                    clean_tool, enriched_args, existing.server_name
+                )
+                existing.verb = verb
+                existing.subject = sanitize_display_text(subject, preserve_newlines=False)
+                for b in cell_existing.batches:
+                    if existing in b.calls:
+                        _recompute_batch_summary(b)
+                        break
+                if cell_existing.state == "executing" and self.store.world.phase == "running":
+                    self._refresh_sandbox_running_detail(cell_existing)
+                    return existing
+            self.store.notify()
+            return existing
+
+        resolved_parent = parent_tool_use_id
+        if resolved_parent is None:
+            outer = outer_tool_call_id(call_id)
+            if outer != call_id:
+                resolved_parent = outer
+
+        cell = self._active_sandbox_cell(resolved_parent)
+        if cell is None:
+            cell = self.start_sandbox_cell(
+                resolved_parent,
+                code="",
+                agent_name=self.store.world.agent_name,
+            )
+
+        verb, subject = _infer_tool_verb_and_subject(clean_tool, enriched_args, clean_server)
+        clean_subject = sanitize_display_text(subject, preserve_newlines=False)
+        call = SandboxChildCall(
+            call_id=call_id,
+            tool_name=clean_tool,
+            server_name=clean_server,
+            verb=verb,
+            subject=clean_subject,
+            args=dict(enriched_args or {}),
+            state="running",
+        )
+
+        # Group concurrent overlapping calls or consecutive calls to same (server_name, tool_name)
+        batch: SandboxChildBatch | None = None
+        if cell.batches:
+            last_batch = cell.batches[-1]
+            if last_batch.calls:
+                ref = last_batch.calls[0]
+                if ref.server_name == clean_server and ref.tool_name == clean_tool:
+                    batch = last_batch
+
+        if batch is None:
+            batch = SandboxChildBatch(batch_index=len(cell.batches))
+            cell.batches.append(batch)
+
+        call.batch_index = batch.batch_index
+        batch.calls.append(call)
+        cell.calls.append(call)
+        _recompute_batch_summary(batch)
+        self._child_calls_by_id[call_id] = (cell, call)
+
+        self._refresh_sandbox_running_detail(cell)
+        return call
+
+    def upsert_background_task(
+        self,
+        task_id: str,
+        *,
+        label: str,
+        kind: Literal[
+            "mcp_task", "shell_process", "hc_worker", "process", "subagent", "hc_child"
+        ] = "shell_process",
+        state: Literal["running", "idle", "completed", "failed", "blocked"] = "running",
+        elapsed_s: float = 0.0,
+        progress_text: str = "",
+        notify: bool = True,
+    ) -> None:
+        tid = task_id.strip()
+        if not tid:
+            return
+        normalized_kind: Literal["mcp_task", "shell_process", "hc_worker"]
+        if kind in ("process", "shell_process"):
+            normalized_kind = "shell_process"
+        elif kind in ("subagent", "hc_child", "hc_worker"):
+            normalized_kind = "hc_worker"
+        else:
+            normalized_kind = "mcp_task"
+        if normalized_kind == "shell_process" and state in ("completed", "failed"):
+            self.remove_background_task(tid, notify=notify)
+            return
+        clean_label = sanitize_display_text(
+            _preview_shell_command_line(label, max_len=96) if label else tid,
+            preserve_newlines=False,
+        )
+        clean_progress = sanitize_display_text(progress_text, preserve_newlines=False)
+        self.store.world.background_tasks[tid] = BackgroundTaskSnapshot(
+            task_id=tid,
+            kind=normalized_kind,
+            label=clean_label or tid,
+            state=state,
+            progress_text=clean_progress,
+            elapsed_s=max(0.0, float(elapsed_s)),
+        )
+        if notify:
+            self.store.notify()
+
+    def remove_background_task(self, task_id: str, *, notify: bool = True) -> None:
+        tid = task_id.strip()
+        if tid and tid in self.store.world.background_tasks:
+            self.store.world.background_tasks.pop(tid, None)
+            if notify:
+                self.store.notify()
+
+    def register_process_command(self, process_id: str, command: str) -> None:
+        pid = process_id.strip()
+        cmd = command.strip()
+        if pid and cmd:
+            self._process_commands[pid] = cmd
+
+    def _enrich_process_args(
+        self, tool_name: str, args: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if not args:
+            return args
+        if tool_name.lower() == "process":
+            pid = str(args.get("process_id") or "").strip()
+            if pid and pid in self._process_commands and "_origin_command" not in args:
+                out = dict(args)
+                out["_origin_command"] = self._process_commands[pid]
+                return out
+        return args
+
+    def _record_process_command_from_text(
+        self, tool_name: str, args: dict[str, Any] | None, text: str
+    ) -> None:
+        if not text or tool_name.lower() not in (
+            "shell",
+            "bash",
+            "execute",
+            "run_command",
+            "run_shell",
+        ):
+            return
+        cmd = str((args or {}).get("command") or (args or {}).get("cmd") or "").strip()
+        if not cmd:
+            return
+        for m in _PROCESS_ID_RE.finditer(text):
+            self._process_commands[m.group(1)] = cmd
+
+    @staticmethod
+    def _format_child_call_detail(call: SandboxChildCall) -> str:
+        t = call.tool_name.strip()
+        s = call.subject.strip()
+        prefix = f"{call.server_name}.{t}" if call.server_name else t
+        if not s or s.casefold() in (t.casefold(), prefix.casefold()):
+            return prefix
+        if s.casefold().startswith(f"{prefix.casefold()} "):
+            rest = s[len(prefix) :].strip()
+            return f"{prefix} · {rest}" if rest else prefix
+        if s.casefold().startswith(f"{t.casefold()} "):
+            rest = s[len(t) :].strip()
+            return f"{t} · {rest}" if rest else t
+        return f"{t} · {s}"
+
+    def _refresh_sandbox_running_detail(self, cell: SandboxCellItem) -> None:
+        running_calls = [c for c in cell.calls if c.state == "running"]
+        if not running_calls:
+            detail = f"sandbox {cell.cell_number}"
+        elif len(running_calls) == 1:
+            detail = self._format_child_call_detail(running_calls[0])
+        else:
+            detail = f"{len(running_calls)} calls running"
+        self.set_phase("running", detail=detail)
+
+    def finish_sandbox_child_call(
+        self,
+        call_id: str,
+        *,
+        is_error: bool = False,
+        cancelled: bool = False,
+        duration_ms: float | None = None,
+        result_text: str = "",
+        error_text: str | None = None,
+    ) -> SandboxChildCall | None:
+        entry = self._child_calls_by_id.get(call_id)
+        if entry is None:
+            return None
+        cell, call = entry
+        clean_result = sanitize_display_text(result_text, preserve_newlines=True)
+        now = time.monotonic()
+        call.ended_at = now
+        call.duration_s = (
+            duration_ms / 1000.0 if duration_ms is not None else max(0.0, now - call.started_at)
+        )
+        call.state = "cancelled" if cancelled else ("failed" if is_error else "completed")
+        self._record_process_command_from_text(call.tool_name, call.args, clean_result)
+        call.full_result = clean_result
+        call.result_summary = _first_meaningful_line(clean_result, max_len=72)
+        if error_text is not None:
+            call.error_text = sanitize_display_text(error_text, preserve_newlines=False)
+        elif is_error and clean_result:
+            call.error_text = _first_meaningful_line(clean_result, max_len=140)
+        if cell.state == "executing" and self.store.world.phase == "running":
+            self._refresh_sandbox_running_detail(cell)
+        else:
+            self.store.notify()
+        return call
+
+    def _reconcile_ptc_calls(
+        self,
+        cell: SandboxCellItem,
+        ptc_calls: Sequence[Any],
+    ) -> None:
+        """Reconcile authoritative ``FAST_AGENT_PTC_CALLS`` ledger entries onto ``cell``."""
+        for rec in ptc_calls:
+            if not isinstance(rec, dict):
+                continue
+            cid = str(rec.get("id") or "")
+            raw_tname = str(rec.get("tool") or rec.get("function") or "tool")
+            raw_srv = rec.get("server")
+            srv_name = str(raw_srv) if isinstance(raw_srv, str) and raw_srv else None
+            tname = raw_tname
+            if srv_name is None and "__" in raw_tname:
+                maybe_srv, _, maybe_tool = raw_tname.partition("__")
+                if maybe_srv and maybe_tool:
+                    srv_name = maybe_srv
+                    tname = maybe_tool
+            raw_args = rec.get("arguments")
+            args_dict = raw_args if isinstance(raw_args, dict) else {}
+            rec_err = bool(rec.get("is_error"))
+            rec_status = str(rec.get("status") or "")
+            rec_cancelled = rec_status == "cancelled"
+            raw_dur = rec.get("duration_ms")
+            if raw_dur is None:
+                raw_dur = rec.get("timing_ms")
+            dur_ms = float(raw_dur) if isinstance(raw_dur, (int, float)) else None
+
+            if cid and cid in self._child_calls_by_id:
+                _, call = self._child_calls_by_id[cid]
+                if srv_name and not call.server_name:
+                    call.server_name = sanitize_display_text(srv_name, preserve_newlines=False)
+                if args_dict and not call.args:
+                    call.args = dict(args_dict)
+                    verb, subject = _infer_tool_verb_and_subject(
+                        call.tool_name or tname, args_dict, call.server_name
+                    )
+                    call.verb = verb
+                    call.subject = sanitize_display_text(subject, preserve_newlines=False)
+                if dur_ms is not None and call.duration_s is None:
+                    call.duration_s = dur_ms / 1000.0
+                if call.state in ("queued", "running"):
+                    call.state = (
+                        "cancelled"
+                        if rec_cancelled
+                        else ("failed" if rec_err else "completed")
+                    )
+            else:
+                synthetic_id = cid or self._next_id("ptc-call")
+                self.start_sandbox_child_call(
+                    synthetic_id,
+                    tname,
+                    args_dict,
+                    server_name=srv_name,
+                    parent_tool_use_id=cell.tool_use_id,
+                )
+                self.finish_sandbox_child_call(
+                    synthetic_id,
+                    is_error=rec_err,
+                    cancelled=rec_cancelled,
+                    duration_ms=dur_ms,
+                )
+
+        for batch in cell.batches:
+            _recompute_batch_summary(batch)
+
+    def finish_sandbox_cell(
+        self,
+        tool_use_id: str | None,
+        *,
+        result_text: str,
+        is_error: bool = False,
+        cancelled: bool = False,
+        duration_ms: float | None = None,
+        ptc_calls: Sequence[Any] | None = None,
+    ) -> SandboxCellItem | None:
+        cell = self._active_sandbox_cell(tool_use_id)
+        if cell is None:
+            return None
+
+        clean_result = sanitize_display_text(result_text, preserve_newlines=True)
+        now = time.monotonic()
+        cell.ended_at = now
+
+        if ptc_calls:
+            self._reconcile_ptc_calls(cell, ptc_calls)
+
+        shell_children = [
+            c
+            for c in cell.calls
+            if c.tool_name.lower() in ("shell", "bash", "execute", "run_command", "run_shell")
+        ]
+        if len(shell_children) == 1:
+            self._record_process_command_from_text(
+                shell_children[0].tool_name, shell_children[0].args, clean_result
+            )
+        parsed = _parse_monty_output(clean_result, is_error=is_error)
+        failed = is_error or parsed["header_failed"]
+        cell.state = "cancelled" if cancelled else ("failed" if failed else "completed")
+
+        # Seal any child calls still stuck in running/queued state
+        child_terminal: Literal["cancelled", "failed", "completed"] = (
+            "cancelled" if cancelled else ("failed" if failed else "completed")
+        )
+        for child in cell.calls:
+            if child.state in ("queued", "running"):
+                child.state = child_terminal
+                child.ended_at = now
+                if child.duration_s is None:
+                    child.duration_s = max(0.0, now - child.started_at)
+
+        if duration_ms is not None:
+            cell.duration_s = duration_ms / 1000.0
+        elif parsed["header_duration_s"] is not None:
+            cell.duration_s = parsed["header_duration_s"]
+        else:
+            cell.duration_s = max(0.0, now - cell.started_at)
+
+        cell.stdout_text = parsed["stdout_text"]
+        cell.stdout_line_count = parsed["stdout_line_count"]
+        ret_prev = parsed["return_preview"] or ""
+        if '"media_id"' in ret_prev and '"image/' in ret_prev:
+            ret_prev = "image attached"
+        cell.return_preview = ret_prev or None
+        cell.error_headline = parsed["error_headline"]
+        cell.error_traceback = parsed["error_traceback"]
+        cell.error_line_no = parsed["error_line_no"]
+
+        if cell.state == "failed" and self.tools_expand == "failures":
+            cell.expanded = True
+            cell.auto_expanded_reason = "failure"
+        elif self.tools_expand == "always":
+            cell.expanded = True
+
+        self._sandbox_raw_buffers.pop(cell.item_id, None)
+        if not self._has_running_operations() and self.store.world.phase == "running":
+            self.set_phase("sending")
+        else:
+            self.store.notify()
+        return cell
+
+    # ------------------------------------------------------------------
+    # Standalone Tools (non-PTC)
+    # ------------------------------------------------------------------
+
+    def start_tool_call(
+        self,
+        tool_name: str,
+        args: dict[str, Any] | None = None,
+        *,
+        tool_use_id: str | None = None,
+        agent_name: str = "agent",
+        server_name: str | None = None,
+        source_label: str | None = None,
+        skybridge_uri: str | None = None,
+        skybridge_title: str | None = None,
+    ) -> ToolRowItem | None:
+        """Record a standalone tool call; PTC inner calls route to the active ``SandboxCellItem``."""
+        if source_label == "PTC":
+            call_id = tool_use_id or self._next_id("ptc-call")
+            self.start_sandbox_child_call(call_id, tool_name, args, server_name=server_name)
+            return None
+
+        self.seal_reasoning()
+        self._seal_active_prose()
+        turn = self._ensure_active_turn(agent_name=agent_name)
+        tool_name = sanitize_display_text(tool_name, preserve_newlines=False)
+        server_name = (
+            sanitize_display_text(server_name, preserve_newlines=False) if server_name else None
+        )
+        enriched_args = self._enrich_process_args(tool_name, args)
+        verb, raw_subject = _infer_tool_verb_and_subject(tool_name, enriched_args, server_name)
+        subject = sanitize_display_text(raw_subject, preserve_newlines=False)
+
+        # Group consecutive read-only calls to the same (server_name, tool_name)
+        if verb in ("read", "search") and turn.items and isinstance(turn.items[-1], ToolRowItem):
+            prev = turn.items[-1]
+            if (
+                prev.tool_name == tool_name
+                and prev.server_name == server_name
+                and prev.state == "completed"
+            ):
+                if not prev.grouped_subjects:
+                    prev.grouped_subjects.append(prev.subject)
+                prev.grouped_subjects.append(subject)
+                prev.state = "running"
+                if tool_use_id:
+                    self._tool_rows_by_id[tool_use_id] = prev
+                self.set_phase("running", detail=f"{verb} {subject}")
+                return prev
+
+        row = ToolRowItem(
+            item_id=self._next_id("tool"),
+            turn_id=turn.turn_id,
+            tool_use_id=tool_use_id,
+            agent_name=agent_name,
+            tool_name=tool_name,
+            server_name=server_name,
+            verb=verb,
+            subject=subject,
+            args=dict(enriched_args or {}),
+            state="running",
+            skybridge_uri=skybridge_uri,
+            skybridge_title=skybridge_title,
+        )
+        self.store.register_item(turn, row)
+        if tool_use_id:
+            self._tool_rows_by_id[tool_use_id] = row
+        self.set_phase("running", detail=f"{verb} {subject}")
+        return row
+
+    def finish_tool_call(
+        self,
+        tool_use_id: str | None = None,
+        *,
+        tool_name: str | None = None,
+        result_text: str = "",
+        is_error: bool = False,
+        cancelled: bool = False,
+        duration_ms: float | None = None,
+        source_label: str | None = None,
+        skybridge_uri: str | None = None,
+        skybridge_title: str | None = None,
+    ) -> ToolRowItem | None:
+        if source_label == "PTC":
+            if tool_use_id:
+                self.finish_sandbox_child_call(
+                    tool_use_id,
+                    is_error=is_error,
+                    cancelled=cancelled,
+                    duration_ms=duration_ms,
+                    result_text=result_text,
+                )
+            return None
+
+        row: ToolRowItem | None = None
+        if tool_use_id and tool_use_id in self._tool_rows_by_id:
+            row = self._tool_rows_by_id[tool_use_id]
+        else:
+            turn = self.store.active_turn
+            if turn is not None:
+                for item in reversed(turn.items):
+                    if isinstance(item, ToolRowItem) and (
+                        tool_name is None or item.tool_name == tool_name
+                    ):
+                        row = item
+                        break
+        if row is None:
+            return None
+
+        clean_result = sanitize_display_text(result_text, preserve_newlines=True)
+        self._record_process_command_from_text(row.tool_name, row.args, clean_result)
+        now = time.monotonic()
+        row.ended_at = now
+        row.duration_s = (
+            duration_ms / 1000.0 if duration_ms is not None else max(0.0, now - row.started_at)
+        )
+        row.state = "cancelled" if cancelled else ("failed" if is_error else "completed")
+        row.result_text = clean_result
+        row.result_summary = _first_meaningful_line(clean_result, max_len=72)
+        if is_error and clean_result:
+            row.error_text = _first_meaningful_line(clean_result, max_len=160)
+
+        if skybridge_uri:
+            row.skybridge_uri = skybridge_uri
+            row.skybridge_title = skybridge_title
+        elif not row.skybridge_uri and result_text:
+            ui_match = _SKYBRIDGE_URI_RE.search(result_text)
+            if ui_match:
+                row.skybridge_uri = ui_match.group(0)
+
+        if row.state == "failed" and self.tools_expand == "failures":
+            row.expanded = True
+        elif self.tools_expand == "always":
+            row.expanded = True
+
+        if not self._has_running_operations() and self.store.world.phase == "running":
+            self.set_phase("sending")
+        else:
+            self.store.notify()
+        return row
+
+    def _has_running_operations(self) -> bool:
+        turn = self.store.active_turn
+        if turn is None:
+            return False
+        for it in turn.items:
+            if isinstance(it, SandboxCellItem) and it.state in (
+                "streaming_code",
+                "executing",
+                "waiting_human",
+            ):
+                return True
+            if isinstance(it, ToolRowItem) and it.state == "running":
+                return True
+        return False
+
+    # ------------------------------------------------------------------
+    # Assistant Prose
+    # ------------------------------------------------------------------
+
+    def append_prose(
+        self,
+        delta: str,
+        *,
+        agent_name: str = "agent",
+    ) -> AssistantProseItem | None:
+        clean_delta = sanitize_display_text(delta, preserve_newlines=True)
+        active_turn = self.store.active_turn
+        has_active_prose = bool(
+            active_turn is not None
+            and active_turn.items
+            and isinstance(active_turn.items[-1], AssistantProseItem)
+            and active_turn.items[-1].streaming
+            and active_turn.items[-1].rich_text is None
+        )
+        if not has_active_prose and not clean_delta.strip():
+            return None
+        self.seal_reasoning()
+        turn = self._ensure_active_turn(agent_name=agent_name)
+        item: AssistantProseItem | None = None
+        if (
+            turn.items
+            and isinstance(turn.items[-1], AssistantProseItem)
+            and turn.items[-1].streaming
+            and turn.items[-1].rich_text is None
+        ):
+            item = turn.items[-1]
+        if item is None:
+            item = AssistantProseItem(
+                item_id=self._next_id("prose"),
+                turn_id=turn.turn_id,
+                agent_name=agent_name,
+                streaming=True,
+                finalized=False,
+            )
+            self.store.register_item(turn, item)
+
+        item.markdown_text += clean_delta
+        item.plain_text += clean_delta
+        self.set_phase("responding")
+        return item
+
+    def replace_prose(
+        self,
+        text: str,
+        *,
+        agent_name: str = "agent",
+    ) -> AssistantProseItem | None:
+        """Replace the active streaming prose buffer (handles rollback/snapshot chunks)."""
+        self.seal_reasoning()
+        clean_text = sanitize_display_text(text, preserve_newlines=True)
+        turn = self._ensure_active_turn(agent_name=agent_name)
+        item: AssistantProseItem | None = None
+        if (
+            turn.items
+            and isinstance(turn.items[-1], AssistantProseItem)
+            and turn.items[-1].streaming
+        ):
+            item = turn.items[-1]
+        if item is None:
+            if not clean_text:
+                return None
+            item = AssistantProseItem(
+                item_id=self._next_id("prose"),
+                turn_id=turn.turn_id,
+                agent_name=agent_name,
+                streaming=True,
+                finalized=False,
+            )
+            self.store.register_item(turn, item)
+
+        item.markdown_text = clean_text
+        item.plain_text = clean_text
+        self.set_phase("responding")
+        return item
+
+    def finalize_prose(
+        self,
+        full_text: str | None = None,
+        *,
+        agent_name: str = "agent",
+    ) -> AssistantProseItem | None:
+        clean_full = (
+            sanitize_display_text(full_text, preserve_newlines=True)
+            if full_text is not None
+            else None
+        )
+        turn = self.store.active_turn
+        if turn is None:
+            if not clean_full or not clean_full.strip():
+                return None
+            turn = self._ensure_active_turn(agent_name=agent_name)
+
+        last_tool_idx = -1
+        for idx, candidate in enumerate(turn.items):
+            if isinstance(candidate, (SandboxCellItem, ToolRowItem)):
+                last_tool_idx = idx
+        hop_prose = [
+            candidate
+            for candidate in turn.items[last_tool_idx + 1 :]
+            if isinstance(candidate, AssistantProseItem) and candidate.rich_text is None
+        ]
+
+        if not hop_prose:
+            if not clean_full or not clean_full.strip():
+                return None
+            item = AssistantProseItem(
+                item_id=self._next_id("prose"),
+                turn_id=turn.turn_id,
+                agent_name=agent_name,
+                markdown_text=clean_full,
+                plain_text=clean_full,
+                streaming=False,
+                finalized=True,
+            )
+            self.store.register_item(turn, item)
+            targets = [item]
+        elif len(hop_prose) == 1:
+            item = hop_prose[0]
+            if clean_full is not None:
+                item.markdown_text = clean_full
+                item.plain_text = clean_full
+            targets = [item]
+        else:
+            targets = hop_prose
+
+        last_valid: AssistantProseItem | None = None
+        for target in targets:
+            cleaned_md = self._extract_markdown_local_images(
+                target.markdown_text, agent_name=agent_name
+            )
+            if cleaned_md != target.markdown_text:
+                target.markdown_text = cleaned_md
+                target.plain_text = cleaned_md
+            if not target.markdown_text.strip():
+                self.store.remove_item(turn, target)
+                continue
+            target.code_fences = _extract_code_fences(target.markdown_text)
+            target.streaming = False
+            target.finalized = True
+            last_valid = target
+
+        self.store.notify()
+        return last_valid
+
+    def add_rich_block(
+        self,
+        text: Text,
+        *,
+        agent_name: str = "agent",
+    ) -> AssistantProseItem | None:
+        """Append a pre-styled Rich ``Text`` block (e.g. plugin output or citations) at column 0."""
+        sanitized = sanitize_rich_text_ansi16(text)
+        plain = sanitized.plain.strip("\n")
+        if not plain.strip():
+            return None
+        # Trim leading/trailing blank lines while preserving internal spans
+        if sanitized.plain != plain:
+            lead = len(sanitized.plain) - len(sanitized.plain.lstrip("\n"))
+            end = lead + len(plain)
+            sanitized = sanitized[lead:end]
+        turn = self._ensure_active_turn(agent_name=agent_name)
+        item = AssistantProseItem(
+            item_id=self._next_id("prose"),
+            turn_id=turn.turn_id,
+            agent_name=agent_name,
+            markdown_text=plain,
+            plain_text=plain,
+            streaming=False,
+            finalized=True,
+            rich_text=sanitized,
+        )
+        self.store.register_item(turn, item)
+        self.store.notify()
+        return item
+
+    # ------------------------------------------------------------------
+    # Telemetry & Cache-Bust Detection
+    # ------------------------------------------------------------------
+
+    def record_hop_metrics(
+        self,
+        *,
+        agent_name: str = "agent",
+        provider: str = "",
+        model: str = "",
+        stop_reason: str = "",
+        duration_s: float = 0.0,
+        ttft_s: float | None = None,
+        output_tok_per_s: float | None = None,
+        input_tokens: int = 0,
+        cached_input_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        output_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        cost_usd: float | None = None,
+        service_tier: str | None = None,
+        tool_calls_triggered: list[str] | None = None,
+    ) -> RequestInferenceMetrics:
+        turn = self._ensure_active_turn(agent_name=agent_name)
+        cache_hit_pct = (cached_input_tokens / input_tokens * 100.0) if input_tokens > 0 else None
+
+        cache_busted = False
+        key = (agent_name, model)
+        prev = self._last_hop_by_agent_model.get(key)
+        if (
+            prev is not None
+            and prev.input_tokens >= 4000
+            and prev.cache_hit_pct is not None
+            and prev.cache_hit_pct >= 50.0
+            and cache_hit_pct is not None
+            and (prev.cache_hit_pct - cache_hit_pct) >= 40.0
+        ):
+            cache_busted = True
+
+        hop = RequestInferenceMetrics(
+            hop_index=len(turn.hops) + 1,
+            turn_id=turn.turn_id,
+            agent_name=agent_name,
+            provider=provider,
+            model=model,
+            stop_reason=stop_reason,
+            duration_s=duration_s,
+            ttft_s=ttft_s,
+            output_tok_per_s=output_tok_per_s,
+            input_tokens=input_tokens,
+            cached_input_tokens=cached_input_tokens,
+            cache_write_tokens=cache_write_tokens,
+            output_tokens=output_tokens,
+            reasoning_tokens=reasoning_tokens,
+            cache_hit_pct=cache_hit_pct,
+            cache_busted=cache_busted,
+            cost_usd=cost_usd,
+            service_tier=service_tier,
+            tool_calls_triggered=list(tool_calls_triggered or ()),
+        )
+        turn.hops.append(hop)
+        self._last_hop_by_agent_model[key] = hop
+
+        world = self.store.world
+        world.total_input_tokens += input_tokens
+        world.total_cached_tokens += cached_input_tokens
+        world.total_output_tokens += output_tokens
+        if cost_usd is not None:
+            world.total_cost_usd += cost_usd
+        if provider:
+            world.provider = provider
+        if model:
+            world.model = model
+        if service_tier:
+            world.service_tier = service_tier
+
+        self.store.notify()
+        return hop
+
+    # ------------------------------------------------------------------
+    # World sync & History hydration
+    # ------------------------------------------------------------------
+
+    def sync_world_from_provider(
+        self,
+        prompt_provider: Any,
+        current_agent_name: str,
+        *,
+        session_id: str | None = None,
+        session_title: str | None = None,
+    ) -> None:
+        """Safely mirror active agent, LLM, usage, PTC, and MCP health into ``store.world``."""
+        world = self.store.world
+        world.agent_name = current_agent_name
+        if session_id is not None:
+            world.session_id = session_id
+        if session_title is not None:
+            world.session_title = session_title
+
+        logger = get_logger(__name__)
+
+        try:
+            names = _resolve_provider_agent_names(prompt_provider)
+            if names:
+                world.available_agents = names
+        except Exception:
+            logger.debug("Failed to read available agents from provider", exc_info=True)
+
+        agent: Any = None
+        try:
+            agent = _resolve_provider_agent(prompt_provider, current_agent_name)
+        except Exception:
+            logger.debug(
+                f"Failed to resolve agent {current_agent_name!r} from provider", exc_info=True
+            )
+            agent = None
+
+        if not world.cwd:
+            try:
+                from fast_agent.utils.path_display import format_parent_current_path
+
+                world.cwd = format_parent_current_path(os.getcwd())
+            except OSError:
+                logger.debug("Failed to resolve current working directory", exc_info=True)
+        if not world.version:
+            try:
+                world.version = pkg_version("fast-agent-mcp")
+            except PackageNotFoundError:
+                pass
+
+        if agent is None:
+            self.store.notify()
+            return
+
+        try:
+            from fast_agent.core.agent_capabilities import (
+                agent_capability_mode_supported,
+                resolve_agent_capability_mode,
+            )
+
+            world.capability_mode = (
+                resolve_agent_capability_mode(agent).value
+                if agent_capability_mode_supported(agent)
+                else None
+            )
+        except Exception:
+            logger.debug("Failed to resolve agent capability mode", exc_info=True)
+
+        # LLM info & model capabilities
+        llm: Any = agent.llm if isinstance(agent, _AgentBoundary) else getattr(agent, "llm", None)
+        if llm is not None:
+            try:
+                model_name = getattr(llm, "model_name", None) or getattr(llm, "model", None)
+                if model_name:
+                    world.model = str(model_name)
+                provider = getattr(llm, "provider", None)
+                if provider is not None:
+                    world.provider = _enum_or_str(provider)
+
+                try:
+                    from fast_agent.commands.model_capabilities import (
+                        resolve_reasoning_effort,
+                        resolve_service_tier,
+                        resolve_service_tier_supported,
+                        resolve_text_verbosity,
+                        resolve_web_fetch_enabled,
+                        resolve_web_fetch_supported,
+                        resolve_web_search_enabled,
+                        resolve_web_search_supported,
+                    )
+
+                    effort_setting = resolve_reasoning_effort(llm)
+                    if effort_setting is not None:
+                        if getattr(effort_setting, "kind", None) == "toggle":
+                            world.reasoning_effort = "on" if effort_setting.value else "off"
+                        else:
+                            world.reasoning_effort = _enum_or_str(effort_setting)
+                    else:
+                        raw_eff = getattr(llm, "reasoning_effort", None)
+                        world.reasoning_effort = (
+                            _enum_or_str(raw_eff) if raw_eff is not None else None
+                        )
+
+                    verb_val = resolve_text_verbosity(llm)
+                    if verb_val is not None:
+                        world.text_verbosity = _enum_or_str(verb_val)
+                    else:
+                        raw_verb = getattr(llm, "text_verbosity", None)
+                        world.text_verbosity = str(raw_verb) if raw_verb is not None else None
+
+                    world.service_tier_supported = bool(resolve_service_tier_supported(llm))
+                    tier_val = resolve_service_tier(llm)
+                    if tier_val is not None:
+                        world.service_tier = str(tier_val)
+                    else:
+                        raw_tier = getattr(llm, "service_tier", None)
+                        world.service_tier = str(raw_tier) if raw_tier else None
+
+                    world.web_search_supported = bool(resolve_web_search_supported(llm))
+                    world.web_search_enabled = bool(resolve_web_search_enabled(llm))
+                    world.web_fetch_supported = bool(resolve_web_fetch_supported(llm))
+                    world.web_fetch_enabled = bool(resolve_web_fetch_enabled(llm))
+                except Exception:
+                    logger.debug("Failed to resolve LLM model capabilities", exc_info=True)
+                    effort = getattr(llm, "reasoning_effort", None)
+                    world.reasoning_effort = _enum_or_str(effort) if effort is not None else None
+                    tier = getattr(llm, "service_tier", None)
+                    world.service_tier = str(tier) if tier else None
+
+                model_info = getattr(llm, "model_info", None)
+                tdv = getattr(model_info, "tdv_flags", None) if model_info is not None else None
+                if isinstance(tdv, tuple) and len(tdv) == 3:
+                    t_flag, d_flag, v_flag = tdv
+                    world.capabilities = "".join(
+                        ch for ok, ch in ((t_flag, "T"), (v_flag, "V"), (d_flag, "D")) if ok
+                    )
+            except Exception:
+                logger.debug("Failed to sync LLM metadata into world state", exc_info=True)
+
+        # Usage accumulator
+        usage = getattr(agent, "usage_accumulator", None)
+        if usage is None and llm is not None:
+            usage = getattr(llm, "usage_accumulator", None)
+        if usage is not None:
+            try:
+                ctx_pct = getattr(usage, "context_usage_percentage", None)
+                if ctx_pct is not None:
+                    world.context_used_pct = float(ctx_pct)
+                ctx_win = getattr(usage, "context_window_size", None)
+                if ctx_win is not None:
+                    world.context_window_max = int(ctx_win)
+                ctx_used = getattr(usage, "current_context_tokens", None)
+                if ctx_used is not None:
+                    world.context_tokens_used = int(ctx_used)
+                in_tok = getattr(usage, "cumulative_input_tokens", None)
+                if in_tok is not None:
+                    world.total_input_tokens = int(in_tok)
+                out_tok = getattr(usage, "cumulative_output_tokens", None)
+                if out_tok is not None:
+                    world.total_output_tokens = int(out_tok)
+                cached_tok = getattr(usage, "cumulative_cache_read_tokens", None)
+                if cached_tok is not None:
+                    world.total_cached_tokens = int(cached_tok)
+            except (TypeError, ValueError):
+                logger.debug("Failed to coerce usage accumulator fields", exc_info=True)
+
+        # Prompt-cache warmth & keep-warm status (`CacheWarmer`)
+        warmer = getattr(agent, "cache_warmer", None)
+        if isinstance(warmer, _CacheWarmerBoundary):
+            try:
+                st = warmer.status()
+                st_state = str(getattr(st, "state", "off") or "off")
+                world.cache_warm_state = (
+                    st_state if st_state in ("off", "active", "failed") else "off"
+                )
+                world.cache_warm_lapses_at = getattr(st, "lapses_at", None)
+                world.cache_warm_next_ping_at = getattr(st, "next_ping_at", None)
+                world.cache_warm_until = getattr(st, "until", None)
+                pings = getattr(st, "pings", ()) or ()
+                world.cache_warm_pings_total = len(pings)
+                world.cache_warm_pings_ok = sum(
+                    1 for p in pings if getattr(p, "error", None) is None
+                )
+                world.cache_warm_last_outcome = (
+                    str(getattr(pings[-1], "outcome", "") or "") or None if pings else None
+                )
+            except Exception:
+                logger.debug("Failed to read cache warmer status", exc_info=True)
+
+        # PTC coordinator & SandboxStore keys
+        ptc = getattr(agent, "_ptc_coordinator", None) or getattr(agent, "ptc_coordinator", None)
+        if ptc is not None:
+            try:
+                world.ptc_enabled = bool(getattr(ptc, "enabled", True))
+                runtime = getattr(ptc, "runtime", None) or getattr(ptc, "_runtime", None)
+                sbx_store = getattr(runtime, "store", None) or getattr(runtime, "_store", None)
+                if sbx_store is not None:
+                    keys_fn = getattr(sbx_store, "keys", None)
+                    if callable(keys_fn):
+                        world.sandbox_stored_keys = [str(k) for k in keys_fn()]
+            except Exception:
+                logger.debug("Failed to read PTC sandbox store keys", exc_info=True)
+
+        # MCP aggregator server health
+        aggregator = getattr(agent, "aggregator", None) or getattr(agent, "_aggregator", None)
+        if aggregator is not None:
+            try:
+                server_names = getattr(aggregator, "server_names", None) or []
+                for sname in server_names:
+                    existing = world.mcp_servers.get(sname)
+                    if existing is None:
+                        world.mcp_servers[sname] = MCPServerHealth(
+                            server_name=str(sname),
+                            state="connected",
+                        )
+            except Exception:
+                logger.debug("Failed to read MCP aggregator server names", exc_info=True)
+
+        self.store.notify()
+
+    def hydrate_from_history(
+        self,
+        messages: Sequence[Any],
+        *,
+        agent_name: str = "agent",
+        allow_non_tty_remote_images: bool = False,
+    ) -> None:
+        """Hydrate ``TurnRecord``s from ``PromptMessageExtended`` history on ``--resume``."""
+        logger = get_logger(__name__)
+        if self._item_seq > 0:
+            self._turn_epoch += 1
+        self._sandbox_by_tool_use_id.clear()
+        self._sandbox_raw_buffers.clear()
+        self._child_calls_by_id.clear()
+        self._tool_rows_by_id.clear()
+        self._process_commands.clear()
+        self._turn_image_digests.clear()
+
+        from fast_agent.constants import (
+            FAST_AGENT_PTC_CALLS,
+            FAST_AGENT_TIMING,
+            FAST_AGENT_TOOL_TIMING,
+            FAST_AGENT_USAGE,
+            REASONING,
+        )
+        from fast_agent.mcp.tool_result_metadata import get_tool_result_media_preview
+        from fast_agent.ptc.context_blocks import user_authored_text
+        from fast_agent.ui.terminal_images import extract_image_render_items
+
+        def _extract_clean_text(message: Any) -> tuple[str, list[str]]:
+            content = getattr(message, "content", None)
+            if isinstance(content, list) and content:
+                try:
+                    from fast_agent.ui.message_display_helpers import build_user_message_display
+
+                    if getattr(message, "role", None) == "user":
+                        disp_text, att = build_user_message_display([message])
+                        clean_disp = re.sub(
+                            r"\s*<fastagent:tool-sources>.*?</fastagent:tool-sources>\s*",
+                            "",
+                            disp_text,
+                            flags=re.DOTALL,
+                        ).strip()
+                        if clean_disp and clean_disp != "<no text>":
+                            return clean_disp, list(att or ())
+                        return "", list(att or ())
+                except Exception:
+                    logger.debug("Failed to format hydrated user message display", exc_info=True)
+                try:
+                    authored = user_authored_text(content)
+                    if authored is not None:
+                        return authored, []
+                except Exception:
+                    logger.debug("Failed to extract user-authored text from history", exc_info=True)
+            all_text_fn = getattr(message, "all_text", None)
+            if callable(all_text_fn):
+                return str(all_text_fn() or ""), []
+            if isinstance(content, str):
+                return content, []
+            if isinstance(content, list):
+                return "\n".join(_extract_text_blocks(content)), []
+            return "", []
+
+        def _record_blocks_images(blocks: Any) -> None:
+            if not isinstance(blocks, (list, tuple)) or not blocks:
+                return
+            try:
+                for item in extract_image_render_items(blocks):
+                    art = item.artifact
+                    self.add_image_block(
+                        art.data,
+                        art.mime_type,
+                        label=art.label,
+                        uri=art.uri,
+                        metadata=item.metadata,
+                        agent_name=agent_name,
+                    )
+            except Exception:
+                logger.debug("Failed to extract images from hydrated blocks", exc_info=True)
+
+        def _tool_timing_map(channels: Any) -> dict[str, float]:
+            if not isinstance(channels, dict):
+                return {}
+            raw_list = channels.get(FAST_AGENT_TOOL_TIMING)
+            if not isinstance(raw_list, list):
+                return {}
+            out: dict[str, float] = {}
+            for raw_txt in _extract_text_blocks(raw_list):
+                try:
+                    parsed = json.loads(raw_txt)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    for cid, entry in parsed.items():
+                        if isinstance(entry, dict):
+                            ms = entry.get("timing_ms")
+                            if isinstance(ms, (int, float)):
+                                out[str(cid)] = float(ms)
+            return out
+
+        def _restore_hop_metrics(channels: Any, tool_names: list[str]) -> None:
+            if not isinstance(channels, dict):
+                return
+            duration_s = 0.0
+            ttft_s: float | None = None
+            for raw_txt in _extract_text_blocks(channels.get(FAST_AGENT_TIMING)):
+                try:
+                    tdata = json.loads(raw_txt)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(tdata, dict):
+                    dms = tdata.get("duration_ms")
+                    tms = tdata.get("ttft_ms")
+                    if isinstance(dms, (int, float)):
+                        duration_s = float(dms) / 1000.0
+                    if isinstance(tms, (int, float)):
+                        ttft_s = float(tms) / 1000.0
+            in_tok = cached_tok = cache_write_tok = out_tok = reason_tok = 0
+            provider = ""
+            model = ""
+            for raw_txt in _extract_text_blocks(channels.get(FAST_AGENT_USAGE)):
+                try:
+                    udata = json.loads(raw_txt)
+                except json.JSONDecodeError:
+                    continue
+                attempts = udata.get("provider_attempts") if isinstance(udata, dict) else None
+                if isinstance(attempts, list) and attempts:
+                    att = attempts[-1]
+                    if isinstance(att, dict):
+                        provider = str(att.get("provider") or "")
+                        model = str(att.get("model") or "")
+                        prompt_u = att.get("prompt") or {}
+                        comp_u = att.get("completion") or {}
+                        if isinstance(prompt_u, dict):
+                            in_tok = int(prompt_u.get("total") or 0)
+                            cached_tok = int(prompt_u.get("cache_read") or 0)
+                            cache_write_tok = int(prompt_u.get("cache_write") or 0)
+                        if isinstance(comp_u, dict):
+                            out_tok = int(comp_u.get("total") or 0)
+                            reason_tok = int(comp_u.get("reasoning") or 0)
+            if duration_s > 0 or in_tok > 0 or out_tok > 0:
+                tps: float | None = None
+                if out_tok > 0 and duration_s > 0:
+                    gen_w = duration_s - (ttft_s or 0.0)
+                    if gen_w <= 0.02:
+                        gen_w = duration_s
+                    tps = out_tok / gen_w
+                self.record_hop_metrics(
+                    agent_name=agent_name,
+                    provider=provider,
+                    model=model,
+                    duration_s=duration_s,
+                    ttft_s=ttft_s,
+                    output_tok_per_s=tps,
+                    input_tokens=in_tok,
+                    cached_input_tokens=cached_tok,
+                    cache_write_tokens=cache_write_tok,
+                    output_tokens=out_tok,
+                    reasoning_tokens=reason_tok,
+                    tool_calls_triggered=tool_names,
+                )
+
+        for msg in messages:
+            role = getattr(msg, "role", None)
+            text, attachments = _extract_clean_text(msg)
+            channels = getattr(msg, "channels", None)
+
+            if role == "user":
+                tool_results = getattr(msg, "tool_results", None)
+                if isinstance(tool_results, dict) and tool_results:
+                    timings = _tool_timing_map(channels)
+                    for tid, res in tool_results.items():
+                        tid_str = str(tid)
+                        res_text = self._extract_result_text(res)
+                        raw_is_err = getattr(res, "is_error", None)
+                        is_err = bool(
+                            raw_is_err if raw_is_err is not None else getattr(res, "isError", False)
+                        )
+                        dur_ms = timings.get(tid_str)
+                        res_meta = getattr(res, "meta", None) or getattr(res, "_meta", None)
+                        ptc_calls = (
+                            res_meta.get(FAST_AGENT_PTC_CALLS)
+                            if isinstance(res_meta, dict)
+                            else None
+                        )
+                        if tid_str in self._sandbox_by_tool_use_id:
+                            self.finish_sandbox_cell(
+                                tid_str,
+                                result_text=res_text,
+                                is_error=is_err,
+                                duration_ms=dur_ms,
+                                ptc_calls=ptc_calls if isinstance(ptc_calls, list) else None,
+                            )
+                        else:
+                            self.finish_tool_call(
+                                tid_str,
+                                result_text=res_text,
+                                is_error=is_err,
+                                duration_ms=dur_ms,
+                            )
+                        preview_blocks = get_tool_result_media_preview(res) or getattr(
+                            res, "content", None
+                        )
+                        _record_blocks_images(preview_blocks)
+                else:
+                    if self.store.active_turn is not None:
+                        self.end_turn()
+                    self.begin_turn(text, agent_name=agent_name, attachments=attachments)
+                    _record_blocks_images(getattr(msg, "content", None))
+            elif role == "assistant":
+                if isinstance(channels, dict) and REASONING in channels:
+                    r_parts = [
+                        str(getattr(b, "text", ""))
+                        for b in (channels.get(REASONING) or ())
+                        if getattr(b, "text", None)
+                    ]
+                    r_text = "\n".join(r_parts).strip()
+                    if r_text:
+                        self.append_reasoning(r_text, agent_name=agent_name)
+                        self.seal_reasoning()
+
+                _record_blocks_images(getattr(msg, "content", None))
+
+                if text.strip():
+                    item = self.finalize_prose(text, agent_name=agent_name)
+                    if allow_non_tty_remote_images and item is not None and "![" in item.markdown_text:
+                        self._extract_markdown_local_images(
+                            item.markdown_text,
+                            agent_name=agent_name,
+                            allow_non_tty_remote=True,
+                        )
+
+                tool_calls = getattr(msg, "tool_calls", None)
+                triggered_tools: list[str] = []
+                if isinstance(tool_calls, dict):
+                    for tid, call in tool_calls.items():
+                        params = getattr(call, "params", call)
+                        raw_tname = str(getattr(params, "name", "") or "")
+                        targs = getattr(params, "arguments", None) or {}
+                        if raw_tname:
+                            triggered_tools.append(raw_tname)
+                        if raw_tname == "exec_sandbox":
+                            self.start_sandbox_cell(
+                                str(tid),
+                                extract_sandbox_code_arg(targs if isinstance(targs, dict) else None),
+                                agent_name=agent_name,
+                            )
+                        elif raw_tname:
+                            srv_name: str | None = None
+                            tname = raw_tname
+                            if "__" in raw_tname:
+                                maybe_srv, _, maybe_tool = raw_tname.partition("__")
+                                if maybe_srv and maybe_tool:
+                                    srv_name = maybe_srv
+                                    tname = maybe_tool
+                            self.start_tool_call(
+                                tname,
+                                targs if isinstance(targs, dict) else {},
+                                tool_use_id=str(tid),
+                                server_name=srv_name,
+                                agent_name=agent_name,
+                            )
+
+                _restore_hop_metrics(channels, triggered_tools)
+
+        if self.store.active_turn is not None:
+            has_unanswered_tool = any(
+                (isinstance(it, SandboxCellItem) and it.state in ("streaming_code", "executing"))
+                or (isinstance(it, ToolRowItem) and it.state == "running")
+                for it in self.store.active_turn.items
+            )
+            self.end_turn(cancelled=has_unanswered_tool)
+
+    def record_tool_search_hits(self, tool_names: Sequence[str]) -> None:
+        """Record PTC function names discovered via ``search_tools``."""
+        added = False
+        for raw in tool_names:
+            name = str(raw).strip()
+            if name and name not in self.store.discovered_tools:
+                self.store.discovered_tools.add(name)
+                added = True
+        if added:
+            self.store.notify()
+
+    @staticmethod
+    def _extract_result_text(result: Any) -> str:
+        content = getattr(result, "content", None)
+        if isinstance(content, list):
+            parts = [
+                str(getattr(block, "text", ""))
+                for block in content
+                if getattr(block, "text", None)
+            ]
+            return "\n".join(parts)
+        return str(result or "")

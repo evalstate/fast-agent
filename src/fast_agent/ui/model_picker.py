@@ -210,6 +210,7 @@ class _SplitListPicker:
             style=build_picker_style(),
             full_screen=False,
             mouse_support=False,
+            erase_when_done=True,
         )
 
         self._apply_initial_model_selection()

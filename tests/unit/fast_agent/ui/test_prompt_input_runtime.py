@@ -315,6 +315,18 @@ async def test_resize_redraw_is_atomic_synchronized_output_frame() -> None:
         await asyncio.sleep(0.08)
         assert flushes == []
 
+        # PTY resize without waiting 50ms (e.g. herdr viewer switch on first keystroke)
+        # flushes synchronously on before_key_press and does not double-redraw 50ms later.
+        size[0] = Size(rows=28, columns=104)
+        session.app._on_resize()
+        assert flushes == []
+        session.app.key_processor.before_key_press.fire()
+        assert len(flushes) == 1
+        assert session.app.renderer._last_size == Size(rows=28, columns=104)
+        flushes.clear()
+        await asyncio.sleep(0.08)
+        assert flushes == []
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("typed", ["", "half typed"])
@@ -355,3 +367,172 @@ async def test_run_prompt_once_ends_on_event_wake_and_keeps_typed_text(typed: st
         )
 
     assert result == EventWakeCommand(buffer_text=typed)
+
+
+async def _assert_prompt_preserves_loop_sighup_handler() -> None:
+    import contextvars
+    import os
+    import signal
+    from types import SimpleNamespace
+
+    loop = asyncio.get_running_loop()
+    ctx_var: contextvars.ContextVar[str] = contextvars.ContextVar("sighup_ctx", default="unset")
+    hits: list[tuple[str, str]] = []
+
+    def existing_cb(tag: str) -> None:
+        hits.append((tag, ctx_var.get()))
+
+    tok = ctx_var.set("outer")
+    loop.add_signal_handler(signal.SIGHUP, existing_cb, "orig")
+    ctx_var.reset(tok)
+    try:
+        os.kill(os.getpid(), signal.SIGHUP)
+        await asyncio.sleep(0.05)
+        assert hits == [("orig", "outer")]
+
+        class _NormalSession:
+            def __init__(self) -> None:
+                self.app = SimpleNamespace(
+                    is_running=True,
+                    is_done=False,
+                    exit=lambda exception=None: None,
+                )
+                self.default_buffer = SimpleNamespace(text="")
+
+            async def prompt_async(self, *_args, pre_run=None, **_kwargs):
+                if pre_run is not None:
+                    pre_run()
+                return "hello"
+
+        result, _ = await input_runtime._prompt_async_result(
+            session=cast("PromptSession", _NormalSession()),
+            default_buffer="",
+            resolve_prompt_text=lambda: "❯ ",
+            prompt_end_state={"emitted": False},
+        )
+        assert result == "hello"
+
+        os.kill(os.getpid(), signal.SIGHUP)
+        await asyncio.sleep(0.05)
+        assert hits == [("orig", "outer"), ("orig", "outer")]
+
+        # Also verify SIGHUP during the prompt exits cleanly with EOFCommand
+        # and still leaves the loop handler intact afterward.
+        class _HangupSession:
+            def __init__(self) -> None:
+                self._exit_exc: BaseException | None = None
+                self._exited = asyncio.Event()
+                self.app = SimpleNamespace(
+                    is_running=True,
+                    is_done=False,
+                    exit=self._exit,
+                )
+                self.default_buffer = SimpleNamespace(text="")
+
+            def _exit(self, exception: BaseException | None = None) -> None:
+                self._exit_exc = exception
+                self.app.is_done = True
+                self._exited.set()
+
+            async def prompt_async(self, *_args, pre_run=None, **_kwargs):
+                if pre_run is not None:
+                    pre_run()
+                os.kill(os.getpid(), signal.SIGHUP)
+                await asyncio.wait_for(self._exited.wait(), timeout=2.0)
+                assert self._exit_exc is not None
+                raise self._exit_exc
+
+        eof_result, _ = await input_runtime._prompt_async_result(
+            session=cast("PromptSession", _HangupSession()),
+            default_buffer="",
+            resolve_prompt_text=lambda: "❯ ",
+            prompt_end_state={"emitted": False},
+        )
+        assert isinstance(eof_result, EOFCommand)
+        await asyncio.sleep(0.05)
+
+        count_before_final = len(hits)
+        os.kill(os.getpid(), signal.SIGHUP)
+        await asyncio.sleep(0.05)
+        assert len(hits) == count_before_final + 1
+        assert hits[-1] == ("orig", "outer")
+    finally:
+        loop.remove_signal_handler(signal.SIGHUP)
+
+
+@pytest.mark.asyncio
+async def test_prompt_async_result_preserves_existing_loop_sighup_handler() -> None:
+    import signal
+
+    if not hasattr(signal, "SIGHUP"):
+        pytest.skip("SIGHUP not available on this platform")
+    await _assert_prompt_preserves_loop_sighup_handler()
+
+
+def test_prompt_async_result_preserves_existing_uvloop_sighup_handler() -> None:
+    import signal
+
+    if not hasattr(signal, "SIGHUP"):
+        pytest.skip("SIGHUP not available on this platform")
+    uvloop = pytest.importorskip("uvloop")
+    uvloop.run(_assert_prompt_preserves_loop_sighup_handler())
+
+
+@pytest.mark.asyncio
+async def test_prompt_async_result_preserves_existing_os_sighup_handler() -> None:
+    import os
+    import signal
+    from types import SimpleNamespace
+
+    if not hasattr(signal, "SIGHUP"):
+        pytest.skip("SIGHUP not available on this platform")
+
+    class _NormalSession:
+        def __init__(self) -> None:
+            self.app = SimpleNamespace(
+                is_running=True,
+                is_done=False,
+                exit=lambda exception=None: None,
+            )
+            self.default_buffer = SimpleNamespace(text="")
+
+        async def prompt_async(self, *_args, pre_run=None, **_kwargs):
+            if pre_run is not None:
+                pre_run()
+            return "ok"
+
+    original = signal.getsignal(signal.SIGHUP)
+    try:
+        # 1. SIG_IGN without a loop handler is preserved.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        result, _ = await input_runtime._prompt_async_result(
+            session=cast("PromptSession", _NormalSession()),
+            default_buffer="",
+            resolve_prompt_text=lambda: "❯ ",
+            prompt_end_state={"emitted": False},
+        )
+        assert result == "ok"
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+
+        # 2. Custom OS-level callable without a loop handler is preserved and fires.
+        os_hits: list[int] = []
+
+        def custom_os_handler(signum: int, _frame: object) -> None:
+            os_hits.append(signum)
+
+        signal.signal(signal.SIGHUP, custom_os_handler)
+        os.kill(os.getpid(), signal.SIGHUP)
+        assert os_hits == [signal.SIGHUP]
+
+        result, _ = await input_runtime._prompt_async_result(
+            session=cast("PromptSession", _NormalSession()),
+            default_buffer="",
+            resolve_prompt_text=lambda: "❯ ",
+            prompt_end_state={"emitted": False},
+        )
+        assert result == "ok"
+        assert signal.getsignal(signal.SIGHUP) is custom_os_handler
+        os.kill(os.getpid(), signal.SIGHUP)
+        assert os_hits == [signal.SIGHUP, signal.SIGHUP]
+    finally:
+        signal.signal(signal.SIGHUP, original)

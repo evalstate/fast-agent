@@ -994,6 +994,25 @@ def test_session_resume_completion_excludes_current_session(
     assert current.info.name in export_names
 
 
+def test_session_resume_completion_preserves_long_title_for_wide_terminals(
+    tmp_path: Path, settings_override: Any
+) -> None:
+    home = tmp_path / "env"
+    settings_override({"home": str(home)}, reset_session_mgr=True)
+    manager = SessionManager(home_override=home)
+    long_title = (
+        "our goal is two-fold. first some context: 1) this is moon-landing, "
+        "the hugging face application repository"
+    )
+    target = manager.create_session(metadata={"title": long_title})
+    manager.create_session(metadata={"title": "current"})
+
+    completer = AgentCompleter(agents=["agent1"], session_manager=manager)
+    completions = list(completer._complete_session_ids("", include_current=False))
+    item = next(c for c in completions if c.text == target.info.name)
+    assert long_title in item.display_meta_text
+
+
 def _write_skill(skill_root: Path, name: str) -> None:
     skill_dir = skill_root / name
     skill_dir.mkdir(parents=True, exist_ok=True)

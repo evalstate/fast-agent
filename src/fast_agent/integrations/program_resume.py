@@ -21,9 +21,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from rich.file_proxy import FileProxy
-
-from fast_agent.ui.terminal_streams import TtyCapableStream, is_tty_stream
+from fast_agent.ui.terminal_streams import TtyCapableStream, emit_tty_control, unwrap_tty_stream
 from fast_agent.utils.env import is_truthy_env_value
 
 if TYPE_CHECKING:
@@ -51,10 +49,7 @@ def _resume_stream() -> TtyCapableStream | None:
         or os.environ.get("TERM", "").lower() == "dumb"
     ):
         return None
-    stream: object = sys.stdout
-    while isinstance(stream, FileProxy):
-        stream = stream.rich_proxied_file
-    return stream if is_tty_stream(stream) else None
+    return unwrap_tty_stream(sys.stdout, allow_control_fallback=True)
 
 
 def take_program_resume_token(env: MutableMapping[str, str] | None = None) -> str | None:
@@ -199,12 +194,7 @@ class ProgramResumeReporter:
         stream = _resume_stream()
         if stream is None:
             return False
-        try:
-            stream.write(sequence)
-            stream.flush()
-        except (OSError, ValueError):
-            return False
-        return True
+        return emit_tty_control(sequence, stream=stream, allow_control_fallback=True)
 
 
 _captured_token: str | None = None
