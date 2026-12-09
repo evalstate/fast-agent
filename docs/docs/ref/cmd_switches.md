@@ -190,10 +190,11 @@ fast-agent --local --attach screenshot.png -m "Describe this image"
 fast-agent --model-url http://localhost:8000
 fast-agent --model-url "https://<endpoint>.endpoints.huggingface.cloud" --model-api-key-env HF_TOKEN
 
-# Interactively discover llama.cpp models and import one as a local overlay
+# Interactively discover llama.cpp models (probes LLAMA_ARG_HOST/PORT, :9931, :8080 when --url is omitted)
 fast-agent model llamacpp
 
-# List discovered llama.cpp models
+# List discovered llama.cpp models (auto-probes local ports, or pass --url)
+fast-agent model llamacpp list
 fast-agent model llamacpp list --url http://localhost:9931
 ```
 

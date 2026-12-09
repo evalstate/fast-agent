@@ -34,6 +34,7 @@ from fast_agent.llm.llamacpp_discovery import (
     build_llamacpp_overlay_manifest,
     default_overlay_name_for_model,
     discover_llamacpp_models,
+    discover_local_llamacpp_catalog,
     interrogate_llamacpp_model,
     uniquify_overlay_name,
 )
@@ -118,12 +119,16 @@ def _llamacpp_env_option() -> str | None:
     return _opt_str(None, "--home", help_text="Override the base fast-agent home")
 
 
-def _llamacpp_url_option() -> str:
+def _llamacpp_url_option() -> str | None:
     return _opt_str(
-        DEFAULT_LLAMA_CPP_URL,
+        None,
         "--url",
         "--base-url",
-        help_text="llama.cpp server URL to interrogate. Root URLs are normalized to /v1 for runtime use.",
+        help_text=(
+            "llama.cpp server URL to interrogate. When omitted, probes "
+            "LLAMA_ARG_HOST/LLAMA_ARG_PORT, localhost:9931, and localhost:8080. "
+            "Root URLs are normalized to /v1 for runtime use."
+        ),
     )
 
 
@@ -806,7 +811,7 @@ class _LlamaCppPickerImportDefaults:
 @dataclass(frozen=True, slots=True)
 class _LlamaCppGroupOptions:
     env: str | None
-    url: str
+    url: str | None
     auth: str | None
     api_key_env: str | None
     secret_ref: str | None
@@ -837,7 +842,7 @@ def _store_llamacpp_group_options(
     ctx: typer.Context,
     *,
     env: str | None,
-    url: str,
+    url: str | None,
     auth: str | None,
     api_key_env: str | None,
     secret_ref: str | None,
@@ -877,9 +882,8 @@ def _inherit_llamacpp_group_option(
     return _LLAMACPP_STRING_GROUP_OPTION_READERS[option_name](payload)
 
 
-def _inherit_llamacpp_group_url(ctx: typer.Context, *, url: str) -> str:
-    inherited = _inherit_llamacpp_group_option(ctx, option_name="url", value=url)
-    return inherited if inherited is not None else url
+def _inherit_llamacpp_group_url(ctx: typer.Context, *, url: str | None) -> str | None:
+    return _inherit_llamacpp_group_option(ctx, option_name="url", value=url)
 
 
 def _inherit_llamacpp_group_bool_option(
@@ -1143,6 +1147,11 @@ def _llamacpp_catalog_json_payload(catalog: LlamaCppDiscoveryCatalog) -> dict[st
             {
                 "id": model.model_id,
                 "owned_by": model.owned_by,
+                **(
+                    {"runtime_context_window": model.runtime_context_window}
+                    if model.runtime_context_window is not None
+                    else {}
+                ),
                 "training_context_window": model.training_context_window,
             }
             for model in catalog.models
@@ -1151,11 +1160,8 @@ def _llamacpp_catalog_json_payload(catalog: LlamaCppDiscoveryCatalog) -> dict[st
 
 
 def _format_llamacpp_model_listing(model: LlamaCppModelListing) -> str:
-    context_label = (
-        f"ctx {model.training_context_window}"
-        if model.training_context_window is not None
-        else "ctx ?"
-    )
+    ctx = model.effective_context_window
+    context_label = f"ctx {ctx}" if ctx is not None else "ctx ?"
     return f"{model.model_id} ({context_label})"
 
 
@@ -1180,7 +1186,7 @@ async def _run_llamacpp_import(
     *,
     start_path: Path,
     home: str | Path | None,
-    url: str,
+    url: str | None,
     auth: LlamaCppAuthMode | None,
     api_key_env: str | None,
     secret_ref: str | None,
@@ -1200,9 +1206,16 @@ async def _run_llamacpp_import(
             api_key_env=api_key_env,
             secret_ref=secret_ref,
         )
-    catalog = await discover_llamacpp_models(
-        url=url,
-        api_key=interrogation_api_key,
+    catalog = (
+        await discover_local_llamacpp_catalog(
+            url=None,
+            api_key=interrogation_api_key,
+        )
+        if url is None
+        else await discover_llamacpp_models(
+            url=url,
+            api_key=interrogation_api_key,
+        )
     )
     selection = await _select_llamacpp_model(
         catalog=catalog,
@@ -1379,7 +1392,7 @@ def _run_llamacpp_noninteractive_command(
     *,
     ctx: typer.Context,
     env: str | None,
-    url: str,
+    url: str | None,
     auth: str | None,
     api_key_env: str | None,
     secret_ref: str | None,
@@ -1900,7 +1913,7 @@ def model_doctor(
 def model_llamacpp(
     ctx: typer.Context,
     env: str | None = _llamacpp_env_option(),
-    url: str = _llamacpp_url_option(),
+    url: str | None = _llamacpp_url_option(),
     auth: str | None = _llamacpp_auth_option(),
     api_key_env: str | None = _llamacpp_api_key_env_option(),
     secret_ref: str | None = _llamacpp_secret_ref_option(),
@@ -1971,7 +1984,7 @@ def model_llamacpp(
 def model_llamacpp_list(
     ctx: typer.Context,
     env: str | None = _llamacpp_env_option(),
-    url: str = _llamacpp_url_option(),
+    url: str | None = _llamacpp_url_option(),
     api_key_env: str | None = _llamacpp_api_key_env_option(discovery_only=True),
     secret_ref: str | None = _llamacpp_secret_ref_option(discovery_only=True),
     json_output: bool = typer.Option(
@@ -1994,7 +2007,12 @@ def model_llamacpp_list(
             secret_ref=secret_ref,
         )
         catalog = run_coroutine(
-            discover_llamacpp_models(
+            discover_local_llamacpp_catalog(
+                url=None,
+                api_key=command_context.interrogation_api_key,
+            )
+            if url is None
+            else discover_llamacpp_models(
                 url=url,
                 api_key=command_context.interrogation_api_key,
             )
@@ -2016,7 +2034,7 @@ def _resolve_llamacpp_import_options(
     ctx: typer.Context,
     *,
     env: str | None,
-    url: str,
+    url: str | None,
     auth: str | None,
     api_key_env: str | None,
     secret_ref: str | None,
@@ -2043,7 +2061,7 @@ def model_llamacpp_preview(
     ctx: typer.Context,
     model_id: str = typer.Argument(..., help="Model ID to preview as an overlay."),
     env: str | None = _llamacpp_env_option(),
-    url: str = _llamacpp_url_option(),
+    url: str | None = _llamacpp_url_option(),
     auth: str | None = _llamacpp_auth_option(),
     api_key_env: str | None = _llamacpp_api_key_env_option(),
     secret_ref: str | None = _llamacpp_secret_ref_option(),
@@ -2083,7 +2101,7 @@ def model_llamacpp_import(
     ctx: typer.Context,
     model_id: str = typer.Argument(..., help="Model ID to import as an overlay."),
     env: str | None = _llamacpp_env_option(),
-    url: str = _llamacpp_url_option(),
+    url: str | None = _llamacpp_url_option(),
     auth: str | None = _llamacpp_auth_option(),
     api_key_env: str | None = _llamacpp_api_key_env_option(),
     secret_ref: str | None = _llamacpp_secret_ref_option(),

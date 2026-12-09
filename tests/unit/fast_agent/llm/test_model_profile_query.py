@@ -603,3 +603,39 @@ def test_profile_passthrough_does_not_fall_back_to_wire_model_vision_capabilitie
     assert vision_info is not None
     assert vision_info.supports_vision is True
     assert vision_info.supports_mime("image/jpeg") is True
+
+
+@pytest.mark.parametrize(
+    "model_spec",
+    [
+        "generic.ggml-org/Inkling-2-Mini-GGUF:IQ4_NL",
+        "openresponses.ggml-org/Inkling-2-Mini-GGUF:IQ4_NL",
+    ],
+)
+def test_gguf_repo_quant_aliases_match_model_database_on_generic_and_openresponses(
+    model_spec: str,
+) -> None:
+    resolved = ModelFactory.resolve_model_spec(model_spec)
+    assert resolved.wire_model_name == "ggml-org/Inkling-2-Mini-GGUF:IQ4_NL"
+    assert resolved.model_params == ModelDatabase.MODELS["thinkingmachines/inkling-2-mini"]
+
+
+def test_generic_gguf_inkling2_shapes_custom_endpoint_reasoning_and_hf_route_unaffected() -> None:
+    from fast_agent.llm.provider.openai.llm_generic import GenericLLM
+
+    llm = ModelFactory.create_factory("generic.ggml-org/Inkling-2-Mini-GGUF:IQ4_NL?reasoning=high")(
+        agent=LlmAgent(AgentConfig(name="generic-inkling2")),
+        context=Context(),
+    )
+    assert isinstance(llm, GenericLLM)
+    req = llm._prepare_api_request(
+        [{"role": "user", "content": "hello"}],
+        None,
+        llm.default_request_params,
+    )
+    assert req["reasoning_effort"] == "high"
+
+    # HF :backend suffix must remain unaffected by GGUF quant-tag matching
+    hf_resolved = ModelFactory.resolve_model_spec("hf.Qwen/Qwen4-35B-A3B-FP8:novita")
+    assert hf_resolved.wire_model_name == "Qwen/Qwen4-35B-A3B-FP8:novita"
+    assert hf_resolved.model_params == ModelDatabase.MODELS["qwen/qwen4-35b-a3b-fp8"]

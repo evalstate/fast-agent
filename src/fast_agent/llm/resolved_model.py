@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -353,6 +354,12 @@ def _unset_request_defaults(
     }
 
 
+_GGUF_QUANT_TAG_RE = re.compile(
+    r":(?:iq[1-4]|q[2-8]|bf16|f16|f32|mxfp4|fp8|ud-)",
+    re.IGNORECASE,
+)
+
+
 def _looks_like_local_model_path(value: str) -> bool:
     stripped = value.strip()
     if not stripped:
@@ -364,6 +371,16 @@ def _looks_like_local_model_path(value: str) -> bool:
     return stripped.lower().endswith(".gguf")
 
 
+def _looks_like_gguf_model_ref(value: str) -> bool:
+    stripped = value.strip()
+    if not stripped:
+        return False
+    lower = stripped.lower()
+    if "-gguf" in lower or "_gguf" in lower or lower.endswith(".gguf"):
+        return True
+    return bool(_GGUF_QUANT_TAG_RE.search(stripped))
+
+
 def resolve_base_model_params(
     *,
     provider: Provider,
@@ -373,7 +390,11 @@ def resolve_base_model_params(
     if provider == Provider.HUGGINGFACE and ":" in model_name:
         model_name = model_name.rsplit(":", 1)[0]
     params = ModelDatabase.get_model_params(model_name, provider=provider)
-    if params is None and provider == Provider.GENERIC and _looks_like_local_model_path(model_name):
+    if (
+        params is None
+        and provider in {Provider.GENERIC, Provider.OPENRESPONSES}
+        and (_looks_like_local_model_path(model_name) or _looks_like_gguf_model_ref(model_name))
+    ):
         from fast_agent.llm.llamacpp_discovery import match_llamacpp_model_database_entry
 
         matched = match_llamacpp_model_database_entry(model_name.replace("\\", "/"))

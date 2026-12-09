@@ -667,7 +667,10 @@ def resolve_custom_endpoint_profile(
 ) -> HuggingFaceRouteProfile | None:
     """Resolve a direct/custom-endpoint route profile for a catalog or profiled model."""
     from fast_agent.llm.model_database import ModelDatabase
-    from fast_agent.llm.resolved_model import _looks_like_local_model_path
+    from fast_agent.llm.resolved_model import (
+        _looks_like_gguf_model_ref,
+        _looks_like_local_model_path,
+    )
     from fast_agent.llm.router_profiles import RouterRoute
 
     if profile_name:
@@ -694,7 +697,7 @@ def resolve_custom_endpoint_profile(
         if resolved is not None:
             return resolved
 
-    if _looks_like_local_model_path(model_name):
+    if _looks_like_local_model_path(model_name) or _looks_like_gguf_model_ref(model_name):
         from fast_agent.llm.llamacpp_discovery import match_llamacpp_model_database_entry
 
         matched = match_llamacpp_model_database_entry(model_name.replace("\\", "/"))
