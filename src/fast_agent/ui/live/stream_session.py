@@ -19,6 +19,7 @@ import signal
 import sys
 import time
 import uuid
+from collections import deque
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TextIO
@@ -27,7 +28,25 @@ from rich.text import Text
 
 from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.integrations.herdr_lifecycle import report_queued_input
-from fast_agent.ui.live.command_io import LIVE_EXTRA_COMMANDS
+from fast_agent.ui.live.command_io import (
+    LIVE_EXTRA_COMMANDS,
+    collect_prompt_history,
+    create_queue_sheet,
+    draft_token_style_slot,
+    extract_mentioned_paths,
+    format_draft_pill,
+    history_initial_query_for_draft,
+    is_leading_file_mention,
+    resolve_missing_draft_file_refs,
+    scan_draft_tokens,
+)
+from fast_agent.ui.live.composer_sheets import (
+    HistorySearchSheet,
+    HistorySelection,
+    QueueActionResult,
+    pop_last_user_queued_input,
+)
+from fast_agent.ui.live.find_file_sheet import FindFileResult, FindFileSheet
 from fast_agent.ui.live.frame_scheduler import FrameScheduler
 from fast_agent.ui.live.model import (
     ElicitationFieldSpec,
@@ -287,11 +306,14 @@ _CTRL_MAP: dict[str, str] = {
     "\x0b": "ctrl_k",
     "\x0c": "ctrl_l",
     "\x0f": "ctrl_o",
+    "\x10": "ctrl_p",
+    "\x12": "ctrl_r",
     "\x14": "ctrl_t",
     "\x15": "ctrl_u",
     "\x16": "ctrl_v",
     "\x17": "ctrl_w",
     "\x19": "ctrl_y",
+    "\x1a": "ctrl_z",
 }
 
 _CSI_MAP: dict[str, str] = {
@@ -306,6 +328,8 @@ _CSI_MAP: dict[str, str] = {
     "\x1b[1;5C": "ctrl_right",
     "\x1b[1;5D": "ctrl_left",
     "\x1b[127;3u": "alt_backspace",
+    "\x1b[13;2u": "shift_enter",
+    "\x1b[27;2;13~": "shift_enter",
     "\x1b[Z": "shift_tab",
     "\x1b[1;2Z": "shift_tab",
     "\x1b[H": "home",
@@ -591,6 +615,18 @@ class StreamSession:
         self._history: list[str] = list(initial_history)
         self._history_idx: int | None = None
         self._history_draft: str = ""
+        self._undo_stack: deque[tuple[str, int]] = deque(maxlen=200)
+        self._redo_stack: list[tuple[str, int]] = []
+        self._missing_file_refs: frozenset[str] = frozenset()
+        self._missing_checked_text: str = ""
+        self._missing_pending_text: str | None = None
+        self._missing_check_task: asyncio.Task[None] | None = None
+        if self.reducer is not None and hasattr(self.reducer, "add_file_touched_listener"):
+            self.reducer.add_file_touched_listener(self._completion_adapter.record_agent_touched)
+        if self.reducer is not None and hasattr(self.reducer, "add_file_mutated_listener"):
+            self.reducer.add_file_mutated_listener(
+                lambda _p: self._completion_adapter.invalidate_paths()
+            )
 
         # Lifecycle & turn execution state
         self._running: bool = False
@@ -972,7 +1008,7 @@ class StreamSession:
         # Hide single exact-match leaf command unless explicitly requested
         if (
             len(cands) == 1
-            and not requested
+            and not is_requested
             and cands[0].text.rstrip(" ") == before[cands[0].start : cands[0].end]
         ):
             return ([], ghost)
@@ -1018,7 +1054,6 @@ class StreamSession:
         g = self._glyphs
         muted = resolve_style("muted", no_color=self._no_color)
         text_s = resolve_style("text", no_color=self._no_color)
-        chip_s = resolve_style("role.peer", no_color=self._no_color)
         busy = self._is_turn_running()
         is_bang = self._buffer.lstrip().startswith("!")
         external_wake_idle = (
@@ -1055,20 +1090,57 @@ class StreamSession:
                 return [(f"{prefix_ansi}{CURSOR_MARKER}{ph_ansi}", True)]
             return [(f"{prefix_ansi}{CURSOR_MARKER}", True)]
 
-        def _append_styled_draft(dst: Text, segment: str) -> None:
-            # Highlight ^mention:... attachment/tool/resource tokens in cyan
+        self._schedule_missing_file_check()
+
+        def _build_styled_line(
+            segment: str,
+            *,
+            is_first_line: bool = False,
+            cursor_offset: int | None = None,
+        ) -> Text:
+            dst = Text()
             pos = 0
-            for m in re.finditer(r"\^[a-zA-Z0-9_.-]+:\S+", segment):
-                if m.start() > pos:
-                    dst.append(segment[pos : m.start()], style=text_s)
-                dst.append(m.group(0), style=chip_s)
-                pos = m.end()
+            for tok in scan_draft_tokens(
+                segment,
+                is_first_line=is_first_line,
+                cursor_offset=cursor_offset,
+                missing_refs=self._missing_file_refs,
+            ):
+                if tok.start > pos:
+                    dst.append(segment[pos : tok.start], style=text_s)
+                tok_style = resolve_style(
+                    draft_token_style_slot(tok.kind), no_color=self._no_color
+                )
+                dst.append(segment[tok.start : tok.end], style=tok_style)
+                pos = tok.end
             if pos < len(segment):
                 dst.append(segment[pos:], style=text_s)
+            return dst
+
+        def _append_styled_draft(dst: Text, segment: str, *, is_first_line: bool = False) -> None:
+            dst.append_text(_build_styled_line(segment, is_first_line=is_first_line))
 
         clamped_cursor = max(0, min(self._cursor, len(self._buffer)))
         raw_lines = self._buffer.split("\n")
         out: list[TailLine] = []
+        draft_pill = format_draft_pill(
+            self._buffer,
+            no_color=self._no_color,
+            ascii_mode=(g is ASCII_GLYPHS),
+            cursor_offset=clamped_cursor,
+            missing_refs=self._missing_file_refs,
+        )
+        if draft_pill is not None:
+            pill_line = Text("  ")
+            pill_line.append_text(draft_pill)
+            out.append(
+                (
+                    render_text_ansi16(
+                        truncate_text_cells(pill_line, safe_cols), no_color=self._no_color
+                    ),
+                    True,
+                )
+            )
         char_offset = 0
         marker_placed = False
 
@@ -1084,20 +1156,26 @@ class StreamSession:
                 col_in_line = clamped_cursor - line_start
                 before_str = ln[:col_in_line]
                 after_str = ln[col_in_line:]
+                styled_ln = _build_styled_line(
+                    ln,
+                    is_first_line=(i == 0),
+                    cursor_offset=col_in_line,
+                )
                 left_t = Text()
                 left_t.append_text(lead_t)
-                if before_str:
-                    _append_styled_draft(left_t, before_str)
+                if col_in_line > 0:
+                    left_t.append_text(styled_ln[:col_in_line])
                 right_t = Text()
                 if after_str:
-                    _append_styled_draft(right_t, after_str)
+                    right_t.append_text(styled_ln[col_in_line:])
                 if not after_str and i == 0 and len(raw_lines) == 1:
                     _, ghost = self._query_completions()
                     if ghost:
+                        display_ghost = ghost if ghost.startswith(" ") else f"  {ghost}"
                         rem_cols = max(0, safe_cols - len(lead_t.plain) - len(before_str) - 1)
                         if rem_cols >= 6:
                             right_t.append_text(
-                                truncate_text_cells(Text(ghost, style=muted), rem_cols)
+                                truncate_text_cells(Text(display_ghost, style=muted), rem_cols)
                             )
                 left_ansi = render_text_ansi16(left_t, no_color=self._no_color)
                 right_ansi = render_text_ansi16(right_t, no_color=self._no_color)
@@ -1108,7 +1186,7 @@ class StreamSession:
                 row_t = Text()
                 row_t.append_text(lead_t)
                 if ln:
-                    _append_styled_draft(row_t, ln)
+                    _append_styled_draft(row_t, ln, is_first_line=(i == 0))
                 out.append((render_text_ansi16(row_t, no_color=self._no_color), False))
             char_offset = line_end + 1  # +1 for '\n'
 
@@ -1174,7 +1252,7 @@ class StreamSession:
         if cands:
             max_rows = 5 if self.renderer.rows < 20 else 7
             rendered = layout_frame(
-                completion_frame(cands, self._menu_idx),
+                completion_frame(cands, self._menu_idx, cols=self.renderer.cols),
                 self.renderer.cols,
                 max_rows,
                 glyphs=self._glyphs,
@@ -1515,20 +1593,81 @@ class StreamSession:
     # Tab completion, shortcuts, Ctrl+Y copy, F4 inspector, Ctrl+O transcript
     # ------------------------------------------------------------------
 
+    def _record_undo(self) -> None:
+        snap = (self._buffer, self._cursor)
+        if not self._undo_stack or self._undo_stack[-1] != snap:
+            self._undo_stack.append(snap)
+        self._redo_stack.clear()
+
+    def _undo_buffer(self) -> bool:
+        if not self._undo_stack:
+            return False
+        self._redo_stack.append((self._buffer, self._cursor))
+        prev_buf, prev_cur = self._undo_stack.pop()
+        self._buffer = prev_buf
+        self._cursor = max(0, min(prev_cur, len(prev_buf)))
+        self._menu_idx = None
+        self._menu_dismissed_buf = None
+        return True
+
+    def _redo_buffer(self) -> bool:
+        if not self._redo_stack:
+            return False
+        self._undo_stack.append((self._buffer, self._cursor))
+        next_buf, next_cur = self._redo_stack.pop()
+        self._buffer = next_buf
+        self._cursor = max(0, min(next_cur, len(next_buf)))
+        self._menu_idx = None
+        self._menu_dismissed_buf = None
+        return True
+
+    def _splice_token_at_cursor(self, token: str) -> None:
+        self._record_undo()
+        before = self._buffer[: self._cursor]
+        after = self._buffer[self._cursor :]
+        lead = " " if before and not before[-1].isspace() else ""
+        insert = f"{lead}{token}"
+        self._buffer = before + insert + after
+        self._cursor = len(before) + len(insert)
+        self._menu_idx = None
+        self._menu_dismissed_buf = None
+        self._force_path_menu = False
+
     def _apply_tab_completion(self) -> None:
         cands, _ = self._query_completions(requested=True)
         if not cands:
             self._schedule_async_completion_warmup()
             return
-        new_buf, new_cur = CompletionAdapter.apply_candidate(
-            self._buffer, self._cursor, cands, self._menu_idx
+        edit = CompletionAdapter.resolve_edit(self._buffer, self._cursor, cands, self._menu_idx)
+        if edit is None:
+            return
+        start, end, replacement = edit
+        eff_idx = 0 if self._menu_idx is None else (self._menu_idx % len(cands))
+        accepted_cand = cands[eff_idx]
+        is_lcp_step = (
+            len(cands) > 1 and self._menu_idx is None and replacement != accepted_cand.text
         )
+        if is_lcp_step:
+            keep_dir_drill = replacement.endswith("/") or any(
+                c.kind == "file" or c.is_dir for c in cands
+            )
+        else:
+            keep_dir_drill = CompletionAdapter.is_directory_candidate(accepted_cand) or (
+                replacement.endswith("/") and not replacement.lstrip().startswith("/")
+            )
+        new_buf = self._buffer[:start] + replacement + self._buffer[end:]
+        new_cur = start + len(replacement)
+        if new_buf != self._buffer:
+            self._record_undo()
         self._buffer = new_buf
         self._cursor = new_cur
         self._menu_idx = None
         self._menu_dismissed_buf = None
-        self._force_path_menu = False
+        self._warmed_completions = None
+        self._force_path_menu = bool(keep_dir_drill)
         self._flash_toast(None)
+        if self._force_path_menu:
+            self._query_completions(requested=True)
         self._schedule_async_completion_warmup()
 
     def _invoke_cycle_shortcut(self, cb: Callable[[], str | None] | None) -> None:
@@ -1550,6 +1689,7 @@ class StreamSession:
         except Exception:
             cleared = re.sub(r"\s*\^(?:file|url):\S+", "", self._buffer)
         if cleared != self._buffer:
+            self._record_undo()
             self._buffer = cleared
             self._cursor = min(self._cursor, len(self._buffer))
             self._flash_toast("attachments cleared")
@@ -1588,14 +1728,78 @@ class StreamSession:
             self._flash_toast(f"clipboard image: {exc}")
         self._redraw(force=True)
 
+    def _schedule_missing_file_check(self) -> None:
+        buf = self._buffer
+        if "^file:" not in buf.lower():
+            if self._missing_check_task is not None and not self._missing_check_task.done():
+                self._missing_check_task.cancel()
+            self._missing_file_refs = frozenset()
+            self._missing_checked_text = buf
+            self._missing_pending_text = None
+            return
+        if buf == self._missing_checked_text or buf == self._missing_pending_text:
+            return
+        if self._missing_check_task is not None and not self._missing_check_task.done():
+            self._missing_check_task.cancel()
+        snap = buf
+        self._missing_pending_text = snap
+        cwd = self._completion_adapter.path_index.cwd
+
+        async def _check() -> None:
+            missing = await asyncio.to_thread(resolve_missing_draft_file_refs, snap, cwd=cwd)
+            if self._missing_pending_text == snap:
+                self._missing_pending_text = None
+            if not self._running or self._stopping or self._buffer != snap:
+                return
+            self._missing_checked_text = snap
+            if missing != self._missing_file_refs:
+                self._missing_file_refs = missing
+                self._redraw(force=True)
+
+        with suppress(RuntimeError):
+            self._missing_check_task = asyncio.create_task(_check())
+
+    def _apply_editor_outcome(self, outcome: Any) -> None:
+        from fast_agent.ui.prompt.editor import EditorOutcome
+
+        if isinstance(outcome, EditorOutcome):
+            if outcome.error:
+                self._flash_toast(outcome.error)
+                return
+            if outcome.aborted:
+                self._flash_toast("edit cancelled · draft unchanged")
+                return
+            if outcome.changed:
+                self._record_undo()
+                self._buffer = outcome.text
+                self._cursor = max(0, min(outcome.cursor, len(self._buffer)))
+                self._menu_idx = None
+                self._menu_dismissed_buf = None
+                self._force_path_menu = False
+                if outcome.cleared:
+                    self._flash_toast("draft cleared in editor · Ctrl+Z undo")
+                elif outcome.editor_label:
+                    self._flash_toast(f"edited in {outcome.editor_label} · Ctrl+Z undo")
+            return
+        if isinstance(outcome, str):
+            if outcome != self._buffer:
+                self._record_undo()
+            self._buffer = outcome
+            self._cursor = len(outcome)
+            self._menu_idx = None
+            self._menu_dismissed_buf = None
+            self._force_path_menu = False
+
     async def _handle_external_editor(self) -> None:
         loop = self._loop or asyncio.get_running_loop()
         if self._editor_fn is not None:
-            edited = self._editor_fn(self._buffer)
-            self._buffer = edited
-            self._cursor = len(edited)
+            result = self._editor_fn(self._buffer)
+            self._apply_editor_outcome(result)
             self._redraw(force=True)
             return
+
+        from fast_agent.ui.prompt.editor import edit_text_in_editor
+
         if self._resolve_tty_fd() is None:
             # Headless fallback: standard emacs end-of-line
             line_end = self._buffer.find("\n", self._cursor)
@@ -1608,21 +1812,28 @@ class StreamSession:
         with suppress(Exception):
             self.renderer.clear_tail()
         self._leave_raw_mode(loop)
+        outcome: Any = None
+        err_msg: str | None = None
         try:
-            from fast_agent.ui.prompt.editor import get_text_from_editor
-
-            edited = await asyncio.to_thread(get_text_from_editor, self._buffer)
-            self._buffer = edited
-            self._cursor = len(edited)
+            outcome = await asyncio.to_thread(
+                edit_text_in_editor, self._buffer, cursor=self._cursor
+            )
         except Exception as exc:
-            self._flash_toast(f"editor error: {exc}")
+            err_msg = f"editor error: {exc}"
         finally:
             size = self._query_terminal_size()
             self._suspended_for_overlay = False
             self._enter_raw_mode(loop)
             with suppress(Exception):
                 self._write_raw("\r\x1b[J")
+            with suppress(OSError):
+                self.renderer.flush_sealed(self.store)
+            if err_msg is not None:
+                self._flash_toast(err_msg)
+            elif outcome is not None:
+                self._apply_editor_outcome(outcome)
             self._apply_terminal_size(size.columns, size.lines)
+            self._redraw(force=True)
 
     async def run_interactive_shell(self, payload: Any) -> Any:
         """Suspend raw mode and run an interactive `!` subshell or TTY command."""
@@ -1770,16 +1981,90 @@ class StreamSession:
     def _pop_last_user_queued_text(self) -> str | None:
         if not self.store.queued_inputs:
             return None
-        for q_i in range(len(self.store.queued_inputs) - 1, -1, -1):
-            if self.store.queued_inputs[q_i].source == "user":
-                if self.reducer is not None:
-                    popped = self.reducer.remove_queued_input(q_i)
-                    return popped.text if popped is not None else None
-                popped = self.store.queued_inputs.pop(q_i)
-                report_queued_input(len(self.store.queued_inputs))
-                self.store.notify()
-                return popped.text
-        return None
+        popped = pop_last_user_queued_input(self.store.queued_inputs, self.reducer)
+        if popped is not None and self.reducer is None:
+            report_queued_input(len(self.store.queued_inputs))
+            self.store.notify()
+        return popped
+
+    def _collected_history(self) -> list[str]:
+        return collect_prompt_history(self._history, self.store)
+
+    def _handle_open_find_file(self) -> None:
+        if self._active_sheet is not None or self._elicitation_state is not None:
+            return
+
+        async def _pick() -> None:
+            path_index = self._completion_adapter.path_index
+            sheet = FindFileSheet(path_index, no_color=self._no_color)
+            refresh_task: asyncio.Task[None] | None = None
+            if not path_index.loaded or getattr(path_index, "dirty", False):
+
+                async def _refresh_in_bg() -> None:
+                    await path_index.refresh_async()
+                    active = self._active_sheet
+                    if active is not None and active.sheet is sheet:
+                        refresh_fn = getattr(sheet, "refresh_results", None)
+                        if callable(refresh_fn):
+                            refresh_fn()
+                        self._redraw(force=True)
+
+                refresh_task = asyncio.create_task(_refresh_in_bg())
+            try:
+                result = await self.run_sheet(sheet)
+            finally:
+                if refresh_task is not None and not refresh_task.done():
+                    refresh_task.cancel()
+            if isinstance(result, FindFileResult):
+                self._splice_token_at_cursor(result.token)
+                self._completion_adapter.record_mentioned(result.path)
+                self._redraw(force=True)
+
+        asyncio.create_task(_pick())
+
+    def _handle_open_history_search(self) -> None:
+        if self._active_sheet is not None or self._elicitation_state is not None:
+            return
+        initial_query = history_initial_query_for_draft(self._buffer)
+        history = self._collected_history()
+
+        async def _pick() -> None:
+            sel = await self.run_sheet(
+                HistorySearchSheet(history, initial_query=initial_query)
+            )
+            if isinstance(sel, HistorySelection):
+                self._record_undo()
+                self._buffer = sel.text
+                self._cursor = len(sel.text)
+                self._menu_idx = None
+                self._menu_dismissed_buf = None
+                self._force_path_menu = False
+                if sel.submit_now:
+                    self._submit_current_buffer()
+                else:
+                    self._redraw(force=True)
+
+        asyncio.create_task(_pick())
+
+    def _handle_open_queue_sheet(self) -> None:
+        if self._active_sheet is not None or self._elicitation_state is not None:
+            return
+
+        async def _open_q() -> None:
+            res = await self.run_sheet(create_queue_sheet(self.store, self.reducer))
+            if isinstance(res, QueueActionResult) and res.action == "edit":
+                self._record_undo()
+                if self._buffer.strip():
+                    self._buffer = f"{self._buffer}\n{res.text}"
+                else:
+                    self._buffer = res.text
+                self._cursor = len(self._buffer)
+                self._menu_idx = None
+                self._menu_dismissed_buf = None
+                self._force_path_menu = False
+                self._redraw(force=True)
+
+        asyncio.create_task(_open_q())
 
     def _start_turn(self, prompt_text: Any) -> None:
         if self._submit_turn is None:
@@ -1867,6 +2152,7 @@ class StreamSession:
         if task is not self._active_turn_task:
             return
         self._active_turn_task = None
+        self._completion_adapter.invalidate_paths()
         # Drain queued inputs FIFO before returning to idle prompt!
         if self._running and not self._should_exit and self.store.queued_inputs:
             next_text = self._pop_next_queued_text()
@@ -1890,9 +2176,13 @@ class StreamSession:
         self._menu_dismissed_buf = None
         self._force_path_menu = False
         self._help_open = False
+        for mentioned_path in extract_mentioned_paths(submitted):
+            self._completion_adapter.record_mentioned(mentioned_path)
         self._history.append(submitted)
         self._history_idx = None
         self._history_draft = ""
+        self._undo_stack.clear()
+        self._redo_stack.clear()
         self._flash_toast(None)
 
         if self._is_turn_running():
@@ -1913,7 +2203,16 @@ class StreamSession:
                     asyncio.create_task(_run_immediate())
                 else:
                     self._enqueue_input(submitted, source="user", sender=None)
-                    if s_strip.startswith(("/", "!", "@", "#")):
+                    leading_file = is_leading_file_mention(
+                        s_strip,
+                        known_agents=self._completion_adapter.completer.agents,
+                        cwd=self._completion_adapter.path_index.cwd,
+                    )
+                    if s_strip.startswith(("/", "!", "@")) or (
+                        s_strip.startswith("#")
+                        and not s_strip.startswith("###")
+                        and not leading_file
+                    ):
                         cmd_head = s_strip.split(None, 1)[0]
                         self._flash_toast(f"queued {cmd_head} · runs after turn · ↑ edit")
                         self._redraw(force=True)
@@ -1987,6 +2286,7 @@ class StreamSession:
                         paste_toast = "attached image"
                 else:
                     paste_toast = unsupported_image_paste_message(text)
+        self._record_undo()
         self._buffer = self._buffer[: self._cursor] + text + self._buffer[self._cursor :]
         self._cursor += len(text)
         self._menu_idx = None
@@ -2002,10 +2302,13 @@ class StreamSession:
             self._redraw(force=True)
             return
         self._help_open = False
+        self._record_undo()
         self._buffer = self._buffer[: self._cursor] + event.text + self._buffer[self._cursor :]
         self._cursor += len(event.text)
         self._menu_idx = None
         self._menu_dismissed_buf = None
+        if any(ch.isspace() for ch in event.text):
+            self._force_path_menu = False
         self._flash_toast(None)
         self._schedule_async_completion_warmup()
         self._redraw(force=True)
@@ -2028,6 +2331,40 @@ class StreamSession:
             return True
 
         if not menu_candidates:
+            return False
+
+        if name == "ctrl_a":
+            if self._cursor <= 0 or self._buffer[self._cursor - 1].isspace():
+                return False
+            eff_idx = 0 if self._menu_idx is None else (self._menu_idx % len(menu_candidates))
+            active_cand = menu_candidates[eff_idx]
+            if not (active_cand.start <= self._cursor <= active_cand.end):
+                return False
+            dir_check = getattr(CompletionAdapter, "is_directory_upgrade_target", None)
+            is_dir_target = (
+                bool(dir_check(self._buffer, self._cursor, menu_candidates, self._menu_idx))
+                if callable(dir_check)
+                else CompletionAdapter.is_directory_candidate(active_cand)
+            )
+            if is_dir_target:
+                self._flash_toast("^A attaches files only")
+                self._redraw(force=True)
+                return True
+            edit = CompletionAdapter.resolve_attach_upgrade(
+                self._buffer, self._cursor, menu_candidates, self._menu_idx
+            )
+            if edit is not None:
+                start, end, replacement = edit
+                self._record_undo()
+                self._buffer = self._buffer[:start] + replacement + self._buffer[end:]
+                self._cursor = start + len(replacement)
+                self._menu_idx = None
+                self._menu_dismissed_buf = None
+                self._force_path_menu = False
+                self._warmed_completions = None
+                self._flash_toast("attached as ^file: · Ctrl+Z undo")
+                self._redraw(force=True)
+                return True
             return False
 
         if name == "enter" and self._menu_idx is not None:
@@ -2074,6 +2411,7 @@ class StreamSession:
     def _handle_composer_key(self, name: str) -> bool:
         if name == "enter":
             if self._multiline_mode:
+                self._record_undo()
                 self._buffer = self._buffer[: self._cursor] + "\n" + self._buffer[self._cursor :]
                 self._cursor += 1
                 self._redraw(force=True)
@@ -2081,29 +2419,49 @@ class StreamSession:
             self._submit_current_buffer()
             return True
 
+        if name == "shift_enter":
+            self._record_undo()
+            self._buffer = self._buffer[: self._cursor] + "\n" + self._buffer[self._cursor :]
+            self._cursor += 1
+            self._force_path_menu = False
+            self._redraw(force=True)
+            return True
+
         if name in ("ctrl_j", "alt_enter"):
             if self._multiline_mode:
                 self._submit_current_buffer()
                 return True
+            self._record_undo()
             self._buffer = self._buffer[: self._cursor] + "\n" + self._buffer[self._cursor :]
             self._cursor += 1
+            self._force_path_menu = False
             self._redraw(force=True)
             return True
 
         if name == "backspace":
             self._help_open = False
             if self._cursor > 0:
+                self._record_undo()
+                deleted_ch = self._buffer[self._cursor - 1]
                 self._buffer = self._buffer[: self._cursor - 1] + self._buffer[self._cursor :]
                 self._cursor -= 1
                 self._menu_idx = None
                 self._menu_dismissed_buf = None
+                self._warmed_completions = None
                 if not self._buffer:
+                    self._force_path_menu = False
+                elif deleted_ch == "/" and self._cursor > 0 and not self._buffer[self._cursor - 1].isspace():
+                    self._force_path_menu = True
+                elif self._force_path_menu and (
+                    self._cursor == 0 or self._buffer[self._cursor - 1].isspace()
+                ):
                     self._force_path_menu = False
                 self._redraw(force=True)
             return True
 
         if name == "delete":
             if self._cursor < len(self._buffer):
+                self._record_undo()
                 self._buffer = self._buffer[: self._cursor] + self._buffer[self._cursor + 1 :]
                 self._menu_idx = None
                 self._menu_dismissed_buf = None
@@ -2122,6 +2480,52 @@ class StreamSession:
                 self._redraw(force=True)
             return True
 
+        if name in ("ctrl_left", "alt_left", "alt_b"):
+            i = self._cursor
+            while i > 0 and self._buffer[i - 1].isspace():
+                i -= 1
+            while i > 0 and not self._buffer[i - 1].isspace():
+                i -= 1
+            self._cursor = i
+            self._redraw(force=True)
+            return True
+
+        if name in ("ctrl_right", "alt_right", "alt_f"):
+            i = self._cursor
+            n = len(self._buffer)
+            while i < n and not self._buffer[i].isspace():
+                i += 1
+            while i < n and self._buffer[i].isspace():
+                i += 1
+            self._cursor = i
+            self._redraw(force=True)
+            return True
+
+        if name == "alt_d":
+            i = self._cursor
+            n = len(self._buffer)
+            while i < n and self._buffer[i].isspace():
+                i += 1
+            while i < n and not self._buffer[i].isspace():
+                i += 1
+            if i > self._cursor:
+                self._record_undo()
+                self._buffer = self._buffer[: self._cursor] + self._buffer[i:]
+                self._menu_idx = None
+                self._menu_dismissed_buf = None
+                self._redraw(force=True)
+            return True
+
+        if name == "ctrl_z":
+            if self._undo_buffer():
+                self._redraw(force=True)
+            return True
+
+        if name == "alt_z":
+            if self._redo_buffer() or self._undo_buffer():
+                self._redraw(force=True)
+            return True
+
         if name in ("home", "ctrl_a"):
             line_start = self._buffer.rfind("\n", 0, self._cursor)
             self._cursor = 0 if line_start == -1 else line_start + 1
@@ -2137,25 +2541,45 @@ class StreamSession:
         if name == "ctrl_u":
             line_start = self._buffer.rfind("\n", 0, self._cursor)
             cut_from = 0 if line_start == -1 else line_start + 1
+            if cut_from < self._cursor:
+                self._record_undo()
             self._buffer = self._buffer[:cut_from] + self._buffer[self._cursor :]
             self._cursor = cut_from
             self._menu_idx = None
+            self._force_path_menu = False
             self._redraw(force=True)
             return True
 
         if name == "ctrl_k":
             line_end = self._buffer.find("\n", self._cursor)
             cut_to = len(self._buffer) if line_end == -1 else line_end
+            if cut_to > self._cursor:
+                self._record_undo()
             self._buffer = self._buffer[: self._cursor] + self._buffer[cut_to:]
             self._redraw(force=True)
             return True
 
         if name == "ctrl_w":
+            new_buf, new_cur, consumed = CompletionAdapter.pop_path_segment_backward(
+                self._buffer, self._cursor
+            )
+            if consumed:
+                self._record_undo()
+                self._buffer = new_buf
+                self._cursor = new_cur
+                self._menu_idx = None
+                self._menu_dismissed_buf = None
+                self._warmed_completions = None
+                self._force_path_menu = True
+                self._redraw(force=True)
+                return True
             i = self._cursor
             while i > 0 and self._buffer[i - 1].isspace():
                 i -= 1
             while i > 0 and not self._buffer[i - 1].isspace():
                 i -= 1
+            if i < self._cursor:
+                self._record_undo()
             self._buffer = self._buffer[:i] + self._buffer[self._cursor :]
             self._cursor = i
             self._menu_idx = None
@@ -2171,6 +2595,8 @@ class StreamSession:
                 self._buffer[i - 1].isspace() or self._buffer[i - 1] in _word_delims
             ):
                 i -= 1
+            if i < self._cursor:
+                self._record_undo()
             self._buffer = self._buffer[:i] + self._buffer[self._cursor :]
             self._cursor = i
             self._menu_idx = None
@@ -2236,6 +2662,25 @@ class StreamSession:
     async def _handle_shortcut_key(self, name: str) -> bool:
         if name == "ctrl_e":
             await self._handle_external_editor()
+            return True
+
+        if name == "ctrl_p":
+            self._handle_open_find_file()
+            return True
+
+        if name == "ctrl_r":
+            self._handle_open_history_search()
+            return True
+
+        if name == "alt_q":
+            self._handle_open_queue_sheet()
+            return True
+
+        if name == "alt_r":
+            if not self._tty_hung_up:
+                with suppress(Exception):
+                    self.renderer.clear_tail()
+            self._redraw(force=True)
             return True
 
         if name == "shift_tab":

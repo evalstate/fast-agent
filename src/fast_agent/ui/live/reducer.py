@@ -9,7 +9,7 @@ import mimetypes
 import os
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
@@ -582,6 +582,54 @@ class ActivityReducer:
         self._process_commands: dict[str, str] = {}
         self._last_hop_by_agent_model: dict[tuple[str, str], RequestInferenceMetrics] = {}
         self._turn_image_digests: set[str] = set()
+        self._file_touched_listeners: list[Callable[[str], None]] = []
+        self._file_mutated_listeners: list[Callable[[str], None]] = []
+
+    def add_file_touched_listener(self, listener: Callable[[str], None]) -> None:
+        if listener not in self._file_touched_listeners:
+            self._file_touched_listeners.append(listener)
+
+    def add_file_mutated_listener(self, listener: Callable[[str], None]) -> None:
+        if listener not in self._file_mutated_listeners:
+            self._file_mutated_listeners.append(listener)
+
+    def _maybe_record_touched_file(
+        self, tool_name: str, args: Mapping[str, Any] | None
+    ) -> None:
+        if (
+            not self._file_touched_listeners and not self._file_mutated_listeners
+        ) or not isinstance(args, Mapping):
+            return
+        lower = tool_name.lower()
+        mutating_tools = (
+            "edit_file",
+            "write_text_file",
+            "apply_patch",
+            "write_file",
+            "create_file",
+            "save_file",
+            "replace_in_file",
+            "patch_file",
+            "str_replace",
+        )
+        is_mutating = lower in mutating_tools
+        if not is_mutating and lower not in ("read_text_file", "read_file"):
+            return
+        raw_path = args.get("path") or args.get("file_path") or args.get("filename")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return
+        path_str = raw_path.strip()
+        for listener in list(self._file_touched_listeners):
+            try:
+                listener(path_str)
+            except Exception:
+                pass
+        if is_mutating:
+            for listener in list(self._file_mutated_listeners):
+                try:
+                    listener(path_str)
+                except Exception:
+                    pass
 
     def _next_id(self, prefix: str) -> str:
         self._item_seq += 1
@@ -1230,6 +1278,43 @@ class ActivityReducer:
             self.store.notify()
         return removed
 
+    def remove_queued_input_by_id(
+        self,
+        queue_id: str,
+        *,
+        require_user: bool = True,
+        notify: bool = True,
+    ) -> QueuedInputMessage | None:
+        for idx, item in enumerate(self.store.queued_inputs):
+            if item.queue_id == queue_id:
+                if require_user and item.source != "user":
+                    return None
+                removed = self.store.queued_inputs.pop(idx)
+                report_queued_input(len(self.store.queued_inputs))
+                if notify:
+                    self.store.notify()
+                return removed
+        return None
+
+    def reorder_queued_input_by_id(
+        self,
+        queue_id: str,
+        delta: int,
+        *,
+        notify: bool = True,
+    ) -> bool:
+        queued = self.store.queued_inputs
+        for idx, item in enumerate(queued):
+            if item.queue_id == queue_id:
+                target = idx + delta
+                if target < 0 or target >= len(queued):
+                    return False
+                queued[idx], queued[target] = queued[target], queued[idx]
+                if notify:
+                    self.store.notify()
+                return True
+        return False
+
     def append_mid_turn_input(
         self,
         raw_text: str,
@@ -1735,6 +1820,7 @@ class ActivityReducer:
         )
 
         enriched_args = self._enrich_process_args(clean_tool, args)
+        self._maybe_record_touched_file(clean_tool, enriched_args)
         if call_id in self._child_calls_by_id:
             cell_existing, existing = self._child_calls_by_id[call_id]
             if clean_server and not existing.server_name:
@@ -2129,6 +2215,7 @@ class ActivityReducer:
             sanitize_display_text(server_name, preserve_newlines=False) if server_name else None
         )
         enriched_args = self._enrich_process_args(tool_name, args)
+        self._maybe_record_touched_file(tool_name, enriched_args)
         verb, raw_subject = _infer_tool_verb_and_subject(tool_name, enriched_args, server_name)
         subject = sanitize_display_text(raw_subject, preserve_newlines=False)
 

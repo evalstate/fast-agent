@@ -23,6 +23,7 @@ _ALWAYS_IMMEDIATE_HEADS: frozenset[str] = frozenset(
         "/commands",
         "/check",
         "/warm",
+        "/queue",
     }
 )
 

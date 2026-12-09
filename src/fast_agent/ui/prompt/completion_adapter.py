@@ -11,19 +11,32 @@ import asyncio
 import os
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import unquote
+
+from rich.cells import cell_len
 
 from fast_agent.commands.command_catalog import (
     get_command_action_spec,
     get_command_spec,
 )
 from fast_agent.mcp.connect_targets import mcp_connect_flag_descriptions
+from fast_agent.ui.prompt.attachment_tokens import encode_local_attachment_reference
 from fast_agent.ui.prompt.completer import AgentCompleter
+from fast_agent.ui.prompt.path_index import (
+    PathIndex,
+    PathMatch,
+    elide_path_segments,
+    format_file_size,
+)
 from fast_agent.ui.sheet_primitives import SheetFrame, SheetRow
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
-    from pathlib import Path
+
+def _format_at_path_whisper(tok: str) -> str:
+    return f'no agent "{tok}" · Tab → #files'
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +58,12 @@ class CompletionCandidate:
     start: int
     end: int
     kind: Literal["command", "subcommand", "agent", "mention", "file", "arg", "other"] = "other"
+    badge: str = ""
+    state_glyph: str = ""
+    state_slot: str = "muted"
+    is_dir: bool = False
+    rel_path: str = ""
+    match_spans: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,25 +148,80 @@ def derive_ghost_hint(line_before_cursor: str) -> str | None:
     return None
 
 
+def _display_label_for_width(cand: CompletionCandidate, *, label_budget: int) -> str:
+    label = cand.display
+    if cell_len(label) <= label_budget or (cand.kind != "file" and not cand.rel_path):
+        return label
+    prefix = ""
+    body = cand.rel_path
+    if label.startswith("^file:"):
+        prefix = "^file:"
+        body = body or label[6:]
+    elif label.startswith("#"):
+        prefix = "#"
+        body = body or label[1:]
+    else:
+        body = body or label
+    elided = elide_path_segments(
+        body,
+        max(4, label_budget - cell_len(prefix)),
+        matched_spans=cand.match_spans,
+    )
+    return f"{prefix}{elided}"
+
+
 def completion_frame(
     candidates: Sequence[CompletionCandidate],
     selected_idx: int | None = None,
+    *,
+    cols: int = 120,
+    context_label: str = "",
 ) -> SheetFrame:
     """Build a compact headerless ``SheetFrame`` rendered via ``sheet_host.layout_frame``."""
+    max_meta_width = max((cell_len(c.meta) for c in candidates), default=0)
+    label_budget = max(12, cols - max_meta_width - 6)
     rows = [
         SheetRow(
             key=f"{i}:{c.display}",
-            label=c.display,
+            label=_display_label_for_width(c, label_budget=label_budget),
             meta=c.meta,
+            badge=c.badge,
+            state_glyph=c.state_glyph,
+            state_slot=c.state_slot,
         )
         for i, c in enumerate(candidates)
     ]
     sel = (selected_idx % len(rows)) if (selected_idx is not None and rows) else -1
-    hints = (
-        "↑↓ select · Enter/Tab accept · Esc close"
-        if sel >= 0
-        else "Tab complete · ↑↓ select · Esc close"
-    )
+
+    active = candidates[sel] if sel >= 0 else (candidates[0] if candidates else None)
+    is_file_ctx = active is not None and (active.kind == "file" or bool(active.rel_path))
+    is_attach_ctx = active is not None and active.text.startswith("^file:")
+    active_is_dir = active is not None and CompletionAdapter.is_directory_candidate(active)
+
+    if is_file_ctx:
+        if sel < 0:
+            if active_is_dir:
+                hints = "Tab drill · ↑↓ select · Esc"
+            elif is_attach_ctx:
+                hints = "Tab accept · ↑↓ select · Esc"
+            else:
+                hints = "Tab accept · ↑↓ select · ^A attach · Esc"
+        elif active_is_dir:
+            hints = "Tab/⏎ drill · Esc"
+        elif is_attach_ctx:
+            hints = "Tab · ⏎ attach · Esc" if cols < 88 else "Tab drill · ⏎ attach ^file: · Esc"
+        elif cols < 88:
+            hints = "Tab drill · ⏎ insert · ^A attach · Esc"
+        else:
+            hints = "Tab drill · ⏎ insert · ^A attach ^file: · Esc"
+    elif sel >= 0:
+        hints = "↑↓ select · Enter/Tab accept · Esc close"
+    else:
+        hints = "Tab complete · ↑↓ select · Esc close"
+
+    if context_label and cols >= 56:
+        hints = f"{context_label} · {hints}"
+
     return SheetFrame(
         title="",
         show_header=False,
@@ -157,8 +231,44 @@ def completion_frame(
     )
 
 
+def _match_visual_meta(
+    match: PathMatch,
+    *,
+    size_bytes: int | None,
+) -> tuple[str, str, str]:
+    """Return ``(state_glyph, state_slot, meta)`` for a ``PathMatch``."""
+    entry = match.entry
+    if match.touched_by_agent:
+        glyph = "●"
+        slot = "role.tool"
+    elif entry.git_status == "M":
+        glyph = "M"
+        slot = "role.system"
+    elif entry.git_status == "A":
+        glyph = "A"
+        slot = "diff.add"
+    elif entry.git_status == "?":
+        glyph = "?"
+        slot = "muted"
+    else:
+        glyph = ""
+        slot = "muted"
+
+    if entry.is_dir:
+        return (glyph, slot, "dir")
+
+    return (glyph, slot, format_file_size(size_bytes))
+
+
+def _extract_active_token(line_before: str) -> tuple[int, str]:
+    tok_start = len(line_before)
+    while tok_start > 0 and not line_before[tok_start - 1].isspace():
+        tok_start -= 1
+    return (tok_start, line_before[tok_start:])
+
+
 class CompletionAdapter:
-    """Unified thread-safe completion provider backed by ``AgentCompleter``."""
+    """Unified thread-safe completion provider backed by ``AgentCompleter`` and ``PathIndex``."""
 
     def __init__(
         self,
@@ -173,6 +283,7 @@ class CompletionAdapter:
         live_extra_commands: Mapping[str, str] | None = None,
         custom_command_completions: Sequence[str] | None = None,
         file_completer: Callable[[str], Sequence[str]] | None = None,
+        path_index: PathIndex | None = None,
     ) -> None:
         self._state_lock = threading.Lock()
         self._context_gen: int = 0
@@ -189,6 +300,7 @@ class CompletionAdapter:
             tuple(custom_command_completions) if custom_command_completions is not None else None
         )
         self._custom_file_completer = file_completer
+        self._path_index = path_index if path_index is not None else PathIndex(cwd or Path.cwd())
         self._completer = AgentCompleter(
             agents=list(agents),
             current_agent=current_agent,
@@ -206,9 +318,38 @@ class CompletionAdapter:
         return self._completer
 
     @property
+    def path_index(self) -> PathIndex:
+        with self._state_lock:
+            return self._path_index
+
+    @property
     def context_gen(self) -> int:
         with self._state_lock:
             return self._context_gen
+
+    def record_agent_touched(self, path: str | Path) -> None:
+        """Record an agent-read or agent-edited path so fuzzy completion boosts it."""
+        with self._state_lock:
+            idx = self._path_index
+            self._context_gen += 1
+            self._last_warmed = None
+        idx.record_agent_touched(path)
+
+    def record_mentioned(self, path: str | Path) -> None:
+        """Record a user-mentioned path so empty/fuzzy queries boost it."""
+        with self._state_lock:
+            idx = self._path_index
+            self._context_gen += 1
+            self._last_warmed = None
+        idx.record_mentioned(path)
+
+    def invalidate_paths(self) -> None:
+        """Mark the cached workspace ``PathIndex`` stale."""
+        with self._state_lock:
+            idx = self._path_index
+            self._context_gen += 1
+            self._last_warmed = None
+        idx.invalidate()
 
     def update_context(
         self,
@@ -233,15 +374,23 @@ class CompletionAdapter:
             self._completer.current_agent = new_current
             self._completer.cwd = new_cwd
             self._completer.no_home_mode = new_no_home
+            if new_cwd != old_cwd:
+                self._path_index = PathIndex(new_cwd or Path.cwd())
             self._context_gen += 1
             self._last_warmed = None
             return True
 
     def needs_async_warmup(self, text_before_cursor: str) -> bool:
-        """Return True when cursor context may depend on async MCP/tool/plugin caches."""
+        """Return True when cursor context may depend on async MCP/tool/plugin or PathIndex caches."""
         last_line = text_before_cursor.rsplit("\n", 1)[-1]
         if "^" in last_line:
             return True
+        _, active_tok = _extract_active_token(last_line)
+        if not self._path_index.loaded or self._path_index.dirty:
+            if active_tok.startswith("#") or active_tok.lower().startswith("^file:"):
+                return True
+            if active_tok.startswith("@") and ("/" in active_tok or "." in active_tok):
+                return True
         full_stripped = text_before_cursor.lstrip()
         cmd_text = (
             full_stripped.replace("\n", " ")
@@ -289,6 +438,71 @@ class CompletionAdapter:
             return "file"
         return "other"
 
+    def _search_paths_or_children(
+        self,
+        needle: str,
+        *,
+        limit: int = 30,
+    ) -> list[PathMatch]:
+        norm = needle.replace("\\", "/")
+        if "/" in norm:
+            slash = norm.rfind("/")
+            dir_prefix = norm[: slash + 1]
+            child_filter = norm[slash + 1 :]
+            if self._path_index.has_directory(dir_prefix):
+                return self._path_index.list_directory_children(
+                    dir_prefix,
+                    child_filter,
+                    limit=limit,
+                    include_dirs=True,
+                )
+        return self._path_index.search(norm, limit=limit, include_dirs=True)
+
+    @staticmethod
+    def _matches_basename_or_stem_prefix(match: PathMatch, needle: str) -> bool:
+        low = needle.casefold()
+        if not low:
+            return False
+        base = match.entry.rel_path.rstrip("/").rsplit("/", 1)[-1].casefold()
+        stem = base.rsplit(".", 1)[0] if "." in base else base
+        return base.startswith(low) or stem == low
+
+    def _path_match_to_candidate(
+        self,
+        match: PathMatch,
+        *,
+        prefix: str,
+        start: int,
+        end: int,
+        encode_attach: bool = False,
+    ) -> CompletionCandidate:
+        entry = match.entry
+        rel = entry.rel_path
+        is_dir = entry.is_dir or rel.endswith("/")
+        glyph, slot, meta = _match_visual_meta(match, size_bytes=entry.size_bytes)
+
+        if encode_attach:
+            encoded = encode_local_attachment_reference(rel)
+            text = f"{prefix}{encoded}" if is_dir else f"{prefix}{encoded} "
+            display = f"{prefix}{rel}"
+        else:
+            text = f"{prefix}{rel}" if is_dir else f"{prefix}{rel} "
+            display = f"{prefix}{rel}"
+
+        return CompletionCandidate(
+            text=text,
+            display=display,
+            meta=meta,
+            start=start,
+            end=end,
+            kind="file",
+            state_glyph=glyph,
+            state_slot=slot,
+            is_dir=is_dir,
+            rel_path=rel,
+            match_spans=match.spans,
+        )
+
     def _query_custom_commands(self, full_before: str, line_before: str) -> list[CompletionCandidate]:
         assert self._custom_command_completions is not None
         tok = line_before.strip()
@@ -324,6 +538,15 @@ class CompletionAdapter:
                 return (list(w_cands), w_ghost)
         return self._compute_query(q)
 
+    def _matches_any_agent(self, needle: str) -> bool:
+        agents = self._completer.agents
+        if not agents:
+            return False
+        if not needle:
+            return True
+        low = needle.casefold()
+        return any(a.casefold().startswith(low) for a in agents)
+
     def _compute_query(self, q: CompletionQuery) -> tuple[list[CompletionCandidate], str | None]:
         """Compute ``(candidates, ghost_hint)`` without holding ``_state_lock``."""
         full_before = q.text_before_cursor
@@ -343,54 +566,127 @@ class CompletionAdapter:
         ):
             return (self._query_custom_commands(full_before, line_before), None)
 
+        tok_start, active_tok = _extract_active_token(line_before)
+        rep_token_start = line_offset + tok_start
+
         if self._custom_file_completer is not None:
-            tok_start = len(line_before)
-            while tok_start > 0 and not line_before[tok_start - 1].isspace():
-                tok_start -= 1
-            tok = line_before[tok_start:]
-            if tok.startswith("#"):
-                needle = tok[1:]
+            if active_tok.startswith("#"):
+                needle = active_tok[1:]
                 matches = self._custom_file_completer(needle)
                 cands = [
                     CompletionCandidate(
                         text=f"#{m}" if m.endswith("/") else f"#{m} ",
                         display=f"#{m}",
-                        meta="file",
-                        start=line_offset + tok_start,
+                        meta="dir" if m.endswith("/") else "file",
+                        start=rep_token_start,
                         end=len(full_before),
                         kind="file",
+                        is_dir=m.endswith("/"),
+                        rel_path=m,
                     )
                     for m in matches
                 ]
                 return (cands, None)
-            if q.requested and not tok.startswith(("/", "@", "^")):
-                matches = self._custom_file_completer(tok)
+            if q.requested and not active_tok.startswith(("/", "@", "^")):
+                matches = self._custom_file_completer(active_tok)
                 cands = [
                     CompletionCandidate(
                         text=m if m.endswith("/") else f"{m} ",
                         display=m,
-                        meta="path",
-                        start=line_offset + tok_start,
+                        meta="dir" if m.endswith("/") else "path",
+                        start=rep_token_start,
                         end=len(full_before),
                         kind="file",
+                        is_dir=m.endswith("/"),
+                        rel_path=m,
                     )
                     for m in matches
                 ]
                 return (cands, None)
 
-        prefix_str = line_before
-        adjust_hash = False
-        tok_start = len(line_before)
-        while tok_start > 0 and not line_before[tok_start - 1].isspace():
-            tok_start -= 1
-        active_tok = line_before[tok_start:]
-        if active_tok.startswith("#") and tok_start > 0:
-            prefix_str = line_before[:tok_start] + active_tok[1:]
-            adjust_hash = True
+        # Fuzzy repo search for `#query` mid-line, or at col 0 when not matching an agent name
+        # Preserve `##agent` quiet-delegation completion at column 0.
+        if active_tok.startswith("#") and not (
+            line_offset == 0 and tok_start == 0 and active_tok.startswith("##")
+        ):
+            needle = active_tok[1:]
+            is_col0_agent = (
+                line_offset == 0 and tok_start == 0 and self._matches_any_agent(needle)
+            )
+            if not is_col0_agent:
+                path_matches = self._search_paths_or_children(needle, limit=30)
+                cands = [
+                    cand
+                    for m in path_matches
+                    if (
+                        cand := self._path_match_to_candidate(
+                            m,
+                            prefix="#",
+                            start=rep_token_start,
+                            end=len(full_before),
+                        )
+                    ).text
+                    != active_tok
+                ]
+                return (cands, None)
 
-        doc = _ShimDocument(text_before_cursor=prefix_str)
+        # Fuzzy repo search for `^file:<query>` (relative workspace queries & empty recents)
+        if active_tok.lower().startswith("^file:"):
+            needle = active_tok[6:]
+            is_explicit_local = needle.startswith(("/", "~/", "./", "../")) or needle.lower().startswith(
+                "file://"
+            )
+            if not is_explicit_local:
+                path_matches = self._search_paths_or_children(needle, limit=30)
+                cands = [
+                    cand
+                    for m in path_matches
+                    if (
+                        cand := self._path_match_to_candidate(
+                            m,
+                            prefix="^file:",
+                            start=rep_token_start,
+                            end=len(full_before),
+                            encode_attach=True,
+                        )
+                    ).text
+                    != active_tok
+                ]
+                seen_texts = {c.text.strip() for c in cands}
+                if needle:
+                    local_doc = _ShimDocument(text_before_cursor=active_tok)
+                    local_ev = _ShimCompleteEvent(
+                        completion_requested=True,
+                        text_inserted=q.inserted,
+                    )
+                    for comp in self._completer.get_completions(local_doc, local_ev):  # type: ignore[arg-type]
+                        ins = comp.text
+                        if not ins:
+                            continue
+                        full_tok = f"^file:{ins}" if not ins.startswith("^file:") else ins
+                        is_dir = full_tok.endswith("/")
+                        final_text = full_tok if is_dir else f"{full_tok} "
+                        if final_text == active_tok or final_text.strip() in seen_texts:
+                            continue
+                        seen_texts.add(final_text.strip())
+                        raw_rel = unquote(full_tok[6:])
+                        cands.append(
+                            CompletionCandidate(
+                                text=final_text,
+                                display=f"^file:{raw_rel}",
+                                meta=self._plain_text(comp.display_meta) or ("dir" if is_dir else ""),
+                                start=rep_token_start,
+                                end=len(full_before),
+                                kind="file",
+                                is_dir=is_dir,
+                                rel_path=raw_rel,
+                            )
+                        )
+                return (cands, None)
+
+        doc = _ShimDocument(text_before_cursor=line_before)
         ev = _ShimCompleteEvent(
-            completion_requested=bool(q.requested or adjust_hash),
+            completion_requested=bool(q.requested),
             text_inserted=q.inserted,
         )
 
@@ -414,22 +710,6 @@ class CompletionAdapter:
                     hint_from_completer = hint_part or None
                 continue
 
-            if adjust_hash:
-                rep_start = line_offset + tok_start
-                clean_ins = ins
-                full_ins = f"#{clean_ins}" if clean_ins.endswith("/") else f"#{clean_ins} "
-                candidates.append(
-                    CompletionCandidate(
-                        text=full_ins,
-                        display=f"#{disp.strip()}",
-                        meta=meta or "file",
-                        start=rep_start,
-                        end=len(full_before),
-                        kind="file",
-                    )
-                )
-                continue
-
             rep_start = len(full_before) + comp.start_position
             rep_start = max(line_offset, min(rep_start, len(full_before)))
             kind = self._classify_kind(line_before, ins, meta)
@@ -448,6 +728,17 @@ class CompletionAdapter:
                 if not disp_clean.startswith("/"):
                     disp_clean = f"/{disp_clean}"
 
+            is_dir = final_text.rstrip(" ").endswith("/") or meta.lower().startswith("dir")
+            rel_path = ""
+            if kind == "file":
+                stripped_tok = final_text.strip()
+                if stripped_tok.startswith("^file:"):
+                    rel_path = unquote(stripped_tok[6:])
+                elif stripped_tok.startswith("#"):
+                    rel_path = stripped_tok[1:]
+                else:
+                    rel_path = stripped_tok
+
             candidates.append(
                 CompletionCandidate(
                     text=final_text,
@@ -456,16 +747,46 @@ class CompletionAdapter:
                     start=rep_start,
                     end=len(full_before),
                     kind=kind,
+                    is_dir=is_dir,
+                    rel_path=rel_path,
                 )
             )
+
+        # `@` non-agent path whisper & Tab conversion to `#path`
+        if active_tok.startswith("@") and len(active_tok) > 1 and not candidates:
+            needle = active_tok[1:]
+            whisper = _format_at_path_whisper(needle)
+            looks_path_like = "/" in needle or "." in needle
+            path_matches = self._path_index.search(needle, limit=15, include_dirs=True)
+            eligible = (
+                path_matches
+                if looks_path_like
+                else [m for m in path_matches if self._matches_basename_or_stem_prefix(m, needle)]
+            )
+            if looks_path_like or eligible:
+                if q.requested and eligible:
+                    converted = [
+                        self._path_match_to_candidate(
+                            m,
+                            prefix="#",
+                            start=rep_token_start,
+                            end=len(full_before),
+                        )
+                        for m in eligible
+                    ]
+                    return (converted, whisper)
+                return ([], whisper)
 
         ghost = hint_from_completer or (derive_ghost_hint(line_before) if line_offset == 0 else None)
         return (candidates, ghost)
 
     async def refresh(self, q: CompletionQuery) -> tuple[list[CompletionCandidate], str | None]:
-        """Populate async MCP/tool/plugin caches off-loop without blocking UI context updates."""
+        """Populate async MCP/tool/plugin and PathIndex caches off-loop."""
         with self._state_lock:
             gen = self._context_gen
+            idx = self._path_index
+        if (not idx.loaded or idx.dirty) and self.needs_async_warmup(q.text_before_cursor):
+            await idx.refresh_async()
         cands, ghost = await asyncio.to_thread(self._compute_query, q)
         with self._state_lock:
             if self._context_gen == gen:
@@ -478,6 +799,122 @@ class CompletionAdapter:
                 )
                 return (list(cands), ghost)
         return ([], None)
+
+    @staticmethod
+    def is_directory_candidate(cand: CompletionCandidate) -> bool:
+        """Return True when accepting ``cand`` should stay in sticky directory-drilling mode."""
+        return bool(cand.is_dir or cand.text.endswith("/"))
+
+    @staticmethod
+    def _active_candidate_at_cursor(
+        buffer: str,
+        cursor: int,
+        candidates: Sequence[CompletionCandidate],
+        selected_idx: int | None,
+    ) -> CompletionCandidate | None:
+        cur = max(0, min(cursor, len(buffer)))
+        before = buffer[:cur]
+        if not before or not candidates:
+            return None
+        last_line = before.rsplit("\n", 1)[-1]
+        _, active_tok = _extract_active_token(last_line)
+        if not active_tok:
+            return None
+        eff_idx = 0 if selected_idx is None else (selected_idx % len(candidates))
+        sel = candidates[eff_idx]
+        if sel.end != cur or sel.start > cur:
+            return None
+        return sel
+
+    @staticmethod
+    def is_directory_upgrade_target(
+        buffer: str,
+        cursor: int,
+        candidates: Sequence[CompletionCandidate],
+        selected_idx: int | None = None,
+    ) -> bool:
+        """Return True when cursor is at a path token whose active candidate is a directory."""
+        sel = CompletionAdapter._active_candidate_at_cursor(buffer, cursor, candidates, selected_idx)
+        if sel is None:
+            return False
+        return CompletionAdapter.is_directory_candidate(sel)
+
+    @staticmethod
+    def resolve_attach_upgrade(
+        buffer: str,
+        cursor: int,
+        candidates: Sequence[CompletionCandidate],
+        selected_idx: int | None,
+    ) -> tuple[int, int, str] | None:
+        """Convert an active file candidate at ``cursor`` into a ``^file:<encoded> `` edit (``Ctrl+A``)."""
+        sel = CompletionAdapter._active_candidate_at_cursor(buffer, cursor, candidates, selected_idx)
+        if sel is None:
+            return None
+        if CompletionAdapter.is_directory_candidate(sel):
+            return None
+        if sel.kind != "file" and not sel.rel_path:
+            return None
+
+        rel = sel.rel_path.strip()
+        if not rel:
+            raw = sel.text.strip()
+            if raw.startswith("^file:"):
+                rel = unquote(raw[6:])
+            elif raw.startswith("#"):
+                rel = raw[1:]
+            else:
+                rel = raw
+        if not rel:
+            return None
+
+        cur = max(0, min(cursor, len(buffer)))
+        start = max(0, min(sel.start, cur))
+        end = cur
+        encoded = encode_local_attachment_reference(rel)
+        return (start, end, f"^file:{encoded} ")
+
+    @staticmethod
+    def pop_path_segment_backward(buffer: str, cursor: int) -> tuple[str, int, bool]:
+        """Pop one path segment backward before ``cursor`` if the active token contains ``/``.
+
+        Examples:
+        - ``src/fast_agent/ui/`` → ``src/fast_agent/``
+        - ``#src/fast_agent/ui/li`` → ``#src/fast_agent/ui/``
+
+        Returns ``(new_buffer, new_cursor, consumed)``.
+        """
+        cur = max(0, min(cursor, len(buffer)))
+        tok_start = cur
+        while tok_start > 0 and not buffer[tok_start - 1].isspace():
+            tok_start -= 1
+        tok = buffer[tok_start:cur]
+        if "/" not in tok:
+            return (buffer, cursor, False)
+
+        prefix_len = 0
+        if tok.lower().startswith("^file:"):
+            prefix_len = 6
+        elif tok.startswith("#"):
+            prefix_len = 1
+
+        path_part = tok[prefix_len:]
+        if "/" not in path_part or path_part == "/":
+            return (buffer, cursor, False)
+
+        if path_part.endswith("/"):
+            trimmed = path_part[:-1]
+            slash = trimmed.rfind("/")
+            new_path = trimmed[: slash + 1] if slash != -1 else ""
+        else:
+            slash = path_part.rfind("/")
+            new_path = path_part[: slash + 1]
+
+        new_tok = tok[:prefix_len] + new_path
+        if new_tok == tok:
+            return (buffer, cursor, False)
+        new_buf = buffer[:tok_start] + new_tok + buffer[cur:]
+        new_cur = tok_start + len(new_tok)
+        return (new_buf, new_cur, True)
 
     @staticmethod
     def resolve_edit(

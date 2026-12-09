@@ -33,11 +33,23 @@ from fast_agent.ui.live.command_io import (
     LIVE_EXTRA_COMMANDS,
     LiveCommandIO,
     _resolve_no_home,
+    collect_prompt_history,
+    create_queue_sheet,
+    extract_mentioned_paths,
+    history_initial_query_for_draft,
+    is_leading_file_mention,
+)
+from fast_agent.ui.live.composer_sheets import (
+    HistorySearchSheet,
+    HistorySelection,
+    QueueActionResult,
+    pop_last_user_queued_input,
 )
 from fast_agent.ui.live.controller import (
     LiveSessionController,
     supports_live_image_paste,
 )
+from fast_agent.ui.live.find_file_sheet import FindFileResult, FindFileSheet
 from fast_agent.ui.live.frame_scheduler import FrameScheduler
 from fast_agent.ui.live.model import (
     CopyArtifact,
@@ -76,6 +88,13 @@ from fast_agent.ui.live.widgets import (
     SandboxCellWidget,
     ToolRowWidget,
     TranscriptTurnContainer,
+    _ComposerTextArea,
+)
+from fast_agent.ui.prompt.editor import (
+    EditorOutcome,
+)
+from fast_agent.ui.prompt.editor import (
+    edit_text_in_editor as _REAL_EDIT_TEXT_IN_EDITOR,
 )
 from fast_agent.ui.terminal_streams import use_tty_control_writer
 
@@ -614,6 +633,11 @@ class WorkbenchApp(App[str | None]):
         Binding("ctrl+y", "copy_latest", "Copy latest", show=False, priority=True),
         Binding("alt+y", "open_copy_picker", "Copy picker", show=False, priority=True),
         Binding("ctrl+l", "force_redraw", "Clear screen", show=False, priority=True),
+        Binding("alt+r", "force_redraw", "Reflow", show=False, priority=True),
+        Binding("ctrl+p", "find_file", "Find file", show=False, priority=True),
+        Binding("ctrl+e", "open_external_editor", "External editor", show=False, priority=True),
+        Binding("ctrl+r", "search_history", "History search", show=False, priority=True),
+        Binding("alt+q", "open_queue_sheet", "Queue", show=False, priority=True),
         Binding("ctrl+g", "cycle_agent", "Cycle agent", show=False, priority=True),
         Binding("pageup", "scroll_transcript_page(-1)", "Page up", show=False, priority=True),
         Binding("pagedown", "scroll_transcript_page(1)", "Page down", show=False, priority=True),
@@ -654,12 +678,21 @@ class WorkbenchApp(App[str | None]):
             "toggle_web_fetch",
             "force_redraw",
             "clear_screen",
+            "find_file",
+            "open_external_editor",
+            "search_history",
+            "open_queue_sheet",
         }
     )
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if self._open_sheet() is not None and action in self._SHEET_BLOCKED_APP_ACTIONS:
             return False
+        if action == "open_external_editor":
+            if self._suspended_for_shell:
+                return False
+            if not isinstance(self.focused, _ComposerTextArea):
+                return False
         return True
 
     def __init__(
@@ -687,6 +720,7 @@ class WorkbenchApp(App[str | None]):
         on_cycle_web_search: Callable[[], str | None] | None = None,
         on_cycle_web_fetch: Callable[[], str | None] | None = None,
         completion_adapter: Any | None = None,
+        editor_fn: Callable[..., Any] | None = None,
     ) -> None:
         super().__init__()
         self._on_cycle_service_tier = on_cycle_service_tier
@@ -780,6 +814,7 @@ class WorkbenchApp(App[str | None]):
         self.last_copied_text: str | None = None
         self._active_sheets: list[ElicitationSheet | WorkbenchSheetWidget] = []
         self._last_keybar_key: tuple[str, str, tuple[tuple[int, int, str], ...]] | None = None
+        self._editor_fn = editor_fn
 
         from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
 
@@ -796,6 +831,12 @@ class WorkbenchApp(App[str | None]):
                 live_extra_commands=LIVE_EXTRA_COMMANDS,
             )
         )
+        if hasattr(self.reducer, "add_file_touched_listener"):
+            self.reducer.add_file_touched_listener(self.completion_adapter.record_agent_touched)
+        if hasattr(self.reducer, "add_file_mutated_listener"):
+            self.reducer.add_file_mutated_listener(
+                lambda _p: self.completion_adapter.invalidate_paths()
+            )
         self.command_io = LiveCommandIO(
             store=self.store,
             prompt_text_callback=self._prompt_text_sheet,
@@ -1523,10 +1564,17 @@ class WorkbenchApp(App[str | None]):
         else:
             self.set_toast(f"copy failed for {artifact.label}")
 
-    def on_live_composer_submitted(self, event: LiveComposer.Submitted) -> None:
-        text = event.text.strip()
+    def _submit_text_direct(self, raw_text: str) -> None:
+        text = raw_text.strip()
         if not text:
             return
+        for mentioned_path in extract_mentioned_paths(text):
+            self.completion_adapter.record_mentioned(mentioned_path)
+        leading_file = is_leading_file_mention(
+            text,
+            known_agents=self.available_agents,
+            cwd=self.completion_adapter.path_index.cwd,
+        )
         if self.is_turn_active:
             from fast_agent.ui.live.slash_policy import classify_live_slash_input
 
@@ -1535,14 +1583,21 @@ class WorkbenchApp(App[str | None]):
                 self.run_worker(self._handle_slash_command(text), exclusive=False)
                 return
             self._enqueue_or_run(text)
-            if text.startswith(("/", "!", "@", "#")):
+            if text.startswith(("/", "!", "@")) or (
+                text.startswith("#") and not text.startswith("###") and not leading_file
+            ):
                 cmd_head = text.split(None, 1)[0]
                 self.set_toast(f"queued {cmd_head} · runs after turn · ↑ edit")
             return
-        if text.startswith(("/", "@", "!")) or (text.startswith("#") and not text.startswith("###")):
+        if text.startswith(("/", "@", "!")) or (
+            text.startswith("#") and not text.startswith("###") and not leading_file
+        ):
             self.run_worker(self._handle_slash_command(text), exclusive=False)
             return
         self._enqueue_or_run(text)
+
+    def on_live_composer_submitted(self, event: LiveComposer.Submitted) -> None:
+        self._submit_text_direct(event.text)
 
     def handle_hc_paste(self, raw_text: str) -> None:
         """Intercept `<hc>` peer/notice paste and swallow the trailing CR sent ~200ms later."""
@@ -1664,6 +1719,7 @@ class WorkbenchApp(App[str | None]):
         pending_input: Any = initial_input
         while pending_input is not None and not self._stopping:
             await self._execute_single_turn(pending_input)
+            self.completion_adapter.invalidate_paths()
             if self._stopping:
                 break
             pending_input = self._pop_next_queued_text()
@@ -2077,6 +2133,201 @@ class WorkbenchApp(App[str | None]):
                 self._copy_artifact(artifact)
 
         asyncio.create_task(_pick_and_copy())
+
+    def pop_last_user_queued_input(self) -> str | None:
+        if not self.store.queued_inputs:
+            return None
+        popped = pop_last_user_queued_input(self.store.queued_inputs, self.reducer)
+        if popped is not None:
+            if self._ui_mounted:
+                with suppress(NoMatches):
+                    bar = self.query_one("#queued-bar", QueuedInputBar)
+                    bar.update_queue(self.store.queued_inputs)
+                    bar.display = bool(self.store.queued_inputs)
+            self.store.notify()
+        return popped
+
+    def _collected_history(self) -> list[str]:
+        composer_history: list[str] = []
+        if self._ui_mounted:
+            with suppress(NoMatches):
+                composer_history = self.query_one("#live-composer", LiveComposer).get_history()
+        return collect_prompt_history(composer_history, self.store)
+
+    def action_find_file(self) -> None:
+        if self._open_sheet() is not None:
+            return
+        self.run_worker(self._run_find_file_sheet(), exclusive=False)
+
+    async def _run_find_file_sheet(self) -> None:
+        path_index = self.completion_adapter.path_index
+        sheet = FindFileSheet(path_index)
+        refresh_task: asyncio.Task[None] | None = None
+        if not path_index.loaded or getattr(path_index, "dirty", False):
+
+            async def _refresh_in_bg() -> None:
+                await path_index.refresh_async()
+                w = self._open_sheet()
+                if (
+                    isinstance(w, WorkbenchSheetWidget)
+                    and w.host.sheet is sheet
+                    and w.is_mounted
+                    and not w.host.closed
+                ):
+                    refresh_fn = getattr(sheet, "refresh_results", None)
+                    if callable(refresh_fn):
+                        refresh_fn()
+                    with suppress(NoMatches):
+                        w.refresh_sheet()
+
+            refresh_task = asyncio.create_task(_refresh_in_bg())
+        try:
+            result = await self.run_sheet(sheet)
+        finally:
+            if refresh_task is not None and not refresh_task.done():
+                refresh_task.cancel()
+        if isinstance(result, FindFileResult) and self._ui_mounted:
+            with suppress(NoMatches):
+                comp = self.query_one("#live-composer", LiveComposer)
+                comp.insert_token_at_cursor(result.token)
+                self.completion_adapter.record_mentioned(result.path)
+                comp.focus_input()
+
+    def action_search_history(self) -> None:
+        if self._open_sheet() is not None:
+            return
+        self.run_worker(self._run_history_search_sheet(), exclusive=False)
+
+    async def _run_history_search_sheet(self) -> None:
+        initial_query = ""
+        if self._ui_mounted:
+            with suppress(NoMatches):
+                draft = self.query_one("#live-composer", LiveComposer).text
+                initial_query = history_initial_query_for_draft(draft)
+        history = self._collected_history()
+        sel = await self.run_sheet(HistorySearchSheet(history, initial_query=initial_query))
+        if isinstance(sel, HistorySelection) and self._ui_mounted:
+            with suppress(NoMatches):
+                comp = self.query_one("#live-composer", LiveComposer)
+                if sel.submit_now:
+                    comp.push_history(sel.text)
+                    comp.clear_text()
+                    self._submit_text_direct(sel.text)
+                else:
+                    comp.apply_external_edit(sel.text, len(sel.text))
+                comp.focus_input()
+
+    def action_open_queue_sheet(self) -> None:
+        if self._open_sheet() is not None:
+            return
+        self.run_worker(self._run_queue_sheet(), exclusive=False)
+
+    async def _run_queue_sheet(self) -> None:
+        res = await self.run_sheet(create_queue_sheet(self.store, self.reducer))
+        if self._ui_mounted:
+            with suppress(NoMatches):
+                bar = self.query_one("#queued-bar", QueuedInputBar)
+                bar.update_queue(self.store.queued_inputs)
+                bar.display = bool(self.store.queued_inputs)
+        if isinstance(res, QueueActionResult) and res.action == "edit" and self._ui_mounted:
+            with suppress(NoMatches):
+                comp = self.query_one("#live-composer", LiveComposer)
+                if comp.text.strip():
+                    merged = f"{comp.text}\n{res.text}"
+                else:
+                    merged = res.text
+                comp.apply_external_edit(merged, len(merged))
+                comp.focus_input()
+
+    def action_open_external_editor(self) -> None:
+        if self._open_sheet() is not None or self._suspended_for_shell:
+            return
+        self.run_worker(self._run_external_editor(), exclusive=False)
+
+    async def _run_external_editor(self) -> None:
+        if not self._ui_mounted:
+            return
+        try:
+            comp = self.query_one("#live-composer", LiveComposer)
+            ta = comp.query_one("#composer-input", _ComposerTextArea)
+        except NoMatches:
+            return
+
+        from fast_agent.ui.prompt.editor import edit_text_in_editor
+
+        draft = ta.text
+        cursor_offset = LiveComposer._cursor_offset(ta)
+        driver = getattr(self, "_driver", None)
+        can_suspend = (
+            not self.is_headless
+            and not self._stopping
+            and driver is not None
+            and bool(getattr(driver, "can_suspend", False))
+            and not getattr(driver, "_hung_up", False)
+        )
+        editor_callable = self._editor_fn or edit_text_in_editor
+        if not can_suspend and self._editor_fn is None and edit_text_in_editor is _REAL_EDIT_TEXT_IN_EDITOR:
+            ta.action_cursor_line_end()
+            return
+
+        outcome: Any = None
+        err_msg: str | None = None
+        if can_suspend:
+            self._suspended_for_shell = True
+            self._exit_tty_control_writer()
+            reraise_exc: BaseException | None = None
+            try:
+                with self.suspend():
+                    try:
+                        outcome = await asyncio.to_thread(
+                            editor_callable, draft, cursor=cursor_offset
+                        )
+                    except Exception as exc:
+                        err_msg = f"editor error: {exc}"
+                    except BaseException as exc:
+                        reraise_exc = exc
+            except Exception as exc:
+                err_msg = f"editor error: {exc}"
+            finally:
+                self._suspended_for_shell = False
+                if not self._stopping and self.is_running:
+                    self._enter_tty_control_writer()
+                    self.sync_from_store()
+                    self._clear_and_repaint_alt_screen()
+            if reraise_exc is not None:
+                raise reraise_exc
+        else:
+            try:
+                outcome = await asyncio.to_thread(
+                    editor_callable, draft, cursor=cursor_offset
+                )
+            except Exception as exc:
+                err_msg = f"editor error: {exc}"
+            if not self._stopping and self.is_running:
+                self.sync_from_store()
+
+        if err_msg is not None:
+            self.set_toast(err_msg)
+        elif isinstance(outcome, EditorOutcome):
+            if outcome.error:
+                self.set_toast(outcome.error)
+            elif outcome.aborted:
+                self.set_toast("edit cancelled · draft unchanged")
+            elif outcome.changed:
+                if ta.text == draft:
+                    comp.apply_external_edit(outcome.text, outcome.cursor)
+                    if outcome.cleared:
+                        self.set_toast("draft cleared in editor · Ctrl+Z undo")
+                    elif outcome.editor_label:
+                        self.set_toast(f"edited in {outcome.editor_label} · Ctrl+Z undo")
+                else:
+                    comp.push_history(outcome.text)
+                    self.set_toast("draft changed while editing · editor result kept in history")
+        elif isinstance(outcome, str):
+            comp.apply_external_edit(outcome, len(outcome))
+
+        if not self._stopping and self._open_sheet() is None:
+            comp.focus_input()
 
     def action_force_redraw(self) -> None:
         active_turn_id = (

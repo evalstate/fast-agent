@@ -52,6 +52,7 @@ from fast_agent.ui.live.model import (
     LivePhase,
     SessionActivityStore,
     TurnRecord,
+    UserPromptItem,
 )
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.styles import (
@@ -61,10 +62,11 @@ from fast_agent.ui.live.styles import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
 
     from fast_agent.llm.usage_tracking import UsageAccumulator
     from fast_agent.types import PromptMessageExtended
+    from fast_agent.ui.live.composer_sheets import QueueSheet
 
 
 def _extract_enum_options(schema: dict[str, Any]) -> list[tuple[str, str]]:
@@ -1264,15 +1266,349 @@ LIVE_EXTRA_COMMANDS: dict[str, str] = {
     "minimal": "Switch to minimal disclosure mode, collapsing sandbox code (F3)",
     "calm": "Switch to calm disclosure mode (F3)",
     "detail": "Switch to detail disclosure mode (F3)",
+    "queue": "Inspect, reorder, edit, or drop queued mid-turn inputs (Alt+Q)",
     "status": "Show live session status summary",
     "exit": "Exit fast-agent",
     "quit": "Exit fast-agent",
 }
 
 
+@dataclass(frozen=True, slots=True)
+class DraftToken:
+    """Highlighted token span inside a composer draft line."""
+
+    start: int
+    end: int
+    kind: Literal["file", "missing_file", "url", "tool", "mcp", "path_ref", "agent", "command"]
+    value: str
+
+
+_DRAFT_TOKEN_RE = re.compile(
+    r"(?:(?<=^)|(?<=\s))(?:"
+    r"(?P<caret>\^(?P<caret_kind>[a-zA-Z0-9_.-]+):(?P<caret_val>\S+))"
+    r"|(?P<hash>#(?P<hash_val>[^\s#]\S*))"
+    r"|(?P<agent>@(?P<agent_val>[a-zA-Z0-9_.-]+))"
+    r")"
+)
+
+
+def _local_attachment_exists(raw_val: str, *, cwd: Path | None) -> bool:
+    from fast_agent.ui.prompt.attachment_tokens import normalize_local_attachment_reference
+
+    if not raw_val:
+        return False
+    try:
+        resolved = normalize_local_attachment_reference(raw_val, cwd=cwd)
+        return resolved.exists()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def resolve_missing_draft_file_refs(
+    text: str,
+    *,
+    cwd: Path | None = None,
+) -> frozenset[str]:
+    """Check ``^file:`` references in ``text`` off the render path and return missing raw values."""
+    if not text or "^file:" not in text.lower():
+        return frozenset()
+    checked: dict[str, bool] = {}
+    missing: set[str] = set()
+    for ln in text.split("\n"):
+        for m in _DRAFT_TOKEN_RE.finditer(ln):
+            if m.group("caret") is None:
+                continue
+            if (m.group("caret_kind") or "").lower() != "file":
+                continue
+            cval = m.group("caret_val") or ""
+            if not cval:
+                continue
+            exists = checked.get(cval)
+            if exists is None:
+                exists = _local_attachment_exists(cval, cwd=cwd)
+                checked[cval] = exists
+            if not exists:
+                missing.add(cval)
+    return frozenset(missing)
+
+
+def scan_draft_tokens(
+    line: str,
+    *,
+    cwd: Path | None = None,
+    is_first_line: bool = False,
+    cursor_offset: int | None = None,
+    missing_refs: Collection[str] | None = None,
+) -> list[DraftToken]:
+    """Pure lexical scan of a draft line for mention/attachment/command highlight spans."""
+    _ = cwd
+    tokens: list[DraftToken] = []
+    if is_first_line and line.startswith("/"):
+        m_cmd = re.match(r"^/[a-zA-Z0-9_.:-]+", line)
+        if m_cmd is not None:
+            tokens.append(
+                DraftToken(
+                    start=m_cmd.start(),
+                    end=m_cmd.end(),
+                    kind="command",
+                    value=m_cmd.group(0),
+                )
+            )
+    for m in _DRAFT_TOKEN_RE.finditer(line):
+        if m.group("caret") is not None:
+            ckind = (m.group("caret_kind") or "").lower()
+            cval = m.group("caret_val") or ""
+            if ckind == "file":
+                under_cursor = (
+                    cursor_offset is not None and m.start() <= cursor_offset <= m.end()
+                )
+                is_missing = (
+                    not under_cursor
+                    and missing_refs is not None
+                    and cval in missing_refs
+                )
+                tokens.append(
+                    DraftToken(
+                        start=m.start(),
+                        end=m.end(),
+                        kind="missing_file" if is_missing else "file",
+                        value=cval,
+                    )
+                )
+            elif ckind == "url":
+                tokens.append(DraftToken(start=m.start(), end=m.end(), kind="url", value=cval))
+            elif ckind == "tool":
+                tokens.append(DraftToken(start=m.start(), end=m.end(), kind="tool", value=cval))
+            else:
+                tokens.append(DraftToken(start=m.start(), end=m.end(), kind="mcp", value=cval))
+        elif m.group("hash") is not None:
+            hval = m.group("hash_val") or ""
+            tokens.append(DraftToken(start=m.start(), end=m.end(), kind="path_ref", value=hval))
+        elif m.group("agent") is not None:
+            aval = m.group("agent_val") or ""
+            tokens.append(DraftToken(start=m.start(), end=m.end(), kind="agent", value=aval))
+    return tokens
+
+
+def draft_token_style_slot(
+    kind: Literal["file", "missing_file", "url", "tool", "mcp", "path_ref", "agent", "command"],
+) -> str:
+    if kind == "missing_file":
+        return "state.fail_dim"
+    if kind == "tool":
+        return "role.tool"
+    if kind == "agent":
+        return "role.assistant_strong"
+    if kind == "command":
+        return "role.user_strong"
+    if kind == "path_ref":
+        return "link"
+    return "role.peer"
+
+
+def format_draft_pill(
+    text: str,
+    *,
+    cwd: Path | None = None,
+    no_color: bool = False,
+    ascii_mode: bool = False,
+    cursor_offset: int | None = None,
+    missing_refs: Collection[str] | None = None,
+) -> Text | None:
+    """Return a compact attachment/tool summary pill for the composer rule, or None."""
+    _ = cwd
+    if not text or "^" not in text:
+        return None
+    from fast_agent.ui.live.styles import resolve_style
+
+    files = 0
+    missing = 0
+    urls = 0
+    tools = 0
+    mcps = 0
+    char_offset = 0
+    for idx, ln in enumerate(text.split("\n")):
+        line_end = char_offset + len(ln)
+        line_cursor = (
+            cursor_offset - char_offset
+            if cursor_offset is not None and char_offset <= cursor_offset <= line_end
+            else None
+        )
+        for tok in scan_draft_tokens(
+            ln,
+            is_first_line=(idx == 0),
+            cursor_offset=line_cursor,
+            missing_refs=missing_refs,
+        ):
+            if tok.kind == "file":
+                files += 1
+            elif tok.kind == "missing_file":
+                missing += 1
+            elif tok.kind == "url":
+                urls += 1
+            elif tok.kind == "tool":
+                tools += 1
+            elif tok.kind == "mcp":
+                mcps += 1
+        char_offset = line_end + 1
+
+    if not (files or missing or urls or tools or mcps):
+        return None
+
+    sep = " . " if ascii_mode else " · "
+    out = Text()
+    parts: list[tuple[str, str]] = []
+    if missing:
+        warn_glyph = "!" if ascii_mode else "◆"
+        missing_label = (
+            f"{warn_glyph} {missing} missing file"
+            if missing == 1
+            else f"{warn_glyph} {missing} missing files"
+        )
+        parts.append((missing_label, "state.attention"))
+    attached_parts: list[str] = []
+    if files:
+        attached_parts.append(f"{files} file" if files == 1 else f"{files} files")
+    if urls:
+        attached_parts.append(f"{urls} url" if urls == 1 else f"{urls} urls")
+    if tools:
+        attached_parts.append(f"{tools} tool" if tools == 1 else f"{tools} tools")
+    if mcps:
+        attached_parts.append(f"{mcps} mcp")
+    if attached_parts:
+        lead = "+" if ascii_mode else "⊕"
+        parts.append((f"{lead} {sep.join(attached_parts)}", "muted"))
+
+    for i, (label, slot) in enumerate(parts):
+        if i > 0:
+            out.append(sep, style=resolve_style("muted", no_color=no_color))
+        out.append(label, style=resolve_style(slot, no_color=no_color))
+    return out
+
+
+def extract_mentioned_paths(text: str) -> list[str]:
+    """Extract referenced ``#path`` and ``^file:path`` values from submitted text."""
+    if not text or ("#" not in text and "^file:" not in text.lower()):
+        return []
+    from urllib.parse import unquote
+
+    out: list[str] = []
+    for idx, ln in enumerate(text.split("\n")):
+        for tok in scan_draft_tokens(ln, cwd=None, is_first_line=(idx == 0)):
+            if tok.kind in ("file", "missing_file"):
+                decoded = unquote(tok.value)
+                if decoded:
+                    out.append(decoded)
+            elif tok.kind == "path_ref" and ("/" in tok.value or "." in tok.value):
+                out.append(tok.value)
+    return out
+
+
+def is_leading_file_mention(
+    raw_text: str,
+    *,
+    known_agents: Collection[str],
+    cwd: Path | None = None,
+) -> bool:
+    """Return True when ``raw_text`` starts with a single ``#file`` mention rather than ``#agent``."""
+    stripped = raw_text.lstrip()
+    if not stripped.startswith("#") or stripped.startswith("##"):
+        return False
+    rest = stripped[1:]
+    if not rest or rest[0].isspace():
+        return False
+    tok = rest.split(None, 1)[0]
+    if tok in known_agents:
+        return False
+    if "/" in tok or "." in tok:
+        return True
+    if cwd is not None:
+        try:
+            if (cwd / tok).exists():
+                return True
+        except OSError:
+            return False
+    return False
+
+
+def collect_prompt_history(
+    history: Sequence[str],
+    store: SessionActivityStore,
+) -> list[str]:
+    """Collect user prompts from transcript ``UserPromptItem`` entries plus session ``history``."""
+    from fast_agent.integrations.hc_children import is_hc_message
+
+    out: list[str] = []
+    for turn in store.turns:
+        for item in turn.items:
+            if (
+                isinstance(item, UserPromptItem)
+                and isinstance(item.text, str)
+                and item.text.strip()
+                and not is_hc_message(item.text)
+            ):
+                out.append(item.text)
+    out.extend(history)
+    return out
+
+
+def history_initial_query_for_draft(draft: str) -> str:
+    """Seed Ctrl+R history search only when the draft is a single short token."""
+    stripped = draft.strip()
+    if stripped and len(stripped) <= 24 and " " not in stripped and "\n" not in draft:
+        return stripped
+    return ""
+
+
+def create_queue_sheet(
+    store: SessionActivityStore,
+    reducer: ActivityReducer | None = None,
+) -> QueueSheet:
+    """Construct a live-safe ``QueueSheet`` keyed by ``queue_id``."""
+    from fast_agent.integrations.herdr_lifecycle import report_queued_input
+    from fast_agent.ui.live.composer_sheets import QueueSheet
+
+    if reducer is not None and hasattr(reducer, "remove_queued_input_by_id"):
+        return QueueSheet(
+            lambda: store.queued_inputs,
+            on_pop_by_id=lambda qid: reducer.remove_queued_input_by_id(qid, require_user=True),
+            on_reorder_by_id=reducer.reorder_queued_input_by_id,
+        )
+
+    def _fallback_pop_by_id(qid: str) -> Any:
+        for idx, item in enumerate(store.queued_inputs):
+            if item.queue_id == qid:
+                if item.source != "user":
+                    return None
+                removed = store.queued_inputs.pop(idx)
+                report_queued_input(len(store.queued_inputs))
+                store.notify()
+                return removed
+        return None
+
+    def _fallback_reorder_by_id(qid: str, delta: int) -> bool:
+        queued = store.queued_inputs
+        for idx, item in enumerate(queued):
+            if item.queue_id == qid:
+                target = idx + delta
+                if target < 0 or target >= len(queued):
+                    return False
+                queued[idx], queued[target] = queued[target], queued[idx]
+                store.notify()
+                return True
+        return False
+
+    return QueueSheet(
+        lambda: store.queued_inputs,
+        on_pop_by_id=_fallback_pop_by_id,
+        on_reorder_by_id=_fallback_reorder_by_id,
+    )
+
+
 def _live_help_markdown(mode: Literal["workbench", "stream"] = "stream") -> str:
     common_cmds = (
-        "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/minimal` / `/calm` / `/detail` or `F3` disclosure · `/copy` or `Ctrl+Y` copy latest · `/exit` quit\n"
+        "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/minimal` / `/calm` / `/detail` or `F3` disclosure · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
+        "- Composer & search: `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
         "- MCP: `/mcp` status · `/mcp list` · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>`\n"
         "- Standard commands: `/model`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/tools`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins`, `/reload`, `/attach`, `!` / `!cmd` / `!!` / `!!!cmd`\n"
         "- Model shortcuts: `Shift+Tab` service tier · `F5` agent mode · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch\n"
@@ -1281,12 +1617,12 @@ def _live_help_markdown(mode: Literal["workbench", "stream"] = "stream") -> str:
         return (
             "Live stream commands & keys:\n"
             + common_cmds
-            + "- Keys: `Ctrl+O` full-screen view · `Ctrl+T` multiline · `Ctrl+E` editor · `F3` view mode · `F4` inspector · `Ctrl+Y` copy latest · `Ctrl+L` redraw · `Esc` stop/close"
+            + "- Keys: `Ctrl+O` full-screen view · `Ctrl+T` multiline · `Shift+Enter` newline · `Ctrl+Z` undo · `Alt+R` reflow · `Ctrl+L` redraw · `Esc` stop/close"
         )
     return (
         "Live transcript / workbench commands & keys:\n"
         + common_cmds
-        + "- Keys: `Ctrl+O` stream view · `F3` view mode · `F4` inspector · `Ctrl+Y` copy latest · `Alt+Y` copy picker · `Ctrl+L` clear screen · `Ctrl+G`/`F5` cycle agent · `Tab` expand/focus · `Esc` stop/close"
+        + "- Keys: `Ctrl+O` stream view · `Shift+Up` focus transcript · `F3` view mode · `F4` inspector · `Ctrl+Y` copy latest · `Alt+Y` copy picker · `Ctrl+L` clear screen · `Ctrl+G`/`F5` cycle agent · `Esc` stop/close"
     )
 
 
@@ -1837,8 +2173,14 @@ async def dispatch_live_slash_command(
     if head_lower == "/stop" and not rest.strip():
         return LiveSlashOutcome(handled=True, stop_turn=True)
 
+    live_cwd = Path(store.world.cwd) if (store is not None and store.world.cwd) else Path.cwd()
+    leading_file_mention = is_leading_file_mention(
+        stripped,
+        known_agents=available_agents,
+        cwd=live_cwd,
+    )
     is_special = stripped.startswith(("/", "@", "!")) or (
-        stripped.startswith("#") and not stripped.startswith("###")
+        stripped.startswith("#") and not stripped.startswith("###") and not leading_file_mention
     )
     if (
         is_turn_active
@@ -1884,6 +2226,28 @@ async def dispatch_live_slash_command(
     if head_lower == "/copy":
         return LiveSlashOutcome(handled=True, copy_latest=True)
 
+    if head_lower == "/queue":
+        if store is None:
+            await io.emit(CommandMessage(text="Queue unavailable.", channel="info"))
+            return LiveSlashOutcome(handled=True)
+        if io.has_sheet_host:
+            from fast_agent.ui.live.composer_sheets import QueueActionResult
+
+            sheet = create_queue_sheet(store, effective_reducer)
+            res = await io.run_sheet(sheet)
+            if isinstance(res, QueueActionResult) and res.action == "edit":
+                return LiveSlashOutcome(handled=True, buffer_prefill=res.text)
+            return LiveSlashOutcome(handled=True)
+        if not store.queued_inputs:
+            await io.emit(CommandMessage(text="Queue is empty.", channel="info"))
+        else:
+            lines = [
+                f"{idx}. [{item.source}] {item.text}"
+                for idx, item in enumerate(store.queued_inputs, start=1)
+            ]
+            await io.emit(CommandMessage(text="\n".join(lines), title="Queue"))
+        return LiveSlashOutcome(handled=True)
+
     if head_lower == "/status" and not rest.strip():
         w = store.world if store is not None else None
         if w is not None:
@@ -1925,7 +2289,7 @@ async def dispatch_live_slash_command(
         return LiveSlashOutcome(handled=False)
 
     if not stripped.startswith(("/", "!")) and not (
-        stripped.startswith("#") and not stripped.startswith("###")
+        stripped.startswith("#") and not stripped.startswith("###") and not leading_file_mention
     ):
         return LiveSlashOutcome(handled=False)
 

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from rich.cells import cell_len
 from rich.text import Text
 from textual.containers import Horizontal, Vertical, VerticalGroup
+from textual.css.query import NoMatches
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Static, TextArea
@@ -23,7 +24,13 @@ from fast_agent.integrations.hc_children import (
     is_hc_message,
     unwrap_hc_message,
 )
-from fast_agent.ui.live.command_io import LIVE_EXTRA_COMMANDS
+from fast_agent.ui.live.command_io import (
+    LIVE_EXTRA_COMMANDS,
+    draft_token_style_slot,
+    format_draft_pill,
+    resolve_missing_draft_file_refs,
+    scan_draft_tokens,
+)
 from fast_agent.ui.live.markdown import _append_inline_md
 from fast_agent.ui.live.model import (
     AssistantProseItem,
@@ -2949,6 +2956,24 @@ class _ComposerTextArea(TextArea):
                 return anc
         return None
 
+    def get_line(self, line_index: int) -> Text:
+        line = super().get_line(line_index)
+        plain = line.plain
+        if not plain:
+            return line
+        comp = self._composer_parent()
+        missing_refs = comp._missing_file_refs if comp is not None else None
+        cur_row, cur_col = self.cursor_location
+        line_cursor = cur_col if cur_row == line_index else None
+        for tok in scan_draft_tokens(
+            plain,
+            is_first_line=(line_index == 0),
+            cursor_offset=line_cursor,
+            missing_refs=missing_refs,
+        ):
+            line.stylize(resolve_style(draft_token_style_slot(tok.kind)), tok.start, tok.end)
+        return line
+
     async def _on_key(self, event: events.Key) -> None:
         multiline = bool(getattr(self.app, "multiline_mode", False))
         comp = self._composer_parent()
@@ -3012,11 +3037,41 @@ class _ComposerTextArea(TextArea):
             except Exception:
                 cleaned = re.sub(r"\s*\^(?:file|url):\S+", "", self.text)
             if cleaned != self.text:
-                self.text = cleaned
+                self.replace(cleaned, (0, 0), self.document.end)
                 toast_fn = getattr(self.app, "set_toast", None)
                 if callable(toast_fn):
                     toast_fn("attachments cleared")
             return
+        if event.key == "ctrl+a":
+            if comp is not None and comp.has_open_completion_menu():
+                if comp.upgrade_completion_to_attach():
+                    event.prevent_default()
+                    event.stop()
+                    return
+        if event.key == "ctrl+w":
+            cur = LiveComposer._cursor_offset(self)
+            new_buf, new_cur, consumed = CompletionAdapter.pop_path_segment_backward(
+                self.text, cur
+            )
+            if consumed:
+                event.prevent_default()
+                event.stop()
+                old_text = self.text
+                if comp is not None:
+                    comp.keep_sticky_path_menu()
+                self.replace(
+                    "",
+                    LiveComposer._offset_to_location(old_text, new_cur),
+                    LiveComposer._offset_to_location(old_text, cur),
+                )
+                self.move_cursor(LiveComposer._offset_to_location(self.text, new_cur))
+                if comp is not None:
+                    comp._update_completion_hint(self.text)
+                return
+        if event.key == "backspace" and comp is not None:
+            cur = LiveComposer._cursor_offset(self)
+            if cur >= 2 and self.text[cur - 1] == "/" and not self.text[cur - 2].isspace():
+                comp.keep_sticky_path_menu()
         if event.key in ("ctrl+space", "ctrl+@"):
             event.prevent_default()
             event.stop()
@@ -3265,6 +3320,10 @@ class LiveComposer(Widget):
         self._menu_dismissed_buf: str | None = None
         self._force_open: bool = False
         self._pasting: bool = False
+        self._no_color: bool = no_color_enabled()
+        self._missing_file_refs: frozenset[str] = frozenset()
+        self._missing_checked_text: str = ""
+        self._missing_check_task: Any | None = None
         self._async_comp_task: Any | None = None
         self._last_context_gen: int = self._completion_adapter.context_gen
         self._rule_world: WorldStateSnapshot = WorldStateSnapshot()
@@ -3333,15 +3392,38 @@ class LiveComposer(Widget):
         return max(20, self.content_region.width or self.size.width or app_w or 80)
 
     def _render_top_rule(self) -> Text:
-        return render_composer_rule(
+        base = render_composer_rule(
             self._rule_world,
             self._rule_turn,
             cols=self._effective_width(),
             tick=self._rule_tick,
             multiline=self._multiline,
             active_elicitation=self._rule_elicitation,
-            no_color=False,
+            no_color=self._no_color,
         )
+        draft_text = ""
+        cur_offset: int | None = None
+        if self.is_mounted:
+            with suppress(NoMatches):
+                ta = self.query_one("#composer-input", _ComposerTextArea)
+                draft_text = ta.text
+                cur_offset = self._cursor_offset(ta)
+        pill = format_draft_pill(
+            draft_text,
+            no_color=self._no_color,
+            cursor_offset=cur_offset,
+            missing_refs=self._missing_file_refs,
+        )
+        if pill is None:
+            return base
+        if not base.plain:
+            out = Text("  ")
+            out.append_text(pill)
+            return out
+        out = base.copy()
+        out.append(" · ", style=resolve_style("muted"))
+        out.append_text(pill)
+        return out
 
     def update_phase_rule(
         self,
@@ -3534,6 +3616,136 @@ class LiveComposer(Widget):
         ta = self.query_one("#composer-input", _ComposerTextArea)
         self._render_completion_box(self._current_candidates, None, ta.text)
 
+    def keep_sticky_path_menu(self) -> None:
+        self._force_open = True
+        self._menu_dismissed_buf = None
+        self._menu_idx = None
+
+    def push_history(self, entry: str) -> None:
+        cleaned = entry.strip()
+        if cleaned and (not self._history or self._history[-1] != cleaned):
+            self._history.append(cleaned)
+
+    def _schedule_missing_file_check(self, text: str) -> None:
+        import asyncio
+
+        if "^file:" not in text.lower():
+            if self._missing_check_task is not None and not self._missing_check_task.done():
+                self._missing_check_task.cancel()
+            changed = bool(self._missing_file_refs)
+            self._missing_file_refs = frozenset()
+            self._missing_checked_text = text
+            if changed and self.is_mounted:
+                self._refresh_top_rule()
+                with suppress(NoMatches):
+                    self.query_one("#composer-input", _ComposerTextArea).refresh()
+            return
+        if text == self._missing_checked_text:
+            return
+        if self._missing_check_task is not None and not self._missing_check_task.done():
+            self._missing_check_task.cancel()
+        snap = text
+        cwd = self._completion_adapter.path_index.cwd
+
+        async def _check() -> None:
+            missing = await asyncio.to_thread(resolve_missing_draft_file_refs, snap, cwd=cwd)
+            if not self.is_mounted:
+                return
+            try:
+                ta = self.query_one("#composer-input", _ComposerTextArea)
+            except NoMatches:
+                return
+            if ta.text != snap:
+                return
+            self._missing_checked_text = snap
+            if missing != self._missing_file_refs:
+                self._missing_file_refs = missing
+                self._refresh_top_rule()
+                ta.refresh()
+
+        with suppress(RuntimeError):
+            self._missing_check_task = asyncio.create_task(_check())
+
+    def upgrade_completion_to_attach(self) -> bool:
+        if not self._current_candidates:
+            return False
+        ta = self.query_one("#composer-input", _ComposerTextArea)
+        cur_offset = self._cursor_offset(ta)
+        old_text = ta.text
+        if cur_offset <= 0 or old_text[cur_offset - 1].isspace():
+            return False
+        cands = self._current_candidates
+        eff_idx = 0 if self._menu_idx is None else (self._menu_idx % len(cands))
+        active_cand = cands[eff_idx]
+        if not (active_cand.start <= cur_offset <= active_cand.end):
+            return False
+        dir_check = getattr(CompletionAdapter, "is_directory_upgrade_target", None)
+        is_dir_target = (
+            bool(dir_check(old_text, cur_offset, cands, self._menu_idx))
+            if callable(dir_check)
+            else CompletionAdapter.is_directory_candidate(active_cand)
+        )
+        if is_dir_target:
+            toast_fn = getattr(self.app, "set_toast", None) if self.is_attached else None
+            if callable(toast_fn):
+                toast_fn("^A attaches files only")
+            return True
+        edit = CompletionAdapter.resolve_attach_upgrade(
+            old_text, cur_offset, cands, self._menu_idx
+        )
+        if edit is None:
+            return False
+        rep_start, rep_end, replacement = edit
+        new_cur = rep_start + len(replacement)
+        self._menu_idx = None
+        self._menu_dismissed_buf = None
+        self._force_open = False
+        ta.replace(
+            replacement,
+            self._offset_to_location(old_text, rep_start),
+            self._offset_to_location(old_text, rep_end),
+        )
+        ta.move_cursor(self._offset_to_location(ta.text, new_cur))
+        self._schedule_missing_file_check(ta.text)
+        self._update_completion_hint(ta.text)
+        if self.is_mounted:
+            self._refresh_top_rule()
+        toast_fn = getattr(self.app, "set_toast", None) if self.is_attached else None
+        if callable(toast_fn):
+            toast_fn("attached as ^file: · Ctrl+Z undo")
+        return True
+
+    def insert_token_at_cursor(self, token: str) -> None:
+        ta = self.query_one("#composer-input", _ComposerTextArea)
+        cur_offset = self._cursor_offset(ta)
+        old_text = ta.text
+        lead = " " if cur_offset > 0 and not old_text[cur_offset - 1].isspace() else ""
+        insert = f"{lead}{token}"
+        loc = self._offset_to_location(old_text, cur_offset)
+        self._menu_idx = None
+        self._menu_dismissed_buf = None
+        self._force_open = False
+        ta.replace(insert, loc, loc)
+        ta.move_cursor(self._offset_to_location(ta.text, cur_offset + len(insert)))
+        self._update_completion_hint(ta.text)
+        if self.is_mounted:
+            self._refresh_top_rule()
+            self._update_prompt(ta.text)
+
+    def apply_external_edit(self, value: str, cursor: int | None = None) -> None:
+        ta = self.query_one("#composer-input", _ComposerTextArea)
+        self._menu_idx = None
+        self._menu_dismissed_buf = None
+        self._force_open = False
+        if ta.text != value:
+            ta.replace(value, (0, 0), ta.document.end)
+        target_cur = len(value) if cursor is None else max(0, min(cursor, len(value)))
+        ta.move_cursor(self._offset_to_location(ta.text, target_cur))
+        self._update_completion_hint(ta.text)
+        if self.is_mounted:
+            self._refresh_top_rule()
+            self._update_prompt(ta.text)
+
     def accept_completion(self) -> None:
         ta = self.query_one("#composer-input", _ComposerTextArea)
         cur_offset = self._cursor_offset(ta)
@@ -3559,10 +3771,23 @@ class LiveComposer(Widget):
         if edit is None:
             return
         rep_start, rep_end, replacement = edit
+        eff_idx = 0 if self._menu_idx is None else (self._menu_idx % len(cands))
+        accepted_cand = cands[eff_idx]
+        is_lcp_step = (
+            len(cands) > 1 and self._menu_idx is None and replacement != accepted_cand.text
+        )
+        if is_lcp_step:
+            keep_dir_drill = replacement.endswith("/") or any(
+                c.kind == "file" or c.is_dir for c in cands
+            )
+        else:
+            keep_dir_drill = CompletionAdapter.is_directory_candidate(accepted_cand) or (
+                replacement.endswith("/") and not replacement.lstrip().startswith("/")
+            )
         new_cur = rep_start + len(replacement)
         self._menu_idx = None
         self._menu_dismissed_buf = None
-        self._force_open = False
+        self._force_open = bool(keep_dir_drill)
         if old_text[rep_start:rep_end] != replacement:
             ta.replace(
                 replacement,
@@ -3579,6 +3804,7 @@ class LiveComposer(Widget):
         ta.move_cursor(self._offset_to_location(value, len(value)))
         self._update_completion_hint(value)
         if self.is_mounted:
+            self._refresh_top_rule()
             self._update_prompt(value)
 
     def clear_text(self) -> None:
@@ -3601,7 +3827,14 @@ class LiveComposer(Widget):
             else:
                 self._menu_dismissed_buf = None
             self._menu_idx = None
+            ta_cur = event.text_area
+            if self._force_open and isinstance(ta_cur, _ComposerTextArea):
+                cur_pos = self._cursor_offset(ta_cur)
+                if not text or (cur_pos > 0 and text[cur_pos - 1].isspace()):
+                    self._force_open = False
+            self._schedule_missing_file_check(text)
             self._update_completion_hint(text)
+            self._refresh_top_rule()
             self._update_prompt(text)
             had_text = bool(text)
             if had_text != self._last_had_text:
@@ -3681,11 +3914,17 @@ class LiveComposer(Widget):
     def _update_completion_hint(self, text: str) -> None:
         if not self.is_mounted:
             return
-        ta = self.query_one("#composer-input", _ComposerTextArea)
+        try:
+            ta = self.query_one("#composer-input", _ComposerTextArea)
+        except NoMatches:
+            return
         cur_offset = self._cursor_offset(ta)
         before = text[:cur_offset]
         if not self._force_open and not self._current_candidates:
-            hint = self.query_one("#composer-hint", ChromeStatic)
+            try:
+                hint = self.query_one("#composer-hint", ChromeStatic)
+            except NoMatches:
+                return
             if not hint.display and (not text or not _has_completion_trigger(before)):
                 return
         current_agent = getattr(self.app, "current_agent", None) if self.is_attached else None
@@ -3712,15 +3951,20 @@ class LiveComposer(Widget):
         ghost: str | None,
         text: str,
     ) -> None:
-        hint = self.query_one("#composer-hint", ChromeStatic)
+        if not self.is_mounted:
+            return
+        try:
+            hint = self.query_one("#composer-hint", ChromeStatic)
+        except NoMatches:
+            return
         cols = max(32, self._effective_width())
         if cands:
             rendered = layout_frame(
-                completion_frame(cands, self._menu_idx),
+                completion_frame(cands, self._menu_idx, cols=cols),
                 cols,
                 max_rows=7,
                 glyphs=resolve_glyph_set(),
-                no_color=False,
+                no_color=self._no_color,
             )
             out = Text()
             for idx, (ln, _) in enumerate(rendered):
@@ -3735,9 +3979,13 @@ class LiveComposer(Widget):
             hint.update(out)
             return
         if ghost and "\n" not in text:
-            out = Text("  ", style=resolve_style("muted"))
-            out.append(text, style=resolve_style("strong"))
-            out.append(ghost, style=resolve_style("muted"))
+            muted_s = resolve_style("muted", no_color=self._no_color)
+            if ghost.startswith(" "):
+                out = Text("  ", style=muted_s)
+                out.append(text, style=resolve_style("strong", no_color=self._no_color))
+                out.append(ghost, style=muted_s)
+            else:
+                out = Text(f"  {ghost}", style=muted_s)
             out_key = _text_cache_key(out)
             if hint.display and out_key == self._last_hint_key:
                 return
@@ -3766,9 +4014,16 @@ class LiveComposer(Widget):
         self,
         event: _ComposerTextArea.HistoryRequested,
     ) -> None:
+        ta = self.query_one("#composer-input", _ComposerTextArea)
+        if event.direction == "up" and not ta.text and self.is_attached:
+            pop_fn = getattr(self.app, "pop_last_user_queued_input", None)
+            if callable(pop_fn):
+                popped = pop_fn()
+                if isinstance(popped, str):
+                    self.apply_external_edit(popped, len(popped))
+                    return
         if not self._history:
             return
-        ta = self.query_one("#composer-input", _ComposerTextArea)
         if event.direction == "up":
             if self._history_index is None:
                 self._draft_before_history = ta.text
