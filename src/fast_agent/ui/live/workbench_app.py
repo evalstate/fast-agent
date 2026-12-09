@@ -32,6 +32,7 @@ from fast_agent.ui.live.clipboard import copy_text_pure, strip_copy_chrome
 from fast_agent.ui.live.command_io import (
     LIVE_EXTRA_COMMANDS,
     LiveCommandIO,
+    _resolve_no_home,
 )
 from fast_agent.ui.live.controller import (
     LiveSessionController,
@@ -50,7 +51,6 @@ from fast_agent.ui.live.model import (
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.renderers import (
     current_spinner_tick,
-    render_phase_ribbon,
     render_shortcuts_card,
     render_status_bar,
 )
@@ -630,6 +630,38 @@ class WorkbenchApp(App[str | None]):
         Binding("ctrl+o", "handle_ctrl_o", "Return", show=False, priority=True),
     ]
 
+    _SHEET_BLOCKED_APP_ACTIONS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "handle_ctrl_o",
+            "copy_latest",
+            "open_copy_picker",
+            "copy_picker",
+            "handle_ctrl_d",
+            "scroll_transcript_page",
+            "scroll_transcript_lines",
+            "scroll_transcript_top",
+            "scroll_to_live",
+            "toggle_shortcuts",
+            "toggle_disclosure",
+            "cycle_disclosure",
+            "toggle_inspector",
+            "cycle_agent",
+            "cycle_reasoning",
+            "cycle_verbosity",
+            "cycle_web_search",
+            "toggle_web_search",
+            "cycle_web_fetch",
+            "toggle_web_fetch",
+            "force_redraw",
+            "clear_screen",
+        }
+    )
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if self._open_sheet() is not None and action in self._SHEET_BLOCKED_APP_ACTIONS:
+            return False
+        return True
+
     def __init__(
         self,
         *,
@@ -642,7 +674,6 @@ class WorkbenchApp(App[str | None]):
         default_agent: str = "fast-agent",
         available_agents: list[str] | None = None,
         session_manager: Any | None = None,
-        inspect_only: bool = False,
         allow_mode_switch: bool = False,
         initial_draft: str = "",
         initial_multiline: bool = False,
@@ -704,8 +735,7 @@ class WorkbenchApp(App[str | None]):
         )
         self.controller.attach_view(self)
 
-        self.inspect_only = inspect_only
-        self.auto_focus = "#transcript-scroll" if inspect_only else "#composer-input"
+        self.auto_focus = "#composer-input"
         self.allow_mode_switch = allow_mode_switch
         self.initial_draft = initial_draft
         self.saved_draft: str = initial_draft
@@ -716,7 +746,7 @@ class WorkbenchApp(App[str | None]):
         self._switching_mode: bool = False
         self.handoff_turn_task: asyncio.Task[Any] | None = None
 
-        self.disclosure: DisclosureLevel = "detail" if inspect_only else "minimal"
+        self.disclosure: DisclosureLevel = "minimal"
         self._ui_mounted: bool = False
         self._active_turn_task: asyncio.Task[None] | None = None
         self._unsubscribe_store: Callable[[], None] | None = None
@@ -760,6 +790,8 @@ class WorkbenchApp(App[str | None]):
                 agents=self.available_agents,
                 current_agent=self.current_agent,
                 agent_provider=self.prompt_provider,
+                no_home_mode=_resolve_no_home(self.prompt_provider),
+                cwd=self.controller.resolve_active_cwd(),
                 session_manager=self.session_manager,
                 live_extra_commands=LIVE_EXTRA_COMMANDS,
             )
@@ -779,7 +811,7 @@ class WorkbenchApp(App[str | None]):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="main-body"):
-            yield _TranscriptScroll(id="transcript-scroll", can_focus=self.inspect_only)
+            yield _TranscriptScroll(id="transcript-scroll", can_focus=False)
             inspector = InspectorPanel(self.store, id="inspector-panel")
             inspector.display = self.store.inspector_open
             yield inspector
@@ -795,23 +827,14 @@ class WorkbenchApp(App[str | None]):
         queued_bar = QueuedInputBar("", id="queued-bar")
         queued_bar.display = bool(self.store.queued_inputs)
         yield queued_bar
-        if self.inspect_only:
-            yield ChromeStatic(
-                Text(
-                    "Transcript view · Tab block · Enter fold · y/Ctrl+Y copy · Esc/Ctrl+O/q return",
-                    style=resolve_style("muted"),
-                ),
-                id="inspect-banner",
-            )
-        else:
-            yield LiveComposer(
-                available_agents=self.available_agents,
-                completion_adapter=self.completion_adapter,
-                enable_clipboard_image_paste=supports_live_image_paste(
-                    self.prompt_provider, self.current_agent
-                ),
-                id="live-composer",
-            )
+        yield LiveComposer(
+            available_agents=self.available_agents,
+            completion_adapter=self.completion_adapter,
+            enable_clipboard_image_paste=supports_live_image_paste(
+                self.prompt_provider, self.current_agent
+            ),
+            id="live-composer",
+        )
         shortcuts_panel = ChromeStatic("", id="shortcuts-panel")
         shortcuts_panel.display = False
         yield shortcuts_panel
@@ -839,7 +862,7 @@ class WorkbenchApp(App[str | None]):
             cm.__exit__(None, None, None)
 
     def _report_prompt_mark(self, code: str) -> None:
-        if self.inspect_only or self.is_headless:
+        if self.is_headless:
             return
         report_prompt_mark(code)
 
@@ -949,16 +972,13 @@ class WorkbenchApp(App[str | None]):
         self.sync_from_store()
         self.call_later(self._request_bottom_scroll)
 
-        if not self.inspect_only:
-            comp = self.query_one("#live-composer", LiveComposer)
-            if self.saved_history:
-                comp.set_history(self.saved_history)
-            if self.initial_draft:
-                comp.set_text(self.initial_draft)
-            comp.focus_input()
-            self._sync_composer_nav_visuals()
-        else:
-            self.query_one("#transcript-scroll", VerticalScroll).focus()
+        comp = self.query_one("#live-composer", LiveComposer)
+        if self.saved_history:
+            comp.set_history(self.saved_history)
+        if self.initial_draft:
+            comp.set_text(self.initial_draft)
+        comp.focus_input()
+        self._sync_composer_nav_visuals()
         self.call_after_refresh(self._clear_and_repaint_alt_screen)
 
     def _begin_shutdown(self) -> None:
@@ -977,11 +997,7 @@ class WorkbenchApp(App[str | None]):
                 elif isinstance(sheet, WorkbenchSheetWidget):
                     sheet.host.finish(None)
             self._active_sheets.clear()
-        if (
-            self.store.active_elicitation is not None
-            and not self._switching_mode
-            and not self.inspect_only
-        ):
+        if self.store.active_elicitation is not None and not self._switching_mode:
             req = self.store.active_elicitation
             if req.future is not None and not req.future.done():
                 req.future.set_result(ElicitationResponsePayload(action="cancel", data=None))
@@ -996,10 +1012,9 @@ class WorkbenchApp(App[str | None]):
         if self._restore_sighup is not None:
             self._restore_sighup()
             self._restore_sighup = None
-        if not self.inspect_only:
-            with suppress(Exception):
-                comp = self.query_one("#live-composer", LiveComposer)
-                self.saved_history = comp.get_history()
+        with suppress(Exception):
+            comp = self.query_one("#live-composer", LiveComposer)
+            self.saved_history = comp.get_history()
         self._begin_shutdown()
         self._sync_scheduler.close()
         self._ui_mounted = False
@@ -1043,7 +1058,6 @@ class WorkbenchApp(App[str | None]):
         if (
             self._stopping
             or not self._ui_mounted
-            or self.inspect_only
             or self._open_sheet() is not None
             or self.focused is not None
         ):
@@ -1060,13 +1074,12 @@ class WorkbenchApp(App[str | None]):
         sync_fn = getattr(self._driver, "_sync_pty_size", None)
         if callable(sync_fn):
             sync_fn()
-        if not self.inspect_only:
-            if (
-                self.focused is None
-                and getattr(self, "_last_focused_on_app_blur", None) is None
-            ):
-                self._restore_composer_focus_on_app_focus()
-            self.call_after_refresh(self._restore_composer_focus_on_app_focus)
+        if (
+            self.focused is None
+            and getattr(self, "_last_focused_on_app_blur", None) is None
+        ):
+            self._restore_composer_focus_on_app_focus()
+        self.call_after_refresh(self._restore_composer_focus_on_app_focus)
 
     def _apply_inspector_layout(self) -> None:
         if not self._ui_mounted:
@@ -1127,7 +1140,7 @@ class WorkbenchApp(App[str | None]):
                 self._enter_tty_control_writer()
                 self.sync_from_store()
                 self._clear_and_repaint_alt_screen()
-                if not self.inspect_only and self._open_sheet() is None:
+                if self._open_sheet() is None:
                     with suppress(NoMatches, Exception):
                         self.query_one("#live-composer", LiveComposer).focus_input()
         return outcome
@@ -1381,10 +1394,9 @@ class WorkbenchApp(App[str | None]):
         if inspector.display:
             inspector.refresh_view()
 
-        if not self.inspect_only:
-            composer = self.query_one("#live-composer", LiveComposer)
-            composer.set_busy(self.is_turn_active)
-            composer.set_multiline(self.multiline_mode)
+        composer = self.query_one("#live-composer", LiveComposer)
+        composer.set_busy(self.is_turn_active)
+        composer.set_multiline(self.multiline_mode)
 
         self._refresh_header_and_phase()
 
@@ -1398,32 +1410,18 @@ class WorkbenchApp(App[str | None]):
         cols = max(24, keybar_widget.content_region.width or (self.size.width if self.size.width > 4 else 80))
 
         ribbon_widget = self.query_one("#phase-ribbon", ChromeStatic)
-        if not self.inspect_only:
-            ribbon_widget.display = False
-            comp = self.query_one("#live-composer", LiveComposer)
-            comp.set_multiline(self.multiline_mode)
-            comp.update_phase_rule(
-                self.store.world,
-                self.store.active_turn,
-                tick=self._tick,
-                active_elicitation=self.store.active_elicitation,
-            )
-        else:
-            ribbon = render_phase_ribbon(
-                self.store.world,
-                self.store.active_turn,
-                cols=cols,
-                tick=self._tick,
-                active_elicitation=self.store.active_elicitation,
-            )
-            if ribbon is not None:
-                ribbon_widget.display = True
-                ribbon_widget.update(ribbon)
-            else:
-                ribbon_widget.display = False
+        ribbon_widget.display = False
+        comp = self.query_one("#live-composer", LiveComposer)
+        comp.set_multiline(self.multiline_mode)
+        comp.update_phase_rule(
+            self.store.world,
+            self.store.active_turn,
+            tick=self._tick,
+            active_elicitation=self.store.active_elicitation,
+        )
 
         shortcuts_widget = self.query_one("#shortcuts-panel", ChromeStatic)
-        if self.shortcuts_open and not self.inspect_only and self._open_sheet() is None:
+        if self.shortcuts_open and self._open_sheet() is None:
             card_lines = render_shortcuts_card(
                 self.store.world,
                 cols=cols,
@@ -1453,12 +1451,6 @@ class WorkbenchApp(App[str | None]):
             keybar_widget.update(keybar_text, layout=False)
 
     def _render_keybar(self, *, cols: int | None = None) -> Text:
-        mode_tag = self.disclosure
-        if self.inspect_only:
-            return Text(
-                f"Transcript · Esc/Ctrl+O/q back · Tab block · Enter fold · y/Ctrl+Y copy · F3 {mode_tag} · F4 metrics",
-                style=resolve_style("muted"),
-            )
         if cols is None:
             inner_w = 0
             if self._ui_mounted:
@@ -1535,8 +1527,17 @@ class WorkbenchApp(App[str | None]):
         text = event.text.strip()
         if not text:
             return
-        if text.startswith("!") and self.is_turn_active:
+        if self.is_turn_active:
+            from fast_agent.ui.live.slash_policy import classify_live_slash_input
+
+            policy = classify_live_slash_input(text, is_turn_active=True)
+            if policy == "IMMEDIATE":
+                self.run_worker(self._handle_slash_command(text), exclusive=False)
+                return
             self._enqueue_or_run(text)
+            if text.startswith(("/", "!", "@", "#")):
+                cmd_head = text.split(None, 1)[0]
+                self.set_toast(f"queued {cmd_head} · runs after turn · ↑ edit")
             return
         if text.startswith(("/", "@", "!")) or (text.startswith("#") and not text.startswith("###")):
             self.run_worker(self._handle_slash_command(text), exclusive=False)
@@ -1564,7 +1565,7 @@ class WorkbenchApp(App[str | None]):
             event.stop()
             self.handle_hc_paste(event.text)
             return
-        if not self.inspect_only and self._open_sheet() is None and event.text:
+        if self._open_sheet() is None and event.text:
             composer = self.query_one("#live-composer", LiveComposer)
             inp = composer.query_one("#composer-input", TextArea)
             if self.focused is not inp:
@@ -1576,28 +1577,42 @@ class WorkbenchApp(App[str | None]):
     # -- LiveFrontendView public hooks ---------------------------------------
 
     def set_buffer(self, text: str) -> None:
-        if self.inspect_only or not self._ui_mounted:
+        if not self._ui_mounted:
             return
         comp = self.query_one("#live-composer", LiveComposer)
         comp.set_text(text)
         comp.focus_input()
 
     def get_buffer(self) -> str:
-        if self.inspect_only or not self._ui_mounted:
+        if not self._ui_mounted:
             return ""
         return self.query_one("#live-composer", LiveComposer).text
 
-    def set_agents(self, agents: Sequence[str], *, current_agent: str | None = None) -> None:
+    def set_agents(
+        self,
+        agents: Sequence[str],
+        *,
+        current_agent: str | None = None,
+        cwd: Path | None = None,
+    ) -> None:
         self.available_agents = list(agents)
         if current_agent is not None:
             self.current_agent = current_agent
             self.command_io.agent_name = current_agent
-        if not self.inspect_only and self._ui_mounted:
+        self.completion_adapter.update_context(
+            agents=self.available_agents,
+            current_agent=self.current_agent,
+            cwd=cwd,
+        )
+        if self._ui_mounted:
             with suppress(Exception):
-                self.query_one("#live-composer", LiveComposer).set_agents(self.available_agents)
+                self.query_one("#live-composer", LiveComposer).set_agents(
+                    self.available_agents,
+                    cwd=cwd,
+                )
 
     def set_image_paste_enabled(self, enabled: bool) -> None:
-        if self.inspect_only or not self._ui_mounted:
+        if not self._ui_mounted:
             return
         with suppress(Exception):
             self.query_one("#live-composer", LiveComposer).set_image_paste_enabled(enabled)
@@ -1630,7 +1645,7 @@ class WorkbenchApp(App[str | None]):
         if self._stopping:
             return
         source, sender = _classify_queued_input(raw_text)
-        if self.inspect_only or self.is_turn_active:
+        if self.is_turn_active:
             msg = QueuedInputMessage(
                 queue_id=f"q-{uuid.uuid4().hex[:8]}",
                 source=source,
@@ -1667,7 +1682,7 @@ class WorkbenchApp(App[str | None]):
         self._sync_composer_image_paste()
 
     def _sync_composer_image_paste(self) -> None:
-        if self.inspect_only or not self.is_running:
+        if not self.is_running:
             return
         self.set_image_paste_enabled(
             supports_live_image_paste(self.prompt_provider, self.current_agent)
@@ -1728,7 +1743,7 @@ class WorkbenchApp(App[str | None]):
 
         def _on_resolve(_payload: ElicitationResponsePayload) -> None:
             self.reducer.end_elicitation(restore_phase=prev_phase, restore_detail=prev_detail)
-            if not self.inspect_only and self._ui_mounted:
+            if self._ui_mounted:
                 self.query_one("#live-composer", LiveComposer).focus_input()
 
         sheet = ElicitationSheet(request, on_resolve=_on_resolve)
@@ -1763,20 +1778,21 @@ class WorkbenchApp(App[str | None]):
         widget_ref: list[WorkbenchSheetWidget | None] = [None]
 
         def _set_composer_dock_visible(visible: bool) -> None:
-            if not self._ui_mounted or self.inspect_only:
+            if not self._ui_mounted:
                 return
             for sel in ("#live-composer", "#keybar"):
                 with suppress(NoMatches):
                     self.query_one(sel).display = visible
 
         def _default_receipt(msg: str) -> None:
-            if self.reducer is not None and hasattr(self.reducer, "add_notice"):
+            if self.reducer is not None:
                 self.reducer.add_notice("info", msg)
 
         def _on_redraw() -> None:
             w = widget_ref[0]
-            if w is not None and w.is_mounted:
-                w.refresh_sheet()
+            if w is not None and w.is_mounted and not self._stopping:
+                with suppress(NoMatches):
+                    w.refresh_sheet()
 
         def _other_open_sheets(exclude: WorkbenchSheetWidget | None) -> list[WorkbenchSheetWidget]:
             return [
@@ -1851,7 +1867,7 @@ class WorkbenchApp(App[str | None]):
         )
 
     def _sync_composer_nav_visuals(self) -> None:
-        if self.inspect_only or not self._ui_mounted:
+        if not self._ui_mounted:
             return
         with suppress(NoMatches, Exception):
             composer = self.query_one("#live-composer", LiveComposer)
@@ -1862,15 +1878,21 @@ class WorkbenchApp(App[str | None]):
             composer.set_transcript_navigation_active(nav_active)
 
     def on_descendant_focus(self, _event: events.DescendantFocus) -> None:
+        sheet = self._open_sheet()
+        if sheet is not None:
+            focused = self.focused
+            if focused is None or sheet not in focused.ancestors_with_self:
+                sheet.focus()
         self._sync_composer_nav_visuals()
 
     def on_descendant_blur(self, _event: events.DescendantBlur) -> None:
         self._sync_composer_nav_visuals()
 
     def _refocus_composer(self) -> None:
-        if not self.inspect_only and self._ui_mounted:
-            self.query_one("#live-composer", LiveComposer).focus_input()
-            self._sync_composer_nav_visuals()
+        if self._ui_mounted and not self._stopping:
+            with suppress(NoMatches):
+                self.query_one("#live-composer", LiveComposer).focus_input()
+                self._sync_composer_nav_visuals()
 
     def _register_sheet(self, sheet: ElicitationSheet | WorkbenchSheetWidget) -> None:
         if sheet not in self._active_sheets:
@@ -1914,18 +1936,25 @@ class WorkbenchApp(App[str | None]):
             event.prevent_default()
             event.stop()
             return
-        if self.inspect_only and self._open_sheet() is None:
-            if event.key == "q":
-                event.stop()
-                self._request_exit("return_to_stream")
-                return
-            if event.key == "y":
-                event.stop()
-                self.action_copy_latest()
-                return
+        sheet = self._open_sheet()
+        if sheet is not None:
+            focused = self.focused
+            if focused is None or sheet not in focused.ancestors_with_self:
+                sheet.focus()
+                if isinstance(sheet, WorkbenchSheetWidget):
+                    from fast_agent.ui.live.sheets import textual_key_to_input_event
+
+                    ev = textual_key_to_input_event(event)
+                    if ev is not None:
+                        event.prevent_default()
+                        event.stop()
+                        sheet.host.handle_event(ev)
+                        return
+                elif isinstance(sheet, ElicitationSheet):
+                    sheet.on_key(event)
+                    return
         if (
             event.key == "shift+tab"
-            and not self.inspect_only
             and self._on_cycle_service_tier is not None
             and self._open_sheet() is None
             and not isinstance(self.focused, _EXPANDABLE_WIDGET_TYPES)
@@ -1937,8 +1966,7 @@ class WorkbenchApp(App[str | None]):
                 self._invoke_shortcut(self._on_cycle_service_tier)
                 return
         if (
-            not self.inspect_only
-            and self._open_sheet() is None
+            self._open_sheet() is None
             and event.key == "tab"
             and self.focused is None
         ):
@@ -1955,7 +1983,7 @@ class WorkbenchApp(App[str | None]):
                 event.stop()
                 return
         # Type-anywhere auto-focus: never swallow typing when #transcript-scroll or Screen holds focus!
-        if not self.inspect_only and self._open_sheet() is None:
+        if self._open_sheet() is None:
             composer = self.query_one("#live-composer", LiveComposer)
             inp = composer.query_one("#composer-input", TextArea)
             focused = self.focused
@@ -2004,7 +2032,7 @@ class WorkbenchApp(App[str | None]):
                     return
 
     def action_toggle_shortcuts(self) -> None:
-        if self.inspect_only or self._open_sheet() is not None:
+        if self._open_sheet() is not None:
             return
         self.shortcuts_open = not self.shortcuts_open
         self._refresh_header_and_phase()
@@ -2051,17 +2079,16 @@ class WorkbenchApp(App[str | None]):
         asyncio.create_task(_pick_and_copy())
 
     def action_force_redraw(self) -> None:
-        if not self.inspect_only:
-            active_turn_id = (
-                self.store.active_turn.turn_id if self.store.active_turn is not None else None
-            )
-            for notice in self.store.pre_turn_notices:
-                self._cleared_notice_ids.add(notice.item_id)
-            for turn in self.store.turns:
-                if turn.turn_id != active_turn_id:
-                    self._cleared_turn_ids.add(turn.turn_id)
-            self._sticky_bottom = True
-            self._pending_bottom_scroll = True
+        active_turn_id = (
+            self.store.active_turn.turn_id if self.store.active_turn is not None else None
+        )
+        for notice in self.store.pre_turn_notices:
+            self._cleared_notice_ids.add(notice.item_id)
+        for turn in self.store.turns:
+            if turn.turn_id != active_turn_id:
+                self._cleared_turn_ids.add(turn.turn_id)
+        self._sticky_bottom = True
+        self._pending_bottom_scroll = True
         self._after_screen_resized()
         self.sync_from_store()
         self.refresh(layout=True)
@@ -2112,10 +2139,10 @@ class WorkbenchApp(App[str | None]):
             idx = expandables.index(focused)
             nxt = idx + delta
             if nxt < 0:
-                if wrap and not self.inspect_only:
+                if wrap:
                     self._refocus_composer()
                     return
-                target = expandables[-1] if (wrap and self.inspect_only) else expandables[0]
+                target = expandables[0]
                 target.focus()
                 target.scroll_visible(animate=False)
                 if delta < 0:
@@ -2123,16 +2150,7 @@ class WorkbenchApp(App[str | None]):
                 self._sync_composer_nav_visuals()
                 return
             if nxt >= len(expandables):
-                if wrap and self.inspect_only:
-                    expandables[0].focus()
-                    expandables[0].scroll_visible(animate=False)
-                elif not self.inspect_only:
-                    self._refocus_composer()
-                    return
-                else:
-                    expandables[-1].focus()
-                    expandables[-1].scroll_visible(animate=False)
-                self._sync_composer_nav_visuals()
+                self._refocus_composer()
                 return
             expandables[nxt].focus()
             expandables[nxt].scroll_visible(animate=False)
@@ -2157,8 +2175,6 @@ class WorkbenchApp(App[str | None]):
             latest.scroll_visible(animate=False)
             self._refresh_header_and_phase()
             self._sync_composer_nav_visuals()
-        elif self.inspect_only:
-            self.query_one("#transcript-scroll", VerticalScroll).focus()
 
     def _invoke_shortcut(self, cb: Callable[[], str | None] | None) -> None:
         if cb is None:
@@ -2169,7 +2185,7 @@ class WorkbenchApp(App[str | None]):
             msg = str(exc)
         if msg:
             self.set_toast(msg)
-        if not self.inspect_only and self._open_sheet() is None and not self.store.inspector_open:
+        if self._open_sheet() is None and not self.store.inspector_open:
             self._refocus_composer()
         self.sync_from_store()
 
@@ -2243,7 +2259,7 @@ class WorkbenchApp(App[str | None]):
             from fast_agent.ui.live.sheet_host import KeyEvent as SheetKeyEvent
 
             sheet.host.handle_event(SheetKeyEvent("pageup" if direction < 0 else "pagedown"))
-            sheet._refresh_sheet()
+            sheet.refresh_sheet()
             return
         if isinstance(sheet, ElicitationSheet):
             if direction < 0:
@@ -2351,12 +2367,8 @@ class WorkbenchApp(App[str | None]):
         if self.shortcuts_open:
             self.close_shortcuts()
             return
-        if not self.inspect_only:
-            comp = self.query_one("#live-composer", LiveComposer)
-            if comp.dismiss_completion_menu():
-                return
-        if self.inspect_only:
-            self._request_exit("return_to_stream")
+        comp = self.query_one("#live-composer", LiveComposer)
+        if comp.dismiss_completion_menu():
             return
         if self.store.inspector_open:
             self.action_toggle_inspector()
@@ -2370,9 +2382,6 @@ class WorkbenchApp(App[str | None]):
         self.query_one("#live-composer", LiveComposer).focus_input()
 
     def action_handle_ctrl_o(self) -> None:
-        if self.inspect_only:
-            self._request_exit("return_to_stream")
-            return
         if self.allow_mode_switch:
             if self.store.active_elicitation is not None or self._open_sheet() is not None:
                 self.set_toast("finish or Esc active prompt before Ctrl+O")
@@ -2391,12 +2400,11 @@ class WorkbenchApp(App[str | None]):
         if self.is_turn_active and self._cancel_active_turn():
             self.set_toast("cancelling turn...")
             return
-        if not self.inspect_only:
-            composer = self.query_one("#live-composer", LiveComposer)
-            if composer.text.strip():
-                composer.clear_text()
-                self.set_toast("composer cleared")
-                return
+        composer = self.query_one("#live-composer", LiveComposer)
+        if composer.text.strip():
+            composer.clear_text()
+            self.set_toast("composer cleared")
+            return
         now = time.monotonic()
         if now - self._last_ctrl_c_at <= 2.0:
             self._request_exit("ctrl_c")
@@ -2408,9 +2416,6 @@ class WorkbenchApp(App[str | None]):
         sheet = self._open_sheet()
         if sheet is not None:
             sheet.action_cancel()
-            return
-        if self.inspect_only:
-            self._request_exit("return_to_stream")
             return
         composer = self.query_one("#live-composer", LiveComposer)
         if not composer.text.strip():

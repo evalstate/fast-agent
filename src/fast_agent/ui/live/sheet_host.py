@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import math
+import unicodedata
 import urllib.parse
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
 
 from rich.cells import cell_len
@@ -30,17 +31,12 @@ from fast_agent.ui.live.styles import (
     resolve_style,
     truncate_text_cells,
 )
-from fast_agent.ui.sheet_primitives import SheetFrame, SheetRow
+from fast_agent.ui.sheet_primitives import SheetDetail, SheetFrame, SheetRow, SheetTab
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from fast_agent.ui.live.model import CopyArtifact
-    from fast_agent.ui.live.sheets import (
-        WorkbenchSheetWidget,
-        render_caret_text_for_textual,
-        textual_key_to_input_event,
-    )
 
 CARET_SENTINEL = "\ufffe"
 
@@ -147,16 +143,39 @@ def _build_sheet_header_rule(
     return truncate_text_cells(line, max(1, cols))
 
 
+def _row_prefix_width(row: SheetRow, *, glyphs: GlyphSet) -> int:
+    """Measure a row's leading indent + glyph prefix width from column 0."""
+    w = 2 * max(0, row.depth)
+    inline_leaf_state = row.folded is None and row.marked is None and bool(row.state_glyph)
+    if row.folded is True:
+        w += cell_len(f"{glyphs.expand_closed} ")
+    elif row.folded is False:
+        w += cell_len(f"{glyphs.expand_open} ")
+    elif inline_leaf_state:
+        w += cell_len(f"{row.state_glyph} ")
+    else:
+        w += 2
+    if row.marked is True:
+        w += cell_len(f"{glyphs.done_dot} ")
+    elif row.marked is False:
+        w += cell_len(f"{glyphs.idle} ")
+    if row.state_glyph and not inline_leaf_state:
+        w += cell_len(f"{row.state_glyph} ")
+    return w
+
+
 def _format_sheet_row(
     row: SheetRow,
     *,
     selected: bool,
-    label_pad: int,
+    meta_col: int,
     cols: int,
     glyphs: GlyphSet,
     no_color: bool,
+    right_pad: int = 0,
 ) -> Text:
     safe_cols = max(4, cols)
+    content_cols = max(4, safe_cols - max(0, right_pad))
     cursor_s = resolve_style("row.cursor", no_color=no_color)
     muted_s = resolve_style("muted", no_color=no_color)
     text_s = resolve_style("muted" if row.dim else "text", no_color=no_color)
@@ -189,28 +208,493 @@ def _format_sheet_row(
         st_s = cursor_s if selected else resolve_style(row.state_slot, no_color=no_color)
         line.append(f"{row.state_glyph} ", style=st_s)
 
-    lbl_text = row.label
-    lbl_cells = cell_len(lbl_text)
-    padded_lbl = lbl_text + (" " * max(0, label_pad - lbl_cells))
-    line.append(padded_lbl, style=cursor_s if selected else text_s)
+    line.append(row.label, style=cursor_s if selected else text_s)
+    if row.badge or row.meta:
+        cur_col = cell_len(line.plain)
+        pad_spaces = max(2, meta_col - cur_col)
+        line.append(" " * pad_spaces, style=cursor_s if selected else text_s)
 
     if row.badge:
         b_s = cursor_s if selected else resolve_style(row.badge_slot, no_color=no_color)
         line.append(f"{row.badge}  ", style=b_s)
 
+    trail = row.trail
+    trail_w = cell_len(trail) if trail else 0
+    show_trail = bool(trail) and content_cols >= trail_w + 6
+    left_limit = (content_cols - trail_w - 2) if show_trail else content_cols
+
     if row.meta:
         cur_len = cell_len(line.plain)
-        rem = safe_cols - cur_len
+        rem = left_limit - cur_len
         if rem >= 4:
             meta_trimmed = truncate_text_cells(Text(row.meta), rem).plain
             line.append(meta_trimmed, style=cursor_s if selected else muted_s)
 
-    fitted = truncate_text_cells(line, safe_cols)
+    if show_trail:
+        fitted = truncate_text_cells(line, left_limit)
+        cur_w = cell_len(fitted.plain)
+        gap = max(2, content_cols - cur_w - trail_w)
+        fitted.append(" " * gap, style=cursor_s if selected else "")
+        trail_s = cursor_s if selected else resolve_style(row.trail_slot, no_color=no_color)
+        fitted.append(trail, style=trail_s)
+        final_w = cell_len(fitted.plain)
+        if final_w < safe_cols:
+            if selected:
+                fitted.append(" " * (safe_cols - final_w), style=cursor_s)
+            elif right_pad > 0:
+                fitted.append(" " * (safe_cols - final_w))
+        return fitted
+
+    fitted = truncate_text_cells(line, content_cols)
     if selected:
         cur_w = cell_len(fitted.plain)
         if cur_w < safe_cols:
             fitted.append(" " * (safe_cols - cur_w), style=cursor_s)
     return fitted
+
+
+def _is_grapheme_continuation(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        unicodedata.combining(ch) != 0
+        or 0xFE00 <= cp <= 0xFE0F
+        or 0xE0100 <= cp <= 0xE01EF
+        or cp == 0x200D
+        or 0x1F3FB <= cp <= 0x1F3FF
+    )
+
+
+def _left_elide_cells(text: str, max_cells: int, elision: str) -> str:
+    """Keep the trailing cells of ``text``, prepending ``elision`` when truncated."""
+    if max_cells <= 0:
+        return ""
+    if cell_len(text) <= max_cells:
+        return text
+    el_w = cell_len(elision)
+    if max_cells <= el_w:
+        return truncate_text_cells(Text(elision), max_cells).plain
+
+    n = len(text)
+    cut_idx = 0
+    while cut_idx < n and cell_len(f"{elision}{text[cut_idx:]}") > max_cells:
+        cut_idx += 1
+        while cut_idx < n:
+            ch = text[cut_idx]
+            if _is_grapheme_continuation(ch):
+                was_zwj = ord(ch) == 0x200D
+                cut_idx += 1
+                if was_zwj and cut_idx < n:
+                    cut_idx += 1
+            else:
+                break
+
+    if cut_idx > 0 and cut_idx < n:
+        # Snap past nearby whitespace (within <= 8 cells) so words aren't clipped mid-token
+        scan_end = min(n, cut_idx + 9)
+        for ws_idx in range(cut_idx, scan_end):
+            if text[ws_idx].isspace() and cell_len(text[cut_idx:ws_idx]) <= 8:
+                after_ws = ws_idx
+                while after_ws < n and text[after_ws].isspace():
+                    after_ws += 1
+                if after_ws < n:
+                    snapped = f"{elision} {text[after_ws:]}"
+                    if cell_len(snapped) <= max_cells:
+                        return snapped
+                break
+
+    return f"{elision}{text[cut_idx:]}"
+
+
+def _fit_hints_cells(hints: str, max_width: int) -> str:
+    """Shed lower-priority `` · `` hint segments whole while preserving commit/cancel anchors."""
+    if max_width <= 0 or cell_len(hints) <= max_width or " · " not in hints:
+        return hints
+    parts = hints.split(" · ")
+    kept = list(range(len(parts)))
+
+    def _prio(seg: str) -> int:
+        low = seg.strip().lower()
+        if (
+            low.startswith(("enter", "⏎", "esc", "ctrl+s"))
+            or " enter" in low
+            or " ⏎" in low
+            or " esc" in low
+            or "ctrl+s" in low
+        ):
+            return 5
+        if low.startswith("alt+"):
+            return 0
+        if low.startswith("?"):
+            return 1
+        if low.startswith(("←→", "tab")):
+            return 2
+        if low.startswith(("↑↓", "space")):
+            return 4
+        return 3
+
+    while len(kept) > 1:
+        candidate = " · ".join(parts[i] for i in kept)
+        if cell_len(candidate) <= max_width:
+            return candidate
+        drop_pos: int | None = None
+        drop_prio = 5
+        for pos, idx in enumerate(kept):
+            p = _prio(parts[idx])
+            if p < 5 and (drop_pos is None or p <= drop_prio):
+                drop_prio = p
+                drop_pos = pos
+        if drop_pos is None:
+            return candidate
+        kept.pop(drop_pos)
+
+    return " · ".join(parts[i] for i in kept)
+
+
+def _fit_meta_segments(
+    meta: str,
+    max_width: int,
+    *,
+    allow_truncate_first: bool = False,
+) -> str:
+    """Keep whole `` · ``-separated segments from left to right that fit within ``max_width``."""
+    if not meta or max_width <= 0:
+        return ""
+    if cell_len(meta) <= max_width:
+        return meta
+    if " · " in meta:
+        parts = meta.split(" · ")
+        while parts:
+            candidate = " · ".join(parts)
+            if cell_len(candidate) <= max_width:
+                return candidate
+            parts.pop()
+    if allow_truncate_first:
+        return truncate_text_cells(Text(meta), max_width).plain
+    return ""
+
+
+def _render_tabs_strip(
+    tabs: Sequence[SheetTab],
+    active_tab: int,
+    max_width: int,
+    *,
+    glyphs: GlyphSet,
+    no_color: bool,
+) -> Text:
+    """Render a compact horizontal tab strip windowed around ``active_tab``."""
+    if not tabs or max_width <= 0:
+        return Text()
+    strong_s = resolve_style("strong", no_color=no_color)
+    muted_s = resolve_style("muted", no_color=no_color)
+    active_idx = max(0, min(active_tab, len(tabs) - 1))
+
+    rendered: list[Text] = []
+    widths: list[int] = []
+    for idx, tab in enumerate(tabs):
+        tok = Text()
+        if idx == active_idx:
+            inner = f"{tab.label} {tab.badge}" if tab.badge else tab.label
+            tok.append(f"[{inner}]", style=strong_s)
+        else:
+            tok.append(tab.label, style=muted_s)
+            if tab.badge:
+                badge_s = resolve_style(tab.badge_slot, no_color=no_color)
+                tok.append(f" {tab.badge}", style=badge_s)
+        rendered.append(tok)
+        widths.append(cell_len(tok.plain))
+
+    sep = " · "
+    sep_w = cell_len(sep)
+    total_w = sum(widths) + sep_w * (len(rendered) - 1)
+    if total_w <= max_width:
+        out = Text()
+        for idx, tok in enumerate(rendered):
+            if idx > 0:
+                out.append(sep, style=muted_s)
+            out.append_text(tok)
+        return out
+
+    lo = active_idx
+    hi = active_idx
+    left_el = f"{glyphs.elision} "
+    right_el = f" {glyphs.elision}"
+    left_el_w = cell_len(left_el)
+    right_el_w = cell_len(right_el)
+
+    def _win_w(l_idx: int, h_idx: int) -> int:
+        w = sum(widths[l_idx : h_idx + 1]) + sep_w * (h_idx - l_idx)
+        if l_idx > 0:
+            w += left_el_w
+        if h_idx < len(rendered) - 1:
+            w += right_el_w
+        return w
+
+    while True:
+        grew = False
+        if hi + 1 < len(rendered) and _win_w(lo, hi + 1) <= max_width:
+            hi += 1
+            grew = True
+        if lo - 1 >= 0 and _win_w(lo - 1, hi) <= max_width:
+            lo -= 1
+            grew = True
+        if not grew:
+            break
+
+    out = Text()
+    if lo > 0:
+        out.append(left_el, style=muted_s)
+    for idx in range(lo, hi + 1):
+        if idx > lo:
+            out.append(sep, style=muted_s)
+        out.append_text(rendered[idx])
+    if hi < len(rendered) - 1:
+        out.append(right_el, style=muted_s)
+    return truncate_text_cells(out, max(1, max_width))
+
+
+def _layout_list_body(
+    frame: SheetFrame,
+    *,
+    width: int,
+    height: int,
+    glyphs: GlyphSet,
+    no_color: bool,
+    center_cursor: bool = False,
+    right_pad: int = 0,
+) -> list[tuple[Text, bool]]:
+    """Lay out the scrollable row list of ``frame`` into ``(width, height)``."""
+    if frame.input_value is not None or height <= 0:
+        return []
+    muted_s = resolve_style("muted", no_color=no_color)
+    body_lines: list[tuple[Text, bool]] = []
+    total = len(frame.rows)
+    if total == 0:
+        body_lines.append(
+            (truncate_text_cells(Text(f"  {frame.empty_message}", style=muted_s), width), False)
+        )
+        return body_lines[:height]
+
+    sel = frame.cursor if 0 <= frame.cursor < total else -1
+    anchor = max(0, sel)
+    wrap_width = max(4, width - max(0, right_pad))
+
+    def _compute_meta_col(rows_slice: Sequence[SheetRow]) -> int:
+        max_col = max(
+            (_row_prefix_width(r, glyphs=glyphs) + cell_len(r.label) for r in rows_slice),
+            default=0,
+        )
+        return min(max(12, wrap_width // 2), max_col + 2)
+
+    cand_lo = max(0, anchor - height)
+    cand_hi = min(total, anchor + height + 1)
+    prov_meta_col = _compute_meta_col(frame.rows[cand_lo:cand_hi])
+
+    def _wrap_row_lines(r: SheetRow, meta_col: int) -> list[str]:
+        lead_slot = f"{r.state_glyph} " if r.state_glyph else "  "
+        lead_str = ("  " * max(0, r.depth)) + lead_slot
+        cur_w = cell_len(f"{lead_str}{r.label}")
+        lbl_padded = r.label + (" " * max(2, meta_col - cur_w))
+        first_pref = f"{lead_str}{lbl_padded}"
+        cont_pref = " " * min(wrap_width // 3, cell_len(first_pref))
+        return _wrap_plain_with_indent(
+            r.meta, width=wrap_width, first_prefix=first_pref, rest_prefix=cont_pref
+        )[:3]
+
+    row_heights: dict[int, int] = {}
+
+    def _row_height(idx: int) -> int:
+        if idx in row_heights:
+            return row_heights[idx]
+        r = frame.rows[idx]
+        if r.wrap_meta and r.meta and idx != sel:
+            h = len(_wrap_row_lines(r, prov_meta_col))
+        else:
+            h = 1
+        row_heights[idx] = h
+        return h
+
+    def _expand_window(line_budget: int) -> tuple[int, int]:
+        lo = anchor
+        hi = anchor
+        used = min(line_budget, _row_height(anchor))
+        if center_cursor:
+            while True:
+                grew = False
+                if lo - 1 >= 0:
+                    h_prev = _row_height(lo - 1)
+                    if used + h_prev <= line_budget:
+                        lo -= 1
+                        used += h_prev
+                        grew = True
+                if hi + 1 < total:
+                    h_next = _row_height(hi + 1)
+                    if used + h_next <= line_budget:
+                        hi += 1
+                        used += h_next
+                        grew = True
+                if not grew:
+                    break
+        else:
+            while lo - 1 >= 0:
+                h_prev = _row_height(lo - 1)
+                if used + h_prev <= line_budget:
+                    lo -= 1
+                    used += h_prev
+                else:
+                    break
+            while hi + 1 < total:
+                h_next = _row_height(hi + 1)
+                if used + h_next <= line_budget:
+                    hi += 1
+                    used += h_next
+                else:
+                    break
+        return lo, hi
+
+    lo, hi = _expand_window(height)
+    has_more = lo > 0 or hi < total - 1
+    if has_more and height >= 3:
+        list_budget = height - 1
+        lo, hi = _expand_window(list_budget)
+    else:
+        list_budget = height
+
+    shown = frame.rows[lo : hi + 1]
+    meta_col = _compute_meta_col(shown)
+    for abs_idx in range(lo, hi + 1):
+        r = frame.rows[abs_idx]
+        is_sel = abs_idx == sel
+        if r.wrap_meta and r.meta and not is_sel:
+            wrapped_meta = _wrap_row_lines(r, meta_col)
+            st_style = resolve_style(r.state_slot, no_color=no_color)
+            rem_lines = list_budget - len(body_lines)
+            for w_i, w_ln in enumerate(wrapped_meta[: max(1, rem_lines)]):
+                body_lines.append((Text(w_ln, style=st_style if w_i == 0 else muted_s), False))
+        else:
+            body_lines.append(
+                (
+                    _format_sheet_row(
+                        r,
+                        selected=is_sel,
+                        meta_col=meta_col,
+                        cols=width,
+                        glyphs=glyphs,
+                        no_color=no_color,
+                        right_pad=right_pad,
+                    ),
+                    False,
+                )
+            )
+    if has_more and len(body_lines) < height:
+        above = lo
+        below = max(0, total - (hi + 1))
+        more_parts: list[str] = []
+        if above:
+            more_parts.append(f"↑{above}")
+        if below:
+            more_parts.append(f"↓{below} more")
+        if more_parts:
+            body_lines.append(
+                (
+                    truncate_text_cells(
+                        Text(f"  {glyphs.elision} {" · ".join(more_parts)}", style=muted_s),
+                        width,
+                    ),
+                    False,
+                )
+            )
+    return body_lines[:height]
+
+
+def _layout_detail_lines(
+    detail: SheetDetail,
+    *,
+    width: int,
+    height: int,
+    glyphs: GlyphSet,
+    no_color: bool,
+    is_drawer: bool,
+) -> list[Text]:
+    """Lay out ``detail`` header and windowed content lines into ``(width, height)``."""
+    if width <= 0 or height <= 0:
+        return []
+    edge_s = resolve_style("code.edge", no_color=no_color)
+    strong_s = resolve_style("strong", no_color=no_color)
+    muted_s = resolve_style("muted", no_color=no_color)
+    rule_unit = glyphs.turn_rule[0] if glyphs.turn_rule else "─"
+
+    out: list[Text] = []
+    if is_drawer:
+        hdr = Text()
+        hdr.append(f"  {rule_unit * 2}", style=edge_s)
+        if detail.title:
+            hdr.append(" ", style=edge_s)
+            hdr.append(detail.title, style=strong_s)
+        if detail.meta:
+            sep_str = f" {rule_unit * 2} "
+            meta_avail = width - cell_len(hdr.plain) - cell_len(sep_str)
+            fitted_meta = _fit_meta_segments(
+                detail.meta, meta_avail, allow_truncate_first=not bool(detail.title)
+            )
+            if fitted_meta:
+                hdr.append(sep_str, style=edge_s)
+                hdr.append(fitted_meta, style=muted_s)
+        hdr.append(" ", style=edge_s)
+        rem_fill = width - cell_len(hdr.plain)
+        if rem_fill > 0:
+            hdr.append(rule_unit * max(2, rem_fill), style=edge_s)
+        out.append(truncate_text_cells(hdr, width))
+    elif (detail.title or detail.meta) and height >= 2:
+        hdr = Text()
+        if detail.title:
+            hdr.append(detail.title, style=strong_s)
+        if detail.meta:
+            cur_w = cell_len(hdr.plain)
+            if cur_w == 0:
+                fitted_meta = _fit_meta_segments(detail.meta, width, allow_truncate_first=True)
+                if fitted_meta:
+                    hdr.append(fitted_meta, style=muted_s)
+            else:
+                meta_avail = width - cur_w - 2
+                fitted_meta = _fit_meta_segments(detail.meta, meta_avail)
+                if fitted_meta:
+                    meta_w = cell_len(fitted_meta)
+                    hdr.append(" " * max(2, width - cur_w - meta_w))
+                    hdr.append(fitted_meta, style=muted_s)
+        out.append(truncate_text_cells(hdr, width))
+
+    content_h = height - len(out)
+    if content_h <= 0:
+        return out[:height]
+
+    all_lines = list(detail.lines)
+    needs_indicator = content_h >= 2 and len(all_lines) > content_h
+    visible_count = (content_h - 1) if needs_indicator else content_h
+    max_scroll = max(0, len(all_lines) - visible_count)
+    scroll = max(0, min(detail.scroll, max_scroll))
+    indent = "  " if is_drawer else ""
+
+    for ln in all_lines[scroll : scroll + visible_count]:
+        if indent:
+            row_ln = Text(indent)
+            row_ln.append_text(ln)
+            out.append(truncate_text_cells(row_ln, width))
+        else:
+            out.append(truncate_text_cells(ln, width))
+
+    if needs_indicator:
+        remaining = max(0, len(all_lines) - (scroll + visible_count))
+        if scroll == 0 and remaining > 0:
+            ind = f"{glyphs.elision} ↓{remaining} more · Alt+↑↓"
+            if cell_len(f"{indent}{ind}") > width:
+                ind = f"{glyphs.elision} ↓{remaining} more"
+        elif scroll > 0 and remaining > 0:
+            ind = f"{glyphs.elision} ↑{scroll} · ↓{remaining} more"
+        else:
+            ind = f"{glyphs.elision} ↑{scroll}"
+        out.append(truncate_text_cells(Text(f"{indent}{ind}", style=muted_s), width))
+
+    return out[:height]
 
 
 def layout_frame(
@@ -230,11 +714,16 @@ def layout_frame(
     text_s = resolve_style("text", no_color=no_color)
     edge_s = resolve_style("code.edge", no_color=no_color)
 
-    top_lines: list[tuple[Text, bool]] = []
-    bottom_lines: list[tuple[Text, bool]] = []
+    header_lines: list[tuple[Text, bool]] = []
+    query_lines: list[tuple[Text, bool]] = []
+    tab_lines: list[tuple[Text, bool]] = []
+    input_lines: list[tuple[Text, bool]] = []
+    echo_lines: list[tuple[Text, bool]] = []
+    status_lines: list[tuple[Text, bool]] = []
+    hint_lines: list[tuple[Text, bool]] = []
 
     if frame.show_header and frame.title:
-        top_lines.append(
+        header_lines.append(
             (
                 _build_sheet_header_rule(
                     frame.title,
@@ -247,6 +736,7 @@ def layout_frame(
             )
         )
 
+    tabs_rendered_inline = False
     if frame.query is not None:
         q_line = Text()
         q_line.append("  filter: ", style=muted_s)
@@ -256,7 +746,32 @@ def layout_frame(
         else:
             q_line.append(CARET_SENTINEL)
             q_line.append(frame.query_placeholder, style=muted_s)
-        top_lines.append((truncate_text_cells(q_line, safe_cols + 1), True))
+
+        if frame.tabs and cols >= 96:
+            q_vis_w = cell_len(q_line.plain.replace(CARET_SENTINEL, ""))
+            full_tabs = _render_tabs_strip(
+                frame.tabs, frame.active_tab, safe_cols, glyphs=g, no_color=no_color
+            )
+            tabs_w = cell_len(full_tabs.plain)
+            if q_vis_w + 2 + tabs_w <= safe_cols:
+                q_line.append(" " * (safe_cols - q_vis_w - tabs_w))
+                q_line.append_text(full_tabs)
+                tabs_rendered_inline = True
+
+        query_lines.append((truncate_text_cells(q_line, safe_cols + 1), True))
+
+    if frame.tabs and not tabs_rendered_inline:
+        tab_line = Text("  ")
+        tab_line.append_text(
+            _render_tabs_strip(
+                frame.tabs,
+                frame.active_tab,
+                max(8, safe_cols - 2),
+                glyphs=g,
+                no_color=no_color,
+            )
+        )
+        tab_lines.append((truncate_text_cells(tab_line, safe_cols), False))
 
     if frame.input_value is not None:
         val, caret = frame.input_value
@@ -287,7 +802,16 @@ def layout_frame(
             inp_line.append(vis_after, style=text_s)
         if right_elide:
             inp_line.append(right_elide, style=muted_s)
-        top_lines.append((inp_line, True))
+        input_lines.append((inp_line, True))
+
+    if frame.echo:
+        echo_prefix = f"  {frame.echo_label} " if frame.echo_label else "  "
+        echo_avail = max(4, safe_cols - cell_len(echo_prefix))
+        elided_echo = _left_elide_cells(frame.echo, echo_avail, g.elision)
+        echo_line = Text()
+        echo_line.append(echo_prefix, style=muted_s)
+        echo_line.append(elided_echo, style=text_s)
+        echo_lines.append((truncate_text_cells(echo_line, safe_cols), False))
 
     if frame.status:
         st_slot = {
@@ -305,96 +829,144 @@ def layout_frame(
             frame.status, width=safe_cols, first_prefix=f"  {st_glyph} ", rest_prefix="    "
         )
         for st_ln in wrapped_st[:3]:
-            bottom_lines.append((Text(st_ln, style=st_style), False))
+            status_lines.append((Text(st_ln, style=st_style), False))
 
     if frame.hints:
-        hint_line = Text(f"  {frame.hints}", style=muted_s)
-        bottom_lines.append((truncate_text_cells(hint_line, safe_cols), False))
+        fitted_hints = _fit_hints_cells(frame.hints, max(4, safe_cols - 2))
+        hint_line = Text(f"  {fitted_hints}", style=muted_s)
+        hint_lines.append((truncate_text_cells(hint_line, safe_cols), False))
 
-    rule_unit = g.turn_rule[0] if g.turn_rule else "─"
-    preview_lines: list[tuple[Text, bool]] = []
-    if frame.preview and budget - len(top_lines) - len(bottom_lines) >= 6:
-        max_prev = min(len(frame.preview), max(2, (budget - len(top_lines) - len(bottom_lines)) // 3))
-        sep = Text(f"  {rule_unit * max(4, safe_cols - 4)}", style=edge_s)
-        preview_lines.append((truncate_text_cells(sep, safe_cols), False))
-        for p_ln in frame.preview[:max_prev]:
-            pref = Text("  ")
-            pref.append_text(p_ln)
-            preview_lines.append((truncate_text_cells(pref, safe_cols), False))
+    min_body = 0 if frame.input_value is not None else 1
+    max_chrome = max(0, budget - min_body)
 
+    def _chrome_count() -> int:
+        return (
+            len(header_lines)
+            + len(query_lines)
+            + len(tab_lines)
+            + len(input_lines)
+            + len(echo_lines)
+            + len(status_lines)
+            + len(hint_lines)
+        )
+
+    for bucket in (echo_lines, tab_lines, status_lines, hint_lines, header_lines):
+        if _chrome_count() <= max_chrome:
+            break
+        bucket.clear()
+
+    top_lines = [*header_lines, *query_lines, *tab_lines, *input_lines]
+    bottom_lines = [*echo_lines, *status_lines, *hint_lines]
     avail_mid = max(0, budget - len(top_lines) - len(bottom_lines))
-    if len(preview_lines) >= avail_mid:
-        preview_lines = []
-    body_budget = max(1, avail_mid - len(preview_lines))
-    body_lines: list[tuple[Text, bool]] = []
 
-    if frame.input_value is None:
-        total = len(frame.rows)
-        if total == 0:
-            body_lines.append(
-                (truncate_text_cells(Text(f"  {frame.empty_message}", style=muted_s), safe_cols), False)
-            )
+    if frame.detail is None:
+        rule_unit = g.turn_rule[0] if g.turn_rule else "─"
+        preview_lines: list[tuple[Text, bool]] = []
+        if frame.preview and avail_mid >= 6:
+            max_prev = min(len(frame.preview), max(2, avail_mid // 3))
+            sep = Text(f"  {rule_unit * max(4, safe_cols - 4)}", style=edge_s)
+            preview_lines.append((truncate_text_cells(sep, safe_cols), False))
+            for p_ln in frame.preview[:max_prev]:
+                pref = Text("  ")
+                pref.append_text(p_ln)
+                preview_lines.append((truncate_text_cells(pref, safe_cols), False))
+
+        if len(preview_lines) >= avail_mid:
+            preview_lines = []
+        body_budget = max(1, avail_mid - len(preview_lines))
+        body_lines = _layout_list_body(
+            frame,
+            width=safe_cols,
+            height=body_budget,
+            glyphs=g,
+            no_color=no_color,
+            center_cursor=False,
+        )
+        trimmed_mid = [*body_lines[:body_budget], *preview_lines][:avail_mid]
+        return [*top_lines, *trimmed_mid, *bottom_lines][:budget]
+
+    if cols >= 96:
+        left_w = max(36, min(safe_cols - 34, int(safe_cols * 0.44)))
+        right_w = max(8, safe_cols - left_w - 3)
+        gutter = " | " if g.rail == "|" else " │ "
+        left_lines = _layout_list_body(
+            frame,
+            width=left_w,
+            height=avail_mid,
+            glyphs=g,
+            no_color=no_color,
+            center_cursor=True,
+            right_pad=1,
+        )
+        right_lines = _layout_detail_lines(
+            frame.detail,
+            width=right_w,
+            height=avail_mid,
+            glyphs=g,
+            no_color=no_color,
+            is_drawer=False,
+        )
+        n_mid = min(avail_mid, max(len(left_lines), len(right_lines)))
+        split_mid: list[tuple[Text, bool]] = []
+        for idx in range(n_mid):
+            if idx < len(left_lines):
+                l_txt, l_caret = left_lines[idx]
+                l_fit = truncate_text_cells(l_txt, left_w)
+            else:
+                l_fit, l_caret = Text(""), False
+            pad = left_w - cell_len(l_fit.plain)
+            combined = Text()
+            combined.append_text(l_fit)
+            if pad > 0:
+                combined.append(" " * pad)
+            combined.append(gutter, style=edge_s)
+            if idx < len(right_lines):
+                combined.append_text(truncate_text_cells(right_lines[idx], right_w))
+            split_mid.append((combined, l_caret))
+        return [*top_lines, *split_mid, *bottom_lines][:budget]
+
+    # Narrow stacked drawer (cols < 96)
+    if cols < 48 or avail_mid < 8:
+        narrow_body = _layout_list_body(
+            frame,
+            width=safe_cols,
+            height=max(1, avail_mid),
+            glyphs=g,
+            no_color=no_color,
+            center_cursor=True,
+        )
+        return [*top_lines, *narrow_body[:avail_mid], *bottom_lines][:budget]
+
+    if not frame.rows:
+        list_h = 1
+    else:
+        target_list = max(3, avail_mid * 2 // 5)
+        if len(frame.rows) < target_list:
+            list_h = len(frame.rows)
         else:
-            sel = frame.cursor if 0 <= frame.cursor < total else -1
-            anchor = max(0, sel)
-            has_more = total > body_budget
-            list_slots = max(1, body_budget - (1 if has_more and body_budget >= 3 else 0))
-            win_start = max(0, min(anchor - list_slots + 1, total - list_slots))
-            if anchor < win_start:
-                win_start = anchor
-            shown = frame.rows[win_start : win_start + list_slots]
-            max_lbl = max((cell_len(r.label) for r in shown), default=0)
-            label_pad = min(max(10, safe_cols // 2), max_lbl + 2)
-            for idx_in_win, r in enumerate(shown):
-                abs_idx = win_start + idx_in_win
-                is_sel = abs_idx == sel
-                if r.wrap_meta and r.meta and not is_sel:
-                    lead_slot = f"{r.state_glyph} " if r.state_glyph else "  "
-                    lead_str = ("  " * max(0, r.depth)) + lead_slot
-                    lbl_padded = r.label + (" " * max(2, label_pad - cell_len(r.label)))
-                    first_pref = f"{lead_str}{lbl_padded}"
-                    cont_pref = " " * min(safe_cols // 3, cell_len(first_pref))
-                    wrapped_meta = _wrap_plain_with_indent(
-                        r.meta, width=safe_cols, first_prefix=first_pref, rest_prefix=cont_pref
-                    )
-                    st_style = resolve_style(r.state_slot, no_color=no_color)
-                    for w_i, w_ln in enumerate(wrapped_meta[:3]):
-                        body_lines.append((Text(w_ln, style=st_style if w_i == 0 else muted_s), False))
-                else:
-                    body_lines.append(
-                        (
-                            _format_sheet_row(
-                                r,
-                                selected=is_sel,
-                                label_pad=label_pad,
-                                cols=safe_cols,
-                                glyphs=g,
-                                no_color=no_color,
-                            ),
-                            False,
-                        )
-                    )
-            if has_more and len(body_lines) < body_budget:
-                above = win_start
-                below = max(0, total - (win_start + len(shown)))
-                more_parts: list[str] = []
-                if above:
-                    more_parts.append(f"↑{above}")
-                if below:
-                    more_parts.append(f"↓{below} more")
-                if more_parts:
-                    body_lines.append(
-                        (
-                            truncate_text_cells(
-                                Text(f"  {g.elision} {' · '.join(more_parts)}", style=muted_s),
-                                safe_cols,
-                            ),
-                            False,
-                        )
-                    )
-
-    trimmed_mid = [*body_lines[:body_budget], *preview_lines][:avail_mid]
-    return [*top_lines, *trimmed_mid, *bottom_lines]
+            list_h = min(target_list, avail_mid - 2)
+    drawer_h = max(0, avail_mid - list_h)
+    list_lines = _layout_list_body(
+        frame,
+        width=safe_cols,
+        height=list_h,
+        glyphs=g,
+        no_color=no_color,
+        center_cursor=True,
+    )
+    drawer_lines = [
+        (ln, False)
+        for ln in _layout_detail_lines(
+            frame.detail,
+            width=safe_cols,
+            height=drawer_h,
+            glyphs=g,
+            no_color=no_color,
+            is_drawer=True,
+        )
+    ]
+    stacked_mid = [*list_lines, *drawer_lines][:avail_mid]
+    return [*top_lines, *stacked_mid, *bottom_lines][:budget]
 
 
 class SheetHost(Generic[T]):
@@ -427,21 +999,7 @@ class SheetHost(Generic[T]):
     def frame(self) -> SheetFrame:
         f = self.sheet.frame()
         if self._effect_error and not f.status:
-            return SheetFrame(
-                title=f.title,
-                summary=f.summary,
-                rows=f.rows,
-                cursor=f.cursor,
-                query=f.query,
-                query_placeholder=f.query_placeholder,
-                input_value=f.input_value,
-                preview=f.preview,
-                status=self._effect_error,
-                status_kind="error",
-                hints=f.hints,
-                empty_message=f.empty_message,
-                show_header=f.show_header,
-            )
+            return replace(f, status=self._effect_error, status_kind="error")
         return f
 
     def handle_event(self, event: InputEvent) -> bool:
@@ -449,6 +1007,23 @@ class SheetHost(Generic[T]):
         if self._closed:
             return False
         self._effect_error = ""
+        if isinstance(event, TextEvent) and len(event.text) > 1:
+            consumed = False
+            for ch in event.text:
+                if self._closed:
+                    break
+                step = self.sheet.handle(TextEvent(ch))
+                if step is None:
+                    continue
+                consumed = True
+                if step.effect is not None:
+                    self._spawn_effect(step.effect)
+                if step.done:
+                    self.finish(step.result, receipt=step.receipt)
+                    return True
+            if consumed:
+                self._on_redraw()
+            return consumed
         step = self.sheet.handle(event)
         if step is None:
             return False
@@ -842,7 +1417,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             meta = f"{raw[:caret]}|{raw[caret:]}" if caret < len(raw) else f"{raw}_"
         else:
             meta = raw
-        if not raw and fld.minimum is not None or fld.maximum is not None:
+        if not raw and (fld.minimum is not None or fld.maximum is not None):
             bounds: list[str] = []
             if fld.minimum is not None:
                 bounds.append(f"min={fld.minimum:g}")
@@ -1166,23 +1741,6 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
         return SheetStep()
 
 
-_LAZY_TEXTUAL_EXPORTS: frozenset[str] = frozenset(
-    {
-        "WorkbenchSheetWidget",
-        "textual_key_to_input_event",
-        "render_caret_text_for_textual",
-    }
-)
-
-
-def __getattr__(name: str) -> Any:
-    if name in _LAZY_TEXTUAL_EXPORTS:
-        from fast_agent.ui.live import sheets
-
-        return getattr(sheets, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 __all__ = [
     "CARET_SENTINEL",
     "ElicitationInteractiveSheet",
@@ -1192,17 +1750,16 @@ __all__ = [
     "ListItem",
     "ListSheet",
     "PasteEvent",
+    "SheetDetail",
     "SheetFrame",
     "SheetHost",
     "SheetRow",
     "SheetStep",
+    "SheetTab",
     "TextEvent",
     "TextSheet",
-    "WorkbenchSheetWidget",
     "layout_frame",
     "make_copy_picker_sheet",
     "make_selection_sheet",
-    "render_caret_text_for_textual",
-    "textual_key_to_input_event",
 ]
 

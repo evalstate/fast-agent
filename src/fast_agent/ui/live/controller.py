@@ -12,6 +12,7 @@ import time
 import uuid
 from contextlib import nullcontext, suppress
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, runtime_checkable
 
 from fast_agent.core.agent_app import InteractiveTurnFailure
@@ -59,7 +60,13 @@ class LiveFrontendView(Protocol):
 
     def set_buffer(self, text: str) -> None: ...
     def get_buffer(self) -> str: ...
-    def set_agents(self, agents: Sequence[str], *, current_agent: str | None = None) -> None: ...
+    def set_agents(
+        self,
+        agents: Sequence[str],
+        *,
+        current_agent: str | None = None,
+        cwd: Path | None = None,
+    ) -> None: ...
     def set_image_paste_enabled(self, enabled: bool) -> None: ...
     def set_disclosure(self, disclosure: DisclosureLevel) -> None: ...
     def set_toast(self, message: str) -> None: ...
@@ -723,11 +730,29 @@ class LiveSessionController:
                 session_title=stitle,
             )
 
+    def resolve_active_cwd(self, agent_name: str | None = None) -> Path:
+        target = agent_name or self.current_agent
+        if self.prompt_provider is not None:
+            with suppress(Exception):
+                from fast_agent.ui.prompt.input import resolve_shell_working_dir
+
+                resolved = resolve_shell_working_dir(
+                    agent_name=target,
+                    agent_provider=self.prompt_provider,
+                )
+                if resolved is not None:
+                    return resolved
+        return Path.cwd()
+
     def set_available_agents(self, agents: Sequence[str]) -> None:
         self.available_agents = list(agents)
         self.reducer.set_available_agents(self.available_agents)
         if self.active_view is not None:
-            self.active_view.set_agents(self.available_agents, current_agent=self.current_agent)
+            self.active_view.set_agents(
+                self.available_agents,
+                current_agent=self.current_agent,
+                cwd=self.resolve_active_cwd(),
+            )
 
     def set_active_agent(
         self,
@@ -740,7 +765,11 @@ class LiveSessionController:
         if command_io is not None:
             command_io.agent_name = new_agent
         if self.active_view is not None:
-            self.active_view.set_agents(self.available_agents, current_agent=new_agent)
+            self.active_view.set_agents(
+                self.available_agents,
+                current_agent=new_agent,
+                cwd=self.resolve_active_cwd(new_agent),
+            )
             self.active_view.set_image_paste_enabled(
                 supports_live_image_paste(self.prompt_provider, new_agent)
             )
@@ -829,7 +858,11 @@ class LiveSessionController:
             )
         self.sync_world()
         if view is not None:
-            view.set_agents(self.available_agents, current_agent=self.current_agent)
+            view.set_agents(
+                self.available_agents,
+                current_agent=self.current_agent,
+                cwd=self.resolve_active_cwd(),
+            )
             view.set_image_paste_enabled(
                 supports_live_image_paste(self.prompt_provider, self.current_agent)
             )

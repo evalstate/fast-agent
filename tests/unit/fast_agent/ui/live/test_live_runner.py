@@ -445,8 +445,7 @@ async def test_ctrl_o_interactive_screen_mode_sends_prompts_resizes_and_returns_
     resize_widths_observed: list[tuple[int, int]] = []
 
     async def _pilot_wb_run_async(self: WorkbenchApp, **_kw: Any) -> Any:
-        # Must NOT be read-only inspect_only! Must have LiveComposer + carried draft!
-        assert self.inspect_only is False
+        # Must have LiveComposer + carried draft!
         assert self.allow_mode_switch is True
         async with self.run_test(size=(110, 30)) as pilot:
             await pilot.pause()
@@ -615,7 +614,7 @@ async def test_live_shell_command_contracts_active_turn_remote_and_headless_fall
         store=store,
         is_turn_active=True,
     )
-    assert res_active["handled"] is True
+    assert res_active.handled is True
     assert "Wait for the active turn" in io.emitted_messages[-1].text
 
     # 2. Headless bare `!` warns cleanly without touching /dev/tty
@@ -627,7 +626,7 @@ async def test_live_shell_command_contracts_active_turn_remote_and_headless_fall
         io=io,
         store=store,
     )
-    assert res_bare["handled"] is True
+    assert res_bare.handled is True
     assert "attached TTY" in io.emitted_messages[-1].text
 
     # 3. Headless `!!!echo` captures output into prompt draft
@@ -639,7 +638,7 @@ async def test_live_shell_command_contracts_active_turn_remote_and_headless_fall
         io=io,
         store=store,
     )
-    assert res_prefill["buffer_prefill"] == "$ echo headless_draft_ok\nheadless_draft_ok"
+    assert res_prefill.buffer_prefill == "$ echo headless_draft_ok\nheadless_draft_ok"
 
     # 4. Non-local shell runtime warns on bare `!` (`use !!`) and delegates `!cmd`
     remote_calls: list[str] = []
@@ -834,11 +833,11 @@ def test_live_pty_interactive_subshell_and_fullscreen_app_in_stream_and_workbenc
         "            raw.strip(), prompt_provider=None, current_agent='main',\n"
         "            available_agents=['main'], io=io, store=store, reducer=reducer, mode='stream',\n"
         "        )\n"
-        "        if out.get('buffer_prefill') is not None:\n"
-        "            sess_ref[0].set_buffer(out['buffer_prefill'])\n"
-        "        if out.get('should_exit'):\n"
+        "        if out.buffer_prefill is not None:\n"
+        "            sess_ref[0].set_buffer(out.buffer_prefill)\n"
+        "        if out.should_exit:\n"
         "            sess_ref[0]._should_exit = True\n"
-        "        return int(out.get('shell_exit_code') or 0)\n"
+        "        return int(out.shell_exit_code or 0)\n"
         "    sess = StreamSession(store, reducer=reducer, submit_turn=_submit, renderer=renderer, output_stream=sys.stdout, prompt_mark_fn=emit_prompt_mark)\n"
         "    sess_ref[0] = sess\n"
         "    await sess.run()\n"

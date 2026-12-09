@@ -20,6 +20,7 @@ from fast_agent.ui.console import capture_console_for_live, ensure_blocking_cons
 from fast_agent.ui.live.command_io import (
     LIVE_EXTRA_COMMANDS,
     LiveCommandIO,
+    _resolve_no_home,
 )
 from fast_agent.ui.live.controller import (
     LiveSessionController,
@@ -51,19 +52,15 @@ from fast_agent.ui.terminal_streams import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from pathlib import Path
 
     from fast_agent.agents.agent_types import AgentType
     from fast_agent.ui.live.stream_session import StreamSession
     from fast_agent.ui.live.styles import DisclosureLevel
 
-_background_wake_pump = background_wake_pump
-_idle_cache_warm_pump = idle_cache_and_wake_status_pump
-
 __all__ = [
     "ShortcutCallbacks",
     "_attach_live_display_to_agents",
-    "_background_wake_pump",
-    "_idle_cache_warm_pump",
     "_rebind_agent_display",
     "_record_turn_usage_hops",
     "_restore_agent_displays",
@@ -322,15 +319,24 @@ class _StreamFrontendView:
     def get_buffer(self) -> str:
         return self.session.buffer if self.session is not None else ""
 
-    def set_agents(self, agents: Sequence[str], *, current_agent: str | None = None) -> None:
+    def set_agents(
+        self,
+        agents: Sequence[str],
+        *,
+        current_agent: str | None = None,
+        cwd: Path | None = None,
+    ) -> None:
         if current_agent is not None:
             self.command_io.agent_name = current_agent
         if self.session is not None:
             self.session._agent_completions = list(agents)
-            self.session._completion_adapter.update_context(
+            changed = self.session._completion_adapter.update_context(
                 agents=list(agents),
                 current_agent=current_agent,
+                cwd=cwd,
             )
+            if changed:
+                self.session.invalidate_completions()
 
     def set_image_paste_enabled(self, enabled: bool) -> None:
         if self.session is not None:
@@ -544,6 +550,8 @@ async def run_live_interactive(
             agents=controller.available_agents,
             current_agent=controller.current_agent,
             agent_provider=prompt_provider,
+            no_home_mode=_resolve_no_home(prompt_provider),
+            cwd=controller.resolve_active_cwd(),
             session_manager=session_manager,
             live_extra_commands=LIVE_EXTRA_COMMANDS,
             owner_loop=loop,
@@ -559,6 +567,7 @@ async def run_live_interactive(
                 shared_completion_adapter.update_context(
                     agents=controller.available_agents,
                     current_agent=controller.current_agent,
+                    cwd=controller.resolve_active_cwd(),
                 )
                 if active_mode == "stream":
                     stream_res = await _run_stream_mode(

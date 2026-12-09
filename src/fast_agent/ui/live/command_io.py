@@ -26,17 +26,13 @@ from fast_agent.config import get_settings
 from fast_agent.ui.command_payloads import (
     A2ACommand,
     AttachCommand,
-    ClearCommand,
     CommandError,
     CommandPayload,
     CompactCommand,
-    CreateSessionCommand,
     EventsCommand,
     HashAgentCommand,
-    HistoryRewindCommand,
     InterruptCommand,
     ListToolsCommand,
-    LoadHistoryCommand,
     McpConnectCommand,
     ResumeSessionCommand,
     ShellCommand,
@@ -1311,19 +1307,6 @@ class LiveSlashOutcome:
     toggle_inspector: bool = False
     shell_exit_code: int = 0
 
-    def get(self, key: str, default: Any = None) -> Any:
-        if key in _LIVE_SLASH_OUTCOME_FIELDS:
-            return getattr(self, key)
-        return default
-
-    def __getitem__(self, key: str) -> Any:
-        if key in _LIVE_SLASH_OUTCOME_FIELDS:
-            return getattr(self, key)
-        raise KeyError(key)
-
-    def __contains__(self, key: object) -> bool:
-        return isinstance(key, str) and key in _LIVE_SLASH_OUTCOME_FIELDS
-
 
 _LIVE_SLASH_OUTCOME_FIELDS: frozenset[str] = frozenset(f.name for f in fields(LiveSlashOutcome))
 
@@ -1834,8 +1817,13 @@ async def dispatch_live_slash_command(
     mode: Literal["workbench", "stream"] = "stream",
 ) -> LiveSlashOutcome:
     """Dispatch built-in live commands and standard fast-agent slash commands."""
+    from fast_agent.ui.live.slash_policy import (
+        classify_live_slash_input,
+        normalize_live_command_input,
+    )
+
     effective_reducer = reducer if reducer is not None else io.reducer
-    stripped = raw_line.strip()
+    stripped = normalize_live_command_input(raw_line).strip()
     if not stripped:
         return LiveSlashOutcome(handled=False)
 
@@ -1848,6 +1836,22 @@ async def dispatch_live_slash_command(
 
     if head_lower == "/stop" and not rest.strip():
         return LiveSlashOutcome(handled=True, stop_turn=True)
+
+    is_special = stripped.startswith(("/", "@", "!")) or (
+        stripped.startswith("#") and not stripped.startswith("###")
+    )
+    if (
+        is_turn_active
+        and is_special
+        and classify_live_slash_input(stripped, is_turn_active=True) == "DEFER"
+    ):
+        await io.emit(
+            CommandMessage(
+                text="Wait for the active turn to finish (or press Esc) before running this command.",
+                channel="warning",
+            )
+        )
+        return LiveSlashOutcome(handled=True)
 
     if head_lower == "/clear" and not rest.strip():
         if is_turn_active:
@@ -1863,7 +1867,7 @@ async def dispatch_live_slash_command(
             await io.emit(CommandMessage(text="Transcript cleared.", channel="info"))
             return LiveSlashOutcome(handled=True)
 
-    if head_lower in ("/inspector", "/f4"):
+    if head_lower == "/inspector":
         if effective_reducer is not None and hasattr(effective_reducer, "toggle_inspector"):
             effective_reducer.toggle_inspector()
         elif store is not None:
@@ -1942,35 +1946,6 @@ async def dispatch_live_slash_command(
             await io.emit(CommandMessage(text=f"Unknown command: {head}", channel="warning"))
             return LiveSlashOutcome(handled=True)
         return LiveSlashOutcome(handled=False)
-
-    if is_turn_active and isinstance(parsed, ShellCommand):
-        await io.emit(
-            CommandMessage(
-                text="Wait for the active turn to finish (or press Esc) before running a shell command.",
-                channel="warning",
-            )
-        )
-        return LiveSlashOutcome(handled=True)
-
-    if is_turn_active and isinstance(
-        parsed,
-        (
-            ClearCommand,
-            CreateSessionCommand,
-            ResumeSessionCommand,
-            SwitchSessionCommand,
-            HistoryRewindCommand,
-            LoadHistoryCommand,
-            CompactCommand,
-        ),
-    ):
-        await io.emit(
-            CommandMessage(
-                text="Wait for the active turn to finish (or press Esc) before modifying history/session.",
-                channel="warning",
-            )
-        )
-        return LiveSlashOutcome(handled=True)
 
     context = CommandContext(
         agent_provider=_resolve_agent_provider(prompt_provider),

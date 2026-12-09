@@ -612,10 +612,6 @@ async def test_keybindings_and_workbench_handoff() -> None:
     )
 
     copied: list[str] = []
-    workbench_calls: list[str] = []
-
-    async def fake_workbench() -> None:
-        workbench_calls.append("opened")
 
     input_q: asyncio.Queue[bytes | None] = asyncio.Queue()
     session = StreamSession(
@@ -623,7 +619,6 @@ async def test_keybindings_and_workbench_handoff() -> None:
         output_stream=stream,
         input_queue=input_q,
         copy_fn=lambda txt: (copied.append(txt) or True),
-        workbench_launcher=fake_workbench,
         prompt_mark_fn=lambda _c: None,
         cols=90,
         rows=24,
@@ -669,11 +664,10 @@ async def test_keybindings_and_workbench_handoff() -> None:
     await asyncio.sleep(0.08)
     assert store.inspector_open is False
 
-    # Ctrl+O suspends stream, launches WorkbenchApp, then restores bracketed paste
+    # Ctrl+O when allow_mode_switch=False stays in stream and flashes calm notice
     await input_q.put(b"\x0f")
     await asyncio.sleep(0.05)
-    assert workbench_calls == ["opened"]
-    assert stream.getvalue().count(BRACKETED_PASTE_ON) >= 2
+    assert not run_task.done()
 
     # Ctrl+D exits cleanly when buffer empty
     await input_q.put(b"\x04")

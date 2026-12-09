@@ -27,6 +27,28 @@ class SheetRow:
     state_slot: str = "muted"
     dim: bool = False
     wrap_meta: bool = False  # True on error/notice rows so 72-col text wraps instead of clipping
+    trail: str = ""
+    trail_slot: str = "muted"
+
+
+@dataclass(frozen=True, slots=True)
+class SheetTab:
+    """One selectable tab in a ``SheetFrame`` tab strip."""
+
+    label: str
+    key: str = ""
+    badge: str = ""
+    badge_slot: str = "muted"
+
+
+@dataclass(frozen=True, slots=True)
+class SheetDetail:
+    """Inspector content for the highlighted row in a ``SheetFrame``."""
+
+    lines: Sequence[Text]
+    title: str = ""
+    meta: str = ""
+    scroll: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,3 +68,18 @@ class SheetFrame:
     hints: str = ""
     empty_message: str = "(no matching items)"
     show_header: bool = True
+    tabs: Sequence[SheetTab] = ()
+    active_tab: int = 0
+    detail: SheetDetail | None = None
+    echo: str | None = None
+    echo_label: str = "→"
+    focus: Literal["list", "detail"] = "list"
+    tall: bool = False
+
+
+__all__ = [
+    "SheetDetail",
+    "SheetFrame",
+    "SheetRow",
+    "SheetTab",
+]

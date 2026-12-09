@@ -456,6 +456,12 @@ _TEXTUAL_SPECIAL_KEYS: dict[str, str] = {
     "end": "end",
     "pageup": "pageup",
     "pagedown": "pagedown",
+    "ctrl+space": "ctrl_space",
+    "ctrl+@": "ctrl_space",
+    "ctrl_at": "ctrl_space",
+    "alt+up": "alt_up",
+    "alt+down": "alt_down",
+    "alt+enter": "alt_enter",
 }
 
 
@@ -510,7 +516,7 @@ class WorkbenchSheetWidget(Widget):
     WorkbenchSheetWidget {
         dock: bottom;
         height: auto;
-        max-height: 20;
+        max-height: 28;
         width: 100%;
         background: ansi_default;
         padding: 0;
@@ -545,8 +551,10 @@ class WorkbenchSheetWidget(Widget):
             or 80,
         )
         app_h = (self.app.size.height if self.app else 30) or 30
-        max_rows = min(18, max(5, app_h - 8))
-        lines = layout_frame(self.host.frame(), cols, max_rows)
+        frame = self.host.frame()
+        cap = 26 if frame.tall else 18
+        max_rows = min(cap, max(5, app_h - 6))
+        lines = layout_frame(frame, cols, max_rows)
         out = Text()
         for idx, (ln, has_caret) in enumerate(lines):
             if idx > 0:
@@ -558,8 +566,6 @@ class WorkbenchSheetWidget(Widget):
         if not self.is_mounted:
             return
         self.query_one("#wb-sheet-body", _SheetBodyStatic).update(self._build_sheet_content())
-
-    _refresh_sheet = refresh_sheet
 
     def action_cancel(self) -> None:
         self.host.handle_event(KeyEvent("escape"))

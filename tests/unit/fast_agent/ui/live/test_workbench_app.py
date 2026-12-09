@@ -14,7 +14,7 @@ from textual.containers import VerticalScroll
 from textual.widgets import Input, TextArea
 
 from fast_agent.commands.results import CommandMessage
-from fast_agent.ui.live import sheet_host, sheets, widgets, workbench_app
+from fast_agent.ui.live import sheets, widgets, workbench_app
 from fast_agent.ui.live.command_io import (
     LiveCommandIO,
     dispatch_live_slash_command,
@@ -65,7 +65,7 @@ def test_zero_rgb_hex_colors_in_css_and_zero_chrome_selection_flags() -> None:
         widgets.QueuedInputBar.DEFAULT_CSS,
         widgets.LiveComposer.DEFAULT_CSS,
         sheets.ElicitationSheet.DEFAULT_CSS,
-        sheet_host.WorkbenchSheetWidget.DEFAULT_CSS,
+        sheets.WorkbenchSheetWidget.DEFAULT_CSS,
     ]
     for css in css_sources:
         assert not _HEX_COLOR_RE.search(css), f"Found forbidden RGB hex color in CSS: {css}"
@@ -161,8 +161,8 @@ async def test_dispatch_live_slash_commands_builtins() -> None:
         io=io,
         store=store,
     )
-    assert res_help["handled"] is True
-    assert res_help["should_exit"] is False
+    assert res_help.handled is True
+    assert res_help.should_exit is False
     assert any("Live stream commands" in m.plain_text() for m in io.emitted_messages)
 
     res_switch = await dispatch_live_slash_command(
@@ -173,8 +173,8 @@ async def test_dispatch_live_slash_commands_builtins() -> None:
         io=io,
         store=store,
     )
-    assert res_switch["handled"] is True
-    assert res_switch["switch_agent"] == "reviewer"
+    assert res_switch.handled is True
+    assert res_switch.switch_agent == "reviewer"
 
     res_exit = await dispatch_live_slash_command(
         "/exit",
@@ -184,8 +184,8 @@ async def test_dispatch_live_slash_commands_builtins() -> None:
         io=io,
         store=store,
     )
-    assert res_exit["handled"] is True
-    assert res_exit["should_exit"] is True
+    assert res_exit.handled is True
+    assert res_exit.should_exit is True
 
     # Markdown /help before Turn 1 renders as full AssistantProseItem inside a cmdturn, not a 1-line whisper!
     assert any(
@@ -443,26 +443,6 @@ async def test_workbench_hc_paste_queues_mid_turn_and_drains() -> None:
 
 
 @pytest.mark.asyncio
-async def test_workbench_inspect_only_exits_on_ctrl_o_and_escape() -> None:
-    """Pilot test #6: inspect_only=True exits cleanly with 'return_to_stream' on Ctrl+O and Escape."""
-    store = SessionActivityStore()
-
-    app1 = WorkbenchApp(store=store, inspect_only=True)
-    async with app1.run_test(size=(80, 24)) as pilot:
-        await pilot.pause()
-        await pilot.press("ctrl+o")
-        await pilot.pause()
-    assert app1.return_value == "return_to_stream"
-
-    app2 = WorkbenchApp(store=store, inspect_only=True)
-    async with app2.run_test(size=(80, 24)) as pilot:
-        await pilot.pause()
-        await pilot.press("escape")
-        await pilot.pause()
-    assert app2.return_value == "return_to_stream"
-
-
-@pytest.mark.asyncio
 async def test_composer_real_typing_enter_submits_and_layout_geometry() -> None:
     """P0-A/B/C/D: real keystrokes submit via _ComposerTextArea, compact prose, 2-row header, 1-row composer."""
     store = SessionActivityStore()
@@ -596,27 +576,6 @@ async def test_hc_paste_trailing_enter_preserves_draft_and_does_not_submit_elici
 
 
 @pytest.mark.asyncio
-async def test_inspect_only_hc_paste_queues_without_starting_turn() -> None:
-    """P0-E / P0-5: inspect_only=True queues `<hc>` pastes and never starts a turn task."""
-    store = SessionActivityStore()
-    called = False
-
-    async def fake_send(_text: str, _agent: str) -> None:
-        nonlocal called
-        called = True
-
-    app = WorkbenchApp(send_func=fake_send, store=store, inspect_only=True)
-    async with app.run_test(size=(80, 24)) as pilot:
-        await pilot.pause()
-        app.post_message(events.Paste('<hc from="worker">finished</hc>'))
-        await pilot.pause(0.05)
-        assert called is False
-        assert app.is_turn_active is False
-        assert len(store.queued_inputs) == 1
-        assert store.queued_inputs[0].sender == "worker"
-
-
-@pytest.mark.asyncio
 async def test_keybindings_f3_f4_esc_cancel_and_sandbox_c_o_copy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -734,7 +693,7 @@ async def test_copy_honesty_fallback_and_command_io_fail_closed(
         store=store,
         mode="stream",
     )
-    assert res_stream["handled"] is True
+    assert res_stream.handled is True
     assert any("Ctrl+O" in m.plain_text() for m in io.emitted_messages)
 
     reducer = ActivityReducer(store)
@@ -948,8 +907,8 @@ async def test_workbench_opens_at_bottom_col0_composer_and_pill_hover_nav() -> N
         active_hdr = tool_w._render_header()
         assert any("cyan" in str(sp.style) and "reverse" in str(sp.style) for sp in active_hdr.spans)
 
-        # 4. Keyboard Tab -> focuses latest expandable pill; Up -> previous pill; Down -> latest -> Down -> composer!
-        await pilot.press("tab")
+        # 4. Keyboard Shift+Up -> focuses latest expandable pill; Up -> previous pill; Down -> latest -> Down -> composer!
+        await pilot.press("shift+up")
         await pilot.pause()
         assert app.focused is tool_w
         assert tool_w.item.expanded is False
@@ -1111,7 +1070,7 @@ async def test_mcp_connect_and_connect_alias_dispatch(monkeypatch: pytest.Monkey
         io=io,
         store=store,
     )
-    assert res_err["handled"] is True
+    assert res_err.handled is True
     assert any(m.channel == "error" for m in io.emitted_messages)
 
     # 2. /mcp connect with stdio command + --name
@@ -1124,7 +1083,7 @@ async def test_mcp_connect_and_connect_alias_dispatch(monkeypatch: pytest.Monkey
         io=io,
         store=store,
     )
-    assert res_stdio["handled"] is True
+    assert res_stdio.handled is True
     assert len(connected_calls) == 1
     assert connected_calls[0]["server_name"] == "fetch-srv"
     assert connected_calls[0]["timeout_seconds"] == 15.0
@@ -1142,7 +1101,7 @@ async def test_mcp_connect_and_connect_alias_dispatch(monkeypatch: pytest.Monkey
         io=io,
         store=store,
     )
-    assert res_url["handled"] is True
+    assert res_url.handled is True
     assert len(connected_calls) == 2
     assert connected_calls[1]["trigger_oauth"] is True
     assert any("https://example.test/oauth/authorize" in m.plain_text() for m in io.emitted_messages)
@@ -1156,7 +1115,6 @@ async def test_workbench_first_start_single_bottom_panel_and_cmdturn_markdown() 
         store=store,
         default_agent="agent",
         available_agents=["agent"],
-        inspect_only=False,
         allow_mode_switch=True,
     )
     async with app.run_test(size=(100, 30)) as pilot:
@@ -1975,10 +1933,10 @@ async def test_wrapped_user_prompt_rail_hc_subagent_rollup_and_cache_warmth() ->
     bar_failed = render_status_bar(w_store.world, cols=100, no_color=False)
     assert "warm failed" in bar_failed.plain
 
-    # 4. `_idle_cache_warm_pump` enters `keep_warm` when armed & idle, and exits when turn becomes active
+    # 4. `idle_cache_and_wake_status_pump` enters `keep_warm` when armed & idle, and exits when turn becomes active
     from contextlib import asynccontextmanager, suppress
 
-    from fast_agent.ui.live.runner import _idle_cache_warm_pump
+    from fast_agent.ui.live.runner import idle_cache_and_wake_status_pump
 
     entered_events: list[str] = []
     idle_flag = [True]
@@ -1997,7 +1955,7 @@ async def test_wrapped_user_prompt_rail_hc_subagent_rollup_and_cache_warmth() ->
         keep_warm=_fake_keep_warm,
     )
     pump_task = asyncio.create_task(
-        _idle_cache_warm_pump(
+        idle_cache_and_wake_status_pump(
             prompt_provider=fake_provider,
             reducer=w_reducer,
             get_agent_name=lambda: "agent",
@@ -2308,13 +2266,6 @@ async def test_workbench_herdr_prompt_marks_and_tty_control_writer(
         # Unmount must unwind the tty control writer context cleanly.
         assert terminal_streams._ACTIVE_TTY_CONTROL_WRITER is None
 
-    # inspect_only overlay must NOT emit prompt marks.
-    marks.clear()
-    inspect_app = _NonHeadlessWorkbenchApp(default_agent="dev", inspect_only=True)
-    async with inspect_app.run_test(size=(100, 30)) as pilot:
-        await pilot.pause()
-        assert marks == []
-
 
 @pytest.mark.asyncio
 async def test_workbench_transcript_click_preserves_composer_focus() -> None:
@@ -2339,13 +2290,6 @@ async def test_workbench_transcript_click_preserves_composer_focus() -> None:
         await pilot.click("#transcript-scroll")
         await pilot.pause()
         assert app.focused is inp
-
-    # inspect_only mode keeps #transcript-scroll focusable for keyboard navigation.
-    inspect_app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev", inspect_only=True)
-    async with inspect_app.run_test(size=(100, 30)) as pilot:
-        await pilot.pause()
-        scroll = inspect_app.query_one("#transcript-scroll", VerticalScroll)
-        assert scroll.can_focus is True
 
 
 @pytest.mark.asyncio
@@ -2579,8 +2523,8 @@ async def test_keyboard_navigation_full_multiturn_tour() -> None:
         assert isinstance(peer2, PeerCardWidget)
         assert isinstance(rollup2, MinimalRollupWidget)
 
-        # 1. Tab from empty composer -> focuses latest expandable (rollup2)
-        await pilot.press("tab")
+        # 1. Shift+Up from empty composer -> focuses latest expandable (rollup2)
+        await pilot.press("shift+up")
         await pilot.pause()
         assert app.focused is rollup2
 
@@ -2600,8 +2544,8 @@ async def test_keyboard_navigation_full_multiturn_tour() -> None:
         assert app.focused is inp
         assert tiers == []
 
-        # Return to peer2 via Tab -> Tab for the rest of the tour
-        await pilot.press("tab")
+        # Return to peer2 via Shift+Up -> Tab for the rest of the tour
+        await pilot.press("shift+up")
         await pilot.pause()
         assert app.focused is rollup2
         await pilot.press("tab")
@@ -2705,7 +2649,7 @@ async def test_keyboard_navigation_full_multiturn_tour() -> None:
         assert app.focused is inp
 
         # 8. Type-anywhere auto-focus from focused expandable
-        await pilot.press("tab")
+        await pilot.press("shift+up")
         await pilot.pause()
         assert app.focused is rollup2
         await pilot.press("z")
@@ -3054,7 +2998,7 @@ async def test_tab_from_composer_on_long_reply_releases_sticky_bottom_and_stays_
         assert scroll.max_scroll_y > 0
         assert app._sticky_bottom is True
 
-        await pilot.press("tab")
+        await pilot.press("shift+up")
         await pilot.pause()
 
         expandables = app._list_expandable_widgets()
@@ -3092,8 +3036,8 @@ async def test_tab_walks_all_expandables_shift_tab_steps_forward_and_unfocused_t
         e0, e1, e2 = expandables
         assert app.focused is inp
 
-        # Repeated Tab walks latest -> older -> oldest -> composer
-        await pilot.press("tab")
+        # Shift+Up enters expandables; repeated Tab walks latest -> older -> oldest -> composer
+        await pilot.press("shift+up")
         await pilot.pause()
         assert app.focused is e2
 
@@ -3109,8 +3053,8 @@ async def test_tab_walks_all_expandables_shift_tab_steps_forward_and_unfocused_t
         await pilot.pause()
         assert app.focused is inp
 
-        # Tab -> Tab -> Tab lands on e0; Shift+Tab walks forward e0 -> e1 -> e2 -> composer
-        await pilot.press("tab", "tab", "tab")
+        # Shift+Up -> Tab -> Tab lands on e0; Shift+Tab walks forward e0 -> e1 -> e2 -> composer
+        await pilot.press("shift+up", "tab", "tab")
         await pilot.pause()
         assert app.focused is e0
 
@@ -3163,8 +3107,8 @@ async def test_composer_prompt_dimmed_and_nav_hint_shown_when_tabbed_outside_pro
         assert "blue" in str(idle_prompt.style)
         assert inp.placeholder == ""
 
-        # Tab out to expandable -> dimmed/grey prompt + navigation hint placeholder
-        await pilot.press("tab")
+        # Shift+Up out to expandable -> dimmed/grey prompt + navigation hint placeholder
+        await pilot.press("shift+up")
         await pilot.pause()
         assert app.focused is app._list_expandable_widgets()[-1]
 
@@ -3183,8 +3127,8 @@ async def test_composer_prompt_dimmed_and_nav_hint_shown_when_tabbed_outside_pro
         assert "blue" in str(restored_prompt.style)
         assert inp.placeholder == ""
 
-        # Tab out again, then type-anywhere auto-focus restores normal prompt + clears nav hint
-        await pilot.press("tab")
+        # Shift+Up out again, then type-anywhere auto-focus restores normal prompt + clears nav hint
+        await pilot.press("shift+up")
         await pilot.pause()
         assert "Esc" in inp.placeholder
 
@@ -3291,7 +3235,7 @@ async def test_keystroke_perf_o1_open_sheet_and_no_redundant_header_refreshes(
         sheet_task = asyncio.create_task(app.run_sheet(TextSheet("Name", default="alpha")))
         await pilot.pause()
         opened = app._open_sheet()
-        assert isinstance(opened, sheet_host.WorkbenchSheetWidget)
+        assert isinstance(opened, sheets.WorkbenchSheetWidget)
         assert query_calls == []
 
         await pilot.press("escape")

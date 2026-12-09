@@ -8,6 +8,7 @@ import logging
 import re
 from collections import OrderedDict
 from contextlib import suppress
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from rich.cells import cell_len
@@ -85,6 +86,7 @@ from fast_agent.ui.prompt.completion_adapter import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from rich.style import Style
     from textual import events
     from textual.app import ComposeResult
 
@@ -162,7 +164,7 @@ def _build_expanded_body_text(
     text: str,
     *,
     copy_hint: str,
-    style: str = "",
+    style: str | Style = "",
     no_wrap: bool | None = None,
 ) -> Text:
     head, tail, omitted_lines, omitted_chars = _cap_expanded_payload(text)
@@ -3034,14 +3036,14 @@ class _ComposerTextArea(TextArea):
                 if callable(cycle_tier):
                     cycle_tier()
                 return
+        if event.key == "shift+up" and self.cursor_location[0] == 0:
+            event.prevent_default()
+            event.stop()
+            focus_latest = getattr(self.app, "action_focus_or_toggle_latest", None)
+            if callable(focus_latest):
+                focus_latest()
+            return
         if event.key == "tab":
-            if not self.text.strip():
-                event.prevent_default()
-                event.stop()
-                focus_latest = getattr(self.app, "action_focus_or_toggle_latest", None)
-                if callable(focus_latest):
-                    focus_latest()
-                return
             event.prevent_default()
             event.stop()
             self.post_message(self.CompletionRequested())
@@ -3248,6 +3250,7 @@ class LiveComposer(Widget):
         self.available_agents = list(available_agents)
         self._completion_adapter = completion_adapter or CompletionAdapter(
             agents=self.available_agents,
+            cwd=Path.cwd(),
             live_extra_commands=LIVE_EXTRA_COMMANDS,
         )
         self._enable_clipboard_image_paste = enable_clipboard_image_paste
@@ -3263,6 +3266,7 @@ class LiveComposer(Widget):
         self._force_open: bool = False
         self._pasting: bool = False
         self._async_comp_task: Any | None = None
+        self._last_context_gen: int = self._completion_adapter.context_gen
         self._rule_world: WorldStateSnapshot = WorldStateSnapshot()
         self._rule_turn: TurnRecord | None = None
         self._rule_tick: int = 0
@@ -3440,12 +3444,28 @@ class LiveComposer(Widget):
             if hasattr(ta, "placeholder"):
                 ta.placeholder = self._render_placeholder()
 
-    def set_agents(self, agents: Sequence[str]) -> None:
+    def invalidate_completions(self) -> None:
+        """Clear stale completion candidates and cancel pending async warmup after context changes."""
+        self._last_context_gen = self._completion_adapter.context_gen
+        if self._async_comp_task is not None and not self._async_comp_task.done():
+            self._async_comp_task.cancel()
+        self._current_candidates = []
+        self._menu_idx = None
+        self._force_open = False
+        self._menu_dismissed_buf = None
+        if self.is_mounted:
+            self._render_completion_box([], None, self.text)
+
+    def set_agents(self, agents: Sequence[str], *, cwd: Path | None = None) -> None:
         self.available_agents = list(agents)
         current_agent = getattr(self.app, "current_agent", None) if self.is_attached else None
         self._completion_adapter.update_context(
-            agents=self.available_agents, current_agent=current_agent
+            agents=self.available_agents,
+            current_agent=current_agent,
+            cwd=cwd,
         )
+        if self._completion_adapter.context_gen != self._last_context_gen:
+            self.invalidate_completions()
 
     def get_history(self) -> list[str]:
         return list(self._history)
@@ -3518,28 +3538,40 @@ class LiveComposer(Widget):
         ta = self.query_one("#composer-input", _ComposerTextArea)
         cur_offset = self._cursor_offset(ta)
         before = ta.text[:cur_offset]
+        current_agent = getattr(self.app, "current_agent", None) if self.is_attached else None
+        self._completion_adapter.update_context(
+            agents=self.available_agents, current_agent=current_agent
+        )
+        if self._completion_adapter.context_gen != self._last_context_gen:
+            self._last_context_gen = self._completion_adapter.context_gen
+            self._current_candidates = []
+            self._menu_idx = None
         cands = self._current_candidates
         if not cands:
-            current_agent = getattr(self.app, "current_agent", None) if self.is_attached else None
-            self._completion_adapter.update_context(
-                agents=self.available_agents, current_agent=current_agent
-            )
             cands, _ = self._completion_adapter.query(
-                CompletionQuery(text_before_cursor=before, requested=True, inserted=True)
+                CompletionQuery(text_before_cursor=before, requested=True, inserted=False)
             )
         if not cands:
             self._schedule_async_warmup(before)
             return
-        new_buf, new_cur = CompletionAdapter.apply_candidate(
-            ta.text, cur_offset, cands, self._menu_idx
-        )
+        old_text = ta.text
+        edit = CompletionAdapter.resolve_edit(old_text, cur_offset, cands, self._menu_idx)
+        if edit is None:
+            return
+        rep_start, rep_end, replacement = edit
+        new_cur = rep_start + len(replacement)
         self._menu_idx = None
         self._menu_dismissed_buf = None
         self._force_open = False
-        ta.text = new_buf
-        ta.move_cursor(self._offset_to_location(new_buf, new_cur))
-        self._update_completion_hint(new_buf)
-        self._schedule_async_warmup(new_buf[:new_cur])
+        if old_text[rep_start:rep_end] != replacement:
+            ta.replace(
+                replacement,
+                self._offset_to_location(old_text, rep_start),
+                self._offset_to_location(old_text, rep_end),
+            )
+        ta.move_cursor(self._offset_to_location(ta.text, new_cur))
+        self._update_completion_hint(ta.text)
+        self._schedule_async_warmup(ta.text[:new_cur])
 
     def set_text(self, value: str) -> None:
         ta = self.query_one("#composer-input", _ComposerTextArea)
@@ -3585,6 +3617,30 @@ class LiveComposer(Widget):
             if isinstance(ta, _ComposerTextArea):
                 self._schedule_async_warmup(text[: self._cursor_offset(ta)])
 
+    def _apply_completion_results(
+        self,
+        cands: list[CompletionCandidate],
+        ghost: str | None,
+        *,
+        text: str,
+        before: str,
+    ) -> None:
+        if self._menu_dismissed_buf == text and not self._force_open:
+            cands = []
+        if (
+            len(cands) == 1
+            and not self._force_open
+            and cands[0].text.rstrip(" ") == before[cands[0].start : cands[0].end]
+        ):
+            cands = []
+        self._current_candidates = cands
+        if cands:
+            if self._menu_idx is not None:
+                self._menu_idx = self._menu_idx % len(cands)
+        else:
+            self._menu_idx = None
+        self._render_completion_box(cands, ghost, text)
+
     def _schedule_async_warmup(self, before: str) -> None:
         import asyncio
 
@@ -3594,16 +3650,30 @@ class LiveComposer(Widget):
             return
         ta = self.query_one("#composer-input", _ComposerTextArea)
         snap = ta.text
+        snap_cur = self._cursor_offset(ta)
+        snap_gen = self._completion_adapter.context_gen
+        req = self._force_open
 
         async def _warm() -> None:
             await asyncio.sleep(0.06)
-            if not self.is_mounted or ta.text != snap:
+            if (
+                not self.is_mounted
+                or ta.text != snap
+                or self._cursor_offset(ta) != snap_cur
+                or self._completion_adapter.context_gen != snap_gen
+            ):
                 return
-            await self._completion_adapter.refresh(
-                CompletionQuery(text_before_cursor=before, requested=self._force_open)
+            cands, ghost = await self._completion_adapter.refresh(
+                CompletionQuery(text_before_cursor=before, requested=req)
             )
-            if self.is_mounted and ta.text == snap:
-                self._update_completion_hint(ta.text)
+            if (
+                self.is_mounted
+                and ta.text == snap
+                and self._cursor_offset(ta) == snap_cur
+                and self._completion_adapter.context_gen == snap_gen
+            ):
+                self._last_context_gen = snap_gen
+                self._apply_completion_results(cands, ghost, text=ta.text, before=before)
 
         with suppress(RuntimeError):
             self._async_comp_task = asyncio.create_task(_warm())
@@ -3622,6 +3692,7 @@ class LiveComposer(Widget):
         self._completion_adapter.update_context(
             agents=self.available_agents, current_agent=current_agent
         )
+        self._last_context_gen = self._completion_adapter.context_gen
         if not text and not self._force_open:
             self._current_candidates = []
             self._render_completion_box([], None, text)
@@ -3630,24 +3701,10 @@ class LiveComposer(Widget):
             CompletionQuery(
                 text_before_cursor=before,
                 requested=self._force_open,
-                inserted=True,
+                inserted=not self._force_open,
             )
         )
-        if self._menu_dismissed_buf == text and not self._force_open:
-            cands = []
-        if (
-            len(cands) == 1
-            and not self._force_open
-            and cands[0].text.rstrip(" ") == before[cands[0].start : cands[0].end]
-        ):
-            cands = []
-        self._current_candidates = cands
-        if cands:
-            if self._menu_idx is not None:
-                self._menu_idx = self._menu_idx % len(cands)
-        else:
-            self._menu_idx = None
-        self._render_completion_box(cands, ghost, text)
+        self._apply_completion_results(cands, ghost, text=text, before=before)
 
     def _render_completion_box(
         self,
@@ -3699,6 +3756,10 @@ class LiveComposer(Widget):
         self,
         _event: _ComposerTextArea.CompletionRequested,
     ) -> None:
+        ta = self.query_one("#composer-input", _ComposerTextArea)
+        if not ta.text and not self._current_candidates:
+            self.force_open_completions()
+            return
         self.accept_completion()
 
     def on__composer_text_area_history_requested(

@@ -313,7 +313,7 @@ async def test_live_plugin_slash_command_renders_images_and_markup_without_sessi
         store=store,
         reducer=reducer,
     )
-    assert out["handled"] is True
+    assert out.handled is True
     assert not store.pre_turn_notices
 
     all_items = [it for t in store.turns for it in t.items]

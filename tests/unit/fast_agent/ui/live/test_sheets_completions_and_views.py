@@ -403,7 +403,7 @@ async def test_tool_search_provenance_and_live_tools_select_without_tui_warning(
         store=store,
         reducer=reducer,
     )
-    assert res_connect["handled"] is True
+    assert res_connect.handled is True
     assert prompted_titles and "Connect MCP server" in prompted_titles[0]
 
 
@@ -464,7 +464,6 @@ async def test_workbench_composer_docked_completion_menu_and_text_sheet() -> Non
         store=store,
         default_agent="agent",
         available_agents=["agent", "reviewer"],
-        inspect_only=False,
         allow_mode_switch=True,
     )
     async with app.run_test(size=(80, 26)) as pilot:

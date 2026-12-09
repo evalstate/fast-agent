@@ -174,7 +174,17 @@ class CompletionAdapter:
         custom_command_completions: Sequence[str] | None = None,
         file_completer: Callable[[str], Sequence[str]] | None = None,
     ) -> None:
-        self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._context_gen: int = 0
+        self._context_key: tuple[tuple[str, ...], str | None, Path | None, bool] = (
+            tuple(agents),
+            current_agent,
+            cwd,
+            bool(no_home_mode),
+        )
+        self._last_warmed: (
+            tuple[int, str, bool, list[CompletionCandidate], str | None] | None
+        ) = None
         self._custom_command_completions = (
             tuple(custom_command_completions) if custom_command_completions is not None else None
         )
@@ -195,28 +205,57 @@ class CompletionAdapter:
     def completer(self) -> AgentCompleter:
         return self._completer
 
+    @property
+    def context_gen(self) -> int:
+        with self._state_lock:
+            return self._context_gen
+
     def update_context(
         self,
         *,
         agents: Sequence[str] | None = None,
         current_agent: str | None = None,
-    ) -> None:
-        with self._lock:
-            if agents is not None:
-                self._completer.agents = list(agents)
-            if current_agent is not None:
-                self._completer.current_agent = current_agent
+        cwd: Path | None = None,
+        no_home_mode: bool | None = None,
+    ) -> bool:
+        """Update completer context; returns True and bumps ``context_gen`` only on actual change."""
+        with self._state_lock:
+            old_agents, old_current, old_cwd, old_no_home = self._context_key
+            new_agents = tuple(agents) if agents is not None else old_agents
+            new_current = current_agent if current_agent is not None else old_current
+            new_cwd = cwd if cwd is not None else old_cwd
+            new_no_home = bool(no_home_mode) if no_home_mode is not None else old_no_home
+            new_key = (new_agents, new_current, new_cwd, new_no_home)
+            if new_key == self._context_key:
+                return False
+            self._context_key = new_key
+            self._completer.agents = list(new_agents)
+            self._completer.current_agent = new_current
+            self._completer.cwd = new_cwd
+            self._completer.no_home_mode = new_no_home
+            self._context_gen += 1
+            self._last_warmed = None
+            return True
 
     def needs_async_warmup(self, text_before_cursor: str) -> bool:
         """Return True when cursor context may depend on async MCP/tool/plugin caches."""
         last_line = text_before_cursor.rsplit("\n", 1)[-1]
-        stripped = last_line.lstrip()
         if "^" in last_line:
             return True
-        if stripped.startswith(("/tools ", "/events ", "/mcp ", "/prompts ", "/skills ")):
+        full_stripped = text_before_cursor.lstrip()
+        cmd_text = (
+            full_stripped.replace("\n", " ")
+            if full_stripped.startswith("/")
+            else last_line.lstrip()
+        )
+        if cmd_text.startswith(("/tools ", "/events ", "/mcp ", "/prompts ", "/skills ")):
             return True
-        if stripped.startswith("/") and " " not in stripped and self._completer.agent_provider is not None:
+        if cmd_text.startswith("/") and " " not in cmd_text and self._completer.agent_provider is not None:
             return True
+        if cmd_text.startswith("/") and " " in cmd_text:
+            head = cmd_text[1:].split(" ", 1)[0]
+            if head and self._completer._current_plugin_command_spec(head) is not None:
+                return True
         return False
 
     @staticmethod
@@ -271,11 +310,30 @@ class CompletionAdapter:
         return out
 
     def query(self, q: CompletionQuery) -> tuple[list[CompletionCandidate], str | None]:
-        """Synchronously compute ``(candidates, ghost_hint)`` for ``q``."""
+        """Synchronously return warmed or freshly computed ``(candidates, ghost_hint)`` for ``q``."""
+        with self._state_lock:
+            gen = self._context_gen
+            warmed = self._last_warmed
+        if warmed is not None:
+            w_gen, w_before, w_req, w_cands, w_ghost = warmed
+            if (
+                w_gen == gen
+                and w_before == q.text_before_cursor
+                and (w_req == q.requested or (q.requested and not w_req and bool(w_cands)))
+            ):
+                return (list(w_cands), w_ghost)
+        return self._compute_query(q)
+
+    def _compute_query(self, q: CompletionQuery) -> tuple[list[CompletionCandidate], str | None]:
+        """Compute ``(candidates, ghost_hint)`` without holding ``_state_lock``."""
         full_before = q.text_before_cursor
-        nl_pos = full_before.rfind("\n")
-        line_offset = 0 if nl_pos == -1 else nl_pos + 1
-        line_before = full_before[line_offset:]
+        if full_before.lstrip().startswith("/"):
+            line_offset = 0
+            line_before = full_before.replace("\n", " ")
+        else:
+            nl_pos = full_before.rfind("\n")
+            line_offset = 0 if nl_pos == -1 else nl_pos + 1
+            line_before = full_before[line_offset:]
 
         if (
             self._custom_command_completions is not None
@@ -339,11 +397,10 @@ class CompletionAdapter:
         candidates: list[CompletionCandidate] = []
         hint_from_completer: str | None = None
 
-        with self._lock:
-            raw_completions = list(self._completer.get_completions(doc, ev))  # type: ignore[arg-type]
-            if not raw_completions and tok_start > 0 and active_tok.startswith(("@", "^")):
-                tok_doc = _ShimDocument(text_before_cursor=active_tok)
-                raw_completions = list(self._completer.get_completions(tok_doc, ev))  # type: ignore[arg-type]
+        raw_completions = list(self._completer.get_completions(doc, ev))  # type: ignore[arg-type]
+        if not raw_completions and tok_start > 0 and active_tok.startswith(("@", "^")):
+            tok_doc = _ShimDocument(text_before_cursor=active_tok)
+            raw_completions = list(self._completer.get_completions(tok_doc, ev))  # type: ignore[arg-type]
 
         for comp in raw_completions:
             ins = comp.text
@@ -402,48 +459,36 @@ class CompletionAdapter:
                 )
             )
 
-        if not candidates and q.requested and not active_tok.startswith(("/", "@", "^")):
-            base_dir = os.path.dirname(active_tok) or "."
-            leaf = os.path.basename(active_tok)
-            try:
-                entries = sorted(os.listdir(base_dir))
-            except OSError:
-                entries = []
-            for name in entries:
-                if name.startswith(".") and not leaf.startswith("."):
-                    continue
-                if name.startswith(leaf):
-                    rel = os.path.join(base_dir, name) if base_dir != "." else name
-                    is_dir = os.path.isdir(os.path.join(base_dir, name))
-                    suf = "/" if is_dir else ""
-                    candidates.append(
-                        CompletionCandidate(
-                            text=f"{rel}{suf}" if is_dir else f"{rel} ",
-                            display=f"{rel}{suf}",
-                            meta="dir" if is_dir else "path",
-                            start=line_offset + tok_start,
-                            end=len(full_before),
-                            kind="file",
-                        )
-                    )
-
         ghost = hint_from_completer or (derive_ghost_hint(line_before) if line_offset == 0 else None)
         return (candidates, ghost)
 
     async def refresh(self, q: CompletionQuery) -> tuple[list[CompletionCandidate], str | None]:
-        """Populate async MCP/tool/plugin caches off-loop via ``to_thread`` under RLock."""
-        return await asyncio.to_thread(self.query, q)
+        """Populate async MCP/tool/plugin caches off-loop without blocking UI context updates."""
+        with self._state_lock:
+            gen = self._context_gen
+        cands, ghost = await asyncio.to_thread(self._compute_query, q)
+        with self._state_lock:
+            if self._context_gen == gen:
+                self._last_warmed = (
+                    gen,
+                    q.text_before_cursor,
+                    q.requested,
+                    list(cands),
+                    ghost,
+                )
+                return (list(cands), ghost)
+        return ([], None)
 
     @staticmethod
-    def apply_candidate(
+    def resolve_edit(
         buffer: str,
         cursor: int,
         candidates: Sequence[CompletionCandidate],
         selected_idx: int | None,
-    ) -> tuple[str, int]:
-        """Apply ``selected_idx`` (or LCP/top when ``selected_idx is None``) and return ``(new_buf, new_cursor)``."""
+    ) -> tuple[int, int, str] | None:
+        """Compute ``(start, end, replacement)`` for accepting a candidate or multi-candidate LCP."""
         if not candidates:
-            return (buffer, cursor)
+            return None
         eff_idx = 0 if selected_idx is None else (selected_idx % len(candidates))
         sel = candidates[eff_idx]
         start = max(0, min(sel.start, len(buffer)))
@@ -455,8 +500,20 @@ class CompletionAdapter:
             stripped_texts = [c.text.rstrip(" ") for c in candidates]
             lcp = _longest_common_prefix(stripped_texts)
             if len(lcp) > len(current_slice):
-                new_buf = buffer[:start] + lcp + buffer[end:]
-                return (new_buf, start + len(lcp))
+                return (start, end, lcp)
 
-        new_buf = buffer[:start] + sel.text + buffer[end:]
-        return (new_buf, start + len(sel.text))
+        return (start, end, sel.text)
+
+    @staticmethod
+    def apply_candidate(
+        buffer: str,
+        cursor: int,
+        candidates: Sequence[CompletionCandidate],
+        selected_idx: int | None,
+    ) -> tuple[str, int]:
+        """Apply ``selected_idx`` (or LCP/top when ``selected_idx is None``) and return ``(new_buf, new_cursor)``."""
+        edit = CompletionAdapter.resolve_edit(buffer, cursor, candidates, selected_idx)
+        if edit is None:
+            return (buffer, cursor)
+        start, end, replacement = edit
+        return (buffer[:start] + replacement + buffer[end:], start + len(replacement))

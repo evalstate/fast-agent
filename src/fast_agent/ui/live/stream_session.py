@@ -20,6 +20,7 @@ import sys
 import time
 import uuid
 from contextlib import suppress
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TextIO
 
 from rich.text import Text
@@ -109,29 +110,6 @@ _HC_FROM_RE = re.compile(r'''<hc\s+from=["']([^"']+)["']''')
 
 # Slash command completions & descriptions come from AgentCompleter + LIVE_EXTRA_COMMANDS
 
-_IMMEDIATE_MID_TURN_SLASH_HEADS: frozenset[str] = frozenset(
-    {
-        "/help",
-        "/inspector",
-        "/f4",
-        "/calm",
-        "/detail",
-        "/copy",
-        "/stop",
-        "/status",
-        "/usage",
-        "/mcp",
-        "/tasks",
-        "/events",
-        "/process",
-        "/processes",
-        "/tools",
-        "/skills",
-        "/subagents",
-        "/environment",
-    }
-)
-
 
 # InputEvent, KeyEvent, TextEvent, PasteEvent imported from sheet_host
 
@@ -188,6 +166,10 @@ class TerminalInputParser:
                     break
 
                 nxt = buf[idx + 1]
+                if nxt in ("\x7f", "\x08"):
+                    events.append(KeyEvent("alt_backspace"))
+                    idx += 2
+                    continue
                 if nxt in ("\r", "\n"):
                     events.append(KeyEvent("alt_enter"))
                     idx += 2
@@ -317,6 +299,13 @@ _CSI_MAP: dict[str, str] = {
     "\x1b[B": "down",
     "\x1b[C": "right",
     "\x1b[D": "left",
+    "\x1b[1;3A": "alt_up",
+    "\x1b[1;3B": "alt_down",
+    "\x1b[1;3C": "alt_right",
+    "\x1b[1;3D": "alt_left",
+    "\x1b[1;5C": "ctrl_right",
+    "\x1b[1;5D": "ctrl_left",
+    "\x1b[127;3u": "alt_backspace",
     "\x1b[Z": "shift_tab",
     "\x1b[1;2Z": "shift_tab",
     "\x1b[H": "home",
@@ -511,7 +500,6 @@ class StreamSession:
         agent_completions: Sequence[str] = (),
         file_completer: Callable[[str], Sequence[str]] | None = None,
         completion_adapter: CompletionAdapter | None = None,
-        workbench_launcher: Callable[[], Awaitable[None]] | None = None,
         allow_mode_switch: bool = False,
         initial_multiline: bool = False,
         initial_history: Sequence[str] = (),
@@ -567,13 +555,13 @@ class StreamSession:
             else CompletionAdapter(
                 agents=merged_agents,
                 current_agent=self.store.world.agent_name,
+                cwd=Path.cwd(),
                 live_extra_commands=LIVE_EXTRA_COMMANDS,
                 custom_command_completions=command_completions,
-                file_completer=lambda p: list(self._file_completer(p)),
+                file_completer=(lambda p: list(file_completer(p))) if file_completer is not None else None,
             )
         )
         self._async_comp_task: asyncio.Task[Any] | None = None
-        self._workbench_launcher = workbench_launcher
         self._allow_mode_switch = allow_mode_switch
         self._immediate_slash_handler = immediate_slash_handler
         self._on_cycle_service_tier = on_cycle_service_tier
@@ -594,6 +582,10 @@ class StreamSession:
         self._menu_idx: int | None = None
         self._menu_dismissed_buf: str | None = None
         self._force_path_menu: bool = False
+        self._last_context_gen: int = self._completion_adapter.context_gen
+        self._warmed_completions: (
+            tuple[int, str, bool, list[CompletionCandidate], str | None] | None
+        ) = None
         self._help_open: bool = False
         self._toast_expires_at: float = 0.0
         self._history: list[str] = list(initial_history)
@@ -926,6 +918,16 @@ class StreamSession:
     # Rendering helpers (composer, inline menu, status bar & elicitation)
     # ------------------------------------------------------------------
 
+    def invalidate_completions(self) -> None:
+        """Clear stale menu selection and cached warmed candidates on context change."""
+        self._last_context_gen = self._completion_adapter.context_gen
+        self._warmed_completions = None
+        if self._async_comp_task is not None and not self._async_comp_task.done():
+            self._async_comp_task.cancel()
+        self._menu_idx = None
+        self._force_path_menu = False
+        self._menu_dismissed_buf = None
+
     def _query_completions(
         self, *, requested: bool = False
     ) -> tuple[list[CompletionCandidate], str | None]:
@@ -936,15 +938,35 @@ class StreamSession:
             agents=merged_agents,
             current_agent=self.store.world.agent_name,
         )
+        if self._completion_adapter.context_gen != self._last_context_gen:
+            self.invalidate_completions()
         if not self._buffer and not (requested or self._force_path_menu):
             return ([], None)
         before = self._buffer[: self._cursor]
-        q = CompletionQuery(
-            text_before_cursor=before,
-            requested=bool(requested or self._force_path_menu),
-            inserted=True,
-        )
-        cands, ghost = self._completion_adapter.query(q)
+        is_requested = bool(requested or self._force_path_menu)
+        warmed = self._warmed_completions
+        if warmed is not None:
+            w_gen, w_before, w_req, w_cands, w_ghost = warmed
+            if (
+                w_gen == self._last_context_gen
+                and w_before == before
+                and (w_req == is_requested or (is_requested and not w_req and bool(w_cands)))
+            ):
+                cands, ghost = (list(w_cands), w_ghost)
+            else:
+                q = CompletionQuery(
+                    text_before_cursor=before,
+                    requested=is_requested,
+                    inserted=not is_requested,
+                )
+                cands, ghost = self._completion_adapter.query(q)
+        else:
+            q = CompletionQuery(
+                text_before_cursor=before,
+                requested=is_requested,
+                inserted=not is_requested,
+            )
+            cands, ghost = self._completion_adapter.query(q)
         if self._menu_dismissed_buf == self._buffer and not (requested or self._force_path_menu):
             return ([], ghost)
         # Hide single exact-match leaf command unless explicitly requested
@@ -964,15 +986,28 @@ class StreamSession:
             return
         snap_buf = self._buffer
         snap_cur = self._cursor
+        snap_gen = self._completion_adapter.context_gen
+        req = self._force_path_menu
 
         async def _warm() -> None:
             await asyncio.sleep(0.06)
-            if self._buffer != snap_buf or self._cursor != snap_cur:
+            if (
+                self._buffer != snap_buf
+                or self._cursor != snap_cur
+                or self._completion_adapter.context_gen != snap_gen
+            ):
                 return
-            await self._completion_adapter.refresh(
-                CompletionQuery(text_before_cursor=before, requested=self._force_path_menu)
+            cands, ghost = await self._completion_adapter.refresh(
+                CompletionQuery(text_before_cursor=before, requested=req)
             )
-            if self._buffer == snap_buf and self._cursor == snap_cur and self._running:
+            if (
+                self._buffer == snap_buf
+                and self._cursor == snap_cur
+                and self._completion_adapter.context_gen == snap_gen
+                and self._running
+            ):
+                self._last_context_gen = snap_gen
+                self._warmed_completions = (snap_gen, before, req, list(cands), ghost)
                 self._redraw(force=True)
 
         self._async_comp_task = asyncio.create_task(_warm())
@@ -1152,12 +1187,14 @@ class StreamSession:
         host = self._active_sheet
         if host is None:
             return None
+        frame = host.frame()
         insp_count = len(self._build_inspector_lines() or ())
         ribbon_count = 1 if self.store.world.phase != "idle" else 0
         queued_count = len(self.store.queued_inputs)
-        budget = max(5, min(18, self.renderer.rows - 3 - insp_count - ribbon_count - queued_count))
+        cap = 26 if getattr(frame, "tall", False) else 18
+        budget = max(5, min(cap, self.renderer.rows - 3 - insp_count - ribbon_count - queued_count))
         rendered = layout_frame(
-            host.frame(),
+            frame,
             self.renderer.cols,
             budget,
             glyphs=self._glyphs,
@@ -1266,7 +1303,7 @@ class StreamSession:
         return lines
 
     def _set_world_phase(self, phase: LivePhase, detail: str = "") -> None:
-        if self.reducer is not None and hasattr(self.reducer, "set_phase"):
+        if self.reducer is not None:
             self.reducer.set_phase(phase, detail)
             return
         self.store.world.phase = phase
@@ -1327,7 +1364,7 @@ class StreamSession:
         if request.future is None:
             request.future = loop.create_future()
 
-        if self.reducer is not None and hasattr(self.reducer, "begin_elicitation"):
+        if self.reducer is not None:
             prev_phase, prev_detail = self.reducer.begin_elicitation(request)
         else:
             prev_phase = self.store.world.phase
@@ -1341,7 +1378,7 @@ class StreamSession:
             return await request.future
         finally:
             self._elicitation_state = None
-            if self.reducer is not None and hasattr(self.reducer, "end_elicitation"):
+            if self.reducer is not None:
                 self.reducer.end_elicitation(
                     restore_phase=prev_phase,
                     restore_detail=prev_detail,
@@ -1686,41 +1723,13 @@ class StreamSession:
         asyncio.create_task(_pick())
 
     def _handle_toggle_inspector(self) -> None:
-        if self.reducer is not None and hasattr(self.reducer, "toggle_inspector"):
+        if self.reducer is not None:
             self.reducer.toggle_inspector()
         else:
             self.store.inspector_open = not self.store.inspector_open
         if not self.store.inspector_open:
             self._flash_toast(None)
         self._redraw(force=True)
-
-    async def _handle_open_workbench(self) -> None:
-        """Suspend stream ownership, launch read-only Transcript view, then restore."""
-        loop = self._loop or asyncio.get_running_loop()
-        self._suspended_for_overlay = True
-        self._frame_scheduler.close()
-        with suppress(Exception):
-            self.renderer.clear_tail()
-        self._leave_raw_mode(loop)
-        try:
-            if self._workbench_launcher is not None:
-                await self._workbench_launcher()
-            else:
-                from fast_agent.ui.live.workbench_app import WorkbenchApp
-
-                app = WorkbenchApp(
-                    store=self.store,
-                    reducer=self.reducer,
-                    inspect_only=True,
-                )
-                await app.run_async()
-        finally:
-            size = self._query_terminal_size()
-            self._suspended_for_overlay = False
-            self._enter_raw_mode(loop)
-            with suppress(Exception):
-                self._write_raw("\r\x1b[J")
-            self._apply_terminal_size(size.columns, size.lines)
 
     # ------------------------------------------------------------------
     # Queueing & turn lifecycle
@@ -1739,7 +1748,7 @@ class StreamSession:
             sender=sender,
             text=text,
         )
-        if self.reducer is not None and hasattr(self.reducer, "enqueue_input"):
+        if self.reducer is not None:
             self.reducer.enqueue_input(msg)
         else:
             self.store.queued_inputs.append(msg)
@@ -1751,7 +1760,7 @@ class StreamSession:
     def _pop_next_queued_text(self) -> str | None:
         if not self.store.queued_inputs:
             return None
-        if self.reducer is not None and hasattr(self.reducer, "pop_next_queued_text"):
+        if self.reducer is not None:
             return self.reducer.pop_next_queued_text()
         next_msg = self.store.queued_inputs.pop(0)
         report_queued_input(len(self.store.queued_inputs))
@@ -1763,7 +1772,7 @@ class StreamSession:
             return None
         for q_i in range(len(self.store.queued_inputs) - 1, -1, -1):
             if self.store.queued_inputs[q_i].source == "user":
-                if self.reducer is not None and hasattr(self.reducer, "remove_queued_input"):
+                if self.reducer is not None:
                     popped = self.reducer.remove_queued_input(q_i)
                     return popped.text if popped is not None else None
                 popped = self.store.queued_inputs.pop(q_i)
@@ -1891,19 +1900,11 @@ class StreamSession:
                 src, sender = _classify_hc_paste(submitted)
                 self._enqueue_input(submitted, source=src, sender=sender)
             else:
+                from fast_agent.ui.live.slash_policy import classify_live_slash_input
+
                 s_strip = submitted.strip()
-                head_l = s_strip.partition(" ")[0].lower() if s_strip.startswith("/") else ""
-                sub_l = (
-                    s_strip.partition(" ")[2].strip().partition(" ")[0].lower()
-                    if head_l == "/mcp"
-                    else ""
-                )
-                is_immediate = (
-                    self._immediate_slash_handler is not None
-                    and head_l in _IMMEDIATE_MID_TURN_SLASH_HEADS
-                    and (head_l != "/mcp" or sub_l in ("", "list", "status"))
-                )
-                if is_immediate and self._immediate_slash_handler is not None:
+                policy = classify_live_slash_input(s_strip, is_turn_active=True)
+                if policy == "IMMEDIATE" and self._immediate_slash_handler is not None:
                     handler = self._immediate_slash_handler
 
                     async def _run_immediate() -> None:
@@ -1912,6 +1913,10 @@ class StreamSession:
                     asyncio.create_task(_run_immediate())
                 else:
                     self._enqueue_input(submitted, source="user", sender=None)
+                    if s_strip.startswith(("/", "!", "@", "#")):
+                        cmd_head = s_strip.split(None, 1)[0]
+                        self._flash_toast(f"queued {cmd_head} · runs after turn · ↑ edit")
+                        self._redraw(force=True)
         else:
             self._start_turn(submitted)
 
@@ -2157,6 +2162,21 @@ class StreamSession:
             self._redraw(force=True)
             return True
 
+        if name == "alt_backspace":
+            _word_delims = "/_-.: "
+            i = self._cursor
+            while i > 0 and (self._buffer[i - 1].isspace() or self._buffer[i - 1] in _word_delims):
+                i -= 1
+            while i > 0 and not (
+                self._buffer[i - 1].isspace() or self._buffer[i - 1] in _word_delims
+            ):
+                i -= 1
+            self._buffer = self._buffer[:i] + self._buffer[self._cursor :]
+            self._cursor = i
+            self._menu_idx = None
+            self._redraw(force=True)
+            return True
+
         if name == "up":
             if "\n" in self._buffer:
                 cur_line_start = self._buffer.rfind("\n", 0, self._cursor)
@@ -2219,7 +2239,8 @@ class StreamSession:
             return True
 
         if name == "shift_tab":
-            self._invoke_cycle_shortcut(self._on_cycle_service_tier)
+            if not self._buffer.strip():
+                self._invoke_cycle_shortcut(self._on_cycle_service_tier)
             return True
 
         if name == "ctrl_t":
@@ -2300,7 +2321,8 @@ class StreamSession:
                 self._exit_reason = "switch_to_workbench"
                 self._should_exit = True
                 return True
-            await self._handle_open_workbench()
+            self._flash_toast("mode switch unavailable")
+            self._redraw(force=True)
             return True
 
         if name == "ctrl_c":
