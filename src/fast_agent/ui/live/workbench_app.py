@@ -2343,11 +2343,11 @@ class WorkbenchApp(App[str | None]):
             event.stop()
             self.action_focus_or_toggle_latest()
             return
-        if self.store.inspector_open and event.key in ("1", "2", "3"):
+        if self.store.inspector_open and event.key in ("1", "2", "3", "4"):
             focused = self.focused
             if focused is None or isinstance(focused, (InspectorPanel, VerticalScroll)):
                 inspector = self.query_one("#inspector-panel", InspectorPanel)
-                tab_map: dict[str, Literal[1, 2, 3]] = {"1": 1, "2": 2, "3": 3}
+                tab_map: dict[str, Literal[1, 2, 3, 4]] = {"1": 1, "2": 2, "3": 3, "4": 4}
                 inspector.set_tab(tab_map[event.key])
                 event.stop()
                 return
@@ -2360,7 +2360,8 @@ class WorkbenchApp(App[str | None]):
             is_inspector_hotkey = (
                 self.store.inspector_open
                 and isinstance(focused, InspectorPanel)
-                and event.key in ("1", "2", "3", "c", "left_square_bracket", "right_square_bracket")
+                and event.key
+                in ("1", "2", "3", "4", "c", "left_square_bracket", "right_square_bracket")
             )
             is_expandable_hotkey = is_expandable_focus and event.key in (
                 "enter",

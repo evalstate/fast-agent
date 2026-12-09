@@ -3162,7 +3162,7 @@ class InspectorPanel(Widget):
         )
         yield ChromeStatic(
             Text(
-                "1 Inference · 2 MCP & PTC · 3 Tasks · 4 Agents · [ ] turn · c copy JSON · F4 close",
+                "[1-4] tab · [ ] turn · c copy JSON · F4 close",
                 style=resolve_style("muted"),
             ),
             classes="inspector-footer",

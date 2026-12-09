@@ -8,12 +8,13 @@ from typing import TYPE_CHECKING, Any
 
 from fast_agent.a2a.config import A2AAgentConfig
 from fast_agent.a2a.connect import A2AConnectRequest, parse_a2a_connect_arguments
-from fast_agent.a2a.remote_agent import A2ADiagnostics, A2ARemoteAgent
 from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.commands.results import CommandOutcome
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping
+
+    from fast_agent.a2a.remote_agent import A2ADiagnostics, A2ARemoteAgent
 
 _A2A_HELP_COMMANDS: tuple[str, ...] = (
     "/a2a list",
@@ -84,6 +85,10 @@ def list_a2a_agents(
     visible_names: Collection[str] | None = None,
 ) -> list[tuple[str, A2ARemoteAgent]]:
     """Discover registered ``A2ARemoteAgent`` instances by runtime type, sorted by name."""
+    if not agents_map:
+        return []
+    from fast_agent.a2a.remote_agent import A2ARemoteAgent
+
     filter_names = visible_names if visible_names is not None else allowed_names
     allowed_set = set(filter_names) if filter_names is not None else None
     found = [
@@ -387,7 +392,15 @@ async def connect_a2a_remote_agent(
     if auth_token and auth_token.strip():
         headers["Authorization"] = f"Bearer {auth_token.strip()}"
 
-    factory = agent_factory or (lambda cfg, a2a_cfg: A2ARemoteAgent(config=cfg, a2a_config=a2a_cfg))
+    if agent_factory is None:
+        from fast_agent.a2a.remote_agent import A2ARemoteAgent
+
+        def _default_factory(cfg: AgentConfig, a2a_cfg: A2AAgentConfig) -> A2ARemoteAgent:
+            return A2ARemoteAgent(config=cfg, a2a_config=a2a_cfg)
+
+        factory: Callable[[AgentConfig, A2AAgentConfig], A2ARemoteAgent] = _default_factory
+    else:
+        factory = agent_factory
     remote_agent = factory(
         AgentConfig(name=name, agent_type=AgentType.A2A, use_history=True),
         A2AAgentConfig(
@@ -489,6 +502,8 @@ async def handle_a2a(
                 right_info="a2a",
             )
             return outcome
+        from fast_agent.a2a.remote_agent import A2ARemoteAgent
+
         if not isinstance(remote_agent, A2ARemoteAgent):
             outcome = CommandOutcome()
             outcome.add_message(
