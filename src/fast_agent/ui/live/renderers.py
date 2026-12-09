@@ -16,6 +16,7 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
 
+from fast_agent.ui.live.hc_parser import extract_embedded_hc_commands
 from fast_agent.ui.live.markdown import (
     MarkdownSegment as MarkdownSegment,
 )
@@ -139,6 +140,18 @@ def _fmt_live_seconds(seconds: float) -> str:
     if hours > 0:
         return f"{hours}:{mins:02d}:{secs:02d}"
     return f"{mins:02d}:{secs:02d}"
+
+
+def _format_wait_elapsed(seconds: float) -> str:
+    """Format compact external-wake elapsed duration (``45s``, ``1m12s``, ``1h05m``)."""
+    whole = max(0, int(seconds))
+    if whole < 60:
+        return f"{whole}s"
+    mins, secs = divmod(whole, 60)
+    if mins < 60:
+        return f"{mins}m{secs:02d}s"
+    hours, rem_mins = divmod(mins, 60)
+    return f"{hours}h{rem_mins:02d}m"
 
 
 def _short_model_name(model: str) -> str:
@@ -519,6 +532,7 @@ def render_status_bar(
     disclosure: DisclosureLevel = "minimal",
     toast: str | None = None,
     show_startup_hints: bool = False,
+    show_nav_hint: bool | None = None,
     view_mode: Literal["stream", "workbench"] = "stream",
     glyphs: GlyphSet | None = None,
     no_color: bool | None = None,
@@ -616,10 +630,13 @@ def render_status_bar(
         )
         toast_token = (toast, toast_style)
 
-    def _build_conduit(inner_text: str, inner_style: Style) -> Text:
+    def _build_conduit(inner_text: str | Text, inner_style: Style | None = None) -> Text:
         slot = Text()
         slot.append(g.conduit_border_left, style=edge_s)
-        slot.append(inner_text, style=inner_style)
+        if isinstance(inner_text, Text):
+            slot.append_text(inner_text)
+        else:
+            slot.append(inner_text, style=inner_style or "")
         slot.append(g.conduit_border_right, style=edge_s)
         return slot
 
@@ -835,17 +852,47 @@ def render_status_bar(
         ctx_in_conduit = False
         if world.external_wake_active:
             summary_raw = (world.external_wake_summary or "").strip()
-            if "hc" in summary_raw.lower():
+            wait_count = world.external_wake_count if world.external_wake_count > 0 else running_bg
+            if wait_count > 0 and not narrow:
+                candidate_inner = f"{g.queued} {wait_count}"
+                raw_inner = candidate_inner if cell_len(candidate_inner) <= inner_w else g.queued
+            elif (
+                "hc" in summary_raw.casefold()
+                and not narrow
+                and cell_len(f"{g.queued} hc") <= inner_w
+            ):
                 raw_inner = f"{g.queued} hc"
-            elif running_bg > 0:
-                raw_inner = f"{g.queued} {running_bg}"
             else:
                 raw_inner = g.queued
-            if summary_raw:
-                wake_token = (summary_raw, peer_s)
+            elapsed_wait = (
+                _format_wait_elapsed(max(0.0, time.monotonic() - world.external_wake_since))
+                if world.external_wake_since is not None
+                else ""
+            )
+            if summary_raw and elapsed_wait:
+                wake_label = f"{summary_raw}{sep}{elapsed_wait}"
+            elif summary_raw:
+                wake_label = summary_raw
+            elif elapsed_wait and wait_count > 0:
+                wake_label = f"{g.queued} {wait_count}{sep}{elapsed_wait}"
+            elif elapsed_wait:
+                wake_label = f"{g.queued} {elapsed_wait}"
+            else:
+                wake_label = ""
+            if wake_label:
+                wake_token = (wake_label, peer_s)
         else:
             raw_inner = f"{g.background} {running_bg}"
-        idle_conduit = _build_conduit(_center_cell_str(raw_inner, inner_w), peer_s)
+        centered_inner = _center_cell_str(raw_inner, inner_w)
+        if world.external_wake_active and raw_inner.startswith(g.queued):
+            idx_q = centered_inner.find(g.queued)
+            conduit_inner = Text()
+            conduit_inner.append(centered_inner[:idx_q])
+            conduit_inner.append(g.queued, style=muted)
+            conduit_inner.append(centered_inner[idx_q + len(g.queued) :], style=peer_s)
+            idle_conduit = _build_conduit(conduit_inner)
+        else:
+            idle_conduit = _build_conduit(centered_inner, peer_s)
     elif pct_val is not None:
         ctx_in_conduit = True
         pct_str = f"{pct_clamped}%"
@@ -866,6 +913,17 @@ def render_status_bar(
         if show_startup_hints and not toast_token and not alert
         else []
     )
+    want_nav_hint = (
+        (view_mode == "workbench" and not show_startup_hints)
+        if show_nav_hint is None
+        else show_nav_hint
+    )
+    nav_hint_text = (
+        "[Tab] to navigate"
+        if want_nav_hint and not show_startup_hints and not toast_token and not alert
+        else ""
+    )
+    nav_hint_s = resolve_style("structure", no_color=is_no_color) + muted
 
     def _build_left(*, inc_cap: bool, inc_agent: bool, inc_gauges: bool, inc_view: bool) -> Text:
         left = idle_conduit.copy()
@@ -887,6 +945,7 @@ def render_status_bar(
         inc_alert: bool,
         inc_toast: bool,
         startup_hint: str,
+        inc_nav: bool = False,
         inc_wake: bool,
         inc_warm: bool,
         inc_ctx: bool,
@@ -899,6 +958,8 @@ def render_status_bar(
             segments.append(toast_token)
         if startup_hint:
             segments.append((startup_hint, muted))
+        if inc_nav and nav_hint_text and not startup_hint:
+            segments.append((nav_hint_text, nav_hint_s))
         if inc_wake and wake_token is not None:
             segments.append(wake_token)
         if inc_warm and warm_token is not None:
@@ -951,6 +1012,19 @@ def render_status_bar(
                     inc_qmark=False,
                 )
             )
+    if nav_hint_text:
+        right_options.append(
+            _build_right(
+                inc_alert=True,
+                inc_toast=True,
+                startup_hint="",
+                inc_nav=True,
+                inc_wake=True,
+                inc_warm=True,
+                inc_ctx=True,
+                inc_qmark=True,
+            )
+        )
     right_options.extend(
         [
             _build_right(
@@ -2698,6 +2772,10 @@ _CODE_WRITE_RE = re.compile(
 _CODE_SEARCH_RE = re.compile(
     r"\b(?:os\.walk|os\.listdir|glob|fnmatch|re\.search|re\.findall)\s*\("
 )
+_RAW_HC_TERMINAL_ID_RE = re.compile(r"^(?:[\w.-]+/)?t\d[0-9a-z]*$")
+_HC_MANUAL_SUBCMDS: frozenset[str] = frozenset(
+    {"--skill", "--help", "-h", "--version", "-V", "--licenses", "schema"}
+)
 _INTERNAL_STATE_TOOLS: frozenset[str] = frozenset({"store", "load", "stored"})
 _SHELL_TOOL_NAMES: frozenset[str] = frozenset(
     {"shell", "bash", "execute", "run_command", "run_shell", "process"}
@@ -2818,6 +2896,9 @@ class _MinimalRollupState:
     exp_dur_s: float = 0.0
     exp_return: str | None = None
     exp_running: str | None = None
+    exp_hc_manual: bool = False
+    exp_hc_check: bool = False
+    exp_hc_targets: list[str] = field(default_factory=list)
     edit_files: list[str] = field(default_factory=list)
     edit_dur_s: float = 0.0
     edit_recovered: int = 0
@@ -2827,10 +2908,16 @@ class _MinimalRollupState:
     hc_models: list[str] = field(default_factory=list)
     hc_had_read: bool = False
     hc_had_wait: bool = False
+    hc_last_kind: Literal["wait", "read"] | None = None
     hc_running: bool = False
     hc_recovered: int = 0
     hc_dur_s: float = 0.0
     hc_live_started_at: float | None = None
+    hc_last_wr_row_idx: int = -1
+    hc_last_wr_targets: tuple[str, ...] = ()
+    hc_last_wr_verb: str = ""
+    hc_last_wr_dur_s: float = 0.0
+    hc_last_wr_recovered: int = 0
 
 
 def _add_unique(dst: list[str], val: str) -> None:
@@ -2904,6 +2991,13 @@ def _flush_rollup_explore(st: _MinimalRollupState) -> None:
         row.append(f"{verb_w}{suffix_n}", style=st.muted)
     elif st.exp_running:
         row.append(st.exp_running, style=st.muted)
+    elif st.exp_hc_manual or st.exp_hc_check:
+        if st.exp_hc_manual and not st.exp_hc_check:
+            row.append("read hc manual", style=st.muted)
+        else:
+            tgt = _format_file_list(st.exp_hc_targets, max_shown=3) if st.exp_hc_targets else "workers"
+            row.append("checked ", style=st.muted)
+            row.append(tgt, style=st.peer_s if st.exp_hc_targets else st.muted)
     elif st.exp_return and st.exp_steps == 1:
         arrow = "->" if st.ascii_mode else "→"
         row.append(f"computed {arrow} {st.exp_return}", style=st.muted)
@@ -2925,6 +3019,9 @@ def _flush_rollup_explore(st: _MinimalRollupState) -> None:
     st.exp_dur_s = 0.0
     st.exp_return = None
     st.exp_running = None
+    st.exp_hc_manual = False
+    st.exp_hc_check = False
+    st.exp_hc_targets = []
 
 
 def _flush_rollup_edits(st: _MinimalRollupState) -> None:
@@ -2977,35 +3074,79 @@ def _flush_rollup_hc(st: _MinimalRollupState) -> None:
         elif st.hc_models:
             row.append(f" ({_format_file_list(st.hc_models, max_shown=2)})", style=st.muted)
     elif st.hc_bucket == "send":
-        row.append("tasking " if st.hc_running else "tasked ", style=st.muted)
+        is_raw_tid = bool(concrete_targets) and all(
+            _RAW_HC_TERMINAL_ID_RE.match(t) for t in concrete_targets
+        )
+        if is_raw_tid:
+            verb_s = "sending to " if st.hc_running else "sent to "
+        else:
+            verb_s = "tasking " if st.hc_running else "tasked "
+        row.append(verb_s, style=st.muted)
         row.append(tgt_label, style=st.peer_s)
         if st.hc_running:
             row.append("…", style=st.muted)
     elif st.hc_bucket == "wait_read":
         if st.hc_running:
-            verb_w = "reading " if (st.hc_had_read and not st.hc_had_wait) else "awaiting "
+            verb_w = (
+                "reading "
+                if (st.hc_last_kind == "read" or (st.hc_had_read and not st.hc_had_wait))
+                else "awaiting "
+            )
         else:
-            verb_w = "collected " if st.hc_had_read else "awaited "
+            verb_w = "collected " if (st.hc_had_read and st.hc_last_kind != "wait") else "awaited "
         row.append(verb_w, style=st.muted)
         row.append(tgt_label, style=st.peer_s)
     else:
+        verb_w = ""
         row.append("cleaning up " if st.hc_running else "cleaned up ", style=st.muted)
         row.append(tgt_label, style=st.muted)
 
-    if st.hc_recovered:
-        row.append(f"{st.sep}{st.hc_recovered} recovered", style=st.muted)
+    if st.hc_bucket != "wait_read":
+        verb_w = ""
+
     total_d = st.hc_dur_s
     if st.hc_running and st.hc_live_started_at is not None:
         total_d += max(0.0, time.monotonic() - st.hc_live_started_at)
+    total_rec = st.hc_recovered
+
+    coalesce_prev_wr = (
+        st.hc_bucket == "wait_read"
+        and not st.hc_running
+        and st.hc_last_wr_row_idx >= 0
+        and st.hc_last_wr_row_idx == len(st.rows) - 1
+        and tuple(concrete_targets) == st.hc_last_wr_targets
+        and verb_w == st.hc_last_wr_verb
+    )
+    if coalesce_prev_wr:
+        total_d += st.hc_last_wr_dur_s
+        total_rec += st.hc_last_wr_recovered
+
+    if total_rec:
+        row.append(f"{st.sep}{total_rec} recovered", style=st.muted)
     if total_d >= 1.0:
         row.append(f"{st.sep}{_fmt_rollup_duration(total_d)}", style=st.muted)
-    st.rows.append(_fit_line(row, st.cols))
+
+    if coalesce_prev_wr:
+        st.rows[st.hc_last_wr_row_idx] = _fit_line(row, st.cols)
+        st.hc_last_wr_dur_s = total_d
+        st.hc_last_wr_recovered = total_rec
+    else:
+        st.rows.append(_fit_line(row, st.cols))
+        if st.hc_bucket == "wait_read" and not st.hc_running:
+            st.hc_last_wr_row_idx = len(st.rows) - 1
+            st.hc_last_wr_targets = tuple(concrete_targets)
+            st.hc_last_wr_verb = verb_w
+            st.hc_last_wr_dur_s = total_d
+            st.hc_last_wr_recovered = total_rec
+        else:
+            st.hc_last_wr_row_idx = -1
 
     st.hc_bucket = None
     st.hc_targets = []
     st.hc_models = []
     st.hc_had_read = False
     st.hc_had_wait = False
+    st.hc_last_kind = None
     st.hc_running = False
     st.hc_recovered = 0
     st.hc_dur_s = 0.0
@@ -3025,10 +3166,25 @@ def _record_rollup_hc_call(
     if not non_info:
         _flush_rollup_edits(st)
         _flush_rollup_hc(st)
+        for pc in parsed_cmds:
+            if pc.subcmd in _HC_MANUAL_SUBCMDS:
+                st.exp_hc_manual = True
+            else:
+                st.exp_hc_check = True
+                for tgt in pc.targets:
+                    _add_unique(st.exp_hc_targets, tgt)
         if call.state == "failed":
             st.exp_recovered += 1
         if call.state == "running" and st.exp_running is None:
-            st.exp_running = "checking workers…"
+            if st.exp_hc_manual and not st.exp_hc_check:
+                st.exp_running = "reading hc manual…"
+            else:
+                tgt = (
+                    _format_file_list(st.exp_hc_targets, max_shown=3)
+                    if st.exp_hc_targets
+                    else "workers"
+                )
+                st.exp_running = f"checking {tgt}…"
         return False
 
     _flush_rollup_explore(st)
@@ -3041,6 +3197,20 @@ def _record_rollup_hc_call(
         )
         if st.hc_bucket is not None and st.hc_bucket != target_bucket:
             _flush_rollup_hc(st)
+        elif st.hc_bucket == "wait_read" and target_bucket == "wait_read":
+            existing_concrete = [t for t in st.hc_targets if t != "children"]
+            incoming_concrete = [t for t in pc.targets if t != "children"]
+            incoming_children_only = ("children" in pc.targets) and not incoming_concrete
+            if existing_concrete and incoming_children_only:
+                _flush_rollup_hc(st)
+            elif (
+                existing_concrete
+                and incoming_concrete
+                and pc.kind == "wait"
+                and st.hc_last_kind == "read"
+                and set(incoming_concrete) != set(existing_concrete)
+            ):
+                _flush_rollup_hc(st)
         st.hc_bucket = target_bucket
         for tgt in pc.targets:
             _add_unique(st.hc_targets, tgt)
@@ -3048,8 +3218,10 @@ def _record_rollup_hc_call(
             _add_unique(st.hc_models, pc.model)
         if pc.kind == "read":
             st.hc_had_read = True
+            st.hc_last_kind = "read"
         if pc.kind == "wait":
             st.hc_had_wait = True
+            st.hc_last_kind = "wait"
         if idx_p == 0:
             if call.state == "running":
                 st.hc_running = True
@@ -3067,6 +3239,7 @@ def _emit_rollup_shell_group(
     calls: Sequence[SandboxChildCall],
     *,
     cell_dur_s: float | None,
+    show_duration: bool = True,
 ) -> None:
     _flush_rollup_explore(st)
     _flush_rollup_edits(st)
@@ -3117,9 +3290,10 @@ def _emit_rollup_shell_group(
             row.append(f"{len(calls)} commands", style=st.text_s)
         if failed_n:
             row.append(f"{st.sep}{failed_n} recovered", style=st.muted)
-        dur_total = sum((c.duration_s or 0.0) for c in calls) or (cell_dur_s or 0.0)
-        if dur_total >= 1.0:
-            row.append(f"{st.sep}{_fmt_rollup_duration(dur_total)}", style=st.muted)
+        if show_duration:
+            dur_total = sum((c.duration_s or 0.0) for c in calls) or (cell_dur_s or 0.0)
+            if dur_total >= 1.0:
+                row.append(f"{st.sep}{_fmt_rollup_duration(dur_total)}", style=st.muted)
     st.rows.append(_fit_line(row, st.cols))
 
 
@@ -3219,6 +3393,22 @@ def _process_rollup_non_shell_call(
     return True
 
 
+def _code_writes_before_calls(code: str, calls: Sequence[SandboxChildCall]) -> bool:
+    if not code or not calls:
+        return False
+    write_m = _CODE_WRITE_RE.search(code)
+    if write_m is None:
+        return False
+    call_names = sorted(
+        {c.tool_name for c in calls if c.tool_name.lower() not in _INTERNAL_STATE_TOOLS}
+    )
+    if not call_names:
+        return False
+    call_re = re.compile(r"\b(?:" + "|".join(re.escape(n) for n in call_names) + r")\s*\(")
+    call_m = call_re.search(code)
+    return call_m is not None and write_m.start() < call_m.start()
+
+
 def _process_rollup_sandbox_cell(st: _MinimalRollupState, item: SandboxCellItem) -> None:
     if item.state == "failed":
         err_h = item.error_headline or "sandbox failed"
@@ -3245,6 +3435,20 @@ def _process_rollup_sandbox_cell(st: _MinimalRollupState, item: SandboxCellItem)
         _add_unique(st.exp_files, rf)
     st.exp_searches += code_searches
 
+    calls_dur = sum((c.duration_s or 0.0) for c in item.calls)
+    writes_emitted = False
+    if code_writes and _code_writes_before_calls(item.code, item.calls):
+        _flush_rollup_explore(st)
+        _flush_rollup_hc(st)
+        for wf in code_writes:
+            _add_unique(st.edit_files, wf)
+        if item.duration_s and st.edit_dur_s == 0.0:
+            residual = max(0.0, item.duration_s - calls_dur)
+            if residual > 0.0:
+                st.edit_dur_s += residual
+        had_side_effect = True
+        writes_emitted = True
+
     pending_shells: list[SandboxChildCall] = []
 
     def _flush_pending_shells() -> None:
@@ -3267,6 +3471,15 @@ def _process_rollup_sandbox_cell(st: _MinimalRollupState, item: SandboxCellItem)
                 if _record_rollup_hc_call(st, call, hc_parsed, fallback_dur_s=fallback):
                     had_side_effect = True
                 continue
+            raw_c = str(call.args.get("command") or call.args.get("cmd") or "").strip()
+            embedded_hc = extract_embedded_hc_commands(raw_c) if raw_c else []
+            if embedded_hc:
+                _flush_pending_shells()
+                _emit_rollup_shell_group(st, [call], cell_dur_s=None, show_duration=False)
+                fallback = item.duration_s if len(item.calls) == 1 else None
+                _record_rollup_hc_call(st, call, embedded_hc, fallback_dur_s=fallback)
+                had_side_effect = True
+                continue
             pending_shells.append(call)
             continue
         _flush_pending_shells()
@@ -3276,7 +3489,7 @@ def _process_rollup_sandbox_cell(st: _MinimalRollupState, item: SandboxCellItem)
 
     _flush_pending_shells()
 
-    if code_writes:
+    if code_writes and not writes_emitted:
         _flush_rollup_explore(st)
         _flush_rollup_hc(st)
         for wf in code_writes:
@@ -3295,7 +3508,9 @@ def _process_rollup_sandbox_cell(st: _MinimalRollupState, item: SandboxCellItem)
         if cell_running and st.exp_running is None:
             st.exp_running = "writing script…" if item.state == "streaming_code" else "exploring…"
     elif st.edit_files and item.duration_s and st.edit_dur_s == 0.0:
-        st.edit_dur_s += item.duration_s
+        residual = max(0.0, item.duration_s - calls_dur)
+        if residual > 0.0:
+            st.edit_dur_s += residual
 
 
 def _process_rollup_tool_row(st: _MinimalRollupState, item: ToolRowItem) -> None:
@@ -3330,7 +3545,17 @@ def _process_rollup_tool_row(st: _MinimalRollupState, item: ToolRowItem) -> None
                 st.exp_steps += 1
                 st.exp_dur_s += item.duration_s or 0.0
         else:
-            _emit_rollup_shell_group(st, [fake_call], cell_dur_s=item.duration_s)
+            raw_c = str(fake_call.args.get("command") or fake_call.args.get("cmd") or "").strip()
+            embedded_hc = extract_embedded_hc_commands(raw_c) if raw_c else []
+            if embedded_hc:
+                _emit_rollup_shell_group(
+                    st, [fake_call], cell_dur_s=None, show_duration=False
+                )
+                _record_rollup_hc_call(
+                    st, fake_call, embedded_hc, fallback_dur_s=item.duration_s
+                )
+            else:
+                _emit_rollup_shell_group(st, [fake_call], cell_dur_s=item.duration_s)
     elif item.verb in ("edit", "write") or t_low in _EDIT_TOOL_NAMES:
         _flush_rollup_explore(st)
         _flush_rollup_hc(st)
@@ -3373,16 +3598,24 @@ def render_minimal_machinery_rollup(
     tick: int = 0,
     glyphs: GlyphSet | None = None,
     no_color: bool | None = None,
+    interactive: bool = False,
+    active: bool = False,
+    focused: bool = False,
 ) -> list[Text]:
     """Coalesce consecutive thought/read/compute hops into 1 exploration line while keeping
     mutations (`edit`/`write`), `shell` commands, external MCP/delegations, and errors explicit.
+
+    When ``interactive=True`` (used by the workbench ``MinimalRollupWidget``), prepends an
+    ANSI-16 disclosure chevron handle (``▸`` in unicode mode, ``>`` in ASCII mode) on the
+    first row and aligns continuation rows underneath it.
     """
     is_no_color = no_color_enabled() if no_color is None else no_color
     g = glyphs or resolve_glyph_set()
     ascii_mode = g is ASCII_GLYPHS
     spin_frames = g.spinner_frames or (g.running,)
+    inner_cols = max(16, cols - 2) if interactive else cols
     st = _MinimalRollupState(
-        cols=cols,
+        cols=inner_cols,
         glyphs=g,
         ascii_mode=ascii_mode,
         sep=" . " if ascii_mode else " · ",
@@ -3424,7 +3657,140 @@ def render_minimal_machinery_rollup(
         t_row.append(thought_streaming_summary, style=st.muted)
         st.rows.append(_fit_line(t_row, st.cols))
 
-    return st.rows
+    if not interactive or not st.rows:
+        return st.rows
+
+    chev_style = resolve_style("role.peer_strong" if active else "role.peer", no_color=is_no_color)
+    focus_style = resolve_style("focus", no_color=is_no_color)
+    decorated: list[Text] = []
+    for idx, r in enumerate(st.rows):
+        body = r[2:] if r.plain.startswith("  ") else (r[1:] if r.plain.startswith(" ") else r)
+        line = Text()
+        if idx == 0:
+            if focused:
+                line.append(g.menu_cursor, style=focus_style)
+            else:
+                line.append(" ")
+            line.append(f"{g.expand_closed} ", style=chev_style)
+        else:
+            line.append("   ")
+        line.append_text(body)
+        decorated.append(_fit_line(line, cols))
+    return decorated
+
+
+def render_minimal_rollup_expanded_header(
+    items: Sequence[TranscriptItem],
+    *,
+    cols: int,
+    glyphs: GlyphSet | None = None,
+    no_color: bool | None = None,
+    active: bool = False,
+    focused: bool = False,
+) -> Text:
+    """Render the clickable/focusable expanded group header above unrolled minimal-mode items."""
+    is_no_color = no_color_enabled() if no_color is None else no_color
+    g = glyphs or resolve_glyph_set()
+    ascii_mode = g is ASCII_GLYPHS
+    sep = " . " if ascii_mode else " · "
+
+    n_steps = len(items)
+    step_label = f"{n_steps} {'step' if n_steps == 1 else 'steps'}"
+    total_dur = sum(float(getattr(it, "duration_s", None) or 0.0) for it in items)
+    summary = f"{step_label}{sep}{_fmt_rollup_duration(total_dur)}" if total_dur >= 0.05 else step_label
+
+    chev_style = resolve_style("role.peer_strong" if active else "role.peer", no_color=is_no_color)
+    focus_style = resolve_style("focus", no_color=is_no_color)
+    rule_style = resolve_style("structure", no_color=is_no_color)
+    action_style = resolve_style("link" if active else "muted", no_color=is_no_color)
+
+    out = Text()
+    if focused:
+        out.append(g.menu_cursor, style=focus_style)
+    else:
+        out.append(" ")
+    out.append(f"{g.expand_open} ", style=chev_style)
+    out.append(summary, style=chev_style)
+    out.append(f" {g.turn_rule} ", style=rule_style)
+    out.append("collapse", style=action_style)
+    return _fit_line(out, cols)
+
+
+def render_minimal_peer_row(
+    item: PeerReportItem,
+    *,
+    cols: int,
+    expanded: bool = False,
+    active: bool = False,
+    focused: bool = False,
+    glyphs: GlyphSet | None = None,
+    no_color: bool | None = None,
+) -> Text:
+    """Render a minimal-mode inline chevron row/header for ``PeerCardWidget``."""
+    is_no_color = no_color_enabled() if no_color is None else no_color
+    g = glyphs or resolve_glyph_set()
+    ascii_mode = g is ASCII_GLYPHS
+    sep = " . " if ascii_mode else " · "
+    hc_glyph = getattr(g, "hc_peer", "*" if ascii_mode else "◈")
+
+    chev_style = resolve_style("role.peer_strong" if active else "role.peer", no_color=is_no_color)
+    peer_style = resolve_style("role.peer", no_color=is_no_color)
+    focus_style = resolve_style("focus", no_color=is_no_color)
+    muted_style = resolve_style("muted", no_color=is_no_color)
+    rule_style = resolve_style("structure", no_color=is_no_color)
+    action_style = resolve_style("link" if active else "muted", no_color=is_no_color)
+
+    raw_lines = item.body.strip().splitlines()
+    n_lines = len(raw_lines)
+    sender_label = f"hc{sep}{item.sender}"
+
+    out = Text()
+    if focused:
+        out.append(g.menu_cursor, style=focus_style)
+    else:
+        out.append(" ")
+
+    if expanded:
+        out.append(f"{g.expand_open} ", style=chev_style)
+        out.append(f"{hc_glyph} ", style=peer_style)
+        out.append(sender_label, style=chev_style)
+        if n_lines > 0:
+            line_word = "line" if n_lines == 1 else "lines"
+            out.append(f"{sep}{n_lines} {line_word}", style=muted_style)
+        out.append(f" {g.turn_rule} ", style=rule_style)
+        out.append("collapse", style=action_style)
+        return _fit_line(out, cols)
+
+    out.append(f"{g.expand_closed} ", style=chev_style)
+    out.append(f"{hc_glyph} ", style=peer_style)
+    out.append(sender_label, style=peer_style)
+
+    first_non_empty = next((ln.strip() for ln in raw_lines if ln.strip()), "")
+    preview = (item.summary_line or "").strip() or first_non_empty
+    suffix = ""
+    if n_lines > 1:
+        extra = n_lines - 1
+        suffix = f" (+{extra} {'line' if extra == 1 else 'lines'})"
+
+    safe_cols = max(1, cols)
+    if preview:
+        prefix_len = cell_len(out.plain) + 2
+        suffix_len = cell_len(suffix)
+        avail_for_preview = safe_cols - prefix_len - suffix_len
+        if avail_for_preview >= 6:
+            fitted_preview = truncate_text_cells(Text(preview, style=muted_style), avail_for_preview)
+            out.append("  ", style=muted_style)
+            out.append_text(fitted_preview)
+            if suffix:
+                out.append(suffix, style=muted_style)
+        else:
+            out.append(f"  {preview}", style=muted_style)
+            if suffix:
+                out.append(suffix, style=muted_style)
+    elif suffix:
+        out.append(suffix, style=muted_style)
+
+    return _fit_line(out, safe_cols)
 
 
 # ----------------------------------------------------------------------

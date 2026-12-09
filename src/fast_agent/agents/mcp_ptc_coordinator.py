@@ -855,7 +855,7 @@ class McpPtcCoordinator:
                         and is_shell_command_tool_name(nested_name)
                         and nested_arguments.get("background") is not True
                         and nested_arguments.get("run_in_background") is not True
-                        and transcript.start_shell(call_id)
+                        and transcript.start_shell(call_id, nested_arguments)
                     ):
                         shell_transcript = transcript
                     else:

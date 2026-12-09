@@ -14,8 +14,10 @@ from rich.markdown import (
     BlockQuote,
     Heading,
     HorizontalRule,
+    ListElement,
     ListItem,
     Markdown,
+    MarkdownContext,
     MarkdownElement,
     Paragraph,
 )
@@ -795,15 +797,55 @@ def _render_container_lines(
     return console.render_lines(renderable, render_options, style=resolved_style, pad=False)
 
 
+_BULLET_GLYPHS: tuple[str, ...] = ("•", "◦", "▪")
+
+
+class _ReflowSafeListElement(ListElement):
+    """List element that tracks nesting depth for hierarchical unordered bullets."""
+
+    def __init__(self, list_type: str, list_start: int | None) -> None:
+        super().__init__(list_type, list_start)
+        self.bullet_depth: int = 0
+
+    def on_enter(self, context: MarkdownContext) -> None:
+        super().on_enter(context)
+        self.bullet_depth = sum(
+            1
+            for element in context.stack
+            if element is not self and isinstance(element, ListElement)
+        )
+
+    def __rich_console__(
+        self,
+        console: Console,
+        options: ConsoleOptions,
+    ) -> RenderResult:
+        if self.list_type == "bullet_list_open":
+            for item in self.items:
+                if isinstance(item, _ReflowSafeListItem):
+                    yield from item.render_bullet(console, options, depth=self.bullet_depth)
+                else:
+                    yield from item.render_bullet(console, options)
+        else:
+            yield from super().__rich_console__(console, options)
+
+
 class _ReflowSafeListItem(ListItem):
     """List item whose inner lines omit right-edge space padding."""
 
-    def render_bullet(self, console: Console, options: ConsoleOptions) -> RenderResult:
+    def render_bullet(
+        self,
+        console: Console,
+        options: ConsoleOptions,
+        *,
+        depth: int = 0,
+    ) -> RenderResult:
         render_options = options.update(width=max(1, options.max_width - 3))
         lines = _render_container_lines(console, self.elements, render_options, style=self.style)
         bullet_style = console.get_style("markdown.item.bullet", default="none")
 
-        bullet = Segment(" • ", bullet_style)
+        glyph = _BULLET_GLYPHS[depth % len(_BULLET_GLYPHS)]
+        bullet = Segment(f" {glyph} ", bullet_style)
         padding = Segment(" " * 3, bullet_style)
         new_line = Segment("\n")
         for index, line in enumerate(lines):
@@ -880,6 +922,7 @@ class _ReflowSafeMarkdown(Markdown):
         **Markdown.elements,
         "paragraph_open": _ReflowSafeParagraph,
         "heading_open": _ReflowSafeHeading,
+        "bullet_list_open": _ReflowSafeListElement,
         "list_item_open": _ReflowSafeListItem,
         "blockquote_open": _ReflowSafeBlockQuote,
         "hr": _ReflowSafeHorizontalRule,

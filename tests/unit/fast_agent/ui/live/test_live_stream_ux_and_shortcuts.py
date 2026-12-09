@@ -474,9 +474,13 @@ async def test_live_image_paste_end_to_end_and_mouse_focus_quietness(
     dummy_drv.flush = lambda: None
     dummy_drv._enable_mouse_support()
     joined_mouse = "".join(written_seqs)
+    assert "\x1b[?1000h" in joined_mouse
     assert "\x1b[?1002h" in joined_mouse
+    assert "\x1b[?1006h" in joined_mouse
     assert "\x1b[?1003h" not in joined_mouse
     assert "\x1b[?1003l" in joined_mouse
+    assert "\x1b[?1015h" not in joined_mouse
+    assert "\x1b[?1015l" in joined_mouse
 
     sent_payloads: list[object] = []
 

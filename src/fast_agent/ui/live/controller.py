@@ -15,6 +15,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, runtime_checkable
 
 from fast_agent.core.agent_app import InteractiveTurnFailure
+from fast_agent.core.queued_input import queued_input_source
 from fast_agent.interfaces import BackgroundWakeCapable
 from fast_agent.ui.live.command_io import (
     LiveCommandIO,
@@ -30,6 +31,7 @@ from fast_agent.ui.live.model import (
     QueuedInputMessage,
     SessionActivityStore,
 )
+from fast_agent.ui.live.reducer import _resolve_provider_agent
 from fast_agent.ui.prompt.attachment_tokens import append_attachment_tokens
 
 if TYPE_CHECKING:
@@ -386,19 +388,54 @@ def _project_external_wake(
     reducer: ActivityReducer,
     active: bool,
     summary: str | None,
+    *,
+    count: int = 0,
+    since: float | None = None,
 ) -> None:
+    world: Any = reducer.store.world
+    is_active = bool(active)
+    clean_summary = summary or ""
+    prev_active = bool(getattr(world, "external_wake_active", False))
+    prev_summary = getattr(world, "external_wake_summary", "")
+    prev_count = int(getattr(world, "external_wake_count", 0))
+    prev_since = getattr(world, "external_wake_since", None)
+
+    resolved_count = max(0, int(count)) if is_active else 0
+    if not is_active:
+        resolved_since: float | None = None
+    elif since is not None:
+        resolved_since = since
+    elif prev_active and prev_since is not None:
+        resolved_since = prev_since
+    else:
+        resolved_since = time.monotonic()
+
+    extra_changed = False
+    if hasattr(world, "external_wake_count") and prev_count != resolved_count:
+        world.external_wake_count = resolved_count
+        extra_changed = True
+    if hasattr(world, "external_wake_since") and prev_since != resolved_since:
+        world.external_wake_since = resolved_since
+        extra_changed = True
+
     set_wake = getattr(reducer, "set_external_wake", None)
     if callable(set_wake):
-        set_wake(active, summary)
+        before_active = bool(getattr(world, "external_wake_active", False))
+        before_summary = getattr(world, "external_wake_summary", "")
+        set_wake(is_active, clean_summary)
+        after_active = bool(getattr(world, "external_wake_active", False))
+        after_summary = getattr(world, "external_wake_summary", "")
+        if extra_changed and before_active == after_active and before_summary == after_summary:
+            reducer.store.notify()
         return
-    world: Any = reducer.store.world
+
     if hasattr(world, "external_wake_active"):
-        prev_active = bool(getattr(world, "external_wake_active", False))
-        prev_summary = getattr(world, "external_wake_summary", None)
-        if prev_active != active or prev_summary != summary:
-            world.external_wake_active = active
+        base_changed = prev_active != is_active or prev_summary != clean_summary
+        if base_changed:
+            world.external_wake_active = is_active
             if hasattr(world, "external_wake_summary"):
-                world.external_wake_summary = summary
+                world.external_wake_summary = clean_summary
+        if base_changed or extra_changed:
             reducer.store.notify()
 
 
@@ -416,6 +453,7 @@ async def idle_cache_and_wake_status_pump(
         active_background_waits,
         current_hc_attachments,
         hc_terminal_id,
+        hc_waiting_since,
         refresh_hc_attachments,
     )
     from fast_agent.integrations.hc_children import (
@@ -466,12 +504,26 @@ async def idle_cache_and_wake_status_pump(
 
             resuming = attachments.resuming
             hc_attached = bool(resuming)
-            has_event_waits = bool((ev_waits or task_waits) and not ev_paused)
+            active_ev_waits = ev_waits if not ev_paused else ()
+            active_task_waits = task_waits if not ev_paused else ()
+            has_event_waits = bool(active_ev_waits or active_task_waits)
             external_wake_active = bool(hc_attached or has_event_waits)
+            external_wake_count = (
+                len(resuming) + len(active_ev_waits) + len(active_task_waits)
+                if external_wake_active
+                else 0
+            )
+            external_wake_since = hc_waiting_since() if hc_attached else None
             external_wake_summary = _format_external_wake_summary(
                 resuming, ev_waits, task_waits, ev_paused
             )
-            _project_external_wake(reducer, external_wake_active, external_wake_summary)
+            _project_external_wake(
+                reducer,
+                external_wake_active,
+                external_wake_summary,
+                count=external_wake_count,
+                since=external_wake_since,
+            )
 
             attached = external_wake_active
             armed_until = getattr(warmer, "armed_until", None) if warmer is not None else None
@@ -513,7 +565,8 @@ async def idle_cache_and_wake_status_pump(
                         cur_armed = getattr(warmer, "armed_until", None) if warmer is not None else None
                         if cur_armed != armed_until:
                             break
-                        if bool(current_hc_attachments().resuming) != hc_attached:
+                        cur_resuming = current_hc_attachments().resuming
+                        if bool(cur_resuming) != hc_attached or len(cur_resuming) != len(resuming):
                             break
                         await asyncio.sleep(0.25)
                         ticks += 1
@@ -528,6 +581,8 @@ async def idle_cache_and_wake_status_pump(
                         )
                         if just_expired or ticks % cadence_ticks == 0:
                             _sync_warm(None)
+                        elif external_wake_active and ticks % 4 == 0:
+                            reducer.store.notify()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -913,11 +968,22 @@ class LiveSessionController:
         error_summary: str | None = None
         try:
             if self.send_func is not None:
+                target_agent = (
+                    _resolve_provider_agent(self.prompt_provider, self.current_agent)
+                    if self.prompt_provider is not None
+                    else None
+                )
+                input_source = (
+                    queued_input_source(target_agent, self.reducer.take_mid_turn_messages)
+                    if target_agent is not None
+                    else nullcontext()
+                )
                 sig = inspect.signature(self.send_func)
-                if len(sig.parameters) >= 2:
-                    res = await self.send_func(send_payload, self.current_agent)
-                else:
-                    res = await self.send_func(send_payload)
+                with input_source:
+                    if len(sig.parameters) >= 2:
+                        res = await self.send_func(send_payload, self.current_agent)
+                    else:
+                        res = await self.send_func(send_payload)
                 if isinstance(res, str) and res.startswith("▲ **System Error:**"):
                     error_summary = _extract_legacy_system_error_detail(res)
                     exit_code = 1

@@ -43,6 +43,7 @@ from fast_agent.ui.live.model import (
     SessionActivityStore,
     ToolRowItem,
     ToolVerb,
+    TranscriptItem,
     TurnReceiptItem,
     TurnRecord,
     UserPromptItem,
@@ -51,6 +52,17 @@ from fast_agent.ui.live.styles import sanitize_display_text, sanitize_rich_text_
 
 if TYPE_CHECKING:
     from rich.text import Text
+
+
+_MODEL_DISPLAY_SUFFIX_RE = re.compile(r"(?:\s+(?:[↔↗]+|\(\d+(?:\.\d+)?%\+?\)))+\s*$")
+
+
+def _normalize_display_model_name(model: str | None) -> str | None:
+    """Strip display-only suffixes like `` (5.42%)`` and websocket indicators (``↔``, ``↗``)."""
+    if not model:
+        return None
+    cleaned = _MODEL_DISPLAY_SUFFIX_RE.sub("", model.strip()).strip()
+    return cleaned or None
 
 
 @runtime_checkable
@@ -199,6 +211,7 @@ def _compact_hc_notice_body(raw_body: str) -> str:
             parts.append(line)
     return sanitize_display_text(" ".join(parts), preserve_newlines=False)
 _PROCESS_ID_RE = re.compile(r"process_id['\"\s:=]+(process-\d+)")
+_PROCESS_SUMMARY_LINE_RE = re.compile(r"(?m)^\s*-\s*(process-\d+):\s*`([^`]+)`")
 _CODE_FENCE_RE = re.compile(
     r"(?:^|\n)[ ]{0,3}(`{3,}|~{3,})([a-zA-Z0-9_+.-]*)[^\n]*\n(.*?)\n[ ]{0,3}\1(?=\s*(?:\n|$))",
     re.DOTALL,
@@ -1133,9 +1146,10 @@ class ActivityReducer:
             self.store.notify()
 
     def set_model(self, model: str | None, *, notify: bool = True) -> None:
-        if not model:
+        normalized = _normalize_display_model_name(model)
+        if not normalized:
             return
-        self.store.world.model = model
+        self.store.world.model = normalized
         if notify:
             self.store.notify()
 
@@ -1216,18 +1230,123 @@ class ActivityReducer:
             self.store.notify()
         return removed
 
+    def append_mid_turn_input(
+        self,
+        raw_text: str,
+        *,
+        agent_name: str | None = None,
+        notify: bool = True,
+    ) -> list[TranscriptItem]:
+        """Append a mid-turn ``<hc>`` envelope or user steering message onto the active turn."""
+        active = self.store.active_turn
+        if active is None:
+            turn = self.begin_turn(
+                raw_text,
+                agent_name=agent_name or self.store.world.agent_name,
+            )
+            return list(turn.items)
+
+        added: list[TranscriptItem] = []
+        envelopes = _parse_hc_envelopes(raw_text)
+        if envelopes is not None:
+            for sender, raw_body in envelopes:
+                if sender is not None:
+                    clean_sender = sanitize_display_text(sender.strip(), preserve_newlines=False)
+                    clean_body = sanitize_display_text(raw_body.strip(), preserve_newlines=True)
+                    peer_item = PeerReportItem(
+                        item_id=self._next_id("peer"),
+                        turn_id=active.turn_id,
+                        sender=clean_sender,
+                        body=clean_body,
+                        summary_line=_first_meaningful_line(clean_body),
+                    )
+                    self.store.register_item(active, peer_item)
+                    added.append(peer_item)
+                else:
+                    notice_text = _compact_hc_notice_body(raw_body)
+                    if (
+                        active.items
+                        and isinstance(active.items[-1], LifecycleNoticeItem)
+                        and active.items[-1].kind == "hc_notice"
+                        and active.items[-1].message == notice_text
+                    ):
+                        active.items[-1].count += 1
+                        active.items[-1].timestamp = time.time()
+                        if active.items[-1] not in added:
+                            added.append(active.items[-1])
+                    else:
+                        notice = LifecycleNoticeItem(
+                            item_id=self._next_id("notice"),
+                            turn_id=active.turn_id,
+                            kind="hc_notice",
+                            message=notice_text,
+                            count=1,
+                        )
+                        self.store.register_item(active, notice)
+                        added.append(notice)
+        else:
+            clean_prompt = sanitize_display_text(raw_text, preserve_newlines=True)
+            user_item = UserPromptItem(
+                item_id=self._next_id("user"),
+                turn_id=active.turn_id,
+                text=clean_prompt,
+            )
+            self.store.register_item(active, user_item)
+            added.append(user_item)
+
+        if notify:
+            self.store.notify()
+        return added
+
+    def take_mid_turn_messages(self) -> list[str]:
+        """Drain an eligible FIFO prefix of queued inputs at a tool-loop continuation boundary."""
+        from fast_agent.integrations.hc_children import is_hc_message
+        from fast_agent.ui.prompt.pasted_paths import pasted_image_paths
+        from fast_agent.ui.prompt.special_commands import is_bare_prompt_command
+
+        if not self.store.queued_inputs:
+            return []
+
+        messages: list[str] = []
+        consumed_count = 0
+        for qmsg in self.store.queued_inputs:
+            text = qmsg.text
+            stripped = text.lstrip()
+            is_hc = qmsg.source in ("hc_peer", "hc_notice") or is_hc_message(text)
+            if not is_hc and stripped:
+                if (
+                    stripped.startswith(("/", "!", "@", "#"))
+                    or is_bare_prompt_command(text)
+                    or any(word.startswith("^") for word in text.split())
+                    or pasted_image_paths(text)
+                ):
+                    break
+            if stripped:
+                messages.append(text)
+            consumed_count += 1
+
+        if consumed_count == 0:
+            return []
+
+        self.store.queued_inputs = self.store.queued_inputs[consumed_count:]
+        report_queued_input(len(self.store.queued_inputs))
+        for msg_text in messages:
+            self.append_mid_turn_input(msg_text, notify=False)
+        self.store.notify()
+        return messages
+
     def attach_to_active_user_prompt(
         self,
         attachments: Sequence[str],
         *,
         notify: bool = True,
     ) -> bool:
-        """Append sanitized attachment labels to the active turn's ``UserPromptItem``."""
+        """Append sanitized attachment labels to the active turn's latest ``UserPromptItem``."""
         active = self.store.active_turn
         if active is None or not attachments:
             return False
         clean_att = [sanitize_display_text(a, preserve_newlines=False) for a in attachments]
-        for item in active.items:
+        for item in reversed(active.items):
             if isinstance(item, UserPromptItem):
                 changed = False
                 for att in clean_att:
@@ -1740,6 +1859,10 @@ class ActivityReducer:
         if pid and cmd:
             self._process_commands[pid] = cmd
 
+    def get_process_command(self, process_id: str) -> str | None:
+        pid = process_id.strip()
+        return self._process_commands.get(pid) if pid else None
+
     def _enrich_process_args(
         self, tool_name: str, args: dict[str, Any] | None
     ) -> dict[str, Any] | None:
@@ -1926,6 +2049,11 @@ class ActivityReducer:
             self._record_process_command_from_text(
                 shell_children[0].tool_name, shell_children[0].args, clean_result
             )
+        for m in _PROCESS_SUMMARY_LINE_RE.finditer(clean_result):
+            pid_m, summary_cmd = m.group(1), m.group(2)
+            existing_cmd = self._process_commands.get(pid_m, "")
+            if not existing_cmd or existing_cmd.endswith("…"):
+                self.register_process_command(pid_m, summary_cmd)
         parsed = _parse_monty_output(clean_result, is_error=is_error)
         failed = is_error or parsed["header_failed"]
         cell.state = "cancelled" if cancelled else ("failed" if failed else "completed")
@@ -2378,8 +2506,9 @@ class ActivityReducer:
             world.total_cost_usd += cost_usd
         if provider:
             world.provider = provider
-        if model:
-            world.model = model
+        normalized_model = _normalize_display_model_name(model)
+        if normalized_model:
+            world.model = normalized_model
         if service_tier:
             world.service_tier = service_tier
 
@@ -2460,8 +2589,11 @@ class ActivityReducer:
         if llm is not None:
             try:
                 model_name = getattr(llm, "model_name", None) or getattr(llm, "model", None)
-                if model_name:
-                    world.model = str(model_name)
+                normalized_model = (
+                    _normalize_display_model_name(str(model_name)) if model_name else None
+                )
+                if normalized_model:
+                    world.model = normalized_model
                 provider = getattr(llm, "provider", None)
                 if provider is not None:
                     world.provider = _enum_or_str(provider)

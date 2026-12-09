@@ -206,8 +206,13 @@ def emit_tty_control(
         if (
             allow_control_fallback
             and _ACTIVE_TTY_CONTROL_WRITER is not None
-            and (stream is None or stream is sys.stdout or _is_textual_capture(stream))
             and _ACTIVE_TTY_CONTROL_STREAM is not None
+            and (
+                stream is None
+                or stream is sys.stdout
+                or stream is _ACTIVE_TTY_CONTROL_STREAM
+                or _is_textual_capture(stream)
+            )
         ):
             try:
                 _ACTIVE_TTY_CONTROL_WRITER(sequence)

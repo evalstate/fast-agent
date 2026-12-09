@@ -31,12 +31,25 @@ _FENCE_TITLE_RE = re.compile(
 _REF_DEF_RE = re.compile(
     r'^[ ]{0,3}\[([^\]\^]+)\]:\s*<?((?:https?|file|mailto):[^\s>]+)>?(?:\s+(?:"[^"]*"|\'[^\']*\'|\([^)]*\)))?\s*$'
 )
+PROSE_MAX_COLS = 100
 _AUTOLINK_RE = re.compile(r"^<((?:https?|file|mailto):[^\s<>]+)>")
+_KBD_RE = re.compile(r"^<kbd>([^\n<]+?)</kbd>", re.IGNORECASE)
 _BARE_URL_RE = re.compile(r'''^(?:https?|file)://[^\s<>"'`]+''')
 _ORDERED_LIST_RE = re.compile(r"^(\s*)(\d{1,4}[.)])\s+(.*)$")
 _UNORDERED_LIST_RE = re.compile(r"^(\s*)[-*+]\s+(.*)$")
 _TASK_BOX_RE = re.compile(r"^\[([ xX])\]\s+(.*)$")
 _BLOCKQUOTE_RE = re.compile(r"^\s*((?:>\s*)+)(.*)$")
+_CALLOUT_RE = re.compile(
+    r"^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+(.*))?$",
+    re.IGNORECASE,
+)
+_CALLOUT_SPEC: dict[str, tuple[str, str, str, str]] = {
+    "NOTE": ("cyan", "ℹ", "i", "Note"),
+    "TIP": ("green", "✓", "+", "Tip"),
+    "IMPORTANT": ("magenta", "◆", "*", "Important"),
+    "WARNING": ("yellow", "!", "!", "Warning"),
+    "CAUTION": ("red", "✕", "x", "Caution"),
+}
 _ESCAPABLE_MD_CHARS = frozenset("\\`*_{}[]()#+-.!|~<>")
 
 
@@ -488,6 +501,25 @@ def _append_inline_md(
                 plain_start = i
                 continue
 
+        # 5b. Inline keycaps: <kbd>Ctrl</kbd>
+        if ch == "<":
+            km = _KBD_RE.match(line[i:])
+            if km is not None:
+                key_text = km.group(1)
+                if key_text.strip():
+                    _flush_plain(i)
+                    if no_color:
+                        out.append(f"[{key_text}]", style=base_style)
+                    else:
+                        bracket_s = _combine_styles(base_style, muted_s)
+                        key_s = _combine_styles(base_style, strong_s)
+                        out.append("[", style=bracket_s)
+                        out.append(key_text, style=key_s)
+                        out.append("]", style=bracket_s)
+                    i += km.end()
+                    plain_start = i
+                    continue
+
         # 6. Bare URLs: https://..., http://..., file://...
         if (
             allow_links
@@ -645,15 +677,79 @@ def _parse_table_alignments(
     return aligns
 
 
-def _wrap_cell_text(cell: Text, width: int) -> list[Text]:
-    if width <= 1 or cell_len(cell.plain) <= width:
-        return [cell]
-    # Word-aware wrap preserving Rich spans
-    from rich.console import Console
+_WRAP_WORD_RE = re.compile(r"\s*\S+")
 
-    c = Console(width=width, legacy_windows=False)
-    lines = cell.wrap(c, width)
-    return list(lines) if lines else [Text()]
+
+def _wrap_single_line_text(line: Text, width: int) -> list[Text]:
+    if "\t" in line.plain:
+        line = line.copy()
+        line.expand_tabs(8)
+    plain = line.plain
+    if width <= 1 or cell_len(plain) <= width:
+        return [line]
+
+    offsets: list[int] = []
+    cur_w = 0
+    for m in _WRAP_WORD_RE.finditer(plain):
+        full_start, full_end = m.start(), m.end()
+        token = m.group(0)
+        ws_len = len(token) - len(token.lstrip())
+        word_start = full_start + ws_len
+        ws_w = cell_len(plain[full_start:word_start])
+        word_w = cell_len(plain[word_start:full_end])
+
+        if cur_w == 0:
+            lead_w = ws_w if full_start == 0 else 0
+            if lead_w + word_w <= width:
+                cur_w = lead_w + word_w
+                continue
+            seg_start = full_start if lead_w > 0 else word_start
+            w = 0
+            for pos in range(seg_start, full_end):
+                ch_w = cell_len(plain[pos])
+                if w > 0 and w + ch_w > width:
+                    offsets.append(pos)
+                    w = ch_w
+                else:
+                    w += ch_w
+            cur_w = w
+        elif cur_w + ws_w + word_w <= width:
+            cur_w += ws_w + word_w
+        else:
+            offsets.append(word_start)
+            if word_w <= width:
+                cur_w = word_w
+            else:
+                w = 0
+                for pos in range(word_start, full_end):
+                    ch_w = cell_len(plain[pos])
+                    if w > 0 and w + ch_w > width:
+                        offsets.append(pos)
+                        w = ch_w
+                    else:
+                        w += ch_w
+                cur_w = w
+
+    if not offsets:
+        trimmed = line.copy()
+        trimmed.rstrip()
+        return [trimmed]
+
+    parts = list(line.divide(offsets))
+    for part in parts[:-1]:
+        part.rstrip()
+    if parts and cell_len(parts[-1].plain) > width:
+        parts[-1].rstrip()
+    return parts or [Text()]
+
+
+def _wrap_cell_text(cell: Text, width: int) -> list[Text]:
+    if "\n" not in cell.plain:
+        return _wrap_single_line_text(cell, width)
+    out: list[Text] = []
+    for sub in cell.split(allow_blank=True):
+        out.extend(_wrap_single_line_text(sub, width))
+    return out or [Text()]
 
 
 def _pad_aligned_cell(cell: Text, width: int, align: Literal["left", "center", "right"]) -> Text:
@@ -808,11 +904,12 @@ def _render_markdown_table(
     v_sep = " | " if ascii_mode else " │ "
     h_ch = "-" if ascii_mode else "─"
     cross = "-+-" if ascii_mode else "─┼─"
+    row_h_ch = "-" if ascii_mode else "┄"
+    row_cross = "-+-" if ascii_mode else "┄┼┄"
 
     out = Text(no_wrap=False)
 
-    def _emit_row(cells_row: list[Text], *, is_header: bool = False) -> None:
-        wrapped_cols = [_wrap_cell_text(cells_row[c], col_widths[c]) for c in range(num_cols)]
+    def _emit_wrapped_row(wrapped_cols: list[list[Text]], *, is_header: bool = False) -> None:
         height = max(len(wc) for wc in wrapped_cols)
         for sub_idx in range(height):
             if out.plain:
@@ -831,17 +928,71 @@ def _render_markdown_table(
                 else:
                     out.append_text(_pad_aligned_cell(sub_cell, col_widths[c], align))
 
-    _emit_row(hdr_texts, is_header=True)
+    hdr_wrapped = [_wrap_cell_text(hdr_texts[c], col_widths[c]) for c in range(num_cols)]
+    wrapped_body_rows = [
+        [_wrap_cell_text(row_texts[c], col_widths[c]) for c in range(num_cols)]
+        for row_texts in rendered_rows
+    ]
+    has_multiline_body = any(
+        max(len(wc) for wc in wrapped_cols) > 1 for wrapped_cols in wrapped_body_rows
+    )
+
+    _emit_wrapped_row(hdr_wrapped, is_header=True)
     out.append("\n")
     for c in range(num_cols):
         if c > 0:
             out.append(cross, style=border_s)
         out.append(h_ch * col_widths[c], style=border_s)
 
-    for row_texts in rendered_rows:
-        _emit_row(row_texts, is_header=False)
+    for r_idx, wrapped_cols in enumerate(wrapped_body_rows):
+        if has_multiline_body and r_idx > 0:
+            out.append("\n")
+            for c in range(num_cols):
+                if c > 0:
+                    out.append(row_cross, style=border_s)
+                out.append(row_h_ch * col_widths[c], style=border_s)
+        _emit_wrapped_row(wrapped_cols, is_header=False)
 
     return out
+
+
+def _heading_style(level: int, *, no_color: bool) -> Style:
+    if no_color:
+        return Style()
+    if level == 1:
+        return Style.parse("bold underline")
+    if level == 2:
+        return Style.parse("bold cyan")
+    if level == 3:
+        return Style.parse("bold")
+    return Style.parse("bold dim")
+
+
+def _ordered_list_marker_width(lines: Sequence[str], idx: int, indent: str) -> int:
+    """Return max marker width across the contiguous ordered-list run at ``indent``."""
+    target_indent_len = len(indent.expandtabs(2))
+    m0 = _ORDERED_LIST_RE.match(lines[idx])
+    max_w = len(m0.group(2)) if m0 is not None else 0
+
+    for step in (-1, 1):
+        j = idx + step
+        while 0 <= j < len(lines):
+            cand = lines[j]
+            if not cand.strip():
+                j += step
+                continue
+            cm = _ORDERED_LIST_RE.match(cand)
+            if cm is not None and len(cm.group(1).expandtabs(2)) == target_indent_len:
+                max_w = max(max_w, len(cm.group(2)))
+                j += step
+                continue
+            expanded = cand.expandtabs(2)
+            cand_lead = len(expanded) - len(expanded.lstrip(" "))
+            if cand_lead > target_indent_len:
+                j += step
+                continue
+            break
+    return max_w
 
 
 def _render_markdown_prose_text(
@@ -853,7 +1004,7 @@ def _render_markdown_prose_text(
 ) -> Text:
     """Render ANSI-16 markdown prose, links, lists, and GFM pipe tables at column 0."""
     out = Text(no_wrap=False)
-    strong_s = resolve_style("strong", no_color=no_color)
+    prose_cols = min(cols, PROSE_MAX_COLS)
     muted_s = resolve_style("muted", no_color=no_color)
     border_s = resolve_style("structure", no_color=no_color)
     ok_s = resolve_style("state.ok_tick", no_color=no_color)
@@ -879,6 +1030,8 @@ def _render_markdown_prose_text(
 
     idx = 0
     first_out = True
+    in_blockquote = False
+    active_callout_bar_style: Style | None = None
     while idx < len(lines):
         line = lines[idx]
         # Detect GFM pipe table: header row + alignment separator row
@@ -887,6 +1040,8 @@ def _render_markdown_prose_text(
             if hdr_cells and len(hdr_cells) >= 2:
                 aligns = _parse_table_alignments(lines[idx + 1], len(hdr_cells))
                 if aligns is not None:
+                    in_blockquote = False
+                    active_callout_bar_style = None
                     body_rows: list[list[str]] = []
                     j = idx + 2
                     while j < len(lines):
@@ -916,25 +1071,33 @@ def _render_markdown_prose_text(
                     idx = j
                     continue
 
+        was_first_out = first_out
         if not first_out:
             out.append("\n")
         first_out = False
 
         stripped = line.lstrip()
         if _HR_LINE_RE.match(line):
+            in_blockquote = False
+            active_callout_bar_style = None
             ch = "-" if ascii_mode else "─"
-            out.append(ch * min(max(16, cols), 48), style=border_s)
+            hr_width = max(1, min(prose_cols, max(16, prose_cols - 2)))
+            out.append(ch * hr_width, style=border_s)
             idx += 1
             continue
         if stripped.startswith("#"):
             hashes = len(stripped) - len(stripped.lstrip("#"))
             if 1 <= hashes <= 6 and (len(stripped) == hashes or stripped[hashes] == " "):
+                in_blockquote = False
+                active_callout_bar_style = None
+                if not was_first_out and idx > 0 and lines[idx - 1].strip() != "":
+                    out.append("\n")
                 heading_text = stripped[hashes:].strip()
                 _append_inline_md(
                     out,
                     heading_text,
                     no_color=no_color,
-                    base_style=strong_s,
+                    base_style=_heading_style(hashes, no_color=no_color),
                     link_refs=link_refs or None,
                     streaming_tail=(streaming and idx == len(lines) - 1),
                 )
@@ -945,57 +1108,140 @@ def _render_markdown_prose_text(
             depth = bq_match.group(1).count(">")
             q_body = bq_match.group(2)
             bar = "|" if ascii_mode else "▎"
-            out.append((bar * max(1, depth)) + " ", style=border_s)
+            bar_prefix = (bar * max(1, depth)) + " "
+            wrap_w = max(12, prose_cols - cell_len(bar_prefix))
+            callout_rest: str | None = None
+            if not in_blockquote:
+                in_blockquote = True
+                cm = _CALLOUT_RE.match(q_body)
+                if cm is not None:
+                    kind_key = cm.group(1).upper()
+                    color_name, u_glyph, a_glyph, label = _CALLOUT_SPEC[kind_key]
+                    bar_s = Style() if no_color else Style.parse(color_name)
+                    hdr_s = Style() if no_color else Style.parse(f"bold {color_name}")
+                    active_callout_bar_style = bar_s
+                    glyph = a_glyph if ascii_mode else u_glyph
+                    out.append(bar_prefix, style=bar_s)
+                    out.append(f"{glyph} {label}", style=hdr_s)
+                    trailing = (cm.group(2) or "").strip()
+                    if not trailing:
+                        idx += 1
+                        continue
+                    out.append("\n")
+                    callout_rest = trailing
+            bar_style = active_callout_bar_style if active_callout_bar_style is not None else border_s
+            body_src = callout_rest if callout_rest is not None else q_body
+            body_text = Text()
             _append_inline_md(
-                out,
-                q_body,
+                body_text,
+                body_src,
                 no_color=no_color,
                 base_style=muted_s,
                 link_refs=link_refs or None,
                 streaming_tail=(streaming and idx == len(lines) - 1),
             )
+            wrapped = _wrap_cell_text(body_text, wrap_w)
+            for sub_i, sub_line in enumerate(wrapped):
+                if sub_i > 0:
+                    out.append("\n")
+                out.append(bar_prefix, style=bar_style)
+                out.append_text(sub_line)
             idx += 1
             continue
 
+        in_blockquote = False
+        active_callout_bar_style = None
+
+        list_prefix: tuple[str, str, Style, str, Style | None] | None = None
         ul_match = _UNORDERED_LIST_RE.match(line)
         if ul_match is not None:
             indent, rest = ul_match.group(1), ul_match.group(2)
-            out.append(indent)
             tm = _TASK_BOX_RE.match(rest)
             if tm is not None:
                 checked = tm.group(1).lower() == "x"
                 box_str = ("[x] " if checked else "[ ] ") if ascii_mode else (f"{glyphs.done} " if checked else "☐ ")
-                out.append(box_str, style=ok_s if checked else muted_s)
-                line = tm.group(2)
+                list_prefix = (
+                    indent,
+                    box_str,
+                    ok_s if checked else muted_s,
+                    tm.group(2),
+                    muted_s if checked else None,
+                )
             else:
-                out.append("* " if ascii_mode else "• ", style=muted_s)
-                line = rest
+                depth = len(indent.expandtabs(2)) // 2
+                bullets = ("*", "-", ".") if ascii_mode else ("•", "◦", "▪")
+                list_prefix = (indent, f"{bullets[depth % 3]} ", muted_s, rest, None)
         else:
             ol_match = _ORDERED_LIST_RE.match(line)
             if ol_match is not None:
                 indent, marker, rest = ol_match.group(1), ol_match.group(2), ol_match.group(3)
-                out.append(indent)
-                out.append(f"{marker} ", style=muted_s)
-                line = rest
+                max_marker_w = _ordered_list_marker_width(lines, idx, indent)
+                list_prefix = (indent, f"{marker.rjust(max_marker_w)} ", muted_s, rest, None)
 
-        _append_inline_md(
-            out,
-            line,
-            no_color=no_color,
-            link_refs=link_refs or None,
-            streaming_tail=(streaming and idx == len(lines) - 1),
-        )
+        if list_prefix is not None:
+            indent, marker_str, marker_style, item_body, item_body_style = list_prefix
+            body_text = Text()
+            _append_inline_md(
+                body_text,
+                item_body,
+                no_color=no_color,
+                base_style=item_body_style,
+                link_refs=link_refs or None,
+                streaming_tail=(streaming and idx == len(lines) - 1),
+            )
+            prefix_width = cell_len(indent.expandtabs(2) + marker_str)
+            wrap_w = max(12, prose_cols - prefix_width)
+            wrapped = _wrap_cell_text(body_text, wrap_w)
+            hang = " " * prefix_width
+            for sub_i, sub_line in enumerate(wrapped):
+                if sub_i == 0:
+                    out.append(indent)
+                    out.append(marker_str, style=marker_style)
+                else:
+                    out.append("\n")
+                    out.append(hang)
+                out.append_text(sub_line)
+            idx += 1
+            continue
+
+        if cols > PROSE_MAX_COLS:
+            para_text = Text()
+            _append_inline_md(
+                para_text,
+                line,
+                no_color=no_color,
+                link_refs=link_refs or None,
+                streaming_tail=(streaming and idx == len(lines) - 1),
+            )
+            if cell_len(para_text.plain) > prose_cols:
+                wrapped = _wrap_cell_text(para_text, prose_cols)
+                for sub_i, sub_line in enumerate(wrapped):
+                    if sub_i > 0:
+                        out.append("\n")
+                    out.append_text(sub_line)
+            else:
+                out.append_text(para_text)
+        else:
+            _append_inline_md(
+                out,
+                line,
+                no_color=no_color,
+                link_refs=link_refs or None,
+                streaming_tail=(streaming and idx == len(lines) - 1),
+            )
         idx += 1
     return out
 
 
 __all__ = [
+    "PROSE_MAX_COLS",
     "MarkdownSegment",
     "_allocate_table_col_widths",
     "_append_inline_md",
     "_combine_styles",
     "_find_closing_delim",
     "_normalize_link_target",
+    "_ordered_list_marker_width",
     "_pad_aligned_cell",
     "_parse_bracket_span",
     "_parse_paren_destination",

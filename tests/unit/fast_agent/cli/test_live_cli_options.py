@@ -130,7 +130,9 @@ def test_build_command_run_request_live_validation() -> None:
         build_command_run_request(**_base_request_kwargs(live=True, quiet=True))
 
 
-def test_tui_settings_defaults_and_overrides() -> None:
+def test_tui_settings_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    for env_key in ("TUI__LIVE", "TUI__LIVE_MODE", "TUI__DETAIL", "TUI__REASONING", "TUI__TOOLS_EXPAND", "TUI__GLYPHS"):
+        monkeypatch.delenv(env_key, raising=False)
     settings = Settings()
     assert settings.tui.live is False
     assert settings.tui.live_mode == "stream"

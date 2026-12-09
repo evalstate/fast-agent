@@ -452,3 +452,467 @@ def test_status_bar_cache_warmth_and_context_use_dim_semantic_colors() -> None:
     bar_stream = render_status_bar(w_stream, cols=68, no_color=True)
     assert "ctx 42%" in bar_stream.plain
 
+
+def test_minimal_rollup_chevron_handles_unicode_ascii_and_ansi16_bounds() -> None:
+    """Interactive minimal rollup & expanded header render unicode/ASCII chevrons cleanly within cols."""
+    from fast_agent.ui.live.model import ReasoningItem, ToolRowItem
+    from fast_agent.ui.live.renderers import (
+        render_minimal_machinery_rollup,
+        render_minimal_rollup_expanded_header,
+    )
+    from fast_agent.ui.live.styles import ASCII_GLYPHS, UNICODE_GLYPHS
+
+    items = [
+        ReasoningItem(
+            item_id="r-1",
+            turn_id="turn-1",
+            text="Inspecting widgets",
+            summary_line="Inspecting widgets",
+            duration_s=0.8,
+        ),
+        ToolRowItem(
+            item_id="t-1",
+            turn_id="turn-1",
+            tool_name="read",
+            verb="read",
+            subject="src/fast_agent/ui/live/widgets.py",
+            state="completed",
+            duration_s=0.4,
+        ),
+        ToolRowItem(
+            item_id="t-2",
+            turn_id="turn-1",
+            tool_name="edit",
+            verb="edit",
+            subject="src/fast_agent/ui/live/widgets.py",
+            state="completed",
+            duration_s=0.6,
+        ),
+    ]
+
+    # Stream mode (interactive=False) stays free of interactive disclosure chevrons
+    stream_rows = render_minimal_machinery_rollup(items, cols=80, glyphs=UNICODE_GLYPHS, no_color=True)
+    assert len(stream_rows) == 2
+    assert not stream_rows[0].plain.lstrip().startswith("▸")
+
+    def _style_at(txt, needle: str):
+        idx = txt.plain.index(needle)
+        for sp in txt.spans:
+            if sp.start <= idx < sp.end:
+                return sp.style
+        return None
+
+    # Workbench interactive collapsed rollup: unicode `▸` and ASCII `>`
+    uni_rows = render_minimal_machinery_rollup(
+        items, cols=80, glyphs=UNICODE_GLYPHS, no_color=False, interactive=True, active=True, focused=True
+    )
+    assert len(uni_rows) == 2
+    assert uni_rows[0].plain.startswith("›▸ ")
+    assert uni_rows[1].plain.startswith("   ")
+    chev_sty = _style_at(uni_rows[0], "▸")
+    assert getattr(chev_sty, "bold", False) and getattr(getattr(chev_sty, "color", None), "name", None) == "cyan"
+
+    ascii_rows = render_minimal_machinery_rollup(
+        items, cols=80, glyphs=ASCII_GLYPHS, no_color=True, interactive=True, active=False, focused=False
+    )
+    assert ascii_rows[0].plain.startswith(" > ")
+    assert ascii_rows[1].plain.startswith("   ")
+
+    # Expanded group header: unicode `▾ ... ── collapse` and ASCII `v ... -- collapse`
+    exp_uni = render_minimal_rollup_expanded_header(
+        items, cols=80, glyphs=UNICODE_GLYPHS, no_color=False, active=True, focused=True
+    )
+    assert exp_uni.plain.startswith("›▾ 3 steps · 1.8s ── collapse")
+    exp_chev_sty = _style_at(exp_uni, "▾")
+    assert getattr(exp_chev_sty, "bold", False) and getattr(getattr(exp_chev_sty, "color", None), "name", None) == "cyan"
+
+    exp_ascii = render_minimal_rollup_expanded_header(
+        items, cols=80, glyphs=ASCII_GLYPHS, no_color=True, active=False, focused=False
+    )
+    assert exp_ascii.plain == " v 3 steps . 1.8s -- collapse"
+
+    # ANSI-16 purity & strict width compliance across narrow widths
+    for cols in (32, 60, 100):
+        for txt in (
+            *render_minimal_machinery_rollup(
+                items, cols=cols, glyphs=UNICODE_GLYPHS, no_color=False, interactive=True, active=True
+            ),
+            render_minimal_rollup_expanded_header(
+                items, cols=cols, glyphs=UNICODE_GLYPHS, no_color=False, active=True, focused=True
+            ),
+        ):
+            ansi_lines = export_ansi16_lines([txt], cols=cols, wrap=False, no_color=False)
+            assert len(ansi_lines) == 1
+            assert not _RGB_SGR_RE.search(ansi_lines[0])
+            assert cell_len(_strip_ansi(ansi_lines[0])) <= cols
+
+
+def test_minimal_peer_row_unicode_ascii_and_ansi16_bounds() -> None:
+    """Minimal peer row renders collapsed/expanded inline chevrons cleanly in Unicode/ASCII within cols."""
+    from fast_agent.ui.live.model import PeerReportItem
+    from fast_agent.ui.live.renderers import render_minimal_peer_row
+    from fast_agent.ui.live.styles import ASCII_GLYPHS, UNICODE_GLYPHS
+
+    multi_item = PeerReportItem(
+        item_id="peer-1",
+        turn_id="turn-1",
+        sender="worker-1",
+        body="First line summary\nSecond detail line\nThird detail line\nFourth detail line",
+    )
+    single_item = PeerReportItem(
+        item_id="peer-2",
+        turn_id="turn-1",
+        sender="worker-2",
+        body="Single line report",
+    )
+
+    def _style_at(txt, needle: str):
+        idx = txt.plain.index(needle)
+        for sp in txt.spans:
+            if sp.start <= idx < sp.end:
+                return sp.style
+        return None
+
+    # Collapsed Unicode (focused + active)
+    col_uni = render_minimal_peer_row(
+        multi_item,
+        cols=90,
+        expanded=False,
+        active=True,
+        focused=True,
+        glyphs=UNICODE_GLYPHS,
+        no_color=False,
+    )
+    assert col_uni.plain.startswith("›▸ ◈ hc · worker-1  First line summary")
+    assert "(+3 lines)" in col_uni.plain
+    chev_sty = _style_at(col_uni, "▸")
+    assert getattr(chev_sty, "bold", False) and getattr(getattr(chev_sty, "color", None), "name", None) == "cyan"
+
+    # Collapsed single-line has no (+N lines)
+    col_single = render_minimal_peer_row(
+        single_item,
+        cols=90,
+        expanded=False,
+        active=False,
+        focused=False,
+        glyphs=UNICODE_GLYPHS,
+        no_color=True,
+    )
+    assert col_single.plain == " ▸ ◈ hc · worker-2  Single line report"
+
+    # Collapsed ASCII (unfocused + idle)
+    col_ascii = render_minimal_peer_row(
+        multi_item,
+        cols=90,
+        expanded=False,
+        active=False,
+        focused=False,
+        glyphs=ASCII_GLYPHS,
+        no_color=True,
+    )
+    assert col_ascii.plain.startswith(" > * hc . worker-1  First line summary")
+    assert "(+3 lines)" in col_ascii.plain
+
+    # Expanded Unicode (focused + active)
+    exp_uni = render_minimal_peer_row(
+        multi_item,
+        cols=90,
+        expanded=True,
+        active=True,
+        focused=True,
+        glyphs=UNICODE_GLYPHS,
+        no_color=False,
+    )
+    assert exp_uni.plain == "›▾ ◈ hc · worker-1 · 4 lines ── collapse"
+    exp_chev_sty = _style_at(exp_uni, "▾")
+    assert getattr(exp_chev_sty, "bold", False) and getattr(getattr(exp_chev_sty, "color", None), "name", None) == "cyan"
+    collapse_sty = _style_at(exp_uni, "collapse")
+    assert getattr(collapse_sty, "underline", False)
+
+    # Expanded ASCII (unfocused + idle)
+    exp_ascii = render_minimal_peer_row(
+        multi_item,
+        cols=90,
+        expanded=True,
+        active=False,
+        focused=False,
+        glyphs=ASCII_GLYPHS,
+        no_color=True,
+    )
+    assert exp_ascii.plain == " v * hc . worker-1 . 4 lines -- collapse"
+
+    # ANSI-16 purity and strict width bounds across narrow & wide columns
+    for cols in (28, 48, 80, 120):
+        for expanded in (False, True):
+            txt = render_minimal_peer_row(
+                multi_item,
+                cols=cols,
+                expanded=expanded,
+                active=True,
+                focused=True,
+                glyphs=UNICODE_GLYPHS,
+                no_color=False,
+            )
+            ansi_lines = export_ansi16_lines([txt], cols=cols, wrap=False, no_color=False)
+            assert len(ansi_lines) == 1
+            assert not _RGB_SGR_RE.search(ansi_lines[0])
+            assert cell_len(_strip_ansi(ansi_lines[0])) <= cols
+
+
+def test_status_bar_waiting_count_elapsed_and_revert() -> None:
+    """Idle waiting conduit shows `⧗ <count>` + elapsed duration and reverts cleanly when done."""
+    import time
+
+    from fast_agent.ui.live.controller import _project_external_wake
+    from fast_agent.ui.live.model import SessionActivityStore, WorldStateSnapshot
+    from fast_agent.ui.live.reducer import ActivityReducer
+    from fast_agent.ui.live.renderers import render_status_bar
+    from fast_agent.ui.live.styles import ASCII_GLYPHS, UNICODE_GLYPHS
+
+    now_mono = time.monotonic()
+
+    # 1. Active external wake with count=2 and 45s elapsed
+    w_sec = WorldStateSnapshot(
+        model="claude-sonnet-4-6",
+        context_used_pct=25.0,
+        external_wake_active=True,
+        external_wake_summary="w1, w2",
+        external_wake_count=2,
+        external_wake_since=now_mono - 45.2,
+    )
+    bar_sec = render_status_bar(w_sec, cols=100, glyphs=UNICODE_GLYPHS, no_color=False)
+    assert "⧗ 2" in bar_sec.plain
+    assert "w1, w2 · 45s" in bar_sec.plain
+    assert "ctx 25%" in bar_sec.plain
+
+    # 2. Active external wake with count=1 and 1m12s elapsed (72s)
+    w_min = WorldStateSnapshot(
+        model="claude-sonnet-4-6",
+        context_used_pct=30.0,
+        external_wake_active=True,
+        external_wake_summary="2 hc",
+        external_wake_count=1,
+        external_wake_since=now_mono - 72.2,
+    )
+    bar_min = render_status_bar(w_min, cols=100, glyphs=UNICODE_GLYPHS, no_color=False)
+    assert "⧗ 1" in bar_min.plain
+    assert "2 hc · 1m12s" in bar_min.plain
+
+    # 3. Count == 0 or narrow width falls back to bare `⧗` in conduit
+    w_zero = WorldStateSnapshot(
+        model="claude-sonnet-4-6",
+        external_wake_active=True,
+        external_wake_summary="",
+        external_wake_count=0,
+        external_wake_since=now_mono - 12.2,
+    )
+    bar_zero = render_status_bar(w_zero, cols=80, glyphs=UNICODE_GLYPHS, no_color=True)
+    assert "⧗" in bar_zero.plain
+    assert "⧗ 0" not in bar_zero.plain
+    assert "12s" in bar_zero.plain
+
+    bar_narrow = render_status_bar(w_sec, cols=40, glyphs=UNICODE_GLYPHS, no_color=True)
+    assert "⧗" in bar_narrow.plain
+    assert "⧗ 2" not in bar_narrow.plain
+    assert cell_len(bar_narrow.plain) <= 40
+
+    # 4. Reverts cleanly to context % conduit when external_wake_active=False
+    w_done = WorldStateSnapshot(
+        model="claude-sonnet-4-6",
+        context_used_pct=25.0,
+        external_wake_active=False,
+        external_wake_summary="",
+        external_wake_count=0,
+        external_wake_since=None,
+    )
+    bar_done = render_status_bar(w_done, cols=100, glyphs=UNICODE_GLYPHS, no_color=True)
+    assert "⧗" not in bar_done.plain
+    assert "25%" in bar_done.plain
+
+    # 5. Controller projection tracks count, monotonic since, and store notifications
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    notifies = 0
+
+    def _on_notify(_ver: int) -> None:
+        nonlocal notifies
+        notifies += 1
+
+    store.subscribe(_on_notify)
+    _project_external_wake(reducer, True, "w1", count=1, since=None)
+    assert store.world.external_wake_active is True
+    assert store.world.external_wake_count == 1
+    first_since = store.world.external_wake_since
+    assert first_since is not None
+    assert notifies == 1
+
+    # Count change alone still notifies and preserves started timestamp
+    _project_external_wake(reducer, True, "w1", count=2, since=None)
+    assert store.world.external_wake_count == 2
+    assert store.world.external_wake_since == first_since
+    assert notifies == 2
+
+    # Explicit hc_waiting_since overrides timestamp; clearing resets count & since
+    _project_external_wake(reducer, True, "w1, w2", count=2, since=123.5)
+    assert store.world.external_wake_since == 123.5
+    _project_external_wake(reducer, False, None, count=0, since=None)
+    assert store.world.external_wake_active is False
+    assert store.world.external_wake_count == 0
+    assert store.world.external_wake_since is None
+
+    # 6. Strict ANSI-16 & width bounds across Unicode and ASCII glyphs
+    for glyphs in (UNICODE_GLYPHS, ASCII_GLYPHS):
+        for cols in (32, 45, 64, 100):
+            bar = render_status_bar(w_sec, cols=cols, glyphs=glyphs, no_color=False)
+            ansi_lines = export_ansi16_lines([bar], cols=cols, wrap=False, no_color=False)
+            assert len(ansi_lines) == 1
+            assert not _RGB_SGR_RE.search(ansi_lines[0])
+            assert cell_len(_strip_ansi(ansi_lines[0])) <= cols
+
+
+def test_status_bar_idle_dim_tab_navigation_hint_and_narrow_omission() -> None:
+    """Workbench idle status bar shows a very dim `[Tab] to navigate` hint when space permits."""
+    import time
+
+    from fast_agent.ui.live.model import WorldStateSnapshot
+    from fast_agent.ui.live.renderers import render_status_bar
+    from fast_agent.ui.live.styles import UNICODE_GLYPHS
+
+    world = WorldStateSnapshot(
+        model="claude-sonnet-4-6",
+        context_used_pct=25.0,
+        cache_warm_lapses_at=time.time() + 180.0,
+    )
+
+    # 1. Workbench idle (not startup-empty) renders very dim `[Tab] to navigate`
+    bar_wb = render_status_bar(
+        world,
+        cols=100,
+        show_startup_hints=False,
+        view_mode="workbench",
+        glyphs=UNICODE_GLYPHS,
+        no_color=False,
+    )
+    assert "[Tab] to navigate" in bar_wb.plain
+    assert "cache " in bar_wb.plain
+    assert bar_wb.plain.endswith("?")
+    hint_idx = bar_wb.plain.index("[Tab] to navigate")
+    assert any(
+        sp.start <= hint_idx < sp.end
+        and bool(getattr(sp.style, "dim", False))
+        for sp in bar_wb.spans
+    )
+
+    # 2. Startup-empty workbench keeps startup hints instead of nav hint
+    bar_startup = render_status_bar(
+        world,
+        cols=110,
+        show_startup_hints=True,
+        view_mode="workbench",
+        no_color=True,
+    )
+    assert "[Tab] to navigate" not in bar_startup.plain
+    assert "? shortcuts" in bar_startup.plain
+
+    # 3. Stream mode default omits workbench nav hint (backwards-compatible)
+    bar_stream = render_status_bar(
+        world,
+        cols=100,
+        show_startup_hints=False,
+        view_mode="stream",
+        no_color=True,
+    )
+    assert "[Tab] to navigate" not in bar_stream.plain
+
+    # 4. Narrow widths omit `[Tab] to navigate` first while preserving cache warm & `?`
+    bar_tight = render_status_bar(
+        world,
+        cols=50,
+        show_startup_hints=False,
+        view_mode="workbench",
+        no_color=True,
+    )
+    assert "[Tab] to navigate" not in bar_tight.plain
+    assert "cache " in bar_tight.plain
+    assert cell_len(bar_tight.plain) <= 50
+
+    # 5. Toast / alerts take priority over nav hint
+    bar_toast = render_status_bar(
+        world,
+        cols=100,
+        toast="copied",
+        show_startup_hints=False,
+        view_mode="workbench",
+        no_color=True,
+    )
+    assert "copied" in bar_toast.plain
+    assert "[Tab] to navigate" not in bar_toast.plain
+
+    # 6. Strict ANSI-16 & width bounds
+    for cols in (32, 48, 64, 100):
+        bar = render_status_bar(
+            world,
+            cols=cols,
+            show_startup_hints=False,
+            view_mode="workbench",
+            no_color=False,
+        )
+        ansi_lines = export_ansi16_lines([bar], cols=cols, wrap=False, no_color=False)
+        assert len(ansi_lines) == 1
+        assert not _RGB_SGR_RE.search(ansi_lines[0])
+        assert cell_len(_strip_ansi(ansi_lines[0])) <= cols
+
+
+def test_payload_capping_cache_and_expanded_ceiling() -> None:
+    """A3 + Option 2: detail cap caches results and expanded bodies have a safe head+tail ceiling."""
+    from fast_agent.ui.live.model import QueuedInputMessage, ToolRowItem
+    from fast_agent.ui.live.widgets import (
+        QueuedInputBar,
+        SandboxCellWidget,
+        ToolRowWidget,
+        _cap_expanded_payload,
+    )
+
+    big_lines = "\n".join(f"line-{i:04d} payload" for i in range(3000))
+    c1, o1 = SandboxCellWidget._cap_detail_payload(big_lines)
+    c2, o2 = SandboxCellWidget._cap_detail_payload(big_lines)
+    assert c1 == c2 and o1 == o2 and o1 > 0
+    assert len(c1.splitlines()) <= 40
+
+    head, tail, omitted_lines, omitted_chars = _cap_expanded_payload(big_lines)
+    assert omitted_lines == 1000
+    assert omitted_chars > 0
+    assert "line-0000" in head
+    assert "line-2999" in tail
+
+    item = ToolRowItem(
+        item_id="t-big",
+        turn_id="turn-1",
+        tool_name="read_file",
+        state="completed",
+        result_text=big_lines,
+        expanded=True,
+    )
+    widget = ToolRowWidget(item)
+    rendered = widget._render_body().plain
+    assert "1,000 lines omitted — c copies full" in rendered
+    assert "line-0000" in rendered
+    assert "line-2999" in rendered
+    assert item.result_text == big_lines
+
+    bar = QueuedInputBar("")
+    bar.display = False
+    updates: list[object] = []
+    bar.update = lambda content="": updates.append(content)  # type: ignore[method-assign]
+    bar.update_queue([])
+    bar.update_queue([])
+    assert updates == []
+
+    q1 = [QueuedInputMessage(queue_id="q1", source="user", sender=None, text="hello")]
+    bar.update_queue(q1)
+    bar.update_queue(q1)
+    assert len(updates) == 1
+    bar.update_queue([])
+    bar.update_queue([])
+    assert len(updates) == 2
+

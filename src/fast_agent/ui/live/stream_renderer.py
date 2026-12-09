@@ -17,6 +17,7 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
 
+from fast_agent.ui.live.markdown import _FENCE_OPEN_RE
 from fast_agent.ui.live.model import (
     AssistantProseItem,
     ImageBlockItem,
@@ -40,7 +41,6 @@ from fast_agent.ui.live.renderers import (
     render_item_parts,
     render_minimal_machinery_rollup,
     render_phase_ribbon,
-    split_markdown_fences,
 )
 from fast_agent.ui.live.styles import (
     DisclosureLevel,
@@ -670,18 +670,56 @@ class PrimaryStreamRenderer:
     def _committable_prose_boundary(markdown_text: str, start_idx: int) -> int:
         """Find the furthest ``\n\n`` paragraph boundary >= start_idx outside unclosed fences."""
         best = start_idx
-        search_pos = start_idx
-        while True:
-            nn = markdown_text.find("\n\n", search_pos)
-            if nn == -1:
-                break
-            candidate_end = nn + 2
-            prefix = markdown_text[:candidate_end]
-            segs = split_markdown_fences(prefix, streaming=True)
-            in_open_fence = bool(segs and segs[-1].kind == "fence" and not segs[-1].complete)
-            if not in_open_fence and markdown_text[:nn].strip():
-                best = candidate_end
-            search_pos = nn + 2
+        if markdown_text.find("\n\n", start_idx) == -1:
+            return best
+
+        fence_ch = ""
+        fence_len = 0
+        pos = 0
+        has_non_ws = False
+        next_allowed_nn = start_idx
+
+        for raw_line in markdown_text.splitlines(keepends=True):
+            line_end = pos + len(raw_line)
+            stripped_nl = raw_line.rstrip("\r\n")
+
+            if fence_ch:
+                spaces = 0
+                while spaces < 3 and spaces < len(stripped_nl) and stripped_nl[spaces] == " ":
+                    spaces += 1
+                rest = stripped_nl[spaces:]
+                cnt = 0
+                while cnt < len(rest) and rest[cnt] == fence_ch:
+                    cnt += 1
+                if cnt >= fence_len and not rest[cnt:].strip():
+                    fence_ch = ""
+                    fence_len = 0
+            else:
+                m = _FENCE_OPEN_RE.match(stripped_nl)
+                if m is not None:
+                    delim = m.group(1)
+                    ch = delim[0]
+                    info = m.group(2).strip()
+                    if not (ch == "`" and "`" in info):
+                        fence_ch = ch
+                        fence_len = len(delim)
+
+            if not has_non_ws and stripped_nl.strip():
+                has_non_ws = True
+
+            if (
+                raw_line.endswith("\n")
+                and line_end < len(markdown_text)
+                and markdown_text[line_end] == "\n"
+            ):
+                nn = line_end - 1
+                if nn >= next_allowed_nn:
+                    if not fence_ch and has_non_ws:
+                        best = nn + 2
+                    next_allowed_nn = nn + 2
+
+            pos = line_end
+
         return best
 
     def _format_prose_slice_for_commit(self, item: AssistantProseItem, slice_text: str) -> list[str]:

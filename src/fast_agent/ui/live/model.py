@@ -492,6 +492,8 @@ class WorldStateSnapshot:
     cache_warm_last_outcome: str | None = None
     external_wake_active: bool = False
     external_wake_summary: str = ""
+    external_wake_count: int = 0
+    external_wake_since: float | None = None
 
 
 class SessionActivityStore:

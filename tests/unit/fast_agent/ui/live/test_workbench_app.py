@@ -53,6 +53,7 @@ def test_zero_rgb_hex_colors_in_css_and_zero_chrome_selection_flags() -> None:
     """Enforce ANSI-16-only CSS (zero #rrggbb) and strict ALLOW_SELECT separation."""
     css_sources = [
         WorkbenchApp.DEFAULT_CSS,
+        workbench_app.EarlierTurnsBanner.DEFAULT_CSS,
         widgets.ChromeStatic.DEFAULT_CSS,
         widgets.PayloadStatic.DEFAULT_CSS,
         widgets.SandboxCellWidget.DEFAULT_CSS,
@@ -71,6 +72,7 @@ def test_zero_rgb_hex_colors_in_css_and_zero_chrome_selection_flags() -> None:
 
     assert WorkbenchApp.ansi_color is True
     assert ChromeStatic.ALLOW_SELECT is False
+    assert workbench_app.EarlierTurnsBanner.ALLOW_SELECT is False
     assert PayloadStatic.ALLOW_SELECT is True
 
 
@@ -2111,3 +2113,1441 @@ async def test_workbench_ctrl_l_clears_screen_without_erasing_history() -> None:
         assert len(containers) == 1
         assert containers[0].turn.turn_id == store.turns[-1].turn_id
 
+
+@pytest.mark.asyncio
+async def test_minimal_rollup_inline_chevron_expand_and_collapse_handles() -> None:
+    """Clicking or pressing Enter/left/right on minimal rollup toggles expand/collapse while staying in minimal mode."""
+    from fast_agent.ui.live.widgets import (
+        ChromeStatic,
+        LiveComposer,
+        MinimalRollupWidget,
+        ReasoningWidget,
+        SandboxCellWidget,
+        ToolRowWidget,
+    )
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("Inspect and edit widgets", agent_name="dev")
+    reducer.append_reasoning("Checking minimal rollup handles.", agent_name="dev")
+    reducer.seal_reasoning(token_count=24)
+    reducer.start_tool_call("read", {"path": "src/fast_agent/ui/live/widgets.py"}, tool_use_id="t-1", agent_name="dev")
+    reducer.finish_tool_call("t-1", result_text="file contents", duration_ms=150.0)
+    reducer.start_sandbox_cell("sbx-1", "print('ok')", agent_name="dev")
+    reducer.finish_sandbox_cell("sbx-1", result_text="Script completed in 0.4s\nOutput:\nok", duration_ms=400.0)
+    reducer.append_prose("Done updating minimal rollup handles.", agent_name="dev")
+    reducer.finalize_prose(agent_name="dev")
+    reducer.end_turn(exit_code=0)
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    async with app.run_test(size=(100, 32)) as pilot:
+        await pilot.pause()
+        assert app.disclosure == "minimal"
+
+        rollup_w = app.query_one(MinimalRollupWidget)
+        assert rollup_w.display is True
+        assert rollup_w.expanded is False
+        collapsed_txt = str(rollup_w.query_one("#rollup-lines", ChromeStatic).render())
+        assert "▸" in collapsed_txt
+        assert all(not w.display for w in app.query(ReasoningWidget))
+        assert all(not w.display for w in app.query(ToolRowWidget))
+        assert all(not w.display for w in app.query(SandboxCellWidget))
+
+        # 1. Click collapsed chevron rollup -> expands in place while staying in `minimal` disclosure
+        await pilot.click(MinimalRollupWidget)
+        await pilot.pause()
+        assert app.disclosure == "minimal"
+        assert rollup_w.display is True
+        assert rollup_w.expanded is True
+        expanded_txt = str(rollup_w.query_one("#rollup-lines", ChromeStatic).render())
+        assert "▾" in expanded_txt
+        assert "collapse" in expanded_txt
+        assert all(w.display for w in app.query(ReasoningWidget))
+        assert all(w.display for w in app.query(ToolRowWidget))
+        assert all(w.display for w in app.query(SandboxCellWidget))
+
+        # 2. Click expanded chevron header -> folds cleanly back into collapsed minimal rollup
+        await pilot.click(MinimalRollupWidget)
+        await pilot.pause()
+        assert app.disclosure == "minimal"
+        assert rollup_w.expanded is False
+        assert app.focused is rollup_w
+        assert "▸" in str(rollup_w.query_one("#rollup-lines", ChromeStatic).render())
+        assert all(not w.display for w in app.query(ToolRowWidget))
+        assert all(not w.display for w in app.query(SandboxCellWidget))
+
+        # 3. Keyboard Enter toggle (expand -> collapse) & arrow/vim keys (`l` / `h`) without leaking to composer
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.disclosure == "minimal"
+        assert rollup_w.expanded is True
+        assert app.focused is rollup_w
+        assert all(w.display for w in app.query(ToolRowWidget))
+
+        await pilot.press("enter")
+        await pilot.pause()
+        assert rollup_w.expanded is False
+        assert app.focused is rollup_w
+        assert all(not w.display for w in app.query(ToolRowWidget))
+
+        await pilot.press("l")
+        await pilot.pause()
+        assert rollup_w.expanded is True
+        await pilot.press("h")
+        await pilot.pause()
+        assert rollup_w.expanded is False
+        assert app.query_one("#live-composer", LiveComposer).text == ""
+
+
+
+@pytest.mark.asyncio
+async def test_workbench_herdr_prompt_marks_and_tty_control_writer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WorkbenchApp activates herdr lifecycle on mount, tracks C/D around turns, and wires tty control writer."""
+    from fast_agent.integrations import herdr_lifecycle
+    from fast_agent.ui import terminal_streams
+    from fast_agent.ui.live import workbench_app as wb_mod
+
+    class _FakeTty:
+        def __init__(self) -> None:
+            self.writes: list[str] = []
+
+        def isatty(self) -> bool:
+            return True
+
+        def write(self, data: str) -> int:
+            self.writes.append(data)
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+    monkeypatch.setenv("HC_TERMINAL_ID", "t-wb-test")
+    monkeypatch.delenv("FAST_AGENT_DISABLE_PROGRAM_STATUS", raising=False)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+
+    fake_tty = _FakeTty()
+    reporter = herdr_lifecycle._HerdrLifecycleReporter()
+    # Pre-seed resumed session metadata before WorkbenchApp mounts (simulating --resume).
+    reporter.report_session_metadata(
+        session_id="2612090912-Test",
+        title="Resumed session",
+        model=None,
+        agent_name="dev",
+        pinned=False,
+        forked_from=None,
+        context_usage=None,
+        token_usage=None,
+    )
+    assert reporter._program_status._active is False
+
+    marks: list[str] = []
+    orig_report = herdr_lifecycle.report_prompt_mark
+
+    def _spy_report_prompt_mark(code: str) -> None:
+        marks.append(code)
+        orig_report(code)
+
+    driver_writes: list[str] = []
+    orig_use_writer = terminal_streams.use_tty_control_writer
+
+    def _spy_use_writer(writer: Any) -> Any:
+        def _wrapped(data: str) -> Any:
+            driver_writes.append(data)
+            return writer(data)
+
+        return orig_use_writer(_wrapped)
+
+    monkeypatch.setattr(herdr_lifecycle, "_active_reporter", lambda: reporter)
+    monkeypatch.setattr(wb_mod, "report_prompt_mark", _spy_report_prompt_mark)
+    monkeypatch.setattr(wb_mod, "use_tty_control_writer", _spy_use_writer)
+
+    turn_started = asyncio.Event()
+    release_turn = asyncio.Event()
+
+    async def _send(_text: str, _agent: str) -> str:
+        turn_started.set()
+        await release_turn.wait()
+        return "ok"
+
+    class _NonHeadlessWorkbenchApp(WorkbenchApp):
+        @property
+        def is_headless(self) -> bool:
+            return False
+
+    app = _NonHeadlessWorkbenchApp(send_func=_send, default_agent="dev")
+    with terminal_streams.use_tty_control_stream(fake_tty):
+        assert terminal_streams._ACTIVE_TTY_CONTROL_WRITER is None
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+
+            assert marks == ["A"]
+            assert reporter._program_status._active is True
+            assert terminal_streams._ACTIVE_TTY_CONTROL_WRITER is not None
+            # Mount wired use_tty_control_writer(driver.write), activated ProgramStatusReporter,
+            # and flushed idle + app=fast-agent + resumed title through the driver writer.
+            mount_osc = "".join(driver_writes)
+            assert "app=fast-agent" in mount_osc
+            assert "state=idle" in mount_osc
+            assert "Resumed session" in mount_osc
+
+            # Start a turn: emits C -> working, then D;0 -> idle on completion.
+            driver_writes.clear()
+            app._enqueue_or_run("hello world")
+            await asyncio.wait_for(turn_started.wait(), timeout=2.0)
+            assert marks == ["A", "C"]
+            assert any("state=working" in w for w in driver_writes)
+
+            driver_writes.clear()
+            release_turn.set()
+            await pilot.pause(0.05)
+            assert marks == ["A", "C", "D;0"]
+            assert any("state=idle" in w for w in driver_writes)
+
+        # Unmount must unwind the tty control writer context cleanly.
+        assert terminal_streams._ACTIVE_TTY_CONTROL_WRITER is None
+
+    # inspect_only overlay must NOT emit prompt marks.
+    marks.clear()
+    inspect_app = _NonHeadlessWorkbenchApp(default_agent="dev", inspect_only=True)
+    async with inspect_app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        assert marks == []
+
+
+@pytest.mark.asyncio
+async def test_workbench_transcript_click_preserves_composer_focus() -> None:
+    """Clicking #transcript-scroll in interactive mode must not steal focus from #composer-input."""
+    from textual.containers import VerticalScroll
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("hello", agent_name="dev")
+    reducer.append_prose("world", agent_name="dev")
+    reducer.finalize_prose(agent_name="dev")
+    reducer.end_turn(exit_code=0)
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        inp = app.query_one("#composer-input")
+        assert scroll.can_focus is False
+        assert app.focused is inp
+
+        await pilot.click("#transcript-scroll")
+        await pilot.pause()
+        assert app.focused is inp
+
+    # inspect_only mode keeps #transcript-scroll focusable for keyboard navigation.
+    inspect_app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev", inspect_only=True)
+    async with inspect_app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        scroll = inspect_app.query_one("#transcript-scroll", VerticalScroll)
+        assert scroll.can_focus is True
+
+
+@pytest.mark.asyncio
+async def test_workbench_app_focus_restores_composer_when_unfocused() -> None:
+    """AppFocus restores focus to #composer-input when nothing is focused and syncs PTY size."""
+    from textual import events
+
+    app = WorkbenchApp(default_agent="dev")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        inp = app.query_one("#composer-input")
+
+        sync_calls = 0
+
+        def _fake_sync_pty_size() -> bool:
+            nonlocal sync_calls
+            sync_calls += 1
+            return False
+
+        app._driver._sync_pty_size = _fake_sync_pty_size  # type: ignore[attr-defined]
+        app._last_focused_on_app_blur = None
+        app.screen.set_focus(None)
+        await pilot.pause()
+        assert app.focused is None
+
+        app.post_message(events.AppFocus())
+        await pilot.pause()
+        assert sync_calls == 1
+        assert app.focused is inp
+
+
+@pytest.mark.asyncio
+async def test_hangup_safe_driver_disables_mode_2048_and_resize_avoids_raw_clear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_HangupSafeLinuxDriver never negotiates Mode 2048, and resize never emits raw ESC[2J."""
+    from fast_agent.ui.live.workbench_app import _HANGUP_SAFE_LINUX_DRIVER_CLS
+
+    if _HANGUP_SAFE_LINUX_DRIVER_CLS is not None:
+        drv = _HANGUP_SAFE_LINUX_DRIVER_CLS.__new__(_HANGUP_SAFE_LINUX_DRIVER_CLS)
+        written: list[str] = []
+        drv.write = written.append  # type: ignore[method-assign]
+        drv._query_in_band_window_resize()
+        drv._enable_in_band_window_resize()
+        assert written == []
+
+    # WorkbenchApp must not hook on_resize before App._on_resize, and _after_screen_resized
+    # must not write raw ESC[2J outside Textual synchronized output.
+    assert "on_resize" not in WorkbenchApp.__dict__
+
+    class _NonHeadlessWorkbenchApp(WorkbenchApp):
+        @property
+        def is_headless(self) -> bool:
+            return False
+
+    app = _NonHeadlessWorkbenchApp(default_agent="dev")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        written_on_resize: list[str] = []
+        orig_write = app._driver.write
+        monkeypatch.setattr(
+            app._driver,
+            "write",
+            lambda data: (written_on_resize.append(data), orig_write(data))[1],
+        )
+
+        app._after_screen_resized()
+        await pilot.pause()
+        assert not any("\x1b[2J" in chunk for chunk in written_on_resize)
+
+
+@pytest.mark.asyncio
+async def test_peer_card_minimal_mode_chevron_expand_collapse_and_f3_cycle() -> None:
+    """PeerCardWidget renders as a 1-line inline chevron in minimal mode, expands/collapses on click or keys, and switches to pill in calm mode."""
+    from fast_agent.ui.live.widgets import (
+        ChromeStatic,
+        LiveComposer,
+        PayloadStatic,
+        PeerCardWidget,
+    )
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn(
+        '<hc from="worker-1">Build summary ready\nAll 42 tests passed\nReport at /tmp/report.md</hc>',
+        agent_name="dev",
+    )
+    reducer.append_prose("Acknowledged worker report.", agent_name="dev")
+    reducer.finalize_prose(agent_name="dev")
+    reducer.end_turn(exit_code=0)
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        assert app.disclosure == "minimal"
+
+        peer_w = app.query_one(PeerCardWidget)
+        header_w = peer_w.query_one("#peer-header", ChromeStatic)
+        body_w = peer_w.query_one("#peer-body", PayloadStatic)
+        elision_w = peer_w.query_one("#peer-elision", ChromeStatic)
+
+        # Starts collapsed as a single-line chevron row in minimal mode
+        assert peer_w.disclosure == "minimal"
+        assert peer_w.item.expanded is False
+        assert body_w.display is False
+        assert elision_w.display is False
+        collapsed_hdr = str(header_w.render())
+        assert "▸" in collapsed_hdr
+        assert "hc · worker-1" in collapsed_hdr
+        assert "Build summary ready" in collapsed_hdr
+        assert "(+2 lines)" in collapsed_hdr
+
+        # Expandable stepping includes short (<= 6 lines) PeerCardWidget in minimal mode
+        assert peer_w in app._list_expandable_widgets()
+
+        # Click header -> expands body in place while disclosure stays minimal
+        await pilot.click("#peer-header")
+        await pilot.pause()
+        assert app.disclosure == "minimal"
+        assert peer_w.item.expanded is True
+        assert body_w.display is True
+        assert elision_w.display is False
+        expanded_hdr = str(header_w.render())
+        assert "▾" in expanded_hdr
+        assert "collapse" in expanded_hdr
+
+        # Click header again -> collapses back to 1-line row
+        await pilot.click("#peer-header")
+        await pilot.pause()
+        assert app.disclosure == "minimal"
+        assert peer_w.item.expanded is False
+        assert body_w.display is False
+        assert "▸" in str(header_w.render())
+
+        # Keyboard l / h / Enter expand & collapse without leaking to composer
+        peer_w.focus()
+        await pilot.pause()
+        await pilot.press("l")
+        await pilot.pause()
+        assert peer_w.item.expanded is True
+        assert body_w.display is True
+
+        await pilot.press("h")
+        await pilot.pause()
+        assert peer_w.item.expanded is False
+        assert body_w.display is False
+
+        await pilot.press("enter")
+        await pilot.pause()
+        assert peer_w.item.expanded is True
+        await pilot.press("enter")
+        await pilot.pause()
+        assert peer_w.item.expanded is False
+        assert app.query_one("#live-composer", LiveComposer).text == ""
+
+        # Cycle F3 to `calm` -> switches to inverse pill header + visible body preview
+        await pilot.press("f3")
+        await pilot.pause()
+        assert app.disclosure == "calm"
+        assert peer_w.disclosure == "calm"
+        assert body_w.display is True
+        calm_hdr_render = header_w.render()
+        assert "hc · worker-1" in str(calm_hdr_render)
+        assert "◈" not in str(calm_hdr_render)
+        assert any(getattr(sp.style, "reverse", False) for sp in calm_hdr_render.spans)
+@pytest.mark.asyncio
+async def test_keyboard_navigation_full_multiturn_tour() -> None:
+    """Full multi-turn keyboard navigation tour: Tab/Shift+Tab, arrows/jk, Enter/Space/rl/lh, parent fold, Esc, type-anywhere."""
+    from fast_agent.ui.live.widgets import (
+        LiveComposer,
+        MinimalRollupWidget,
+        PeerCardWidget,
+        ReasoningWidget,
+        SandboxCellWidget,
+        ToolRowWidget,
+    )
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+
+    # Turn 1: PeerCard + Reasoning + Tool + Sandbox (rolled into MinimalRollupWidget) + Prose
+    reducer.begin_turn(
+        '<hc from="worker-a">First worker line 1\nSecond line\nThird line</hc>',
+        agent_name="dev",
+    )
+    reducer.append_reasoning("Thinking about turn 1 steps.", agent_name="dev")
+    reducer.seal_reasoning()
+    reducer.start_tool_call("search", {"q": "nav"}, tool_use_id="call-1", agent_name="dev")
+    reducer.finish_tool_call("call-1", result_text="matched 3 files")
+    reducer.start_sandbox_cell("sbx-1", "print('hello')", agent_name="dev")
+    reducer.finish_sandbox_cell("sbx-1", result_text="hello\n")
+    reducer.append_prose("Turn 1 answer.", agent_name="dev")
+    reducer.finalize_prose(agent_name="dev")
+    reducer.end_turn(exit_code=0)
+
+    # Turn 2: PeerCard + Tool (rolled into MinimalRollupWidget) + Prose
+    reducer.begin_turn(
+        '<hc from="worker-b">Second worker line 1\nSecond line</hc>',
+        agent_name="dev",
+    )
+    reducer.start_tool_call("read_file", {"path": "a.py"}, tool_use_id="call-2", agent_name="dev")
+    reducer.finish_tool_call("call-2", result_text="file contents")
+    reducer.append_prose("Turn 2 answer.", agent_name="dev")
+    reducer.finalize_prose(agent_name="dev")
+    reducer.end_turn(exit_code=0)
+
+    tiers: list[str] = []
+
+    def _cycle_tier() -> str:
+        tiers.append("cycled")
+        return "service tier: fast"
+
+    app = WorkbenchApp(
+        store=store,
+        reducer=reducer,
+        default_agent="dev",
+        on_cycle_service_tier=_cycle_tier,
+    )
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        composer = app.query_one("#live-composer", LiveComposer)
+        inp = app.query_one("#composer-input")
+        assert app.focused is inp
+
+        expandables = app._list_expandable_widgets()
+        # [Peer1, Rollup1, Peer2, Rollup2]
+        assert len(expandables) == 4
+        peer1, rollup1, peer2, rollup2 = expandables
+        assert isinstance(peer1, PeerCardWidget)
+        assert isinstance(rollup1, MinimalRollupWidget)
+        assert isinstance(peer2, PeerCardWidget)
+        assert isinstance(rollup2, MinimalRollupWidget)
+
+        # 1. Tab from empty composer -> focuses latest expandable (rollup2)
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is rollup2
+
+        # 2. Repeated Tab steps backward through older expandables (no 1-item bounce)
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is peer2
+
+        # 3. Shift+Tab on expandable steps forward toward newer/composer WITHOUT cycling service tier!
+        await pilot.press("shift+tab")
+        await pilot.pause()
+        assert app.focused is rollup2
+        assert tiers == []
+
+        await pilot.press("shift+tab")
+        await pilot.pause()
+        assert app.focused is inp
+        assert tiers == []
+
+        # Return to peer2 via Tab -> Tab for the rest of the tour
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is rollup2
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is peer2
+
+        # 4. k / up steps backward across turns and releases _sticky_bottom
+        await pilot.press("k")
+        await pilot.pause()
+        assert app.focused is rollup1
+        assert app._sticky_bottom is False
+
+        await pilot.press("up")
+        await pilot.pause()
+        assert app.focused is peer1
+
+        # 5. j / down steps forward to rollup1, then l expands rollup1
+        await pilot.press("j")
+        await pilot.pause()
+        assert app.focused is rollup1
+        assert rollup1.expanded is False
+
+        await pilot.press("l")
+        await pilot.pause()
+        assert rollup1.expanded is True
+        assert app.focused is rollup1
+
+        # 6. Stepping down from expanded rollup1 enters its child widgets in order!
+        await pilot.press("down")
+        await pilot.pause()
+        assert isinstance(app.focused, ReasoningWidget)
+        reasoning_w = app.focused
+
+        # Stepping up from first child returns to expanded rollup1 header
+        await pilot.press("up")
+        await pilot.pause()
+        assert app.focused is rollup1
+
+        # Step into ReasoningWidget -> expand/collapse with right/left & enter/space without leaking keys
+        await pilot.press("j")
+        await pilot.pause()
+        assert app.focused is reasoning_w
+        assert reasoning_w.item.expanded is False
+
+        await pilot.press("right")
+        await pilot.pause()
+        assert reasoning_w.item.expanded is True
+        assert app.focused is reasoning_w
+
+        await pilot.press("left")
+        await pilot.pause()
+        assert reasoning_w.item.expanded is False
+        assert app.focused is reasoning_w
+
+        # Step to ToolRowWidget -> expand with l, collapse with space
+        await pilot.press("j")
+        await pilot.pause()
+        assert isinstance(app.focused, ToolRowWidget)
+        tool_w = app.focused
+
+        await pilot.press("l")
+        await pilot.pause()
+        assert tool_w.item.expanded is True
+        assert app.focused is tool_w
+
+        await pilot.press("space")
+        await pilot.pause()
+        assert tool_w.item.expanded is False
+        assert app.focused is tool_w
+
+        # Step to SandboxCellWidget -> expand with enter, collapse with h
+        await pilot.press("down")
+        await pilot.pause()
+        assert isinstance(app.focused, SandboxCellWidget)
+        sbx_w = app.focused
+        assert not sbx_w._is_visually_open()
+
+        await pilot.press("enter")
+        await pilot.pause()
+        assert sbx_w._is_visually_open()
+        assert app.focused is sbx_w
+
+        # First h collapses the open SandboxCellWidget
+        await pilot.press("h")
+        await pilot.pause()
+        assert not sbx_w._is_visually_open()
+        assert app.focused is sbx_w
+
+        # Second h on now-collapsed child folds the parent MinimalRollupWidget cleanly!
+        await pilot.press("h")
+        await pilot.pause()
+        assert rollup1.expanded is False
+        assert app.focused is rollup1
+
+        # No navigation keys leaked into composer!
+        assert composer.text == ""
+
+        # 7. Esc from focused expandable returns immediately to composer
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.focused is inp
+
+        # 8. Type-anywhere auto-focus from focused expandable
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is rollup2
+        await pilot.press("z")
+        await pilot.pause()
+        assert app.focused is inp
+        assert composer.text == "z"
+
+
+@pytest.mark.asyncio
+async def test_mouse_wheel_scrolling_over_child_widgets_releases_sticky_bottom() -> None:
+    """MouseScrollUp/Down over child widgets inside #transcript-scroll scrolls and releases _sticky_bottom while composer holds focus."""
+    from textual import events
+    from textual.containers import VerticalScroll
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    for i in range(18):
+        reducer.begin_turn(f"question {i}", agent_name="dev")
+        reducer.append_prose(f"answer {i}\n" + "detail line\n" * 5, agent_name="dev")
+        reducer.finalize_prose(agent_name="dev")
+        reducer.end_turn(exit_code=0)
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    async with app.run_test(size=(100, 24)) as pilot:
+        await pilot.pause(0.1)
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        inp = app.query_one("#composer-input")
+        assert app.focused is inp
+        assert scroll.can_focus is False
+        assert scroll.max_scroll_y > 10
+        assert app._sticky_bottom is True
+        start_y = scroll.scroll_y
+        assert start_y >= scroll.max_scroll_y - 0.5
+
+        # Target a child widget inside #transcript-scroll (e.g., PayloadStatic / AssistantProseWidget)
+        child_w, _ = app.screen.get_widget_at(20, 8)
+        assert app._is_scroll_passthrough_widget(child_w)
+
+        child_w.post_message(
+            events.MouseScrollUp(
+                child_w, x=20, y=8, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+            )
+        )
+        await pilot.pause(0.05)
+        after_up_1 = scroll.scroll_y
+        assert after_up_1 < start_y
+        assert app._sticky_bottom is False
+        assert scroll._anchored is False
+
+        # Must NOT snap back on subsequent store syncs!
+        app.sync_from_store()
+        await pilot.pause(0.05)
+        assert scroll.scroll_y == after_up_1
+        assert app._sticky_bottom is False
+
+        # Scrolling over #live-composer (outside #transcript-scroll) also scrolls transcript
+        composer_w = app.query_one("#live-composer")
+        composer_w.post_message(
+            events.MouseScrollUp(
+                composer_w, x=10, y=22, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+            )
+        )
+        await pilot.pause(0.05)
+        assert scroll.scroll_y < after_up_1
+        assert app._sticky_bottom is False
+
+        # Scroll back down to bottom re-engages sticky bottom
+        for _ in range(5):
+            child_w.post_message(
+                events.MouseScrollDown(
+                    child_w, x=20, y=8, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+                )
+            )
+        await pilot.pause(0.05)
+        assert scroll.scroll_y >= scroll.max_scroll_y - 0.5
+        assert app._sticky_bottom is True
+
+
+@pytest.mark.asyncio
+async def test_keyboard_scrolling_remote_and_mobile_bindings() -> None:
+    """PageUp/PageDown, Ctrl+Up/Ctrl+Down, Ctrl+Home, and Ctrl+End/End scroll transcript reliably."""
+    from textual.containers import VerticalScroll
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    for i in range(18):
+        reducer.begin_turn(f"prompt {i}", agent_name="dev")
+        reducer.append_prose(f"reply {i}\n" + "body\n" * 5, agent_name="dev")
+        reducer.finalize_prose(agent_name="dev")
+        reducer.end_turn(exit_code=0)
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    async with app.run_test(size=(100, 24)) as pilot:
+        await pilot.pause(0.1)
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        assert scroll.max_scroll_y > 20
+        bottom_y = scroll.scroll_y
+
+        # Ctrl+Up scrolls up by 4 lines and releases sticky bottom
+        await pilot.press("ctrl+up")
+        await pilot.pause()
+        y_after_ctrl_up = scroll.scroll_y
+        assert y_after_ctrl_up == bottom_y - 4
+        assert app._sticky_bottom is False
+
+        # PageUp scrolls up a page
+        await pilot.press("pageup")
+        await pilot.pause()
+        y_after_pgup = scroll.scroll_y
+        assert y_after_pgup < y_after_ctrl_up
+
+        # Ctrl+Down scrolls down by 4 lines
+        await pilot.press("ctrl+down")
+        await pilot.pause()
+        assert scroll.scroll_y == y_after_pgup + 4
+
+        # PageDown scrolls down a page
+        await pilot.press("pagedown")
+        await pilot.pause()
+        assert scroll.scroll_y > y_after_pgup + 4
+
+        # Ctrl+Home jumps to top
+        await pilot.press("ctrl+home")
+        await pilot.pause()
+        assert scroll.scroll_y == 0
+        assert app._sticky_bottom is False
+
+        # Ctrl+End returns to live bottom and restores sticky bottom
+        await pilot.press("ctrl+end")
+        await pilot.pause(0.05)
+        assert scroll.scroll_y >= scroll.max_scroll_y - 0.5
+        assert app._sticky_bottom is True
+
+
+@pytest.mark.asyncio
+async def test_idle_external_wake_refreshes_at_1hz(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When idle with external_wake_active=True, _on_tick refreshes header/status bar at 1 Hz (not 10 Hz)."""
+    import fast_agent.ui.live.workbench_app as wb_mod
+
+    store = SessionActivityStore()
+    store.world.phase = "idle"
+    store.world.external_wake_active = True
+    store.world.external_wake_summary = "waiting on worker-1"
+    reducer = ActivityReducer(store)
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    async with app.run_test(size=(100, 24)) as pilot:
+        await pilot.pause()
+        refresh_calls = 0
+        orig_refresh = app._refresh_header_and_phase
+
+        def _counting_refresh() -> None:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            orig_refresh()
+
+        monkeypatch.setattr(app, "_refresh_header_and_phase", _counting_refresh)
+        app._last_wake_refresh_sec = -1
+
+        fake_now = [100.0]
+        monkeypatch.setattr(wb_mod.time, "monotonic", lambda: fake_now[0])
+
+        # Multiple 10 Hz ticks within second 100 -> only 1 refresh
+        for t in (100.0, 100.1, 100.2, 100.5, 100.9):
+            fake_now[0] = t
+            app._on_tick()
+        assert refresh_calls == 1
+
+        # Next second 101 -> 2nd refresh
+        for t in (101.0, 101.4, 101.8):
+            fake_now[0] = t
+            app._on_tick()
+        assert refresh_calls == 2
+
+        # Next second 102 -> 3rd refresh
+        fake_now[0] = 102.0
+        app._on_tick()
+        assert refresh_calls == 3
+
+        # When external_wake_active becomes False -> no idle refreshes
+        store.world.external_wake_active = False
+        fake_now[0] = 103.0
+        app._on_tick()
+        assert refresh_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_fallback_wheel_routing_outside_transcript_no_double_scroll_and_inspector_isolated() -> None:
+    """Fallback wheel routing handles Screen/#keybar/out-of-bounds SGR coords without double-scrolling or hijacking #inspector-panel."""
+    from textual import events
+    from textual.containers import VerticalScroll
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    for i in range(18):
+        reducer.begin_turn(f"question {i}", agent_name="dev")
+        reducer.append_prose(f"answer {i}\n" + "detail line\n" * 5, agent_name="dev")
+        reducer.finalize_prose(agent_name="dev")
+        reducer.end_turn(exit_code=0)
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    async with app.run_test(size=(100, 24)) as pilot:
+        await pilot.pause(0.1)
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        inp = app.query_one("#composer-input")
+        step = float(getattr(app, "scroll_sensitivity_y", 3) or 3)
+        assert scroll.max_scroll_y > 20
+        assert app.focused is inp
+
+        # 1. Direct wheel scroll over #transcript-scroll scrolls once (step), never double-scrolls (2*step)
+        y0 = scroll.scroll_y
+        scroll.post_message(
+            events.MouseScrollUp(
+                scroll, x=10, y=5, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+            )
+        )
+        await pilot.pause(0.05)
+        y1 = scroll.scroll_y
+        assert y0 - y1 == pytest.approx(step)
+
+        # 2. Wheel scroll on #keybar routes to #transcript-scroll
+        keybar = app.query_one("#keybar")
+        keybar.post_message(
+            events.MouseScrollUp(
+                keybar, x=5, y=0, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+            )
+        )
+        await pilot.pause(0.05)
+        y2 = scroll.scroll_y
+        assert y1 - y2 == pytest.approx(step)
+
+        # 3. Wheel scroll on Screen routes to #transcript-scroll
+        app.screen.post_message(
+            events.MouseScrollUp(
+                app.screen, x=0, y=0, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+            )
+        )
+        await pilot.pause(0.05)
+        y3 = scroll.scroll_y
+        assert y2 - y3 == pytest.approx(step)
+
+        # 4. Out-of-bounds pre-resize SGR wheel coords posted to App still scroll transcript & keep focus
+        app.post_message(
+            events.MouseScrollUp(
+                app, x=220, y=60, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+            )
+        )
+        await pilot.pause(0.05)
+        y4 = scroll.scroll_y
+        assert y3 - y4 == pytest.approx(step)
+        assert app.focused is inp
+
+        # Out-of-bounds MouseScrollDown also scrolls back down
+        app.post_message(
+            events.MouseScrollDown(
+                app, x=220, y=60, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+            )
+        )
+        await pilot.pause(0.05)
+        assert scroll.scroll_y - y4 == pytest.approx(step)
+        assert app.focused is inp
+
+        # 5. Scrolling over #inspector-panel does NOT scroll #transcript-scroll
+        await pilot.press("f4")
+        await pilot.pause(0.05)
+        inspector = app.query_one("#inspector-panel")
+        y_before_inspector = scroll.scroll_y
+        inspector.post_message(
+            events.MouseScrollUp(
+                inspector, x=5, y=5, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+            )
+        )
+        inspector.post_message(
+            events.MouseScrollDown(
+                inspector, x=5, y=5, delta_x=0, delta_y=0, button=0, shift=False, meta=False, ctrl=False
+            )
+        )
+        await pilot.pause(0.05)
+        assert scroll.scroll_y == pytest.approx(y_before_inspector)
+
+
+def test_hangup_safe_driver_disables_focus_reporting_only_in_herdr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_HangupSafeLinuxDriver emits ESC[?1004l on start/resume when HC_TERMINAL_ID is set, and skips it when unset."""
+    from textual.drivers.linux_driver import LinuxDriver
+
+    from fast_agent.ui.live.workbench_app import _HANGUP_SAFE_LINUX_DRIVER_CLS
+
+    if _HANGUP_SAFE_LINUX_DRIVER_CLS is None:
+        pytest.skip("_HangupSafeLinuxDriver is unavailable on this platform")
+
+    monkeypatch.setattr(LinuxDriver, "start_application_mode", lambda self: None)
+    monkeypatch.setattr(LinuxDriver, "resume_application_mode", lambda self: None)
+
+    def _make_driver() -> tuple[Any, list[str]]:
+        drv = _HANGUP_SAFE_LINUX_DRIVER_CLS.__new__(_HANGUP_SAFE_LINUX_DRIVER_CLS)
+        written: list[str] = []
+        drv._hung_up = False
+        drv._suspended = False
+        drv._loop = None
+        drv._last_pty_size = None
+        drv._writer_thread = None
+        drv.write = written.append  # type: ignore[method-assign]
+        drv.flush = lambda: None  # type: ignore[method-assign]
+        drv._get_terminal_size = lambda: (100, 30)  # type: ignore[method-assign]
+        drv._sync_pty_size = lambda: False  # type: ignore[method-assign]
+        return drv, written
+
+    monkeypatch.setenv("HC_TERMINAL_ID", "t999")
+    drv_herdr, written_herdr = _make_driver()
+    drv_herdr.start_application_mode()
+    assert "[?1004l" in written_herdr
+    written_herdr.clear()
+    drv_herdr.resume_application_mode()
+    assert "[?1004l" in written_herdr
+
+    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
+    drv_plain, written_plain = _make_driver()
+    drv_plain.start_application_mode()
+    assert "[?1004l" not in written_plain
+    drv_plain.resume_application_mode()
+    assert "[?1004l" not in written_plain
+
+
+@pytest.mark.asyncio
+async def test_tab_from_composer_on_long_reply_releases_sticky_bottom_and_stays_scrolled_up() -> None:
+    """Tab from empty composer onto an off-screen expandable releases _sticky_bottom and stays scrolled up."""
+    from textual.containers import VerticalScroll
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+
+    reducer.begin_turn("Inspect logs", agent_name="dev")
+    reducer.start_tool_call("read_file", {"path": "app.log"}, tool_use_id="call-1", agent_name="dev")
+    reducer.finish_tool_call("call-1", result_text="ok")
+    long_reply = "\n".join(f"Answer line {i}: detailed explanation content." for i in range(60))
+    reducer.append_prose(long_reply, agent_name="dev")
+    reducer.finalize_prose(agent_name="dev")
+    reducer.end_turn(exit_code=0)
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    async with app.run_test(size=(100, 24)) as pilot:
+        await pilot.pause()
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        assert scroll.max_scroll_y > 0
+        assert app._sticky_bottom is True
+
+        await pilot.press("tab")
+        await pilot.pause()
+
+        expandables = app._list_expandable_widgets()
+        assert len(expandables) >= 1
+        assert app.focused is expandables[-1]
+        assert app._sticky_bottom is False
+
+        scrolled_y = scroll.scroll_y
+        assert scrolled_y < scroll.max_scroll_y
+        app._scroll_to_bottom_if_sticky()
+        await pilot.pause()
+        assert scroll.scroll_y == pytest.approx(scrolled_y)
+
+
+@pytest.mark.asyncio
+async def test_tab_walks_all_expandables_shift_tab_steps_forward_and_unfocused_tab_focuses_latest() -> None:
+    """Repeated Tab walks latest -> older -> ... -> composer; Shift+Tab steps forward; Tab with focused=None focuses latest."""
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+
+    for idx in range(1, 4):
+        reducer.begin_turn(f"Turn {idx}", agent_name="dev")
+        reducer.start_tool_call("search", {"q": f"q{idx}"}, tool_use_id=f"c-{idx}", agent_name="dev")
+        reducer.finish_tool_call(f"c-{idx}", result_text=f"res {idx}")
+        reducer.append_prose(f"Reply {idx}.", agent_name="dev")
+        reducer.finalize_prose(agent_name="dev")
+        reducer.end_turn(exit_code=0)
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        inp = app.query_one("#composer-input")
+        expandables = app._list_expandable_widgets()
+        assert len(expandables) == 3
+        e0, e1, e2 = expandables
+        assert app.focused is inp
+
+        # Repeated Tab walks latest -> older -> oldest -> composer
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is e2
+
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is e1
+
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is e0
+
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is inp
+
+        # Tab -> Tab -> Tab lands on e0; Shift+Tab walks forward e0 -> e1 -> e2 -> composer
+        await pilot.press("tab", "tab", "tab")
+        await pilot.pause()
+        assert app.focused is e0
+
+        await pilot.press("shift+tab")
+        await pilot.pause()
+        assert app.focused is e1
+
+        await pilot.press("shift+tab")
+        await pilot.pause()
+        assert app.focused is e2
+
+        await pilot.press("shift+tab")
+        await pilot.pause()
+        assert app.focused is inp
+
+        # Tab when self.focused is None focuses expandables[-1] (not expandables[0])
+        app.set_focus(None)
+        await pilot.pause()
+        assert app.focused is None
+
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is e2
+
+
+@pytest.mark.asyncio
+async def test_composer_prompt_dimmed_and_nav_hint_shown_when_tabbed_outside_prompt() -> None:
+    """Tabbing onto an expandable dims #composer-prompt and shows nav hint placeholder; Esc or typing restores normal state."""
+    from fast_agent.ui.live.widgets import LiveComposer
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+
+    reducer.begin_turn("Check status", agent_name="dev")
+    reducer.start_tool_call("status", {}, tool_use_id="c-1", agent_name="dev")
+    reducer.finish_tool_call("c-1", result_text="clean")
+    reducer.append_prose("All clean.", agent_name="dev")
+    reducer.finalize_prose(agent_name="dev")
+    reducer.end_turn(exit_code=0)
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        composer = app.query_one("#live-composer", LiveComposer)
+        inp = app.query_one("#composer-input")
+        assert app.focused is inp
+
+        # Normal focused prompt: bright role.user_strong style, empty placeholder
+        idle_prompt = composer._render_prompt()
+        assert "blue" in str(idle_prompt.style)
+        assert inp.placeholder == ""
+
+        # Tab out to expandable -> dimmed/grey prompt + navigation hint placeholder
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is app._list_expandable_widgets()[-1]
+
+        nav_prompt = composer._render_prompt()
+        assert "bright_black" in str(nav_prompt.style) or "dim" in str(nav_prompt.style)
+        assert "blue" not in str(nav_prompt.style)
+        assert "Tab" in inp.placeholder
+        assert "Enter" in inp.placeholder
+        assert "Esc" in inp.placeholder
+
+        # Esc returns to #composer-input and restores normal prompt + empty placeholder
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.focused is inp
+        restored_prompt = composer._render_prompt()
+        assert "blue" in str(restored_prompt.style)
+        assert inp.placeholder == ""
+
+        # Tab out again, then type-anywhere auto-focus restores normal prompt + clears nav hint
+        await pilot.press("tab")
+        await pilot.pause()
+        assert "Esc" in inp.placeholder
+
+        await pilot.press("x")
+        await pilot.pause()
+        assert app.focused is inp
+        assert composer.text == "x"
+        assert "blue" in str(composer._render_prompt().style)
+        assert inp.placeholder == ""
+
+
+@pytest.mark.asyncio
+async def test_keystroke_perf_o1_open_sheet_and_no_redundant_header_refreshes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keystrokes keep _open_sheet() O(1) without DOM queries and avoid redundant header/layout/completion work."""
+    from fast_agent.ui.live.sheet_host import TextSheet
+    from fast_agent.ui.live.widgets import LiveComposer
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        composer = app.query_one("#live-composer", LiveComposer)
+
+        query_calls: list[Any] = []
+        orig_query = app.query
+
+        def tracked_query(*args: Any, **kwargs: Any) -> Any:
+            query_calls.append(args)
+            return orig_query(*args, **kwargs)
+
+        refresh_calls = 0
+        orig_refresh = app._refresh_header_and_phase
+
+        def tracked_refresh() -> None:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            orig_refresh()
+
+        layout_calls = 0
+        orig_layout = app.screen._refresh_layout
+
+        def tracked_layout(*args: Any, **kwargs: Any) -> Any:
+            nonlocal layout_calls
+            layout_calls += 1
+            return orig_layout(*args, **kwargs)
+
+        comp_query_calls = 0
+        orig_comp_query = composer._completion_adapter.query
+
+        def tracked_comp_query(*args: Any, **kwargs: Any) -> Any:
+            nonlocal comp_query_calls
+            comp_query_calls += 1
+            return orig_comp_query(*args, **kwargs)
+
+        monkeypatch.setattr(app, "query", tracked_query)
+        monkeypatch.setattr(app, "_refresh_header_and_phase", tracked_refresh)
+        monkeypatch.setattr(app.screen, "_refresh_layout", tracked_layout)
+        monkeypatch.setattr(composer._completion_adapter, "query", tracked_comp_query)
+
+        # Type 10 ordinary characters on a single line
+        await pilot.press(*list("helloworld"))
+        await pilot.pause()
+
+        assert composer.text == "helloworld"
+        # _open_sheet() must not call app.query(...) on keystrokes
+        assert query_calls == []
+        # Only the initial empty -> non-empty transition refreshes header/phase
+        assert refresh_calls == 1
+        # Single-line ordinary typing must not trigger full screen layout reflows
+        assert layout_calls == 0
+        # Ordinary text without completion triggers skips CompletionAdapter.query()
+        assert comp_query_calls == 0
+
+        # Delete 9 characters (still non-empty -> 0 additional header refreshes)
+        await pilot.press(*(["backspace"] * 9))
+        await pilot.pause()
+        assert composer.text == "h"
+        assert refresh_calls == 1
+        assert query_calls == []
+        assert layout_calls == 0
+        assert comp_query_calls == 0
+
+        # Delete the final character (non-empty -> empty transition -> 1 refresh)
+        await pilot.press("backspace")
+        await pilot.pause()
+        assert composer.text == ""
+        assert refresh_calls == 2
+        assert query_calls == []
+        assert layout_calls == 0
+
+        # Typing a completion trigger ("/") still invokes CompletionAdapter.query()
+        await pilot.press("/")
+        await pilot.pause()
+        assert comp_query_calls >= 1
+        await pilot.press("backspace")
+        await pilot.pause()
+
+        # Verify _open_sheet() still tracks mounted sheets in O(1) without calling app.query()
+        assert app._open_sheet() is None
+        sheet_task = asyncio.create_task(app.run_sheet(TextSheet("Name", default="alpha")))
+        await pilot.pause()
+        opened = app._open_sheet()
+        assert isinstance(opened, sheet_host.WorkbenchSheetWidget)
+        assert query_calls == []
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert await sheet_task is None
+        assert app._open_sheet() is None
+        assert query_calls == []
+
+
+
+@pytest.mark.asyncio
+async def test_live_badge_scroll_up_while_busy_causes_zero_reflows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A2: #live-badge text is static from compose(); scrolling up while busy causes 0 reflows."""
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    for idx in range(12):
+        reducer.begin_turn(f"Prompt {idx}", agent_name="assistant")
+        reducer.append_prose(f"Answer line {idx}\n" * 4)
+        reducer.end_turn()
+    # Active busy turn
+    reducer.begin_turn("Active prompt", agent_name="assistant")
+    reducer.append_prose("Streaming response...")
+    assert store.world.phase != "idle"
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="assistant")
+    async with app.run_test(size=(100, 24)) as pilot:
+        await pilot.pause()
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        badge = app.query_one("#live-badge", ChromeStatic)
+
+        assert scroll.max_scroll_y > 10
+        assert badge.display is False
+        assert "↓ live (End)" in str(badge.render())
+
+        # First upward scroll shows the badge (single display transition)
+        assert app._scroll_transcript_by(-3.0) is True
+        await pilot.pause()
+        assert badge.display is True
+        assert app._sticky_bottom is False
+
+        # Track badge.update() and screen layout reflows on subsequent scroll steps + ticks
+        badge_updates = 0
+        orig_badge_update = badge.update
+
+        def tracked_badge_update(*args: Any, **kwargs: Any) -> Any:
+            nonlocal badge_updates
+            badge_updates += 1
+            return orig_badge_update(*args, **kwargs)
+
+        full_layout_calls = 0
+        orig_layout = app.screen._refresh_layout
+
+        def tracked_layout(*args: Any, **kwargs: Any) -> Any:
+            nonlocal full_layout_calls
+            if not kwargs.get("scroll", False):
+                full_layout_calls += 1
+            return orig_layout(*args, **kwargs)
+
+        monkeypatch.setattr(badge, "update", tracked_badge_update)
+        monkeypatch.setattr(app.screen, "_refresh_layout", tracked_layout)
+
+        for _ in range(5):
+            assert app._scroll_transcript_by(-3.0) is True
+        app._refresh_header_and_phase()
+        assert app.screen._layout_required is False
+        await pilot.pause()
+
+        assert badge.display is True
+        assert badge_updates == 0
+        assert full_layout_calls == 0
+
+        # Returning to live hides the badge cleanly without calling badge.update()
+        app.action_scroll_to_live()
+        await pilot.pause()
+        assert badge.display is False
+        assert badge_updates == 0
+
+
+@pytest.mark.asyncio
+async def test_store_notifications_coalesce_via_frame_scheduler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A4: rapid store notifications coalesce through FrameScheduler and flush cleanly."""
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("Stream me", agent_name="assistant")
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="assistant")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+
+        sync_calls = 0
+        orig_sync = app.sync_from_store
+
+        def tracked_sync() -> None:
+            nonlocal sync_calls
+            sync_calls += 1
+            orig_sync()
+
+        monkeypatch.setattr(app, "sync_from_store", tracked_sync)
+
+        # Prime the scheduler's last_flush_at so the burst falls inside the 33 ms budget
+        reducer.append_prose("seed ")
+        await asyncio.sleep(0.05)
+        await pilot.pause()
+        assert sync_calls == 1
+        assert app._sync_scheduler.is_dirty is False
+
+        # Rapid burst of 25 streaming deltas must NOT sync synchronously on every notification
+        sync_calls = 0
+        for i in range(25):
+            reducer.append_prose(f"tok{i} ")
+
+        assert sync_calls == 0
+        assert app._sync_scheduler.is_dirty is True
+
+        # After one scheduler interval, all 25 deltas coalesce into a single sync
+        await asyncio.sleep(0.06)
+        await pilot.pause()
+        assert sync_calls == 1
+        assert app._sync_scheduler.is_dirty is False
+        active_turn = store.active_turn
+        assert active_turn is not None
+        prose_items = [it for it in active_turn.items if isinstance(it, AssistantProseItem)]
+        assert prose_items and "tok24" in prose_items[-1].markdown_text
+
+        # User-initiated view change flushes pending dirty state immediately
+        sync_calls = 0
+        reducer.append_prose("final-chunk")
+        assert app._sync_scheduler.is_dirty is True
+        app.action_toggle_disclosure()
+        assert app._sync_scheduler.is_dirty is False
+        assert sync_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_dom_windowing_60_turns_banner_expand_and_copy() -> None:
+    """Option 1: 60-turn session mounts windowed subset behind EarlierTurnsBanner, lossless store."""
+    store = SessionActivityStore()
+    store.world.model = "claude-sonnet-4-6"
+    reducer = ActivityReducer(store)
+    for idx in range(60):
+        reducer.begin_turn(f"Prompt {idx}", agent_name="assistant")
+        reducer.append_prose(f"Answer {idx}")
+        reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="assistant")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+
+        # Store remains 100% lossless
+        assert len(app.store.turns) == 60
+
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        children = list(scroll.children)
+        assert isinstance(children[0], workbench_app.EarlierTurnsBanner)
+        banner = children[0]
+        assert banner.id == "earlier-turns-banner"
+        assert banner.hidden_count == 20
+        assert "↑ Show earlier 20 turns (Enter/click)" in str(banner.render())
+
+        mounted_turns = [
+            c for c in children if isinstance(c, widgets.TranscriptTurnContainer)
+        ]
+        assert len(mounted_turns) == WorkbenchApp.DEFAULT_DOM_WINDOW_TURNS == 40
+        expected_initial_ids = [t.turn_id for t in store.turns[20:]]
+        assert [c.turn.turn_id for c in mounted_turns] == expected_initial_ids
+        # Window index 0 is store index 20, so model_label must NOT be attached there
+        assert mounted_turns[0].model_label is None
+
+        # Keep references to already-mounted sealed containers to prove they are preserved
+        preserved_containers = {c.turn.turn_id: c for c in mounted_turns}
+
+        # Copy latest reads store.turns and works while windowed
+        app.action_copy_latest()
+        assert app.last_copied_text == "Answer 59"
+
+        # EarlierTurnsBanner is reachable in expandable navigation and Ctrl+Home scrolls to it
+        expandables = app._list_expandable_widgets()
+        assert expandables and expandables[0] is banner
+        app.action_scroll_transcript_top()
+        await pilot.pause()
+        assert scroll.scroll_y == 0
+
+        # Activating banner via Enter loads earlier turns in strict chronological order
+        banner.focus()
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+
+        # Banner is removed once all 60 turns are visible
+        assert app.query("#earlier-turns-banner").results() is not None
+        assert len(app.query("#earlier-turns-banner")) == 0
+
+        all_children = list(scroll.children)
+        all_mounted_turns = [
+            c for c in all_children if isinstance(c, widgets.TranscriptTurnContainer)
+        ]
+        assert len(all_mounted_turns) == 60
+        assert [c.turn.turn_id for c in all_mounted_turns] == [
+            t.turn_id for t in store.turns
+        ]
+        # Turn 0 now has the model label; previously mounted sealed turns were NOT recreated
+        assert all_mounted_turns[0].model_label == "claude-sonnet-4-6"
+        for c in all_mounted_turns[20:]:
+            assert c is preserved_containers[c.turn.turn_id]
+
+        # Copy latest continues to work after expanding the window
+        app.action_copy_latest()
+        assert app.last_copied_text == "Answer 59"
+
+
+@pytest.mark.asyncio
+async def test_dom_windowing_node_budget_and_active_turn_always_included() -> None:
+    """Node-budget cap limits heavy turns while always keeping at least 1 turn and active turn."""
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    for idx in range(10):
+        turn = reducer.begin_turn(f"Heavy {idx}", agent_name="assistant")
+        for tool_idx in range(10):
+            turn.items.append(
+                ToolRowItem(
+                    item_id=f"tool-{idx}-{tool_idx}",
+                    turn_id=turn.turn_id,
+                    tool_name="read_file",
+                    state="completed",
+                )
+            )
+        reducer.append_prose(f"Done {idx}")
+        reducer.end_turn()
+    active = reducer.begin_turn("Active heavy", agent_name="assistant")
+    reducer.append_prose("Still streaming...")
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="assistant")
+    # Small node budget so node limit triggers well before 40 turns
+    app._dom_window_nodes = 120
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        mounted_turns = [
+            c for c in scroll.children if isinstance(c, widgets.TranscriptTurnContainer)
+        ]
+        assert 1 <= len(mounted_turns) < len(store.turns)
+        assert mounted_turns[-1].turn.turn_id == active.turn_id
+
+        banner = app.query_one("#earlier-turns-banner", workbench_app.EarlierTurnsBanner)
+        assert banner.hidden_count == len(store.turns) - len(mounted_turns)
+
+        # Clicking the banner also triggers action_load_earlier_turns()
+        await pilot.click("#earlier-turns-banner")
+        await pilot.pause()
+        expanded_turns = [
+            c for c in scroll.children if isinstance(c, widgets.TranscriptTurnContainer)
+        ]
+        assert len(expanded_turns) == len(store.turns)
+        assert [c.turn.turn_id for c in expanded_turns] == [t.turn_id for t in store.turns]

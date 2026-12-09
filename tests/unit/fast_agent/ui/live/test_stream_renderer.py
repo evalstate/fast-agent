@@ -968,3 +968,30 @@ def test_resize_132_to_68_to_132_preserves_committed_sentinel() -> None:
     assert "SENTINEL_LINE_ABOVE_TAIL" in doc
     assert "D" * 90 in doc
     _assert_hygiene(stream.getvalue(), stream.frames)
+
+
+def test_committable_prose_boundary_open_fence_linear_and_closes_cleanly() -> None:
+    """A5: open fence with 400 blank lines scans in O(N) (<20 ms) and commits once closed."""
+    open_fence_md = "```python\n" + "x = 1\n\n" * 400
+    t0 = time.perf_counter()
+    boundary = PrimaryStreamRenderer._committable_prose_boundary(open_fence_md, 0)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert boundary == 0
+    assert elapsed_ms < 20.0, f"expected <20ms, got {elapsed_ms:.1f}ms"
+
+    # Once the fence closes and a paragraph follows, commit cleanly at the paragraph boundary.
+    closed_md = open_fence_md + "```\n\nAfter fence paragraph.\n\nTail still streaming"
+    boundary_after = PrimaryStreamRenderer._committable_prose_boundary(closed_md, 0)
+    expected = closed_md.index("Tail still streaming")
+    assert boundary_after == expected
+
+    # Tilde fences and 4-backtick fences containing 3-backtick lines behave identically.
+    tilde_open = "~~~txt\na\n\nb\n\n"
+    assert PrimaryStreamRenderer._committable_prose_boundary(tilde_open, 0) == 0
+    tilde_closed = tilde_open + "~~~\n\ndone\n\n"
+    assert PrimaryStreamRenderer._committable_prose_boundary(tilde_closed, 0) == len(tilde_closed)
+
+    four_bt_open = "````md\n```\n\nstill inside\n\n"
+    assert PrimaryStreamRenderer._committable_prose_boundary(four_bt_open, 0) == 0
+    four_bt_closed = four_bt_open + "````\n\noutside\n\n"
+    assert PrimaryStreamRenderer._committable_prose_boundary(four_bt_closed, 0) == len(four_bt_closed)

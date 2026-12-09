@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -15,6 +16,7 @@ from fast_agent.ui.live.clipboard import (
     strip_copy_chrome,
 )
 from fast_agent.ui.live.display_adapter import LiveDisplay
+from fast_agent.ui.live.hc_parser import ParsedHcCommand, parse_hc_shell_commands
 from fast_agent.ui.live.model import (
     AssistantProseItem,
     LifecycleNoticeItem,
@@ -464,3 +466,92 @@ def test_stream_chunk_rollback_replace_and_end_turn_sealing() -> None:
                 assert ch.state == "cancelled"
         elif isinstance(item, ToolRowItem):
             assert item.state == "cancelled"
+
+
+def test_hc_parser_info_and_real_subcommands() -> None:
+    assert parse_hc_shell_commands("hc get sep-prose") == [
+        ParsedHcCommand(kind="info", subcmd="get", targets=("sep-prose",))
+    ]
+    assert parse_hc_shell_commands("hc get --json sep-prose") == [
+        ParsedHcCommand(kind="info", subcmd="get", targets=("sep-prose",))
+    ]
+    assert parse_hc_shell_commands("hc get") == [
+        ParsedHcCommand(kind="info", subcmd="get", targets=())
+    ]
+    assert parse_hc_shell_commands("hc events") == [
+        ParsedHcCommand(kind="info", subcmd="events")
+    ]
+    assert parse_hc_shell_commands("hc schema") == [
+        ParsedHcCommand(kind="info", subcmd="schema")
+    ]
+    assert parse_hc_shell_commands("hc --licenses") == [
+        ParsedHcCommand(kind="info", subcmd="--licenses")
+    ]
+    assert parse_hc_shell_commands("hc inspect w1") == [
+        ParsedHcCommand(kind="info", subcmd="inspect", targets=("w1",))
+    ]
+    assert parse_hc_shell_commands("hc peek w1") == [
+        ParsedHcCommand(kind="info", subcmd="peek", targets=("w1",))
+    ]
+    assert parse_hc_shell_commands("hc interrupt sep-prose") == [
+        ParsedHcCommand(kind="cleanup", subcmd="interrupt", targets=("sep-prose",))
+    ]
+    assert parse_hc_shell_commands("hc keys sep-prose ctrl+c") == [
+        ParsedHcCommand(kind="send", subcmd="keys", targets=("sep-prose",))
+    ]
+    assert parse_hc_shell_commands("hc put sep-prose /tmp/brief.md") == [
+        ParsedHcCommand(kind="send", subcmd="put", targets=("sep-prose",))
+    ]
+    assert parse_hc_shell_commands("hc wait --output DONE sep-prose") == [
+        ParsedHcCommand(kind="wait", subcmd="wait", targets=("sep-prose",))
+    ]
+    assert parse_hc_shell_commands("hc get sep-prose && hc ls") == [
+        ParsedHcCommand(kind="info", subcmd="get", targets=("sep-prose",)),
+        ParsedHcCommand(kind="info", subcmd="ls"),
+    ]
+    assert parse_hc_shell_commands("hc exec 'pytest'") is None
+    assert parse_hc_shell_commands("hc file write /tmp/x.txt") is None
+
+
+def test_set_model_and_assistant_message_strip_display_suffixes() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    display = LiveDisplay(store, reducer)
+
+    reducer.set_model("gemini-4-neon (5.42%)")
+    assert store.world.model == "gemini-4-neon"
+
+    reducer.set_model("gemini-4-neon ↔ (5.42%)")
+    assert store.world.model == "gemini-4-neon"
+
+    reducer.set_model("gemini-4-neon ↔ ↗ (100%+)")
+    assert store.world.model == "gemini-4-neon"
+
+    reducer.set_model("gemini-4-neon ↗")
+    assert store.world.model == "gemini-4-neon"
+
+    reducer.set_model("anthropic/claude-opus-4-6[1m]?reasoning=high (12%)")
+    assert store.world.model == "anthropic/claude-opus-4-6[1m]?reasoning=high"
+
+    reducer.set_model("copilot.gpt-5.2:codex ↔")
+    assert store.world.model == "copilot.gpt-5.2:codex"
+
+    reducer.begin_turn("test display model normalization")
+    asyncio.run(
+        display.show_assistant_message(
+            "All set.",
+            name="dev",
+            model="gemini-4-neon (5.42%)",
+        )
+    )
+    assert store.world.model == "gemini-4-neon"
+
+    reducer.record_hop_metrics(
+        agent_name="dev",
+        model="gemini-4-neon ↔ (7.89%)",
+        duration_s=0.4,
+        input_tokens=100,
+        output_tokens=20,
+    )
+    assert store.world.model == "gemini-4-neon"
+

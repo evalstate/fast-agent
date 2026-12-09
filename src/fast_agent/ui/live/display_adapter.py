@@ -22,6 +22,7 @@ from fast_agent.ui.display_suppression import (
     display_status_enabled,
     display_tools_enabled,
 )
+from fast_agent.ui.live.hc_parser import parse_hc_shell_commands
 from fast_agent.ui.live.model import ElicitationSheetRequest, ImageBlockItem
 from fast_agent.ui.live.reducer import extract_sandbox_code_arg
 from fast_agent.ui.live.styles import (
@@ -390,12 +391,14 @@ class LivePtcToolTranscript:
             _record_result_images(self._reducer, result)
         return False
 
-    def start_shell(self, call_id: str) -> bool:
+    def start_shell(
+        self, call_id: str, arguments: Mapping[str, object] | None = None
+    ) -> bool:
         self._active_call_ids.add(call_id)
         self._reducer.start_sandbox_child_call(
             call_id,
             "shell",
-            {},
+            dict(arguments) if arguments else {},
             server_name=None,
             parent_tool_use_id=self._resolve_parent(call_id),
         )
@@ -1028,6 +1031,27 @@ class LiveDisplay(ConsoleDisplay):
                 _record_message_images(self.reducer, last_msg, agent_name=cname)
 
 
+def _format_process_wait_detail(pid: str, cmd: str) -> str:
+    """Format a concise status-bar wait label from a process's origin shell command."""
+    clean_cmd = cmd.strip()
+    if clean_cmd:
+        parsed = parse_hc_shell_commands(clean_cmd)
+        if parsed:
+            targets: list[str] = []
+            for pc in parsed:
+                for tgt in pc.targets:
+                    if tgt != "children" and tgt not in targets:
+                        targets.append(tgt)
+            if not targets:
+                tgt_label = "workers"
+            elif len(targets) <= 2:
+                tgt_label = ", ".join(targets)
+            else:
+                tgt_label = f"{', '.join(targets[:2])}, +{len(targets) - 2}"
+            return f"wait hc {tgt_label}"
+    return f"wait {pid}"
+
+
 _COMPACTING_ACTION_DETAILS: dict[ProgressAction, str] = {
     ProgressAction.COMPACTING: "",
     ProgressAction.COMPACTING_IN_REQUEST: "in-request",
@@ -1072,19 +1096,34 @@ class LiveProgressBusListener(EventListener):
                     )
                 else:
                     progress_text = ""
+                known_cmd = (
+                    (progress_event.process_command or "").strip()
+                    or (self.reducer.get_process_command(pid) or "")
+                )
                 self.reducer.upsert_background_task(
                     pid,
-                    label=progress_event.process_command or pid,
+                    label=known_cmd or pid,
                     kind="shell_process",
                     state="running",
                     elapsed_s=progress_event.process_elapsed_seconds or 0.0,
                     progress_text=progress_text,
                 )
-                if (
-                    self.store.world.phase == "running"
-                    and "process" in self.store.world.phase_detail.lower()
-                ):
-                    detail = f"wait {pid}" + (f" · {progress_text}" if progress_text else "")
+                phase_detail_low = self.store.world.phase_detail.lower()
+                base_label = _format_process_wait_detail(pid, known_cmd)
+                base_label_low = base_label.lower()
+                pid_low = pid.lower()
+                matches_active_wait = (
+                    (
+                        "process" in phase_detail_low
+                        and (pid_low in phase_detail_low or phase_detail_low == "process")
+                    )
+                    or phase_detail_low == base_label_low
+                    or phase_detail_low.startswith(f"{base_label_low} · ")
+                    or phase_detail_low == f"wait {pid_low}"
+                    or phase_detail_low.startswith(f"wait {pid_low} · ")
+                )
+                if self.store.world.phase == "running" and matches_active_wait:
+                    detail = base_label + (f" · {progress_text}" if progress_text else "")
                     self.reducer.set_phase("running", detail)
 
         action = progress_event.action

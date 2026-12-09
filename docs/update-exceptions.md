@@ -69,24 +69,33 @@ When upgrading any dependency listed below:
 
 - **Live workbench alt-screen resize, sticky scroll & PTY-hangup driver (`src/fast_agent/ui/live/workbench_app.py`)**
   - `_HangupSafeLinuxDriver` subclasses `textual.drivers.linux_driver.LinuxDriver`
-    (using `XTermParser`, `ParseError`, `self.fileno`, `self.exit_event`,
-    `self._writer_thread`, and `self._app._post_message`) so:
+    (using `XTermParser`, `ParseError`, `parser._timeout_time`, `self.fileno`,
+    `self.exit_event`, `self._writer_thread`, and `self._app._post_message`) so:
     1. stdin EOF (`b""` on `/dev/null` or revoked PTY) and `OSError` (`EIO` on closed
        PTY master) exit the input thread immediately and shut down `WorkbenchApp`
        instead of spinning `LinuxDriver.run_input_thread` at 100% CPU or blocking on
-       a dead `WriterThread` queue; and
-    2. `_get_terminal_size()` reads `os.get_terminal_size(self.fileno)` (`TIOCGWINSZ`)
-       directly before falling back to `shutil.get_terminal_size()`, `SIGWINCH` /
-       stdin reads / `on_app_focus` reconcile PTY dimensions when `TIOCGWINSZ` actually
-       changes, and in-band DEC Mode 2048 (`\x1b[48;...t`) sequences are filtered when
-       `TIOCGWINSZ` is available so multi-screen multiplexer viewers (`herdr`, `tmux`)
-       do not ping-pong sizes; and
-    3. `_enable_mouse_support()` / `_disable_mouse_support()` use button-event mouse
-       tracking (`?1002h`) instead of any-event free-motion tracking (`?1003h`) so
-       hovering/moving the mouse without pressing a button does not emit terminal input
-       traffic across shared sessions.
+       a dead `WriterThread` queue, while using a dynamic `selector.select()` timeout
+       from `parser._timeout_time` and a carry-over buffer to drop split `\x1b_G`
+       Kitty APC acks;
+    2. `_query_in_band_window_resize()` / `_enable_in_band_window_resize()` are no-ops
+       (DEC Mode 2048 disabled) and `_get_terminal_size()` reads
+       `os.get_terminal_size(self.fileno)` (`TIOCGWINSZ`) directly before falling back
+       to `shutil.get_terminal_size()`, with `SIGWINCH` / `on_app_focus` reconciling
+       PTY dimensions and any residual `\x1b[48;...t` sequences filtered so
+       multi-screen multiplexer viewers (`herdr`, `tmux`) do not ping-pong sizes; and
+    3. `_enable_mouse_support()` emits `?1000h`, `?1002h`, `?1006h` alongside
+       `?1003l`, `?1015l`, `?1016l` (cell-coordinate SGR click/wheel/drag without
+       free-motion or pixel mouse traffic), and `start_application_mode()` /
+       `resume_application_mode()` emit `?1004l` when `HC_TERMINAL_ID` is set so
+       `herdr-core` does not forward per-viewer `\x1b[O` blurs while another viewer
+       remains focused.
   - `WorkbenchApp` triggers `self._check_resize()` inside a short post-mount timer
-    so real PTY dimensions override any stale `$LINES`/`$COLUMNS` captured on frame 0.
+    so real PTY dimensions override any stale `$LINES`/`$COLUMNS` captured on frame 0,
+    and routes fallback wheel events (including out-of-bounds pre-resize remote/mobile
+    SGR coordinates in `on_event()` and non-passthrough chrome widgets in
+    `on_mouse_scroll_up()`/`on_mouse_scroll_down()`) to `#transcript-scroll` without
+    double-scrolling `#transcript-scroll` or hijacking `#inspector-panel` / scrollable
+    multiline `#composer-input`.
   - `_clear_and_repaint_alt_screen()` writes `\x1b[2J` through `self._driver.write(...)`
     before `refresh(repaint=True, layout=True)` when exiting an external overlay so
     residual terminal glyphs do not bleed behind `ansi_default` regions.
