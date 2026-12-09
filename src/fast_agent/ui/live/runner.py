@@ -319,6 +319,17 @@ class _StreamFrontendView:
     def get_buffer(self) -> str:
         return self.session.buffer if self.session is not None else ""
 
+    def get_caret(self) -> int:
+        return self.session.get_caret() if self.session is not None else 0
+
+    def set_buffer_with_caret(self, text: str, caret: int | None = None) -> None:
+        if self.session is not None:
+            self.session.set_buffer_with_caret(text, caret)
+
+    def push_undo(self) -> None:
+        if self.session is not None:
+            self.session._record_undo()
+
     def set_agents(
         self,
         agents: Sequence[str],
@@ -792,7 +803,14 @@ async def _run_stream_mode(
     stream_view = _StreamFrontendView(renderer=renderer, command_io=command_io)
 
     async def _handle_immediate_mid_turn_slash(raw_cmd: str) -> None:
-        await controller.dispatch_mid_turn_slash(raw_cmd, mode="stream", command_io=command_io)
+        outcome = await controller.dispatch_mid_turn_slash(
+            raw_cmd,
+            mode="stream",
+            command_io=command_io,
+            is_turn_active_fn=lambda: stream_session.is_turn_active,
+        )
+        if outcome.requeue_text:
+            stream_session.submit_or_enqueue(outcome.requeue_text)
 
     async def _submit_stream_turn(raw_text: Any) -> int:
         return await controller.execute_turn(

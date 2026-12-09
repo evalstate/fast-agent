@@ -29,13 +29,14 @@ _ALWAYS_IMMEDIATE_HEADS: frozenset[str] = frozenset(
 
 _IMMEDIATE_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "/mcp": frozenset({"", "status", "list"}),
-    "/tools": frozenset({"", "list", "view", "ptc", "cache"}),
+    "/tools": frozenset({"", "select", "add", "list", "view", "ptc", "cache"}),
     "/skills": frozenset({"", "list"}),
     "/sessions": frozenset({"", "list"}),
     "/session": frozenset({"", "list"}),
     "/history": frozenset({"", "overview", "show", "detail", "review"}),
-    "/model": frozenset({"", "status"}),
-    "/a2a": frozenset({"", "list", "status", "tasks", "card"}),
+    "/model": frozenset({"", "status", "switch"}),
+    "/models": frozenset({""}),
+    "/a2a": frozenset({"", "list", "status", "tasks", "card", "transport", "help"}),
     "/process": frozenset({"", "list", "status"}),
     "/processes": frozenset({"", "list", "status"}),
     "/events": frozenset({"", "list", "status"}),
@@ -92,6 +93,16 @@ def classify_live_slash_input(
     if head == "/tools" and sub == "cache":
         sub2 = parts[2].lower() if len(parts) > 2 else ""
         return "IMMEDIATE" if sub2 in ("", "status") else "DEFER"
+
+    if head == "/model":
+        if len(parts) == 1:
+            return "IMMEDIATE"
+        if len(parts) == 2 and sub in ("status", "switch"):
+            return "IMMEDIATE"
+        return "DEFER"
+
+    if head == "/models":
+        return "IMMEDIATE" if len(parts) == 1 else "DEFER"
 
     return "IMMEDIATE"
 

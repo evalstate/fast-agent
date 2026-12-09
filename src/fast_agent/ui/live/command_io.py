@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import io
 import json
+import os
 import re
 import shutil
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from contextlib import redirect_stderr, suppress
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -34,6 +37,7 @@ from fast_agent.ui.command_payloads import (
     InterruptCommand,
     ListToolsCommand,
     McpConnectCommand,
+    ModelSwitchCommand,
     ResumeSessionCommand,
     ShellCommand,
     ShowMcpStatusCommand,
@@ -67,6 +71,8 @@ if TYPE_CHECKING:
     from fast_agent.llm.usage_tracking import UsageAccumulator
     from fast_agent.types import PromptMessageExtended
     from fast_agent.ui.live.composer_sheets import QueueSheet
+    from fast_agent.ui.live.picker_sheets import ToolCapabilitySheet
+    from fast_agent.ui.tool_capabilities import ToolStagingResult
 
 
 def _extract_enum_options(schema: dict[str, Any]) -> list[tuple[str, str]]:
@@ -289,6 +295,9 @@ class LiveCommandIO:
         self.agent_name = agent_name
         self.emitted_messages: list[CommandMessage] = []
         self._suppress_history_overview: bool = False
+        self._recent_models: list[str] = []
+        self._last_selected_model: str | None = None
+        self._session_manager: Any | None = None
 
     @property
     def prompt_text_callback(
@@ -663,16 +672,245 @@ class LiveCommandIO:
             return await self._prompt_selection_callback(prompt, options, allow_cancel, default)
         return None
 
+    def record_recent_model(self, model_spec: str) -> None:
+        """Record a successfully switched model spec into session-scoped recents."""
+        cleaned = model_spec.strip()
+        if not cleaned:
+            return
+        if self.store is not None:
+            self.store.record_recent_model(cleaned)
+        self._recent_models = [
+            cleaned,
+            *(m for m in self._recent_models if m != cleaned),
+        ][:12]
+
+    def _collect_recent_models(self) -> tuple[str, ...]:
+        seen: list[str] = []
+
+        def _add(model_spec: str | None) -> None:
+            if not model_spec:
+                return
+            cleaned = str(model_spec).strip()
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+
+        if self.store is not None:
+            for spec in self.store.recent_models:
+                _add(spec)
+        for spec in self._recent_models:
+            _add(spec)
+        if self.store is not None:
+            _add(self.store.world.model)
+        sm = self._session_manager
+        if sm is not None:
+            cur = getattr(sm, "current_session", None)
+            info = getattr(cur, "info", None)
+            meta = getattr(info, "metadata", None)
+            if isinstance(meta, dict):
+                _add(meta.get("model"))
+        return tuple(seen)
+
+    async def _activate_model_provider(self, activation: Any) -> bool:
+        from fast_agent.auth.providers import get_oauth_provider
+        from fast_agent.core.exceptions import ProviderKeyError, format_fast_agent_error
+        from fast_agent.llm.provider_types import Provider
+
+        if activation.provider == Provider.COPILOT:
+            import httpx
+
+            from fast_agent.auth.credentials import save_oauth_credential
+            from fast_agent.config import CopilotSettings
+            from fast_agent.llm.provider.copilot.broker import CopilotBroker
+            from fast_agent.llm.provider.copilot.oauth import (
+                COPILOT_PROVIDER_ID,
+                poll_copilot_device_code,
+                request_copilot_device_code,
+            )
+
+            payload = get_settings().model_dump()
+            copilot_settings = CopilotSettings.model_validate(payload.get("copilot") or {})
+            broker = CopilotBroker(copilot_settings)
+
+            async def _run_copilot_login() -> bool:
+                if await broker.has_credentials():
+                    return True
+                if "COPILOT_GITHUB_TOKEN" in os.environ:
+                    raise ProviderKeyError(
+                        "Copilot environment credential is unavailable.",
+                        "Check COPILOT_GITHUB_TOKEN or unset it to use saved OAuth credentials. "
+                        "Device login will not replace an explicit environment token.",
+                    )
+                await self.emit(
+                    CommandMessage(
+                        text="Starting GitHub Copilot device-code login… (Esc/Ctrl+C to cancel)",
+                        channel="info",
+                        agent_name=self.agent_name,
+                    )
+                )
+                async with httpx.AsyncClient(
+                    timeout=30, follow_redirects=False, trust_env=False
+                ) as client:
+                    device = await request_copilot_device_code(client)
+                    await self.emit(
+                        CommandMessage(
+                            text=(
+                                f"Open {device.verification_uri} and enter code "
+                                f"{device.user_code}."
+                            ),
+                            channel="info",
+                            agent_name=self.agent_name,
+                        )
+                    )
+                    credential = await poll_copilot_device_code(client, device)
+                await asyncio.to_thread(save_oauth_credential, COPILOT_PROVIDER_ID, credential)
+                if not await broker.has_credentials():
+                    raise ProviderKeyError(
+                        "Copilot credential is unavailable after GitHub login.",
+                        "Check the fast-agent credential store and retry selection.",
+                    )
+                await self.emit(
+                    CommandMessage(
+                        text="GitHub Copilot login complete.",
+                        channel="info",
+                        agent_name=self.agent_name,
+                    )
+                )
+                return True
+
+            login_task = asyncio.create_task(_run_copilot_login())
+            try:
+                return await login_task
+            except asyncio.CancelledError:
+                login_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await login_task
+                return False
+            except ProviderKeyError as exc:
+                await self.emit(
+                    CommandMessage(
+                        text=format_fast_agent_error(exc),
+                        channel="error",
+                        agent_name=self.agent_name,
+                    )
+                )
+                return False
+            except (EOFError, KeyboardInterrupt):
+                await self.emit(
+                    CommandMessage(
+                        text="Copilot login cancelled.",
+                        channel="warning",
+                        agent_name=self.agent_name,
+                    )
+                )
+                return False
+            except Exception as exc:
+                await self.emit(
+                    CommandMessage(
+                        text=f"Copilot activation failed: {exc}",
+                        channel="error",
+                        agent_name=self.agent_name,
+                    )
+                )
+                return False
+
+        handler = get_oauth_provider(activation.provider.config_name)
+        await self.emit(
+            CommandMessage(
+                text=f"Starting {handler.display_name} OAuth login…",
+                channel="info",
+                agent_name=self.agent_name,
+            )
+        )
+
+        def _login_quiet() -> None:
+            captured = io.StringIO()
+            with redirect_stderr(captured):
+                handler.login()
+
+        oauth_task = asyncio.create_task(asyncio.to_thread(_login_quiet))
+        try:
+            await oauth_task
+        except asyncio.CancelledError:
+            oauth_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await oauth_task
+            return False
+        except ProviderKeyError as exc:
+            await self.emit(
+                CommandMessage(
+                    text=format_fast_agent_error(exc),
+                    channel="error",
+                    agent_name=self.agent_name,
+                )
+            )
+            return False
+        except (EOFError, KeyboardInterrupt):
+            await self.emit(
+                CommandMessage(
+                    text=f"{handler.display_name} OAuth login cancelled.",
+                    channel="warning",
+                    agent_name=self.agent_name,
+                )
+            )
+            return False
+        except Exception as exc:
+            await self.emit(
+                CommandMessage(
+                    text=f"{handler.display_name} OAuth login failed: {exc}",
+                    channel="error",
+                    agent_name=self.agent_name,
+                )
+            )
+            return False
+
+        await self.emit(
+            CommandMessage(
+                text=f"{handler.display_name} OAuth login complete.",
+                channel="info",
+                agent_name=self.agent_name,
+            )
+        )
+        return True
+
     async def prompt_model_selection(
         self,
         *,
         initial_provider: str | None = None,
         default_model: str | None = None,
+        is_turn_active: Callable[[], bool] | bool = False,
     ) -> str | None:
+        self._last_selected_model = None
+        if self.has_sheet_host:
+            from fast_agent.ui.live.model_picker_sheet import run_live_model_selection
+
+            settings = get_settings()
+            config_path = getattr(settings, "_config_file", None)
+            env_dir = getattr(settings, "environment_dir", None)
+            kwargs: dict[str, Any] = {
+                "config_path": config_path,
+                "env_dir": env_dir,
+                "initial_provider": initial_provider,
+                "default_model": default_model,
+                "recent_models": self._collect_recent_models(),
+                "activate_provider_fn": self._activate_model_provider,
+                "agent_name": self.agent_name,
+            }
+            if "is_turn_active" in inspect.signature(run_live_model_selection).parameters:
+                kwargs["is_turn_active"] = is_turn_active
+            selected = await run_live_model_selection(self.run_sheet, **kwargs)
+            self._last_selected_model = (
+                selected.strip() if isinstance(selected, str) and selected.strip() else None
+            )
+            return selected
+
         prompt = "Model spec"
         if initial_provider:
             prompt = f"Model spec ({initial_provider})"
-        return await self.prompt_text(prompt, default=default_model, allow_empty=False)
+        selected = await self.prompt_text(prompt, default=default_model, allow_empty=False)
+        self._last_selected_model = (
+            selected.strip() if isinstance(selected, str) and selected.strip() else None
+        )
+        return selected
 
     async def prompt_argument(
         self,
@@ -1608,9 +1846,9 @@ def create_queue_sheet(
 def _live_help_markdown(mode: Literal["workbench", "stream"] = "stream") -> str:
     common_cmds = (
         "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/minimal` / `/calm` / `/detail` or `F3` disclosure · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
-        "- Composer & search: `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
-        "- MCP: `/mcp` status · `/mcp list` · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>`\n"
-        "- Standard commands: `/model`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/tools`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins`, `/reload`, `/attach`, `!` / `!cmd` / `!!` / `!!!cmd`\n"
+        "- Composer & search: `Alt+T` stage `^tool:` functions · `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
+        "- MCP: `/mcp` status · `/mcp list` · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"
+        "- Standard commands: `/model` / `/model switch`, `/tools` / `/tools select`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins`, `/reload`, `/attach`, `!` / `!cmd` / `!!` / `!!!cmd`\n"
         "- Model shortcuts: `Shift+Tab` service tier · `F5` agent mode · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch\n"
     )
     if mode == "stream":
@@ -1637,11 +1875,13 @@ class LiveSlashOutcome:
     send_message: str | None = None
     buffer_prefill: str | None = None
     append_prefill: bool = False
+    tool_staging: ToolStagingResult | None = None
     stop_turn: bool = False
     disclosure: Literal["minimal", "calm", "detail"] | None = None
     copy_latest: bool = False
     toggle_inspector: bool = False
     shell_exit_code: int = 0
+    requeue_text: str | None = None
 
 
 _LIVE_SLASH_OUTCOME_FIELDS: frozenset[str] = frozenset(f.name for f in fields(LiveSlashOutcome))
@@ -2138,6 +2378,9 @@ async def _handle_live_shell_command(
     )
 
 
+_INACTIVE_PHASES: frozenset[str] = frozenset({"idle", "error", "cancelled", "done"})
+
+
 async def dispatch_live_slash_command(
     raw_line: str,
     *,
@@ -2150,6 +2393,7 @@ async def dispatch_live_slash_command(
     reducer: Any | None = None,
     quiet_send_func: Callable[[Any, str], Awaitable[str]] | None = None,
     is_turn_active: bool = False,
+    is_turn_active_fn: Callable[[], bool] | None = None,
     mode: Literal["workbench", "stream"] = "stream",
 ) -> LiveSlashOutcome:
     """Dispatch built-in live commands and standard fast-agent slash commands."""
@@ -2158,6 +2402,25 @@ async def dispatch_live_slash_command(
         normalize_live_command_input,
     )
 
+    phase_active_at_entry = (
+        bool(is_turn_active)
+        and store is not None
+        and store.world.phase not in _INACTIVE_PHASES
+    )
+
+    def _live_is_turn_active() -> bool:
+        if is_turn_active_fn is not None:
+            return bool(is_turn_active_fn())
+        if store is not None and phase_active_at_entry:
+            return store.world.phase not in _INACTIVE_PHASES
+        return bool(is_turn_active)
+
+    entry_turn_active = (
+        bool(is_turn_active_fn()) if is_turn_active_fn is not None else bool(is_turn_active)
+    )
+
+    if session_manager is not None:
+        io._session_manager = session_manager
     effective_reducer = reducer if reducer is not None else io.reducer
     stripped = normalize_live_command_input(raw_line).strip()
     if not stripped:
@@ -2183,7 +2446,7 @@ async def dispatch_live_slash_command(
         stripped.startswith("#") and not stripped.startswith("###") and not leading_file_mention
     )
     if (
-        is_turn_active
+        entry_turn_active
         and is_special
         and classify_live_slash_input(stripped, is_turn_active=True) == "DEFER"
     ):
@@ -2196,7 +2459,7 @@ async def dispatch_live_slash_command(
         return LiveSlashOutcome(handled=True)
 
     if head_lower == "/clear" and not rest.strip():
-        if is_turn_active:
+        if entry_turn_active:
             await io.emit(
                 CommandMessage(
                     text="Cannot clear history while a turn is active (press Esc to stop first).",
@@ -2293,7 +2556,11 @@ async def dispatch_live_slash_command(
     ):
         return LiveSlashOutcome(handled=False)
 
-    parsed = parse_special_input(stripped)
+    parsed: Any = (
+        ModelSwitchCommand(value=None)
+        if head_lower == "/models" and not rest.strip()
+        else parse_special_input(stripped)
+    )
     if isinstance(parsed, str):
         if parsed == "EXIT":
             return LiveSlashOutcome(handled=True, should_exit=True)
@@ -2339,7 +2606,8 @@ async def dispatch_live_slash_command(
             store=store,
             reducer=effective_reducer,
             quiet_send_func=quiet_send_func,
-            is_turn_active=is_turn_active,
+            is_turn_active=entry_turn_active,
+            is_turn_active_fn=_live_is_turn_active,
             mode=mode,
             extra_meta=extra_meta,
         )
@@ -2372,7 +2640,8 @@ async def dispatch_live_slash_command(
             store=store,
             reducer=effective_reducer,
             quiet_send_func=quiet_send_func,
-            is_turn_active=is_turn_active,
+            is_turn_active=_live_is_turn_active(),
+            is_turn_active_fn=_live_is_turn_active,
             mode=mode,
         )
     return emitted
@@ -2442,6 +2711,7 @@ class _LiveDispatchArgs:
     reducer: Any | None
     quiet_send_func: Callable[[Any, str], Awaitable[str]] | None
     is_turn_active: bool
+    is_turn_active_fn: Callable[[], bool]
     mode: Literal["workbench", "stream"]
     meta: dict[str, Any]
 
@@ -2539,45 +2809,348 @@ async def _live_events(payload: EventsCommand, args: _LiveDispatchArgs) -> Comma
     )
 
 
-async def _live_list_tools(payload: ListToolsCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+def format_tool_staging_toast(result: ToolStagingResult) -> str:
+    """Format a concise status/toast line for a ``ToolStagingResult``."""
+    parts: list[str] = []
+    if result.added:
+        staged = ", ".join(f"^tool:{name}" for name in result.added)
+        parts.append(f"● staged {staged}")
+    if result.removed:
+        unstaged = ", ".join(result.removed)
+        parts.append(f"○ unstaged {unstaged}")
+    return " · ".join(parts)
+
+
+def _read_agent_cache_states(agent_obj: Any) -> tuple[Any, ...]:
+    aggregator = getattr(agent_obj, "aggregator", None) if agent_obj is not None else None
+    if aggregator is None:
+        return ()
+    getter = getattr(aggregator, "get_tool_cache_states", None)
+    if callable(getter):
+        with suppress(Exception):
+            states = getter()
+            if states:
+                return tuple(states)
+    raw = getattr(aggregator, "server_tool_cache_states", None)
+    if raw:
+        with suppress(Exception):
+            return tuple(raw)
+    return ()
+
+
+def _resolve_plugin_manifest_defaults(settings: Any) -> dict[str, bool]:
+    defaults: dict[str, bool] = {}
+    with suppress(Exception):
+        from fast_agent.commands.handlers.plugins import (
+            enabled_plugins_by_scope,
+            installed_plugin_roots,
+            list_local_plugins,
+            resolve_home_paths,
+        )
+
+        home_enabled, project_enabled = enabled_plugins_by_scope(settings)
+        home_paths = resolve_home_paths(settings)
+        roots = dict(installed_plugin_roots(settings, project_plugins=home_paths.plugins))
+        ordered_roots: list[tuple[str, Path]] = []
+        if "project" in roots:
+            ordered_roots.append(("project", roots["project"]))
+        if "global" in roots:
+            ordered_roots.append(("global", roots["global"]))
+        for scope, root in ordered_roots:
+            scope_enabled = project_enabled if scope == "project" else home_enabled
+            for entry in list_local_plugins(destination_root=root):
+                manifest = entry.manifest
+                if manifest is None or manifest.name in defaults:
+                    continue
+                if scope_enabled and manifest.name not in scope_enabled:
+                    continue
+                defaults[manifest.name] = bool(manifest.tools_enabled)
+    return defaults
+
+
+def _read_agent_plugin_states(agent_obj: Any) -> tuple[Any, ...]:
+    with suppress(Exception):
+        from fast_agent.command_actions.runtime import PluginToolsState
+
+        ctx_obj = getattr(agent_obj, "context", None) if agent_obj is not None else None
+        settings = getattr(ctx_obj, "config", None) or get_settings()
+        plugins_cfg = getattr(settings, "plugins", None)
+        if plugins_cfg is None:
+            return ()
+        enabled_list = list(getattr(plugins_cfg, "enabled", ()) or ())
+        tools_enabled_map = dict(getattr(plugins_cfg, "tools_enabled", {}) or {})
+        plugin_tools = list(getattr(settings, "_plugin_tools", ()) or ())
+        names = list(
+            dict.fromkeys(
+                [
+                    *enabled_list,
+                    *tools_enabled_map.keys(),
+                    *(
+                        getattr(spec, "plugin_name", "")
+                        for spec in plugin_tools
+                        if getattr(spec, "plugin_name", "")
+                    ),
+                ]
+            )
+        )
+        if not names:
+            return ()
+        manifest_defaults = _resolve_plugin_manifest_defaults(settings)
+        states: list[PluginToolsState] = []
+        for pname in names:
+            tool_names = tuple(
+                spec.name
+                for spec in plugin_tools
+                if getattr(spec, "plugin_name", None) == pname
+            )
+            default_enabled = manifest_defaults.get(pname, True)
+            eff_enabled = bool(tools_enabled_map.get(pname, default_enabled))
+            states.append(
+                PluginToolsState(
+                    plugin_name=pname,
+                    enabled=eff_enabled,
+                    tool_names=tool_names,
+                    config_path=None,
+                )
+            )
+        return tuple(states)
+    return ()
+
+
+def tool_sheet_has_stageable_tools(sheet: Any) -> bool:
+    """Return True when a ``ToolCapabilitySheet`` exposes at least one stageable tool."""
+    if sheet is None:
+        return False
+    prop = getattr(sheet, "has_stageable_tools", None)
+    if isinstance(prop, bool):
+        return prop
+    model = getattr(sheet, "model", None) or getattr(sheet, "_model", None)
+    if model is None:
+        return False
+    return any(entry.stageable for entry in getattr(model, "entries", ()))
+
+
+def tool_sheet_has_disabled_plugin_tools(sheet: Any) -> bool:
+    """Return True when a ``ToolCapabilitySheet`` contains disabled plugin tools."""
+    if sheet is None:
+        return False
+    prop = getattr(sheet, "has_disabled_plugin_tools", None)
+    if isinstance(prop, bool):
+        return prop
+    model = getattr(sheet, "model", None) or getattr(sheet, "_model", None)
+    if model is None:
+        return False
+    for group in getattr(model, "groups", ()):
+        plugin = getattr(group, "plugin", None)
+        if plugin is not None and not plugin.enabled and (
+            getattr(plugin, "tool_names", ()) or getattr(group, "entries", ())
+        ):
+            return True
+    return False
+
+
+def resolve_live_tool_replace_partial(
+    sheet: Any,
+    pre_open_draft: str,
+    live_draft: str,
+    *,
+    added: Sequence[str],
+) -> tuple[int, int] | None:
+    """Validate a pre-open partial ``^tool:`` span against the current live draft."""
+    if not added or sheet is None:
+        return None
+    span = getattr(sheet, "replace_partial", None)
+    if span is None:
+        span = getattr(sheet, "_replace_partial", None)
     if (
-        not (payload.argument or "").strip()
+        not isinstance(span, tuple)
+        or len(span) != 2
+        or not isinstance(span[0], int)
+        or not isinstance(span[1], int)
+    ):
+        return None
+    start, end = span
+    expected = getattr(sheet, "partial_token_text", None)
+    if expected is None and 0 <= start <= end <= len(pre_open_draft):
+        expected = pre_open_draft[start:end]
+    if not isinstance(expected, str):
+        return None
+    if 0 <= start <= end <= len(live_draft) and live_draft[start:end] == expected:
+        return (start, end)
+    return None
+
+
+async def build_live_tool_capability_sheet(
+    prompt_provider: Any,
+    agent_name: str,
+    *,
+    store: SessionActivityStore | None = None,
+    intent: Literal["explore", "stage"] = "explore",
+    draft: str = "",
+    caret: int | None = None,
+    surface_override: Any = None,
+    is_turn_active: Callable[[], bool] | bool = False,
+) -> ToolCapabilitySheet | None:
+    """Build a unified ``ToolCapabilitySheet`` for ``/tools``, ``/tools select``, and ``Alt+T``."""
+    from fast_agent.commands.tool_summaries import build_tools_listing
+    from fast_agent.tools.tool_surface import resolve_tool_surface
+    from fast_agent.ui.live.picker_sheets import ToolCapabilitySheet
+    from fast_agent.ui.prompt.attachment_tokens import find_partial_tool_mention_at_caret
+    from fast_agent.ui.tool_capabilities import build_tool_capability_model
+
+    agent_obj = None
+    if prompt_provider is not None:
+        with suppress(Exception):
+            agent_obj = prompt_provider._agent(agent_name)
+    if agent_obj is None and surface_override is None:
+        return None
+
+    async def _resolve_surface(*, force_refresh: bool = False) -> Any:
+        if surface_override is not None:
+            return surface_override
+        if agent_obj is None:
+            return None
+        if not force_refresh:
+            cached_fn = getattr(agent_obj, "cached_tool_surface", None)
+            if callable(cached_fn):
+                with suppress(Exception):
+                    cached = await cached_fn()
+                    if cached is not None:
+                        return cached
+            with suppress(Exception):
+                sig = inspect.signature(resolve_tool_surface)
+                if "refresh" in sig.parameters:
+                    return await resolve_tool_surface(agent_obj, refresh=False)
+        with suppress(Exception):
+            return await resolve_tool_surface(agent_obj)
+        return None
+
+    async def _build_model(*, force_refresh: bool = False) -> Any:
+        surface = await _resolve_surface(force_refresh=force_refresh)
+        listing = None
+        if agent_obj is not None:
+            with suppress(Exception):
+                listing = build_tools_listing(agent_obj, surface)
+        cache_states = _read_agent_cache_states(agent_obj)
+        plugin_states = _read_agent_plugin_states(agent_obj)
+        discovered = store.discovered_tools if store is not None else ()
+        return build_tool_capability_model(
+            listing,
+            surface,
+            discovered=discovered,
+            draft=draft,
+            cache_states=cache_states,
+            plugin_states=plugin_states,
+        )
+
+    model = await _build_model(force_refresh=False)
+    if model.is_empty:
+        return None
+
+    partial = find_partial_tool_mention_at_caret(draft, caret) if caret is not None else None
+    stageable_names = {
+        entry.python_name
+        for entry in model.entries
+        if entry.stageable and entry.python_name
+    }
+    if partial is not None and partial[2] in stageable_names:
+        partial = None
+    initial_query = partial[2] if partial is not None else ""
+    replace_partial = (partial[0], partial[1]) if partial is not None else None
+
+    async def _on_toggle_plugin_tools(plugin_name: str, enabled: bool) -> Any:
+        from fast_agent.commands.handlers import plugins as plugins_handlers
+
+        ctx_obj = getattr(agent_obj, "context", None) if agent_obj is not None else None
+        settings = getattr(ctx_obj, "config", None) or get_settings()
+        cmd_ctx = CommandContext(
+            agent_provider=cast(
+                "AgentProvider",
+                prompt_provider
+                if prompt_provider is not None and hasattr(prompt_provider, "_agent")
+                else StaticAgentProvider({agent_name: agent_obj} if agent_obj is not None else {}),
+            ),
+            current_agent_name=agent_name,
+            io=LiveCommandIO(store=store, agent_name=agent_name),
+            settings=settings,
+        )
+        await plugins_handlers.set_plugin_tools_enabled(
+            cmd_ctx,
+            plugin_name=plugin_name,
+            enabled=enabled,
+        )
+        return await _build_model(force_refresh=False)
+
+    async def _on_refresh_mcp_cache(server_name: str) -> tuple[bool, Any, str]:
+        aggregator = getattr(agent_obj, "aggregator", None) if agent_obj is not None else None
+        refresh_fn = getattr(aggregator, "refresh_tool_cache", None) if aggregator is not None else None
+        if not callable(refresh_fn):
+            return (False, None, f"MCP cache refresh unavailable for '{server_name}'.")
+        try:
+            results = await refresh_fn(server_name)
+        except Exception as exc:
+            return (False, None, f"MCP cache refresh failed for '{server_name}': {exc}")
+
+        items: list[Any]
+        if isinstance(results, (list, tuple)):
+            items = list(results)
+        elif results is not None:
+            items = [results]
+        else:
+            items = []
+
+        for item in items:
+            if getattr(item, "ok", True) is False:
+                err = getattr(item, "error", None) or f"MCP cache refresh failed for '{server_name}'."
+                return (False, None, str(err))
+
+        refreshed_model = await _build_model(force_refresh=False)
+        return (True, refreshed_model, f"{server_name} tools refreshed")
+
+    turn_active_fn: Callable[[], bool] = (
+        is_turn_active if callable(is_turn_active) else (lambda: bool(is_turn_active))
+    )
+    sheet_kwargs: dict[str, Any] = {
+        "intent": intent,
+        "draft": draft,
+        "caret": caret,
+        "initial_query": initial_query,
+        "replace_partial": replace_partial,
+        "on_toggle_plugin_tools": _on_toggle_plugin_tools,
+        "on_refresh_mcp_cache": _on_refresh_mcp_cache,
+    }
+    if "is_turn_active" in inspect.signature(ToolCapabilitySheet.__init__).parameters:
+        sheet_kwargs["is_turn_active"] = turn_active_fn
+
+    return ToolCapabilitySheet(model, **sheet_kwargs)
+
+
+async def _live_list_tools(payload: ListToolsCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    arg = (payload.argument or "").strip()
+    if (
+        arg in ("", "select")
         and isinstance(args.context.io, LiveCommandIO)
         and args.context.io.has_sheet_host
-        and not args.is_turn_active
     ):
-        agent_obj = None
-        with suppress(Exception):
-            agent_obj = args.context.agent_provider._agent(args.current_agent)
-        if agent_obj is not None:
-            from fast_agent.commands.tool_summaries import build_tools_listing
-            from fast_agent.tools.tool_surface import resolve_tool_surface
-            from fast_agent.ui.live.picker_sheets import ToolPickerSheet
+        from fast_agent.ui.tool_capabilities import ToolStagingResult
 
-            surface = None
-            listing = None
-            with suppress(Exception):
-                surface = await resolve_tool_surface(agent_obj)
-                listing = build_tools_listing(agent_obj, surface)
-            if listing is not None and not listing.is_empty:
-                discovered = args.store.discovered_tools if args.store is not None else ()
-                chosen = await args.context.io.run_sheet(
-                    ToolPickerSheet.from_listing(
-                        listing,
-                        surface=surface,
-                        discovered_tools=discovered,
-                    )
-                )
-                if not chosen:
-                    return CommandOutcome()
-                out = await tools_handlers.handle_list_tools(
-                    args.context,
-                    agent_name=args.current_agent,
-                    argument=f"select {' '.join(chosen)}",
-                )
-                if out.buffer_prefill:
-                    args.meta["append_prefill"] = True
-                return out
+        intent: Literal["explore", "stage"] = "stage" if arg == "select" else "explore"
+        sheet = await build_live_tool_capability_sheet(
+            args.prompt_provider,
+            args.current_agent,
+            store=args.store,
+            intent=intent,
+            is_turn_active=args.is_turn_active_fn,
+        )
+        if sheet is not None:
+            res = await args.context.io.run_sheet(sheet)
+            outcome = CommandOutcome()
+            if isinstance(res, ToolStagingResult) and (res.added or res.removed):
+                args.meta["tool_staging"] = res
+                toast = format_tool_staging_toast(res)
+                if toast:
+                    outcome.add_message(toast, channel="info", right_info="tools")
+            return outcome
     out = await tools_handlers.handle_list_tools(
         args.context, agent_name=args.current_agent, argument=payload.argument
     )
@@ -2630,16 +3203,301 @@ async def _live_attach(payload: AttachCommand, args: _LiveDispatchArgs) -> Comma
     return outcome
 
 
-async def _live_a2a(payload: A2ACommand, _args: _LiveDispatchArgs) -> CommandOutcome:
-    outcome = CommandOutcome()
-    if payload.error:
-        outcome.add_message(payload.error, channel="error")
-        return outcome
-    outcome.add_message(
-        "Command '/a2a' is not yet supported in live mode.",
-        channel="warning",
+def _extract_agents_map(
+    prompt_provider: Any,
+    available_agents: Sequence[str],
+) -> dict[str, Any]:
+    if prompt_provider is not None:
+        reg_fn = getattr(prompt_provider, "registered_agents", None)
+        if callable(reg_fn):
+            with suppress(Exception):
+                reg = reg_fn()
+                if isinstance(reg, dict):
+                    return reg
+                if reg is not None:
+                    return dict(reg)
+        raw_agents = getattr(prompt_provider, "_agents", None)
+        if isinstance(raw_agents, dict):
+            return raw_agents
+        if raw_agents is not None:
+            with suppress(Exception):
+                return dict(raw_agents)
+    mapping: dict[str, Any] = {}
+    if prompt_provider is not None:
+        for name in available_agents:
+            with suppress(Exception):
+                mapping[name] = prompt_provider._agent(name)
+    return mapping
+
+
+def _extract_visible_agents_map(
+    prompt_provider: Any,
+    available_agents: Sequence[str],
+) -> dict[str, Any]:
+    full_map = _extract_agents_map(prompt_provider, available_agents)
+    visible_fn = (
+        getattr(prompt_provider, "visible_agent_names", None)
+        if prompt_provider is not None
+        else None
     )
-    return outcome
+    if callable(visible_fn):
+        with suppress(Exception):
+            visible_names = set(visible_fn())
+            return {name: agent for name, agent in full_map.items() if name in visible_names}
+    return full_map
+
+
+def _build_register_agent_fn(
+    prompt_provider: Any,
+    agents_map: dict[str, Any],
+    available_agents: list[str],
+    meta: dict[str, Any],
+) -> Callable[[str, Any], None] | None:
+    reg_method = getattr(prompt_provider, "register_agent", None) if prompt_provider is not None else None
+    raw_agents = getattr(prompt_provider, "_agents", None) if prompt_provider is not None else None
+    if not callable(reg_method) and not isinstance(raw_agents, dict):
+        return None
+
+    def _register(name: str, remote_agent: Any) -> None:
+        if callable(reg_method):
+            reg_method(name, remote_agent)
+        elif isinstance(raw_agents, dict):
+            raw_agents[name] = remote_agent
+        apply_registry = getattr(prompt_provider, "_apply_agent_registry", None)
+        if callable(apply_registry):
+            apply_registry()
+        agents_map[name] = remote_agent
+        if name not in available_agents:
+            available_agents.append(name)
+        meta["available_agents"] = list(dict.fromkeys([*available_agents, name]))
+
+    return _register
+
+
+async def _live_a2a(payload: A2ACommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    from fast_agent.commands.handlers import a2a as a2a_handlers
+    from fast_agent.ui.live.a2a_sheet import (
+        A2AAgentSheet,
+        A2AConnectFormInput,
+        A2ASheetResult,
+    )
+
+    if payload.error:
+        outcome = CommandOutcome()
+        outcome.add_message(payload.error, channel="error", right_info="a2a")
+        return outcome
+
+    provider = args.prompt_provider if args.prompt_provider is not None else args.context.agent_provider
+    agents_map = _extract_agents_map(provider, args.available_agents)
+    register_agent = _build_register_agent_fn(
+        provider, agents_map, args.available_agents, args.meta
+    )
+
+    raw_tokens = args.raw_input.strip().split()
+    is_bare_a2a = (not (payload.action or "").strip()) or (
+        len(raw_tokens) == 1 and raw_tokens[0].lower() == "/a2a"
+    )
+    is_interactive_connect = (
+        payload.action == "connect"
+        and not (payload.argument or "").strip()
+        and not args.is_turn_active_fn()
+    )
+
+    if (
+        (is_bare_a2a or is_interactive_connect)
+        and isinstance(args.context.io, LiveCommandIO)
+        and args.context.io.has_sheet_host
+    ):
+
+        def _current_summaries() -> list[a2a_handlers.A2AAgentSummary]:
+            visible_map = _extract_visible_agents_map(provider, args.available_agents)
+            return a2a_handlers.list_a2a_agent_summaries(visible_map)
+
+        async def _refresh_summaries() -> list[a2a_handlers.A2AAgentSummary]:
+            return _current_summaries()
+
+        async def _reset_fn(target_agent: str) -> str | None:
+            if args.is_turn_active_fn():
+                raise RuntimeError("Wait for the active turn to finish before resetting A2A state.")
+            cur_map = _extract_agents_map(provider, args.available_agents)
+            remote = cur_map.get(target_agent)
+            if remote is None or not hasattr(remote, "reset_a2a_state"):
+                raise RuntimeError(f"Agent '{target_agent}' is not an A2A agent.")
+            remote.reset_a2a_state()
+            return f"● reset a2a state for {target_agent}"
+
+        async def _connect_fn(form: A2AConnectFormInput) -> str | None:
+            if args.is_turn_active_fn():
+                raise RuntimeError(
+                    "Wait for the active turn to finish before connecting a new A2A agent."
+                )
+            if register_agent is None:
+                raise RuntimeError("A2A agent registration is unavailable in this session.")
+            cur_map = _extract_agents_map(provider, args.available_agents)
+            existing = set(args.available_agents) | set(cur_map.keys())
+            connect_out, remote = await a2a_handlers.connect_a2a_remote_agent(
+                request=form.request,
+                existing_names=existing,
+                register_agent=register_agent,
+                auth_token=form.auth_token,
+            )
+            if remote is None:
+                err = (
+                    connect_out.messages[0].plain_text()
+                    if connect_out.messages
+                    else "Unable to connect to A2A agent."
+                )
+                raise RuntimeError(err)
+            _refresh_live_agents(provider, args.current_agent, connect_out, args.meta)
+            target_name = connect_out.switch_agent or form.name
+            if target_name:
+                avail = list(args.meta.get("available_agents") or args.available_agents)
+                if target_name not in avail:
+                    avail.append(target_name)
+                args.meta["available_agents"] = avail
+            return target_name
+
+        sheet_kwargs: dict[str, Any] = {
+            "refresh_summaries": _refresh_summaries,
+            "reset_fn": _reset_fn,
+            "connect_fn": _connect_fn,
+            "open_connect": is_interactive_connect,
+        }
+        if "is_turn_active" in inspect.signature(A2AAgentSheet.__init__).parameters:
+            sheet_kwargs["is_turn_active"] = args.is_turn_active_fn
+
+        sheet = A2AAgentSheet(_current_summaries(), **sheet_kwargs)
+        res = await args.context.io.run_sheet(sheet)
+        outcome = CommandOutcome()
+        if isinstance(res, A2ASheetResult) and res.action in ("switch_agent", "connected"):
+            still_active = args.is_turn_active_fn()
+            _refresh_live_agents(provider, args.current_agent, outcome, args.meta)
+            avail = list(args.meta.get("available_agents") or args.available_agents)
+            if res.agent_name not in avail:
+                avail.append(res.agent_name)
+            args.meta["available_agents"] = avail
+            if still_active:
+                outcome.switch_agent = None
+                args.meta["requeue_text"] = f"@{res.agent_name}"
+                if res.action == "switch_agent":
+                    outcome.add_message(
+                        f"Queued switch to @{res.agent_name} for next turn.",
+                        channel="info",
+                        right_info="a2a",
+                    )
+            else:
+                outcome.switch_agent = res.agent_name
+                outcome.requires_refresh = True
+                if res.action == "switch_agent":
+                    outcome.add_message(
+                        f"Switched agent to {res.agent_name}.",
+                        channel="info",
+                        right_info="a2a",
+                    )
+        return outcome
+
+    action_name = payload.action or "list"
+    visible_agents_map = (
+        _extract_visible_agents_map(provider, args.available_agents)
+        if action_name == "list"
+        else agents_map
+    )
+    out = await a2a_handlers.handle_a2a(
+        action=action_name,
+        argument=payload.argument,
+        error=payload.error,
+        current_agent=args.current_agent,
+        agents_map=visible_agents_map,
+        available_names=list(dict.fromkeys([*args.available_agents, *agents_map.keys()])),
+        register_agent=register_agent,
+    )
+    if out.requires_refresh:
+        _refresh_live_agents(provider, args.current_agent, out, args.meta)
+        if out.switch_agent:
+            avail = list(args.meta.get("available_agents") or args.available_agents)
+            if out.switch_agent not in avail:
+                avail.append(out.switch_agent)
+            args.meta["available_agents"] = avail
+    return out
+
+
+async def _live_model_switch(
+    payload: ModelSwitchCommand,
+    args: _LiveDispatchArgs,
+) -> CommandOutcome | None:
+    effective_payload = payload
+    live_io = args.context.io if isinstance(args.context.io, LiveCommandIO) else None
+
+    if not (payload.value or "").strip() and (args.is_turn_active or args.is_turn_active_fn()):
+        initial_provider: str | None = None
+        default_model: str | None = None
+        if args.prompt_provider is not None:
+            with suppress(Exception):
+                agent_obj = args.prompt_provider._agent(args.current_agent)
+                llm = getattr(agent_obj, "llm", None)
+                if llm is not None:
+                    prov = getattr(llm, "provider", None)
+                    initial_provider = getattr(prov, "config_name", None) or (
+                        str(prov) if prov else None
+                    )
+                    default_model = getattr(llm, "model_name", None)
+        if default_model is None and args.store is not None:
+            default_model = args.store.world.model
+
+        if live_io is not None:
+            selected = await live_io.prompt_model_selection(
+                initial_provider=initial_provider,
+                default_model=default_model,
+                is_turn_active=args.is_turn_active_fn,
+            )
+        else:
+            selected = await args.context.io.prompt_model_selection(
+                initial_provider=initial_provider,
+                default_model=default_model,
+            )
+        if not selected or not selected.strip():
+            outcome = CommandOutcome()
+            outcome.add_message("Model switch cancelled.", channel="warning", right_info="model")
+            return outcome
+
+        cleaned_spec = selected.strip()
+        still_active = args.is_turn_active_fn()
+        if still_active:
+            queued_cmd = f"/model switch {cleaned_spec}"
+            args.meta["requeue_text"] = queued_cmd
+            outcome = CommandOutcome()
+            outcome.add_message(
+                f"○ {queued_cmd} queued · applies next turn",
+                channel="info",
+                right_info="model",
+            )
+            return outcome
+        effective_payload = ModelSwitchCommand(value=cleaned_spec)
+
+    out = await dispatch_standard_command_payload(
+        effective_payload,
+        context=args.context,
+        prompt_provider=args.prompt_provider,
+        current_agent=args.current_agent,
+        quiet_send_func=args.quiet_send_func,
+        on_agents_refreshed=lambda res: _refresh_live_agents(
+            args.prompt_provider, args.current_agent, res, args.meta
+        ),
+        on_history_mutated=lambda agent_name: _rehydrate_store_from_agent(
+            args.prompt_provider, agent_name, args.store, args.reducer
+        ),
+        on_history_cleared_all=lambda _agent_name: _clear_transcript(args.store, args.reducer),
+    )
+    if out is not None and not any(m.channel == "error" for m in out.messages):
+        switched_spec = (effective_payload.value or "").strip()
+        if not switched_spec and live_io is not None and live_io._last_selected_model:
+            switched_spec = live_io._last_selected_model
+        if switched_spec:
+            if live_io is not None:
+                live_io.record_recent_model(switched_spec)
+            elif args.store is not None:
+                args.store.record_recent_model(switched_spec)
+    return out
 
 
 async def _live_unknown_command(payload: UnknownCommand, args: _LiveDispatchArgs) -> CommandOutcome:
@@ -2728,6 +3586,7 @@ _LIVE_PAYLOAD_OVERRIDES: dict[type[CommandPayload], _LivePayloadHandler] = {
     McpConnectCommand: _live_mcp_connect,
     EventsCommand: _live_events,
     ListToolsCommand: _live_list_tools,
+    ModelSwitchCommand: _live_model_switch,
     AttachCommand: _live_attach,
     A2ACommand: _live_a2a,
     UnknownCommand: _live_unknown_command,
@@ -2751,10 +3610,12 @@ async def _execute_payload(
     reducer: Any | None = None,
     quiet_send_func: Callable[[Any, str], Awaitable[str]] | None = None,
     is_turn_active: bool = False,
+    is_turn_active_fn: Callable[[], bool] | None = None,
     mode: Literal["workbench", "stream"] = "stream",
     extra_meta: dict[str, Any] | None = None,
 ) -> CommandOutcome | None:
     meta = extra_meta if extra_meta is not None else {}
+    live_active_fn = is_turn_active_fn if is_turn_active_fn is not None else (lambda: is_turn_active)
     override = _LIVE_PAYLOAD_OVERRIDES.get(type(payload))
     if override is not None:
         return await override(
@@ -2769,6 +3630,7 @@ async def _execute_payload(
                 reducer=reducer,
                 quiet_send_func=quiet_send_func,
                 is_turn_active=is_turn_active,
+                is_turn_active_fn=live_active_fn,
                 mode=mode,
                 meta=meta,
             ),

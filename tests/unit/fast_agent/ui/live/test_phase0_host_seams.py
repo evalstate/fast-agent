@@ -294,7 +294,7 @@ async def test_workbench_sheet_first_key_routing_delivers_priority_keys_to_sheet
         ("/compact", "DEFER"),
         ("/clear", "DEFER"),
         ("/session new", "DEFER"),
-        ("/tools select", "DEFER"),
+        ("/tools select", "IMMEDIATE"),
         ("/tools cache refresh", "DEFER"),
         ("/mcp connect srv", "DEFER"),
         ("!ls", "DEFER"),

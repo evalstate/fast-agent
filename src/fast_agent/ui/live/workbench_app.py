@@ -632,6 +632,7 @@ class WorkbenchApp(App[str | None]):
         Binding("f9", "cycle_web_fetch", "Web fetch", show=False, priority=True),
         Binding("ctrl+y", "copy_latest", "Copy latest", show=False, priority=True),
         Binding("alt+y", "open_copy_picker", "Copy picker", show=False, priority=True),
+        Binding("alt+t", "stage_tools", "Stage tools", show=False, priority=True),
         Binding("ctrl+l", "force_redraw", "Clear screen", show=False, priority=True),
         Binding("alt+r", "force_redraw", "Reflow", show=False, priority=True),
         Binding("ctrl+p", "find_file", "Find file", show=False, priority=True),
@@ -660,6 +661,7 @@ class WorkbenchApp(App[str | None]):
             "copy_latest",
             "open_copy_picker",
             "copy_picker",
+            "stage_tools",
             "handle_ctrl_d",
             "scroll_transcript_page",
             "scroll_transcript_lines",
@@ -688,6 +690,9 @@ class WorkbenchApp(App[str | None]):
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if self._open_sheet() is not None and action in self._SHEET_BLOCKED_APP_ACTIONS:
             return False
+        if action == "stage_tools":
+            if self._suspended_for_shell:
+                return False
         if action == "open_external_editor":
             if self._suspended_for_shell:
                 return False
@@ -807,6 +812,7 @@ class WorkbenchApp(App[str | None]):
         self._resize_post_pending: bool = False
         self._stopping: bool = False
         self._suspended_for_shell: bool = False
+        self._tool_staging_in_flight: bool = False
         self._restore_sighup: Callable[[], None] | None = None
         self._tty_control_writer_cm: Any | None = None
         self._suppress_hc_enter_until: float = 0.0
@@ -1643,6 +1649,18 @@ class WorkbenchApp(App[str | None]):
             return ""
         return self.query_one("#live-composer", LiveComposer).text
 
+    def get_caret(self) -> int:
+        if not self._ui_mounted:
+            return 0
+        return self.query_one("#live-composer", LiveComposer).get_caret()
+
+    def set_buffer_with_caret(self, text: str, caret: int | None = None) -> None:
+        if not self._ui_mounted:
+            return
+        comp = self.query_one("#live-composer", LiveComposer)
+        comp.apply_external_edit(text, caret)
+        comp.focus_input()
+
     def set_agents(
         self,
         agents: Sequence[str],
@@ -1752,10 +1770,13 @@ class WorkbenchApp(App[str | None]):
             mode="workbench",
             command_io=self.command_io,
             is_turn_active=self.is_turn_active,
+            is_turn_active_fn=lambda: self.is_turn_active,
         )
         self.current_agent = self.controller.current_agent
         self.available_agents = list(self.controller.available_agents)
-        if not outcome.handled and forwarded is None:
+        if outcome.requeue_text:
+            self._enqueue_or_run(outcome.requeue_text)
+        elif not outcome.handled and forwarded is None:
             self._enqueue_or_run(raw_line)
         elif forwarded is not None:
             self._enqueue_or_run(forwarded)
@@ -2192,6 +2213,101 @@ class WorkbenchApp(App[str | None]):
                 comp.insert_token_at_cursor(result.token)
                 self.completion_adapter.record_mentioned(result.path)
                 comp.focus_input()
+
+    def action_stage_tools(self) -> None:
+        if (
+            self._open_sheet() is not None
+            or self._suspended_for_shell
+            or self._tool_staging_in_flight
+        ):
+            return
+        self._tool_staging_in_flight = True
+        self.run_worker(self._run_tool_staging_sheet(), exclusive=False)
+
+    async def _run_tool_staging_sheet(self) -> None:
+        try:
+            if not self._ui_mounted:
+                return
+            try:
+                comp = self.query_one("#live-composer", LiveComposer)
+            except NoMatches:
+                return
+
+            comp.dismiss_completion_menu()
+            opened_agent = self.current_agent
+            pre_open_draft = comp.text
+            pre_open_caret = comp.get_caret()
+
+            from fast_agent.ui.live.command_io import (
+                build_live_tool_capability_sheet,
+                format_tool_staging_toast,
+                resolve_live_tool_replace_partial,
+                tool_sheet_has_disabled_plugin_tools,
+                tool_sheet_has_stageable_tools,
+            )
+            from fast_agent.ui.prompt.attachment_tokens import restage_tool_mentions
+            from fast_agent.ui.tool_capabilities import ToolStagingResult
+
+            sheet = await build_live_tool_capability_sheet(
+                self.prompt_provider,
+                opened_agent,
+                store=self.store,
+                intent="stage",
+                draft=pre_open_draft,
+                caret=pre_open_caret,
+                is_turn_active=lambda: self.is_turn_active,
+            )
+            if (
+                not self._ui_mounted
+                or self._open_sheet() is not None
+                or self._suspended_for_shell
+                or self.current_agent != opened_agent
+            ):
+                return
+
+            if sheet is None or not tool_sheet_has_stageable_tools(sheet):
+                msg = (
+                    "no stageable tools · /tools to enable plugins"
+                    if tool_sheet_has_disabled_plugin_tools(sheet)
+                    else "no stageable tools on current agent"
+                )
+                self.set_toast(msg)
+                return
+
+            res = await self.run_sheet(sheet)
+            if (
+                isinstance(res, ToolStagingResult)
+                and (res.added or res.removed)
+                and self._ui_mounted
+                and self.current_agent == opened_agent
+            ):
+                with suppress(NoMatches):
+                    comp = self.query_one("#live-composer", LiveComposer)
+                    live_draft = comp.text
+                    live_caret = comp.get_caret()
+                    replace_partial = resolve_live_tool_replace_partial(
+                        sheet,
+                        pre_open_draft,
+                        live_draft,
+                        added=res.added,
+                    )
+                    new_draft, new_caret = restage_tool_mentions(
+                        live_draft,
+                        live_caret,
+                        added=res.added,
+                        removed=res.removed,
+                        replace_partial=replace_partial,
+                    )
+                    comp.apply_external_edit(new_draft, new_caret)
+                    comp.focus_input()
+                toast = format_tool_staging_toast(res)
+                if toast:
+                    self.set_toast(toast)
+            elif self._ui_mounted:
+                with suppress(NoMatches):
+                    self.query_one("#live-composer", LiveComposer).focus_input()
+        finally:
+            self._tool_staging_in_flight = False
 
     def action_search_history(self) -> None:
         if self._open_sheet() is not None:

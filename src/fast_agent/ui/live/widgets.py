@@ -3732,6 +3732,10 @@ class LiveComposer(Widget):
             self._refresh_top_rule()
             self._update_prompt(ta.text)
 
+    def get_caret(self) -> int:
+        ta = self.query_one("#composer-input", _ComposerTextArea)
+        return self._cursor_offset(ta)
+
     def apply_external_edit(self, value: str, cursor: int | None = None) -> None:
         ta = self.query_one("#composer-input", _ComposerTextArea)
         self._menu_idx = None

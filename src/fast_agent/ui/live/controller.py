@@ -716,6 +716,28 @@ class LiveSessionController:
 
     def attach_view(self, view: LiveFrontendView | None) -> None:
         self.active_view = view
+        if view is not None:
+            session = getattr(view, "session", None)
+            if session is not None and hasattr(session, "set_tool_sheet_builder"):
+                session.set_tool_sheet_builder(self.build_tool_capability_sheet)
+
+    async def build_tool_capability_sheet(
+        self,
+        draft: str,
+        caret: int,
+        *,
+        intent: Literal["explore", "stage"] = "stage",
+    ) -> Any:
+        from fast_agent.ui.live.command_io import build_live_tool_capability_sheet
+
+        return await build_live_tool_capability_sheet(
+            self.prompt_provider,
+            self.current_agent,
+            store=self.store,
+            intent=intent,
+            draft=draft,
+            caret=caret,
+        )
 
     def sync_world(self) -> None:
         if self.prompt_provider is None:
@@ -866,6 +888,25 @@ class LiveSessionController:
             view.set_image_paste_enabled(
                 supports_live_image_paste(self.prompt_provider, self.current_agent)
             )
+        if outcome.tool_staging is not None and view is not None:
+            staging = outcome.tool_staging
+            if staging.added or staging.removed:
+                from fast_agent.ui.prompt.attachment_tokens import restage_tool_mentions
+
+                draft = view.get_buffer()
+                get_caret = getattr(view, "get_caret", None)
+                caret = int(get_caret()) if callable(get_caret) else len(draft)
+                new_draft, new_caret = restage_tool_mentions(
+                    draft,
+                    caret,
+                    added=staging.added,
+                    removed=staging.removed,
+                )
+                set_buf_with_caret = getattr(view, "set_buffer_with_caret", None)
+                if callable(set_buf_with_caret):
+                    set_buf_with_caret(new_draft, new_caret)
+                else:
+                    view.set_buffer(new_draft)
         if outcome.buffer_prefill is not None and view is not None:
             prefill = str(outcome.buffer_prefill)
             if outcome.append_prefill:
@@ -889,6 +930,7 @@ class LiveSessionController:
         mode: Literal["stream", "workbench"],
         command_io: LiveCommandIO,
         is_turn_active: bool = False,
+        is_turn_active_fn: Callable[[], bool] | None = None,
     ) -> tuple[LiveSlashOutcome, str | None]:
         outcome = await dispatch_live_slash_command(
             raw_cmd,
@@ -901,10 +943,12 @@ class LiveSessionController:
             reducer=self.reducer,
             quiet_send_func=self.quiet_send_func,
             is_turn_active=is_turn_active,
+            is_turn_active_fn=is_turn_active_fn,
             mode=mode,
         )
+        still_active = bool(is_turn_active_fn()) if is_turn_active_fn is not None else is_turn_active
         forwarded = self.apply_slash_outcome(
-            outcome, command_io=command_io, from_mid_turn=is_turn_active
+            outcome, command_io=command_io, from_mid_turn=still_active
         )
         return outcome, forwarded
 
@@ -914,9 +958,14 @@ class LiveSessionController:
         *,
         mode: Literal["stream", "workbench"],
         command_io: LiveCommandIO,
+        is_turn_active_fn: Callable[[], bool] | None = None,
     ) -> LiveSlashOutcome:
         outcome, _ = await self.dispatch_slash(
-            raw_cmd, mode=mode, command_io=command_io, is_turn_active=True
+            raw_cmd,
+            mode=mode,
+            command_io=command_io,
+            is_turn_active=True,
+            is_turn_active_fn=is_turn_active_fn,
         )
         return outcome
 
@@ -928,6 +977,7 @@ class LiveSessionController:
         command_io: LiveCommandIO,
         cancel_uncancels_task: bool = False,
         is_turn_active: bool = False,
+        is_turn_active_fn: Callable[[], bool] | None = None,
     ) -> int:
         """Execute one live user/wake turn or slash command end-to-end."""
         if isinstance(raw_input, str):
@@ -946,6 +996,7 @@ class LiveSessionController:
                     reducer=self.reducer,
                     quiet_send_func=self.quiet_send_func,
                     is_turn_active=is_turn_active,
+                    is_turn_active_fn=is_turn_active_fn,
                     mode=mode,
                 )
                 forwarded = self.apply_slash_outcome(

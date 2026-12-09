@@ -9,9 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from rich.text import Text
 
-from fast_agent.a2a.config import A2AAgentConfig
-from fast_agent.a2a.connect import parse_a2a_connect_arguments
-from fast_agent.agents.agent_types import AgentConfig, AgentType
+from fast_agent.agents.agent_types import AgentType
 from fast_agent.command_actions import (
     PluginCommandActionContext,
     PluginCommandActionRegistry,
@@ -20,6 +18,7 @@ from fast_agent.command_actions import (
     PluginRuntimeFacade,
 )
 from fast_agent.command_actions.config import normalize_plugin_command_name
+from fast_agent.commands.handlers import a2a as a2a_handlers
 from fast_agent.commands.handlers import agent_cards as agent_card_handlers
 from fast_agent.commands.handlers import compact as compact_handlers
 from fast_agent.commands.handlers import history as history_handlers
@@ -473,29 +472,19 @@ async def _dispatch_catalog_payload(
     return result
 
 
-def _default_a2a_agent_name(existing: set[str]) -> str:
-    base = "a2a_remote"
-    if base not in existing:
-        return base
-    index = 2
-    while f"{base}_{index}" in existing:
-        index += 1
-    return f"{base}_{index}"
-
-
-def _print_a2a_help() -> None:
-    rich_print("[bold]A2A commands[/bold]")
-    for line in [
-        "/a2a list",
-        "/a2a status [agent]",
-        "/a2a tasks [agent]",
-        "/a2a card [agent]",
-        "/a2a transport [agent]",
-        "/a2a reset [agent]",
-        "/a2a connect <url> [--transport JSONRPC|HTTP+JSON] [--name NAME] [--card-path PATH] [--oauth|--no-oauth]",
-        "/a2a help",
-    ]:
-        rich_print(f"  {line}")
+def _print_a2a_outcome(outcome: CommandOutcome) -> None:
+    for message in outcome.messages:
+        if message.title:
+            rich_print(f"[bold]{message.title}[/bold]")
+        for line in message.plain_text().splitlines():
+            if message.channel == "error":
+                rich_print(f"[red]{line}[/red]")
+            elif message.channel == "warning":
+                rich_print(f"[yellow]{line}[/yellow]")
+            elif message.channel == "info" and not line.startswith(" "):
+                rich_print(f"[green]{line}[/green]")
+            else:
+                rich_print(line)
 
 
 async def _dispatch_a2a_payload(
@@ -505,157 +494,33 @@ async def _dispatch_a2a_payload(
     if not isinstance(payload, A2ACommand):
         return None
 
-    result = DispatchResult(handled=True)
-    if payload.error:
-        rich_print(f"[red]{payload.error}[/red]")
-        return result
-
-    if payload.action in {"help", "?", "-h", "--help", "commands"}:
-        _print_a2a_help()
-        return result
-
-    if payload.action == "list":
-        names = sorted(
-            name
-            for name in req.available_agents_set
-            if req.owner.agent_types.get(name) == AgentType.A2A
-        )
-        if not names:
-            rich_print("[yellow]No A2A agents are currently registered.[/yellow]")
-            return result
-        rich_print("[bold]A2A agents[/bold]")
-        for name in names:
-            rich_print(f"  • {name}")
-        return result
-
-    if payload.action == "connect":
-        return await _dispatch_a2a_connect_payload(payload, req)
-
-    if payload.action in {"status", "tasks", "card", "reset", "transport"}:
-        from fast_agent.a2a.remote_agent import A2ARemoteAgent
-
-        target = payload.argument or req.agent
-        remote_agent = req.owner._get_agent_or_warn(req.prompt_provider, target)
-        if remote_agent is None:
-            return result
-        if not isinstance(remote_agent, A2ARemoteAgent):
-            rich_print(f"[red]Agent '{target}' is not an A2A agent.[/red]")
-            return result
-        return _dispatch_a2a_existing_agent_action(
-            remote_agent,
-            action=payload.action,
-            target=target,
-        )
-
-    rich_print(f"[red]Unknown /a2a action: {payload.action}[/red]")
-    return result
-
-
-async def _dispatch_a2a_connect_payload(
-    payload: A2ACommand,
-    req: _DispatchRequest,
-) -> DispatchResult:
-    result = DispatchResult(handled=True)
-    request, error = parse_a2a_connect_arguments(payload.argument)
-    if error or request is None:
-        rich_print(f"[red]{error}[/red]")
-        return result
-
-    name = request.name or _default_a2a_agent_name(req.available_agents_set)
-    if name in req.available_agents_set:
-        rich_print(f"[red]Agent '{name}' already exists. Choose --name NAME.[/red]")
-        return result
-
-    from fast_agent.a2a.remote_agent import A2ARemoteAgent
-
-    remote_agent = A2ARemoteAgent(
-        config=AgentConfig(name=name, agent_type=AgentType.A2A, use_history=True),
-        a2a_config=A2AAgentConfig(
-            url=request.url,
-            transport=request.transport,
-            auth=request.auth,
-            relative_card_path=request.relative_card_path,
-        ),
-    )
-    try:
-        await remote_agent.initialize()
-    except Exception as exc:
-        await remote_agent.shutdown()
-        rich_print(f"[red]Unable to connect to A2A agent: {exc}[/red]")
-        return result
-
     agents = cast("dict[str, Any]", req.prompt_provider.registered_agents())
-    agents[name] = remote_agent
-    req.prompt_provider._apply_agent_registry()
-    req.owner.agent_types[name] = AgentType.A2A
-    result.next_agent = name
-    result.available_agents = req.prompt_provider.visible_agent_names(force_include=name)
-    result.available_agents_set = set(result.available_agents)
-    rich_print(f"[green]Connected A2A agent '{name}'.[/green]")
-    rich_print(f"  URL: {request.url}")
-    rich_print(f"  Transport: {request.transport or 'auto'}")
-    if remote_agent.remote_card is not None:
-        rich_print(f"  Remote: {remote_agent.remote_card.name}")
-    return result
 
+    def _register(name: str, remote_agent: A2ARemoteAgent) -> None:
+        current_agents = cast("dict[str, Any]", req.prompt_provider.registered_agents())
+        current_agents[name] = remote_agent
+        req.prompt_provider._apply_agent_registry()
+        req.owner.agent_types[name] = AgentType.A2A
 
-def _dispatch_a2a_existing_agent_action(
-    remote_agent: A2ARemoteAgent,
-    *,
-    action: str,
-    target: str,
-) -> DispatchResult:
+    outcome = await a2a_handlers.handle_a2a(
+        action=payload.action,
+        argument=payload.argument,
+        error=payload.error,
+        current_agent=req.agent,
+        agents_map=agents,
+        available_names=req.available_agents_set,
+        all_existing_names=set(agents.keys()) | set(req.available_agents_set),
+        register_agent=_register,
+    )
+    _print_a2a_outcome(outcome)
+
     result = DispatchResult(handled=True)
-    if action == "transport":
-        diagnostics = remote_agent.diagnostics()
-        rich_print(f"[bold]A2A transport: {target}[/bold]")
-        rich_print(f"  Requested: {diagnostics.transport or 'auto'}")
-        rich_print(f"  Selected client: {diagnostics.selected_transport_class or 'uninitialized'}")
-        card = remote_agent.remote_card
-        if card is not None:
-            rich_print("  Advertised interfaces:")
-            for interface in card.supported_interfaces:
-                rich_print(
-                    f"    • {interface.protocol_binding} "
-                    f"{interface.protocol_version}: {interface.url}"
-                )
-        return result
-
-    if action == "reset":
-        remote_agent.reset_a2a_state()
-        rich_print(f"[green]Reset A2A state for {target}.[/green]")
-        return result
-
-    if action in {"status", "tasks"}:
-        diagnostics = remote_agent.diagnostics()
-        summary = remote_agent.task_status_summary()
-        title = "A2A tasks" if action == "tasks" else "A2A status"
-        rich_print(f"[bold]{title}: {target}[/bold]")
-        rich_print(f"  URL: {diagnostics.url}")
-        rich_print(f"  Transport: {diagnostics.transport or 'auto'}")
-        rich_print(f"  Remote: {diagnostics.remote_name or 'unresolved'}")
-        rich_print(f"  Context: {diagnostics.context_id or '-'}")
-        rich_print(f"  Task: {diagnostics.current_task_id or '-'}")
-        rich_print(f"  Last state: {diagnostics.last_task_state or '-'}")
-        rich_print(f"  Last event: {diagnostics.last_event_kind or '-'}")
-        rich_print(f"  Tasks: {summary.finished} finished, {summary.pending} pending")
-        if summary.pending_task_ids:
-            rich_print(f"  Pending tasks: {', '.join(summary.pending_task_ids)}")
-        rich_print(f"  Client transport: {diagnostics.selected_transport_class or '-'}")
-        return result
-
-    card = remote_agent.remote_card
-    if card is None:
-        rich_print(f"[yellow]Agent '{target}' has not resolved a remote card yet.[/yellow]")
-        return result
-    rich_print(f"[bold]A2A card: {card.name}[/bold]")
-    rich_print(f"  Description: {card.description}")
-    rich_print(f"  Version: {card.version}")
-    rich_print("  Interfaces:")
-    for interface in card.supported_interfaces:
-        rich_print(
-            f"    • {interface.protocol_binding} {interface.protocol_version}: {interface.url}"
+    if outcome.switch_agent:
+        result.next_agent = outcome.switch_agent
+        result.available_agents = req.prompt_provider.visible_agent_names(
+            force_include=outcome.switch_agent
         )
+        result.available_agents_set = set(result.available_agents)
     return result
 
 

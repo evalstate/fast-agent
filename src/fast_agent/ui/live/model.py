@@ -508,6 +508,7 @@ class SessionActivityStore:
         self.inspector_open: bool = False
         self.raw_stream_mode: bool = False
         self.discovered_tools: set[str] = set()
+        self.recent_models: list[str] = []
         self.next_sandbox_number: int = 1
         self.version: int = 0
         self._turns_by_id: dict[str, TurnRecord] = {}
@@ -553,6 +554,16 @@ class SessionActivityStore:
                 self._turns_by_id[turn_id] = candidate
                 return candidate
         return None
+
+    def record_recent_model(self, model_spec: str) -> None:
+        """Record a successfully switched model spec (deduplicated, capped at 12)."""
+        cleaned = model_spec.strip()
+        if not cleaned:
+            return
+        self.recent_models = [
+            cleaned,
+            *(m for m in self.recent_models if m != cleaned),
+        ][:12]
 
     def append_pre_turn_notice(self, notice: LifecycleNoticeItem) -> None:
         self.pre_turn_notices.append(notice)

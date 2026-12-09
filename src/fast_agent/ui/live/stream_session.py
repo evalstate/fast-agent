@@ -205,6 +205,10 @@ class TerminalInputParser:
                     events.append(KeyEvent("alt_y"))
                     idx += 2
                     continue
+                if nxt in ("t", "T"):
+                    events.append(KeyEvent("alt_t"))
+                    idx += 2
+                    continue
 
                 if nxt == "_":
                     # APC sequence (e.g. Kitty graphics ack \x1b_Gi=...;OK\x1b\\): swallow cleanly.
@@ -303,8 +307,10 @@ _CTRL_MAP: dict[str, str] = {
     "\x03": "ctrl_c",
     "\x04": "ctrl_d",
     "\x05": "ctrl_e",
+    "\x07": "ctrl_g",
     "\x0b": "ctrl_k",
     "\x0c": "ctrl_l",
+    "\x0e": "ctrl_n",
     "\x0f": "ctrl_o",
     "\x10": "ctrl_p",
     "\x12": "ctrl_r",
@@ -339,6 +345,10 @@ _CSI_MAP: dict[str, str] = {
     "\x1b[3~": "delete",
     "\x1b[5~": "pageup",
     "\x1b[6~": "pagedown",
+    "\x1b[5;3~": "alt_pageup",
+    "\x1b[6;3~": "alt_pagedown",
+    "\x1b[116;3u": "alt_t",
+    "\x1b[27;3;116~": "alt_t",
     "\x1b[13~": "f3",
     "\x1b[14~": "f4",
     "\x1b[15~": "f5",
@@ -349,6 +359,10 @@ _CSI_MAP: dict[str, str] = {
     "\x1b[21~": "f10",
     "\x1b[118;3u": "alt_v",
     "\x1b[27;3;118~": "alt_v",
+    "\x1b[103;5u": "ctrl_g",
+    "\x1b[27;5;103~": "ctrl_g",
+    "\x1b[110;5u": "ctrl_n",
+    "\x1b[27;5;110~": "ctrl_n",
     "\x1b[118;5u": "ctrl_v",
     "\x1b[27;5;118~": "ctrl_v",
     "\x1b[118;7u": "ctrl_alt_v",
@@ -538,6 +552,8 @@ class StreamSession:
         enable_clipboard_image_paste: bool = True,
         copy_fn: Callable[[str], bool] | None = None,
         prompt_mark_fn: Callable[[str], None] | None = None,
+        prompt_provider: Any = None,
+        tool_sheet_builder: Callable[[str, int], Awaitable[Any]] | None = None,
         cols: int | None = None,
         rows: int | None = None,
         glyph_mode: GlyphMode = "auto",
@@ -598,6 +614,9 @@ class StreamSession:
         self._enable_clipboard_image_paste = enable_clipboard_image_paste
         self._copy_fn = copy_fn
         self._prompt_mark_fn = prompt_mark_fn
+        self._prompt_provider = prompt_provider
+        self._tool_sheet_builder = tool_sheet_builder
+        self._tool_staging_in_flight: bool = False
 
         # Compose buffer, multiline mode, inline menu & history
         self._buffer: str = ""
@@ -713,12 +732,41 @@ class StreamSession:
     def is_turn_active(self) -> bool:
         return self._is_turn_running()
 
-    def set_buffer(self, text: str) -> None:
+    def set_tool_sheet_builder(
+        self,
+        builder: Callable[[str, int], Awaitable[Any]] | None,
+    ) -> None:
+        self._tool_sheet_builder = builder
+
+    def get_buffer(self) -> str:
+        return self._buffer
+
+    def get_caret(self) -> int:
+        return self._cursor
+
+    def set_buffer(self, text: str, caret: int | None = None) -> None:
         self._buffer = text
-        self._cursor = len(text)
+        self._cursor = len(text) if caret is None else max(0, min(caret, len(text)))
+
+    def set_buffer_with_caret(self, text: str, caret: int | None = None) -> None:
+        self._record_undo()
+        self.set_buffer(text, caret)
+        self._menu_idx = None
+        self._menu_dismissed_buf = None
+        self._force_path_menu = False
+        self._redraw(force=True)
 
     def _is_turn_running(self) -> bool:
         return self._active_turn_task is not None and not self._active_turn_task.done()
+
+    def submit_or_enqueue(self, raw_text: str) -> None:
+        """Run ``raw_text`` immediately if idle, or enqueue it behind the active turn."""
+        if self._stopping:
+            return
+        if self._is_turn_running():
+            self._enqueue_input(raw_text, source="user", sender=None)
+        else:
+            self._start_turn(raw_text)
 
     def _query_live_tty_size(self) -> os.terminal_size | None:
         for candidate_fd in (self._active_tty_fd, self._resolve_tty_fd()):
@@ -1990,6 +2038,97 @@ class StreamSession:
     def _collected_history(self) -> list[str]:
         return collect_prompt_history(self._history, self.store)
 
+    def _handle_open_tool_staging(self) -> None:
+        if (
+            self._active_sheet is not None
+            or self._elicitation_state is not None
+            or self._tool_staging_in_flight
+        ):
+            return
+        self._tool_staging_in_flight = True
+        opened_agent = self.store.world.agent_name
+        pre_open_draft = self._buffer
+        pre_open_caret = self._cursor
+        self._menu_idx = None
+        self._menu_dismissed_buf = None
+        self._force_path_menu = False
+
+        async def _stage() -> None:
+            from fast_agent.ui.live.command_io import (
+                build_live_tool_capability_sheet,
+                format_tool_staging_toast,
+                resolve_live_tool_replace_partial,
+                tool_sheet_has_disabled_plugin_tools,
+                tool_sheet_has_stageable_tools,
+            )
+            from fast_agent.ui.prompt.attachment_tokens import restage_tool_mentions
+            from fast_agent.ui.tool_capabilities import ToolStagingResult
+
+            try:
+                sheet: Any = None
+                if self._tool_sheet_builder is not None:
+                    sheet = await self._tool_sheet_builder(pre_open_draft, pre_open_caret)
+                elif self._prompt_provider is not None:
+                    sheet = await build_live_tool_capability_sheet(
+                        self._prompt_provider,
+                        opened_agent,
+                        store=self.store,
+                        intent="stage",
+                        draft=pre_open_draft,
+                        caret=pre_open_caret,
+                        is_turn_active=lambda: self.is_turn_active,
+                    )
+
+                if (
+                    self._stopping
+                    or self._active_sheet is not None
+                    or self._elicitation_state is not None
+                    or self.store.world.agent_name != opened_agent
+                ):
+                    return
+
+                if sheet is None or not tool_sheet_has_stageable_tools(sheet):
+                    msg = (
+                        "no stageable tools · /tools to enable plugins"
+                        if tool_sheet_has_disabled_plugin_tools(sheet)
+                        else "no stageable tools on current agent"
+                    )
+                    self._flash_toast(msg)
+                    self._redraw(force=True)
+                    return
+
+                res = await self.run_sheet(sheet)
+                if (
+                    isinstance(res, ToolStagingResult)
+                    and (res.added or res.removed)
+                    and not self._stopping
+                    and self.store.world.agent_name == opened_agent
+                ):
+                    live_draft = self._buffer
+                    live_caret = self._cursor
+                    replace_partial = resolve_live_tool_replace_partial(
+                        sheet,
+                        pre_open_draft,
+                        live_draft,
+                        added=res.added,
+                    )
+                    new_draft, new_caret = restage_tool_mentions(
+                        live_draft,
+                        live_caret,
+                        added=res.added,
+                        removed=res.removed,
+                        replace_partial=replace_partial,
+                    )
+                    self.set_buffer_with_caret(new_draft, new_caret)
+                    toast = format_tool_staging_toast(res)
+                    if toast:
+                        self._flash_toast(toast)
+                        self._redraw(force=True)
+            finally:
+                self._tool_staging_in_flight = False
+
+        asyncio.create_task(_stage())
+
     def _handle_open_find_file(self) -> None:
         if self._active_sheet is not None or self._elicitation_state is not None:
             return
@@ -2332,6 +2471,10 @@ class StreamSession:
 
         if not menu_candidates:
             return False
+
+        if name == "alt_t":
+            self._handle_open_tool_staging()
+            return True
 
         if name == "ctrl_a":
             if self._cursor <= 0 or self._buffer[self._cursor - 1].isspace():
@@ -2720,6 +2863,10 @@ class StreamSession:
 
         if name == "alt_y":
             self._handle_open_copy_picker()
+            return True
+
+        if name == "alt_t":
+            self._handle_open_tool_staging()
             return True
 
         if name == "escape":

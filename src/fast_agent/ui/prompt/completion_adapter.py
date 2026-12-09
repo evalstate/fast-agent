@@ -196,6 +196,7 @@ def completion_frame(
     active = candidates[sel] if sel >= 0 else (candidates[0] if candidates else None)
     is_file_ctx = active is not None and (active.kind == "file" or bool(active.rel_path))
     is_attach_ctx = active is not None and active.text.startswith("^file:")
+    is_tool_ctx = active is not None and active.text.startswith("^tool:")
     active_is_dir = active is not None and CompletionAdapter.is_directory_candidate(active)
 
     if is_file_ctx:
@@ -214,6 +215,8 @@ def completion_frame(
             hints = "Tab drill · ⏎ insert · ^A attach · Esc"
         else:
             hints = "Tab drill · ⏎ insert · ^A attach ^file: · Esc"
+    elif is_tool_ctx and len(candidates) > 4:
+        hints = "↑↓ select · Tab accept · Alt+T browse · Esc"
     elif sel >= 0:
         hints = "↑↓ select · Enter/Tab accept · Esc close"
     else:
