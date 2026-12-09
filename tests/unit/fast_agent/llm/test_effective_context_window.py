@@ -405,3 +405,59 @@ class TestMaxTokensHygiene:
         )
         assert clamped_large_prompt < 32_768
         assert clamped_large_prompt <= 65_536
+
+    @pytest.mark.asyncio
+    async def test_openai_base_url_env_triggers_custom_endpoint_behavior(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8011/v1")
+        ctx = Context(config=Settings(openai=OpenAISettings(api_key="test-key")))
+        agent = LlmAgent(AgentConfig(name="env-custom-oa"), context=ctx)
+        llm = await agent.attach_llm(ModelFactory.create_factory("openai.gpt-4.1"))
+        assert isinstance(llm, OpenAILLM)
+        assert llm._is_official_openai_endpoint() is False
+        assert llm.default_request_params.max_tokens is None
+        assert llm._should_probe_runtime_context_window() is True
+
+    @pytest.mark.asyncio
+    async def test_composed_model_query_params_round_trip_through_snapshot(self) -> None:
+        from fast_agent.session.snapshot import (
+            SessionRequestSettingsSnapshot,
+            _apply_request_settings_to_model_spec,
+        )
+
+        spec = (
+            "generic./tmp/Qwen4-35B-A3B"
+            "?profile=qwen/qwen4-35b-a3b"
+            "&context_window=128k"
+            "&replay_reasoning=false"
+            "&reasoning=xhigh"
+            "&streaming_timeout=900"
+        )
+        resolved = ModelFactory.resolve_model_spec(spec)
+        agent = LlmAgent(AgentConfig(name="composed"), context=Context())
+        llm = await agent.attach_llm(ModelFactory.create_factory(spec))
+        assert isinstance(llm, OpenAILLM)
+        assert llm._explicit_context_window == 128_000
+        assert llm._replay_reasoning is False
+        assert llm.default_request_params.streaming_timeout == 900.0
+        assert llm.usage_accumulator is not None
+        assert llm.usage_accumulator.context_window_size == 128_000
+
+        roundtripped = _apply_request_settings_to_model_spec(
+            spec,
+            SessionRequestSettingsSnapshot(
+                streaming_timeout=900.0,
+                streaming_timeout_configured=True,
+            ),
+            llm,
+        )
+        assert roundtripped is not None
+        reparsed = ModelFactory.resolve_model_spec(roundtripped)
+        assert reparsed.provider == resolved.provider
+        assert reparsed.wire_model_name == resolved.wire_model_name
+        assert reparsed.profile_name == "qwen/qwen4-35b-a3b"
+        assert reparsed.model_config.context_window == 128_000
+        assert reparsed.model_config.replay_reasoning is False
+        assert reparsed.model_config.reasoning_effort == resolved.model_config.reasoning_effort
+        assert reparsed.model_config.streaming_timeout == 900.0

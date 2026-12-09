@@ -555,7 +555,7 @@ class OpenAILLM(
         """Initialize OpenAI-specific default parameters"""
         profile = self.provider_profile
         if profile is None:
-            if self.provider == Provider.OPENAI and is_custom_openai_base_url(self._base_url()):
+            if self.provider == Provider.OPENAI and not self._is_official_openai_endpoint():
                 chosen_model = self._resolve_default_model_name(
                     kwargs.get("model"), DEFAULT_OPENAI_MODEL
                 )
@@ -699,16 +699,18 @@ class OpenAILLM(
         """Allow subclasses to suppress streamed reasoning display."""
         return True
 
+    def _effective_openai_base_url(self) -> str | None:
+        base_url = self._base_url()
+        if base_url:
+            return base_url
+        if type(self) is OpenAILLM and self.provider == Provider.OPENAI:
+            return os.getenv("OPENAI_BASE_URL")
+        return None
+
     def _is_official_openai_endpoint(self) -> bool:
         if type(self) is not OpenAILLM or self.provider != Provider.OPENAI:
             return False
-        base_url = self._base_url() or os.getenv("OPENAI_BASE_URL")
-        if not base_url:
-            return True
-        from urllib.parse import urlsplit
-
-        hostname = urlsplit(base_url.strip()).hostname
-        return hostname is not None and hostname.casefold() == "api.openai.com"
+        return not is_custom_openai_base_url(self._effective_openai_base_url())
 
     def _uses_custom_endpoint_reasoning_shaping(self) -> bool:
         return self.provider == Provider.GENERIC or (
@@ -1883,7 +1885,9 @@ class OpenAILLM(
         if self.provider == Provider.GENERIC:
             return bool(self._base_url())
         if self.provider == Provider.OPENAI:
-            return is_custom_openai_base_url(self._base_url())
+            return not self._is_official_openai_endpoint() and bool(
+                self._effective_openai_base_url()
+            )
         return False
 
     async def _ensure_runtime_context_window(self, model_name: str) -> None:
@@ -1891,7 +1895,7 @@ class OpenAILLM(
             self._runtime_context_window_probed = True
             return
         self._runtime_context_window_probed = True
-        base_url = self._base_url()
+        base_url = self._effective_openai_base_url()
         if not base_url:
             return
         try:

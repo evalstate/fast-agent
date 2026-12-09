@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 import yaml
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -671,9 +671,12 @@ class LoadedModelOverlay:
             return None if metadata.reasoning == "off" else metadata.reasoning
         if self.provider in _OPENAI_COMPATIBLE_REASONING_REPLAY_PROVIDERS:
             return "reasoning_content"
-        if self.provider == Provider.OPENAI and self.manifest.connection.base_url:
-            hostname = urlsplit(self.manifest.connection.base_url.strip()).hostname
-            if hostname is None or hostname.casefold() != "api.openai.com":
+        if self.provider == Provider.OPENAI:
+            from fast_agent.llm.provider.openai.runtime_context_window import (
+                is_custom_openai_base_url,
+            )
+
+            if is_custom_openai_base_url(self.manifest.connection.base_url):
                 return "reasoning_content"
         return None
 
