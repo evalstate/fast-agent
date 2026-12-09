@@ -144,6 +144,7 @@ class ModelUrlDiscoveredModel:
 class _EndpointModelMetaPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    n_ctx: object = None
     n_ctx_train: object = None
 
 
@@ -159,7 +160,11 @@ class _EndpointModelPayload(BaseModel):
     id: str | None = None
     owned_by: str | None = None
     root: str | None = None
+    max_input_tokens: object = None
+    max_prompt_tokens: object = None
     max_model_len: object = None
+    n_ctx: object = None
+    context_length: object = None
     aliases: list[str] | None = None
     meta: _EndpointModelMetaPayload | None = None
     status: _EndpointModelStatusPayload | str | None = None
@@ -631,6 +636,15 @@ def build_ephemeral_model_url_overlay(
         if discovered.max_output_tokens is not None
         else None
     )
+    default_max_tokens = (
+        discovered.max_output_tokens
+        if (
+            discovered.server_kind == "llamacpp"
+            and discovered.max_output_tokens is not None
+            and 0 < discovered.max_output_tokens < runtime_params.context_window
+        )
+        else None
+    )
     manifest = ModelOverlayManifest(
         name=resolved_name,
         provider=catalog.auth.provider,
@@ -641,7 +655,7 @@ def build_ephemeral_model_url_overlay(
             auth=conn_auth,
             api_key_env=conn_api_key_env,
         ),
-        defaults=ModelOverlayDefaults(max_tokens=clamped_live_max_output),
+        defaults=ModelOverlayDefaults(max_tokens=default_max_tokens),
         metadata=ModelOverlayMetadata(
             context_window=runtime_params.context_window,
             max_output_tokens=clamped_live_max_output,
@@ -725,12 +739,20 @@ def _parse_models_payload(payload: object) -> tuple[ModelUrlModelListing, ...]:
             if isinstance(parsed.status, str)
             else (parsed.status.value if parsed.status is not None else None)
         )
+        resolved_max_model_len = (
+            positive_int_or_none(parsed.max_input_tokens)
+            or positive_int_or_none(parsed.max_prompt_tokens)
+            or positive_int_or_none(parsed.max_model_len)
+            or positive_int_or_none(parsed.n_ctx)
+            or positive_int_or_none(parsed.context_length)
+            or positive_int_or_none(parsed.meta.n_ctx if parsed.meta is not None else None)
+        )
         models.append(
             ModelUrlModelListing(
                 model_id=model_id,
                 owned_by=strip_to_none(parsed.owned_by),
                 root=strip_to_none(parsed.root),
-                max_model_len=positive_int_or_none(parsed.max_model_len),
+                max_model_len=resolved_max_model_len,
                 training_context_window=positive_int_or_none(
                     parsed.meta.n_ctx_train if parsed.meta is not None else None
                 ),

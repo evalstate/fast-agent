@@ -1,4 +1,5 @@
 import math
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from importlib import import_module
@@ -115,6 +116,7 @@ _SINGLE_VALUE_MODEL_QUERY_KEYS = (
     "ptc_names",
     "compaction",
     "compact_at",
+    "context_window",
 )
 _STRUCTURED_TOOL_QUERY_KEYS = (
     "structured_tools",
@@ -216,6 +218,7 @@ class ModelConfig(BaseModel):
     ptc_names: PtcFunctionNames | None = None
     compaction: CompactionMode | None = None
     compact_at: CompactAt | None = None
+    context_window: int | None = None
     transport: TransportSetting | None = None
     service_tier: ServiceTierSetting | None = None
     web_search: bool | None = None
@@ -252,6 +255,7 @@ class ModelQueryOverrides:
     ptc_names: PtcFunctionNames | None = None
     compaction: CompactionMode | None = None
     compact_at: CompactAt | None = None
+    context_window: int | None = None
     transport: TransportSetting | None = None
     service_tier: ServiceTierSetting | None = None
     web_search: bool | None = None
@@ -704,6 +708,7 @@ def _parse_query_overrides(
         ptc_names=_parse_ptc_names_query(query_params, model_spec),
         compaction=_parse_compaction_query(query_params, model_spec),
         compact_at=_parse_compact_at_query(query_params, model_spec),
+        context_window=_parse_context_window_query(query_params, model_spec),
         transport=_parse_transport_query(query_params, model_spec),
         service_tier=_parse_service_tier_query(query_params, model_spec),
         web_search=web_tool_overrides["web_search"],
@@ -1010,6 +1015,32 @@ def _parse_compact_at_query(query_params: ModelQueryPairs, model_spec: str) -> C
         return CompactAt.parse(raw_value)
     except ValueError as exc:
         raise ModelConfigError(f"{exc} in '{model_spec}'.") from exc
+
+
+_CONTEXT_WINDOW_QUERY_RE = re.compile(r"(\d+)(ki|mi|k|m)?")
+_CONTEXT_WINDOW_MULTIPLIERS = {
+    None: 1,
+    "k": 1_000,
+    "m": 1_000_000,
+    "ki": 1_024,
+    "mi": 1_048_576,
+}
+
+
+def _parse_context_window_query(query_params: ModelQueryPairs, model_spec: str) -> int | None:
+    if not _has_query_key(query_params, "context_window"):
+        return None
+    raw_value = _collect_query_values(query_params, ("context_window",))[-1]
+    cleaned = raw_value.strip().lower().replace("_", "")
+    match = _CONTEXT_WINDOW_QUERY_RE.fullmatch(cleaned)
+    if match:
+        tokens = int(match.group(1)) * _CONTEXT_WINDOW_MULTIPLIERS[match.group(2)]
+        if tokens >= 1_000:
+            return tokens
+    raise ModelConfigError(
+        f"Invalid context_window value '{raw_value}' in '{model_spec}'. "
+        "Use a token count of at least 1,000 (e.g. 128k, 256ki, 1m, 262144)."
+    )
 
 
 def _validate_compaction_constraints(

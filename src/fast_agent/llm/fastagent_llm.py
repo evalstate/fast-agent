@@ -212,6 +212,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         long_context_requested = kwargs.pop("long_context", False)
         self._compaction_mode: CompactionMode | None = kwargs.pop("compaction", None)
         self._compact_at: CompactAt | None = kwargs.pop("compact_at", None)
+        self._explicit_context_window: int | None = kwargs.pop("context_window", None)
         super().__init__(context=context, **kwargs)
         self.logger = get_logger(__name__)
         self.executor = self.context.executor
@@ -259,9 +260,14 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             self._resolved_model_spec.text_verbosity_spec
         )
 
-        # Context window override — set by providers that support explicit
-        # extended-context opt-ins. Defaults to None (use ModelDatabase value).
-        self._context_window_override: int | None = None
+        # Context window override — set by ?context_window=, explicit extended-context
+        # opt-ins, or lazy runtime /models discovery. Defaults to None (use ModelDatabase).
+        if (
+            self._explicit_context_window is None
+            and self._resolved_model_spec.model_config.context_window is not None
+        ):
+            self._explicit_context_window = self._resolved_model_spec.model_config.context_window
+        self._context_window_override: int | None = self._explicit_context_window
 
         # Warn if long_context was requested but this provider didn't handle it
         if long_context_requested and self._context_window_override is None:

@@ -236,6 +236,8 @@ class ResolvedModelSpec:
             kwargs["compaction"] = config.compaction
         if config.compact_at is not None:
             kwargs["compact_at"] = config.compact_at
+        if config.context_window is not None:
+            kwargs["context_window"] = config.context_window
         if config.web_search is not None and self.provider in {
             *_ANTHROPIC_WEB_SEARCH_PROVIDERS,
             Provider.RESPONSES,
@@ -264,6 +266,8 @@ class ResolvedModelSpec:
         """Return effective model info for UI/reporting."""
         from fast_agent.llm.model_info import ModelInfo
 
+        if context_window_override is None and self.model_config.context_window is not None:
+            context_window_override = self.model_config.context_window
         if context_window_override is None and self.model_config.long_context:
             context_window_override = self.long_context_window
 

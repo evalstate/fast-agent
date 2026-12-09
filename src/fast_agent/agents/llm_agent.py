@@ -895,6 +895,19 @@ class LlmAgent(LlmDecorator):
 
         self._display_trailing_user_messages(messages, request_params=request_params)
 
+        try:
+            return await self._run_generate_once(messages, request_params, tools)
+        except Exception as exc:
+            if not await self._try_reactive_compaction(exc, messages, request_params):
+                raise
+            return await self._run_generate_once(messages, request_params, tools)
+
+    async def _run_generate_once(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
+    ) -> PromptMessageExtended:
         # TODO - manage error catch, recovery, pause
         summary_text: Text | None = None
 

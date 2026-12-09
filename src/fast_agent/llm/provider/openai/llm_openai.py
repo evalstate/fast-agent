@@ -52,6 +52,11 @@ from fast_agent.llm.provider.openai.provider_profiles import (
     resolve_profile_base_url,
 )
 from fast_agent.llm.provider.openai.responses_files import ResponsesFileMixin
+from fast_agent.llm.provider.openai.runtime_context_window import (
+    clamp_outbound_max_tokens,
+    discover_runtime_context_window,
+    is_custom_openai_base_url,
+)
 from fast_agent.llm.provider.openai.schema_sanitizer import (
     sanitize_tool_input_schema,
     should_strip_tool_schema_defaults,
@@ -539,6 +544,17 @@ class OpenAILLM(
         """Initialize OpenAI-specific default parameters"""
         profile = self.provider_profile
         if profile is None:
+            if self.provider == Provider.OPENAI and is_custom_openai_base_url(self._base_url()):
+                chosen_model = self._resolve_default_model_name(
+                    kwargs.get("model"), DEFAULT_OPENAI_MODEL
+                )
+                return RequestParams(
+                    model=chosen_model,
+                    system_prompt=self.instruction,
+                    parallel_tool_calls=True,
+                    max_iterations=DEFAULT_MAX_ITERATIONS,
+                    use_history=True,
+                )
             return self._initialize_default_params_with_model_fallback(kwargs, DEFAULT_OPENAI_MODEL)
 
         if profile.use_model_db_max_tokens:
@@ -1808,6 +1824,57 @@ class OpenAILLM(
         append_retry_channel(retry, [self._empty_completion_retry(diagnostics)])
         return retry
 
+    def _should_probe_runtime_context_window(self) -> bool:
+        if getattr(self, "_runtime_context_window_probed", False):
+            return False
+        if self._explicit_context_window is not None:
+            return False
+        overlay = self._resolved_model_spec.overlay
+        if overlay is not None and overlay.manifest.metadata.context_window is not None:
+            return False
+        if self.provider == Provider.GENERIC:
+            return bool(self._base_url())
+        if self.provider == Provider.OPENAI:
+            return is_custom_openai_base_url(self._base_url())
+        return False
+
+    async def _ensure_runtime_context_window(self, model_name: str) -> None:
+        if not self._should_probe_runtime_context_window():
+            self._runtime_context_window_probed = True
+            return
+        self._runtime_context_window_probed = True
+        base_url = self._base_url()
+        if not base_url:
+            return
+        try:
+            api_key = self._api_key()
+        except Exception:
+            api_key = None
+        runtime_window = await discover_runtime_context_window(
+            base_url=base_url,
+            wire_model_name=model_name,
+            api_key=api_key,
+            default_headers=self._default_headers(),
+        )
+        if runtime_window is None:
+            return
+        db_context_window = self._get_model_context_window(model_name)
+        effective_window = (
+            min(db_context_window, runtime_window)
+            if db_context_window is not None
+            else runtime_window
+        )
+        self._context_window_override = effective_window
+        self._usage_accumulator.set_context_window_size(effective_window)
+
+    def _effective_context_window(self) -> int | None:
+        if self._context_window_override is not None:
+            return self._context_window_override
+        if self._usage_accumulator and self._usage_accumulator.context_window_size is not None:
+            return self._usage_accumulator.context_window_size
+        info = self.model_info
+        return info.context_window if info is not None else None
+
     async def _openai_completion_once(
         self,
         message: list[ChatCompletionMessageParam] | None,
@@ -1817,6 +1884,9 @@ class OpenAILLM(
         """One request, built fresh: finalizing appends the reply to its messages."""
         from openai import APIError
 
+        await self._ensure_runtime_context_window(
+            self._openai_completion_model_name(request_params)
+        )
         request = self._openai_completion_request(message, request_params, tools)
         try:
             completion = await self._run_openai_completion_request(request)
@@ -1893,15 +1963,26 @@ class OpenAILLM(
             "stream_options": {"include_usage": True},  # Required for usage data in streaming
         }
 
+        clamped_max_tokens = (
+            clamp_outbound_max_tokens(
+                request_params.max_tokens,
+                context_window=self._effective_context_window(),
+                messages=messages,
+                tools=tools,
+            )
+            if request_params.max_tokens is not None
+            else None
+        )
+
         if self._reasoning:
             effort = self._resolve_reasoning_effort()
-            if request_params.max_tokens is not None:
-                base_args["max_completion_tokens"] = request_params.max_tokens
+            if clamped_max_tokens is not None:
+                base_args["max_completion_tokens"] = clamped_max_tokens
             if effort:
                 base_args["reasoning_effort"] = effort
         else:
-            if request_params.max_tokens is not None:
-                base_args["max_tokens"] = request_params.max_tokens
+            if clamped_max_tokens is not None:
+                base_args["max_tokens"] = clamped_max_tokens
             if tools:
                 base_args["parallel_tool_calls"] = request_params.parallel_tool_calls
 
