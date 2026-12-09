@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import re
 import selectors
@@ -60,6 +61,16 @@ from fast_agent.ui.live.model import (
     SessionActivityStore,
     TurnRecord,
 )
+from fast_agent.ui.live.plugin_keymap import (
+    DEFAULT_CHORD_TIMEOUT_S,
+    ChordHit,
+    ChordMatcher,
+    ChordMiss,
+    ChordPending,
+    PluginKeyBinding,
+    PluginKeymap,
+    format_chord_pending,
+)
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.renderers import (
     current_spinner_tick,
@@ -67,13 +78,15 @@ from fast_agent.ui.live.renderers import (
     render_status_bar,
 )
 from fast_agent.ui.live.sheet_host import (
+    ElicitationInteractiveSheet,
     InteractiveSheet,
+    KeyEvent,
     SheetHost,
     TextSheet,
     make_copy_picker_sheet,
     make_selection_sheet,
 )
-from fast_agent.ui.live.sheets import ElicitationSheet, WorkbenchSheetWidget
+from fast_agent.ui.live.sheets import WorkbenchSheetWidget
 from fast_agent.ui.live.styles import resolve_style
 from fast_agent.ui.live.widgets import (
     ChromeStatic,
@@ -726,6 +739,10 @@ class WorkbenchApp(App[str | None]):
         on_cycle_web_fetch: Callable[[], str | None] | None = None,
         completion_adapter: Any | None = None,
         editor_fn: Callable[..., Any] | None = None,
+        open_url_fn: Callable[[str], object] | None = None,
+        copy_fn: Callable[[str], bool] | None = None,
+        plugin_keymap: PluginKeymap | None = None,
+        on_plugin_shortcut: Callable[[PluginKeyBinding], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__()
         self._on_cycle_service_tier = on_cycle_service_tier
@@ -766,6 +783,16 @@ class WorkbenchApp(App[str | None]):
                 current_agent=self.current_agent,
                 available_agents=self.available_agents,
             )
+
+        self._open_url_fn = open_url_fn
+        self._copy_fn = copy_fn
+        self._plugin_keymap: PluginKeymap | None = plugin_keymap
+        self._chord_matcher: ChordMatcher | None = (
+            ChordMatcher(plugin_keymap) if (plugin_keymap and plugin_keymap.bindings) else None
+        )
+        self._chord_timer: Any = None
+        self._on_plugin_shortcut = on_plugin_shortcut
+        self._replaying_chord: bool = False
 
         self.reducer.set_active_agent(
             self.current_agent,
@@ -818,7 +845,9 @@ class WorkbenchApp(App[str | None]):
         self._suppress_hc_enter_until: float = 0.0
         self.shortcuts_open: bool = False
         self.last_copied_text: str | None = None
-        self._active_sheets: list[ElicitationSheet | WorkbenchSheetWidget] = []
+        self._active_sheets: list[WorkbenchSheetWidget] = []
+        self._sheet_kinds: dict[WorkbenchSheetWidget, Literal["user", "blocking"]] = {}
+        self._last_composer_input_at: float = 0.0
         self._last_keybar_key: tuple[str, str, tuple[tuple[int, int, str], ...]] | None = None
         self._editor_fn = editor_fn
 
@@ -1039,11 +1068,9 @@ class WorkbenchApp(App[str | None]):
             self._active_turn_task.cancel()
         if self._ui_mounted:
             for sheet in list(self._active_sheets):
-                if isinstance(sheet, ElicitationSheet):
-                    sheet.action_cancel()
-                elif isinstance(sheet, WorkbenchSheetWidget):
-                    sheet.host.finish(None)
+                sheet.host.finish(None)
             self._active_sheets.clear()
+            self._sheet_kinds.clear()
         if self.store.active_elicitation is not None and not self._switching_mode:
             req = self.store.active_elicitation
             if req.future is not None and not req.future.done():
@@ -1622,6 +1649,7 @@ class WorkbenchApp(App[str | None]):
 
     def on_paste(self, event: events.Paste) -> None:
         if is_hc_message(event.text):
+            self._last_composer_input_at = 0.0
             event.prevent_default()
             event.stop()
             self.handle_hc_paste(event.text)
@@ -1808,34 +1836,129 @@ class WorkbenchApp(App[str | None]):
             if not self._stopping:
                 self._sync_scheduler.flush_if_dirty()
 
+    def set_plugin_keymap(self, keymap: PluginKeymap) -> None:
+        self._plugin_keymap = keymap
+        self._cancel_pending_chord()
+        self._chord_matcher = ChordMatcher(keymap) if keymap.bindings else None
+
+    def open_external_url(self, url: str) -> bool:
+        from fast_agent.mcp.oauth_callback_parse import parse_safe_http_url
+
+        info = parse_safe_http_url(url)
+        if info is None:
+            return False
+        if self._open_url_fn is not None:
+            try:
+                return bool(self._open_url_fn(info.url))
+            except Exception:
+                return False
+        import webbrowser
+
+        try:
+            return bool(webbrowser.open(info.url))
+        except Exception:
+            return False
+
+    def copy_text(self, text: str) -> bool:
+        self.last_copied_text = text
+        if self._copy_fn is not None:
+            return bool(self._copy_fn(text))
+        from fast_agent.ui.live.clipboard import copy_text_pure
+
+        return bool(copy_text_pure(text))
+
+    async def edit_text_externally(
+        self,
+        text: str,
+        cursor: int | None = None,
+    ) -> tuple[str, int] | None:
+        """Suspend Textual and open ``$EDITOR`` on ``text`` for an open sheet."""
+        from fast_agent.ui.prompt.editor import (
+            edit_in_external_editor_async,
+            edit_text_in_editor,
+        )
+
+        eff_cursor = len(text) if cursor is None else max(0, min(cursor, len(text)))
+        driver = getattr(self, "_driver", None)
+        can_suspend = (
+            not self.is_headless
+            and not self._stopping
+            and driver is not None
+            and bool(getattr(driver, "can_suspend", False))
+            and not getattr(driver, "_hung_up", False)
+        )
+        use_async_editor = (
+            self._editor_fn is None and edit_text_in_editor is _REAL_EDIT_TEXT_IN_EDITOR
+        )
+        if not can_suspend and use_async_editor:
+            return None
+
+        async def _run_editor() -> Any:
+            if use_async_editor:
+                return await edit_in_external_editor_async(text, cursor=eff_cursor)
+            editor_callable = self._editor_fn or edit_text_in_editor
+            if inspect.iscoroutinefunction(editor_callable):
+                return await editor_callable(text, cursor=eff_cursor)
+            res = await asyncio.to_thread(editor_callable, text, cursor=eff_cursor)
+            return await res if inspect.isawaitable(res) else res
+
+        outcome: Any = None
+        err_msg: str | None = None
+        if can_suspend:
+            self._suspended_for_shell = True
+            self._exit_tty_control_writer()
+            reraise_exc: BaseException | None = None
+            try:
+                with self.suspend():
+                    try:
+                        outcome = await _run_editor()
+                    except Exception as exc:
+                        err_msg = f"editor error: {exc}"
+                    except BaseException as exc:
+                        reraise_exc = exc
+            except Exception as exc:
+                err_msg = f"editor error: {exc}"
+            finally:
+                self._suspended_for_shell = False
+                if not self._stopping and self.is_running:
+                    self._enter_tty_control_writer()
+                    self.sync_from_store()
+                    self._clear_and_repaint_alt_screen()
+            if reraise_exc is not None:
+                raise reraise_exc
+        else:
+            try:
+                outcome = await _run_editor()
+            except Exception as exc:
+                err_msg = f"editor error: {exc}"
+
+        if err_msg is not None:
+            self.set_toast(err_msg)
+            return None
+        if isinstance(outcome, EditorOutcome):
+            return (outcome.text, outcome.cursor) if outcome.changed else None
+        if isinstance(outcome, str):
+            return (outcome, len(outcome))
+        return None
+
     async def request_elicitation(
         self,
         request: ElicitationSheetRequest,
     ) -> ElicitationResponsePayload:
-        """Mount an inline ``ElicitationSheet`` and await its resolved payload."""
-        loop = asyncio.get_running_loop()
-        if request.future is None:
-            request.future = loop.create_future()
+        """Mount the unified ``ElicitationInteractiveSheet`` and await its resolved payload."""
         prev_phase, prev_detail = self.reducer.begin_elicitation(request)
-
-        def _on_resolve(_payload: ElicitationResponsePayload) -> None:
-            self.reducer.end_elicitation(restore_phase=prev_phase, restore_detail=prev_detail)
-            if self._ui_mounted:
-                self.query_one("#live-composer", LiveComposer).focus_input()
-
-        sheet = ElicitationSheet(request, on_resolve=_on_resolve)
-        await self.mount(sheet)
-        self._sync_scheduler.flush_if_dirty()
         try:
-            return await request.future
+            sheet = ElicitationInteractiveSheet(
+                request,
+                open_url_fn=self.open_external_url,
+                copy_fn=self.copy_text,
+                edit_fn=self.edit_text_externally,
+            )
+            payload = await self.run_sheet(sheet, kind="blocking")
+            return payload or ElicitationResponsePayload(action="cancel", data=None)
         finally:
-            if request.future is not None and not request.future.done():
-                request.future.set_result(ElicitationResponsePayload(action="cancel", data=None))
             if self.store.active_elicitation is request:
                 self.reducer.end_elicitation(restore_phase=prev_phase, restore_detail=prev_detail)
-            self._unregister_sheet(sheet)
-            if sheet.is_mounted:
-                sheet.remove()
             if not self._stopping:
                 self._sync_scheduler.flush_if_dirty()
 
@@ -1844,13 +1967,22 @@ class WorkbenchApp(App[str | None]):
         sheet: InteractiveSheet[Any],
         *,
         on_receipt: Callable[[str], None] | None = None,
+        kind: Literal["user", "blocking"] = "user",
     ) -> Any:
-        """Mount a docked ``WorkbenchSheetWidget`` replacing the composer dock while open."""
-        for existing in [s for s in self._active_sheets if isinstance(s, WorkbenchSheetWidget)]:
-            existing.host.finish(None)
-            self._unregister_sheet(existing)
-            if existing.is_mounted:
-                existing.remove()
+        """Mount a docked ``WorkbenchSheetWidget`` replacing the composer dock while open.
+
+        ``kind="user"`` replaces any other user picker; ``kind="blocking"`` stacks on top
+        of any open user picker so the picker resumes intact when the blocking sheet closes.
+        """
+        self._cancel_pending_chord()
+
+        arm_delay_s = (
+            0.4
+            if kind == "blocking"
+            and self._last_composer_input_at > 0.0
+            and (time.monotonic() - self._last_composer_input_at) < 0.45
+            else 0.0
+        )
 
         widget_ref: list[WorkbenchSheetWidget | None] = [None]
 
@@ -1875,45 +2007,99 @@ class WorkbenchApp(App[str | None]):
             return [
                 s
                 for s in self._active_sheets
-                if isinstance(s, WorkbenchSheetWidget)
-                and s is not exclude
-                and s.is_mounted
-                and not s.host.closed
+                if s is not exclude and s.is_mounted and not s.host.closed
             ]
+
+        def _restore_top_or_composer(exclude: WorkbenchSheetWidget | None) -> None:
+            others = _other_open_sheets(exclude)
+            if others:
+                for buried in others[:-1]:
+                    buried.display = False
+                top = others[-1]
+                top.display = True
+                top.focus()
+                top.refresh_sheet()
+            else:
+                _set_composer_dock_visible(True)
+                self._refocus_composer()
 
         def _on_finish(_res: Any) -> None:
             w = widget_ref[0]
             if w is not None:
                 self._unregister_sheet(w)
                 if w.is_mounted:
-                    w.remove()
-            if not _other_open_sheets(w):
-                _set_composer_dock_visible(True)
-                self._refocus_composer()
+                    with suppress(Exception):
+                        w.remove()
+            if not self._stopping:
+                _restore_top_or_composer(w)
 
         host: SheetHost[Any] = SheetHost(
             sheet,
             on_redraw=_on_redraw,
             on_receipt=on_receipt or _default_receipt,
             on_finish=_on_finish,
+            arm_delay_s=arm_delay_s,
         )
         widget = WorkbenchSheetWidget(host)
         widget_ref[0] = widget
-        _set_composer_dock_visible(False)
-        await self.mount(widget)
-        self._sync_scheduler.flush_if_dirty()
+        self._sheet_kinds[widget] = kind
+
         try:
+            is_buried = False
+            if kind == "user":
+                for existing in list(self._active_sheets):
+                    if self._sheet_kinds.get(existing, "user") == "user":
+                        existing.host.finish(None)
+                        self._unregister_sheet(existing)
+                        if existing.is_mounted:
+                            with suppress(Exception):
+                                existing.remove()
+                first_blocking_idx = next(
+                    (
+                        i
+                        for i, s in enumerate(self._active_sheets)
+                        if self._sheet_kinds.get(s, "user") == "blocking"
+                    ),
+                    None,
+                )
+                if first_blocking_idx is not None:
+                    self._active_sheets.insert(first_blocking_idx, widget)
+                    widget.display = False
+                    is_buried = True
+                else:
+                    self._active_sheets.append(widget)
+            else:
+                for existing in list(self._active_sheets):
+                    if existing.is_mounted:
+                        existing.display = False
+                self._active_sheets.append(widget)
+
+            _set_composer_dock_visible(False)
+            await self.mount(widget)
+            if not is_buried and self._active_sheets and self._active_sheets[-1] is widget:
+                for existing in self._active_sheets[:-1]:
+                    if existing.is_mounted:
+                        existing.display = False
+                widget.display = True
+                widget.focus()
+            else:
+                widget.display = False
+                top = self._open_sheet()
+                if top is not None and top is not widget:
+                    top.display = True
+                    top.focus()
+            self._sync_scheduler.flush_if_dirty()
             return await host.future
         finally:
             host.finish(None)
             self._unregister_sheet(widget)
             if widget.is_mounted:
-                widget.remove()
-            if not _other_open_sheets(widget):
-                _set_composer_dock_visible(True)
-                self._refocus_composer()
+                with suppress(Exception):
+                    widget.remove()
             if not self._stopping:
+                _restore_top_or_composer(widget)
                 self._sync_scheduler.flush_if_dirty()
+
 
     async def _prompt_text_sheet(
         self,
@@ -1971,13 +2157,14 @@ class WorkbenchApp(App[str | None]):
                 self.query_one("#live-composer", LiveComposer).focus_input()
                 self._sync_composer_nav_visuals()
 
-    def _register_sheet(self, sheet: ElicitationSheet | WorkbenchSheetWidget) -> None:
+    def _register_sheet(self, sheet: WorkbenchSheetWidget) -> None:
         if sheet not in self._active_sheets:
             self._active_sheets.append(sheet)
 
-    def _unregister_sheet(self, sheet: ElicitationSheet | WorkbenchSheetWidget) -> None:
+    def _unregister_sheet(self, sheet: WorkbenchSheetWidget) -> None:
         if sheet in self._active_sheets:
             self._active_sheets = [s for s in self._active_sheets if s is not sheet]
+        self._sheet_kinds.pop(sheet, None)
 
     def mount(
         self,
@@ -1986,27 +2173,24 @@ class WorkbenchApp(App[str | None]):
         after: int | str | Widget | None = None,
     ) -> AwaitMount:
         for w in widgets:
-            if isinstance(w, (ElicitationSheet, WorkbenchSheetWidget)):
+            if isinstance(w, WorkbenchSheetWidget):
                 self._register_sheet(w)
         return super().mount(*widgets, before=before, after=after)
 
-    def _open_sheet(self) -> ElicitationSheet | WorkbenchSheetWidget | None:
-        if not self._active_sheets:
-            return None
-        mounted: list[ElicitationSheet | WorkbenchSheetWidget] = []
-        top_elicit: ElicitationSheet | None = None
-        top_wb: WorkbenchSheetWidget | None = None
-        for s in self._active_sheets:
-            if s.is_mounted:
-                mounted.append(s)
-                if isinstance(s, ElicitationSheet):
-                    if top_elicit is None:
-                        top_elicit = s
-                elif top_wb is None:
-                    top_wb = s
-        if len(mounted) != len(self._active_sheets):
-            self._active_sheets = mounted
-        return top_elicit if top_elicit is not None else top_wb
+    def _open_sheet(self) -> WorkbenchSheetWidget | None:
+        for sheet in reversed(self._active_sheets):
+            if sheet.is_mounted and not sheet.host.closed:
+                return sheet
+        return None
+
+    def _offer_to_sheet(self, key_name: str) -> bool:
+        sheet = self._open_sheet()
+        if sheet is None:
+            return False
+        consumed = sheet.host.handle_event(KeyEvent(key_name))
+        if sheet.is_mounted:
+            sheet.refresh_sheet()
+        return consumed
 
     def on_key(self, event: events.Key) -> None:
         if event.key == "enter" and self.consume_suppressed_hc_enter():
@@ -2018,17 +2202,13 @@ class WorkbenchApp(App[str | None]):
             focused = self.focused
             if focused is None or sheet not in focused.ancestors_with_self:
                 sheet.focus()
-                if isinstance(sheet, WorkbenchSheetWidget):
-                    from fast_agent.ui.live.sheets import textual_key_to_input_event
+                from fast_agent.ui.live.sheets import textual_key_to_input_event
 
-                    ev = textual_key_to_input_event(event)
-                    if ev is not None:
-                        event.prevent_default()
-                        event.stop()
-                        sheet.host.handle_event(ev)
-                        return
-                elif isinstance(sheet, ElicitationSheet):
-                    sheet.on_key(event)
+                ev = textual_key_to_input_event(event)
+                if ev is not None:
+                    event.prevent_default()
+                    event.stop()
+                    sheet.host.handle_event(ev)
                     return
         if (
             event.key == "shift+tab"
@@ -2134,6 +2314,8 @@ class WorkbenchApp(App[str | None]):
         self._sync_scheduler.flush_if_dirty()
 
     def action_copy_latest(self) -> None:
+        if self._offer_to_sheet("ctrl_y"):
+            return
         artifacts = self.store.copyable_artifacts()
         if not artifacts:
             self.set_toast("nothing to copy")
@@ -2356,6 +2538,8 @@ class WorkbenchApp(App[str | None]):
                 comp.focus_input()
 
     def action_open_external_editor(self) -> None:
+        if self._offer_to_sheet("ctrl_e"):
+            return
         if self._open_sheet() is not None or self._suspended_for_shell:
             return
         self.run_worker(self._run_external_editor(), exclusive=False)
@@ -2628,12 +2812,7 @@ class WorkbenchApp(App[str | None]):
             sheet.host.handle_event(SheetKeyEvent("pageup" if direction < 0 else "pagedown"))
             sheet.refresh_sheet()
             return
-        if isinstance(sheet, ElicitationSheet):
-            if direction < 0:
-                sheet.scroll_page_up(animate=False)
-            else:
-                sheet.scroll_page_down(animate=False)
-            return
+
         if not self._ui_mounted:
             return
         scroll = self.query_one("#transcript-scroll", VerticalScroll)
@@ -2678,7 +2857,173 @@ class WorkbenchApp(App[str | None]):
         if self._scroll_transcript_by(direction * step):
             event.stop()
 
+    def _stop_chord_timer(self) -> None:
+        if self._chord_timer is not None:
+            with suppress(Exception):
+                self._chord_timer.stop()
+            self._chord_timer = None
+
+    def _cancel_pending_chord(self) -> None:
+        self._stop_chord_timer()
+        if self._chord_matcher is not None and self._chord_matcher.is_pending:
+            self._chord_matcher.cancel()
+            self.set_toast("", duration_s=0.0)
+
+    async def _replay_chord_events(self, buffered_events: tuple[Any, ...]) -> None:
+        self._replaying_chord = True
+        try:
+            for ev in buffered_events:
+                if self._open_sheet() is not None or self._stopping or not self._ui_mounted:
+                    break
+                if isinstance(ev, events.Key):
+                    if (
+                        ev.is_printable
+                        and ev.character
+                        and not ev.key.startswith(("ctrl+", "alt+"))
+                    ):
+                        target = self.focused
+                        if isinstance(target, TextArea):
+                            target.insert(ev.character)
+        finally:
+            self._replaying_chord = False
+
+    async def _on_chord_timeout(self) -> None:
+        self._chord_timer = None
+        if self._chord_matcher is None or not self._chord_matcher.is_pending:
+            return
+        miss = self._chord_matcher.flush_timeout(now=time.monotonic())
+        if miss is not None:
+            self.set_toast("", duration_s=0.0)
+            if self._open_sheet() is None and self._ui_mounted and not self._stopping:
+                await self._replay_chord_events(miss.buffered_events)
+
+    @staticmethod
+    def _is_composer_typing_key(event: events.Key) -> bool:
+        if event.is_printable and event.character:
+            return True
+        return event.key in {
+            "space",
+            "backspace",
+            "delete",
+            "ctrl+u",
+            "ctrl+k",
+            "ctrl+w",
+        }
+
+    def _textual_event_to_chord_key(self, event: events.Key) -> str | None:
+        k = event.key
+        if k == "escape":
+            return "escape"
+        if k.startswith(("ctrl+", "alt+", "shift+")):
+            return k.replace("+", "_")
+        if k.startswith("f") and k[1:].isdigit():
+            return k
+        if self._chord_matcher is not None and self._chord_matcher.is_pending:
+            ch = event.character
+            if ch and len(ch) == 1 and ch.isascii() and ch.isprintable() and not ch.isspace():
+                return ch.lower()
+            if len(k) == 1 and k.isascii() and k.isprintable() and not k.isspace():
+                return k.lower()
+        return None
+
+    async def _dispatch_plugin_shortcut(self, binding: PluginKeyBinding) -> None:
+        """Dispatch a matched plugin shortcut without modifying the composer draft."""
+        if self._on_plugin_shortcut is not None:
+            await self._on_plugin_shortcut(binding)
+            return
+
+        cmd = binding.command
+        if self.is_turn_active:
+            from fast_agent.ui.live.slash_policy import classify_live_slash_input
+
+            policy = classify_live_slash_input(cmd, is_turn_active=True)
+            if policy == "IMMEDIATE":
+                await self._handle_slash_command(cmd)
+            else:
+                self.controller.enqueue_input(
+                    QueuedInputMessage(
+                        queue_id=f"q-{uuid.uuid4().hex[:8]}",
+                        text=cmd,
+                        source="user",
+                        sender=None,
+                    )
+                )
+                self.set_toast(f"{cmd} queued")
+            return
+
+        await self._handle_slash_command(cmd)
+
     async def on_event(self, event: events.Event) -> None:
+        if (
+            isinstance(event, events.Paste)
+            and not event.is_forwarded
+            and self._ui_mounted
+            and self._open_sheet() is None
+            and self._chord_matcher is not None
+            and self._chord_matcher.is_pending
+            and not self._replaying_chord
+        ):
+            miss = self._chord_matcher.force_flush()
+            self._stop_chord_timer()
+            self.set_toast("", duration_s=0.0)
+            if miss is not None:
+                await self._replay_chord_events(miss.buffered_events)
+        if (
+            isinstance(event, events.Key)
+            and not event.is_forwarded
+            and self._ui_mounted
+            and self._open_sheet() is None
+        ):
+            if event.key == "enter":
+                self._last_composer_input_at = 0.0
+            if self._chord_matcher is not None and not self._replaying_chord:
+                chord_key = self._textual_event_to_chord_key(event)
+                if chord_key is None and self._chord_matcher.is_pending:
+                    miss = self._chord_matcher.force_flush()
+                    self._stop_chord_timer()
+                    self.set_toast("", duration_s=0.0)
+                    if miss is not None:
+                        await self._replay_chord_events(miss.buffered_events)
+                elif chord_key is not None:
+                    if chord_key == "escape" and self._chord_matcher.is_pending:
+                        self._cancel_pending_chord()
+                        event.prevent_default()
+                        event.stop()
+                        return
+                    step = self._chord_matcher.feed(
+                        chord_key, raw_event=event, now=time.monotonic()
+                    )
+                    if isinstance(step, ChordPending):
+                        self._stop_chord_timer()
+                        self._chord_timer = self.set_timer(
+                            DEFAULT_CHORD_TIMEOUT_S, self._on_chord_timeout
+                        )
+                        cols = max(32, (self.size.width if self.size else 80) - 4)
+                        self.set_toast(
+                            format_chord_pending(step, max_cols=cols),
+                            duration_s=max(2.5, DEFAULT_CHORD_TIMEOUT_S + 0.5),
+                        )
+                        event.prevent_default()
+                        event.stop()
+                        return
+                    if isinstance(step, ChordHit):
+                        self._stop_chord_timer()
+                        self.set_toast("", duration_s=0.0)
+                        event.prevent_default()
+                        event.stop()
+                        self.run_worker(
+                            self._dispatch_plugin_shortcut(step.binding), exclusive=False
+                        )
+                        return
+                    if isinstance(step, ChordMiss) and len(step.buffered_events) > 1:
+                        self._stop_chord_timer()
+                        self.set_toast("", duration_s=0.0)
+                        event.prevent_default()
+                        event.stop()
+                        await self._replay_chord_events(step.buffered_events)
+                        return
+            if self._is_composer_typing_key(event):
+                self._last_composer_input_at = time.monotonic()
         if (
             isinstance(event, (events.MouseScrollUp, events.MouseScrollDown))
             and not event.is_forwarded
@@ -2727,6 +3072,8 @@ class WorkbenchApp(App[str | None]):
         return False
 
     def action_handle_escape(self) -> None:
+        if self._offer_to_sheet("escape"):
+            return
         sheet = self._open_sheet()
         if sheet is not None:
             sheet.action_cancel()
@@ -2749,6 +3096,8 @@ class WorkbenchApp(App[str | None]):
         self.query_one("#live-composer", LiveComposer).focus_input()
 
     def action_handle_ctrl_o(self) -> None:
+        if self._offer_to_sheet("ctrl_o"):
+            return
         if self.allow_mode_switch:
             if self.store.active_elicitation is not None or self._open_sheet() is not None:
                 self.set_toast("finish or Esc active prompt before Ctrl+O")
@@ -2760,6 +3109,8 @@ class WorkbenchApp(App[str | None]):
             self._request_exit("switch_to_stream")
 
     def action_handle_ctrl_c(self) -> None:
+        if self._offer_to_sheet("ctrl_c"):
+            return
         sheet = self._open_sheet()
         if sheet is not None:
             sheet.action_cancel()
@@ -2780,6 +3131,8 @@ class WorkbenchApp(App[str | None]):
         self.set_toast("ctrl+c again to exit", duration_s=2.0)
 
     def action_handle_ctrl_d(self) -> None:
+        if self._offer_to_sheet("ctrl_d"):
+            return
         sheet = self._open_sheet()
         if sheet is not None:
             sheet.action_cancel()

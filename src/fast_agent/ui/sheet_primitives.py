@@ -27,6 +27,8 @@ class SheetRow:
     state_slot: str = "muted"
     dim: bool = False
     wrap_meta: bool = False  # True on error/notice rows so 72-col text wraps instead of clipping
+    meta_slot: str = "muted"
+    elide_meta_left: bool = False
     trail: str = ""
     trail_slot: str = "muted"
 
@@ -49,6 +51,7 @@ class SheetDetail:
     title: str = ""
     meta: str = ""
     scroll: int = 0
+    keep_at_narrow: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +65,7 @@ class SheetFrame:
     query: str | None = None
     query_placeholder: str = "type to filter…"
     input_value: tuple[str, int] | None = None
+    input_placeholder: str = ""
     preview: Sequence[Text] = ()
     status: str = ""
     status_kind: Literal["info", "warning", "error"] = "info"
@@ -75,6 +79,7 @@ class SheetFrame:
     echo_label: str = "→"
     focus: Literal["list", "detail"] = "list"
     tall: bool = False
+    preview_share: float = 0.33
 
 
 __all__ = [

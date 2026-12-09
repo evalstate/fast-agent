@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import tempfile
@@ -304,6 +305,143 @@ def edit_text_in_editor(
     )
 
 
+async def _terminate_async_process(proc: asyncio.subprocess.Process) -> None:
+    """Terminate and reap an external editor subprocess before returning control to the TUI."""
+    if proc.returncode is not None:
+        return
+    try:
+        proc.terminate()
+    except ProcessLookupError:
+        return
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=0.5)
+    except (TimeoutError, asyncio.CancelledError, Exception):
+        pass
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
+        except (TimeoutError, asyncio.CancelledError, Exception):
+            pass
+
+
+async def edit_in_external_editor_async(
+    initial_text: str = "",
+    *,
+    cursor: int | None = None,
+    env: Mapping[str, str] | None = None,
+) -> EditorOutcome:
+    """Async cancellation-safe ``$VISUAL`` / ``$EDITOR`` launcher.
+
+    If the awaiting task is cancelled while the editor is open, the editor subprocess
+    is terminated (and killed if needed) and reaped BEFORE ``CancelledError`` escapes,
+    so a suspended TUI never resumes raw mode while the editor still owns stdin.
+    """
+    clamped_cursor = (
+        len(initial_text) if cursor is None else max(0, min(len(initial_text), cursor))
+    )
+
+    editor_cmd, cmd_error, editor_label = _resolve_editor_command(env)
+    if editor_cmd is None:
+        return EditorOutcome(
+            text=initial_text,
+            cursor=clamped_cursor,
+            changed=False,
+            aborted=True,
+            error=cmd_error,
+            editor_label=editor_label,
+        )
+
+    temp_file_path, tmp_error = _create_editor_temp_file(initial_text)
+    if temp_file_path is None:
+        return EditorOutcome(
+            text=initial_text,
+            cursor=clamped_cursor,
+            changed=False,
+            aborted=True,
+            error=tmp_error,
+            editor_label=editor_label,
+        )
+
+    line, col = offset_to_line_col(initial_text, clamped_cursor)
+    _, byte_col = offset_to_line_byte_col(initial_text, clamped_cursor)
+    argv = build_editor_argv(editor_cmd, temp_file_path, line=line, col=col, byte_col=byte_col)
+
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        if env is None:
+            proc = await asyncio.create_subprocess_exec(*argv)
+        else:
+            proc = await asyncio.create_subprocess_exec(*argv, env=dict(env))
+        returncode = await proc.wait()
+        if returncode != 0:
+            return EditorOutcome(
+                text=initial_text,
+                cursor=clamped_cursor,
+                changed=False,
+                aborted=True,
+                error=None,
+                editor_label=editor_label,
+            )
+        raw_edited = Path(temp_file_path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return EditorOutcome(
+            text=initial_text,
+            cursor=clamped_cursor,
+            changed=False,
+            aborted=True,
+            error=(
+                f"Error: Editor command '{editor_cmd[0]}' not found. "
+                f"Please set $VISUAL or $EDITOR correctly, or install '{editor_cmd[0]}'."
+            ),
+            editor_label=editor_label,
+        )
+    except OSError as exc:
+        return EditorOutcome(
+            text=initial_text,
+            cursor=clamped_cursor,
+            changed=False,
+            aborted=True,
+            error=f"Error: Could not launch editor '{editor_cmd[0]}': {exc}",
+            editor_label=editor_label,
+        )
+    except Exception as exc:
+        return EditorOutcome(
+            text=initial_text,
+            cursor=clamped_cursor,
+            changed=False,
+            aborted=True,
+            error=f"An unexpected error occurred while launching or using the editor: {exc}",
+            editor_label=editor_label,
+        )
+    finally:
+        if proc is not None and proc.returncode is None:
+            await _terminate_async_process(proc)
+        _remove_editor_temp_file(temp_file_path)
+
+    edited = _normalize_editor_output(raw_edited, initial_text)
+    changed = edited != initial_text
+    cleared = bool(initial_text.strip() and not edited.strip())
+    next_cursor = _smart_post_edit_cursor(initial_text, edited, clamped_cursor)
+
+    return EditorOutcome(
+        text=edited,
+        cursor=next_cursor,
+        changed=changed,
+        aborted=False,
+        cleared=cleared,
+        error=None,
+        editor_label=editor_label,
+    )
+
+
 def get_text_from_editor(initial_text: str = "") -> str:
     """Open the configured external editor and return edited text (legacy wrapper).
 
@@ -319,6 +457,7 @@ def get_text_from_editor(initial_text: str = "") -> str:
 __all__ = [
     "EditorOutcome",
     "build_editor_argv",
+    "edit_in_external_editor_async",
     "edit_text_in_editor",
     "get_text_from_editor",
     "offset_to_line_byte_col",

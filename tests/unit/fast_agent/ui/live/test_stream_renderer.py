@@ -904,7 +904,7 @@ async def test_hc_paste_preserves_unfinished_draft_and_open_elicitation() -> Non
         await input_q.put(b"not_a_number\r")
         await asyncio.sleep(0.04)
         assert not elicit_task.done()
-        assert "must be an integer" in strip_ansi(stream.getvalue())
+        assert "Invalid integer" in strip_ansi(stream.getvalue())
 
         await input_q.put(b"\x04")  # Ctrl+D declines elicitation
         res = await asyncio.wait_for(elicit_task, timeout=2.0)

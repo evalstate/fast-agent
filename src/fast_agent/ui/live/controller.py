@@ -17,6 +17,13 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, runtime_che
 
 from fast_agent.core.agent_app import InteractiveTurnFailure
 from fast_agent.core.queued_input import queued_input_source
+from fast_agent.human_input.tool_review_prompt import (
+    ToolReviewDecision,
+    ToolReviewOutcome,
+    ToolReviewRequest,
+    ToolReviewSessionRules,
+    run_with_session_rules,
+)
 from fast_agent.interfaces import BackgroundWakeCapable
 from fast_agent.ui.live.command_io import (
     LiveCommandIO,
@@ -29,9 +36,11 @@ from fast_agent.ui.live.display_adapter import record_message_images
 from fast_agent.ui.live.model import (
     ElicitationResponsePayload,
     ElicitationSheetRequest,
+    LivePhase,
     QueuedInputMessage,
     SessionActivityStore,
 )
+from fast_agent.ui.live.plugin_keymap import PluginKeymap, build_plugin_keymap
 from fast_agent.ui.live.reducer import _resolve_provider_agent
 from fast_agent.ui.prompt.attachment_tokens import append_attachment_tokens
 
@@ -39,6 +48,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from fast_agent.human_input.types import HumanInputRequest
+    from fast_agent.mcp.oauth_prompt import OAuthCallbackPromptRequest
     from fast_agent.ui.live.reducer import ActivityReducer
     from fast_agent.ui.live.styles import DisclosureLevel
 
@@ -713,6 +723,12 @@ class LiveSessionController:
             self.available_agents.insert(0, self.current_agent)
         self.last_response: str = ""
         self.active_view: LiveFrontendView | None = None
+        self.review_rules: ToolReviewSessionRules = ToolReviewSessionRules()
+        self.plugin_keymap: PluginKeymap = PluginKeymap(bindings=())
+        self._seen_keymap_conflicts: set[str] = set()
+        self._blocking_prompt_lock: asyncio.Lock = asyncio.Lock()
+        self._modal_waiters: list[tuple[object, str]] = []
+        self._pre_modal_phase: tuple[LivePhase, str] | None = None
 
     def attach_view(self, view: LiveFrontendView | None) -> None:
         self.active_view = view
@@ -720,6 +736,40 @@ class LiveSessionController:
             session = getattr(view, "session", None)
             if session is not None and hasattr(session, "set_tool_sheet_builder"):
                 session.set_tool_sheet_builder(self.build_tool_capability_sheet)
+            self.rebuild_plugin_keymap()
+
+    def rebuild_plugin_keymap(self) -> PluginKeymap:
+        """Compile global + active-agent plugin command shortcuts and push to the active view."""
+        commands: dict[str, Any] = {}
+        if self.prompt_provider is not None:
+            with suppress(Exception):
+                from fast_agent.command_actions.accessors import (
+                    lookup_agent,
+                    plugin_commands_for_agent,
+                    plugin_commands_for_provider,
+                )
+
+                global_cmds = plugin_commands_for_provider(self.prompt_provider)
+                if global_cmds:
+                    commands.update(global_cmds)
+                agent = lookup_agent(self.prompt_provider, self.current_agent)
+                agent_cmds = plugin_commands_for_agent(agent)
+                if agent_cmds:
+                    commands.update(agent_cmds)
+
+        keymap = build_plugin_keymap(commands)
+        self.plugin_keymap = keymap
+        for conflict in keymap.conflicts:
+            if conflict not in self._seen_keymap_conflicts:
+                self._seen_keymap_conflicts.add(conflict)
+                self.reducer.add_notice("warning", f"plugin shortcut: {conflict}")
+
+        view = self.active_view
+        if view is not None and (self.prompt_provider is not None or keymap.bindings):
+            setter = getattr(view, "set_plugin_keymap", None)
+            if callable(setter):
+                setter(keymap)
+        return keymap
 
     async def build_tool_capability_sheet(
         self,
@@ -795,6 +845,7 @@ class LiveSessionController:
             self.active_view.set_image_paste_enabled(
                 supports_live_image_paste(self.prompt_provider, new_agent)
             )
+        self.rebuild_plugin_keymap()
 
     def enqueue_input(self, message: QueuedInputMessage, *, notify: bool = True) -> int:
         return self.reducer.enqueue_input(message, notify=notify)
@@ -822,6 +873,25 @@ class LiveSessionController:
             harness_session=self.harness_session,
         )
 
+    def _push_modal_waiter(self, token: object, detail: str) -> None:
+        if not self._modal_waiters:
+            self._pre_modal_phase = (
+                self.store.world.phase,
+                self.store.world.phase_detail,
+            )
+        self._modal_waiters.append((token, detail))
+        self.reducer.set_phase("waiting", detail=detail)
+
+    def _pop_modal_waiter(self, token: object) -> None:
+        self._modal_waiters = [(t, d) for (t, d) in self._modal_waiters if t is not token]
+        if self._modal_waiters:
+            _, top_detail = self._modal_waiters[-1]
+            self.reducer.set_phase("waiting", detail=top_detail)
+        elif self._pre_modal_phase is not None:
+            phase, detail = self._pre_modal_phase
+            self._pre_modal_phase = None
+            self.reducer.set_phase(phase, detail=detail)
+
     async def handle_elicitation(
         self,
         request: HumanInputRequest,
@@ -833,9 +903,12 @@ class LiveSessionController:
         if view is None:
             return "__CANCELLED__"
         raw = dict(schema or {})
-        raw_mode = str(raw.get("mode", "form"))
+        meta_raw = getattr(request, "metadata", None)
+        meta = meta_raw if isinstance(meta_raw, dict) else {}
+        raw_mode = str(meta.get("mode") or raw.get("mode") or "form")
         mode: Literal["form", "url"] = "url" if raw_mode == "url" else "form"
-        url_val = str(raw.get("url", "")) or None
+        url_val = str(meta.get("url") or raw.get("url") or "") or None
+        can_disable_server = server_name not in ("", "__human_input__", "Unknown Server")
         fields = (
             []
             if mode == "url"
@@ -850,9 +923,132 @@ class LiveSessionController:
             url=url_val,
             fields=fields,
             raw_schema=raw,
+            can_disable_server=can_disable_server,
         )
-        payload = await view.request_elicitation(sheet_req)
+        async with self._blocking_prompt_lock:
+            token = object()
+            self._push_modal_waiter(token, f"{server_name} needs input")
+            try:
+                payload = await view.request_elicitation(sheet_req)
+            finally:
+                self._pop_modal_waiter(token)
         return format_elicitation_result(payload, has_schema=schema is not None)
+
+    async def handle_oauth_callback_prompt(
+        self,
+        request: OAuthCallbackPromptRequest,
+    ) -> str | None:
+        """Open ``OAuthCallbackSheet`` in the active live view without touching raw stdin."""
+        view = self.active_view
+        run_sheet = getattr(view, "run_sheet", None) if view is not None else None
+        if view is None or not callable(run_sheet):
+            return None
+
+        from fast_agent.ui.live.oauth_sheet import OAuthCallbackSheet
+
+        async with self._blocking_prompt_lock:
+            token = object()
+            self._push_modal_waiter(token, f"authorize {request.server_name}")
+            try:
+                sheet = OAuthCallbackSheet(
+                    request,
+                    open_url_fn=getattr(view, "open_external_url", None),
+                    copy_fn=getattr(view, "copy_text", None),
+                )
+                result = await run_sheet(sheet, kind="blocking")
+                return str(result) if isinstance(result, str) and result.strip() else None
+            finally:
+                self._pop_modal_waiter(token)
+
+    async def handle_tool_review(
+        self,
+        request: ToolReviewRequest,
+    ) -> ToolReviewOutcome:
+        """Run interactive plugin tool-call review with session-scoped auto-approve rules."""
+        view = self.active_view
+        run_sheet = getattr(view, "run_sheet", None) if view is not None else None
+        if view is None or not callable(run_sheet):
+            return ToolReviewOutcome(
+                decisions={
+                    item.call.id: ToolReviewDecision(call_id=item.call.id, verdict="deny")
+                    for item in request.items
+                },
+                available=False,
+            )
+
+        from fast_agent.ui.live.review_sheet import ToolReviewSheet
+
+        prompted_any = False
+
+        def _on_auto_approve(item: Any, _decision: ToolReviewDecision) -> None:
+            self.reducer.add_notice(
+                "info",
+                f"review · {request.plugin_name} · auto-approved {item.call.name}",
+            )
+
+        edit_externally = getattr(view, "edit_text_externally", None)
+        edit_fn: Callable[[str], Awaitable[str | None]] | None = None
+        if callable(edit_externally):
+
+            async def _edit_note(note_text: str) -> str | None:
+                res = await edit_externally(note_text, len(note_text))
+                if isinstance(res, tuple) and res:
+                    return str(res[0])
+                if isinstance(res, str):
+                    return res
+                return None
+
+            edit_fn = _edit_note
+
+        active_cwd = self.resolve_active_cwd(request.agent_name)
+
+        async def _prompt_remaining(sub_request: ToolReviewRequest) -> ToolReviewOutcome:
+            nonlocal prompted_any
+            prompted_any = True
+            async with self._blocking_prompt_lock:
+                token = object()
+                self._push_modal_waiter(token, f"{sub_request.plugin_name} review")
+                try:
+                    sheet = ToolReviewSheet(
+                        sub_request,
+                        rules=self.review_rules,
+                        cwd=self.resolve_active_cwd(sub_request.agent_name),
+                        edit_fn=edit_fn,
+                    )
+                    result = await run_sheet(sheet, kind="blocking")
+                    if isinstance(result, ToolReviewOutcome):
+                        return result
+                    return ToolReviewOutcome(
+                        decisions={
+                            item.call.id: ToolReviewDecision(call_id=item.call.id, verdict="deny")
+                            for item in sub_request.items
+                        },
+                        available=True,
+                    )
+                finally:
+                    self._pop_modal_waiter(token)
+
+        outcome = await run_with_session_rules(
+            _prompt_remaining,
+            self.review_rules,
+            request,
+            cwd=active_cwd,
+            on_auto_approve=_on_auto_approve,
+        )
+        if prompted_any:
+            approved = sum(
+                1
+                for d in outcome.decisions.values()
+                if d.verdict in ("approve", "approve_session")
+            )
+            denied = sum(
+                1 for d in outcome.decisions.values() if d.verdict in ("deny", "deny_with_note")
+            )
+            self.reducer.add_notice(
+                "info",
+                f"review · {request.plugin_name} · {approved} approved · {denied} denied",
+            )
+        return outcome
 
     def apply_slash_outcome(
         self,
@@ -878,7 +1074,14 @@ class LiveSessionController:
             view.set_image_paste_enabled(
                 supports_live_image_paste(self.prompt_provider, self.current_agent)
             )
+        prev_session_id = self.store.world.session_id
         self.sync_world()
+        if outcome.clear_review_rules or (
+            prev_session_id
+            and self.store.world.session_id
+            and self.store.world.session_id != prev_session_id
+        ):
+            self.review_rules.clear()
         if view is not None:
             view.set_agents(
                 self.available_agents,
@@ -919,11 +1122,13 @@ class LiveSessionController:
             view.copy_latest_artifact()
         if outcome.toggle_inspector and view is not None:
             view.toggle_inspector()
+        if outcome.refresh_plugin_keymap:
+            self.rebuild_plugin_keymap()
         if not from_mid_turn and outcome.send_message:
             return str(outcome.send_message)
         return None
 
-    async def dispatch_slash(
+    async def _invoke_slash_command(
         self,
         raw_cmd: str,
         *,
@@ -931,8 +1136,8 @@ class LiveSessionController:
         command_io: LiveCommandIO,
         is_turn_active: bool = False,
         is_turn_active_fn: Callable[[], bool] | None = None,
-    ) -> tuple[LiveSlashOutcome, str | None]:
-        outcome = await dispatch_live_slash_command(
+    ) -> LiveSlashOutcome:
+        return await dispatch_live_slash_command(
             raw_cmd,
             prompt_provider=self.prompt_provider,
             current_agent=self.current_agent,
@@ -945,6 +1150,25 @@ class LiveSessionController:
             is_turn_active=is_turn_active,
             is_turn_active_fn=is_turn_active_fn,
             mode=mode,
+            review_rules=self.review_rules,
+            plugin_keymap=self.plugin_keymap,
+        )
+
+    async def dispatch_slash(
+        self,
+        raw_cmd: str,
+        *,
+        mode: Literal["stream", "workbench"],
+        command_io: LiveCommandIO,
+        is_turn_active: bool = False,
+        is_turn_active_fn: Callable[[], bool] | None = None,
+    ) -> tuple[LiveSlashOutcome, str | None]:
+        outcome = await self._invoke_slash_command(
+            raw_cmd,
+            mode=mode,
+            command_io=command_io,
+            is_turn_active=is_turn_active,
+            is_turn_active_fn=is_turn_active_fn,
         )
         still_active = bool(is_turn_active_fn()) if is_turn_active_fn is not None else is_turn_active
         forwarded = self.apply_slash_outcome(
@@ -985,19 +1209,12 @@ class LiveSessionController:
             if stripped.startswith(("/", "@", "!")) or (
                 stripped.startswith("#") and not stripped.startswith("###")
             ):
-                outcome = await dispatch_live_slash_command(
+                outcome = await self._invoke_slash_command(
                     stripped,
-                    prompt_provider=self.prompt_provider,
-                    current_agent=self.current_agent,
-                    available_agents=self.available_agents,
-                    io=command_io,
-                    session_manager=self.session_manager,
-                    store=self.store,
-                    reducer=self.reducer,
-                    quiet_send_func=self.quiet_send_func,
+                    mode=mode,
+                    command_io=command_io,
                     is_turn_active=is_turn_active,
                     is_turn_active_fn=is_turn_active_fn,
-                    mode=mode,
                 )
                 forwarded = self.apply_slash_outcome(
                     outcome, command_io=command_io, from_mid_turn=False

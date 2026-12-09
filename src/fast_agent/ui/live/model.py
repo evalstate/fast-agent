@@ -7,6 +7,9 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.human_input.elicitation_validation import (
+    ElicitationFieldSpec as ElicitationFieldSpec,  # noqa: TC001
+)
 from fast_agent.ui.live.hc_parser import (
     HcCommandKind as HcCommandKind,
 )
@@ -407,22 +410,6 @@ class QueuedInputMessage:
 
 
 @dataclass(slots=True)
-class ElicitationFieldSpec:
-    """Normalized form field for inline MCP Elicitation."""
-
-    name: str
-    title: str
-    kind: Literal["string", "number", "integer", "boolean", "enum", "multi_enum"]
-    description: str = ""
-    required: bool = False
-    default: Any = None
-    options: list[tuple[str, str]] = field(default_factory=list)
-    minimum: float | None = None
-    maximum: float | None = None
-    format: str | None = None
-
-
-@dataclass(slots=True)
 class ElicitationResponsePayload:
     """Result resolved by the inline bottom-sheet Elicitation form."""
 
@@ -443,6 +430,7 @@ class ElicitationSheetRequest:
     fields: list[ElicitationFieldSpec] = field(default_factory=list)
     raw_schema: dict[str, Any] = field(default_factory=dict)
     future: asyncio.Future[ElicitationResponsePayload] | None = None
+    can_disable_server: bool = True
 
 
 @dataclass(slots=True)

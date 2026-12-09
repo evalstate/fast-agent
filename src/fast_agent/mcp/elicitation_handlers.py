@@ -213,15 +213,55 @@ def _elicitation_context_info(
     )
 
 
-def _handle_url_elicitation(
+async def _handle_url_elicitation(
     params: ElicitRequestURLParams,
     context_info: _ElicitationContextInfo,
 ) -> ElicitResult:
+    from fast_agent.human_input.elicitation_handler import (
+        elicitation_input_callback,
+        has_live_elicitation_prompt,
+    )
+    from fast_agent.human_input.elicitation_state import elicitation_state
+
+    if elicitation_state.is_disabled(context_info.server_name):
+        logger.info(
+            f"Auto-cancelling URL elicitation for disabled server: {context_info.server_name}"
+        )
+        return ElicitResult(action="cancel")
+
     url = str(params.url)
     elicitation_id = str(params.elicitation_id) if params.elicitation_id is not None else None
     logger.info(
         f"URL elicitation from {context_info.server_name}: {url} (elicitationId={elicitation_id})"
     )
+
+    if has_live_elicitation_prompt(context_info.owner):
+        from fast_agent.human_input.types import HumanInputRequest
+
+        request = HumanInputRequest(
+            prompt=params.message,
+            description=url,
+            request_id=elicitation_id or f"elicit_url_{id(params)}",
+            metadata={
+                "agent_name": context_info.agent_name,
+                "server_name": context_info.server_name,
+                "elicitation": True,
+                "mode": "url",
+                "url": url,
+                "requested_schema": {"mode": "url", "url": url},
+            },
+        )
+        response = await elicitation_input_callback(
+            request=request,
+            agent_name=context_info.agent_name,
+            server_name=context_info.server_name,
+            server_info=context_info.server_info,
+            owner=context_info.owner,
+        )
+        response_data = response.response.strip()
+        if special_result := _special_elicitation_action(response_data, context_info.server_name):
+            return special_result
+        return ElicitResult(action="accept")
 
     queued = False
     if context_info.queue_url_elicitation is not None and not _display_url_elicitations_now.get():
@@ -338,7 +378,10 @@ def make_forms_elicitation_handler(
         del context
         logger.info(f"Eliciting response for params: {params}")
         if isinstance(params, ElicitRequestURLParams):
-            return _handle_url_elicitation(params, context_info)
+            try:
+                return await _handle_url_elicitation(params, context_info)
+            except (KeyboardInterrupt, EOFError, TimeoutError):
+                return ElicitResult(action="cancel")
 
         try:
             return await _handle_form_elicitation(params, context_info)

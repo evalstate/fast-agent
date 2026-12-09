@@ -355,16 +355,20 @@ async def test_normal_bracketed_paste_into_composer_and_transcript_never_crashes
         await pilot.pause()
         assert composer.text == "pasted while browsing"
 
-        # 3. Paste into _SheetInput inside an elicitation sheet (must insert EXACTLY once, never TypeError)
-        from fast_agent.ui.live.sheets import _SheetInput
+        # 3. Paste into WorkbenchSheetWidget hosting a TextSheet (must insert EXACTLY once, never TypeError)
+        import asyncio
 
-        sheet_input = _SheetInput()
-        await app.mount(sheet_input)
-        sheet_input.focus()
-        await pilot.pause()
-        sheet_input.post_message(events.Paste("sheet-val"))
-        await pilot.pause()
-        assert sheet_input.value == "sheet-val"
+        from fast_agent.ui.live.sheet_host import TextSheet
+        from fast_agent.ui.live.sheets import WorkbenchSheetWidget
+
+        sheet_task = asyncio.create_task(app.run_sheet(TextSheet(prompt="Value")))
+        await pilot.pause(0.05)
+        sheet_widget = app.query_one(WorkbenchSheetWidget)
+        sheet_widget.post_message(events.Paste("sheet-val"))
+        await pilot.pause(0.05)
+        assert sheet_widget.host.sheet._value == "sheet-val"
+        await pilot.press("escape")
+        await asyncio.wait_for(sheet_task, timeout=2.0)
 
 
 def test_stream_session_exact_hardware_cursor_and_ptc_inline_image(tmp_path: os.PathLike[str]) -> None:

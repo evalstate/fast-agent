@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import glob
+import inspect
 import io
 import os
 import re
@@ -49,16 +50,26 @@ from fast_agent.ui.live.composer_sheets import (
 from fast_agent.ui.live.find_file_sheet import FindFileResult, FindFileSheet
 from fast_agent.ui.live.frame_scheduler import FrameScheduler
 from fast_agent.ui.live.model import (
-    ElicitationFieldSpec,
     ElicitationResponsePayload,
     ElicitationSheetRequest,
     LivePhase,
     QueuedInputMessage,
     SessionActivityStore,
 )
+from fast_agent.ui.live.plugin_keymap import (
+    DEFAULT_CHORD_TIMEOUT_S,
+    ChordHit,
+    ChordMatcher,
+    ChordMiss,
+    ChordPending,
+    PluginKeyBinding,
+    PluginKeymap,
+    format_chord_pending,
+)
 from fast_agent.ui.live.renderers import render_shortcuts_card, render_status_bar
 from fast_agent.ui.live.sheet_host import (
     CARET_SENTINEL,
+    ElicitationInteractiveSheet,
     InputEvent,
     InteractiveSheet,
     KeyEvent,
@@ -77,7 +88,6 @@ from fast_agent.ui.live.stream_renderer import (
 from fast_agent.ui.live.styles import (
     ASCII_GLYPHS,
     GlyphMode,
-    format_osc8_link,
     no_color_enabled,
     resolve_glyph_set,
     resolve_style,
@@ -304,9 +314,11 @@ _CTRL_MAP: dict[str, str] = {
     "\x08": "backspace",
     "\x09": "tab",
     "\x01": "ctrl_a",
+    "\x02": "ctrl_b",
     "\x03": "ctrl_c",
     "\x04": "ctrl_d",
     "\x05": "ctrl_e",
+    "\x06": "ctrl_f",
     "\x07": "ctrl_g",
     "\x0b": "ctrl_k",
     "\x0c": "ctrl_l",
@@ -314,10 +326,12 @@ _CTRL_MAP: dict[str, str] = {
     "\x0f": "ctrl_o",
     "\x10": "ctrl_p",
     "\x12": "ctrl_r",
+    "\x13": "ctrl_s",
     "\x14": "ctrl_t",
     "\x15": "ctrl_u",
     "\x16": "ctrl_v",
     "\x17": "ctrl_w",
+    "\x18": "ctrl_x",
     "\x19": "ctrl_y",
     "\x1a": "ctrl_z",
 }
@@ -445,81 +459,6 @@ class _LiveStderrCapture:
         return getattr(self._real, name)
 
 
-class _ElicitationState:
-    """Mutable keyboard state for an active inline MCP elicitation form."""
-
-    def __init__(self, request: ElicitationSheetRequest) -> None:
-        self.request = request
-        self.focus_idx: int = 0
-        self.values: dict[str, Any] = {}
-        self.error_message: str | None = None
-        for fld in request.fields:
-            if fld.default is not None:
-                self.values[fld.name] = fld.default
-            elif fld.kind == "boolean":
-                self.values[fld.name] = False
-            elif fld.kind == "enum" and fld.options:
-                self.values[fld.name] = fld.options[0][0]
-            elif fld.kind == "multi_enum":
-                self.values[fld.name] = []
-            else:
-                self.values[fld.name] = ""
-
-    @property
-    def current_field(self) -> ElicitationFieldSpec | None:
-        if not self.request.fields:
-            return None
-        return self.request.fields[self.focus_idx % len(self.request.fields)]
-
-    def validate_and_build_data(self) -> tuple[dict[str, Any] | None, str | None]:
-        """Validate all fields strictly without fabricating numbers; return ``(data, error)``."""
-        out: dict[str, Any] = {}
-        for fld in self.request.fields:
-            label = fld.title or fld.name
-            raw = self.values.get(fld.name, "")
-            if fld.kind == "boolean":
-                out[fld.name] = bool(raw)
-                continue
-            if fld.kind == "multi_enum":
-                selected = list(raw) if isinstance(raw, (list, tuple, set)) else []
-                if fld.required and not selected:
-                    return None, f"{label} requires at least one selection"
-                out[fld.name] = selected
-                continue
-
-            text_val = str(raw).strip()
-            if not text_val:
-                if fld.required:
-                    return None, f"{label} is required"
-                if fld.kind in ("integer", "number"):
-                    continue
-                out[fld.name] = ""
-                continue
-
-            if fld.kind == "integer":
-                try:
-                    num = int(text_val)
-                except ValueError:
-                    return None, f"{label} must be an integer"
-                if fld.minimum is not None and num < fld.minimum:
-                    return None, f"{label} must be >= {fld.minimum:g}"
-                if fld.maximum is not None and num > fld.maximum:
-                    return None, f"{label} must be <= {fld.maximum:g}"
-                out[fld.name] = num
-            elif fld.kind == "number":
-                try:
-                    fnum = float(text_val)
-                except ValueError:
-                    return None, f"{label} must be a number"
-                if fld.minimum is not None and fnum < fld.minimum:
-                    return None, f"{label} must be >= {fld.minimum:g}"
-                if fld.maximum is not None and fnum > fld.maximum:
-                    return None, f"{label} must be <= {fld.maximum:g}"
-                out[fld.name] = fnum
-            else:
-                out[fld.name] = raw
-        return out, None
-
 
 class StreamSession:
     """Async primary-screen interactive session for ``--live-mode stream``."""
@@ -551,6 +490,9 @@ class StreamSession:
         editor_fn: Callable[[str], str] | None = None,
         enable_clipboard_image_paste: bool = True,
         copy_fn: Callable[[str], bool] | None = None,
+        open_url_fn: Callable[[str], object] | None = None,
+        plugin_keymap: PluginKeymap | None = None,
+        on_plugin_shortcut: Callable[[PluginKeyBinding], Awaitable[None]] | None = None,
         prompt_mark_fn: Callable[[str], None] | None = None,
         prompt_provider: Any = None,
         tool_sheet_builder: Callable[[str, int], Awaitable[Any]] | None = None,
@@ -613,6 +555,13 @@ class StreamSession:
         self._editor_fn = editor_fn
         self._enable_clipboard_image_paste = enable_clipboard_image_paste
         self._copy_fn = copy_fn
+        self._open_url_fn = open_url_fn
+        self._plugin_keymap: PluginKeymap | None = plugin_keymap
+        self._chord_matcher: ChordMatcher | None = (
+            ChordMatcher(plugin_keymap) if (plugin_keymap and plugin_keymap.bindings) else None
+        )
+        self._on_plugin_shortcut = on_plugin_shortcut
+        self._replaying_chord: bool = False
         self._prompt_mark_fn = prompt_mark_fn
         self._prompt_provider = prompt_provider
         self._tool_sheet_builder = tool_sheet_builder
@@ -658,9 +607,9 @@ class StreamSession:
         self._suspended_for_overlay: bool = False
         self._active_turn_task: asyncio.Task[int] | None = None
         self._last_ctrl_c_at: float = 0.0
+        self._last_composer_input_at: float = 0.0
         self._suppress_trailing_enter_until: float = 0.0
-        self._elicitation_state: _ElicitationState | None = None
-        self._active_sheet: SheetHost[Any] | None = None
+        self._sheet_stack: list[tuple[SheetHost[Any], Literal["user", "blocking"]]] = []
 
         # POSIX TTY state
         self._active_tty_fd: int | None = None
@@ -672,6 +621,25 @@ class StreamSession:
         self._saved_stderr: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._unsubscribe_store: Callable[[], None] | None = None
+
+    @property
+    def _active_sheet(self) -> SheetHost[Any] | None:
+        return self._sheet_stack[-1][0] if self._sheet_stack else None
+
+    @_active_sheet.setter
+    def _active_sheet(self, host: SheetHost[Any] | None) -> None:
+        if host is None:
+            self._sheet_stack.clear()
+        else:
+            self._sheet_stack = [(host, "user")]
+
+    @property
+    def _has_blocking_sheet(self) -> bool:
+        return any(kind == "blocking" for _, kind in self._sheet_stack)
+
+    def set_plugin_keymap(self, keymap: PluginKeymap) -> None:
+        self._plugin_keymap = keymap
+        self._chord_matcher = ChordMatcher(keymap) if keymap.bindings else None
 
     @property
     def buffer(self) -> str:
@@ -941,11 +909,7 @@ class StreamSession:
         if self._active_sheet is not None:
             fr = self._active_sheet.frame()
             return fr.query is None and fr.input_value is None
-        return bool(
-            self._is_turn_running()
-            and not self._buffer
-            and self._elicitation_state is None
-        )
+        return bool(self._is_turn_running() and not self._buffer)
 
     def _flash_toast(self, message: str | None, *, duration: float = 2.5) -> None:
         self.renderer.set_status_toast(message)
@@ -1097,7 +1061,7 @@ class StreamSession:
         self._async_comp_task = asyncio.create_task(_warm())
 
     def _build_composer_lines(self) -> list[TailLine]:
-        if self._elicitation_state is not None or self._active_sheet is not None:
+        if self._active_sheet is not None:
             return []
         g = self._glyphs
         muted = resolve_style("muted", no_color=self._no_color)
@@ -1241,7 +1205,7 @@ class StreamSession:
         return out
 
     def _build_status_and_menu_lines(self) -> list[TailLine]:
-        if self._elicitation_state is not None or self._active_sheet is not None:
+        if self._active_sheet is not None:
             return []
         safe_cols = max(1, self.renderer.cols - 1) if self.renderer.cols > 1 else 1
 
@@ -1292,8 +1256,6 @@ class StreamSession:
         return self.renderer.render_inspector_tail(self.store, tab=tab)
 
     def _build_overlay_lines(self) -> list[TailLine] | None:
-        if self._elicitation_state is not None:
-            return self._build_elicitation_lines()
         if self._active_sheet is not None:
             return self._build_active_sheet_lines()
         cands, _ = self._query_completions()
@@ -1337,96 +1299,6 @@ class StreamSession:
             else:
                 out.append((render_text_ansi16(line_t, no_color=self._no_color), True))
         return out
-
-    def _build_elicitation_lines(self) -> list[TailLine] | None:
-        st = self._elicitation_state
-        if st is None:
-            return None
-        req = st.request
-        g = self._glyphs
-        muted = resolve_style("muted", no_color=self._no_color)
-        ascii_mode = g is ASCII_GLYPHS
-        lines: list[TailLine] = []
-
-        hdr = Text()
-        hdr.append(f"{g.needs_you} ", style=resolve_style("state.attention", no_color=self._no_color))
-        hdr.append(f"{req.server_name} needs input", style=resolve_style("strong", no_color=self._no_color))
-        lines.append((render_text_ansi16(truncate_text_cells(hdr, self.renderer.cols), no_color=self._no_color), True))
-
-        if req.message:
-            msg = Text(f"  {req.message}", style=resolve_style("text", no_color=self._no_color))
-            lines.append((render_text_ansi16(truncate_text_cells(msg, self.renderer.cols), no_color=self._no_color), True))
-
-        if req.mode == "url" and req.url:
-            linked_url = format_osc8_link(req.url, req.url)
-            lines.append((f"  {linked_url}", True))
-            hint = Text(
-                "  enter approve · ctrl+y copy url · ctrl+d decline · esc cancel",
-                style=muted,
-            )
-            lines.append((render_text_ansi16(truncate_text_cells(hint, self.renderer.cols), no_color=self._no_color), True))
-            return lines
-
-        for idx, fld in enumerate(req.fields):
-            focused = idx == (st.focus_idx % len(req.fields))
-            marker = f"{g.user_arrow} " if focused else "  "
-            val = st.values.get(fld.name, "")
-            row = Text()
-            row.append(
-                marker,
-                style=resolve_style("state.attention" if focused else "muted", no_color=self._no_color),
-            )
-            req_mark = "*" if fld.required else ""
-            row.append(
-                f"{fld.title or fld.name}{req_mark}: ",
-                style=resolve_style("strong" if focused else "muted", no_color=self._no_color),
-            )
-            if fld.kind == "boolean":
-                val_str = "yes" if val else "no"
-                row.append(
-                    val_str,
-                    style=resolve_style("focus" if focused else "text", no_color=self._no_color),
-                )
-            elif fld.kind == "enum" and fld.options:
-                sel_mark = "(*)" if ascii_mode else "(•)"
-                unsel_mark = "( )"
-                for opt_i, (opt_val, opt_label) in enumerate(fld.options):
-                    if opt_i > 0:
-                        row.append("  ")
-                    is_sel = val == opt_val
-                    row.append(
-                        f"{sel_mark if is_sel else unsel_mark} {opt_label}",
-                        style=resolve_style(
-                            "focus" if (focused and is_sel) else ("strong" if is_sel else "muted"),
-                            no_color=self._no_color,
-                        ),
-                    )
-            else:
-                row.append(
-                    str(val),
-                    style=resolve_style("focus" if focused else "text", no_color=self._no_color),
-                )
-            rendered_row = render_text_ansi16(
-                truncate_text_cells(row, max(2, self.renderer.cols - 1)),
-                no_color=self._no_color,
-            )
-            if focused and fld.kind not in ("boolean", "enum"):
-                rendered_row = f"{rendered_row}{CURSOR_MARKER}"
-            lines.append((rendered_row, True))
-
-        if st.error_message:
-            err_t = Text(
-                f"  {g.fail} {st.error_message}",
-                style=resolve_style("state.fail", no_color=self._no_color),
-            )
-            lines.append((render_text_ansi16(truncate_text_cells(err_t, self.renderer.cols), no_color=self._no_color), True))
-
-        hint = Text(
-            "  enter next · tab field · ctrl+d decline · esc cancel",
-            style=muted,
-        )
-        lines.append((render_text_ansi16(truncate_text_cells(hint, self.renderer.cols), no_color=self._no_color), True))
-        return lines
 
     def _set_world_phase(self, phase: LivePhase, detail: str = "") -> None:
         if self.reducer is not None:
@@ -1478,18 +1350,104 @@ class StreamSession:
         self._emit_prompt_mark("B")
 
     # ------------------------------------------------------------------
-    # Inline Elicitation API
+    # Unified Sheet & Elicitation API
     # ------------------------------------------------------------------
+
+    def open_external_url(self, url: str) -> bool:
+        from fast_agent.mcp.oauth_callback_parse import parse_safe_http_url
+
+        info = parse_safe_http_url(url)
+        if info is None:
+            return False
+        if self._open_url_fn is not None:
+            try:
+                return bool(self._open_url_fn(info.url))
+            except Exception:
+                return False
+        import webbrowser
+
+        try:
+            return bool(webbrowser.open(info.url))
+        except Exception:
+            return False
+
+    def copy_text(self, text: str) -> bool:
+        if self._copy_fn is not None:
+            return bool(self._copy_fn(text))
+        from fast_agent.ui.live.clipboard import copy_text_pure
+
+        return bool(copy_text_pure(text))
+
+    async def edit_text_externally(
+        self,
+        text: str,
+        cursor: int | None = None,
+    ) -> tuple[str, int] | None:
+        """Temporarily leave raw mode and open ``$EDITOR`` on ``text``."""
+        from fast_agent.ui.prompt.editor import (
+            EditorOutcome,
+            edit_in_external_editor_async,
+        )
+
+        eff_cursor = len(text) if cursor is None else max(0, min(cursor, len(text)))
+        if self._editor_fn is not None:
+            try:
+                if inspect.iscoroutinefunction(self._editor_fn):
+                    outcome = await self._editor_fn(text)
+                else:
+                    res = await asyncio.to_thread(self._editor_fn, text)
+                    outcome = await res if inspect.isawaitable(res) else res
+            except Exception as exc:
+                self._flash_toast(f"editor error: {exc}")
+                return None
+            if isinstance(outcome, EditorOutcome):
+                return (outcome.text, outcome.cursor) if outcome.changed else None
+            if isinstance(outcome, str):
+                return (outcome, len(outcome))
+            return None
+
+        if self._resolve_tty_fd() is None:
+            return None
+
+        loop = asyncio.get_running_loop()
+        self._suspended_for_overlay = True
+        self._frame_scheduler.close()
+        with suppress(Exception):
+            self.renderer.clear_tail()
+        self._leave_raw_mode(loop)
+        outcome: Any = None
+        err_msg: str | None = None
+        try:
+            outcome = await edit_in_external_editor_async(text, cursor=eff_cursor)
+        except Exception as exc:
+            err_msg = f"editor error: {exc}"
+        finally:
+            self._suspended_for_overlay = False
+            if not self._stopping and self._running:
+                size = self._query_terminal_size()
+                self._enter_raw_mode(loop)
+                with suppress(Exception):
+                    self._write_raw("\r\x1b[J")
+                with suppress(OSError):
+                    self.renderer.flush_sealed(self.store)
+                if err_msg is not None:
+                    self._flash_toast(err_msg)
+                self._apply_terminal_size(size.columns, size.lines)
+                self._redraw(force=True)
+
+        if err_msg is not None:
+            return None
+        if isinstance(outcome, EditorOutcome):
+            return (outcome.text, outcome.cursor) if outcome.changed else None
+        if isinstance(outcome, str):
+            return (outcome, len(outcome))
+        return None
 
     async def request_elicitation(
         self,
         request: ElicitationSheetRequest,
     ) -> ElicitationResponsePayload:
-        """Display an inline ANSI-16 elicitation form in the mutable tail and await resolution."""
-        loop = asyncio.get_running_loop()
-        if request.future is None:
-            request.future = loop.create_future()
-
+        """Display the unified ``ElicitationInteractiveSheet`` and await resolution."""
         if self.reducer is not None:
             prev_phase, prev_detail = self.reducer.begin_elicitation(request)
         else:
@@ -1497,13 +1455,16 @@ class StreamSession:
             prev_detail = self.store.world.phase_detail
             self.store.active_elicitation = request
             self._set_world_phase("waiting", f"{request.server_name} needs input")
-        self._elicitation_state = _ElicitationState(request)
-        self._redraw(force=True)
-
         try:
-            return await request.future
+            sheet = ElicitationInteractiveSheet(
+                request,
+                open_url_fn=self.open_external_url,
+                copy_fn=self.copy_text,
+                edit_fn=self.edit_text_externally,
+            )
+            payload = await self.run_sheet(sheet, kind="blocking")
+            return payload or ElicitationResponsePayload(action="cancel", data=None)
         finally:
-            self._elicitation_state = None
             if self.reducer is not None:
                 self.reducer.end_elicitation(
                     restore_phase=prev_phase,
@@ -1519,122 +1480,61 @@ class StreamSession:
         sheet: InteractiveSheet[Any],
         *,
         on_receipt: Callable[[str], None] | None = None,
+        kind: Literal["user", "blocking"] = "user",
     ) -> Any:
-        """Display any ``InteractiveSheet`` in the mutable tail and await its result."""
+        """Display any ``InteractiveSheet`` in the mutable tail and await its result.
+
+        ``kind="user"`` replaces any other user picker; ``kind="blocking"`` stacks on top
+        of any open user picker so the picker resumes intact when the blocking sheet closes.
+        """
         def _default_receipt(msg: str) -> None:
             if self.reducer is not None:
                 self.reducer.add_notice("info", msg)
 
-        if self._active_sheet is not None:
-            self._active_sheet.finish(None)
+        if self._chord_matcher is not None and self._chord_matcher.is_pending:
+            self._chord_matcher.cancel()
+            self._flash_toast(None)
+
+        arm_delay_s = (
+            0.4
+            if kind == "blocking"
+            and self._last_composer_input_at > 0.0
+            and (time.monotonic() - self._last_composer_input_at) < 0.45
+            else 0.0
+        )
+
         host: SheetHost[Any] = SheetHost(
             sheet,
             on_redraw=lambda: self._redraw(force=True),
             on_receipt=on_receipt or _default_receipt,
+            arm_delay_s=arm_delay_s,
         )
-        self._active_sheet = host
-        self._redraw(force=True)
         try:
+            if kind == "user":
+                remaining: list[tuple[SheetHost[Any], Literal["user", "blocking"]]] = []
+                for existing_host, existing_kind in self._sheet_stack:
+                    if existing_kind == "user":
+                        existing_host.finish(None)
+                    else:
+                        remaining.append((existing_host, existing_kind))
+                first_blocking_idx = next(
+                    (i for i, (_, k) in enumerate(remaining) if k == "blocking"),
+                    None,
+                )
+                if first_blocking_idx is not None:
+                    remaining.insert(first_blocking_idx, (host, kind))
+                else:
+                    remaining.append((host, kind))
+                self._sheet_stack = remaining
+            else:
+                self._sheet_stack.append((host, kind))
+            self._redraw(force=True)
             return await host.future
         finally:
-            if self._active_sheet is host:
-                self._active_sheet = None
+            self._sheet_stack = [
+                (h, k) for (h, k) in self._sheet_stack if h is not host
+            ]
             host.finish(None)
-            self._redraw(force=True)
-
-    def _resolve_elicitation(self, payload: ElicitationResponsePayload) -> None:
-        st = self._elicitation_state
-        if st is None:
-            return
-        fut = st.request.future
-        if fut is not None and not fut.done():
-            fut.set_result(payload)
-
-    def _handle_elicitation_event(self, event: InputEvent) -> None:
-        st = self._elicitation_state
-        if st is None:
-            return
-        req = st.request
-
-        if isinstance(event, KeyEvent):
-            if event.name in ("escape", "ctrl_c"):
-                self._resolve_elicitation(ElicitationResponsePayload(action="cancel", data=None))
-                return
-            if event.name == "ctrl_d":
-                self._resolve_elicitation(ElicitationResponsePayload(action="decline", data=None))
-                return
-            if req.mode == "url":
-                if event.name == "ctrl_y" and req.url:
-                    if self._copy_fn is not None:
-                        ok = self._copy_fn(req.url)
-                        msg = "copied url" if ok else "copy failed: url"
-                    else:
-                        _, msg = _default_copy_text(req.url, self._output_stream, label="url")
-                    self.renderer.set_status_toast(msg)
-                    self._redraw(force=True)
-                elif event.name == "enter":
-                    self._resolve_elicitation(ElicitationResponsePayload(action="accept", data={}))
-                return
-            if not req.fields:
-                if event.name == "enter":
-                    self._resolve_elicitation(ElicitationResponsePayload(action="accept", data={}))
-                return
-
-            fld = st.current_field
-            assert fld is not None
-            st.error_message = None
-            if event.name in ("tab", "down"):
-                st.focus_idx = (st.focus_idx + 1) % len(req.fields)
-            elif event.name == "up":
-                st.focus_idx = (st.focus_idx - 1) % len(req.fields)
-            elif event.name == "enter":
-                if st.focus_idx + 1 < len(req.fields):
-                    st.focus_idx += 1
-                else:
-                    data, err = st.validate_and_build_data()
-                    if err is not None:
-                        st.error_message = err
-                        self._redraw(force=True)
-                        return
-                    self._resolve_elicitation(
-                        ElicitationResponsePayload(action="accept", data=data)
-                    )
-                    return
-            elif event.name == "backspace":
-                if fld.kind not in ("boolean", "enum"):
-                    cur = str(st.values.get(fld.name, ""))
-                    st.values[fld.name] = cur[:-1]
-            elif event.name in ("left", "right"):
-                if fld.kind == "boolean":
-                    st.values[fld.name] = not bool(st.values.get(fld.name, False))
-                elif fld.kind == "enum" and fld.options:
-                    opts = [opt[0] for opt in fld.options]
-                    cur = st.values.get(fld.name, opts[0])
-                    cur_i = opts.index(cur) if cur in opts else 0
-                    step = 1 if event.name == "right" else -1
-                    st.values[fld.name] = opts[(cur_i + step) % len(opts)]
-            self._redraw(force=True)
-            return
-
-        if isinstance(event, (TextEvent, PasteEvent)):
-            fld = st.current_field
-            if fld is None:
-                return
-            st.error_message = None
-            if fld.kind == "boolean":
-                low = event.text.strip().lower()
-                if low in ("y", "yes", "1", "true", " "):
-                    st.values[fld.name] = True if low != " " else not bool(st.values.get(fld.name, False))
-                elif low in ("n", "no", "0", "false"):
-                    st.values[fld.name] = False
-            elif fld.kind == "enum" and fld.options:
-                low = event.text.strip().lower()
-                for opt_val, opt_label in fld.options:
-                    if opt_val.lower().startswith(low) or opt_label.lower().startswith(low):
-                        st.values[fld.name] = opt_val
-                        break
-            else:
-                st.values[fld.name] = str(st.values.get(fld.name, "")) + event.text.replace("\n", "")
             self._redraw(force=True)
 
     # ------------------------------------------------------------------
@@ -1957,7 +1857,7 @@ class StreamSession:
         self._redraw(force=True)
 
     def _handle_open_copy_picker(self) -> None:
-        if self._active_sheet is not None or self._elicitation_state is not None:
+        if self._active_sheet is not None:
             return
         artifacts = self.store.copyable_artifacts()
         if not artifacts:
@@ -2039,11 +1939,7 @@ class StreamSession:
         return collect_prompt_history(self._history, self.store)
 
     def _handle_open_tool_staging(self) -> None:
-        if (
-            self._active_sheet is not None
-            or self._elicitation_state is not None
-            or self._tool_staging_in_flight
-        ):
+        if self._active_sheet is not None or self._tool_staging_in_flight:
             return
         self._tool_staging_in_flight = True
         opened_agent = self.store.world.agent_name
@@ -2082,7 +1978,6 @@ class StreamSession:
                 if (
                     self._stopping
                     or self._active_sheet is not None
-                    or self._elicitation_state is not None
                     or self.store.world.agent_name != opened_agent
                 ):
                     return
@@ -2130,7 +2025,7 @@ class StreamSession:
         asyncio.create_task(_stage())
 
     def _handle_open_find_file(self) -> None:
-        if self._active_sheet is not None or self._elicitation_state is not None:
+        if self._active_sheet is not None:
             return
 
         async def _pick() -> None:
@@ -2162,7 +2057,7 @@ class StreamSession:
         asyncio.create_task(_pick())
 
     def _handle_open_history_search(self) -> None:
-        if self._active_sheet is not None or self._elicitation_state is not None:
+        if self._active_sheet is not None:
             return
         initial_query = history_initial_query_for_draft(self._buffer)
         history = self._collected_history()
@@ -2186,7 +2081,7 @@ class StreamSession:
         asyncio.create_task(_pick())
 
     def _handle_open_queue_sheet(self) -> None:
-        if self._active_sheet is not None or self._elicitation_state is not None:
+        if self._active_sheet is not None:
             return
 
         async def _open_q() -> None:
@@ -2309,6 +2204,7 @@ class StreamSession:
         submitted = self._buffer
         if not submitted.strip():
             return
+        self._last_composer_input_at = 0.0
         self._buffer = ""
         self._cursor = 0
         self._menu_idx = None
@@ -2379,10 +2275,11 @@ class StreamSession:
     def _handle_hc_paste_event(self, event: InputEvent) -> bool:
         # P0-6: Intercept <hc> bracketed pastes BEFORE elicitation forms and BEFORE draft buffer!
         if isinstance(event, PasteEvent) and event.text and is_hc_message(event.text):
+            self._last_composer_input_at = 0.0
             # Guard trailing CR that herdr-core sends ~200ms after bracketed paste,
             # even when a human draft or elicitation form is active.
             self._suppress_trailing_enter_until = time.monotonic() + 1.0
-            if not self._is_turn_running() and self._elicitation_state is None:
+            if not self._is_turn_running() and not self._has_blocking_sheet:
                 self._start_turn(event.text)
             else:
                 src, sender = _classify_hc_paste(event.text)
@@ -2901,7 +2798,7 @@ class StreamSession:
             return True
 
         if name == "ctrl_o":
-            if self._elicitation_state is not None:
+            if self._has_blocking_sheet:
                 self._flash_toast("finish or Esc active prompt before Ctrl+O")
                 self._redraw(force=True)
                 return True
@@ -2961,15 +2858,64 @@ class StreamSession:
             self._frame_scheduler.flush_if_dirty()
             return
 
-        if self._elicitation_state is not None:
-            self._handle_elicitation_event(event)
-            self._frame_scheduler.flush_if_dirty()
-            return
-
         if self._active_sheet is not None:
+            if self._chord_matcher is not None and self._chord_matcher.is_pending:
+                self._chord_matcher.cancel()
             self._active_sheet.handle_event(event)
             self._frame_scheduler.flush_if_dirty()
             return
+
+        if self._chord_matcher is not None and not self._replaying_chord:
+            chord_key: str | None = None
+            if isinstance(event, KeyEvent):
+                chord_key = event.name
+            elif (
+                isinstance(event, TextEvent)
+                and self._chord_matcher.is_pending
+                and len(event.text) == 1
+                and event.text.isascii()
+                and event.text.isprintable()
+                and not event.text.isspace()
+            ):
+                chord_key = event.text.lower()
+
+            if chord_key is None and self._chord_matcher.is_pending:
+                miss = self._chord_matcher.force_flush()
+                self._flash_toast(None)
+                if miss is not None:
+                    await self._replay_chord_events(miss.buffered_events)
+                if self._active_sheet is not None:
+                    self._active_sheet.handle_event(event)
+                    self._frame_scheduler.flush_if_dirty()
+                    return
+            elif chord_key is not None:
+                if chord_key == "escape" and self._chord_matcher.is_pending:
+                    self._chord_matcher.cancel()
+                    self._flash_toast(None)
+                    self._redraw(force=True)
+                    return
+                step = self._chord_matcher.feed(
+                    chord_key, raw_event=event, now=time.monotonic()
+                )
+                if isinstance(step, ChordPending):
+                    self._flash_toast(
+                        format_chord_pending(
+                            step, max_cols=max(32, self.renderer.cols - 4)
+                        ),
+                        duration=max(2.5, DEFAULT_CHORD_TIMEOUT_S + 0.5),
+                    )
+                    self._redraw(force=True)
+                    return
+                if isinstance(step, ChordHit):
+                    self._flash_toast(None)
+                    await self._dispatch_plugin_shortcut(step.binding)
+                    self._frame_scheduler.flush_if_dirty()
+                    return
+                if isinstance(step, ChordMiss) and len(step.buffered_events) > 1:
+                    self._flash_toast(None)
+                    await self._replay_chord_events(step.buffered_events)
+                    self._frame_scheduler.flush_if_dirty()
+                    return
 
         if isinstance(event, PasteEvent):
             await self._handle_paste_event(event)
@@ -2977,6 +2923,7 @@ class StreamSession:
             return
 
         if isinstance(event, TextEvent):
+            self._last_composer_input_at = time.monotonic()
             self._handle_text_event(event)
             self._frame_scheduler.flush_if_dirty()
             return
@@ -2997,11 +2944,70 @@ class StreamSession:
             return
 
         if self._handle_composer_key(name):
+            if self._buffer:
+                self._last_composer_input_at = time.monotonic()
             self._frame_scheduler.flush_if_dirty()
             return
 
         await self._handle_shortcut_key(name)
         self._frame_scheduler.flush_if_dirty()
+
+    async def _dispatch_plugin_shortcut(self, binding: PluginKeyBinding) -> None:
+        """Dispatch a matched plugin shortcut without modifying the user's draft."""
+        if self._on_plugin_shortcut is not None:
+            await self._on_plugin_shortcut(binding)
+            self._redraw(force=True)
+            return
+
+        cmd = binding.command
+        if self._is_turn_running():
+            from fast_agent.ui.live.slash_policy import classify_live_slash_input
+
+            policy = classify_live_slash_input(cmd, is_turn_active=True)
+            if policy == "IMMEDIATE" and self._immediate_slash_handler is not None:
+                handler = self._immediate_slash_handler
+
+                async def _run_immediate() -> None:
+                    await handler(cmd)
+
+                asyncio.create_task(_run_immediate())
+            else:
+                self._enqueue_input(cmd, source="user", sender=None)
+                self._flash_toast(f"{cmd} queued")
+            self._redraw(force=True)
+            return
+
+        if self._submit_turn is not None:
+            self._start_turn(cmd)
+        elif self._immediate_slash_handler is not None:
+            handler = self._immediate_slash_handler
+
+            async def _run_idle_slash() -> None:
+                await handler(cmd)
+
+            asyncio.create_task(_run_idle_slash())
+        self._redraw(force=True)
+
+    async def _replay_chord_events(self, buffered_events: tuple[Any, ...]) -> None:
+        self._replaying_chord = True
+        try:
+            for ev in buffered_events:
+                if self._active_sheet is not None:
+                    break
+                if isinstance(ev, (KeyEvent, TextEvent, PasteEvent)):
+                    await self.handle_event(ev)
+        finally:
+            self._replaying_chord = False
+
+    async def _flush_expired_chord(self) -> None:
+        if self._chord_matcher is None or not self._chord_matcher.is_pending:
+            return
+        miss = self._chord_matcher.flush_timeout(now=time.monotonic())
+        if miss is not None:
+            self._flash_toast(None)
+            if self._active_sheet is None:
+                await self._replay_chord_events(miss.buffered_events)
+            self._redraw(force=True)
 
     # ------------------------------------------------------------------
     # Main run loop
@@ -3031,6 +3037,7 @@ class StreamSession:
                     # Flush any pending bare ESC and re-render spinner / expire toast.
                     for ev in self._parser.flush_pending_escape():
                         await self.handle_event(ev)
+                    await self._flush_expired_chord()
                     toast_expired = (
                         self._toast_expires_at > 0.0 and time.monotonic() >= self._toast_expires_at
                     )
@@ -3045,10 +3052,9 @@ class StreamSession:
 
                 if chunk is None:
                     # EOF or hangup on stdin: dismiss any open sheet/elicitation.
-                    if self._active_sheet is not None:
-                        self._active_sheet.finish(None)
-                    if self._elicitation_state is not None:
-                        self._resolve_elicitation(ElicitationResponsePayload(action="cancel"))
+                    for host, _kind in list(self._sheet_stack):
+                        host.finish(None)
+                    self._sheet_stack.clear()
                     if self._tty_hung_up:
                         if self._active_turn_task is not None and not self._active_turn_task.done():
                             self._active_turn_task.cancel()

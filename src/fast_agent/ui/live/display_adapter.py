@@ -23,7 +23,7 @@ from fast_agent.ui.display_suppression import (
     display_tools_enabled,
 )
 from fast_agent.ui.live.hc_parser import parse_hc_shell_commands
-from fast_agent.ui.live.model import ElicitationSheetRequest, ImageBlockItem
+from fast_agent.ui.live.model import ImageBlockItem
 from fast_agent.ui.live.reducer import extract_sandbox_code_arg
 from fast_agent.ui.live.styles import (
     make_link_style,
@@ -896,16 +896,16 @@ class LiveDisplay(ConsoleDisplay):
         agent_name: str | None = None,
         elicitation_id: str | None = None,
     ) -> None:
-        self.reducer.begin_elicitation(
-            ElicitationSheetRequest(
-                request_id=elicitation_id or f"url-{server_name}",
-                server_name=server_name,
-                agent_name=agent_name or self.store.world.agent_name,
-                message=message,
-                mode="url",
-                url=url,
+        _ = (agent_name, elicitation_id)
+        if self.store.active_elicitation is None:
+            msg_part = (message or "").strip() or "open link"
+            url_part = (url or "").strip()
+            notice = (
+                f"{server_name}: {msg_part} · {url_part}"
+                if url_part
+                else f"{server_name}: {msg_part}"
             )
-        )
+            self.reducer.add_notice("info", notice)
 
     # Suppress legacy direct-to-stdout Rich printers while --live owns the screen
     def display_message(self, *args: Any, **kwargs: Any) -> None:

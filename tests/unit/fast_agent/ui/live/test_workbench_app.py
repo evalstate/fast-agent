@@ -11,7 +11,7 @@ import pytest
 from mcp.types import CallToolResult
 from textual import events
 from textual.containers import VerticalScroll
-from textual.widgets import Input, TextArea
+from textual.widgets import TextArea
 
 from fast_agent.commands.results import CommandMessage
 from fast_agent.ui.live import sheets, widgets, workbench_app
@@ -64,7 +64,6 @@ def test_zero_rgb_hex_colors_in_css_and_zero_chrome_selection_flags() -> None:
         widgets.InspectorPanel.DEFAULT_CSS,
         widgets.QueuedInputBar.DEFAULT_CSS,
         widgets.LiveComposer.DEFAULT_CSS,
-        sheets.ElicitationSheet.DEFAULT_CSS,
         sheets.WorkbenchSheetWidget.DEFAULT_CSS,
     ]
     for css in css_sources:
@@ -552,11 +551,10 @@ async def test_hc_paste_trailing_enter_preserves_draft_and_does_not_submit_elici
         )
         elicit_task = asyncio.create_task(app.request_elicitation(req))
         await pilot.pause(0.05)
-        sheet_inp = app.query_one("#elicit-field-0", Input)
-        assert sheet_inp.region.height == 1
+        sheet_widget = app.query_one(sheets.WorkbenchSheetWidget)
 
-        # Peer `<hc>` paste arrives while ElicitationSheet Input is focused, followed by trailing Enter
-        sheet_inp.post_message(events.Paste('<hc from="peer-2">another msg</hc>'))
+        # Peer `<hc>` paste arrives while WorkbenchSheetWidget is focused, followed by trailing Enter
+        sheet_widget.post_message(events.Paste('<hc from="peer-2">another msg</hc>'))
         await pilot.pause(0.05)
         await pilot.press("enter")
         await pilot.pause(0.05)
@@ -564,7 +562,7 @@ async def test_hc_paste_trailing_enter_preserves_draft_and_does_not_submit_elici
         # Sheet must STILL be open and unresolved, and input value untouched!
         assert not elicit_task.done()
         assert store.active_elicitation is req
-        assert sheet_inp.value == "prod"
+        assert sheet_widget.host.sheet._values["env"] == "prod"
         assert len(store.queued_inputs) == 2
 
         # Clean up

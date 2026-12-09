@@ -9,16 +9,20 @@ All interactive list, tree, text-prompt, and domain picker sheets produce a pure
 from __future__ import annotations
 
 import asyncio
-import math
+import time
 import unicodedata
-import urllib.parse
 import webbrowser
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar
 
 from rich.cells import cell_len
 from rich.text import Text
 
+from fast_agent.human_input.elicitation_validation import (
+    FieldVerdict,
+    validate_field,
+)
+from fast_agent.mcp.oauth_callback_parse import parse_safe_http_url
 from fast_agent.ui.live.markdown import _wrap_cell_text
 from fast_agent.ui.live.model import (
     ElicitationFieldSpec,
@@ -27,6 +31,7 @@ from fast_agent.ui.live.model import (
 )
 from fast_agent.ui.live.styles import (
     GlyphSet,
+    make_link_style,
     resolve_glyph_set,
     resolve_style,
     truncate_text_cells,
@@ -221,23 +226,56 @@ def _format_sheet_row(
     trail = row.trail
     trail_w = cell_len(trail) if trail else 0
     show_trail = bool(trail) and content_cols >= trail_w + 6
+    if show_trail and cols < 48 and not selected and row.trail_slot == "muted":
+        show_trail = False
     left_limit = (content_cols - trail_w - 2) if show_trail else content_cols
 
+    has_caret = False
     if row.meta:
         cur_len = cell_len(line.plain)
         rem = left_limit - cur_len
         if rem >= 4:
-            meta_trimmed = truncate_text_cells(Text(row.meta), rem).plain
-            line.append(meta_trimmed, style=cursor_s if selected else muted_s)
+            meta_style = (
+                cursor_s if selected else resolve_style(row.meta_slot, no_color=no_color)
+            )
+            if CARET_SENTINEL in row.meta:
+                has_caret = True
+                before, _, after = row.meta.partition(CARET_SENTINEL)
+                if cell_len(before) + cell_len(after) <= rem:
+                    if before:
+                        line.append(before, style=meta_style)
+                    line.append(CARET_SENTINEL)
+                    if after:
+                        line.append(after, style=meta_style)
+                else:
+                    vis_before = _left_elide_cells(before, max(1, rem - 1), glyphs.elision)
+                    after_budget = max(0, rem - cell_len(vis_before))
+                    vis_after = (
+                        truncate_text_cells(Text(after), after_budget).plain
+                        if after and after_budget > 0
+                        else ""
+                    )
+                    if vis_before:
+                        line.append(vis_before, style=meta_style)
+                    line.append(CARET_SENTINEL)
+                    if vis_after:
+                        line.append(vis_after, style=meta_style)
+            else:
+                if row.elide_meta_left:
+                    meta_trimmed = _left_elide_cells(row.meta, rem, glyphs.elision)
+                else:
+                    meta_trimmed = truncate_text_cells(Text(row.meta), rem).plain
+                line.append(meta_trimmed, style=meta_style)
 
+    caret_extra = 1 if has_caret and CARET_SENTINEL in line.plain else 0
     if show_trail:
-        fitted = truncate_text_cells(line, left_limit)
-        cur_w = cell_len(fitted.plain)
+        fitted = truncate_text_cells(line, left_limit + caret_extra)
+        cur_w = cell_len(fitted.plain.replace(CARET_SENTINEL, ""))
         gap = max(2, content_cols - cur_w - trail_w)
         fitted.append(" " * gap, style=cursor_s if selected else "")
         trail_s = cursor_s if selected else resolve_style(row.trail_slot, no_color=no_color)
         fitted.append(trail, style=trail_s)
-        final_w = cell_len(fitted.plain)
+        final_w = cell_len(fitted.plain.replace(CARET_SENTINEL, ""))
         if final_w < safe_cols:
             if selected:
                 fitted.append(" " * (safe_cols - final_w), style=cursor_s)
@@ -245,9 +283,9 @@ def _format_sheet_row(
                 fitted.append(" " * (safe_cols - final_w))
         return fitted
 
-    fitted = truncate_text_cells(line, content_cols)
+    fitted = truncate_text_cells(line, content_cols + caret_extra)
     if selected:
-        cur_w = cell_len(fitted.plain)
+        cur_w = cell_len(fitted.plain.replace(CARET_SENTINEL, ""))
         if cur_w < safe_cols:
             fitted.append(" " * (safe_cols - cur_w), style=cursor_s)
     return fitted
@@ -307,9 +345,23 @@ def _left_elide_cells(text: str, max_cells: int, elision: str) -> str:
 
 def _fit_hints_cells(hints: str, max_width: int) -> str:
     """Shed lower-priority `` · `` hint segments whole while preserving commit/cancel anchors."""
-    if max_width <= 0 or cell_len(hints) <= max_width or " · " not in hints:
+    if max_width <= 0 or " · " not in hints:
         return hints
     parts = hints.split(" · ")
+    if max_width < 46:
+        compacted: list[str] = []
+        for p in parts:
+            low_p = p.strip().lower()
+            if low_p.startswith("ctrl+o "):
+                compacted.append("^o open")
+            elif low_p.startswith("ctrl+y "):
+                compacted.append("^y copy")
+            else:
+                compacted.append(p)
+        parts = compacted
+    joined = " · ".join(parts)
+    if cell_len(joined) <= max_width:
+        return joined
     kept = list(range(len(parts)))
 
     def _prio(seg: str) -> int:
@@ -322,14 +374,16 @@ def _fit_hints_cells(hints: str, max_width: int) -> str:
             or "ctrl+s" in low
         ):
             return 5
+        if low.startswith(("n deny", "ctrl+o", "^o ", "ctrl+y", "^y ", "alt+⏎", "alt+enter")):
+            return 4
+        if low.startswith(("↑↓", "space")):
+            return 3
+        if low.startswith(("a always", "←→", "tab")):
+            return 2
+        if low.startswith(("pgdn", "pgup", "?")):
+            return 1
         if low.startswith("alt+"):
             return 0
-        if low.startswith("?"):
-            return 1
-        if low.startswith(("←→", "tab")):
-            return 2
-        if low.startswith(("↑↓", "space")):
-            return 4
         return 3
 
     while len(kept) > 1:
@@ -566,25 +620,22 @@ def _layout_list_body(
         is_sel = abs_idx == sel
         if r.wrap_meta and r.meta and not is_sel:
             wrapped_meta = _wrap_row_lines(r, meta_col)
-            st_style = resolve_style(r.state_slot, no_color=no_color)
+            st_slot = r.meta_slot if r.meta_slot != "muted" else r.state_slot
+            st_style = resolve_style(st_slot, no_color=no_color)
             rem_lines = list_budget - len(body_lines)
             for w_i, w_ln in enumerate(wrapped_meta[: max(1, rem_lines)]):
                 body_lines.append((Text(w_ln, style=st_style if w_i == 0 else muted_s), False))
         else:
-            body_lines.append(
-                (
-                    _format_sheet_row(
-                        r,
-                        selected=is_sel,
-                        meta_col=meta_col,
-                        cols=width,
-                        glyphs=glyphs,
-                        no_color=no_color,
-                        right_pad=right_pad,
-                    ),
-                    False,
-                )
+            formatted_row = _format_sheet_row(
+                r,
+                selected=is_sel,
+                meta_col=meta_col,
+                cols=width,
+                glyphs=glyphs,
+                no_color=no_color,
+                right_pad=right_pad,
             )
+            body_lines.append((formatted_row, CARET_SENTINEL in formatted_row.plain))
     if has_more and len(body_lines) < height:
         above = lo
         below = max(0, total - (hi + 1))
@@ -800,6 +851,11 @@ def layout_frame(
         inp_line.append(CARET_SENTINEL)
         if vis_after:
             inp_line.append(vis_after, style=text_s)
+        elif not val and frame.input_placeholder:
+            ph_fit = truncate_text_cells(
+                Text(frame.input_placeholder), max(4, avail - 1)
+            ).plain
+            inp_line.append(ph_fit, style=muted_s)
         if right_elide:
             inp_line.append(right_elide, style=muted_s)
         input_lines.append((inp_line, True))
@@ -863,7 +919,8 @@ def layout_frame(
         rule_unit = g.turn_rule[0] if g.turn_rule else "─"
         preview_lines: list[tuple[Text, bool]] = []
         if frame.preview and avail_mid >= 6:
-            max_prev = min(len(frame.preview), max(2, avail_mid // 3))
+            share = min(0.75, max(0.15, frame.preview_share))
+            max_prev = min(len(frame.preview), max(2, round(avail_mid * share)))
             sep = Text(f"  {rule_unit * max(4, safe_cols - 4)}", style=edge_s)
             preview_lines.append((truncate_text_cells(sep, safe_cols), False))
             for p_ln in frame.preview[:max_prev]:
@@ -884,6 +941,21 @@ def layout_frame(
         )
         trimmed_mid = [*body_lines[:body_budget], *preview_lines][:avail_mid]
         return [*top_lines, *trimmed_mid, *bottom_lines][:budget]
+
+    # Stacked full-width input + detail drawer at ALL widths (e.g. ToolReviewSheet note mode)
+    if frame.input_value is not None:
+        drawer_lines = [
+            (ln, False)
+            for ln in _layout_detail_lines(
+                frame.detail,
+                width=safe_cols,
+                height=avail_mid,
+                glyphs=g,
+                no_color=no_color,
+                is_drawer=True,
+            )
+        ]
+        return [*top_lines, *drawer_lines[:avail_mid], *bottom_lines][:budget]
 
     if cols >= 96:
         left_w = max(36, min(safe_cols - 34, int(safe_cols * 0.44)))
@@ -925,8 +997,76 @@ def layout_frame(
             split_mid.append((combined, l_caret))
         return [*top_lines, *split_mid, *bottom_lines][:budget]
 
-    # Narrow stacked drawer (cols < 96)
-    if cols < 48 or avail_mid < 8:
+    # Narrow (<48 cols): shed optional browse detail, but keep safety detail (keep_at_narrow=True)
+    if cols < 48 and not frame.detail.keep_at_narrow:
+        narrow_body = _layout_list_body(
+            frame,
+            width=safe_cols,
+            height=max(1, avail_mid),
+            glyphs=g,
+            no_color=no_color,
+            center_cursor=True,
+        )
+        return [*top_lines, *narrow_body[:avail_mid], *bottom_lines][:budget]
+
+    if cols < 48:
+        narrow_list: list[tuple[Text, bool]] = []
+        total_rows = len(frame.rows)
+        if total_rows > 0:
+            sel = frame.cursor if 0 <= frame.cursor < total_rows else 0
+            focused_row = frame.rows[sel]
+            meta_col = min(
+                max(10, safe_cols // 2),
+                _row_prefix_width(focused_row, glyphs=g) + cell_len(focused_row.label) + 2,
+            )
+            formatted_focus = _format_sheet_row(
+                focused_row,
+                selected=True,
+                meta_col=meta_col,
+                cols=safe_cols,
+                glyphs=g,
+                no_color=no_color,
+            )
+            narrow_list.append((formatted_focus, CARET_SENTINEL in formatted_focus.plain))
+            if total_rows > 1 and avail_mid >= 4:
+                above = sel
+                below = max(0, total_rows - sel - 1)
+                ind_parts: list[str] = []
+                if above:
+                    ind_parts.append(f"↑{above}")
+                if below:
+                    ind_parts.append(f"↓{below}")
+                if ind_parts:
+                    narrow_list.append(
+                        (
+                            truncate_text_cells(
+                                Text(f"  {g.elision} {' '.join(ind_parts)}", style=muted_s),
+                                safe_cols,
+                            ),
+                            False,
+                        )
+                    )
+        drawer_h = max(0, avail_mid - len(narrow_list))
+        drawer_lines = (
+            [
+                (ln, False)
+                for ln in _layout_detail_lines(
+                    frame.detail,
+                    width=safe_cols,
+                    height=drawer_h,
+                    glyphs=g,
+                    no_color=no_color,
+                    is_drawer=True,
+                )
+            ]
+            if drawer_h >= 2
+            else []
+        )
+        stacked_narrow = [*narrow_list, *drawer_lines][:avail_mid]
+        return [*top_lines, *stacked_narrow, *bottom_lines][:budget]
+
+    # Mid-width stacked drawer (48 <= cols < 96)
+    if avail_mid < 8:
         narrow_body = _layout_list_body(
             frame,
             width=safe_cols,
@@ -976,21 +1116,41 @@ class SheetHost(Generic[T]):
         self,
         sheet: InteractiveSheet[T],
         *,
-        on_redraw: Callable[[], None],
+        on_redraw: Callable[[], None] | None = None,
         on_receipt: Callable[[str], None] | None = None,
         on_finish: Callable[[T | None], None] | None = None,
+        loop: asyncio.AbstractEventLoop | None = None,
+        arm_delay_s: float = 0.0,
     ) -> None:
         self.sheet = sheet
-        self._on_redraw = on_redraw
+        self._on_redraw: Callable[[], None] = on_redraw or (lambda: None)
         self._on_receipt = on_receipt
         self._on_finish = on_finish
-        self.future: asyncio.Future[T | None] = asyncio.get_running_loop().create_future()
+        effective_loop = loop or asyncio.get_running_loop()
+        self.future: asyncio.Future[T | None] = effective_loop.create_future()
         self._tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
         self._effect_error = ""
+        self._armed_at: float = (
+            time.monotonic() + float(arm_delay_s) if arm_delay_s > 0.0 else 0.0
+        )
+        self._arm_timer: asyncio.TimerHandle | None = None
+        if arm_delay_s > 0.0:
+            self._arm_timer = effective_loop.call_later(
+                float(arm_delay_s), self._on_arm_expired
+            )
         bind_finish = getattr(sheet, "set_finish_callback", None)
         if callable(bind_finish):
             bind_finish(self.finish)
+
+    def _on_arm_expired(self) -> None:
+        self._arm_timer = None
+        if not self._closed:
+            self._on_redraw()
+
+    def is_armed(self) -> bool:
+        """Return True once the type-ahead arming window has elapsed."""
+        return self._armed_at <= 0.0 or time.monotonic() >= self._armed_at
 
     @property
     def closed(self) -> bool:
@@ -1000,12 +1160,19 @@ class SheetHost(Generic[T]):
         f = self.sheet.frame()
         if self._effect_error and not f.status:
             return replace(f, status=self._effect_error, status_kind="error")
+        if not self.is_armed() and not f.status:
+            return replace(f, status="input paused briefly", status_kind="info")
         return f
 
     def handle_event(self, event: InputEvent) -> bool:
         """Forward ``event`` to the sheet. Returns True if consumed."""
         if self._closed:
             return False
+        if not self.is_armed():
+            if isinstance(event, (TextEvent, PasteEvent)):
+                return True
+            if isinstance(event, KeyEvent) and event.name in ("enter", "ctrl_x"):
+                return True
         self._effect_error = ""
         if isinstance(event, TextEvent) and len(event.text) > 1:
             consumed = False
@@ -1059,6 +1226,9 @@ class SheetHost(Generic[T]):
         if self._closed:
             return
         self._closed = True
+        if self._arm_timer is not None:
+            self._arm_timer.cancel()
+            self._arm_timer = None
         cur_task = asyncio.current_task()
         for t in list(self._tasks):
             if t is not cur_task and not t.done():
@@ -1335,40 +1505,69 @@ def make_copy_picker_sheet(artifacts: Sequence[CopyArtifact]) -> ListSheet[CopyA
     )
 
 
+def _caret_line_col(text: str, caret: int) -> tuple[int, int, list[str]]:
+    """Convert flat ``caret`` offset into ``(line_idx, col_idx, lines)``."""
+    lines = text.split("\n")
+    clamped = max(0, min(caret, len(text)))
+    pos = 0
+    for idx, ln in enumerate(lines):
+        end = pos + len(ln)
+        if clamped <= end:
+            return idx, clamped - pos, lines
+        pos = end + 1
+    return len(lines) - 1, len(lines[-1]), lines
+
+
+def _line_col_to_caret(lines: list[str], line_idx: int, col_idx: int) -> int:
+    """Convert ``(line_idx, col_idx)`` back into a flat character offset."""
+    safe_line = max(0, min(line_idx, len(lines) - 1))
+    safe_col = max(0, min(col_idx, len(lines[safe_line])))
+    return sum(len(ln) + 1 for ln in lines[:safe_line]) + safe_col
+
+
 class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
-    """Unified ``InteractiveSheet`` implementation for MCP Elicitation forms and URL-consent prompts."""
+    """Unified ``InteractiveSheet`` v2 for MCP Elicitation forms and URL-consent prompts."""
 
     def __init__(
         self,
         request: ElicitationSheetRequest,
         *,
         open_url_fn: Callable[[str], object] | None = None,
+        copy_fn: Callable[[str], bool | None] | None = None,
+        edit_fn: Callable[[str, int], Awaitable[tuple[str, int] | str | None]] | None = None,
     ) -> None:
         self.request = request
         self._open_url_fn = open_url_fn
+        self._copy_fn = copy_fn
+        self._edit_fn = edit_fn
         self._focus_idx = 0
         self._values: dict[str, Any] = {}
         self._carets: dict[str, int] = {}
         self._multi_cursors: dict[str, int] = {}
+        self._multi_folded: dict[str, bool] = {}
+        self._touched: set[str] = set()
+        self._errors: dict[str, str] = {}
         self._error = ""
         self._status = ""
+        self._status_kind: Literal["info", "warning", "error"] = "info"
+        self._confirm_disable = False
+        self._url_opened = False
 
-        for fld in request.fields:
+        for idx, fld in enumerate(request.fields):
             if fld.kind == "boolean":
                 self._values[fld.name] = bool(fld.default) if fld.default is not None else False
             elif fld.kind == "enum":
                 if fld.default is not None:
                     self._values[fld.name] = str(fld.default)
-                elif fld.options:
-                    self._values[fld.name] = fld.options[0][0]
                 else:
-                    self._values[fld.name] = ""
+                    self._values[fld.name] = None
             elif fld.kind == "multi_enum":
                 if isinstance(fld.default, (list, tuple, set)):
                     self._values[fld.name] = [str(v) for v in fld.default]
                 else:
                     self._values[fld.name] = []
                 self._multi_cursors[fld.name] = 0
+                self._multi_folded[fld.name] = len(fld.options) > 6 and idx != 0
             else:
                 val = str(fld.default) if fld.default is not None else ""
                 self._values[fld.name] = val
@@ -1380,90 +1579,341 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             return None
         return self.request.fields[self._focus_idx % len(self.request.fields)]
 
-    def _format_field_row(self, fld: ElicitationFieldSpec, *, focused: bool) -> SheetRow:
+    def _validate_single_field(self, fld: ElicitationFieldSpec) -> FieldVerdict:
+        verdict = validate_field(fld, self._values.get(fld.name))
+        if verdict.error is not None:
+            self._errors[fld.name] = verdict.error
+        else:
+            self._errors.pop(fld.name, None)
+        return verdict
+
+    def _clear_field_error(self, fld_name: str) -> None:
+        self._touched.add(fld_name)
+        self._errors.pop(fld_name, None)
+        self._error = ""
+
+    def _move_focus(
+        self,
+        new_idx: int,
+        *,
+        direction: Literal["down", "up", "tab"] = "tab",
+    ) -> None:
+        n = len(self.request.fields)
+        if n == 0:
+            return
+        old_fld = self.current_field
+        if old_fld is not None:
+            if old_fld.name in self._touched:
+                self._validate_single_field(old_fld)
+            if old_fld.kind == "multi_enum" and len(old_fld.options) > 6:
+                self._multi_folded[old_fld.name] = True
+        self._focus_idx = new_idx % n
+        new_fld = self.current_field
+        if new_fld is None:
+            return
+        if new_fld.kind == "multi_enum" and new_fld.options:
+            if len(new_fld.options) > 6 and self._multi_folded.get(new_fld.name, False):
+                self._multi_folded[new_fld.name] = False
+            if direction == "up":
+                self._multi_cursors[new_fld.name] = len(new_fld.options) - 1
+            elif direction == "down":
+                self._multi_cursors[new_fld.name] = 0
+        elif new_fld.kind == "string" and new_fld.multiline:
+            val = str(self._values.get(new_fld.name, ""))
+            lines = val.split("\n")
+            if direction == "up":
+                self._carets[new_fld.name] = len(val)
+            elif direction == "down":
+                self._carets[new_fld.name] = len(lines[0])
+
+    @staticmethod
+    def _length_counter(fld: ElicitationFieldSpec, raw: str) -> tuple[str, str]:
+        if fld.kind != "string" or fld.max_length is None:
+            return "", "muted"
+        n = len(raw)
+        trail = f"{n}/{fld.max_length}"
+        if n > fld.max_length:
+            return trail, "state.fail"
+        if fld.max_length > 0 and n >= int(fld.max_length * 0.9):
+            return trail, "state.attention"
+        return trail, "muted"
+
+    def _append_field_rows(
+        self,
+        fld: ElicitationFieldSpec,
+        *,
+        focused: bool,
+        rows: list[SheetRow],
+    ) -> int:
+        """Append one or more ``SheetRow`` entries for ``fld`` and return cursor row index (or -1)."""
         label = f"{fld.title or fld.name}{' *' if fld.required else ''}"
+        cursor_idx = -1
+
         if fld.kind == "boolean":
             val = bool(self._values.get(fld.name, False))
             meta = "yes" if val else "no"
             if fld.description:
                 meta = f"{meta} · {fld.description}"
-            return SheetRow(key=fld.name, label=label, marked=val, meta=meta)
+            if focused:
+                cursor_idx = len(rows)
+            rows.append(SheetRow(key=fld.name, label=label, marked=val, meta=meta))
 
-        if fld.kind == "enum":
-            cur = str(self._values.get(fld.name, ""))
-            disp = cur
-            for opt_val, opt_lbl in fld.options:
-                if opt_val == cur:
-                    disp = opt_lbl or opt_val
-                    break
-            meta = f"◀ {disp} ▶" if focused and fld.options else disp
-            return SheetRow(key=fld.name, label=label, meta=meta)
+        elif fld.kind == "enum":
+            cur = self._values.get(fld.name)
+            trail = ""
+            if cur is None:
+                meta = "— choose —" if fld.required else "— not set —"
+                if focused and fld.options:
+                    trail = "← → choose"
+            else:
+                cur_str = str(cur)
+                disp = cur_str
+                for opt_val, opt_lbl in fld.options:
+                    if opt_val == cur_str:
+                        disp = opt_lbl or opt_val
+                        break
+                meta = f"◀ {disp} ▶" if focused and fld.options else disp
+            if focused:
+                cursor_idx = len(rows)
+            rows.append(SheetRow(key=fld.name, label=label, meta=meta, trail=trail))
 
-        if fld.kind == "multi_enum":
+        elif fld.kind == "multi_enum":
             selected = set(self._values.get(fld.name, []))
-            sub_idx = self._multi_cursors.get(fld.name, 0)
-            parts: list[str] = []
-            for idx, (opt_val, opt_lbl) in enumerate(fld.options):
-                mark = "x" if opt_val in selected else " "
-                tok = f"[{mark}] {opt_lbl or opt_val}"
-                if focused and idx == sub_idx:
-                    tok = f"›{tok}‹"
-                parts.append(tok)
-            return SheetRow(key=fld.name, label=label, meta="  ".join(parts))
+            collapsible = len(fld.options) > 6
+            is_folded = bool(self._multi_folded.get(fld.name, False)) if collapsible else False
+            folded_prop: bool | None = is_folded if collapsible else None
+            opt_word = "option" if len(fld.options) == 1 else "options"
+            if is_folded and selected:
+                sel_labels = [
+                    opt_lbl or opt_val
+                    for opt_val, opt_lbl in fld.options
+                    if opt_val in selected
+                ]
+                shown_lbls = ", ".join(sel_labels[:3])
+                if len(sel_labels) > 3:
+                    shown_lbls = f"{shown_lbls}…"
+                parent_meta = f"{shown_lbls} · {len(fld.options)} {opt_word}"
+            else:
+                parent_meta = f"{len(fld.options)} {opt_word} · {len(selected)} selected"
+            parent_idx = len(rows)
+            rows.append(
+                SheetRow(
+                    key=fld.name,
+                    label=label,
+                    meta=parent_meta,
+                    folded=folded_prop,
+                )
+            )
+            if is_folded or not fld.options:
+                if focused:
+                    cursor_idx = parent_idx
+            else:
+                sub_idx = self._multi_cursors.get(fld.name, 0) % len(fld.options)
+                for opt_i, (opt_val, opt_lbl) in enumerate(fld.options):
+                    opt_row_idx = len(rows)
+                    rows.append(
+                        SheetRow(
+                            key=f"{fld.name}:{opt_i}",
+                            label=opt_lbl or opt_val,
+                            depth=1,
+                            folded=None,
+                            marked=(opt_val in selected),
+                        )
+                    )
+                    if focused and opt_i == sub_idx:
+                        cursor_idx = opt_row_idx
 
-        raw = str(self._values.get(fld.name, ""))
-        caret = max(0, min(self._carets.get(fld.name, len(raw)), len(raw)))
-        if focused:
-            meta = f"{raw[:caret]}|{raw[caret:]}" if caret < len(raw) else f"{raw}_"
+        elif fld.kind == "string" and fld.multiline:
+            raw = str(self._values.get(fld.name, ""))
+            caret = max(0, min(self._carets.get(fld.name, len(raw)), len(raw)))
+            caret_line, caret_col, lines = _caret_line_col(raw, caret)
+            max_vis = 5
+            if len(lines) <= max_vis:
+                start_ln, end_ln = 0, len(lines)
+            elif focused:
+                start_ln = max(0, min(caret_line - 2, len(lines) - max_vis))
+                end_ln = start_ln + max_vis
+            else:
+                start_ln, end_ln = 0, max_vis
+
+            trail, trail_slot = self._length_counter(fld, raw)
+            for vis_i, ln_idx in enumerate(range(start_ln, end_ln)):
+                ln_text = lines[ln_idx]
+                if focused and ln_idx == caret_line:
+                    ln_meta = f"{ln_text[:caret_col]}{CARET_SENTINEL}{ln_text[caret_col:]}"
+                    cursor_idx = len(rows)
+                else:
+                    ln_meta = ln_text
+                rows.append(
+                    SheetRow(
+                        key=fld.name if vis_i == 0 else f"{fld.name}:line:{ln_idx}",
+                        label=label if vis_i == 0 else "",
+                        meta=ln_meta,
+                        trail=trail if vis_i == 0 else "",
+                        trail_slot=trail_slot if vis_i == 0 else "muted",
+                    )
+                )
+            hidden = len(lines) - (end_ln - start_ln)
+            if hidden > 0:
+                rows.append(
+                    SheetRow(
+                        key=f"{fld.name}:more",
+                        label="",
+                        meta=f"⋯ +{hidden} lines · ctrl+e editor",
+                        dim=True,
+                    )
+                )
+
         else:
-            meta = raw
-        if not raw and (fld.minimum is not None or fld.maximum is not None):
-            bounds: list[str] = []
-            if fld.minimum is not None:
-                bounds.append(f"min={fld.minimum:g}")
-            if fld.maximum is not None:
-                bounds.append(f"max={fld.maximum:g}")
-            if bounds:
-                bound_str = f"({', '.join(bounds)})"
-                meta = f"{meta} {bound_str}".strip() if meta else bound_str
-        return SheetRow(key=fld.name, label=label, meta=meta)
+            raw = str(self._values.get(fld.name, ""))
+            caret = max(0, min(self._carets.get(fld.name, len(raw)), len(raw)))
+            meta = f"{raw[:caret]}{CARET_SENTINEL}{raw[caret:]}" if focused else raw
+            has_bounds = fld.minimum is not None or fld.maximum is not None
+            if not raw and has_bounds:
+                bounds: list[str] = []
+                if fld.minimum is not None:
+                    bounds.append(f"min={fld.minimum:g}")
+                if fld.maximum is not None:
+                    bounds.append(f"max={fld.maximum:g}")
+                if bounds:
+                    bound_str = f"({', '.join(bounds)})"
+                    meta = f"{meta} {bound_str}".strip() if meta else bound_str
+            trail, trail_slot = self._length_counter(fld, raw)
+            if focused:
+                cursor_idx = len(rows)
+            rows.append(
+                SheetRow(
+                    key=fld.name,
+                    label=label,
+                    meta=meta,
+                    trail=trail,
+                    trail_slot=trail_slot,
+                )
+            )
+
+        err_msg = self._errors.get(fld.name)
+        if err_msg:
+            rows.append(
+                SheetRow(
+                    key=f"{fld.name}:error",
+                    label="",
+                    meta=f"✗ {err_msg}",
+                    meta_slot="state.fail",
+                    wrap_meta=True,
+                )
+            )
+
+        return cursor_idx
 
     def frame(self) -> SheetFrame:
-        title = f"{self.request.server_name} needs input"
-        summary = self.request.agent_name
         rows: list[SheetRow] = []
         preview: list[Text] = []
+        cursor = -1
 
-        if self.request.message:
-            preview.append(Text(self.request.message))
-        if self.request.mode == "url" and self.request.url:
-            g = resolve_glyph_set()
-            url_line = Text()
-            url_line.append(f"{g.ext_link} ", style=resolve_style("role.user"))
-            url_line.append(self.request.url, style=resolve_style("link"))
-            preview.append(url_line)
-
-        if self.request.fields:
-            for idx, fld in enumerate(self.request.fields):
-                rows.append(self._format_field_row(fld, focused=(idx == self._focus_idx)))
-            cursor = self._focus_idx
-        else:
+        if self.request.mode == "url" and not self.request.fields:
+            title = f"{self.request.server_name} needs you to open a link"
+            summary = (
+                f"{self.request.agent_name} · url consent"
+                if self.request.agent_name
+                else "url consent"
+            )
             if self.request.message:
                 rows.append(SheetRow(key="message", label=self.request.message))
-            if self.request.mode == "url" and self.request.url:
-                rows.append(SheetRow(key="url", label="URL", meta=self.request.url))
-            cursor = -1
-            preview = []
+            if self.request.url:
+                safe_url = parse_safe_http_url(self.request.url)
+                if safe_url is not None:
+                    rows.append(
+                        SheetRow(
+                            key="host",
+                            label="Host",
+                            meta=safe_url.display_host,
+                            meta_slot="strong",
+                        )
+                    )
+                    g = resolve_glyph_set()
+                    url_line = Text()
+                    url_line.append(f"{g.ext_link} ", style=resolve_style("role.user"))
+                    url_line.append(safe_url.display_host, style=resolve_style("strong"))
+                    url_line.append("  ")
+                    url_line.append(safe_url.url, style=make_link_style(safe_url.url))
+                    preview.append(url_line)
+                else:
+                    rows.append(SheetRow(key="url", label="URL", meta=self.request.url))
+            if self._url_opened:
+                enter_hint = "⏎ done"
+            elif self._open_url_fn is not None:
+                enter_hint = "⏎ open link"
+            else:
+                enter_hint = "⏎ accept"
+            hint_parts = [
+                enter_hint,
+                "ctrl+o open in browser",
+                "ctrl+y copy URL",
+                "ctrl+d decline",
+            ]
+            if self.request.can_disable_server:
+                hint_parts.append("ctrl+x disable server")
+            hint_parts.append("esc cancel")
+        else:
+            title = f"{self.request.server_name} needs input"
+            n_fields = len(self.request.fields)
+            field_word = "1 field" if n_fields == 1 else f"{n_fields} fields"
+            summary = f"{self.request.agent_name} · {field_word}" if self.request.agent_name else field_word
 
-        hint_parts: list[str] = []
-        if self.request.mode == "url" and self.request.url:
-            hint_parts.append("ctrl+o open URL")
-        if self.request.fields:
-            hint_parts.append("tab/↑↓ move")
-        hint_parts.extend(["⏎/alt+⏎ submit", "ctrl+d decline", "esc cancel"])
+            if self.request.message:
+                preview.append(Text(self.request.message))
+            if self.request.mode == "url" and self.request.url:
+                safe_url = parse_safe_http_url(self.request.url)
+                g = resolve_glyph_set()
+                url_line = Text()
+                url_line.append(f"{g.ext_link} ", style=resolve_style("role.user"))
+                if safe_url is not None:
+                    url_line.append(safe_url.display_host, style=resolve_style("strong"))
+                    url_line.append("  ")
+                    url_line.append(safe_url.url, style=make_link_style(safe_url.url))
+                else:
+                    url_line.append(self.request.url, style=resolve_style("muted"))
+                preview.append(url_line)
+
+            if self.request.fields:
+                for idx, fld in enumerate(self.request.fields):
+                    fld_cursor = self._append_field_rows(
+                        fld,
+                        focused=(idx == self._focus_idx),
+                        rows=rows,
+                    )
+                    if idx == self._focus_idx:
+                        cursor = fld_cursor
+            else:
+                if self.request.message:
+                    rows.append(SheetRow(key="message", label=self.request.message))
+                preview = []
+
+            fld = self.current_field
+            hint_parts = []
+            if self.request.mode == "url" and self.request.url:
+                hint_parts.extend(["ctrl+o open URL", "ctrl+y copy URL"])
+            if fld is not None and fld.kind == "multi_enum":
+                hint_parts.extend(["⏎/space toggle", "↑↓ option"])
+                if len(fld.options) > 6:
+                    hint_parts.append("←→ fold")
+                hint_parts.append("tab field")
+            elif fld is not None and fld.kind == "string" and fld.multiline:
+                hint_parts.extend(["alt+⏎ newline", "tab field"])
+            elif self.request.fields:
+                hint_parts.append("tab/↑↓ move")
+            hint_parts.append("ctrl+s submit")
+            if fld is not None and fld.kind == "string" and self._edit_fn is not None:
+                hint_parts.append("ctrl+e editor")
+            hint_parts.append("ctrl+d decline")
+            if self.request.can_disable_server:
+                hint_parts.append("ctrl+x disable server")
+            hint_parts.append("esc cancel")
 
         status = self._error or self._status
-        status_kind: str = "error" if self._error else "info"
+        status_kind: Literal["info", "warning", "error"] = (
+            "error" if self._error else self._status_kind
+        )
         return SheetFrame(
             title=title,
             summary=summary,
@@ -1471,7 +1921,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             cursor=cursor,
             preview=preview,
             status=status,
-            status_kind="error" if status_kind == "error" else "info",
+            status_kind=status_kind,
             hints=" · ".join(hint_parts),
         )
 
@@ -1486,66 +1936,42 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
         return layout_frame(self.frame(), cols, max_rows, glyphs=glyphs, no_color=no_color)
 
     def validate_and_build_data(self) -> tuple[dict[str, Any] | None, str | None]:
-        """Validate all fields strictly; return ``(data, error_message)``."""
+        """Validate all fields via ``validate_field``; return ``(data, summary_error)``."""
         out: dict[str, Any] = {}
-        for fld in self.request.fields:
-            label = fld.title or fld.name
-            raw = self._values.get(fld.name, "")
-            if fld.kind == "boolean":
-                out[fld.name] = bool(raw)
-                continue
-            if fld.kind == "multi_enum":
-                selected = [str(v) for v in raw] if isinstance(raw, (list, tuple, set)) else []
-                if fld.required and not selected:
-                    return None, f"{label}: select at least one option"
-                out[fld.name] = selected
-                continue
-            if fld.kind == "enum":
-                text_val = str(raw).strip()
-                if not text_val:
-                    if fld.required:
-                        return None, f"{label}: selection is required"
-                    continue
-                out[fld.name] = text_val
-                continue
+        new_errors: dict[str, str] = {}
+        first_invalid_idx: int | None = None
 
-            text_val = str(raw).strip()
-            if not text_val:
-                if fld.required:
-                    return None, f"{label}: value is required"
-                continue
+        for idx, fld in enumerate(self.request.fields):
+            verdict = validate_field(fld, self._values.get(fld.name))
+            if verdict.error is not None:
+                new_errors[fld.name] = verdict.error
+                if first_invalid_idx is None:
+                    first_invalid_idx = idx
+            elif not verdict.omit:
+                out[fld.name] = verdict.value
 
-            if fld.kind == "integer":
-                try:
-                    int_val = int(text_val)
-                except ValueError:
-                    return None, f"{label}: must be an integer"
-                if fld.minimum is not None and int_val < fld.minimum:
-                    return None, f"{label}: must be >= {fld.minimum:g}"
-                if fld.maximum is not None and int_val > fld.maximum:
-                    return None, f"{label}: must be <= {fld.maximum:g}"
-                out[fld.name] = int_val
-                continue
+        self._errors = new_errors
+        if new_errors:
+            if first_invalid_idx is not None:
+                self._focus_idx = first_invalid_idx
+                bad_fld = self.request.fields[first_invalid_idx]
+                if bad_fld.kind == "multi_enum":
+                    self._multi_folded[bad_fld.name] = False
+                    self._multi_cursors[bad_fld.name] = 0
+            count = len(new_errors)
+            summary_err = (
+                "1 field needs attention"
+                if count == 1
+                else f"{count} fields need attention"
+            )
+            return None, summary_err
 
-            if fld.kind == "number":
-                try:
-                    num_val = float(text_val)
-                except ValueError:
-                    return None, f"{label}: must be a number"
-                if not math.isfinite(num_val):
-                    return None, f"{label}: must be a finite number"
-                if fld.minimum is not None and num_val < fld.minimum:
-                    return None, f"{label}: must be >= {fld.minimum:g}"
-                if fld.maximum is not None and num_val > fld.maximum:
-                    return None, f"{label}: must be <= {fld.maximum:g}"
-                out[fld.name] = num_val
-                continue
-
-            out[fld.name] = text_val
         return out, None
 
     def _submit(self) -> SheetStep[ElicitationResponsePayload]:
         if self.request.mode == "url" and not self.request.fields:
+            if self._open_url_fn is not None and not self._url_opened and self.request.url:
+                return self._open_url()
             return SheetStep(done=True, result=ElicitationResponsePayload(action="accept", data={}))
         data, err = self.validate_and_build_data()
         if err is not None:
@@ -1559,22 +1985,45 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
     def _open_url(self) -> SheetStep[ElicitationResponsePayload]:
         if self.request.mode != "url" or not self.request.url:
             return SheetStep()
-        url = self.request.url.strip()
-        parsed = urllib.parse.urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        safe_url = parse_safe_http_url(self.request.url)
+        if safe_url is None:
             self._error = "Blocked URL: only http:// and https:// links can be opened."
             return SheetStep()
         try:
             opener = self._open_url_fn or webbrowser.open
-            opener(url)
-            self._status = "Opened URL in browser."
+            opened = bool(opener(safe_url.url))
+            if not opened:
+                self._status = "Could not open browser — press Ctrl+Y to copy link"
+                self._status_kind = "warning"
+                return SheetStep()
+            self._url_opened = True
+            self._status = "opened in browser · Enter when done"
+            self._status_kind = "info"
         except Exception as exc:
             self._error = f"Failed to open URL: {exc}"
+        return SheetStep()
+
+    def _copy_url(self) -> SheetStep[ElicitationResponsePayload]:
+        if self.request.mode != "url" or not self.request.url:
+            return SheetStep()
+        if self._copy_fn is None:
+            self._error = "Clipboard copy is unavailable."
+            return SheetStep()
+        try:
+            res = self._copy_fn(self.request.url)
+            if res is False:
+                self._error = "Failed to copy URL."
+            else:
+                self._status = "copied URL"
+        except Exception as exc:
+            self._error = f"Failed to copy URL: {exc}"
         return SheetStep()
 
     def _handle_text_field_key(self, fld: ElicitationFieldSpec, k: str) -> bool:
         val = str(self._values.get(fld.name, ""))
         caret = max(0, min(self._carets.get(fld.name, len(val)), len(val)))
+        is_multi = fld.kind == "string" and fld.multiline
+
         if k == "left":
             self._carets[fld.name] = max(0, caret - 1)
             return True
@@ -1582,26 +2031,52 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             self._carets[fld.name] = min(len(val), caret + 1)
             return True
         if k in ("home", "ctrl_a"):
-            self._carets[fld.name] = 0
+            if is_multi:
+                ln_idx, _, lines = _caret_line_col(val, caret)
+                self._carets[fld.name] = _line_col_to_caret(lines, ln_idx, 0)
+            else:
+                self._carets[fld.name] = 0
             return True
-        if k in ("end", "ctrl_e"):
-            self._carets[fld.name] = len(val)
+        if k == "end":
+            if is_multi:
+                ln_idx, _, lines = _caret_line_col(val, caret)
+                self._carets[fld.name] = _line_col_to_caret(lines, ln_idx, len(lines[ln_idx]))
+            else:
+                self._carets[fld.name] = len(val)
             return True
         if k == "backspace":
             if caret > 0:
                 self._values[fld.name] = val[: caret - 1] + val[caret:]
                 self._carets[fld.name] = caret - 1
+                self._clear_field_error(fld.name)
             return True
         if k == "delete":
             if caret < len(val):
                 self._values[fld.name] = val[:caret] + val[caret + 1 :]
+                self._clear_field_error(fld.name)
             return True
         if k == "ctrl_u":
-            self._values[fld.name] = val[caret:]
-            self._carets[fld.name] = 0
+            if is_multi:
+                ln_idx, _, lines = _caret_line_col(val, caret)
+                line_start = _line_col_to_caret(lines, ln_idx, 0)
+                self._values[fld.name] = val[:line_start] + val[caret:]
+                self._carets[fld.name] = line_start
+            else:
+                self._values[fld.name] = val[caret:]
+                self._carets[fld.name] = 0
+            self._clear_field_error(fld.name)
             return True
         if k == "ctrl_k":
-            self._values[fld.name] = val[:caret]
+            if is_multi:
+                ln_idx, _, lines = _caret_line_col(val, caret)
+                line_end = _line_col_to_caret(lines, ln_idx, len(lines[ln_idx]))
+                if caret == line_end and caret < len(val):
+                    self._values[fld.name] = val[:caret] + val[caret + 1 :]
+                else:
+                    self._values[fld.name] = val[:caret] + val[line_end:]
+            else:
+                self._values[fld.name] = val[:caret]
+            self._clear_field_error(fld.name)
             return True
         if k == "ctrl_w":
             before = val[:caret].rstrip()
@@ -1609,6 +2084,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             new_before = before[: idx + 1] if idx != -1 else ""
             self._values[fld.name] = new_before + val[caret:]
             self._carets[fld.name] = len(new_before)
+            self._clear_field_error(fld.name)
             return True
         return False
 
@@ -1623,10 +2099,53 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
         else:
             selected.append(opt_val)
         self._values[fld.name] = selected
+        self._clear_field_error(fld.name)
+
+    def _cycle_enum(self, fld: ElicitationFieldSpec, step: int) -> None:
+        if not fld.options:
+            return
+        opts = [opt[0] for opt in fld.options]
+        cur = self._values.get(fld.name)
+        if cur is None or str(cur) not in opts:
+            self._values[fld.name] = opts[0] if step >= 0 else opts[-1]
+        else:
+            cur_i = opts.index(str(cur))
+            self._values[fld.name] = opts[(cur_i + step) % len(opts)]
+        self._clear_field_error(fld.name)
+
+    def _open_external_editor(
+        self,
+        fld: ElicitationFieldSpec,
+    ) -> SheetStep[ElicitationResponsePayload] | None:
+        if fld.kind != "string" or self._edit_fn is None:
+            return None
+        edit_fn = self._edit_fn
+        fld_name = fld.name
+        cur_val = str(self._values.get(fld_name, ""))
+        cur_caret = max(0, min(self._carets.get(fld_name, len(cur_val)), len(cur_val)))
+
+        async def _effect() -> None:
+            res = await edit_fn(cur_val, cur_caret)
+            if isinstance(res, tuple):
+                new_text, new_caret = res
+                self._values[fld_name] = str(new_text)
+                self._carets[fld_name] = max(0, min(int(new_caret), len(str(new_text))))
+                self._clear_field_error(fld_name)
+            elif isinstance(res, str):
+                self._values[fld_name] = res
+                self._carets[fld_name] = len(res)
+                self._clear_field_error(fld_name)
+
+        return SheetStep(effect=_effect)
 
     def handle(self, event: InputEvent) -> SheetStep[ElicitationResponsePayload] | None:
         self._error = ""
         self._status = ""
+        self._status_kind = "info"
+
+        is_ctrl_x = isinstance(event, KeyEvent) and event.name == "ctrl_x"
+        if not is_ctrl_x:
+            self._confirm_disable = False
 
         if isinstance(event, KeyEvent):
             k = event.name
@@ -1640,105 +2159,233 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
                     done=True,
                     result=ElicitationResponsePayload(action="decline", data=None),
                 )
-            if k == "ctrl_o" and self.request.mode == "url" and self.request.url:
-                return self._open_url()
-            if k in ("alt_enter", "ctrl_enter"):
+            if k == "ctrl_x":
+                if not self.request.can_disable_server:
+                    return None
+                if not self._confirm_disable:
+                    self._confirm_disable = True
+                    self._status = (
+                        f"Press Ctrl+X again to disable {self.request.server_name}"
+                    )
+                    self._status_kind = "warning"
+                    return SheetStep()
+                self._confirm_disable = False
+                return SheetStep(
+                    done=True,
+                    result=ElicitationResponsePayload(action="disable_server", data=None),
+                )
+            if k == "ctrl_s":
                 return self._submit()
+
+            if k == "ctrl_o":
+                if self.request.mode == "url" and self.request.url:
+                    return self._open_url()
+                return None
+            if k == "ctrl_y":
+                if self.request.mode == "url" and self.request.url:
+                    return self._copy_url()
+                return None
 
             n = len(self.request.fields)
             if n == 0:
-                if k == "enter":
+                if k in ("enter", "alt_enter", "ctrl_enter"):
                     return self._submit()
-                return SheetStep()
-
-            if k in ("tab", "down"):
-                self._focus_idx = (self._focus_idx + 1) % n
-                return SheetStep()
-            if k in ("shift_tab", "up"):
-                self._focus_idx = (self._focus_idx - 1) % n
-                return SheetStep()
+                return None
 
             fld = self.current_field
             assert fld is not None
 
+            if k == "tab":
+                self._move_focus(self._focus_idx + 1, direction="tab")
+                return SheetStep()
+            if k == "shift_tab":
+                self._move_focus(self._focus_idx - 1, direction="tab")
+                return SheetStep()
+
+            if k == "ctrl_e":
+                return self._open_external_editor(fld)
+
+            if k in ("alt_enter", "ctrl_j", "shift_enter"):
+                if fld.kind == "string" and fld.multiline:
+                    val = str(self._values.get(fld.name, ""))
+                    caret = max(0, min(self._carets.get(fld.name, len(val)), len(val)))
+                    self._values[fld.name] = val[:caret] + "\n" + val[caret:]
+                    self._carets[fld.name] = caret + 1
+                    self._clear_field_error(fld.name)
+                    return SheetStep()
+                if k in ("alt_enter", "ctrl_j"):
+                    return self._submit()
+                return SheetStep()
+
+            if k == "ctrl_enter":
+                return self._submit()
+
+            if k in ("up", "down"):
+                if fld.kind == "multi_enum":
+                    collapsible = len(fld.options) > 6
+                    is_folded = bool(self._multi_folded.get(fld.name, False)) if collapsible else False
+                    if not is_folded and fld.options:
+                        sub_idx = self._multi_cursors.get(fld.name, 0) % len(fld.options)
+                        if k == "down" and sub_idx + 1 < len(fld.options):
+                            self._multi_cursors[fld.name] = sub_idx + 1
+                            return SheetStep()
+                        if k == "up" and sub_idx > 0:
+                            self._multi_cursors[fld.name] = sub_idx - 1
+                            return SheetStep()
+                    self._move_focus(
+                        self._focus_idx + (1 if k == "down" else -1),
+                        direction="down" if k == "down" else "up",
+                    )
+                    return SheetStep()
+
+                if fld.kind == "string" and fld.multiline:
+                    val = str(self._values.get(fld.name, ""))
+                    caret = max(0, min(self._carets.get(fld.name, len(val)), len(val)))
+                    ln_idx, col_idx, lines = _caret_line_col(val, caret)
+                    if k == "up" and ln_idx > 0:
+                        self._carets[fld.name] = _line_col_to_caret(lines, ln_idx - 1, col_idx)
+                        return SheetStep()
+                    if k == "down" and ln_idx + 1 < len(lines):
+                        self._carets[fld.name] = _line_col_to_caret(lines, ln_idx + 1, col_idx)
+                        return SheetStep()
+                    self._move_focus(
+                        self._focus_idx + (1 if k == "down" else -1),
+                        direction="down" if k == "down" else "up",
+                    )
+                    return SheetStep()
+
+                self._move_focus(
+                    self._focus_idx + (1 if k == "down" else -1),
+                    direction="down" if k == "down" else "up",
+                )
+                return SheetStep()
+
             if k == "enter":
-                if fld.kind == "boolean":
-                    self._values[fld.name] = not bool(self._values.get(fld.name, False))
+                if fld.kind == "string" and fld.multiline:
+                    val = str(self._values.get(fld.name, ""))
+                    caret = max(0, min(self._carets.get(fld.name, len(val)), len(val)))
+                    self._values[fld.name] = val[:caret] + "\n" + val[caret:]
+                    self._carets[fld.name] = caret + 1
+                    self._clear_field_error(fld.name)
                     return SheetStep()
                 if fld.kind == "multi_enum":
-                    self._toggle_multi_enum_option(fld)
+                    collapsible = len(fld.options) > 6
+                    if collapsible and self._multi_folded.get(fld.name, False):
+                        self._multi_folded[fld.name] = False
+                    else:
+                        self._toggle_multi_enum_option(fld)
                     return SheetStep()
-                return self._submit()
+                if self._focus_idx == n - 1:
+                    return self._submit()
+                self._move_focus(self._focus_idx + 1, direction="down")
+                return SheetStep()
+
+            if k == "space":
+                if fld.kind == "boolean":
+                    self._values[fld.name] = not bool(self._values.get(fld.name, False))
+                    self._clear_field_error(fld.name)
+                    return SheetStep()
+                if fld.kind == "enum":
+                    self._cycle_enum(fld, 1)
+                    return SheetStep()
+                if fld.kind == "multi_enum":
+                    collapsible = len(fld.options) > 6
+                    if collapsible and self._multi_folded.get(fld.name, False):
+                        self._multi_folded[fld.name] = False
+                    else:
+                        self._toggle_multi_enum_option(fld)
+                    return SheetStep()
+                val = str(self._values.get(fld.name, ""))
+                caret = max(0, min(self._carets.get(fld.name, len(val)), len(val)))
+                self._values[fld.name] = val[:caret] + " " + val[caret:]
+                self._carets[fld.name] = caret + 1
+                self._clear_field_error(fld.name)
+                return SheetStep()
 
             if fld.kind == "boolean":
                 if k in ("left", "right"):
                     self._values[fld.name] = not bool(self._values.get(fld.name, False))
-                return SheetStep()
+                    self._clear_field_error(fld.name)
+                    return SheetStep()
+                return None
 
             if fld.kind == "enum":
                 if k in ("left", "right") and fld.options:
-                    opts = [opt[0] for opt in fld.options]
-                    cur = str(self._values.get(fld.name, opts[0]))
-                    cur_i = opts.index(cur) if cur in opts else 0
-                    step = 1 if k == "right" else -1
-                    self._values[fld.name] = opts[(cur_i + step) % len(opts)]
-                return SheetStep()
+                    self._cycle_enum(fld, 1 if k == "right" else -1)
+                    return SheetStep()
+                if k in ("backspace", "delete"):
+                    if not fld.required:
+                        self._values[fld.name] = None
+                        self._clear_field_error(fld.name)
+                    return SheetStep()
+                return None
 
             if fld.kind == "multi_enum":
-                if k in ("left", "right") and fld.options:
-                    cur_sub = self._multi_cursors.get(fld.name, 0)
-                    step = 1 if k == "right" else -1
-                    self._multi_cursors[fld.name] = (cur_sub + step) % len(fld.options)
-                return SheetStep()
+                if k in ("left", "right") and len(fld.options) > 6:
+                    self._multi_folded[fld.name] = k == "left"
+                    return SheetStep()
+                if k in ("left", "right"):
+                    return SheetStep()
+                return None
 
-            self._handle_text_field_key(fld, k)
-            return SheetStep()
+            if self._handle_text_field_key(fld, k):
+                return SheetStep()
+            return None
 
         if isinstance(event, (TextEvent, PasteEvent)):
             fld = self.current_field
             if fld is None:
-                return SheetStep()
-            chunk = event.text.replace("\r", " ").replace("\n", " ")
+                return None
+            if fld.kind == "string" and fld.multiline:
+                chunk = event.text.replace("\r\n", "\n").replace("\r", "\n")
+            else:
+                chunk = event.text.replace("\r", " ").replace("\n", " ")
             if not chunk:
                 return SheetStep()
 
             if fld.kind == "boolean":
                 if chunk == " ":
                     self._values[fld.name] = not bool(self._values.get(fld.name, False))
+                    self._clear_field_error(fld.name)
                 else:
                     low = chunk.strip().lower()
                     if low in ("y", "yes", "1", "true", "t"):
                         self._values[fld.name] = True
+                        self._clear_field_error(fld.name)
                     elif low in ("n", "no", "0", "false", "f"):
                         self._values[fld.name] = False
+                        self._clear_field_error(fld.name)
                 return SheetStep()
 
             if fld.kind == "enum" and fld.options:
                 if chunk == " ":
-                    opts = [opt[0] for opt in fld.options]
-                    cur = str(self._values.get(fld.name, opts[0]))
-                    cur_i = opts.index(cur) if cur in opts else 0
-                    self._values[fld.name] = opts[(cur_i + 1) % len(opts)]
+                    self._cycle_enum(fld, 1)
                 else:
                     low = chunk.strip().lower()
                     for opt_val, opt_lbl in fld.options:
                         if opt_val.lower().startswith(low) or opt_lbl.lower().startswith(low):
                             self._values[fld.name] = opt_val
+                            self._clear_field_error(fld.name)
                             break
                 return SheetStep()
 
             if fld.kind == "multi_enum":
                 if chunk == " ":
-                    self._toggle_multi_enum_option(fld)
+                    collapsible = len(fld.options) > 6
+                    if collapsible and self._multi_folded.get(fld.name, False):
+                        self._multi_folded[fld.name] = False
+                    else:
+                        self._toggle_multi_enum_option(fld)
                 return SheetStep()
 
             val = str(self._values.get(fld.name, ""))
             caret = max(0, min(self._carets.get(fld.name, len(val)), len(val)))
             self._values[fld.name] = val[:caret] + chunk + val[caret:]
             self._carets[fld.name] = caret + len(chunk)
+            self._clear_field_error(fld.name)
             return SheetStep()
 
-        return SheetStep()
+        return None
 
 
 __all__ = [

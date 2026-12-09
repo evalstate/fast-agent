@@ -406,8 +406,10 @@ class CompletionAdapter:
             return True
         if cmd_text.startswith("/") and " " in cmd_text:
             head = cmd_text[1:].split(" ", 1)[0]
-            if head and self._completer._current_plugin_command_spec(head) is not None:
-                return True
+            if head:
+                resolved = self._completer._current_plugin_command_spec(head)
+                if resolved is not None and resolved[0].completer is not None:
+                    return True
         return False
 
     @staticmethod

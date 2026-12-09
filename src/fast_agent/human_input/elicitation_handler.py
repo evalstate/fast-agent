@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Generator, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -62,12 +62,17 @@ def _resolve_live_elicitation_prompt(
     return cell[0] if cell is not None else None
 
 
+def has_live_elicitation_prompt(owner: object | None = None) -> bool:
+    """Return True if a live elicitation prompt handler is currently registered."""
+    return _resolve_live_elicitation_prompt(owner) is not None
+
+
 @contextmanager
 def use_live_elicitation_prompt(
     prompt_fn: LiveElicitationPromptFn,
     *,
     owners: Iterable[object] = (),
-) -> Iterator[None]:
+) -> Generator[None]:
     """Route MCP and tool elicitation prompts to the owning `--live` session."""
     cell: _LivePromptCell = [prompt_fn]
     token = _live_elicitation_prompt_var.set(cell)
@@ -111,7 +116,14 @@ def _requested_schema(request: HumanInputRequest) -> dict[str, Any] | None:
     if not request.metadata:
         return None
     schema = request.metadata.get("requested_schema")
-    return schema if isinstance(schema, dict) else None
+    if isinstance(schema, dict):
+        return schema
+    if request.metadata.get("mode") == "url":
+        return {
+            "mode": "url",
+            "url": str(request.metadata.get("url") or request.description or ""),
+        }
+    return None
 
 
 def _start_elicitation_tracking(server_name: str) -> None:

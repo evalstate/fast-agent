@@ -29,10 +29,13 @@ from fast_agent.config import get_settings
 from fast_agent.ui.command_payloads import (
     A2ACommand,
     AttachCommand,
+    ClearCommand,
     CommandError,
     CommandPayload,
     CompactCommand,
+    CreateSessionCommand,
     EventsCommand,
+    ForkSessionCommand,
     HashAgentCommand,
     InterruptCommand,
     ListToolsCommand,
@@ -75,173 +78,16 @@ if TYPE_CHECKING:
     from fast_agent.ui.tool_capabilities import ToolStagingResult
 
 
-def _extract_enum_options(schema: dict[str, Any]) -> list[tuple[str, str]]:
-    """Extract (value, label) pairs from enum / oneOf / anyOf JSON Schema definitions."""
-    raw_enum = schema.get("enum")
-    if isinstance(raw_enum, list) and raw_enum:
-        enum_names = schema.get("enumNames")
-        options: list[tuple[str, str]] = []
-        for idx, value in enumerate(raw_enum):
-            val_str = str(value)
-            if isinstance(enum_names, list) and idx < len(enum_names):
-                label = str(enum_names[idx])
-            else:
-                label = val_str
-            options.append((val_str, label))
-        return options
-
-    for combinator in ("oneOf", "anyOf"):
-        variants = schema.get(combinator)
-        if not isinstance(variants, list) or not variants:
-            continue
-        options = []
-        for entry in variants:
-            if not isinstance(entry, dict):
-                continue
-            if "const" in entry:
-                val_str = str(entry["const"])
-                label = str(entry.get("title") or val_str)
-                options.append((val_str, label))
-            elif isinstance(entry.get("enum"), list) and len(entry["enum"]) == 1:
-                val_str = str(entry["enum"][0])
-                label = str(entry.get("title") or val_str)
-                options.append((val_str, label))
-        if options:
-            return options
-
-    return []
-
-
 def parse_elicitation_schema(
     schema: dict[str, Any] | None,
     *,
     default_prompt: str = "",
 ) -> list[ElicitationFieldSpec]:
     """Convert an MCP Elicitation JSON Schema into normalized ``ElicitationFieldSpec`` items."""
-    if schema is None:
-        return [
-            ElicitationFieldSpec(
-                name="response",
-                title="Response",
-                kind="string",
-                description=default_prompt,
-                required=True,
-            )
-        ]
+    from fast_agent.human_input.elicitation_validation import parse_elicitation_field_specs
 
-    properties = schema.get("properties")
-    if not isinstance(properties, dict) or not properties:
-        return [
-            ElicitationFieldSpec(
-                name="response",
-                title="Response",
-                kind="string",
-                description=default_prompt or str(schema.get("description") or ""),
-                required=True,
-            )
-        ]
+    return parse_elicitation_field_specs(schema, default_prompt=default_prompt)
 
-    raw_required = schema.get("required")
-    required_set: set[str] = (
-        {str(name) for name in raw_required} if isinstance(raw_required, list) else set()
-    )
-
-    fields: list[ElicitationFieldSpec] = []
-    for prop_name, raw_prop in properties.items():
-        if not isinstance(raw_prop, dict):
-            continue
-        name = str(prop_name)
-        title = str(raw_prop.get("title") or name)
-        description = str(raw_prop.get("description") or "")
-        is_required = name in required_set
-        default = raw_prop.get("default")
-        minimum_raw = raw_prop.get("minimum")
-        maximum_raw = raw_prop.get("maximum")
-        minimum = float(minimum_raw) if isinstance(minimum_raw, (int, float)) else None
-        maximum = float(maximum_raw) if isinstance(maximum_raw, (int, float)) else None
-        fmt_raw = raw_prop.get("format")
-        fmt = str(fmt_raw) if isinstance(fmt_raw, str) else None
-
-        raw_type = raw_prop.get("type")
-        if isinstance(raw_type, list):
-            non_null = [t for t in raw_type if t != "null"]
-            prop_type = str(non_null[0]) if non_null else "string"
-        else:
-            prop_type = str(raw_type or "")
-
-        options = _extract_enum_options(raw_prop)
-        if prop_type == "array":
-            items = raw_prop.get("items")
-            item_options = _extract_enum_options(items) if isinstance(items, dict) else []
-            if item_options:
-                fields.append(
-                    ElicitationFieldSpec(
-                        name=name,
-                        title=title,
-                        kind="multi_enum",
-                        description=description,
-                        required=is_required,
-                        default=default,
-                        options=item_options,
-                        minimum=minimum,
-                        maximum=maximum,
-                        format=fmt,
-                    )
-                )
-                continue
-
-        if options:
-            fields.append(
-                ElicitationFieldSpec(
-                    name=name,
-                    title=title,
-                    kind="enum",
-                    description=description,
-                    required=is_required,
-                    default=default,
-                    options=options,
-                    minimum=minimum,
-                    maximum=maximum,
-                    format=fmt,
-                )
-            )
-            continue
-
-        if prop_type == "boolean":
-            kind = "boolean"
-        elif prop_type == "integer":
-            kind = "integer"
-        elif prop_type == "number":
-            kind = "number"
-        else:
-            kind = "string"
-
-        fields.append(
-            ElicitationFieldSpec(
-                name=name,
-                title=title,
-                kind=kind,
-                description=description,
-                required=is_required,
-                default=default,
-                options=[],
-                minimum=minimum,
-                maximum=maximum,
-                format=fmt,
-            )
-        )
-
-    if not fields:
-        return [
-            ElicitationFieldSpec(
-                name="response",
-                title="Response",
-                kind="string",
-                description=default_prompt,
-                required=True,
-            )
-        ]
-    return fields
 
 
 def format_elicitation_result(
@@ -1843,24 +1689,40 @@ def create_queue_sheet(
     )
 
 
-def _live_help_markdown(mode: Literal["workbench", "stream"] = "stream") -> str:
+def _live_help_markdown(
+    mode: Literal["workbench", "stream"] = "stream",
+    *,
+    plugin_keymap: Any | None = None,
+) -> str:
     common_cmds = (
         "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/minimal` / `/calm` / `/detail` or `F3` disclosure · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
         "- Composer & search: `Alt+T` stage `^tool:` functions · `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
         "- MCP: `/mcp` status · `/mcp list` · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"
-        "- Standard commands: `/model` / `/model switch`, `/tools` / `/tools select`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins`, `/reload`, `/attach`, `!` / `!cmd` / `!!` / `!!!cmd`\n"
+        "- Standard commands: `/model` / `/model switch`, `/tools` / `/tools select`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins` (`/plugins review`), `/reload`, `/attach`, `!` / `!cmd` / `!!` / `!!!cmd`\n"
         "- Model shortcuts: `Shift+Tab` service tier · `F5` agent mode · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch\n"
     )
+    plugin_line = ""
+    bindings = getattr(plugin_keymap, "bindings", None)
+    if bindings:
+        from fast_agent.ui.live.plugin_keymap import format_key_sequence
+
+        parts = [
+            f"`{format_key_sequence(b.sequence)}` `{b.command}`"
+            for b in bindings
+        ]
+        plugin_line = "\n- Plugin shortcuts: " + " · ".join(parts)
     if mode == "stream":
         return (
             "Live stream commands & keys:\n"
             + common_cmds
             + "- Keys: `Ctrl+O` full-screen view · `Ctrl+T` multiline · `Shift+Enter` newline · `Ctrl+Z` undo · `Alt+R` reflow · `Ctrl+L` redraw · `Esc` stop/close"
+            + plugin_line
         )
     return (
         "Live transcript / workbench commands & keys:\n"
         + common_cmds
         + "- Keys: `Ctrl+O` stream view · `Shift+Up` focus transcript · `F3` view mode · `F4` inspector · `Ctrl+Y` copy latest · `Alt+Y` copy picker · `Ctrl+L` clear screen · `Ctrl+G`/`F5` cycle agent · `Esc` stop/close"
+        + plugin_line
     )
 
 
@@ -1882,6 +1744,8 @@ class LiveSlashOutcome:
     toggle_inspector: bool = False
     shell_exit_code: int = 0
     requeue_text: str | None = None
+    refresh_plugin_keymap: bool = False
+    clear_review_rules: bool = False
 
 
 _LIVE_SLASH_OUTCOME_FIELDS: frozenset[str] = frozenset(f.name for f in fields(LiveSlashOutcome))
@@ -2395,6 +2259,8 @@ async def dispatch_live_slash_command(
     is_turn_active: bool = False,
     is_turn_active_fn: Callable[[], bool] | None = None,
     mode: Literal["workbench", "stream"] = "stream",
+    review_rules: Any | None = None,
+    plugin_keymap: Any | None = None,
 ) -> LiveSlashOutcome:
     """Dispatch built-in live commands and standard fast-agent slash commands."""
     from fast_agent.ui.live.slash_policy import (
@@ -2529,9 +2395,55 @@ async def dispatch_live_slash_command(
             await io.emit(CommandMessage(text=status_md, title="Status", render_markdown=True))
             return LiveSlashOutcome(handled=True)
 
+    if head_lower == "/plugins":
+        sub = rest.strip()
+        sub_parts = sub.split()
+        if sub_parts and sub_parts[0].lower() == "review":
+            action = sub_parts[1].lower() if len(sub_parts) > 1 else "list"
+            if review_rules is None:
+                await io.emit(
+                    CommandMessage(
+                        text="Tool-call review rules are not active in this session.",
+                        channel="info",
+                    )
+                )
+                return LiveSlashOutcome(handled=True)
+            if action == "clear":
+                clear_all = len(sub_parts) > 2 and sub_parts[2].lower() in ("all", "--all")
+                removed = review_rules.clear(None if clear_all else current_agent)
+                scope = "all agents" if clear_all else f"agent '{current_agent}'"
+                await io.emit(
+                    CommandMessage(
+                        text=f"Cleared {removed} session tool-review rule(s) for {scope}.",
+                        channel="info",
+                    )
+                )
+                return LiveSlashOutcome(handled=True)
+            rules_map = review_rules.list_rules()
+            if not rules_map:
+                await io.emit(
+                    CommandMessage(
+                        text="No active session tool-review rules. Use `a` in a review sheet to allow a pattern for this session.",
+                        channel="info",
+                    )
+                )
+                return LiveSlashOutcome(handled=True)
+            lines = ["Active session tool-review rules (`/plugins review clear [--all]`):"]
+            for (ag_name, plug_name), patterns in sorted(rules_map.items()):
+                joined = ", ".join(f"`{p}`" for p in patterns)
+                lines.append(f"- **{ag_name}** · `{plug_name}`: {joined}")
+            await io.emit(
+                CommandMessage(text="\n".join(lines), title="Plugin Review Rules", render_markdown=True)
+            )
+            return LiveSlashOutcome(handled=True)
+
     if head_lower == "/help" and (not rest.strip() or rest.strip().lower() == "status"):
         await io.emit(
-            CommandMessage(text=_live_help_markdown(mode=mode), title="Help", render_markdown=True)
+            CommandMessage(
+                text=_live_help_markdown(mode=mode, plugin_keymap=plugin_keymap),
+                title="Help",
+                render_markdown=True,
+            )
         )
         return LiveSlashOutcome(handled=True)
 
@@ -2569,7 +2481,9 @@ async def dispatch_live_slash_command(
         if parsed in ("HELP", "HELP:STATUS"):
             await io.emit(
                 CommandMessage(
-                    text=_live_help_markdown(mode=mode), title="Help", render_markdown=True
+                    text=_live_help_markdown(mode=mode, plugin_keymap=plugin_keymap),
+                    title="Help",
+                    render_markdown=True,
                 )
             )
             return LiveSlashOutcome(handled=True)
@@ -2643,7 +2557,21 @@ async def dispatch_live_slash_command(
             is_turn_active=_live_is_turn_active(),
             is_turn_active_fn=_live_is_turn_active,
             mode=mode,
+            review_rules=review_rules,
+            plugin_keymap=plugin_keymap,
         )
+    if head_lower == "/plugins":
+        emitted.refresh_plugin_keymap = True
+    if isinstance(
+        parsed,
+        (
+            CreateSessionCommand,
+            ResumeSessionCommand,
+            SwitchSessionCommand,
+            ForkSessionCommand,
+        ),
+    ) or (isinstance(parsed, ClearCommand) and parsed.kind == "clear_history"):
+        emitted.clear_review_rules = True
     return emitted
 
 

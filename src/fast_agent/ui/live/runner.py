@@ -13,7 +13,9 @@ from rich.text import Text
 from fast_agent.config import get_settings
 from fast_agent.core.logging.transport import AsyncEventBus
 from fast_agent.human_input.elicitation_handler import use_live_elicitation_prompt
+from fast_agent.human_input.tool_review_prompt import use_tool_review_prompt
 from fast_agent.integrations.herdr_lifecycle import release_agent
+from fast_agent.mcp.oauth_prompt import use_live_oauth_callback_prompt
 from fast_agent.mcp.tasks_manager import use_interactive_task_detach
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.ui.console import capture_console_for_live, ensure_blocking_console
@@ -226,6 +228,7 @@ def _collect_live_elicitation_owners(
     for agent in (*agents_map.values(), *extra_agents):
         if agent is None:
             continue
+        _add(agent)
         _add(getattr(agent, "aggregator", None))
         _add_context(getattr(agent, "context", None))
 
@@ -388,6 +391,38 @@ class _StreamFrontendView:
             return ElicitationResponsePayload(action="cancel", data=None)
         return await self.session.request_elicitation(request)
 
+    async def run_sheet(
+        self,
+        sheet: Any,
+        *,
+        on_receipt: Callable[[str], None] | None = None,
+        kind: Literal["user", "blocking"] = "user",
+    ) -> Any:
+        if self.session is None:
+            return None
+        return await self.session.run_sheet(sheet, on_receipt=on_receipt, kind=kind)
+
+    def open_external_url(self, url: str) -> bool:
+        if self.session is None:
+            return False
+        return self.session.open_external_url(url)
+
+    def copy_text(self, text: str) -> bool:
+        if self.session is None:
+            return False
+        return self.session.copy_text(text)
+
+    async def edit_text_externally(
+        self, text: str, cursor: int | None = None
+    ) -> tuple[str, int] | None:
+        if self.session is None:
+            return None
+        return await self.session.edit_text_externally(text, cursor=cursor)
+
+    def set_plugin_keymap(self, keymap: Any) -> None:
+        if self.session is not None:
+            self.session.set_plugin_keymap(keymap)
+
 
 async def run_live_interactive(
     *,
@@ -533,12 +568,28 @@ async def run_live_interactive(
                 lambda line, is_err: reducer.add_notice("warning" if is_err else "info", line)
             )
         )
+        live_owners = _collect_live_elicitation_owners(prompt_provider, initial_agent)
         stack.enter_context(
             use_live_elicitation_prompt(
                 controller.handle_elicitation,
-                owners=_collect_live_elicitation_owners(prompt_provider, initial_agent),
+                owners=live_owners,
             )
         )
+        stack.enter_context(
+            use_live_oauth_callback_prompt(
+                controller.handle_oauth_callback_prompt,
+                owners=live_owners,
+                push_process_global=True,
+            )
+        )
+        stack.enter_context(
+            use_tool_review_prompt(
+                controller.handle_tool_review,
+                owners=live_owners,
+                push_process_global=True,
+            )
+        )
+        controller.rebuild_plugin_keymap()
         wake_task: asyncio.Task[None] | None = None
         active_mode: Literal["workbench", "stream"] = (
             "stream" if live_mode == "stream" else "workbench"
@@ -628,6 +679,7 @@ async def run_live_interactive(
                         initial_history=carry_history,
                         adopted_turn_task=carry_turn_task,
                         completion_adapter=shared_completion_adapter,
+                        plugin_keymap=controller.plugin_keymap,
                         **wb_shortcuts,
                     )
                     carry_turn_task = None
@@ -841,6 +893,7 @@ async def _run_stream_mode(
         initial_history=initial_history,
         immediate_slash_handler=_handle_immediate_mid_turn_slash,
         enable_clipboard_image_paste=_llm_supports_image_paste(init_llm),
+        plugin_keymap=controller.plugin_keymap,
         **shortcut_cbs,
     )
     if initial_draft:
