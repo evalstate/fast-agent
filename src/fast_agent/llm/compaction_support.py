@@ -81,6 +81,7 @@ class CompactionMetadata:
     strategy: str | None
     checkpoint_bytes: int | None
     archive_file: str | None
+    trigger: str | None = None
 
     @property
     def is_native(self) -> bool:
@@ -104,10 +105,12 @@ def read_compaction_metadata(message: PromptMessageExtended) -> CompactionMetada
     strategy = metadata.get("strategy")
     checkpoint_bytes = metadata.get("checkpoint_bytes")
     archive_file = metadata.get("archive_file")
+    trigger = metadata.get("trigger")
     return CompactionMetadata(
         strategy=strategy if isinstance(strategy, str) else None,
         checkpoint_bytes=checkpoint_bytes if isinstance(checkpoint_bytes, int) else None,
         archive_file=archive_file if isinstance(archive_file, str) else None,
+        trigger=trigger if isinstance(trigger, str) else None,
     )
 
 
@@ -203,13 +206,54 @@ def resolve_compact_at(
     return CompactAt(fraction=DEFAULT_COMPACTION_THRESHOLD)
 
 
+DEFAULT_COMPACTION_OUTPUT_HEADROOM = 32_768
+DEFAULT_COMPACTION_HEADROOM_FRACTION = 0.15
+
+
+def safe_window_ceiling(context_window: int) -> int:
+    """Safe upper bound on input tokens before compaction must fire for a window.
+
+    Uses ``DEFAULT_COMPACTION_THRESHOLD`` (85% of the window) and ensures bounded
+    output headroom (capped at 15% of the window so small/medium windows keep
+    proportional headroom rather than subtracting raw ``max_output_tokens``).
+    """
+    fraction_ceiling = CompactAt(fraction=DEFAULT_COMPACTION_THRESHOLD).trigger_tokens(
+        context_window
+    )
+    assert fraction_ceiling is not None
+    reserved_headroom = min(
+        DEFAULT_COMPACTION_OUTPUT_HEADROOM,
+        int(context_window * DEFAULT_COMPACTION_HEADROOM_FRACTION),
+    )
+    return min(fraction_ceiling, max(1, context_window - reserved_headroom))
+
+
 def compaction_trigger_tokens(
     llm: FastAgentLLMProtocol | None,
     settings: CompactionSettings,
     context_window: int | None,
 ) -> int | None:
-    """Input tokens at which auto-compaction fires, or None when unknown."""
-    return resolve_compact_at(llm, settings).trigger_tokens(context_window)
+    """Input tokens at which auto-compaction fires, or None when unknown.
+
+    Model sweet-spot caps (``default_compact_at``, e.g. 300k) act as an upper
+    bound clamped to ``safe_window_ceiling(context_window)``:
+    ``min(T_sweet_spot, C_window(W_eff))``. Explicit ``compact_at`` overrides
+    that meet or exceed ``context_window`` are also clamped to the safe ceiling.
+    """
+    compact_at = resolve_compact_at(llm, settings)
+    raw_trigger = compact_at.trigger_tokens(context_window)
+    if raw_trigger is None or context_window is None or context_window <= 0:
+        return raw_trigger
+
+    ceiling = safe_window_ceiling(context_window)
+    is_explicit = (llm is not None and llm.compact_at_override is not None) or (
+        settings.threshold is not None
+    )
+    if not is_explicit:
+        return min(raw_trigger, ceiling)
+    if raw_trigger >= context_window:
+        return ceiling
+    return raw_trigger
 
 
 # The API rejects compaction triggers below this many input tokens.
@@ -228,3 +272,110 @@ def in_request_compaction_trigger(
     usage = llm.usage_accumulator
     trigger = compaction_trigger_tokens(llm, settings, usage.context_window_size if usage else None)
     return max(trigger, COMPACTION_MIN_TRIGGER_TOKENS) if trigger is not None else None
+
+
+_CONTEXT_OVERFLOW_ERROR_CODES = frozenset(
+    {
+        "context_length_exceeded",
+        "model_context_window_exceeded",
+        "prompt_too_long",
+        "exceed_context_size_error",
+    }
+)
+_CONTEXT_OVERFLOW_PHRASES = (
+    "context_length_exceeded",
+    "exceed_context_size_error",
+    "maximum context length",
+    "exceeds the model's context",
+    "exceeds the context",
+    "exceeds the available context size",
+    "prompt is too long",
+    "input is too long",
+    "context window exceeded",
+    "model_context_window_exceeded",
+)
+_CONTEXT_LIMIT_PATTERNS = (
+    re.compile(r"maximum context length is (\d+)\s+tokens?", re.IGNORECASE),
+    re.compile(r"exceeds the available context size\s*\((\d+)\s+tokens?\)", re.IGNORECASE),
+    re.compile(r"max_model_len\s*(?:=|is|\()\s*(\d+)", re.IGNORECASE),
+    re.compile(r"context (?:length|window|size) (?:is|of) (\d+)", re.IGNORECASE),
+)
+
+
+def _error_status_code(error: Exception) -> int | None:
+    status = getattr(error, "status_code", None)
+    if isinstance(status, int):
+        return status
+    status = getattr(error, "status", None)
+    if isinstance(status, int):
+        return status
+    return None
+
+
+def _error_identifiers(error: Exception) -> set[str]:
+    identifiers: set[str] = set()
+    for attr in ("code", "error_code", "type"):
+        val = getattr(error, attr, None)
+        if isinstance(val, str) and val.strip():
+            identifiers.add(val.strip().lower())
+    body = getattr(error, "body", None)
+    if isinstance(body, dict):
+        for container in (body.get("error"), body):
+            if isinstance(container, dict):
+                for key in ("code", "type"):
+                    val = container.get(key)
+                    if isinstance(val, str) and val.strip():
+                        identifiers.add(val.strip().lower())
+    return identifiers
+
+
+def is_context_length_overflow_error(error: Exception) -> bool:
+    """True when ``error`` is an HTTP 400 indicating prompt/context-window overflow.
+
+    Explicitly excludes unrelated HTTP 400 errors (invalid schema, bad tool args,
+    invalid reasoning_effort) and ``max_completion_tokens > max_model_len`` errors.
+    """
+    if _error_status_code(error) != 400:
+        return False
+
+    message = str(error).lower()
+    if "max_completion_tokens" in message and "cannot be greater than max_model_len" in message:
+        return False
+
+    if _error_identifiers(error) & _CONTEXT_OVERFLOW_ERROR_CODES:
+        return True
+
+    if any(phrase in message for phrase in _CONTEXT_OVERFLOW_PHRASES):
+        return True
+
+    if "max_model_len" in message and "max_completion_tokens" not in message:
+        return True
+
+    return False
+
+
+def extract_context_limit_from_error(error: Exception) -> int | None:
+    """Extract a server-reported context window limit from an overflow error, if present."""
+    body = getattr(error, "body", None)
+    if isinstance(body, dict):
+        for container in (body.get("error"), body):
+            if isinstance(container, dict):
+                raw_n_ctx = container.get("n_ctx")
+                if (
+                    isinstance(raw_n_ctx, int)
+                    and not isinstance(raw_n_ctx, bool)
+                    and raw_n_ctx >= COMPACT_AT_MIN_TOKENS
+                ):
+                    return raw_n_ctx
+
+    message = str(error)
+    for pattern in _CONTEXT_LIMIT_PATTERNS:
+        match = pattern.search(message)
+        if match:
+            try:
+                value = int(match.group(1))
+            except ValueError:
+                continue
+            if value >= COMPACT_AT_MIN_TOKENS:
+                return value
+    return None

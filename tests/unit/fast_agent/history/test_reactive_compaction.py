@@ -1,0 +1,372 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, cast
+
+import httpx
+import pytest
+from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
+from openai import BadRequestError as OpenAIBadRequestError
+
+from fast_agent.agents.agent_types import AgentConfig
+from fast_agent.agents.llm_agent import LlmAgent
+from fast_agent.config import CompactionSettings, Settings
+from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL
+from fast_agent.context import Context
+from fast_agent.history.atif_reconstruction import COMPACTION_BOUNDARY, reconstruct_history
+from fast_agent.history.compaction import is_compaction_message
+from fast_agent.llm.compaction_support import (
+    CompactAt,
+    CompactionSupport,
+    extract_context_limit_from_error,
+    is_context_length_overflow_error,
+    read_compaction_metadata,
+)
+from fast_agent.llm.provider.openai.responses_websocket import ResponsesWebSocketError
+from fast_agent.llm.request_params import RequestParams
+from fast_agent.llm.stream_types import StreamChunk
+from fast_agent.llm.usage_tracking import UsageAccumulator
+from fast_agent.mcp.prompt import Prompt
+from fast_agent.types import PromptMessageExtended
+from fast_agent.types.llm_stop_reason import LlmStopReason
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def _openai_400(message: str, body: dict[str, Any] | None = None) -> OpenAIBadRequestError:
+    request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+    response = httpx.Response(400, request=request, json=body or {"error": {"message": message}})
+    return OpenAIBadRequestError(message=message, response=cast("Any", response), body=body)
+
+
+class TestContextLengthOverflowDetector:
+    def test_detects_vllm_and_openai_overflow_400s(self) -> None:
+        vllm_err = _openai_400(
+            "This model's maximum context length is 262144 tokens. "
+            "However, you requested 265000 tokens.",
+            body={
+                "error": {"code": "context_length_exceeded", "message": "maximum context length"}
+            },
+        )
+        assert is_context_length_overflow_error(vllm_err)
+        assert extract_context_limit_from_error(vllm_err) == 262_144
+
+    def test_detects_exact_llamacpp_b13004_400_payload_and_extracts_n_ctx(self) -> None:
+        payload = {
+            "error": {
+                "code": 400,
+                "message": "request (66013 tokens) exceeds the available context size (65536 tokens), try increasing it",
+                "type": "exceed_context_size_error",
+                "n_prompt_tokens": 66013,
+                "n_ctx": 65536,
+            }
+        }
+        err = _openai_400(payload["error"]["message"], body=payload)
+        assert is_context_length_overflow_error(err)
+        assert extract_context_limit_from_error(err) == 65_536
+
+    def test_detects_responses_websocket_400_overflow(self) -> None:
+        ws_err = ResponsesWebSocketError(
+            "Input exceeds the model's context window",
+            status=400,
+            error_code="context_length_exceeded",
+        )
+        assert is_context_length_overflow_error(ws_err)
+
+    def test_rejects_unrelated_400s_and_max_completion_tokens_400(self) -> None:
+        assert not is_context_length_overflow_error(
+            _openai_400("Invalid schema for tool foo: missing required field 'bar'")
+        )
+        assert not is_context_length_overflow_error(
+            _openai_400("Unsupported value: reasoning_effort='banana'")
+        )
+        assert not is_context_length_overflow_error(
+            _openai_400("max_completion_tokens=300000 cannot be greater than max_model_len=262144")
+        )
+        assert not is_context_length_overflow_error(RuntimeError("maximum context length"))
+
+
+@dataclass
+class _ReactiveFakeLLM:
+    responses: list[PromptMessageExtended | Exception]
+    context_window: int | None = 1_048_576
+    current_context_tokens: int | None = 260_000
+    compact_at_override: CompactAt | None = None
+    default_compact_at: CompactAt | None = None
+    compaction_support: CompactionSupport = CompactionSupport.CLIENT
+    _compaction_mode: str | None = "client"
+    verb: Any = None
+    _stream_listeners_muted: bool = False
+    _context_window_override: int | None = None
+    resolved_model: Any = None
+    model_name: str = "fake-qwen"
+    provider: Any = None
+    calls: list[list[PromptMessageExtended]] = field(default_factory=list)
+    stream_listeners: list[Any] = field(default_factory=list)
+    usage_accumulator: UsageAccumulator = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.usage_accumulator = UsageAccumulator()
+        if self.context_window is not None:
+            self.usage_accumulator.set_context_window_size(self.context_window)
+        if self.current_context_tokens is not None:
+            self.usage_accumulator.set_context_estimate(self.current_context_tokens)
+
+    @property
+    def default_request_params(self) -> RequestParams:
+        return RequestParams(model="fake-qwen", use_history=True)
+
+    def get_request_params(self, request_params: RequestParams | None = None) -> RequestParams:
+        return request_params or self.default_request_params
+
+    def add_stream_listener(self, listener: Any):
+        self.stream_listeners.append(listener)
+        return lambda: (
+            self.stream_listeners.remove(listener) if listener in self.stream_listeners else None
+        )
+
+    def add_tool_stream_listener(self, listener: Any):
+        return lambda: None
+
+    async def generate(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None = None,
+        tools: Any = None,
+    ) -> PromptMessageExtended:
+        self.calls.append(list(messages))
+        item = self.responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        # Simulate streaming chunks during generation (including during _client_summary!)
+        if not self._stream_listeners_muted:
+            text = item.last_text() or ""
+            for listener in list(self.stream_listeners):
+                listener(StreamChunk(text=text, is_reasoning=False))
+        return item
+
+
+def _make_agent(llm: _ReactiveFakeLLM, *, auto: bool = True, no_home: bool = True) -> LlmAgent:
+    settings = Settings(
+        compaction=CompactionSettings(auto=auto, keep_turns=1),
+        session_history=not no_home,
+    )
+    settings._fast_agent_no_home = no_home
+    ctx = Context(config=settings)
+    agent = LlmAgent(AgentConfig(name="reactive-agent"), context=ctx)
+    agent._llm = cast("Any", llm)
+    return agent
+
+
+class TestReactiveCompactionEndToEnd:
+    @pytest.mark.asyncio
+    async def test_turn_start_overflow_compacts_once_retries_and_ratchets_window(self) -> None:
+        overflow = _openai_400(
+            "This model's maximum context length is 262144 tokens. Requested 265000 tokens.",
+            body={"error": {"code": "context_length_exceeded"}},
+        )
+        llm = _ReactiveFakeLLM(
+            responses=[
+                overflow,  # 1st attempt overflows
+                Prompt.assistant("Compacted summary of earlier turns."),  # _client_summary
+                Prompt.assistant("Recovered answer after compaction."),  # single retry
+            ],
+            context_window=1_048_576,
+            current_context_tokens=260_000,
+        )
+        agent = _make_agent(llm)
+        agent.load_message_history(
+            [
+                Prompt.user("turn 1 question " + "a" * 200),
+                Prompt.assistant("turn 1 answer " + "b" * 200),
+                Prompt.user("turn 2 question " + "c" * 200),
+                Prompt.assistant("turn 2 answer " + "d" * 200),
+                Prompt.user("turn 3 question " + "e" * 200),
+                Prompt.assistant("turn 3 answer " + "f" * 200),
+            ]
+        )
+
+        # Register a stream listener to verify summary chunks never leak
+        streamed_texts: list[str] = []
+        llm.add_stream_listener(lambda chunk: streamed_texts.append(chunk.text))
+
+        result = await agent.generate([Prompt.user("turn 4 final question")])
+        assert result.last_text() == "Recovered answer after compaction."
+        assert len(llm.calls) == 3  # failed attempt + summary + retry
+
+        # Window ratcheted to 262,144 from server 400 error
+        assert llm._context_window_override == 262_144
+        assert llm.usage_accumulator.context_window_size == 262_144
+
+        # Summary chunk did NOT leak to stream listeners; retry chunk DID
+        assert "Compacted summary of earlier turns." not in streamed_texts
+        assert "Recovered answer after compaction." in streamed_texts
+
+        # Compaction marker recorded trigger="reactive_overflow"
+        compaction_msgs = [m for m in agent.message_history if is_compaction_message(m)]
+        assert len(compaction_msgs) == 1
+        meta = read_compaction_metadata(compaction_msgs[0])
+        assert meta is not None
+        assert meta.trigger == "reactive_overflow"
+
+    @pytest.mark.asyncio
+    async def test_mid_turn_tool_result_overflow_preserves_tool_pairing(self) -> None:
+        llamacpp_payload = {
+            "error": {
+                "code": 400,
+                "message": "request (66013 tokens) exceeds the available context size (65536 tokens), try increasing it",
+                "type": "exceed_context_size_error",
+                "n_prompt_tokens": 66013,
+                "n_ctx": 65536,
+            }
+        }
+        overflow = _openai_400(llamacpp_payload["error"]["message"], body=llamacpp_payload)
+        llm = _ReactiveFakeLLM(
+            responses=[
+                overflow,
+                Prompt.assistant("Mid-turn compacted summary."),
+                Prompt.assistant("Final response using tool result."),
+            ],
+            context_window=1_048_576,
+            current_context_tokens=60_000,
+        )
+        agent = _make_agent(llm)
+
+        assistant_with_call = Prompt.assistant("Running tool", stop_reason=LlmStopReason.TOOL_USE)
+        assistant_with_call.tool_calls = {
+            "call_1": CallToolRequest(
+                method="tools/call",
+                params=CallToolRequestParams(name="read_file", arguments={"path": "a.py"}),
+            )
+        }
+        agent.load_message_history(
+            [
+                Prompt.user("turn 1 prompt " + "x" * 200),
+                Prompt.assistant("turn 1 reply " + "y" * 200),
+                Prompt.user("turn 2 prompt " + "z" * 200),
+                assistant_with_call,
+            ]
+        )
+
+        tool_result_msg = PromptMessageExtended(
+            role="user",
+            tool_results={
+                "call_1": CallToolResult(
+                    content=[TextContent(type="text", text="large tool output " + "w" * 200)],
+                    is_error=False,
+                )
+            },
+        )
+        result = await agent.generate([tool_result_msg])
+        assert result.last_text() == "Final response using tool result."
+
+        # Ratcheted directly from llama.cpp structured error.n_ctx
+        assert llm._context_window_override == 65_536
+        assert llm.usage_accumulator.context_window_size == 65_536
+
+        # On the retry call (llm.calls[2]), the trailing assistant(tool_calls) immediately precedes user(tool_results)
+        retry_messages = llm.calls[2]
+        assert retry_messages[-1].tool_results is not None
+        assert "call_1" in retry_messages[-1].tool_results
+        assert retry_messages[-2].role == "assistant"
+        assert retry_messages[-2].tool_calls is not None
+        assert "call_1" in retry_messages[-2].tool_calls
+
+    @pytest.mark.asyncio
+    async def test_retry_once_cap_surfaces_400_on_second_overflow(self) -> None:
+        overflow1 = _openai_400("maximum context length is 65536 tokens")
+        overflow2 = _openai_400("maximum context length is 65536 tokens")
+        llm = _ReactiveFakeLLM(
+            responses=[
+                overflow1,
+                Prompt.assistant("Compacted summary."),
+                overflow2,
+            ],
+            context_window=65_536,
+            current_context_tokens=65_000,
+        )
+        agent = _make_agent(llm)
+        agent.load_message_history(
+            [
+                Prompt.user("turn 1"),
+                Prompt.assistant("reply 1"),
+                Prompt.user("turn 2"),
+                Prompt.assistant("reply 2"),
+            ]
+        )
+
+        with pytest.raises(OpenAIBadRequestError):
+            await agent.generate([Prompt.user("turn 3")])
+        assert len(llm.calls) == 3  # Strictly 1 compaction + 1 retry
+
+    @pytest.mark.asyncio
+    async def test_unrelated_400_passes_through_without_compaction(self) -> None:
+        bad_schema = _openai_400("Invalid schema for parameter 'x'")
+        llm = _ReactiveFakeLLM(responses=[bad_schema])
+        agent = _make_agent(llm)
+        agent.load_message_history(
+            [
+                Prompt.user("turn 1"),
+                Prompt.assistant("reply 1"),
+                Prompt.user("turn 2"),
+                Prompt.assistant("reply 2"),
+            ]
+        )
+
+        with pytest.raises(OpenAIBadRequestError, match="Invalid schema"):
+            await agent.generate([Prompt.user("turn 3")])
+        assert len(llm.calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_atif_reconstruction_preserves_reactive_overflow_trigger(
+        self, tmp_path: Path
+    ) -> None:
+        from fast_agent.history.compaction import compact_conversation
+        from fast_agent.session.session_manager import SessionManager
+
+        manager = SessionManager(cwd=tmp_path)
+        session = manager.create_session()
+
+        llm = _ReactiveFakeLLM(
+            responses=[Prompt.assistant("Summary for ATIF test.")],
+            context_window=65_536,
+            current_context_tokens=60_000,
+        )
+        settings = Settings(
+            compaction=CompactionSettings(auto=True, keep_turns=1),
+            session_history=True,
+        )
+        ctx = Context(config=settings)
+        agent = LlmAgent(AgentConfig(name="atif-agent"), context=ctx)
+        agent._llm = cast("Any", llm)
+        agent.load_message_history(
+            [
+                Prompt.user("turn 1"),
+                Prompt.assistant("reply 1"),
+                Prompt.user("turn 2"),
+                Prompt.assistant("reply 2"),
+            ]
+        )
+
+        # Monkeypatch get_session_manager for archiving into tmp session dir
+        from unittest.mock import patch
+
+        with patch("fast_agent.session.get_session_manager", return_value=manager):
+            await compact_conversation(
+                agent,
+                settings=CompactionSettings(keep_turns=1),
+                trigger="reactive_overflow",
+            )
+
+        restored = reconstruct_history(agent.message_history, session.directory, agent.name)
+        boundaries = [m for m in restored if COMPACTION_BOUNDARY in (m.channels or {})]
+        assert len(boundaries) == 1
+        channels = boundaries[0].channels
+        assert channels is not None
+        blocks = channels[COMPACTION_BOUNDARY]
+        assert isinstance(blocks[0], TextContent)
+        payload = json.loads(blocks[0].text)
+        assert payload["trigger"] == "reactive_overflow"
+        assert FAST_AGENT_COMPACTION_CHANNEL not in (boundaries[0].channels or {})

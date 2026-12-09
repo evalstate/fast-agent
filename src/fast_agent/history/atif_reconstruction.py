@@ -181,6 +181,9 @@ def reconstruct_history(
     strategy = metadata.get("strategy", CompactionStrategy.SUMMARY.value)
     if not isinstance(strategy, str) or not strategy:
         raise HistoryReconstructionError("Malformed compaction metadata")
+    trigger = metadata.get("trigger")
+    if trigger is not None and not isinstance(trigger, str):
+        raise HistoryReconstructionError("Malformed compaction metadata")
     boundary.channels = {
         COMPACTION_BOUNDARY: [
             TextContent(
@@ -202,6 +205,7 @@ def reconstruct_history(
                         ],
                         "archive_verified": True,
                         "summary_usage": "recorded" if summary_call else "unavailable",
+                        **({"trigger": trigger} if trigger else {}),
                         **({"summary_call": summary_call} if summary_call else {}),
                     }
                 ),

@@ -837,8 +837,14 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Returns:
             The LLM's response as a PromptMessageExtended
         """
-        response, _ = await self._generate_with_summary(messages, request_params, tools)
-        return response
+        try:
+            response, _ = await self._generate_with_summary(messages, request_params, tools)
+            return response
+        except Exception as exc:
+            if not await self._try_reactive_compaction(exc, messages, request_params):
+                raise
+            response, _ = await self._generate_with_summary(messages, request_params, tools)
+            return response
 
     async def apply_prompt_template(
         self,
@@ -1001,6 +1007,137 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             messages, schema, request_params
         )
         return result
+
+    async def _try_reactive_compaction(
+        self,
+        error: Exception,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None = None,
+    ) -> bool:
+        """Attempt a single reactive compaction pass after an HTTP 400 context overflow.
+
+        Returns True when compaction succeeded and the caller should retry once;
+        returns False to let the original HTTP 400 propagate unchanged.
+        """
+        from fast_agent.config import CompactionSettings
+        from fast_agent.context import get_current_context
+        from fast_agent.history.compaction import (
+            MID_TURN_RECENT_TOOL_EXCHANGES,
+            CompactionError,
+            CompactionSkipped,
+            compact_conversation,
+            estimate_tokens,
+            persist_compacted_session,
+        )
+        from fast_agent.llm.compaction_support import (
+            COMPACT_AT_MIN_TOKENS,
+            CompactionSupport,
+            extract_context_limit_from_error,
+            is_context_length_overflow_error,
+            resolve_compaction_support,
+        )
+
+        if not is_context_length_overflow_error(error):
+            return False
+        if self.config.tool_only:
+            return False
+
+        llm = self.llm
+        if llm is None:
+            return False
+
+        final_request_params = llm.get_request_params(request_params)
+        use_history = (
+            final_request_params.use_history
+            if final_request_params is not None
+            else self.config.use_history
+        )
+        if not use_history:
+            return False
+
+        config = self.context.config if self.context else None
+        if config is None:
+            current = get_current_context()
+            config = current.config if current else None
+        settings = config.compaction if config is not None else None
+
+        explicit_client = getattr(llm, "_compaction_mode", None) == "client"
+        explicit_compact_at = llm.compact_at_override is not None
+        if settings is None:
+            if not (explicit_client or explicit_compact_at):
+                return False
+            settings = CompactionSettings()
+        elif not (settings.auto or explicit_client or explicit_compact_at):
+            return False
+
+        sanitized_messages, _ = self._sanitize_messages_for_llm(messages)
+        is_mid_turn = any(bool(msg.tool_results) for msg in sanitized_messages)
+        pending_context_tokens = estimate_tokens(sanitized_messages)
+
+        # Adaptive window ratchet: if the provider overflowed below our known
+        # window (or reported a smaller max_model_len), ratchet down so this
+        # compaction and future turns stay below the real ceiling.
+        usage = self.usage_accumulator
+        current_window = (
+            usage.context_window_size
+            if usage is not None
+            else getattr(llm, "_context_window_override", None)
+        )
+        observed_prompt_tokens = (
+            max(
+                (usage.current_context_tokens or 0) if usage else 0,
+                estimate_tokens(self._message_history),
+            )
+            + pending_context_tokens
+        )
+        reported_limit = extract_context_limit_from_error(error)
+        ratcheted_window: int | None = None
+        if reported_limit is not None and (
+            current_window is None or reported_limit < current_window
+        ):
+            ratcheted_window = reported_limit
+        elif observed_prompt_tokens >= COMPACT_AT_MIN_TOKENS and (
+            current_window is None or observed_prompt_tokens < current_window
+        ):
+            ratcheted_window = observed_prompt_tokens
+
+        if ratcheted_window is not None:
+            if hasattr(llm, "_context_window_override"):
+                llm_any: Any = llm
+                llm_any._context_window_override = ratcheted_window
+            if usage is not None:
+                usage.set_context_window_size(ratcheted_window)
+
+        reactive_settings = (
+            settings.model_copy(update={"strategy": "client"})
+            if resolve_compaction_support(llm, settings) is CompactionSupport.IN_REQUEST
+            else settings
+        )
+
+        try:
+            await compact_conversation(
+                self,
+                settings=reactive_settings,
+                recent_tool_exchanges=MID_TURN_RECENT_TOOL_EXCHANGES if is_mid_turn else None,
+                pending_context_tokens=pending_context_tokens,
+                trigger="reactive_overflow",
+            )
+        except (CompactionSkipped, CompactionError) as exc:
+            logger.warning(
+                "Reactive compaction could not recover from context overflow",
+                data={"agent": self.name, "reason": str(exc)},
+            )
+            return False
+        except Exception:
+            logger.exception("Reactive compaction failed; surfacing original overflow error")
+            return False
+
+        try:
+            await persist_compacted_session(self)
+        except Exception:
+            logger.debug("Failed to persist session after reactive compaction", exc_info=True)
+
+        return True
 
     async def _generate_with_summary(
         self,

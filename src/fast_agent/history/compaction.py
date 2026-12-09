@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from mcp_types import ContentBlock, EmbeddedResource, ImageContent, ResourceLink, TextContent
 
@@ -35,6 +35,7 @@ from fast_agent.llm.compaction_support import (
     compaction_trigger_tokens,
     resolve_compaction_support,
 )
+from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.tool_result_metadata import tool_result_media_preview_exclusion
@@ -479,6 +480,7 @@ def build_summary_message(
     context_window: int | None,
     model: str | None,
     archive_metadata: dict[str, object] | None = None,
+    trigger: str | None = None,
 ) -> PromptMessageExtended:
     """Build the checkpoint as a user message with a typed compaction channel.
 
@@ -486,7 +488,7 @@ def build_summary_message(
     replays those instead of the visible text, which other providers receive.
     """
     visible = f"[COMPACTED HISTORY]\n{SUMMARY_NOTICE}\n\n{summary_text}"
-    metadata = {
+    metadata: dict[str, object] = {
         "compacted_at": datetime.now(timezone.utc).isoformat(),
         "strategy": strategy,
         "messages_compacted": messages_compacted,
@@ -496,6 +498,8 @@ def build_summary_message(
         "prompt": prompt_text,
         "instructions": instructions,
     }
+    if trigger is not None:
+        metadata["trigger"] = trigger
     if archive_metadata is not None:
         metadata.update(archive_metadata)
     message = Prompt.user(visible)
@@ -615,13 +619,20 @@ def _resolved_path(raw_path: object | None) -> Path | None:
 def _compacting(
     llm: FastAgentLLMProtocol, action: ProgressAction = ProgressAction.COMPACTING
 ) -> Generator[None]:
-    """Temporarily label side-channel model progress as compaction."""
+    """Temporarily label side-channel model progress as compaction and mute stream listeners."""
     previous_verb = llm.verb
+    has_muted_attr = hasattr(llm, "_stream_listeners_muted")
+    previous_muted = getattr(llm, "_stream_listeners_muted", False)
     llm.verb = action
+    llm_any = cast("Any", llm)
+    if has_muted_attr:
+        llm_any._stream_listeners_muted = True
     try:
         yield
     finally:
         llm.verb = previous_verb
+        if has_muted_attr:
+            llm_any._stream_listeners_muted = previous_muted
 
 
 @dataclass(frozen=True, slots=True)
@@ -644,16 +655,82 @@ class _CheckpointContent:
         )
 
 
+DEFAULT_COMPACTION_SUMMARY_MAX_TOKENS: Final[int] = 8_192
+_SUMMARY_TRUNCATION_MARKER: Final[str] = "\n[... truncated for compaction summary ...]"
+
+
+def _truncate_text_block(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    keep = max(max_chars - len(_SUMMARY_TRUNCATION_MARKER), 64)
+    return text[:keep] + _SUMMARY_TRUNCATION_MARKER
+
+
+def _trim_summary_source_for_budget(
+    summary_source: list[PromptMessageExtended],
+    request_text: str,
+    *,
+    context_window: int | None,
+    summary_max_tokens: int,
+) -> list[PromptMessageExtended]:
+    """Trim oversized old tool outputs/text in a copy of ``summary_source`` if near ``context_window``."""
+    if context_window is None or context_window <= 0:
+        return summary_source
+
+    request_tokens = estimate_tokens([Prompt.user(request_text)])
+    budget = max(int(context_window * 0.5), context_window - summary_max_tokens - 2_048)
+    if estimate_tokens(summary_source) + request_tokens <= budget:
+        return summary_source
+
+    trimmed = [msg.model_copy(deep=True) for msg in summary_source]
+    # Pass 1: progressively shrink oversized tool_results text blocks first (oldest first).
+    for char_limit in (4_000, 1_500, 500):
+        for msg in trimmed:
+            if not msg.tool_results:
+                continue
+            for result in msg.tool_results.values():
+                for block in result.content:
+                    if isinstance(block, TextContent) and len(block.text) > char_limit:
+                        block.text = _truncate_text_block(block.text, char_limit)
+        if estimate_tokens(trimmed) + request_tokens <= budget:
+            return trimmed
+
+    # Pass 2: if still over budget, shrink oversized message text blocks as well.
+    for char_limit in (4_000, 1_500, 500):
+        for msg in trimmed:
+            for block in msg.content:
+                if isinstance(block, TextContent) and len(block.text) > char_limit:
+                    block.text = _truncate_text_block(block.text, char_limit)
+        if estimate_tokens(trimmed) + request_tokens <= budget:
+            return trimmed
+
+    return trimmed
+
+
 async def _client_summary(
     llm: "FastAgentLLMProtocol",
     summary_source: list[PromptMessageExtended],
     request_text: str,
     prompt_text: str,
+    *,
+    context_window: int | None = None,
 ) -> _CheckpointContent:
     """Summarize with a side-channel call to the agent's own model (no tools)."""
+    summary_max_tokens = (
+        min(DEFAULT_COMPACTION_SUMMARY_MAX_TOKENS, max(1_024, context_window // 4))
+        if context_window is not None and context_window > 0
+        else DEFAULT_COMPACTION_SUMMARY_MAX_TOKENS
+    )
+    prepared_source = _trim_summary_source_for_budget(
+        summary_source,
+        request_text,
+        context_window=context_window,
+        summary_max_tokens=summary_max_tokens,
+    )
+    summary_params = RequestParams(max_tokens=summary_max_tokens)
     with _compacting(llm):
         response = await llm.generate(
-            summary_source + [Prompt.user(request_text)], None, tools=None
+            prepared_source + [Prompt.user(request_text)], summary_params, tools=None
         )
     summary_text = (response.last_text() or "").strip()
     if not summary_text:
@@ -728,6 +805,7 @@ async def compact_conversation(
     recent_tool_exchanges: int | None = None,
     pending_context_tokens: int = 0,
     on_start: Callable[[], None] | None = None,
+    trigger: str | None = None,
 ) -> CompactionResult:
     """
     Compact the agent's history into a checkpoint summary plus recent turns.
@@ -751,8 +829,10 @@ async def compact_conversation(
         tokens_before = None
 
     history = list(agent.message_history)
-    trigger = compaction_trigger_tokens(llm, settings, context_window)
-    max_tokens_after = max(trigger - pending_context_tokens, 1) if trigger is not None else None
+    trigger_tokens = compaction_trigger_tokens(llm, settings, context_window)
+    max_tokens_after = (
+        max(trigger_tokens - pending_context_tokens, 1) if trigger_tokens is not None else None
+    )
     plan = _plan_compaction_with_budget(
         history,
         keep_turns=settings.keep_turns,
@@ -774,7 +854,13 @@ async def compact_conversation(
     if uses_native_compaction(llm, settings, instructions=instructions):
         checkpoint = await _native_checkpoint(llm, summary_source)
     else:
-        checkpoint = await _client_summary(llm, summary_source, request_text, prompt_text)
+        checkpoint = await _client_summary(
+            llm,
+            summary_source,
+            request_text,
+            prompt_text,
+            context_window=context_window,
+        )
 
     archive_file = _archive_history(agent, history)
     if archive_file is None and _session_persistence_enabled(agent):
@@ -792,6 +878,7 @@ async def compact_conversation(
         tokens_before=tokens_before,
         context_window=context_window,
         model=usage.model if usage else None,
+        trigger=trigger,
         archive_metadata={
             "archive_file": archive_name,
             "archive_sha256": (
