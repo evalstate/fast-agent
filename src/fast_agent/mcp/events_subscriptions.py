@@ -356,8 +356,7 @@ class EventSubscriptionManager:
         self._wake = asyncio.Event()
         self._consecutive_wakes = 0
         self._wake_unpaused = asyncio.Event()
-        if self._max_consecutive_wakes > 0:
-            self._wake_unpaused.set()
+        self._wake_unpaused.set()
 
     def subscriptions(self) -> list[EventSubscription]:
         active = [state.subscription for state in self._running.values()]
@@ -403,7 +402,7 @@ class EventSubscriptionManager:
     def wake_paused(self) -> bool:
         if self._wake_budget is not None:
             return self._wake_budget.wake_paused
-        return self._consecutive_wakes >= self._max_consecutive_wakes
+        return 0 < self._max_consecutive_wakes <= self._consecutive_wakes
 
     def record_wake_turn(self) -> None:
         """Count one consecutive wake turn; pause further wakes once the limit is reached."""
@@ -420,8 +419,7 @@ class EventSubscriptionManager:
             self._wake_budget.reset_wake_budget()
             return
         self._consecutive_wakes = 0
-        if self._max_consecutive_wakes > 0:
-            self._wake_unpaused.set()
+        self._wake_unpaused.set()
 
     def add_listener(self, listener: Callable[[EventInboxItem], None]) -> None:
         """Call ``listener`` with each item that reaches the inbox."""

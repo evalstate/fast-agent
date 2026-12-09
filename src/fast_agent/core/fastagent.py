@@ -260,6 +260,28 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
         parser = self._constructor_arg_parser()
         known_args, _unknown = parser.parse_known_args()
         self.args = known_args
+        model_profile = getattr(self.args, "model_profile", None)
+        if model_profile is not None:
+            import typer
+
+            from fast_agent.cli.shared_options import (
+                fold_model_profile_into_spec,
+                validate_model_profile_option,
+            )
+
+            try:
+                validated_profile = validate_model_profile_option(
+                    model_profile,
+                    model=getattr(self.args, "model", None),
+                    require_target_hint="Requires --model.",
+                )
+                if validated_profile is not None and self.args.model is not None:
+                    self.args.model = fold_model_profile_into_spec(
+                        self.args.model,
+                        validated_profile,
+                    )
+            except typer.BadParameter as exc:
+                parser.error(str(exc))
         self._normalize_constructor_cli_server_flags()
         self._handle_constructor_version_flag()
 
@@ -267,6 +289,10 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
     def _constructor_arg_parser() -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(description="DirectFastAgent Application")
         parser.add_argument("--model", help="Override the default model for all agents")
+        parser.add_argument(
+            "--model-profile",
+            help="Apply a catalog capability profile to --model (sugar for ?profile=<catalog-model>)",
+        )
         parser.add_argument(
             "--agent",
             default=None,

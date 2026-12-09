@@ -828,7 +828,12 @@ def render_model_secret_requirements(
     emit_secrets_parse_diagnostics(report.secrets_diagnostic, out_console=out_console)
 
     if json_output:
-        out_console.print(json.dumps(report.payload, indent=2, sort_keys=True))
+        out_console.print(
+            json.dumps(report.payload, indent=2, sort_keys=True),
+            soft_wrap=True,
+            markup=False,
+            highlight=False,
+        )
         return
 
     render_model_secret_requirements_table(

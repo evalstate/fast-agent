@@ -734,6 +734,17 @@ async def test_consecutive_wake_budget_pauses_and_resumes_on_reset() -> None:
 
 
 @pytest.mark.asyncio
+async def test_wake_limit_of_zero_never_pauses() -> None:
+    manager = _manager(_Poller([]), _Sleeps(), max_consecutive_wakes=0)
+
+    for _ in range(50):
+        manager.record_wake_turn()
+
+    assert manager.wake_paused is False
+    await manager.aclose()
+
+
+@pytest.mark.asyncio
 async def test_concurrent_subscribe_enforces_model_cap_and_avoids_orphaned_tasks() -> None:
     class _YieldingPoller(_Poller):
         async def poll_events(

@@ -94,6 +94,7 @@ def render_help_lines(*, show_webclear_help: bool) -> list[str]:
     lines.extend(
         [
             "  /resume [id|number] - Resume the last or specified session",
+            "  /rename <text> - Set the current session title",
             "  /session list - List recent sessions",
             "  /session new [title] - Create a new session",
             "  /session resume [id|number] - Resume the last or specified session",

@@ -637,7 +637,7 @@ async def handle_title_session(
     outcome = CommandOutcome()
     title = _strip_wrapping_quotes(title)
     if not title:
-        outcome.add_message("Usage: /session title <text>", channel="error")
+        outcome.add_message("Usage: /session title <text> (or /rename <text>)", channel="error")
         return outcome
 
     runtime, unavailable = _session_runtime(ctx)

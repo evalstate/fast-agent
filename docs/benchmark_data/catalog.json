@@ -330,6 +330,14 @@
       "benchmark": "terminal-bench-4.1-subset",
       "family": "amazon",
       "costFrom": "scored"
+    },
+    "qwen4-35b-a3b-high-6h": {
+      "family": "qwen",
+      "status": "6h timeout"
+    },
+    "qwen4-35b-a3b-high-ptc-6h": {
+      "family": "qwen",
+      "status": "PTC"
     }
   },
   "claims": [

@@ -152,10 +152,15 @@ class LlamaCppModelListing:
     model_id: str
     owned_by: str | None
     training_context_window: int | None
+    runtime_context_window: int | None = None
     child_server_url: str | None = None
     status: str | None = None
     aliases: tuple[str, ...] = ()
     input_modalities: tuple[str, ...] = ()
+
+    @property
+    def effective_context_window(self) -> int | None:
+        return self.runtime_context_window or self.training_context_window
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,11 +192,18 @@ class LlamaCppDiscoveredModel:
 
     @property
     def effective_context_window(self) -> int | None:
-        return self.runtime_context_window or self.listing.training_context_window
+        return (
+            self.runtime_context_window
+            or self.listing.runtime_context_window
+            or self.listing.training_context_window
+        )
 
     @property
     def context_window_source(self) -> Literal["runtime", "catalog"] | None:
-        if self.runtime_context_window is not None:
+        if (
+            self.runtime_context_window is not None
+            or self.listing.runtime_context_window is not None
+        ):
             return "runtime"
         if self.listing.training_context_window is not None:
             return "catalog"
@@ -201,6 +213,7 @@ class LlamaCppDiscoveredModel:
 class _LlamaCppModelMetaPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    n_ctx: int | None = None
     n_ctx_train: int | None = None
 
 
@@ -442,7 +455,9 @@ async def interrogate_llamacpp_model(
     return LlamaCppDiscoveredModel(
         listing=listing,
         props_url=resolved_url,
-        runtime_context_window=positive_int_or_none(generation.n_ctx),
+        runtime_context_window=(
+            positive_int_or_none(generation.n_ctx) or listing.runtime_context_window
+        ),
         max_output_tokens=max_output_tokens,
         temperature=_normalize_llamacpp_float(params.temperature),
         top_k=positive_int_or_none(params.top_k),
@@ -530,11 +545,15 @@ def match_llamacpp_model_database_entry(
     # Exact key match first (e.g. "thinkingmachines/inkling-2-mini").
     for candidate in normalized_candidates:
         if candidate in models_map:
-            return candidate, models_map[candidate]
+            params = models_map[candidate]
+            if params.default_provider != Provider.FAST_AGENT:
+                return candidate, params
 
     # Suffix / leaf match against org/model entries in ModelDatabase.MODELS.
     leaf_index: dict[str, str] = {}
-    for db_key in models_map:
+    for db_key, params in models_map.items():
+        if params.default_provider == Provider.FAST_AGENT:
+            continue
         leaf = db_key.rsplit("/", 1)[-1]
         leaf_index.setdefault(leaf, db_key)
 
@@ -719,10 +738,21 @@ def build_llamacpp_overlay_manifest(
 ) -> ModelOverlayManifest:
     """Build a runnable model overlay manifest from llama.cpp discovery data."""
 
+    matched_profile = discovered_model.matched_database_model
+    if matched_profile is None:
+        matched = match_llamacpp_model_database_entry(
+            discovered_model.listing.model_id,
+            model_alias=discovered_model.model_alias,
+            aliases=discovered_model.listing.aliases,
+        )
+        if matched is not None:
+            matched_profile = matched[0]
+
     return ModelOverlayManifest(
         name=overlay_name,
         provider=Provider.OPENRESPONSES,
         model=discovered_model.listing.model_id,
+        profile=matched_profile,
         connection=ModelOverlayConnection(
             base_url=base_url,
             auth=auth,
@@ -883,6 +913,7 @@ def _parse_models_payload(payload: object) -> tuple[tuple[LlamaCppModelListing, 
         status = None
         if isinstance(raw_status, dict):
             status = _LlamaCppModelStatusPayload.model_validate(raw_status)
+        runtime_ctx = positive_int_or_none(parsed.meta.n_ctx) if parsed.meta is not None else None
         training_ctx = (
             positive_int_or_none(parsed.meta.n_ctx_train) if parsed.meta is not None else None
         )
@@ -898,6 +929,7 @@ def _parse_models_payload(payload: object) -> tuple[tuple[LlamaCppModelListing, 
                 model_id=model_id,
                 owned_by=_normalize_text(parsed.owned_by),
                 training_context_window=training_ctx,
+                runtime_context_window=runtime_ctx,
                 child_server_url=_child_server_url_from_status(status),
                 status=_normalize_text(status.value) if status is not None else None,
                 aliases=tuple(a.strip() for a in parsed.aliases if a.strip()),
@@ -1044,9 +1076,20 @@ async def _refresh_model_listing_from_child(
     child_listing = next((item for item in child_models if item.model_id == listing.model_id), None)
     if child_listing is None and child_models:
         child_listing = child_models[0]
-    if child_listing is None or child_listing.training_context_window is None:
+    if child_listing is None or (
+        child_listing.training_context_window is None
+        and child_listing.runtime_context_window is None
+    ):
         return listing
-    return replace(listing, training_context_window=child_listing.training_context_window)
+    return replace(
+        listing,
+        training_context_window=(
+            child_listing.training_context_window or listing.training_context_window
+        ),
+        runtime_context_window=(
+            child_listing.runtime_context_window or listing.runtime_context_window
+        ),
+    )
 
 
 def _slugify_name(value: str) -> str:

@@ -70,6 +70,7 @@ def test_qwen4_default_request_and_wire_casing(spec: str, expected_wire: str) ->
     assert params.reasoning == "reasoning_content"
     assert params.default_provider is Provider.HUGGINGFACE
     assert params.default_temperature == 1.0
+    assert params.ptc_enabled is True
     assert "image/png" in params.tokenizes
     assert "video/mp4" in params.tokenizes
     assert llm._preserves_raw_reasoning_history(llm.model_name) is True
@@ -117,3 +118,9 @@ def test_qwen4_hf_router_uses_top_level_reasoning_effort(query: str, expected_ef
     assert request["model"] == "Qwen/Qwen4-35B-A3B:primeintellect"
     assert request["reasoning_effort"] == expected_effort
     assert "extra_body" not in request
+
+
+@pytest.mark.parametrize("model", ("hf.qwen/qwen4-35b-a3b", "hf.qwen/qwen4-35b-a3b-fp8"))
+def test_qwen4_ptc_enabled_by_default_and_query_override(model: str) -> None:
+    assert ModelFactory.resolve_model_spec(model).resolve_ptc_enabled() is True
+    assert ModelFactory.resolve_model_spec(f"{model}?ptc=off").resolve_ptc_enabled() is False

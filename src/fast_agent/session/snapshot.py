@@ -967,6 +967,9 @@ def _apply_request_settings_to_model_spec(
     if request_settings is not None and request_settings.service_tier is not None:
         query_params["service_tier"] = request_settings.service_tier
     if llm is not None:
+        explicit_context_window = getattr(llm, "_explicit_context_window", None)
+        if isinstance(explicit_context_window, int) and "context_window" not in query_params:
+            query_params["context_window"] = str(explicit_context_window)
         if llm.web_search_supported:
             query_params["web_search"] = "on" if llm.web_search_enabled else "off"
         if llm.x_search_supported:

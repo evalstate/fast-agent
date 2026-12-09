@@ -117,6 +117,7 @@ def run_acp(
     ),
     reload: bool = CommonAgentOptions.reload(),
     watch: bool = CommonAgentOptions.watch(),
+    model_profile: str | None = CommonAgentOptions.model_profile(),
 ) -> None:
     """Run FastAgent with ACP transport defaults."""
     request = _build_run_request(
@@ -155,6 +156,7 @@ def run_acp(
         reload=reload,
         watch=watch,
         missing_shell_cwd=missing_shell_cwd,
+        model_profile=model_profile,
     )
     run_request(request)
 

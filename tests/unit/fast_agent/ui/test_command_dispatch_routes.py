@@ -298,3 +298,32 @@ async def test_events_command_forwards_buffer_prefill_through_display_route(
     assert result.handled is True
     assert result.buffer_prefill == "/events subscribe jobs job.done job_id="
     assert len(patched_context) == 1
+
+
+@pytest.mark.asyncio
+async def test_rename_alias_routes_through_session_title_handler(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_context: list[CommandOutcome],
+) -> None:
+    captured: list[str | None] = []
+
+    async def fake_handle_title_session(
+        context: Any, *, title: str | None, session_id: str | None = None
+    ) -> CommandOutcome:
+        del context, session_id
+        captured.append(title)
+        outcome = CommandOutcome()
+        outcome.add_message(f"Session title set: {title}")
+        return outcome
+
+    monkeypatch.setattr(
+        command_dispatch.sessions_handlers,
+        "handle_title_session",
+        fake_handle_title_session,
+    )
+
+    result = await _dispatch_raw("/rename Sprint Notes", _Provider())
+
+    assert result.handled is True
+    assert captured == ["Sprint Notes"]
+    assert len(patched_context) == 1

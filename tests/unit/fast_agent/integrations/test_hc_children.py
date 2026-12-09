@@ -317,7 +317,9 @@ async def test_refresh_session_attachments_reports_event_waits_outside_hc(
 
     class _WakeAgent:
         def __init__(self, items: tuple[BackgroundWaitItem, ...], paused: bool = False) -> None:
-            self._wake = BackgroundWake(max_consecutive_wakes=0 if paused else 20)
+            self._wake = BackgroundWake(max_consecutive_wakes=1)
+            if paused:
+                self._wake.record_wake_turn()
             self._wake.register_source(_StaticWaitSource(items))
 
         @property

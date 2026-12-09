@@ -35,6 +35,20 @@ _SLASH_PROVIDER_PREFIXES: dict[str, Provider] = {
 }
 _SLASH_PROVIDER_PREFIXES["huggingface"] = Provider.HUGGINGFACE
 _MODEL_OVERLAY_SUFFIXES = {".yaml", ".yml"}
+_OPENAI_COMPATIBLE_REASONING_REPLAY_PROVIDERS = frozenset(
+    {
+        Provider.GENERIC,
+        Provider.OPENROUTER,
+        Provider.TENSORZERO,
+        Provider.HUGGINGFACE,
+        Provider.DEEPSEEK,
+        Provider.ZAI,
+        Provider.MOONSHOT,
+        Provider.TENCENT_EVAL,
+        Provider.ALIYUN,
+        Provider.GROQ,
+    }
+)
 
 
 def _normalize_reasoning_value(value: str | bool | int | None) -> str | None:
@@ -66,11 +80,13 @@ def _prefixed_model_spec(provider: Provider, model_name: str) -> str:
 
 
 def _existing_model_params(provider: Provider, model_name: str) -> ModelParameters | None:
-    return ModelDatabase.get_model_params(model_name, provider=provider)
+    from fast_agent.llm.resolved_model import resolve_base_model_params
+
+    return resolve_base_model_params(provider=provider, model_name=model_name)
 
 
-def _profile_model_params(profile: str, *, provider: Provider) -> ModelParameters | None:
-    """Resolve an overlay `profile:` directly from static ModelDatabase entries.
+def resolve_profile_model_params(profile: str, *, provider: Provider) -> ModelParameters | None:
+    """Resolve a model `profile` directly from static ModelDatabase entries.
 
     Never delegates to ModelFactory or overlay registry loading, preventing recursion
     while validating on-disk overlay manifests.
@@ -118,6 +134,9 @@ def _profile_model_params(profile: str, *, provider: Provider) -> ModelParameter
         if params is not None:
             return params
     return None
+
+
+_profile_model_params = resolve_profile_model_params
 
 
 class ModelOverlayConnection(BaseModel):
@@ -271,6 +290,19 @@ class ModelOverlayMetadata(BaseModel):
     max_output_tokens: int | None = None
     tokenizes: list[str] | None = None
     json_mode: Literal["schema", "object"] | None = None
+    reasoning: (
+        Literal[
+            "openai",
+            "reasoning_content",
+            "tags",
+            "gpt_oss",
+            "stream",
+            "anthropic_thinking",
+            "google_thinking",
+            "off",
+        ]
+        | None
+    ) = None
     structured_tool_policy: Literal["always", "defer", "no_tools"] | None = None
     managed_process_poll_folding: bool | None = None
     process_poll_default_wait_seconds: int | None = Field(
@@ -311,6 +343,16 @@ class ModelOverlayMetadata(BaseModel):
     def _normalize_json_mode(cls, value: object) -> object:
         if isinstance(value, str) and strip_casefold(value) == "none":
             return None
+        return value
+
+    @field_validator("reasoning", mode="before")
+    @classmethod
+    def _normalize_reasoning_mode(cls, value: object) -> object:
+        if isinstance(value, str):
+            normalized = strip_casefold(value)
+            if normalized == "none":
+                return None
+            return normalized
         return value
 
 
@@ -490,13 +532,18 @@ class LoadedModelOverlay:
             kwargs["reasoning_field"] = self.manifest.connection.reasoning_field
         return kwargs
 
-    def build_model_parameters(self) -> ModelParameters | None:
-        if self.override_model_parameters is not None:
+    def build_model_parameters(
+        self,
+        *,
+        profile_override: str | None = None,
+    ) -> ModelParameters | None:
+        if self.override_model_parameters is not None and profile_override is None:
             return self.override_model_parameters
 
+        effective_profile = profile_override or self.manifest.profile
         existing = (
-            _profile_model_params(self.manifest.profile, provider=self.provider)
-            if self.manifest.profile is not None
+            resolve_profile_model_params(effective_profile, provider=self.provider)
+            if effective_profile is not None
             else None
         )
         if existing is None:
@@ -528,6 +575,7 @@ class LoadedModelOverlay:
             max_output_tokens=max_output_tokens,
             tokenizes=self.manifest.metadata.tokenizes or list(ModelDatabase.TEXT_ONLY),
             json_mode=self._new_model_json_mode(),
+            reasoning=self._new_model_reasoning_mode(),
             structured_tool_policy=self.manifest.metadata.structured_tool_policy,
             managed_process_poll_folding=(self.manifest.metadata.managed_process_poll_folding),
             process_poll_default_wait_seconds=(
@@ -585,6 +633,10 @@ class LoadedModelOverlay:
             update_payload["tokenizes"] = metadata.tokenizes
         if "json_mode" in metadata.model_fields_set:
             update_payload["json_mode"] = metadata.json_mode
+        if "reasoning" in metadata.model_fields_set:
+            update_payload["reasoning"] = (
+                None if metadata.reasoning == "off" else metadata.reasoning
+            )
         if metadata.structured_tool_policy is not None:
             update_payload["structured_tool_policy"] = metadata.structured_tool_policy
         if metadata.managed_process_poll_folding is not None:
@@ -612,6 +664,21 @@ class LoadedModelOverlay:
         if metadata.fast is not None:
             update_payload["fast"] = metadata.fast
         return update_payload
+
+    def _new_model_reasoning_mode(self) -> str | None:
+        metadata = self.manifest.metadata
+        if "reasoning" in metadata.model_fields_set:
+            return None if metadata.reasoning == "off" else metadata.reasoning
+        if self.provider in _OPENAI_COMPATIBLE_REASONING_REPLAY_PROVIDERS:
+            return "reasoning_content"
+        if self.provider == Provider.OPENAI:
+            from fast_agent.llm.provider.openai.runtime_context_window import (
+                is_custom_openai_base_url,
+            )
+
+            if is_custom_openai_base_url(self.manifest.connection.base_url):
+                return "reasoning_content"
+        return None
 
     def _new_model_json_mode(self) -> str | None:
         if "json_mode" in self.manifest.metadata.model_fields_set:

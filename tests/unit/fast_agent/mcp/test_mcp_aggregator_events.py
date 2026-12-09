@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -939,6 +940,35 @@ async def test_open_event_stream_does_not_replay_on_connection_error() -> None:
     with pytest.raises(ConnectionError, match="socket reset"):
         await aggregator.open_event_stream("demo", "job.status_changed")
     assert attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_wake_budget_follows_the_client_setting() -> None:
+    from fast_agent.config import MCPClientSettings, MCPSettings, Settings
+
+    settings = Settings(mcp=MCPSettings(client=MCPClientSettings(max_consecutive_wakes=3)))
+    aggregator = _BaseAggregator(
+        server_names=["demo"], connection_persistence=False, context=Context(config=settings)
+    )
+    for _ in range(2):
+        aggregator.background_wake.record_wake_turn()
+    assert aggregator.background_wake.wake_paused is False
+    aggregator.background_wake.record_wake_turn()
+    assert aggregator.background_wake.wake_paused is True
+
+
+@pytest.mark.asyncio
+async def test_wake_budget_setting_of_zero_means_no_limit() -> None:
+    from fast_agent.config import MCPClientSettings, MCPSettings, Settings
+
+    settings = Settings(mcp=MCPSettings(client=MCPClientSettings(max_consecutive_wakes=0)))
+    aggregator = _BaseAggregator(
+        server_names=["demo"], connection_persistence=False, context=Context(config=settings)
+    )
+    for _ in range(50):
+        aggregator.background_wake.record_wake_turn()
+    assert aggregator.background_wake.wake_paused is False
+    await asyncio.wait_for(aggregator.background_wake.wait_until_unpaused(), timeout=1)
 
 
 @pytest.mark.asyncio

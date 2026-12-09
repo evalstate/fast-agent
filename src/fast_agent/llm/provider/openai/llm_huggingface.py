@@ -388,17 +388,18 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
         route = self._router_route(model)
         if route is None:
             return None
-        profile = HUGGINGFACE_ROUTE_PROFILES.resolve(route)
-        if profile is not None:
-            return profile
-        overlay = self._resolved_model_spec.overlay if self._resolved_model_spec else None
-        if overlay is not None and overlay.manifest.profile is not None:
-            profile_model = ModelDatabase.normalize_model_name(overlay.manifest.profile)
+        profile_spec = (
+            self._resolved_model_spec.profile_name
+            if self._resolved_model_spec is not None and self._resolved_model_matches(model)
+            else None
+        )
+        if profile_spec is not None:
+            profile_model = ModelDatabase.normalize_model_name(profile_spec)
             if profile_model:
                 return HUGGINGFACE_ROUTE_PROFILES.resolve(
                     RouterRoute(model=profile_model, backend=route.backend)
                 )
-        return None
+        return HUGGINGFACE_ROUTE_PROFILES.resolve(route)
 
     def _preserves_opaque_wire_model_name(self) -> bool:
         overlay = self._resolved_model_spec.overlay if self._resolved_model_spec else None

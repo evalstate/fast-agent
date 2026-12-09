@@ -148,6 +148,14 @@ _MISSING_BUILTIN = re.compile(
     r"has no attribute"
 )
 _MISSING_MODULE = re.compile(r"(?:Cannot resolve imported module `|No module named ')([^'`\n]+)")
+_MONTY_UNSUPPORTED_SYNTAX = re.compile(
+    r"NotImplementedError: The monty syntax parser does not yet support ([^\n]+)"
+)
+_MONTY_UNSUPPORTED_BUILTIN = re.compile(
+    r"(?:Name `(super|staticmethod|classmethod)` used when not defined"
+    r"|NameError: name '(super|staticmethod|classmethod)' is not defined)"
+)
+_MONTY_UNSUPPORTED_SUBCLASS = re.compile(r"TypeError: Monty does not support subclassing\b")
 # A literal list inside `gather(*[... for x in [...]])` whose comprehension `]` was dropped.
 _GATHER_BRACKETS = re.compile(r"closing parenthesis '\)' does not match opening parenthesis '\['")
 _GATHER_HINT = (
@@ -1081,9 +1089,48 @@ def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
             '\nHint: `open(..., "x")` is not supported in the sandbox; check '
             '`not os.path.exists(path)` and open with `"w"` instead.'
         )
+    shell_call = (
+        f'`await {catalog.shell_function.python_name}(command="python3 script.py")`'
+        if catalog.shell_function is not None
+        else "`python3` in `shell()`"
+    )
+    syntax_match = _MONTY_UNSUPPORTED_SYNTAX.search(detail)
+    if syntax_match is not None:
+        construct = syntax_match.group(1).strip().rstrip(".")
+        return (
+            f"\nHint: Monty does not support {construct}; rewrite without it or run a script "
+            f"via {shell_call}."
+        )
+    builtin_match = _MONTY_UNSUPPORTED_BUILTIN.search(detail)
+    if builtin_match is not None:
+        name = builtin_match.group(1) or builtin_match.group(2)
+        if name == "super":
+            return (
+                "\nHint: Monty does not support `super()`; call the base class method directly "
+                f"or run a script via {shell_call}."
+            )
+        return (
+            f"\nHint: Monty does not support `@{name}`; use a plain method or module-level "
+            "function instead."
+        )
+    if _MONTY_UNSUPPORTED_SUBCLASS.search(detail) is not None:
+        return (
+            "\nHint: Monty only supports inheriting from user-defined classes or `object`; "
+            f"use composition or run a script via {shell_call}."
+        )
     mod_match = _MISSING_MODULE.search(detail)
     if mod_match is not None:
         mod_name = mod_match.group(1).split(".")[0]
+        if mod_name == "subprocess":
+            shell_name = (
+                catalog.shell_function.python_name
+                if catalog.shell_function is not None
+                else "shell"
+            )
+            return (
+                "\nHint: `subprocess` is unavailable in Monty; use "
+                f"`await {shell_name}(command=...)` instead."
+            )
         sources = {s.casefold(): s for s in catalog.sources.values()}
         if mod_name.casefold() in sources:
             src = sources[mod_name.casefold()]

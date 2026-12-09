@@ -729,6 +729,10 @@ def _parse_resume_alias(remainder: str) -> ResumeSessionCommand:
     return ResumeSessionCommand(session_id=_parse_single_alias_value(remainder))
 
 
+def _parse_rename_alias(remainder: str) -> TitleSessionCommand:
+    return TitleSessionCommand(title=_parse_single_alias_value(remainder) or "")
+
+
 def _parse_fast_alias(remainder: str) -> ModelFastCommand:
     return ModelFastCommand(value=_parse_single_alias_value(remainder))
 
@@ -739,6 +743,7 @@ _SLASH_ALIAS_PARSERS: dict[str, _SlashAliasParser] = {
     "load_history": _parse_load_history_alias,
     "load": _parse_load_history_alias,
     "resume": _parse_resume_alias,
+    "rename": _parse_rename_alias,
     "fast": _parse_fast_alias,
 }
 

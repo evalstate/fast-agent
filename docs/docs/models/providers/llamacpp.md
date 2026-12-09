@@ -9,16 +9,18 @@ social:
 
 # llama.cpp
 
-Start `llama-server` (or `llama server`) and run `fast-agent local`:
+Start `llama-server` (or `llama serve`) and run `fast-agent local`:
 
 ```bash
-llama server -m ./model.gguf --mmproj ./mmproj.gguf
+llama serve -m ./model.gguf --mmproj ./mmproj.gguf
 fast-agent local
 ```
 
-`fast-agent local` (or `fast-agent --local`) probes `LLAMA_ARG_HOST`/`LLAMA_ARG_PORT`,
-`http://localhost:9931/v1`, and `http://localhost:8080/v1` in order, selects the active
-model, and connects over the OpenResponses `/v1/responses` API with no config file needed.
+Both `fast-agent local` (or `fast-agent --local`) and `fast-agent model llamacpp`
+probe `LLAMA_ARG_HOST`/`LLAMA_ARG_PORT`, `http://localhost:9931/v1`, and
+`http://localhost:8080/v1` in order when `--base-url`/`--url` is omitted. `fast-agent local`
+selects the active model and connects over the OpenResponses `/v1/responses` API with no
+config file needed.
 
 <div
   class="fa-terminal-demo"

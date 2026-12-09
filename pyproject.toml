@@ -1,6 +1,6 @@
 [project]
 name = "fast-agent-mcp"
-version = "0.10.80"
+version = "0.10.81"
 description = "Code, Build and Evaluate agents - excellent Model and Skills/MCP/ACP/A2A Support"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -25,7 +25,7 @@ dependencies = [
     "typer==0.29.3",
     # SDK 2.x changes sampling/auth/Vertex contracts; see docs/dependency-review-2026-11-17.md.
     "anthropic[vertex]==1.17.0",
-    "openai[aiohttp,realtime]==3.63.0",
+    "openai[aiohttp,realtime]==3.66.0",
     "prompt-toolkit==3.0.53",
     "aiohttp==3.14.5",
     "opentelemetry-exporter-otlp-proto-http==1.46.0",
