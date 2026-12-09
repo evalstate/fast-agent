@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import yaml
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -35,6 +35,20 @@ _SLASH_PROVIDER_PREFIXES: dict[str, Provider] = {
 }
 _SLASH_PROVIDER_PREFIXES["huggingface"] = Provider.HUGGINGFACE
 _MODEL_OVERLAY_SUFFIXES = {".yaml", ".yml"}
+_OPENAI_COMPATIBLE_REASONING_REPLAY_PROVIDERS = frozenset(
+    {
+        Provider.GENERIC,
+        Provider.OPENROUTER,
+        Provider.TENSORZERO,
+        Provider.HUGGINGFACE,
+        Provider.DEEPSEEK,
+        Provider.ZAI,
+        Provider.MOONSHOT,
+        Provider.TENCENT_EVAL,
+        Provider.ALIYUN,
+        Provider.GROQ,
+    }
+)
 
 
 def _normalize_reasoning_value(value: str | bool | int | None) -> str | None:
@@ -276,6 +290,19 @@ class ModelOverlayMetadata(BaseModel):
     max_output_tokens: int | None = None
     tokenizes: list[str] | None = None
     json_mode: Literal["schema", "object"] | None = None
+    reasoning: (
+        Literal[
+            "openai",
+            "reasoning_content",
+            "tags",
+            "gpt_oss",
+            "stream",
+            "anthropic_thinking",
+            "google_thinking",
+            "off",
+        ]
+        | None
+    ) = None
     structured_tool_policy: Literal["always", "defer", "no_tools"] | None = None
     managed_process_poll_folding: bool | None = None
     process_poll_default_wait_seconds: int | None = Field(
@@ -316,6 +343,16 @@ class ModelOverlayMetadata(BaseModel):
     def _normalize_json_mode(cls, value: object) -> object:
         if isinstance(value, str) and strip_casefold(value) == "none":
             return None
+        return value
+
+    @field_validator("reasoning", mode="before")
+    @classmethod
+    def _normalize_reasoning_mode(cls, value: object) -> object:
+        if isinstance(value, str):
+            normalized = strip_casefold(value)
+            if normalized == "none":
+                return None
+            return normalized
         return value
 
 
@@ -538,7 +575,7 @@ class LoadedModelOverlay:
             max_output_tokens=max_output_tokens,
             tokenizes=self.manifest.metadata.tokenizes or list(ModelDatabase.TEXT_ONLY),
             json_mode=self._new_model_json_mode(),
-            reasoning="reasoning_content" if self.provider == Provider.GENERIC else None,
+            reasoning=self._new_model_reasoning_mode(),
             structured_tool_policy=self.manifest.metadata.structured_tool_policy,
             managed_process_poll_folding=(self.manifest.metadata.managed_process_poll_folding),
             process_poll_default_wait_seconds=(
@@ -596,6 +633,10 @@ class LoadedModelOverlay:
             update_payload["tokenizes"] = metadata.tokenizes
         if "json_mode" in metadata.model_fields_set:
             update_payload["json_mode"] = metadata.json_mode
+        if "reasoning" in metadata.model_fields_set:
+            update_payload["reasoning"] = (
+                None if metadata.reasoning == "off" else metadata.reasoning
+            )
         if metadata.structured_tool_policy is not None:
             update_payload["structured_tool_policy"] = metadata.structured_tool_policy
         if metadata.managed_process_poll_folding is not None:
@@ -623,6 +664,18 @@ class LoadedModelOverlay:
         if metadata.fast is not None:
             update_payload["fast"] = metadata.fast
         return update_payload
+
+    def _new_model_reasoning_mode(self) -> str | None:
+        metadata = self.manifest.metadata
+        if "reasoning" in metadata.model_fields_set:
+            return None if metadata.reasoning == "off" else metadata.reasoning
+        if self.provider in _OPENAI_COMPATIBLE_REASONING_REPLAY_PROVIDERS:
+            return "reasoning_content"
+        if self.provider == Provider.OPENAI and self.manifest.connection.base_url:
+            hostname = urlsplit(self.manifest.connection.base_url.strip()).hostname
+            if hostname is None or hostname.casefold() != "api.openai.com":
+                return "reasoning_content"
+        return None
 
     def _new_model_json_mode(self) -> str | None:
         if "json_mode" in self.manifest.metadata.model_fields_set:

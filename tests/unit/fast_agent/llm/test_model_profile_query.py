@@ -487,3 +487,119 @@ def test_provider_only_generic_with_profile_preserves_profile_model_params() -> 
     assert isinstance(llm, GenericLLM)
     assert llm.resolved_model.model_params == ModelDatabase.MODELS["qwen/qwen4-35b-a3b"]
     assert llm.resolved_model.wire_model_name == llm.model_name
+
+
+@pytest.mark.parametrize(
+    ("model_spec", "expected_effort"),
+    [
+        ("generic./tmp/Qwen4-35B-A3B?profile=qwen/qwen4-35b-a3b&reasoning=xhigh", "xhigh"),
+        ("generic./tmp/Qwen4-35B-A3B?profile=qwen/qwen4-35b-a3b", "high"),
+        ("generic./tmp/Qwen4-35B-A3B", "high"),
+        ("generic.Qwen/Qwen4-35B-A3B-FP8", "high"),
+        ("generic.Qwen/Qwen4-35B-A3B-FP8?reasoning=low", "low"),
+        ("generic.Qwen/Qwen4-35B-A3B-FP8?reasoning=high", "high"),
+        ("generic.Qwen/Qwen4-35B-A3B-FP8?reasoning=xhigh", "xhigh"),
+        ("generic.Qwen/Qwen4-35B-A3B-FP8?reasoning=off", "off"),
+    ],
+)
+def test_generic_qwen4_shapes_custom_endpoint_reasoning_kwargs(
+    model_spec: str,
+    expected_effort: str,
+) -> None:
+    from fast_agent.llm.provider.openai.llm_generic import GenericLLM
+
+    llm = ModelFactory.create_factory(model_spec)(
+        agent=LlmAgent(AgentConfig(name="generic-qwen4")),
+        context=Context(),
+    )
+    assert isinstance(llm, GenericLLM)
+    request = llm._prepare_api_request(
+        [{"role": "user", "content": "hello"}],
+        None,
+        llm.default_request_params,
+    )
+    assert "reasoning_effort" not in request
+    assert request["extra_body"] == {
+        "chat_template_kwargs": {
+            "preserve_thinking": True,
+            "reasoning_effort": expected_effort,
+        }
+    }
+    assert llm._preserves_raw_reasoning_history(llm.default_request_params.model or "") is True
+
+
+def test_custom_base_url_openai_qwen4_shapes_reasoning_and_overlay_reasoning_field_wins(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_agent.config import OpenAISettings
+    from fast_agent.llm.provider.openai.llm_openai import OpenAILLM
+
+    custom_ctx = Context(
+        config=Settings(openai=OpenAISettings(base_url="https://vllm.example.com/v1"))
+    )
+    llm = ModelFactory.create_factory("openai.Qwen/Qwen4-35B-A3B-FP8?reasoning=xhigh")(
+        agent=LlmAgent(AgentConfig(name="openai-custom-qwen4")),
+        context=custom_ctx,
+    )
+    assert isinstance(llm, OpenAILLM)
+    request = llm._prepare_api_request(
+        [{"role": "user", "content": "hello"}],
+        None,
+        llm.default_request_params,
+    )
+    assert "reasoning_effort" not in request
+    assert request["extra_body"] == {
+        "chat_template_kwargs": {
+            "preserve_thinking": True,
+            "reasoning_effort": "xhigh",
+        }
+    }
+    assert llm._preserves_raw_reasoning_history("Qwen/Qwen4-35B-A3B-FP8") is True
+
+    # Explicit overlay connection.reasoning_field takes precedence over custom-endpoint shaping
+    overlays_dir = tmp_path / ".fast-agent" / "model-overlays"
+    overlays_dir.mkdir(parents=True)
+    (overlays_dir / "qwen4_custom_field.yaml").write_text(
+        """name: qwen4_custom_field
+provider: generic
+model: Qwen/Qwen4-35B-A3B-FP8
+connection:
+  reasoning_field: custom_effort
+defaults:
+  reasoning: low
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FAST_AGENT_HOME", str(tmp_path / ".fast-agent"))
+    monkeypatch.chdir(tmp_path)
+    overlay_llm = ModelFactory.create_factory("qwen4_custom_field")(
+        agent=LlmAgent(AgentConfig(name="overlay-field-wins")),
+        context=Context(),
+    )
+    assert isinstance(overlay_llm, OpenAILLM)
+    overlay_req = overlay_llm._prepare_api_request(
+        [{"role": "user", "content": "hello"}],
+        None,
+        overlay_llm.default_request_params,
+    )
+    assert overlay_req["extra_body"] == {"custom_effort": "low"}
+    assert "chat_template_kwargs" not in overlay_req["extra_body"]
+
+
+def test_profile_passthrough_does_not_fall_back_to_wire_model_vision_capabilities() -> None:
+    resolved = ModelFactory.resolve_model_spec("generic.Qwen/Qwen4-35B-A3B?profile=passthrough")
+    info = resolved.build_model_info()
+    assert info is not None
+    assert info.supports_vision is False
+    assert info.supports_mime("image/jpeg") is False
+    assert info.supports_mime("image/png") is False
+    assert info.supports_text is True
+
+    vision_resolved = ModelFactory.resolve_model_spec(
+        "generic./tmp/Qwen4-35B-A3B?profile=qwen/qwen4-35b-a3b"
+    )
+    vision_info = vision_resolved.build_model_info()
+    assert vision_info is not None
+    assert vision_info.supports_vision is True
+    assert vision_info.supports_mime("image/jpeg") is True

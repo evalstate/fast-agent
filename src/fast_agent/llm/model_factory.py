@@ -102,6 +102,7 @@ _RESPONSES_SERVICE_TIER_MODEL_CHECK_PROVIDERS = (
 _SINGLE_VALUE_MODEL_QUERY_KEYS = (
     "profile",
     "reasoning",
+    "replay_reasoning",
     "verbosity",
     "structured",
     "instant",
@@ -206,6 +207,7 @@ class ModelConfig(BaseModel):
     model_name: str
     profile: str | None = None
     reasoning_effort: ReasoningEffortSetting | None = None
+    replay_reasoning: bool | None = None
     text_verbosity: TextVerbosityLevel | None = None
     structured_output_mode: StructuredOutputMode | None = None
     structured_tool_policy: StructuredToolPolicy | None = None
@@ -241,6 +243,7 @@ class ModelQueryOverrides:
 
     profile: str | None = None
     reasoning_effort: ReasoningEffortSetting | None = None
+    replay_reasoning: bool | None = None
     instant: bool | None = None
     text_verbosity: TextVerbosityLevel | None = None
     structured_output_mode: StructuredOutputMode | None = None
@@ -536,6 +539,13 @@ def _parse_structured_tool_query(
     return raw_value
 
 
+def _parse_replay_reasoning_query(query_params: ModelQueryPairs, model_spec: str) -> bool | None:
+    if _has_query_key(query_params, "replay_reasoning"):
+        raw_value = _collect_query_values(query_params, ("replay_reasoning",))[-1]
+        return _parse_bool_query(raw_value, "replay_reasoning", model_spec)
+    return None
+
+
 def _parse_instant_query(query_params: ModelQueryPairs, model_spec: str) -> bool | None:
     if _has_query_key(query_params, "instant"):
         raw_value = _collect_query_values(query_params, ("instant",))[-1]
@@ -694,6 +704,7 @@ def _parse_query_overrides(
     return ModelQueryOverrides(
         profile=_parse_profile_query(query_params, model_spec),
         reasoning_effort=_parse_reasoning_query(query_params, model_spec),
+        replay_reasoning=_parse_replay_reasoning_query(query_params, model_spec),
         instant=_parse_instant_query(query_params, model_spec),
         text_verbosity=_parse_verbosity_query(query_params, model_spec),
         structured_output_mode=_parse_structured_query(query_params, model_spec),

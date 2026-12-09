@@ -36,6 +36,9 @@ class AzureOpenAILLM(OpenAILLM):
     Handles both API Key and DefaultAzureCredential authentication.
     """
 
+    def _default_unknown_model_reasoning_mode(self) -> str | None:
+        return None
+
     def __init__(self, provider: Provider = Provider.AZURE, **kwargs):
         # Set provider to AZURE, pass through to base
         kwargs.pop("provider", None)

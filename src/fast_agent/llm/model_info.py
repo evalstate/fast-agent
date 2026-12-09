@@ -33,6 +33,7 @@ class ModelInfo:
     tokenizes: list[str]
     json_mode: str | None
     reasoning: str | None
+    fallback_to_model_database: bool = True
 
     def supports_mime(
         self,
@@ -47,6 +48,9 @@ class ModelInfo:
             resource_source=resource_source,
         ):
             return True
+
+        if not self.fallback_to_model_database:
+            return False
 
         return ModelDatabase.supports_mime(
             self.name,

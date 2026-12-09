@@ -94,10 +94,17 @@ When upgrading any dependency listed below:
   - Check on upgrade: verify `AsyncOpenAI` still stores merged custom headers on
     `_custom_headers` and accepts `_enforce_credentials`, or switch to a public
     opt-out if added.
-- **Optional reasoning-delta event imports (`src/fast_agent/llm/provider/openai/openresponses_streaming.py`)**
-  - Uses a defensive `try/except` around newer SDK reasoning delta event classes.
-  - Check on upgrade: simplify once minimum supported `openai` version includes
-    those event types.
+- **Official `api.openai.com` & Azure `assistant.reasoning_content` guard (`src/fast_agent/llm/provider/openai/llm_openai.py`, `src/fast_agent/llm/provider/openai/llm_azure.py`)**
+  - Unknown models on OpenAI-compatible endpoints default to `"reasoning_content"`
+    replay so multi-turn thinking models (vLLM, SGLang, llama.cpp, etc.) retain
+    their reasoning history without requiring a `ModelDatabase` entry.
+  - Official `api.openai.com` Chat Completions (no custom `base_url` or
+    `api.openai.com`) and `AzureOpenAILLM` enforce strict message schemas that
+    reject `assistant.reasoning_content` on unknown/unlisted models (e.g.,
+    fine-tunes), so `_default_unknown_model_reasoning_mode()` returns `None` on
+    those endpoints.
+  - Check on upgrade: re-verify if official OpenAI Chat Completions accepts or
+    ignores `assistant.reasoning_content` on unknown models.
 
 ---
 

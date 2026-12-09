@@ -373,3 +373,222 @@ def test_handle_reasoning_delta_suppresses_none_and_disabled_modes() -> None:
             reasoning_segments=ReasoningTextAccumulator(),
         )
     assert received == []
+
+
+@pytest.mark.asyncio
+async def test_custom_base_url_openai_llm_replays_and_streams_reasoning_content() -> None:
+    from fast_agent.config import OpenAISettings, Settings
+
+    model = "custom-thinking-model"
+    context = Context(
+        config=Settings(openai=OpenAISettings(base_url="https://vllm.example.com/v1"))
+    )
+    llm = OpenAILLM(context=context, model=model)
+    assert llm._get_model_params(model) is None
+
+    assert llm._effective_reasoning_mode(model) == "reasoning_content"
+
+    chunks = [
+        StubChunk([StubChoice(StubDelta(role="assistant", reasoning_content="deep thought"))]),
+        StubChunk([StubChoice(StubDelta(content="done"), finish_reason="stop")]),
+    ]
+    stream_events: list[StreamChunk] = []
+    llm.add_stream_listener(stream_events.append)
+    response, streamed_reasoning = await llm._process_stream_manual(_stream_chunks(chunks), model)
+    request = _OpenAICompletionRequest(
+        params=llm.get_request_params(RequestParams(model=model)),
+        model_name=model,
+        messages=[{"role": "user", "content": "hi"}],
+        arguments={"model": model, "messages": [{"role": "user", "content": "hi"}]},
+    )
+    turn1_msg = await llm._finalize_openai_completion(
+        request,
+        _OpenAICompletionResponse(
+            response=response,
+            streamed_reasoning=streamed_reasoning,
+            streamed=True,
+        ),
+    )
+    assert [chunk.text for chunk in stream_events if chunk.is_reasoning] == ["deep thought"]
+
+    provider_msgs = llm._convert_extended_messages_to_provider(
+        [Prompt.user("hi"), turn1_msg, Prompt.user("next")]
+    )
+    assistant_msg = cast("dict[str, Any]", provider_msgs[1])
+    assert assistant_msg["reasoning_content"] == "deep thought"
+
+
+def test_official_openai_and_azure_endpoints_guard_unknown_model_reasoning_replay() -> None:
+    from fast_agent.config import AzureSettings, OpenAISettings, Settings
+    from fast_agent.llm.provider.openai.llm_azure import AzureOpenAILLM
+
+    assistant_msg = _assistant_with_reasoning("answer", "prior thought")
+
+    official_explicit = OpenAILLM(
+        context=Context(
+            config=Settings(openai=OpenAISettings(base_url="https://api.openai.com/v1"))
+        ),
+        model="ft:gpt-4.1-custom",
+    )
+    official_msgs = official_explicit._convert_extended_messages_to_provider(
+        [Prompt.user("q"), assistant_msg]
+    )
+    assert "reasoning_content" not in cast("dict[str, Any]", official_msgs[1])
+
+    azure_llm = AzureOpenAILLM(
+        context=Context(
+            config=Settings(
+                azure=AzureSettings(
+                    api_key="test-key",
+                    base_url="https://my-resource.openai.azure.com",
+                    azure_deployment="my-custom-deploy",
+                )
+            )
+        ),
+        model="my-custom-deploy",
+    )
+    azure_msgs = azure_llm._convert_extended_messages_to_provider([Prompt.user("q"), assistant_msg])
+    assert "reasoning_content" not in cast("dict[str, Any]", azure_msgs[1])
+
+
+def test_openai_compatible_subclasses_default_to_reasoning_content_replay() -> None:
+    from fast_agent.llm.provider.openai.llm_openai_compatible import OpenAICompatibleLLM
+    from fast_agent.llm.provider.openai.llm_openrouter import OpenRouterLLM
+    from fast_agent.llm.provider.openai.llm_tensorzero_openai import TensorZeroOpenAILLM
+
+    assistant_msg = _assistant_with_reasoning("answer", "subclass thought")
+    for llm in (
+        OpenAICompatibleLLM(context=Context(), model="unknown-compat-model"),
+        OpenRouterLLM(context=Context(), model="unknown/openrouter-model"),
+        TensorZeroOpenAILLM(context=Context(), model="tensorzero::function_name::custom"),
+    ):
+        provider_msgs = llm._convert_extended_messages_to_provider(
+            [Prompt.user("q"), assistant_msg]
+        )
+        assert cast("dict[str, Any]", provider_msgs[1])["reasoning_content"] == "subclass thought"
+
+
+@pytest.mark.asyncio
+async def test_replay_reasoning_query_opt_out_and_opt_in() -> None:
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.llm_agent import LlmAgent
+    from fast_agent.core.exceptions import ModelConfigError
+    from fast_agent.llm.model_factory import ModelFactory
+
+    model = "custom-thinking-model"
+    llm_off = ModelFactory.create_factory(f"generic.{model}?replay_reasoning=false")(
+        agent=LlmAgent(AgentConfig(name="replay-off")),
+        context=Context(),
+    )
+    assert isinstance(llm_off, GenericLLM)
+
+    # Turn 1 streaming display still works when replay_reasoning=false
+    chunks = [
+        StubChunk([StubChoice(StubDelta(role="assistant", reasoning_content="turn1 thought"))]),
+        StubChunk([StubChoice(StubDelta(content="reply"), finish_reason="stop")]),
+    ]
+    turn1_msg, stream_events = await _finalize_streamed_turn(llm_off, model, chunks)
+    assert [chunk.text for chunk in stream_events if chunk.is_reasoning] == ["turn1 thought"]
+
+    # Turn 2+ omits assistant.reasoning_content
+    provider_msgs = llm_off._convert_extended_messages_to_provider(
+        [Prompt.user("hi"), turn1_msg, Prompt.user("follow up")]
+    )
+    assert "reasoning_content" not in cast("dict[str, Any]", provider_msgs[1])
+
+    # Explicit opt-in via ?replay_reasoning=on on official OpenAI LLM replays reasoning_content
+    llm_on = ModelFactory.create_factory("openai.ft:gpt-4.1-custom?replay_reasoning=on")(
+        agent=LlmAgent(AgentConfig(name="replay-on")),
+        context=Context(),
+    )
+    assert isinstance(llm_on, OpenAILLM)
+    assistant_msg = _assistant_with_reasoning("answer", "forced thought")
+    on_msgs = llm_on._convert_extended_messages_to_provider([Prompt.user("q"), assistant_msg])
+    assert cast("dict[str, Any]", on_msgs[1])["reasoning_content"] == "forced thought"
+
+    with pytest.raises(ModelConfigError, match="replay_reasoning"):
+        ModelFactory.resolve_model_spec(f"generic.{model}?replay_reasoning=maybe")
+
+
+def test_overlay_metadata_reasoning_override_and_provider_defaults(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.llm_agent import LlmAgent
+    from fast_agent.llm.model_factory import ModelFactory
+
+    overlays_dir = tmp_path / ".fast-agent" / "model-overlays"
+    overlays_dir.mkdir(parents=True)
+
+    (overlays_dir / "strict_generic.yaml").write_text(
+        """name: strict_generic
+provider: generic
+model: custom-strict-server
+metadata:
+  context_window: 32768
+  max_output_tokens: 4096
+  reasoning: "off"
+""",
+        encoding="utf-8",
+    )
+    (overlays_dir / "openrouter_unprofiled.yaml").write_text(
+        """name: openrouter_unprofiled
+provider: openrouter
+model: vendor/unlisted-model
+metadata:
+  context_window: 65536
+  max_output_tokens: 8192
+""",
+        encoding="utf-8",
+    )
+    (overlays_dir / "openai_custom_url.yaml").write_text(
+        """name: openai_custom_url
+provider: openai
+model: local/unlisted-model
+connection:
+  base_url: https://vllm.example.com/v1
+metadata:
+  context_window: 65536
+  max_output_tokens: 8192
+""",
+        encoding="utf-8",
+    )
+    (overlays_dir / "openai_official_unprofiled.yaml").write_text(
+        """name: openai_official_unprofiled
+provider: openai
+model: ft:gpt-4.1-unlisted
+metadata:
+  context_window: 65536
+  max_output_tokens: 8192
+""",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("FAST_AGENT_HOME", str(tmp_path / ".fast-agent"))
+    monkeypatch.chdir(tmp_path)
+    assistant_msg = _assistant_with_reasoning("answer", "thought")
+
+    strict_resolved = ModelFactory.resolve_model_spec("strict_generic")
+    assert strict_resolved.model_params is not None
+    assert strict_resolved.model_params.reasoning is None
+    strict_llm = ModelFactory.create_factory("strict_generic")(
+        agent=LlmAgent(AgentConfig(name="strict")),
+        context=Context(),
+    )
+    assert isinstance(strict_llm, GenericLLM)
+    strict_msgs = strict_llm._convert_extended_messages_to_provider(
+        [Prompt.user("q"), assistant_msg]
+    )
+    assert "reasoning_content" not in cast("dict[str, Any]", strict_msgs[1])
+
+    or_resolved = ModelFactory.resolve_model_spec("openrouter_unprofiled")
+    assert or_resolved.model_params is not None
+    assert or_resolved.model_params.reasoning == "reasoning_content"
+
+    custom_oai_resolved = ModelFactory.resolve_model_spec("openai_custom_url")
+    assert custom_oai_resolved.model_params is not None
+    assert custom_oai_resolved.model_params.reasoning == "reasoning_content"
+
+    official_oai_resolved = ModelFactory.resolve_model_spec("openai_official_unprofiled")
+    assert official_oai_resolved.model_params is not None
+    assert official_oai_resolved.model_params.reasoning is None

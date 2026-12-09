@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from functools import partial
@@ -351,6 +352,7 @@ class OpenAILLM(
             else (provider if provider is not None else Provider.OPENAI)
         )
         self._reasoning_field: str | None = kwargs.pop("reasoning_field", None)
+        self._replay_reasoning: bool | None = kwargs.pop("replay_reasoning", None)
         kwargs.pop("provider", None)
         super().__init__(provider=resolved_provider, **kwargs)
 
@@ -670,10 +672,40 @@ class OpenAILLM(
         """Allow subclasses to suppress streamed reasoning display."""
         return True
 
+    def _is_official_openai_endpoint(self) -> bool:
+        if type(self) is not OpenAILLM or self.provider != Provider.OPENAI:
+            return False
+        base_url = self._base_url() or os.getenv("OPENAI_BASE_URL")
+        if not base_url:
+            return True
+        from urllib.parse import urlsplit
+
+        hostname = urlsplit(base_url.strip()).hostname
+        return hostname is not None and hostname.casefold() == "api.openai.com"
+
+    def _uses_custom_endpoint_reasoning_shaping(self) -> bool:
+        return self.provider == Provider.GENERIC or (
+            self.provider == Provider.OPENAI and not self._is_official_openai_endpoint()
+        )
+
+    def _custom_endpoint_route_profile(self, model: str | None):
+        if not self._uses_custom_endpoint_reasoning_shaping() or not model:
+            return None
+        from fast_agent.llm.provider.openai.huggingface_router_profiles import (
+            resolve_custom_endpoint_profile,
+        )
+
+        profile_name = (
+            self._resolved_model_spec.profile_name
+            if self._resolved_model_spec is not None and self._resolved_model_matches(model)
+            else None
+        )
+        return resolve_custom_endpoint_profile(model, profile_name=profile_name)
+
     def _preserves_raw_reasoning_history(self, model: str) -> bool:
         """Return whether provider history must replay raw reasoning deltas."""
-        del model
-        return False
+        profile = self._custom_endpoint_route_profile(model)
+        return profile is not None and profile.preserve_raw_reasoning
 
     def _handle_tool_delta(
         self,
@@ -1913,8 +1945,24 @@ class OpenAILLM(
         profile = self.provider_profile
         if profile is not None and profile.extra_body_sampling_keys:
             move_sampling_fields_to_extra_body(arguments, profile.extra_body_sampling_keys)
-        self._apply_configured_reasoning_field(arguments)
+        if self._reasoning_field is not None:
+            self._apply_configured_reasoning_field(arguments)
+        else:
+            self._apply_custom_endpoint_reasoning(arguments)
         return arguments
+
+    def _apply_custom_endpoint_reasoning(self, arguments: dict[str, Any]) -> None:
+        model = arguments.get("model")
+        if not isinstance(model, str):
+            return
+        profile = self._custom_endpoint_route_profile(model)
+        if profile is None or profile.reasoning is None:
+            return
+        profile.reasoning.apply(
+            arguments,
+            setting=self.reasoning_effort,
+            spec=self.reasoning_effort_spec,
+        )
 
     def _apply_configured_reasoning_field(self, arguments: dict[str, Any]) -> None:
         reasoning_field = self._reasoning_field
@@ -1991,13 +2039,31 @@ class OpenAILLM(
         return separator.join(reasoning_texts)
 
     def _default_unknown_model_reasoning_mode(self) -> str | None:
-        """Fallback reasoning replay mode when a model has no ModelDatabase/overlay entry."""
-        return None
+        """Fallback reasoning replay mode when a model has no ModelDatabase/overlay entry.
+
+        OpenAI-compatible endpoints (Generic, OpenRouter, TensorZero, custom base_url
+        OpenAILLM, etc.) default to ``"reasoning_content"`` so multi-turn thinking
+        models preserve their reasoning history without requiring a ModelDatabase entry.
+        Official ``api.openai.com`` Chat Completions enforces a strict message schema
+        that rejects unknown ``assistant.reasoning_content`` fields, so it returns
+        ``None`` here (and ``AzureOpenAILLM`` overrides this to ``None`` as well).
+        """
+        if self._is_official_openai_endpoint():
+            return None
+        return "reasoning_content"
 
     def _effective_reasoning_mode(self, model_name: str | None) -> str | None:
         params = self._get_model_params(model_name)
         if params is not None:
             return params.reasoning
+        overlay = (
+            self._resolved_model_spec.overlay
+            if self._resolved_model_spec is not None and self._resolved_model_matches(model_name)
+            else None
+        )
+        if overlay is not None and "reasoning" in overlay.manifest.metadata.model_fields_set:
+            reasoning = overlay.manifest.metadata.reasoning
+            return None if reasoning == "off" else reasoning
         return self._default_unknown_model_reasoning_mode()
 
     def _apply_reasoning_replay(
@@ -2009,11 +2075,16 @@ class OpenAILLM(
         if msg.role != "assistant":
             return
 
+        if self._replay_reasoning is False:
+            return
+
         reasoning_text = self._reasoning_channel_text(msg)
         if not reasoning_text:
             return
 
-        if reasoning_mode == "reasoning_content":
+        if reasoning_mode == "reasoning_content" or (
+            self._replay_reasoning is True and reasoning_mode is None
+        ):
             for oai_msg in openai_msgs:
                 # reasoning_content is an OpenAI extension not in the TypedDict
                 cast("dict[str, Any]", oai_msg)["reasoning_content"] = reasoning_text

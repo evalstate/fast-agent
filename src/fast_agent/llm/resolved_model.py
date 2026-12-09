@@ -226,6 +226,8 @@ class ResolvedModelSpec:
             kwargs["text_verbosity"] = config.text_verbosity
         if config.structured_output_mode:
             kwargs["structured_output_mode"] = config.structured_output_mode
+        if config.replay_reasoning is not None:
+            kwargs["replay_reasoning"] = config.replay_reasoning
         if config.long_context:
             kwargs["long_context"] = True
         if config.transport:
@@ -323,6 +325,7 @@ class ResolvedModelSpec:
             tokenizes=model_params.tokenizes,
             json_mode=model_params.json_mode,
             reasoning=model_params.reasoning,
+            fallback_to_model_database=False,
         )
 
 

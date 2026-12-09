@@ -18,9 +18,6 @@ class GenericLLM(OpenAILLM):
         extra_body_sampling_keys=_EXTRA_BODY_SAMPLING_KEYS,
     )
 
-    def _default_unknown_model_reasoning_mode(self) -> str | None:
-        return "reasoning_content"
-
     def _provider_base_url(self) -> str | None:
         if self.context.config and self.context.config.generic:
             return self.context.config.generic.base_url
