@@ -424,8 +424,9 @@ async def test_interactive_send_reports_program_resume_after_first_turn_saves_hi
         request_params=None,
         show_usage=True,
         session_manager=None,
+        reraise_turn_failure: bool = False,
     ) -> str:
-        del message, agent_name, request_params, show_usage, session_manager
+        del message, agent_name, request_params, show_usage, session_manager, reraise_turn_failure
         # Simulate harness persistence writing history during Turn 1 without invoking
         # save_session_history's report_session call.
         session.info.history_files.append("history_agent.json")

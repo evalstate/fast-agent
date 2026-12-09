@@ -358,12 +358,15 @@ def test_cli_main_preserves_flag_like_option_values_end_to_end(
 def test_cli_main_normalizes_real_live_option_after_flag_like_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from fast_agent.ui.live.stream_renderer import strip_ansi
+
     result = CliRunner().invoke(
         cli_main.app,
         ["go", "--message", "--live=off", "--live=stream", "--no-home"],
+        env={"NO_COLOR": "1"},
     )
     assert result.exit_code == 2
-    assert "--live" in result.output
+    assert "--live" in strip_ansi(result.output)
 
     run = Mock()
     monkeypatch.setattr("fast_agent.cli.commands.go.run_request", run)
