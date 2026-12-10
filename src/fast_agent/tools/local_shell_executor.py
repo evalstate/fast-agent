@@ -74,6 +74,51 @@ class _ShellProcessPlan:
     output_files: tuple[BinaryIO, BinaryIO] | None = None
 
 
+class _DetachedShellProcess:
+    """Thin ``Popen`` adapter for ``detach=True`` spools without ``BaseSubprocessTransport``.
+
+    ``asyncio.create_subprocess_*`` attaches a ``BaseSubprocessTransport`` whose
+    ``__del__`` calls ``close() -> _proc.kill()`` during interpreter shutdown, killing
+    detached ``background=true`` processes when the durable supervisor store is inactive
+    (for example ``--no-home`` or standalone ``ShellRuntime``). ``subprocess.Popen``
+    never kills its child on garbage collection.
+    """
+
+    stdout: asyncio.StreamReader | None = None
+    stderr: asyncio.StreamReader | None = None
+
+    def __init__(self, popen: subprocess.Popen[Any]) -> None:
+        self._popen = popen
+        self.pid = popen.pid
+
+    @property
+    def returncode(self) -> int | None:
+        return self._popen.poll()
+
+    def send_signal(self, sig: int) -> None:
+        self._popen.send_signal(sig)
+
+    def terminate(self) -> None:
+        self._popen.terminate()
+
+    def kill(self) -> None:
+        self._popen.kill()
+
+    async def wait(self) -> int:
+        while (code := self._popen.poll()) is None:
+            await _asyncio_sleep(_PROCESS_EXIT_POLL_SECONDS)
+        return code
+
+    def release_for_shutdown(self) -> None:
+        # Mark returncode on the Popen wrapper so interpreter exit does not emit a
+        # ResourceWarning for an intentionally detached persistent background daemon.
+        if self._popen.poll() is None:
+            self._popen.returncode = 0
+
+
+type _LocalProcessHandle = asyncio.subprocess.Process | _DetachedShellProcess
+
+
 @dataclass(slots=True)
 class _ShellOutputCapture:
     stdout_segments: list[str] = field(default_factory=list)
@@ -407,6 +452,8 @@ class LocalShellExecutor:
                         delete_local_output_spool(plan.output_spool)
                         request.output_spool_path = None
             else:
+                if isinstance(process, _DetachedShellProcess):
+                    process.release_for_shutdown()
                 for task in output_tasks:
                     await self._cancel_task_if_running(task)
             raise
@@ -486,7 +533,20 @@ class LocalShellExecutor:
         self,
         command: str,
         plan: _ShellProcessPlan,
-    ) -> asyncio.subprocess.Process:
+    ) -> _LocalProcessHandle:
+        if plan.output_spool is not None:
+            popen_kwargs = dict(plan.process_kwargs)
+            if plan.is_windows and plan.shell_path and plan.shell_name in {"pwsh", "powershell"}:
+                return _DetachedShellProcess(
+                    subprocess.Popen(
+                        [plan.shell_path, "-NoLogo", "-NoProfile", "-Command", command],
+                        **popen_kwargs,
+                    )
+                )
+            if plan.shell_path:
+                popen_kwargs["executable"] = plan.shell_path
+            return _DetachedShellProcess(subprocess.Popen(command, shell=True, **popen_kwargs))
+
         if plan.is_windows and plan.shell_path and plan.shell_name in {"pwsh", "powershell"}:
             return await asyncio.create_subprocess_exec(
                 plan.shell_path,
@@ -574,7 +634,7 @@ class LocalShellExecutor:
 
     async def _watch_process_timeout(
         self,
-        process: asyncio.subprocess.Process,
+        process: _LocalProcessHandle,
         *,
         is_windows: bool,
         options: ShellExecutionOptions,
@@ -627,7 +687,7 @@ class LocalShellExecutor:
 
     async def _terminate_process_group(
         self,
-        process: asyncio.subprocess.Process,
+        process: _LocalProcessHandle,
         *,
         is_windows: bool,
         reason: str,
@@ -647,7 +707,7 @@ class LocalShellExecutor:
             except Exception:
                 return
 
-    async def _terminate_windows_process(self, process: asyncio.subprocess.Process) -> None:
+    async def _terminate_windows_process(self, process: _LocalProcessHandle) -> None:
         try:
             ctrl_break = getattr(signal, "CTRL_BREAK_EVENT", None)
             if ctrl_break is not None:
@@ -669,7 +729,7 @@ class LocalShellExecutor:
             process.kill()
             await process.wait()
 
-    async def _terminate_unix_process(self, process: asyncio.subprocess.Process) -> None:
+    async def _terminate_unix_process(self, process: _LocalProcessHandle) -> None:
         os.killpg(process.pid, signal.SIGTERM)
         if await self._wait_for_termination(process):
             return
@@ -678,7 +738,7 @@ class LocalShellExecutor:
             await process.wait()
 
     @staticmethod
-    async def _wait_for_termination(process: asyncio.subprocess.Process) -> bool:
+    async def _wait_for_termination(process: _LocalProcessHandle) -> bool:
         try:
             await asyncio.wait_for(
                 process.wait(),
@@ -718,7 +778,7 @@ class LocalShellExecutor:
 
     async def _wait_for_process_exit(
         self,
-        process: asyncio.subprocess.Process,
+        process: _LocalProcessHandle,
     ) -> int:
         while process.returncode is None:
             await _asyncio_sleep(_PROCESS_EXIT_POLL_SECONDS)

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import time
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -92,6 +93,7 @@ from fast_agent.llm.provider.openai.responses_websocket import (
     send_response_request,
     websocket_reuse_key,
 )
+from fast_agent.llm.provider.openai.runtime_context_window import is_custom_openai_base_url
 from fast_agent.llm.provider.openai.schema_sanitizer import (
     sanitize_tool_input_schema,
     should_strip_tool_schema_defaults,
@@ -110,7 +112,9 @@ from fast_agent.llm.provider.request_images import (
     request_bytes,
 )
 from fast_agent.llm.provider.streaming_timeouts import (
+    apply_extended_stream_idle_timeout,
     enter_stream_with_timeout,
+    resolve_extended_stream_start_timeout,
     with_stream_idle_timeout,
 )
 from fast_agent.llm.provider_types import Provider
@@ -721,6 +725,23 @@ class ResponsesLLM(
 
     def _base_responses_url(self) -> str:
         return self._base_url() or DEFAULT_RESPONSES_BASE_URL
+
+    def _uses_extended_stream_timeouts(self) -> bool:
+        if self.provider != Provider.RESPONSES:
+            return False
+        effective_url = self._base_url() or (os.getenv("OPENAI_BASE_URL") or "").strip() or None
+        return is_custom_openai_base_url(effective_url)
+
+    def get_request_params(self, request_params: RequestParams | None = None) -> RequestParams:
+        resolved = super().get_request_params(request_params)
+        if self._uses_extended_stream_timeouts():
+            return apply_extended_stream_idle_timeout(resolved)
+        return resolved
+
+    def _stream_start_timeout(self, request_params: RequestParams) -> float | None:
+        if self._uses_extended_stream_timeouts():
+            return resolve_extended_stream_start_timeout(request_params)
+        return request_params.streaming_timeout
 
     def _build_websocket_headers(self) -> dict[str, str]:
         return build_ws_headers(api_key=self._api_key(), default_headers=self._default_headers())
@@ -1801,14 +1822,16 @@ class ResponsesLLM(
                 capture_filename = _stream_capture_filename(self.chat_turn())
                 _save_stream_request(capture_filename, arguments)
                 timeout = request_params.streaming_timeout
+                start_timeout = self._stream_start_timeout(request_params)
                 async with self._response_sse_stream(
                     client=client,
                     arguments=arguments,
-                    timeout_seconds=timeout,
+                    timeout_seconds=start_timeout,
                 ) as stream:
                     timed_stream = with_stream_idle_timeout(
                         stream,
                         idle_timeout_seconds=timeout,
+                        first_event_timeout_seconds=start_timeout,
                     )
                     try:
                         response, streamed_summary = await self._process_stream(

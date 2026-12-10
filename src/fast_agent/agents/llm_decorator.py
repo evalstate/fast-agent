@@ -1113,10 +1113,9 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         )
         reported_limit = extract_context_limit_from_error(error)
         ratcheted_window: int | None = None
-        if reported_limit is not None and (
-            current_window is None or reported_limit < current_window
-        ):
-            ratcheted_window = reported_limit
+        if reported_limit is not None:
+            if current_window is None or reported_limit < current_window:
+                ratcheted_window = reported_limit
         elif observed_prompt_tokens >= COMPACT_AT_MIN_TOKENS and (
             current_window is None or observed_prompt_tokens < current_window
         ):
