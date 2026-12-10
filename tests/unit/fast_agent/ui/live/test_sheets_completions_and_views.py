@@ -24,7 +24,7 @@ from fast_agent.ui.live.model import LifecycleNoticeItem, SessionActivityStore
 from fast_agent.ui.live.picker_sheets import (
     EventsPickerSheet,
     McpServerSheet,
-    ToolPickerSheet,
+    ToolCapabilitySheet,
 )
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.renderers import render_item_parts
@@ -46,6 +46,7 @@ from fast_agent.ui.prompt.completion_adapter import (
     CompletionQuery,
     completion_frame,
 )
+from fast_agent.ui.tool_capabilities import ToolStagingResult, build_tool_capability_model
 
 
 def _sample_surface() -> ToolSurface:
@@ -177,14 +178,15 @@ def test_honest_fold_indicators_and_strict_ansi16_across_sheets() -> None:
     """Leaf picker/completion rows never render ▸/▾; foldable MCP server headers do; zero 24-bit RGB SGR."""
     g = resolve_glyph_set("unicode")
 
-    # 1. Selection & ToolPicker sheets have folded=None on all rows -> zero ▸ or ▾
+    # 1. Selection & ToolCapability sheets have honest folds -> zero ▸ or ▾ on flat leaf rows
     sel_sheet = make_selection_sheet("Choose option", ["alpha", "beta", "gamma"])
-    tool_sheet = ToolPickerSheet.from_surface(_sample_surface(), discovered_tools={"create_issue"})
+    tool_model = build_tool_capability_model(None, _sample_surface(), discovered={"create_issue"})
+    tool_sheet = ToolCapabilitySheet(tool_model, intent="stage")
     comp_adapter = CompletionAdapter(agents=["main", "reviewer"])
     cands, _ = comp_adapter.query(CompletionQuery(text_before_cursor="/m", inserted=True))
     comp_f = completion_frame(cands, 0)
 
-    for frame in (sel_sheet.frame(), tool_sheet.frame(), comp_f):
+    for frame in (sel_sheet.frame(), comp_f):
         for cols in (40, 72, 120):
             rendered = layout_frame(frame, cols, max_rows=10, glyphs=g, no_color=False)
             for ln, _ in rendered:
@@ -193,6 +195,15 @@ def test_honest_fold_indicators_and_strict_ansi16_across_sheets() -> None:
                 ansi = render_text_ansi16(ln, no_color=False)
                 assert "38;2;" not in ansi
                 assert "48;2;" not in ansi
+
+    tool_frame = tool_sheet.frame()
+    assert all(row.folded is None for row in tool_frame.rows if row.depth > 0)
+    for cols in (40, 72, 120):
+        rendered = layout_frame(tool_frame, cols, max_rows=10, glyphs=g, no_color=False)
+        for ln, _ in rendered:
+            ansi = render_text_ansi16(ln, no_color=False)
+            assert "38;2;" not in ansi
+            assert "48;2;" not in ansi
 
     # 2. McpServerSheet is a flat list (zero ▸/▾ on any row) while still showing server error text
     statuses = {
@@ -338,19 +349,20 @@ async def test_tool_search_provenance_and_live_tools_select_without_tui_warning(
     )
     assert "create_issue" in store.discovered_tools
 
-    # 2. ToolPickerSheet surfaces `◂ found` on create_issue, filters, toggles, and previews stub
+    # 2. ToolCapabilitySheet surfaces `◂ found` on create_issue, filters, toggles, and previews stub
     surface = _sample_surface()
-    sheet = ToolPickerSheet.from_surface(surface, discovered_tools=store.discovered_tools)
+    model = build_tool_capability_model(None, surface, discovered=store.discovered_tools)
+    sheet = ToolCapabilitySheet(model, intent="stage")
     f0 = sheet.frame()
     found_rows = [r for r in f0.rows if r.label == "create_issue"]
-    assert found_rows and found_rows[0].badge == "◂ found"
-    assert f0.preview  # Select mode previews stub by default
+    assert found_rows and "found" in found_rows[0].badge
+    assert f0.detail is not None  # Stage mode shows detail stub by default
 
-    # Toggle preview off & back on with `?`
+    # Toggle detail off & back on with `?`
     sheet.handle(TextEvent("?"))
-    assert not sheet.frame().preview
+    assert sheet.frame().detail is None
     sheet.handle(TextEvent("?"))
-    assert sheet.frame().preview
+    assert sheet.frame().detail is not None
 
     # Filter to `orders`, toggle with Space, accept with Enter
     for ch in "orders":
@@ -358,9 +370,10 @@ async def test_tool_search_provenance_and_live_tools_select_without_tui_warning(
     sheet.handle(KeyEvent("space"))
     step = sheet.handle(KeyEvent("enter"))
     assert step is not None and step.done is True
-    assert step.result == ("list_orders",)
+    assert isinstance(step.result, ToolStagingResult)
+    assert step.result.added == ("list_orders",)
 
-    # 3. LiveCommandIO implements ToolPickerIO and stages ^tool:list_orders without warning!
+    # 3. LiveCommandIO implements ToolPickerIO and stages ^tool:list_orders via ToolCapabilitySheet!
     class _AgentWithSurface:
         name = "agent"
 
@@ -377,7 +390,7 @@ async def test_tool_search_provenance_and_live_tools_select_without_tui_warning(
             return ["agent"]
 
     async def _drive_sheet(active_sheet: Any) -> Any:
-        assert isinstance(active_sheet, ToolPickerSheet)
+        assert isinstance(active_sheet, ToolCapabilitySheet)
         for ch in "orders":
             active_sheet.handle(TextEvent(ch))
         active_sheet.handle(KeyEvent("space"))

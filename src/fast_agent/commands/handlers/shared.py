@@ -80,6 +80,15 @@ def unique_selection_options(options: "Iterable[str]") -> list[str]:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class SelectionOption:
+    """Structured row for live selection sheets (``value`` returned on accept)."""
+
+    value: str
+    label: str | None = None
+    meta: str = ""
+
+
 async def prompt_selection_after_message(
     ctx: "CommandContext",
     *,
@@ -90,7 +99,26 @@ async def prompt_selection_after_message(
     options: "Sequence[str]",
     allow_cancel: bool = True,
     default: str | None = None,
+    sheet_title: str | None = None,
+    sheet_options: "Sequence[SelectionOption] | None" = None,
 ) -> str | None:
+    sheet_fn = getattr(ctx.io, "prompt_selection_sheet", None)
+    if (
+        callable(sheet_fn)
+        and getattr(ctx.io, "has_sheet_host", False)
+        and (sheet_title is not None or sheet_options is not None)
+    ):
+        resolved_items = (
+            sheet_options
+            if sheet_options is not None
+            else [SelectionOption(value=str(opt)) for opt in options]
+        )
+        return await sheet_fn(
+            sheet_title or prompt,
+            items=resolved_items,
+            allow_cancel=allow_cancel,
+            default=default,
+        )
     await ctx.io.emit(CommandMessage(text=content, right_info=right_info, agent_name=agent_name))
     return await ctx.io.prompt_selection(
         prompt,

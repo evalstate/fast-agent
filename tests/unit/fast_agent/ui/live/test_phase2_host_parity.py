@@ -527,7 +527,7 @@ async def test_a2a_bare_opens_sheet_and_subcommands_delegate() -> None:
     assert outcome.switch_agent == "researcher"
     assert len(opened) == 1
 
-    # /a2a list emits markdown listing via commands/handlers/a2a.py.
+    # /a2a list opens A2AAgentSheet in browse mode (no text dump).
     io_adapter.emitted_messages.clear()
     list_outcome = await dispatch_live_slash_command(
         "/a2a list",
@@ -540,10 +540,10 @@ async def test_a2a_bare_opens_sheet_and_subcommands_delegate() -> None:
         is_turn_active=False,
     )
     assert list_outcome.handled is True
-    list_text = "\n".join(m.plain_text() for m in io_adapter.emitted_messages)
-    assert "researcher" in list_text
+    assert list_outcome.switch_agent == "researcher"
+    assert len(opened) == 2
 
-    # /a2a status researcher emits status details.
+    # /a2a status researcher opens A2AAgentSheet in browse mode focused on researcher.
     io_adapter.emitted_messages.clear()
     status_outcome = await dispatch_live_slash_command(
         "/a2a status researcher",
@@ -556,8 +556,24 @@ async def test_a2a_bare_opens_sheet_and_subcommands_delegate() -> None:
         is_turn_active=False,
     )
     assert status_outcome.handled is True
-    status_text = "\n".join(m.plain_text() for m in io_adapter.emitted_messages)
-    assert "Researcher" in status_text or "researcher" in status_text
+    assert status_outcome.switch_agent == "researcher"
+    assert len(opened) == 3
+
+    # Non-sheet-host fallback still emits markdown listing via commands/handlers/a2a.py.
+    plain_io = LiveCommandIO(store=store, reducer=reducer, agent_name="dev")
+    fallback_outcome = await dispatch_live_slash_command(
+        "/a2a list",
+        prompt_provider=provider,
+        current_agent="dev",
+        available_agents=["dev", "researcher"],
+        io=plain_io,
+        store=store,
+        reducer=reducer,
+        is_turn_active=False,
+    )
+    assert fallback_outcome.handled is True
+    fallback_text = "\n".join(m.plain_text() for m in plain_io.emitted_messages)
+    assert "researcher" in fallback_text
 
 
 # ---------------------------------------------------------------------------

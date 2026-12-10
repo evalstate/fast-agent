@@ -9,10 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from rich.text import Text
 
 from fast_agent.commands.handlers.events import EventsPickerResult
-from fast_agent.commands.tool_summaries import (
-    ToolsListing,
-    format_token_estimate,
-)
+from fast_agent.mcp.common import SEP
 from fast_agent.tools.tool_surface import LARGE_STUB_TOKENS
 from fast_agent.ui.events_picker import (
     SUBSCRIBED_GROUP,
@@ -62,17 +59,15 @@ from fast_agent.ui.tool_capabilities import (
     ToolEntry,
     ToolGroup,
     ToolStagingResult,
-    build_tool_capability_model,
     format_stub_for_width,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from fast_agent.mcp.aggregator_status import ServerStatus
     from fast_agent.mcp.definition_tags import ServerToolCacheState
     from fast_agent.mcp.events_extension import EventDescriptor
-    from fast_agent.tools.tool_surface import ToolSurface
 
 
 _PAGE_STEP = 8
@@ -162,7 +157,6 @@ class ToolCapabilitySheet:
         ]
         | None = None,
         is_turn_active: Callable[[], bool] | None = None,
-        _legacy_mode: bool = False,
     ) -> None:
         self._model = model
         self._intent: Literal["explore", "stage"] = intent
@@ -172,7 +166,6 @@ class ToolCapabilitySheet:
         self._on_toggle_plugin_tools = on_toggle_plugin_tools
         self._on_refresh_mcp_cache = on_refresh_mcp_cache
         self._is_turn_active = is_turn_active
-        self._legacy_mode = _legacy_mode
 
         self._initial_staged: frozenset[str] = frozenset(
             entry.python_name
@@ -343,11 +336,6 @@ class ToolCapabilitySheet:
             if not matching and not empty_plugin_group:
                 continue
 
-            if self._legacy_mode:
-                for entry in matching:
-                    rows.append(_DisplayRow(group=group, entry=entry))
-                continue
-
             tok_sum = sum(
                 entry.context_tokens if group.kind == "sent" else entry.stub_tokens
                 for entry in matching
@@ -469,26 +457,18 @@ class ToolCapabilitySheet:
                 trail_slot = "state.attention"
 
         marked: bool | None = (entry.python_name in self._staged) if entry.stageable else None
-        meta = ""
-        if self._legacy_mode:
-            tok_lbl = format_token_estimate(
-                entry.context_tokens if entry.tier == "sent" else entry.stub_tokens
-            )
-            meta = f"{entry.source} · {tok_lbl}"
-            if entry.description:
-                meta = f"{meta} · {entry.description}"
 
         return SheetRow(
             key=f"entry:{entry.tier}:{label}",
             label=label,
-            meta=meta,
+            meta="",
             badge=badge,
             badge_slot=badge_slot,
-            depth=0 if self._legacy_mode else 1,
+            depth=1,
             folded=None,
             marked=marked,
             dim=not entry.enabled,
-            trail="" if self._legacy_mode else trail,
+            trail=trail,
             trail_slot=trail_slot,
         )
 
@@ -676,10 +656,8 @@ class ToolCapabilitySheet:
 
     def _build_hints(self, cur: _DisplayRow | None) -> tuple[SheetHint, ...]:
         on_group = cur is not None and cur.entry is None
-        legacy_explore_close = self._legacy_mode and self._intent == "explore" and not self._staged
         non_stageable_explore = (
-            not self._legacy_mode
-            and self._intent == "explore"
+            self._intent == "explore"
             and self._staged == self._initial_staged
             and (cur is None or (cur.entry is not None and not cur.entry.stageable))
         )
@@ -687,8 +665,6 @@ class ToolCapabilitySheet:
 
         if on_group:
             enter_verb = "fold"
-        elif legacy_explore_close:
-            enter_verb = "close"
         elif non_stageable_explore:
             enter_verb = "detail"
         else:
@@ -699,7 +675,7 @@ class ToolCapabilitySheet:
             verb = "fold" if on_group else "toggle"
             space_item = (
                 space_hint(verb)
-                if (self._legacy_mode or _smart_space_should_toggle(self._query, self._focus))
+                if _smart_space_should_toggle(self._query, self._focus)
                 else action_hint("ctrl+space", verb, priority=PRIO_ACTION)
             )
         actions: list[SheetHint] = []
@@ -723,7 +699,7 @@ class ToolCapabilitySheet:
             space=space_item,
             actions=actions,
             detail=True,
-            show_scroll=self._show_detail and not self._legacy_mode,
+            show_scroll=self._show_detail,
             has_query=bool(self._query),
         )
 
@@ -738,12 +714,6 @@ class ToolCapabilitySheet:
         active_tab = self._active_tab_index(raw_tabs)
         detail = self._build_detail(cur)
 
-        preview: tuple[Text, ...] = ()
-        frame_detail: SheetDetail | None = detail
-        if self._legacy_mode:
-            preview = tuple(detail.lines[:5]) if detail is not None else ()
-            frame_detail = None
-
         return SheetFrame(
             title="tools · stage" if self._intent == "stage" else "tools",
             summary=self._build_summary(),
@@ -751,14 +721,13 @@ class ToolCapabilitySheet:
             cursor=cursor,
             query=self._query,
             query_placeholder="type to filter tools…",
-            preview=preview,
             status=self._status,
             status_kind=self._status_kind,
             hints=self._build_hints(cur),
             empty_message="no matching tools",
             tabs=tabs,
             active_tab=active_tab,
-            detail=frame_detail,
+            detail=detail,
             echo=self._build_echo(),
             echo_label="draft",
             tall=True,
@@ -810,12 +779,7 @@ class ToolCapabilitySheet:
             self._cursor = self._first_leaf_index(self._visible_rows())
             self._detail_scroll = 0
 
-    def _finalize_result(self, result: ToolStagingResult | None) -> Any:
-        if not self._legacy_mode or result is None:
-            return result
-        return result.added if result.added else None
-
-    def handle(self, event: InputEvent) -> SheetStep[Any]:
+    def handle(self, event: InputEvent) -> SheetStep[ToolStagingResult | None]:
         self._status = ""
 
         if isinstance(event, PasteEvent):
@@ -860,10 +824,7 @@ class ToolCapabilitySheet:
             return SheetStep()
 
         if name == "space":
-            if self._legacy_mode:
-                self._toggle_current()
-            else:
-                self._handle_space()
+            self._handle_space()
             return SheetStep()
 
         tabs = self._tabs()
@@ -975,8 +936,6 @@ class ToolCapabilitySheet:
             if cur is not None and cur.entry is None:
                 self._toggle_current()
                 return SheetStep()
-            if self._legacy_mode and self._intent == "explore" and not self._staged:
-                return SheetStep(done=True, result=None)
             if (
                 self._staged == self._initial_staged
                 and cur is not None
@@ -988,38 +947,12 @@ class ToolCapabilitySheet:
             added = tuple(sorted(self._staged - self._initial_staged))
             removed = tuple(sorted(self._initial_staged - self._staged))
             if self._intent == "stage" or added or removed:
-                staging = ToolStagingResult(added=added, removed=removed)
-                return SheetStep(done=True, result=self._finalize_result(staging))
+                return SheetStep(done=True, result=ToolStagingResult(added=added, removed=removed))
             self._show_detail = not self._show_detail
             self._detail_scroll = 0
             return SheetStep()
 
         return SheetStep()
-
-
-class ToolPickerSheet(ToolCapabilitySheet):
-    """Backward-compatible wrapper around ``ToolCapabilitySheet`` for legacy callers."""
-
-    @classmethod
-    def from_surface(
-        cls,
-        surface: ToolSurface,
-        *,
-        discovered_tools: Collection[str] = (),
-    ) -> ToolPickerSheet:
-        model = build_tool_capability_model(None, surface, discovered=discovered_tools)
-        return cls(model, intent="stage", _legacy_mode=True)
-
-    @classmethod
-    def from_listing(
-        cls,
-        listing: ToolsListing,
-        *,
-        surface: ToolSurface | None = None,
-        discovered_tools: Collection[str] = (),
-    ) -> ToolPickerSheet:
-        model = build_tool_capability_model(listing, surface, discovered=discovered_tools)
-        return cls(model, intent="explore", _legacy_mode=True)
 
 
 class EventsPickerSheet:
@@ -1350,8 +1283,147 @@ class EventsPickerSheet:
         return SheetStep()
 
 
+@dataclass(frozen=True, slots=True)
+class _McpPromptEntry:
+    name: str
+    title: str = ""
+    description: str = ""
+    required_args: tuple[str, ...] = ()
+    optional_args: tuple[str, ...] = ()
+    arg_details: tuple[tuple[str, str, bool], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _McpResourceEntry:
+    uri: str
+    name: str = ""
+    description: str = ""
+    mime_type: str = ""
+    size: int | None = None
+    is_template: bool = False
+
+
+def _clean_single_line(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())
+
+
+def _normalize_mcp_prompt(raw: Any) -> _McpPromptEntry | None:
+    if isinstance(raw, dict):
+        name = _clean_single_line(raw.get("name"))
+        title = _clean_single_line(raw.get("title"))
+        description = _clean_single_line(raw.get("description"))
+        raw_args = raw.get("arguments")
+    else:
+        name = _clean_single_line(getattr(raw, "name", None))
+        title = _clean_single_line(getattr(raw, "title", None))
+        description = _clean_single_line(getattr(raw, "description", None))
+        raw_args = getattr(raw, "arguments", None)
+    if not name:
+        return None
+    req: list[str] = []
+    opt: list[str] = []
+    details: list[tuple[str, str, bool]] = []
+    if isinstance(raw_args, (list, tuple)):
+        for arg in raw_args:
+            if isinstance(arg, dict):
+                a_name = _clean_single_line(arg.get("name"))
+                a_desc = _clean_single_line(arg.get("description"))
+                a_req = bool(arg.get("required"))
+            else:
+                a_name = _clean_single_line(getattr(arg, "name", None))
+                a_desc = _clean_single_line(getattr(arg, "description", None))
+                a_req = bool(getattr(arg, "required", False))
+            if not a_name:
+                continue
+            if a_req:
+                req.append(a_name)
+            else:
+                opt.append(a_name)
+            details.append((a_name, a_desc, a_req))
+    return _McpPromptEntry(
+        name=name,
+        title=title,
+        description=description,
+        required_args=tuple(req),
+        optional_args=tuple(opt),
+        arg_details=tuple(details),
+    )
+
+
+def _normalize_mcp_resource(raw: Any) -> _McpResourceEntry | None:
+    if isinstance(raw, str):
+        uri = raw.strip()
+        return _McpResourceEntry(uri=uri) if uri else None
+    if isinstance(raw, dict):
+        uri_tmpl = raw.get("uri_template") or raw.get("uriTemplate")
+        raw_uri = raw.get("uri")
+        name = _clean_single_line(raw.get("name") or raw.get("title"))
+        description = _clean_single_line(raw.get("description"))
+        mime_type = _clean_single_line(raw.get("mime_type") or raw.get("mimeType"))
+        raw_size = raw.get("size")
+    else:
+        uri_tmpl = getattr(raw, "uri_template", None) or getattr(raw, "uriTemplate", None)
+        raw_uri = getattr(raw, "uri", None)
+        name = _clean_single_line(getattr(raw, "name", None) or getattr(raw, "title", None))
+        description = _clean_single_line(getattr(raw, "description", None))
+        mime_type = _clean_single_line(
+            getattr(raw, "mime_type", None) or getattr(raw, "mimeType", None)
+        )
+        raw_size = getattr(raw, "size", None)
+    is_template = bool(uri_tmpl)
+    uri = str(uri_tmpl if is_template else (raw_uri if raw_uri is not None else "")).strip()
+    if not uri:
+        return None
+    size = raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) else None
+    return _McpResourceEntry(
+        uri=uri,
+        name=name,
+        description=description,
+        mime_type=mime_type,
+        size=size,
+        is_template=is_template,
+    )
+
+
+def _format_byte_size(size: int | None) -> str:
+    if size is None or size < 0:
+        return ""
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def _format_prompt_trail(entry: _McpPromptEntry) -> str:
+    req = len(entry.required_args)
+    opt = len(entry.optional_args)
+    if req and opt:
+        return f"{req} req · {opt} opt"
+    if req:
+        return f"{req} req"
+    if opt:
+        return f"{opt} opt"
+    return ""
+
+
+def _server_has_prompts(status: ServerStatus) -> bool:
+    sc = status.server_capabilities
+    return bool((sc is not None and sc.prompts is not None) or status.prompts_count is not None)
+
+
+def _server_has_resources(status: ServerStatus) -> bool:
+    sc = status.server_capabilities
+    return bool(sc is not None and sc.resources is not None)
+
+
+type _McpView = Literal["list", "connection", "activity", "prompts", "resources"]
+
+
 class McpServerSheet:
-    """Flat ``/mcp`` server list with tabbed ``connection`` and ``activity`` detail views."""
+    """Flat ``/mcp`` server list with tabbed ``connection``, ``activity``, ``prompts``, and ``resources`` views."""
 
     def __init__(
         self,
@@ -1359,6 +1431,8 @@ class McpServerSheet:
         *,
         refresh_status: Callable[[], Awaitable[dict[str, ServerStatus]]] | None = None,
         reconnect_server: Callable[[str], Awaitable[str | None]] | None = None,
+        list_prompts: Callable[[str], Awaitable[Sequence[Any]]] | None = None,
+        list_resources: Callable[[str], Awaitable[Sequence[Any]]] | None = None,
         template_expected: bool = False,
         copy_fn: Callable[[str, str], tuple[bool, str]] | None = None,
         is_turn_active: Callable[[], bool] | None = None,
@@ -1366,12 +1440,24 @@ class McpServerSheet:
         self._statuses: dict[str, ServerStatus] = dict(statuses)
         self._refresh_status = refresh_status
         self._reconnect_server = reconnect_server
+        self._list_prompts = list_prompts
+        self._list_resources = list_resources
         self._template_expected = template_expected
         self._copy_fn = copy_fn
         self._is_turn_active = is_turn_active
         self._cursor = 0
-        self._view: Literal["list", "connection", "activity"] = "list"
+        self._view: _McpView = "list"
         self._detail_scroll = 0
+        self._prompt_cursor = 0
+        self._resource_cursor = 0
+        self._show_item_detail = False
+        self._item_detail_scroll = 0
+        self._prompts_cache: dict[str, tuple[_McpPromptEntry, ...]] = {}
+        self._prompts_loading: set[str] = set()
+        self._prompts_error: dict[str, str] = {}
+        self._resources_cache: dict[str, tuple[_McpResourceEntry, ...]] = {}
+        self._resources_loading: set[str] = set()
+        self._resources_error: dict[str, str] = {}
         self._last_cols = 120
         self._status_msg = ""
         self._status_kind: Literal["info", "warning", "error"] = "info"
@@ -1400,14 +1486,123 @@ class McpServerSheet:
         if srv in names:
             self._cursor = names.index(srv)
             self._detail_scroll = 0
+            self._prompt_cursor = 0
+            self._resource_cursor = 0
+            self._item_detail_scroll = 0
 
-    def _cycle_server(self, delta: int) -> None:
+    def _detail_tabs_for(self, srv: str) -> tuple[SheetTab, ...]:
+        tabs: list[SheetTab] = [
+            SheetTab("connection", key="connection"),
+            SheetTab("activity", key="activity"),
+        ]
+        st = self._statuses.get(srv)
+        if st is not None:
+            if self._list_prompts is not None and _server_has_prompts(st):
+                if srv in self._prompts_cache:
+                    p_badge = str(len(self._prompts_cache[srv]))
+                elif st.prompts_count is not None:
+                    p_badge = str(st.prompts_count)
+                else:
+                    p_badge = ""
+                tabs.append(SheetTab("prompts", key="prompts", badge=p_badge))
+            if self._list_resources is not None and _server_has_resources(st):
+                r_badge = (
+                    str(len(self._resources_cache[srv])) if srv in self._resources_cache else ""
+                )
+                tabs.append(SheetTab("resources", key="resources", badge=r_badge))
+        return tuple(tabs)
+
+    def _maybe_fetch_tab(
+        self,
+        srv: str,
+        tab: Literal["prompts", "resources"],
+        *,
+        force: bool = False,
+    ) -> SheetStep[str | None]:
+        if tab == "prompts":
+            if self._list_prompts is None:
+                return SheetStep()
+            if not force and (srv in self._prompts_cache or srv in self._prompts_loading):
+                return SheetStep()
+            fn = self._list_prompts
+            target_srv = srv
+            self._prompts_loading.add(target_srv)
+            self._prompts_error.pop(target_srv, None)
+            if force:
+                self._prompts_cache.pop(target_srv, None)
+
+            async def _load_prompts() -> None:
+                try:
+                    raw = await fn(target_srv)
+                    entries = tuple(
+                        e for item in (raw or ()) if (e := _normalize_mcp_prompt(item)) is not None
+                    )
+                    self._prompts_cache[target_srv] = entries
+                    self._prompts_error.pop(target_srv, None)
+                except Exception as exc:
+                    self._prompts_error[target_srv] = str(exc) or type(exc).__name__
+                finally:
+                    self._prompts_loading.discard(target_srv)
+
+            return SheetStep(effect=_load_prompts)
+
+        if self._list_resources is None:
+            return SheetStep()
+        if not force and (srv in self._resources_cache or srv in self._resources_loading):
+            return SheetStep()
+        fn = self._list_resources
+        target_srv = srv
+        self._resources_loading.add(target_srv)
+        self._resources_error.pop(target_srv, None)
+        if force:
+            self._resources_cache.pop(target_srv, None)
+
+        async def _load_resources() -> None:
+            try:
+                raw = await fn(target_srv)
+                entries = tuple(
+                    e for item in (raw or ()) if (e := _normalize_mcp_resource(item)) is not None
+                )
+                self._resources_cache[target_srv] = entries
+                self._resources_error.pop(target_srv, None)
+            except Exception as exc:
+                self._resources_error[target_srv] = str(exc) or type(exc).__name__
+            finally:
+                self._resources_loading.discard(target_srv)
+
+        return SheetStep(effect=_load_resources)
+
+    def _switch_detail_tab(self, tab: _McpView) -> SheetStep[str | None]:
+        if tab == "list":
+            self._view = "list"
+            return SheetStep()
+        self._view = tab
+        self._detail_scroll = 0
+        self._prompt_cursor = 0
+        self._resource_cursor = 0
+        self._item_detail_scroll = 0
+        cur_srv = self._current_server_name()
+        if cur_srv is not None and tab in ("prompts", "resources"):
+            return self._maybe_fetch_tab(cur_srv, tab)
+        return SheetStep()
+
+    def _cycle_server(self, delta: int) -> SheetStep[str | None]:
         names = self._server_names()
         if len(names) <= 1:
-            return
+            return SheetStep()
         cur_idx = max(0, min(self._cursor, len(names) - 1))
         self._cursor = (cur_idx + delta) % len(names)
         self._detail_scroll = 0
+        self._prompt_cursor = 0
+        self._resource_cursor = 0
+        self._item_detail_scroll = 0
+        new_srv = self._current_server_name()
+        if new_srv is not None and self._view in ("prompts", "resources"):
+            tab_keys = {t.key for t in self._detail_tabs_for(new_srv)}
+            if self._view in tab_keys:
+                return self._maybe_fetch_tab(new_srv, self._view)
+            self._view = "connection"
+        return SheetStep()
 
     def _move_cursor(self, new_idx: int) -> None:
         names = self._server_names()
@@ -1424,6 +1619,9 @@ class McpServerSheet:
         if self._current_server_name() is not None:
             self._view = tab
             self._detail_scroll = 0
+            self._prompt_cursor = 0
+            self._resource_cursor = 0
+            self._item_detail_scroll = 0
 
     def _build_inspections(self, glyphs: Any) -> dict[str, Any]:
         from fast_agent.ui.live.mcp_inspector import build_mcp_inspection
@@ -1455,17 +1653,116 @@ class McpServerSheet:
 
     def _scroll_detail(self, delta: int) -> None:
         srv = self._current_server_name()
-        if srv is None or srv not in self._statuses or self._view == "list":
+        if srv is None or srv not in self._statuses or self._view not in ("connection", "activity"):
             return
         view_lines = self._current_view_lines(srv, cols=self._last_cols)
         max_scroll = max(0, len(view_lines) - 1)
         self._detail_scroll = max(0, min(max_scroll, self._detail_scroll + delta))
 
+    def _current_prompt_entry(self, srv: str) -> _McpPromptEntry | None:
+        entries = self._prompts_cache.get(srv, ())
+        if not entries:
+            return None
+        idx = max(0, min(self._prompt_cursor, len(entries) - 1))
+        return entries[idx]
+
+    def _current_resource_entry(self, srv: str) -> _McpResourceEntry | None:
+        entries = self._resources_cache.get(srv, ())
+        if not entries:
+            return None
+        idx = max(0, min(self._resource_cursor, len(entries) - 1))
+        return entries[idx]
+
+    def _build_prompt_detail(self, srv: str, entry: _McpPromptEntry) -> SheetDetail:
+        muted = resolve_style("muted")
+        text_s = resolve_style("text")
+        warn_s = resolve_style("state.warn_dim")
+        lines: list[Text] = []
+        if entry.description:
+            lines.extend(_wrap_cell_text(Text(entry.description, style=text_s), 60))
+        if entry.arg_details:
+            if lines:
+                lines.append(Text(""))
+            lines.append(Text("arguments", style=muted))
+            for a_name, a_desc, a_req in entry.arg_details:
+                ln = Text("  ")
+                ln.append(a_name, style=text_s)
+                ln.append(
+                    " (required)" if a_req else " (optional)", style=warn_s if a_req else muted
+                )
+                if a_desc:
+                    ln.append(f" · {a_desc}", style=muted)
+                lines.append(ln)
+        if not lines:
+            lines.append(Text("no description or arguments", style=muted))
+        lines.append(Text(""))
+        cmd_ln = Text("command  ", style=muted)
+        cmd_ln.append(f"/prompt {srv}{SEP}{entry.name}", style=text_s)
+        lines.append(cmd_ln)
+        clamped_scroll = max(0, min(max(0, len(lines) - 1), self._item_detail_scroll))
+        meta = (
+            entry.title
+            if entry.title and entry.title != entry.name
+            else _format_prompt_trail(entry)
+        )
+        return SheetDetail(
+            lines=tuple(lines),
+            title=entry.name,
+            meta=meta,
+            scroll=clamped_scroll,
+        )
+
+    def _build_resource_detail(self, srv: str, entry: _McpResourceEntry) -> SheetDetail:
+        muted = resolve_style("muted")
+        text_s = resolve_style("text")
+        lines: list[Text] = []
+        uri_ln = Text("uri      ", style=muted)
+        uri_ln.append(entry.uri, style=text_s)
+        lines.append(uri_ln)
+        if entry.mime_type:
+            mime_ln = Text("mime     ", style=muted)
+            mime_ln.append(entry.mime_type, style=text_s)
+            lines.append(mime_ln)
+        size_str = _format_byte_size(entry.size)
+        if size_str:
+            size_ln = Text("size     ", style=muted)
+            size_ln.append(size_str, style=text_s)
+            lines.append(size_ln)
+        if entry.description:
+            lines.append(Text(""))
+            lines.extend(_wrap_cell_text(Text(entry.description, style=text_s), 60))
+        mention = f"^{srv}:{entry.uri}{{" if entry.is_template else f"^{srv}:{entry.uri}"
+        lines.append(Text(""))
+        m_ln = Text("mention  ", style=muted)
+        m_ln.append(mention, style=text_s)
+        lines.append(m_ln)
+        clamped_scroll = max(0, min(max(0, len(lines) - 1), self._item_detail_scroll))
+        return SheetDetail(
+            lines=tuple(lines),
+            title=entry.name or entry.uri,
+            meta="template" if entry.is_template else "resource",
+            scroll=clamped_scroll,
+        )
+
+    def _copy_text(self, payload: str, label: str) -> SheetStep[str | None]:
+        from fast_agent.ui.live.clipboard import copy_text_with_fallback_file
+
+        if self._copy_fn is not None:
+            ok, msg = self._copy_fn(payload, label)
+        else:
+            ok, msg = copy_text_with_fallback_file(payload, label=label)
+        self._status_msg = msg
+        self._status_kind = "info" if ok or msg.startswith("saved to ") else "error"
+        return SheetStep()
+
     def _copy_diagnostics(self) -> SheetStep[str | None]:
         srv = self._current_server_name()
         if srv is None or srv not in self._statuses:
             return SheetStep()
-        from fast_agent.ui.live.clipboard import copy_text_with_fallback_file
+        if self._view == "resources":
+            entry = self._current_resource_entry(srv)
+            if entry is not None:
+                return self._copy_text(entry.uri, f"{srv} resource URI")
         from fast_agent.ui.live.mcp_inspector import render_mcp_report_text
 
         report = render_mcp_report_text(
@@ -1473,14 +1770,7 @@ class McpServerSheet:
             template_expected=self._template_expected,
             only=srv,
         )
-        label = f"{srv} diagnostics"
-        if self._copy_fn is not None:
-            ok, msg = self._copy_fn(report, label)
-        else:
-            ok, msg = copy_text_with_fallback_file(report, label=label)
-        self._status_msg = msg
-        self._status_kind = "info" if ok or msg.startswith("saved to ") else "error"
-        return SheetStep()
+        return self._copy_text(report, f"{srv} diagnostics")
 
     def _reconnect_step(self) -> SheetStep[str | None]:
         srv = self._current_server_name()
@@ -1499,12 +1789,23 @@ class McpServerSheet:
             msg = await self._reconnect_server(target_srv)
             if self._refresh_status is not None:
                 self._statuses = await self._refresh_status()
+            self._prompts_cache.pop(target_srv, None)
+            self._resources_cache.pop(target_srv, None)
             self._status_msg = msg or f"reconnected {target_srv}"
             self._status_kind = "info"
 
         return SheetStep(effect=_do_reconnect)
 
     def _refresh_step(self) -> SheetStep[str | None]:
+        srv = self._current_server_name()
+        if self._view == "prompts" and srv is not None and self._list_prompts is not None:
+            self._status_msg = "refreshing prompts…"
+            self._status_kind = "info"
+            return self._maybe_fetch_tab(srv, "prompts", force=True)
+        if self._view == "resources" and srv is not None and self._list_resources is not None:
+            self._status_msg = "refreshing resources…"
+            self._status_kind = "info"
+            return self._maybe_fetch_tab(srv, "resources", force=True)
         if self._refresh_status is None:
             return SheetStep()
         self._status_msg = "refreshing…"
@@ -1513,6 +1814,8 @@ class McpServerSheet:
         async def _do_refresh() -> None:
             assert self._refresh_status is not None
             self._statuses = await self._refresh_status()
+            self._prompts_cache.clear()
+            self._resources_cache.clear()
             self._status_msg = "refreshed"
             self._status_kind = "info"
 
@@ -1535,20 +1838,153 @@ class McpServerSheet:
         inspections = self._build_inspections(g)
         cur_srv = self._current_server_name()
 
-        # Tabbed server detail view: connection · activity
+        # Tabbed server detail view: connection · activity [· prompts] [· resources]
         if (
-            self._view in ("connection", "activity")
+            self._view in ("connection", "activity", "prompts", "resources")
             and cur_srv is not None
             and cur_srv in inspections
         ):
+            tabs = self._detail_tabs_for(cur_srv)
+            tab_keys = [t.key for t in tabs]
+            if self._view not in tab_keys:
+                self._view = "connection"
+            active_tab = tab_keys.index(self._view)
             cur_insp = inspections[cur_srv]
-            view_lines = self._current_view_lines(cur_srv, cols=cols, glyphs=g)
-            clamped_scroll = max(0, min(max(0, len(view_lines) - 1), self._detail_scroll))
             pos_prefix = (
                 f"server {names.index(cur_srv) + 1}/{len(names)} · " if len(names) > 1 else ""
             )
-            can_scroll = len(view_lines) > 16 or clamped_scroll > 0
             turn_active = self._turn_active()
+
+            if self._view == "prompts":
+                entries = self._prompts_cache.get(cur_srv, ())
+                if entries:
+                    self._prompt_cursor = max(0, min(self._prompt_cursor, len(entries) - 1))
+                else:
+                    self._prompt_cursor = 0
+                prompt_rows = tuple(
+                    SheetRow(
+                        key=f"prompt:{cur_srv}:{entry.name}",
+                        label=entry.name,
+                        meta=entry.description
+                        or (entry.title if entry.title != entry.name else ""),
+                        trail=_format_prompt_trail(entry),
+                    )
+                    for entry in entries
+                )
+                if cur_srv in self._prompts_loading:
+                    p_empty = "loading…"
+                elif cur_srv in self._prompts_error:
+                    p_empty = f"error loading prompts: {self._prompts_error[cur_srv]}"
+                else:
+                    p_empty = "no prompts"
+                cur_prompt = self._current_prompt_entry(cur_srv)
+                p_detail = (
+                    self._build_prompt_detail(cur_srv, cur_prompt)
+                    if self._show_item_detail and cur_prompt is not None
+                    else None
+                )
+                p_actions: list[SheetHint] = []
+                if len(names) > 1:
+                    p_actions.append(action_hint("[ ]", "server"))
+                p_actions.append(action_hint("ctrl+r", "refresh"))
+                p_hints = list_hints(
+                    move=bool(prompt_rows),
+                    enter="load" if (prompt_rows and not turn_active) else None,
+                    actions=p_actions,
+                    detail=bool(prompt_rows),
+                    show_scroll=p_detail is not None,
+                    in_subview=True,
+                )
+                return SheetFrame(
+                    title=f"mcp · {cur_srv}",
+                    summary=f"{pos_prefix}{cur_insp.meta}",
+                    rows=prompt_rows,
+                    cursor=self._prompt_cursor if prompt_rows else -1,
+                    tabs=tabs,
+                    active_tab=active_tab,
+                    detail=p_detail,
+                    tall=True,
+                    fill_height=True,
+                    status=self._status_msg,
+                    status_kind=self._status_kind,
+                    hints=p_hints,
+                    empty_message=p_empty,
+                )
+
+            if self._view == "resources":
+                r_entries = self._resources_cache.get(cur_srv, ())
+                if r_entries:
+                    self._resource_cursor = max(0, min(self._resource_cursor, len(r_entries) - 1))
+                else:
+                    self._resource_cursor = 0
+                res_rows: list[SheetRow] = []
+                for entry in r_entries:
+                    label = entry.name or entry.uri
+                    meta_parts: list[str] = []
+                    if entry.name and entry.name != entry.uri:
+                        meta_parts.append(entry.uri)
+                    if entry.mime_type:
+                        meta_parts.append(entry.mime_type)
+                    size_str = _format_byte_size(entry.size)
+                    if size_str:
+                        meta_parts.append(size_str)
+                    res_rows.append(
+                        SheetRow(
+                            key=f"res:{cur_srv}:{entry.uri}",
+                            label=label,
+                            badge="tmpl" if entry.is_template else "",
+                            badge_slot="muted",
+                            meta=" · ".join(meta_parts),
+                        )
+                    )
+                if cur_srv in self._resources_loading:
+                    r_empty = "loading…"
+                elif cur_srv in self._resources_error:
+                    r_empty = f"error loading resources: {self._resources_error[cur_srv]}"
+                else:
+                    r_empty = "no resources"
+                cur_res = self._current_resource_entry(cur_srv)
+                r_detail = (
+                    self._build_resource_detail(cur_srv, cur_res)
+                    if self._show_item_detail and cur_res is not None
+                    else None
+                )
+                r_actions: list[SheetHint] = []
+                if len(names) > 1:
+                    r_actions.append(action_hint("[ ]", "server"))
+                elif not res_rows:
+                    r_actions.append(action_hint("ctrl+r", "refresh"))
+                if res_rows:
+                    r_actions.append(action_hint("ctrl+y", "copy"))
+                    if len(names) <= 1:
+                        r_actions.append(action_hint("ctrl+r", "refresh"))
+                r_hints = list_hints(
+                    move=bool(res_rows),
+                    enter="attach" if res_rows else None,
+                    actions=r_actions,
+                    detail=bool(res_rows),
+                    show_scroll=r_detail is not None,
+                    in_subview=True,
+                )
+                return SheetFrame(
+                    title=f"mcp · {cur_srv}",
+                    summary=f"{pos_prefix}{cur_insp.meta}",
+                    rows=tuple(res_rows),
+                    cursor=self._resource_cursor if res_rows else -1,
+                    tabs=tabs,
+                    active_tab=active_tab,
+                    detail=r_detail,
+                    tall=True,
+                    fill_height=True,
+                    status=self._status_msg,
+                    status_kind=self._status_kind,
+                    hints=r_hints,
+                    empty_message=r_empty,
+                )
+
+            view_lines = self._current_view_lines(cur_srv, cols=cols, glyphs=g)
+            clamped_scroll = max(0, min(max(0, len(view_lines) - 1), self._detail_scroll))
+            can_scroll = len(view_lines) > 16 or clamped_scroll > 0
             detail_hints = (
                 *((scroll_hint(full_pane=True, priority=PRIO_NAV),) if can_scroll else ()),
                 *((action_hint("[ ]", "server"),) if len(names) > 1 else ()),
@@ -1557,11 +1993,6 @@ class McpServerSheet:
                 action_hint("ctrl+y", "copy"),
                 esc_step_hint(in_subview=True),
             )
-            tabs = (
-                SheetTab("connection", key="connection"),
-                SheetTab("activity", key="activity"),
-            )
-            active_tab = 0 if self._view == "connection" else 1
             return SheetFrame(
                 title=f"mcp · {cur_srv}",
                 summary=f"{pos_prefix}{cur_insp.meta}",
@@ -1753,14 +2184,100 @@ class McpServerSheet:
             if event.name == "ctrl_r":
                 return self._refresh_step()
 
-        if self._view in ("connection", "activity"):
+        if self._view in ("connection", "activity", "prompts", "resources"):
+            cur_srv = self._current_server_name()
+            tabs = self._detail_tabs_for(cur_srv) if cur_srv is not None else ()
+            tab_keys = [t.key for t in tabs]
+
+            if self._view in ("prompts", "resources"):
+                if is_space_event(event):
+                    if self._view == "resources":
+                        self._show_item_detail = not self._show_item_detail
+                        self._item_detail_scroll = 0
+                    return SheetStep()
+                if isinstance(event, TextEvent):
+                    if event.text in ("[", "]"):
+                        return self._cycle_server(-1 if event.text == "[" else 1)
+                    if event.text == "?":
+                        self._show_item_detail = not self._show_item_detail
+                        self._item_detail_scroll = 0
+                        return SheetStep()
+                    ch = event.text.lower()
+                    if ch == "q":
+                        self._view = "list"
+                        return SheetStep()
+                    if ch in ("a", "i"):
+                        return self._switch_detail_tab("activity" if ch == "a" else "connection")
+                    return self._handle_common_letter(ch)
+                if isinstance(event, KeyEvent):
+                    name = event.name
+                    if name in ("escape", "backspace"):
+                        self._view = "list"
+                        return SheetStep()
+                    if name == "f1":
+                        self._show_item_detail = not self._show_item_detail
+                        self._item_detail_scroll = 0
+                        return SheetStep()
+                    if tabs and self._view in tab_keys:
+                        cur_tab_idx = tab_keys.index(self._view)
+                        if (next_tab := step_tab_index(cur_tab_idx, len(tabs), event)) is not None:
+                            next_key = tabs[next_tab].key
+                            if next_key in ("connection", "activity", "prompts", "resources"):
+                                return self._switch_detail_tab(next_key)
+                    if name == "enter" and cur_srv is not None:
+                        if self._view == "prompts":
+                            entry = self._current_prompt_entry(cur_srv)
+                            if entry is None:
+                                return SheetStep()
+                            if self._guard_mutation():
+                                return SheetStep()
+                            return SheetStep(
+                                done=True, result=f"/prompt {cur_srv}{SEP}{entry.name}"
+                            )
+                        res_entry = self._current_resource_entry(cur_srv)
+                        if res_entry is None:
+                            return SheetStep()
+                        mention = (
+                            f"^{cur_srv}:{res_entry.uri}{{"
+                            if res_entry.is_template
+                            else f"^{cur_srv}:{res_entry.uri} "
+                        )
+                        return SheetStep(done=True, result=f"@prefill:{mention}")
+                    if (
+                        delta := detail_scroll_delta(
+                            event, line_step=_DETAIL_LINE_STEP, page_step=_DETAIL_PAGE_STEP
+                        )
+                    ) is not None:
+                        if self._show_item_detail:
+                            self._item_detail_scroll = max(0, self._item_detail_scroll + delta)
+                        return SheetStep()
+                    if cur_srv is not None:
+                        if self._view == "prompts":
+                            count = len(self._prompts_cache.get(cur_srv, ()))
+                            if (
+                                new_c := step_list_cursor(
+                                    self._prompt_cursor, count, name, page_step=_PAGE_STEP
+                                )
+                            ) is not None:
+                                self._prompt_cursor = new_c
+                                self._item_detail_scroll = 0
+                        else:
+                            count = len(self._resources_cache.get(cur_srv, ()))
+                            if (
+                                new_c := step_list_cursor(
+                                    self._resource_cursor, count, name, page_step=_PAGE_STEP
+                                )
+                            ) is not None:
+                                self._resource_cursor = new_c
+                                self._item_detail_scroll = 0
+                return SheetStep()
+
             if is_space_event(event):
                 self._scroll_detail(_DETAIL_PAGE_STEP)
                 return SheetStep()
             if isinstance(event, TextEvent):
                 if event.text in ("[", "]"):
-                    self._cycle_server(-1 if event.text == "[" else 1)
-                    return SheetStep()
+                    return self._cycle_server(-1 if event.text == "[" else 1)
                 ch = event.text.lower()
                 if ch == "q":
                     self._view = "list"
@@ -1778,11 +2295,12 @@ class McpServerSheet:
                 if name in ("escape", "backspace"):
                     self._view = "list"
                     return SheetStep()
-                cur_tab = 0 if self._view == "connection" else 1
-                if (next_tab := step_tab_index(cur_tab, 2, event)) is not None:
-                    self._view = "connection" if next_tab == 0 else "activity"
-                    self._detail_scroll = 0
-                    return SheetStep()
+                if tabs and self._view in tab_keys:
+                    cur_tab_idx = tab_keys.index(self._view)
+                    if (next_tab := step_tab_index(cur_tab_idx, len(tabs), event)) is not None:
+                        next_key = tabs[next_tab].key
+                        if next_key in ("connection", "activity", "prompts", "resources"):
+                            return self._switch_detail_tab(next_key)
                 scroll_deltas = {
                     "down": 1,
                     "ctrl_n": 1,

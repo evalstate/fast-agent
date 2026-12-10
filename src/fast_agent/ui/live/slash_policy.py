@@ -25,7 +25,7 @@ _ALWAYS_IMMEDIATE_HEADS: frozenset[str] = frozenset(
 _IMMEDIATE_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "/mcp": frozenset({"", "status", "list"}),
     "/events": frozenset({"", "select"}),
-    "/tools": frozenset({"", "select"}),
+    "/tools": frozenset({"", "select", "browse", "explore"}),
     "/skills": frozenset(
         {
             "",
@@ -41,7 +41,7 @@ _IMMEDIATE_SUBCOMMANDS: dict[str, frozenset[str]] = {
     ),
     "/model": frozenset({"switch"}),
     "/models": frozenset({""}),
-    "/a2a": frozenset({""}),
+    "/a2a": frozenset({"", "list", "status", "tasks", "card", "transport"}),
 }
 
 _SKILLS_BARE_ONLY_SUBS: frozenset[str] = frozenset({"", "list", "registry", "source"})
@@ -104,6 +104,9 @@ def classify_live_slash_input(
             if low in _SKILLS_HELP_TOKENS or (low.startswith("-") and not is_registry_flag):
                 return "DEFER"
         return "IMMEDIATE"
+
+    if head == "/a2a" and sub in {"status", "tasks", "card", "transport"}:
+        return "IMMEDIATE" if len(parts) <= 3 else "DEFER"
 
     return "IMMEDIATE" if len(parts) <= 2 else "DEFER"
 

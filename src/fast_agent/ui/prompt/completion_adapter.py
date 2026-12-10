@@ -139,8 +139,11 @@ def derive_ghost_hint(line_before_cursor: str) -> str | None:
         return None
     if len(tokens) == 1:
         if spec.actions:
-            act_names = [a.action for a in spec.actions]
-            return f"[{'|'.join(act_names)}]"
+            hidden_actions = (
+                {"status", "list"} if cmd == "mcp" else {"select"} if cmd == "events" else set()
+            )
+            act_names = [a.action for a in spec.actions if a.action not in hidden_actions]
+            return f"[{'|'.join(act_names)}]" if act_names else None
         return None
     if len(tokens) == 2:
         act_spec = get_command_action_spec(cmd, tokens[1])
@@ -150,7 +153,13 @@ def derive_ghost_hint(line_before_cursor: str) -> str | None:
         for arg in act_spec.arguments:
             vname = arg.value_name or arg.name
             parts.append(f"<{vname}>" if arg.required else f"[{vname}]")
-        for opt in act_spec.options[:4]:
+        hidden_opts = (
+            {"--page", "--limit", "--compact", "--full"}
+            if cmd == "skills" and act_spec.action in ("available", "search")
+            else set()
+        )
+        visible_opts = [opt for opt in act_spec.options if opt.name not in hidden_opts]
+        for opt in visible_opts[:4]:
             if opt.value_name:
                 parts.append(f"[{opt.name} <{opt.value_name}>]")
             else:
@@ -364,6 +373,7 @@ class CompletionAdapter:
             session_manager=session_manager,
             owner_loop=owner_loop,
             live_extra_commands=live_extra_commands,
+            live_mode=True,
         )
 
     @property
