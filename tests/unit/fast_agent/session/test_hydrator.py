@@ -95,7 +95,9 @@ class _Agent:
             use_history=self.config.use_history,
             system_prompt=instruction,
         )
+        self.usage_accumulator = _UsageAccumulator()
         self.llm = SimpleNamespace(
+            usage_accumulator=self.usage_accumulator,
             default_request_params=self.config.default_request_params.model_copy(deep=True),
             model_name=self.config.model,
             provider=_ProviderStub(),
@@ -107,7 +109,6 @@ class _Agent:
             x_search_supported=False,
             x_search_enabled=False,
         )
-        self.usage_accumulator = _UsageAccumulator()
         self.message_history = list(history or [])
         self.model_updates: list[str | None] = []
         self.attached_servers = list(attached_servers or [])
@@ -1052,3 +1053,44 @@ async def test_hydrate_session_restores_persisted_agent_tools(
 
     assert result.warnings == []
     assert runtime_parent.agent_backed_tools == {"agent__child": runtime_child}
+
+
+@pytest.mark.asyncio
+async def test_hydrate_session_restores_receipt_watermark(tmp_path: Path) -> None:
+    from fast_agent.session import SessionAnalysisSnapshot
+    from fast_agent.session.snapshot import session_receipt_watermark
+
+    manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+    )
+    session = manager.create_session()
+    saved = _Agent(
+        name="foo",
+        instruction="Stored foo prompt",
+        history=[_message("user", "hello"), _message("assistant", "done")],
+    )
+    await session.save_history(cast("AgentProtocol", saved))
+    snapshot = session.load_snapshot_unlocked()
+    snapshot.analysis = SessionAnalysisSnapshot(receipt_watermark={"child-a": 3, "child-b": 0})
+    _write_snapshot(session, snapshot)
+    persisted_session = manager.load_session(session.info.name)
+    assert persisted_session is not None
+    assert session_receipt_watermark(persisted_session) is None
+
+    runtime = _Agent(name="foo", instruction="Runtime foo prompt")
+    await SessionHydrator().hydrate_session(
+        session=persisted_session,
+        agents={"foo": cast("AgentProtocol", runtime)},
+        fallback_agent_name="foo",
+    )
+
+    assert session_receipt_watermark(persisted_session) == {"child-a": 3, "child-b": 0}
+
+    # The restored watermark survives the next save.
+    await persisted_session.save_history(cast("AgentProtocol", runtime))
+    assert persisted_session.load_snapshot_unlocked().analysis.receipt_watermark == {
+        "child-a": 3,
+        "child-b": 0,
+    }

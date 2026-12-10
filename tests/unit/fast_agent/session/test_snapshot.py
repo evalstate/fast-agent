@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from fast_agent.interfaces import AgentProtocol
+    from fast_agent.session.session_manager import Session
 
 
 def _run_git(repo: Path, *args: str) -> str:
@@ -1010,3 +1011,112 @@ async def test_save_history_tracks_most_recent_active_agent_across_known_agents(
     assert agents_payload["bar"]["history_file"] == "history_bar.json"
     assert agents_payload["foo"]["resolved_prompt"] == "Resolved foo prompt"
     assert agents_payload["bar"]["resolved_prompt"] == "Resolved bar prompt"
+
+
+def _capture(manager: SessionManager, session: Session, agent: object, tmp_path: Path, **kwargs):
+    return capture_session_snapshot(
+        session=session,
+        active_agent=cast("AgentProtocol", agent),
+        agent_registry=None,
+        identity=SessionSaveIdentity(
+            manager=manager,
+            session=session,
+            created=False,
+            acp_session_id=None,
+            session_cwd=tmp_path,
+            session_store_scope="workspace",
+            session_store_cwd=tmp_path,
+        ),
+        **kwargs,
+    )
+
+
+def test_analysis_snapshot_telemetry_fields_are_optional_and_round_trip() -> None:
+    legacy = SessionAnalysisSnapshot.model_validate({"usage_summary": {"prompt_tokens": 1}})
+    assert legacy.context_state == {}
+    assert legacy.receipt_watermark == {}
+
+    analysis = SessionAnalysisSnapshot.model_validate(
+        {
+            "context_state": {"foo": {"context_tokens": 10, "context_window": 100}},
+            "receipt_watermark": {"child": 3},
+        }
+    )
+    assert analysis.context_state["foo"].compaction_auto is True
+    assert analysis.context_state["foo"].compaction_trigger_tokens is None
+    assert SessionAnalysisSnapshot.model_validate(analysis.model_dump(mode="json")) == analysis
+
+
+def test_capture_session_snapshot_records_context_state_and_catalog_cost(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from fast_agent.llm.provider_types import Provider
+    from fast_agent.llm.usage_tracking import (
+        CompletionTokenUsage,
+        PromptTokenUsage,
+        TurnUsage,
+        UsageSchema,
+    )
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))  # bundled pricing catalog only
+    manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+    )
+    session = manager.create_session()
+    agent = _Agent(name="foo", instruction="prompt", config=AgentConfig("foo"))
+    usage = UsageAccumulator()
+    usage.set_context_window_size(200_000)
+    usage.add_turn(
+        TurnUsage(
+            provider=Provider.COPILOT,
+            usage_schema=UsageSchema.OPENAI_RESPONSES,
+            model="claude-opus-5",
+            prompt=PromptTokenUsage(total=40_000),
+            completion=CompletionTokenUsage(total=2_000),
+        )
+    )
+    agent.usage_accumulator = usage
+
+    snapshot = _capture(manager, session, agent, tmp_path)
+
+    context = snapshot.analysis.context_state["foo"]
+    assert (context.context_tokens, context.context_window) == (42_000, 200_000)
+    assert context.compaction_auto is get_settings().compaction.auto
+    # No provider-reported cost: the summary is priced from the catalog instead.
+    assert snapshot.analysis.usage_summary is not None
+    assert snapshot.analysis.usage_summary.cost_usd is not None
+    assert snapshot.analysis.usage_summary.cost_usd > 0
+
+
+@pytest.mark.asyncio
+async def test_receipt_watermark_is_captured_and_preserved(tmp_path: Path) -> None:
+    from fast_agent.session.snapshot import (
+        session_receipt_watermark,
+        set_session_receipt_watermark,
+    )
+
+    manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+    )
+    session = manager.create_session()
+    agent = ToolAgent(AgentConfig("foo"))
+
+    assert session_receipt_watermark(session) is None
+    assert _capture(manager, session, agent, tmp_path).analysis.receipt_watermark == {}
+
+    set_session_receipt_watermark(session, {"child-a": 4})
+    await session.save_history(agent)
+    payload = json.loads((session.directory / "session.json").read_text(encoding="utf-8"))
+    assert payload["analysis"]["receipt_watermark"] == {"child-a": 4}
+
+    # A session object that never had a watermark attached keeps the persisted one.
+    reloaded = manager.load_session(session.info.name)
+    assert reloaded is not None
+    assert _capture(manager, reloaded, agent, tmp_path).analysis.receipt_watermark == {"child-a": 4}
+    assert _capture(
+        manager, reloaded, agent, tmp_path, receipt_watermark={"child-a": 9}
+    ).analysis.receipt_watermark == {"child-a": 9}
