@@ -1168,8 +1168,12 @@ def _render_mcp_skills_hint(server: str, status: ServerStatus, *, indent: str) -
 
     skills_line = Text(indent + "  ")
     skills_line.append(
-        f"Skills over MCP are available: use `/skills registry {server}` to select them",
+        "Skills over MCP are available live at runtime ",
         style=Colours.TEXT_SUCCESS,
+    )
+    skills_line.append(
+        f"(advanced: local copy via `/skills add --registry mcp:{server}`, not recommended)",
+        style=Colours.TEXT_DIM,
     )
     _status_console().print(skills_line)
 

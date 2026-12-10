@@ -158,7 +158,9 @@ from fast_agent.mcp.tool_result_metadata import (
 from fast_agent.skills.mcp_registry import (
     McpSkillRegistry,
     scan_mcp_skill_registry,
+    server_supports_mcp_skills,
 )
+from fast_agent.skills.mcp_runtime import McpSkillRuntimeManager
 from fast_agent.tools.tool_sources import FAST_AGENT_TOOL_SOURCE_META
 from fast_agent.ui.tool_call_ids import format_tool_call_id
 from fast_agent.utils.collections import unique_preserve_order
@@ -280,11 +282,19 @@ class _AttachedRegistryScanClient:
         cursor: str | None,
     ) -> ListSkillsResult:
         return await aggregator_resources.list_skills_from_server(
-            self.aggregator, server_name, cursor=cursor
+            self.aggregator,
+            server_name,
+            cursor=cursor,
+            cache_mode=self.cache_mode,
         )
 
     async def get_skill(self, uri: str, server_name: str) -> GetSkillResult:
-        return await aggregator_resources.get_skill_from_server(self.aggregator, server_name, uri)
+        return await aggregator_resources.get_skill_from_server(
+            self.aggregator,
+            server_name,
+            uri,
+            cache_mode=self.cache_mode,
+        )
 
 
 METHOD_NOT_FOUND_ERROR_CODE = -32601
@@ -661,6 +671,7 @@ class MCPAggregator(ContextDependent):
 
         self._app_integration_configs: dict[str, AppServerConfig] = {}
         self._mcp_skill_registries: dict[str, McpSkillRegistry] = {}
+        self._mcp_skills = McpSkillRuntimeManager(self)
         self._events: EventSubscriptionManager | None = None
         self._tasks: McpTaskManager | None = None
         self._configured_events_started = False
@@ -1039,6 +1050,7 @@ class MCPAggregator(ContextDependent):
 
         self._app_integration_configs.clear()
         self._mcp_skill_registries.clear()
+        self._mcp_skills.clear_all()
         self._attached_server_names = []
 
     async def _release_owned_runtime_definitions(self, *, disconnect: bool) -> None:
@@ -1711,8 +1723,10 @@ class MCPAggregator(ContextDependent):
 
                 if discovery.skill_registry is None:
                     self._mcp_skill_registries.pop(server_name, None)
+                    self._mcp_skills.clear_server(server_name)
                 else:
                     self._mcp_skill_registries[server_name] = discovery.skill_registry
+                    self._mcp_skills.on_registry_refreshed(server_name)
 
                 self._app_integration_configs[server_name] = discovery.app_integration_config
                 if discovery.capabilities is not None:
@@ -1795,6 +1809,7 @@ class MCPAggregator(ContextDependent):
         async with self._capabilities_cache_lock:
             self._capabilities_cache.pop(server_name, None)
         self._mcp_skill_registries.pop(server_name, None)
+        self._mcp_skills.clear_server(server_name)
         self._app_integration_configs.pop(server_name, None)
         self._attachment_configs.pop(server_name, None)
         registry.clear_server_capabilities(server_name)
@@ -3769,13 +3784,73 @@ class MCPAggregator(ContextDependent):
         self,
         server_name: str,
         cursor: str | None = None,
+        *,
+        cache_mode: CacheMode = "use",
     ) -> ListSkillsResult:
         """List skills from one server via the SEP-2640 extension."""
-        return await aggregator_resources.list_skills(self, server_name, cursor=cursor)
+        return await aggregator_resources.list_skills(
+            self,
+            server_name,
+            cursor=cursor,
+            cache_mode=cache_mode,
+        )
 
-    async def get_skill(self, uri: str, server_name: str) -> GetSkillResult:
+    async def get_skill(
+        self,
+        uri: str,
+        server_name: str,
+        *,
+        cache_mode: CacheMode = "use",
+    ) -> GetSkillResult:
         """Get one skill entry from a specific server via SEP-2640."""
-        return await aggregator_resources.get_skill(self, uri, server_name)
+        return await aggregator_resources.get_skill(
+            self,
+            uri,
+            server_name,
+            cache_mode=cache_mode,
+        )
+
+    @property
+    def mcp_skills(self) -> McpSkillRuntimeManager:
+        """Runtime MCP Skills (SEP-2640) manager for this aggregator."""
+        return self._mcp_skills
+
+    def runtime_skills_policy(self, server_name: str) -> bool | Literal["static_only"]:
+        """Return the effective runtime MCP skills policy for ``server_name``."""
+        global_cfg = (
+            self.context.config.skills.mcp
+            if self.context is not None and self.context.config is not None
+            else None
+        )
+        if global_cfg is not None and not global_cfg.enabled:
+            return False
+        server_key = self._resolve_server_key(server_name)
+        server_cfg = self._get_server_config_for_cache(server_key)
+        server_policy: bool | Literal["static_only"] = (
+            server_cfg.skills if server_cfg is not None else True
+        )
+        if server_policy is False:
+            return False
+        if server_policy == "static_only" or (
+            global_cfg is not None and not global_cfg.allow_dynamic
+        ):
+            return "static_only"
+        return True
+
+    def skills_capable_servers(self) -> frozenset[str]:
+        """Return attached server display names that declared MCP Skills + Resources (cached only)."""
+        capable: set[str] = set()
+        for server_name in self.server_names:
+            if self.runtime_skills_policy(server_name) is False:
+                continue
+            caps = self.cached_capabilities(server_name)
+            if (
+                caps is not None
+                and caps.resources is not None
+                and server_supports_mcp_skills(caps)
+            ) or server_name in self._mcp_skill_registries:
+                capable.add(self.server_display_name(server_name))
+        return frozenset(capable)
 
     def _event_notification_owner(self) -> str:
         return f"aggregator:{id(self)}"

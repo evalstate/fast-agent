@@ -280,6 +280,12 @@ def _format_install_result(
             "that the skill is safe",
             style="dim yellow",
         )
+        content.append("\n")
+        content.append(
+            "note: local copy installed (advanced · not recommended — MCP skills are usable live "
+            "at runtime without installing locally)",
+            style="dim yellow",
+        )
     return content
 
 
@@ -310,6 +316,12 @@ def _format_skill_source_list(
         )
     )
     if source.ref.kind == "mcp":
+        content.append(
+            "Note: MCP skills are usable live at runtime without installing. Installing a local "
+            "copy via `/skills add` is advanced and not recommended.",
+            style="dim yellow",
+        )
+        content.append("\n")
         content.append(
             "Integrity checks compare downloaded files with server-supplied digests. "
             "They do not verify the server or publisher; review skills and use only "
@@ -435,7 +447,12 @@ def _format_compact_skill_catalog(
         content.append(f"Next: {next_command}", style="dim")
         content.append("\n")
     content.append("\n")
-    content.append(f"Install: {_skills_install_command(registry)}", style="dim")
+    install_line = f"Install: {_skills_install_command(registry)}"
+    if source.ref.kind == "mcp":
+        install_line += (
+            " (advanced · local copy; not recommended — MCP skills are usable live without installing)"
+        )
+    content.append(install_line, style="dim")
     return content
 
 

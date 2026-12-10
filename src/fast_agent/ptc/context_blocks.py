@@ -10,6 +10,7 @@ from fast_agent.constants import (
     FAST_AGENT_COMPACTION_CHANNEL,
     FAST_AGENT_PROVIDER_CHECKPOINT,
     MCP_EVENTS_BLOCK_META,
+    MCP_SKILLS_FINGERPRINT_META,
     MCP_TASKS_BLOCK_META,
     OPENAI_COMPACTION_ITEMS,
 )
@@ -69,13 +70,14 @@ def seen_tool_signatures(messages: Sequence[PromptMessageExtended]) -> frozenset
 
 
 def is_generated_ptc_context_block(block: ContentBlock) -> bool:
-    """Whether ``block`` is a generated context block (PTC roster/definitions or MCP events)."""
+    """Whether ``block`` is a generated context block (PTC roster/definitions, MCP events, or MCP skills)."""
     meta = block.meta
     return bool(meta) and (
         TOOL_SOURCES_FINGERPRINT_META in meta
         or TOOL_DEFINITIONS_META in meta
         or MCP_EVENTS_BLOCK_META in meta
         or MCP_TASKS_BLOCK_META in meta
+        or MCP_SKILLS_FINGERPRINT_META in meta
     )
 
 

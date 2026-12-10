@@ -253,10 +253,17 @@ async def list_skills(
     aggregator: "MCPAggregator",
     server_name: str,
     cursor: str | None = None,
+    *,
+    cache_mode: CacheMode = "use",
 ) -> ListSkillsResult:
     """List skills from one server via the SEP-2640 extension."""
     server_name = await _require_skills_server(aggregator, server_name)
-    return await list_skills_from_server(aggregator, server_name, cursor=cursor)
+    return await list_skills_from_server(
+        aggregator,
+        server_name,
+        cursor=cursor,
+        cache_mode=cache_mode,
+    )
 
 
 async def list_skills_from_server(
@@ -264,8 +271,10 @@ async def list_skills_from_server(
     server_name: str,
     *,
     cursor: str | None = None,
+    cache_mode: CacheMode = "use",
 ) -> ListSkillsResult:
     """Internal helper to call ``skills/list`` on a server."""
+    del cache_mode  # skills/list currently bypasses SDK response caching via send_request
     method_args = {"cursor": cursor} if cursor is not None else None
     return await aggregator._execute_on_server(
         server_name=server_name,
@@ -280,18 +289,23 @@ async def get_skill(
     aggregator: "MCPAggregator",
     uri: str,
     server_name: str,
+    *,
+    cache_mode: CacheMode = "use",
 ) -> GetSkillResult:
     """Get one skill entry from a specific server via SEP-2640."""
     server_name = await _require_skills_server(aggregator, server_name)
-    return await get_skill_from_server(aggregator, server_name, uri)
+    return await get_skill_from_server(aggregator, server_name, uri, cache_mode=cache_mode)
 
 
 async def get_skill_from_server(
     aggregator: "MCPAggregator",
     server_name: str,
     uri: str,
+    *,
+    cache_mode: CacheMode = "use",
 ) -> GetSkillResult:
     """Internal helper to call ``skills/get`` on a server."""
+    del cache_mode  # skills/get currently bypasses SDK response caching via send_request
     return await aggregator._execute_on_server(
         server_name=server_name,
         operation_type="skills/get",

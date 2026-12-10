@@ -47,12 +47,32 @@ from .shell import (
 )
 
 
+class McpSkillsRuntimeSettings(BaseModel):
+    """Configuration for runtime Skills over MCP (SEP-2640)."""
+
+    enabled: bool = True
+    """Expose runtime MCP skills (<fastagent:mcp-skills> + read_mcp_skill) from capable servers."""
+
+    allow_dynamic: bool = True
+    """Allow runtime loading of skills with `resources: "dynamic"`. Set False in strict environments."""
+
+    model_config = ConfigDict(extra="ignore")
+
+
 class SkillsSettings(BaseModel):
     """Configuration for the skills directory override."""
 
     directories: list[str] | None = None
     marketplace_url: str | None = None
     marketplace_urls: list[str] | None = None
+    mcp: McpSkillsRuntimeSettings = Field(default_factory=McpSkillsRuntimeSettings)
+
+    @field_validator("mcp", mode="before")
+    @classmethod
+    def _coerce_mcp_bool(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            return McpSkillsRuntimeSettings(enabled=value)
+        return value
 
     model_config = ConfigDict(extra="ignore")
 
