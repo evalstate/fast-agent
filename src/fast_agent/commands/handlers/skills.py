@@ -725,6 +725,34 @@ async def handle_list_skills(
         agent_name=agent_name,
     )
 
+    mcp_registries = []
+    try:
+        resolver = SkillSourceResolver(ctx, agent_name=agent_name)
+        mcp_registries = [
+            reg for reg in await resolver.mcp_registries() if getattr(reg, "skills", None)
+        ]
+    except Exception:
+        mcp_registries = []
+    if mcp_registries:
+        mcp_text = Text()
+        mcp_text.append("Live MCP skills (via read_mcp_skill):\n", style="bold")
+        for reg_idx, reg in enumerate(mcp_registries):
+            if reg_idx > 0:
+                mcp_text.append("\n")
+            mcp_text.append(f"  mcp:{reg.server_name}\n", style="bold cyan")
+            ordered = sorted(reg.skills, key=lambda s: (s.name.casefold(), s.uri))
+            for idx, skill in enumerate(ordered, 1):
+                mcp_text.append(f"    [{idx}] ", style="dim")
+                mcp_text.append(skill.name, style="bold")
+                if skill.description:
+                    mcp_text.append(f" — {skill.description}")
+                mcp_text.append(f"\n        {skill.uri}\n", style="dim")
+        outcome.add_message(
+            mcp_text,
+            right_info="skills",
+            agent_name=agent_name,
+        )
+
     agent_obj = cast("AgentProtocol", agent_obj)
     config = agent_obj.config
     if config.skills is not SKILLS_DEFAULT:
