@@ -40,11 +40,11 @@ if TYPE_CHECKING:
     from fast_agent.ui.mcp_display import _ChannelSummaryEntry
 
 
-INSPECT_WIDTH = 50
-_TIMELINE_BUCKETS = 20
+INSPECT_WIDTH = 70
+_TIMELINE_BUCKETS = 24
 _KEY_INDENT = "  "
-_KEY_WIDTH = 8
-_CONT_INDENT = " " * 12
+_KEY_WIDTH = 10
+_CONT_INDENT = " " * 14
 
 
 @dataclass(frozen=True, slots=True)
@@ -596,18 +596,18 @@ def _render_channels_section(
     muted_s = resolve_style("muted", no_color=no_color)
     text_s = resolve_style("text", no_color=no_color)
 
-    # Scale row: 12-cell prefix ("<arrow> <9-char> "), 20-cell window ("10m ... now"), 18-cell counters
+    # Scale row: 14-cell prefix ("<arrow> <11-char> "), 24-cell window ("12m ... now"), spacious counters
     scale = Text()
-    scale.append(" " * 12, style=muted_s)
+    scale.append(" " * 14, style=muted_s)
     pad_mid = max(1, _TIMELINE_BUCKETS - len(win_lbl) - 3)
     scale_span = f"{win_lbl}{' ' * pad_mid}now"[:_TIMELINE_BUCKETS]
     scale.append(f"{scale_span:<{_TIMELINE_BUCKETS}}", style=muted_s)
     if is_stdio:
-        scale.append("  messages", style=muted_s)
+        scale.append("   messages", style=muted_s)
     elif show_ping:
-        scale.append(" req resp ntf ping", style=muted_s)
+        scale.append("   req   resp  notif   ping", style=muted_s)
     else:
-        scale.append("  req  resp  ntf", style=muted_s)
+        scale.append("    req    resp   notif", style=muted_s)
     lines.append(_clamp50(scale))
 
     seen_kinds: set[str] = set()
@@ -623,7 +623,7 @@ def _render_channels_section(
         )
 
         row.append(arrow_ch, style=resolve_style(arrow_slot, no_color=no_color))
-        row.append(f" {short_lbl:<9} ", style=resolve_style(lbl_slot, no_color=no_color))
+        row.append(f" {short_lbl:<11} ", style=resolve_style(lbl_slot, no_color=no_color))
         row.append_text(
             _timeline_buckets_text(
                 entry.channel,
@@ -635,25 +635,25 @@ def _render_channels_section(
         )
 
         if dead_reason is not None:
-            row.append(f"  {dead_reason}", style=muted_s)
+            row.append(f"   {dead_reason}", style=muted_s)
         elif is_stdio:
             cnt = entry.channel.message_count if entry.channel else 0
             c_str = _compact_count(cnt) if cnt > 0 else "-"
-            row.append(f"  {c_str:>8}", style=text_s if cnt > 0 else muted_s)
+            row.append(f"   {c_str:>8}", style=text_s if cnt > 0 else muted_s)
         elif show_ping:
             ch = entry.channel
             rq = _compact_count(ch.request_count) if ch else "0"
             rs = _compact_count(ch.response_count) if ch else "0"
             nt = _compact_count(ch.notification_count) if ch else "0"
             pg = _compact_count(ch.ping_count) if (ch and ch.ping_count) else "-"
-            row.append(f" {rq:>3} {rs:>4} {nt:>3} ", style=text_s)
-            row.append(f"{pg:>4}", style=text_s if pg != "-" else muted_s)
+            row.append(f"  {rq:>4}   {rs:>4}   {nt:>4}  ", style=text_s)
+            row.append(f"{pg:>5}", style=text_s if pg != "-" else muted_s)
         else:
             ch = entry.channel
             rq = _compact_count(ch.request_count) if ch else "0"
             rs = _compact_count(ch.response_count) if ch else "0"
             nt = _compact_count(ch.notification_count) if ch else "0"
-            row.append(f" {rq:>4} {rs:>5} {nt:>4}", style=text_s)
+            row.append(f"  {rq:>5}   {rs:>5}   {nt:>5}", style=text_s)
         lines.append(_clamp50(row))
 
     if has_any_buckets:

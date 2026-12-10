@@ -663,6 +663,7 @@ def _layout_detail_lines(
     glyphs: GlyphSet,
     no_color: bool,
     is_drawer: bool,
+    full_pane: bool = False,
 ) -> list[Text]:
     """Lay out ``detail`` header and windowed content lines into ``(width, height)``."""
     if width <= 0 or height <= 0:
@@ -721,7 +722,8 @@ def _layout_detail_lines(
     visible_count = (content_h - 1) if needs_indicator else content_h
     max_scroll = max(0, len(all_lines) - visible_count)
     scroll = max(0, min(detail.scroll, max_scroll))
-    indent = "  " if is_drawer else ""
+    indent = "  " if (is_drawer or full_pane) else ""
+    scroll_hint = "↑↓ scroll" if full_pane else "Alt+↑↓"
 
     for ln in all_lines[scroll : scroll + visible_count]:
         if indent:
@@ -734,7 +736,7 @@ def _layout_detail_lines(
     if needs_indicator:
         remaining = max(0, len(all_lines) - (scroll + visible_count))
         if scroll == 0 and remaining > 0:
-            ind = f"{glyphs.elision} ↓{remaining} more · Alt+↑↓"
+            ind = f"{glyphs.elision} ↓{remaining} more · {scroll_hint}"
             if cell_len(f"{indent}{ind}") > width:
                 ind = f"{glyphs.elision} ↓{remaining} more"
         elif scroll > 0 and remaining > 0:
@@ -952,6 +954,22 @@ def layout_frame(
             )
         ]
         return [*top_lines, *drawer_lines[:avail_mid], *bottom_lines][:budget]
+
+    # Full-pane detail view (no list rows / split pane — uses the entire sheet width)
+    if not frame.rows and not frame.empty_message:
+        full_lines = [
+            (ln, False)
+            for ln in _layout_detail_lines(
+                frame.detail,
+                width=safe_cols,
+                height=avail_mid,
+                glyphs=g,
+                no_color=no_color,
+                is_drawer=False,
+                full_pane=True,
+            )
+        ]
+        return [*top_lines, *full_lines[:avail_mid], *bottom_lines][:budget]
 
     if cols >= 96:
         left_w = max(36, min(safe_cols - 34, int(safe_cols * 0.44)))

@@ -47,6 +47,8 @@ def _make_full_nuance_statuses() -> dict[str, ServerStatus]:
         is_connected=True,
         staleness_seconds=4.0,
         call_counts={"tools/call": 8, "tools/list": 1, "prompts/list": 1, "initialize": 1},
+        ping_ok_count=0,
+        ping_fail_count=0,
         instructions_available=True,
         instructions_enabled=True,
         instructions_included=True,
@@ -244,7 +246,10 @@ def test_mcp_server_sheet_responsive_widths_and_ansi16_discipline() -> None:
     sheet = McpServerSheet(statuses, template_expected=False)
     frame = sheet.frame()
     assert frame.summary == "3/4 connected · 1 attention · 1 offline"
+    assert frame.detail is None
+    assert frame.tall is False
 
+    # Normal full-width menu
     for cols in (110, 96, 72, 44):
         laid_out = layout_frame(frame, cols, max_rows=24, glyphs=UNICODE_GLYPHS, no_color=False)
         texts = [ln for ln, _ in laid_out]
@@ -255,6 +260,25 @@ def test_mcp_server_sheet_responsive_widths_and_ansi16_discipline() -> None:
         joined = "\n".join(ln.plain for ln in texts)
         assert "github" in joined
         assert "linear" in joined
+
+    # Full-pane activity view ('a') uses the whole pane without a split divider
+    sheet.handle(TextEvent("a"))
+    act_frame = sheet.frame()
+    assert act_frame.rows == ()
+    assert act_frame.detail is not None
+    assert act_frame.tall is True
+    assert act_frame.title == "mcp · github"
+    for cols in (110, 96, 72, 48):
+        laid_out = layout_frame(act_frame, cols, max_rows=28, glyphs=UNICODE_GLYPHS, no_color=False)
+        texts = [ln for ln, _ in laid_out]
+        assert all(cell_len(ln.plain) <= cols for ln in texts), f"Overflow at {cols} cols"
+        ansi = export_ansi16_lines(texts, cols=cols)
+        assert "38;2;" not in ansi
+        assert "48;2;" not in ansi
+        joined = "\n".join(ln.plain for ln in texts)
+        assert "│" not in joined
+        assert "connection" in joined
+        assert "channels" in joined
 
 
 def test_mcp_inspector_ascii_no_color_distinct_bucket_glyphs() -> None:
@@ -281,44 +305,74 @@ async def test_mcp_server_sheet_keys_navigation_copy_and_print() -> None:
         copy_fn=lambda text, label: (copied.append((text, label)), (True, f"copied {label}"))[1],
     )
 
+    # Opens in calm full-width menu mode (no split pane)
     f0 = sheet.frame()
-    assert f0.detail is not None
-    assert f0.detail.title == "github"
-    assert f0.detail.scroll == 0
+    assert f0.detail is None
+    assert f0.rows[0].label == "github"
 
-    # Tab jumps across section anchors and wraps
+    # Unfolding modern server suppresses 'ping: 0 ok / 0 fail' and tags activity row with 'a →'
+    sheet.handle(KeyEvent("enter"))
+    f_exp = sheet.frame()
+    act_rows = [r for r in f_exp.rows if r.key.startswith("srv:github:") and r.label == "activity"]
+    assert len(act_rows) == 1
+    assert "ping:" not in act_rows[0].meta
+    assert "tools/call 8" in act_rows[0].meta
+    assert act_rows[0].trail == "a →"
+
+    # Moving onto 'activity' child row and pressing Enter opens full-pane activity view
+    for _ in range(len(f_exp.rows)):
+        cur_row = sheet.frame().rows[sheet.frame().cursor]
+        if cur_row.label == "activity":
+            break
+        sheet.handle(KeyEvent("down"))
+    sheet.handle(KeyEvent("enter"))
+
+    f_act = sheet.frame()
+    assert f_act.rows == ()
+    assert f_act.detail is not None
+    assert f_act.title == "mcp · github"
+    assert f_act.detail.scroll == 0
+
+    # Tab jumps across section anchors and Shift+Tab jumps back
     sheet.handle(KeyEvent("tab"))
     d1 = sheet.frame().detail
-    assert d1 is not None
-    assert d1.scroll > 0
+    assert d1 is not None and d1.scroll > 0
     sheet.handle(KeyEvent("shift_tab"))
     d2 = sheet.frame().detail
-    assert d2 is not None
-    assert d2.scroll == 0
+    assert d2 is not None and d2.scroll == 0
 
-    # Moving to next server resets scroll
+    # Up/Down/PageDown scroll inside full-pane activity view; ']' cycles to next server
+    sheet.handle(KeyEvent("down"))
+    d_down = sheet.frame().detail
+    assert d_down is not None and d_down.scroll == 1
     sheet.handle(KeyEvent("pagedown"))
     d3 = sheet.frame().detail
-    assert d3 is not None
-    assert d3.scroll > 0
-    sheet.handle(KeyEvent("down"))
+    assert d3 is not None and d3.scroll > 1
+
+    sheet.handle(TextEvent("]"))
     f_linear = sheet.frame()
-    assert f_linear.detail is not None
-    assert f_linear.detail.title == "linear"
-    assert f_linear.detail.scroll == 0
+    assert f_linear.title == "mcp · linear"
+    assert f_linear.detail is not None and f_linear.detail.scroll == 0
 
-    # '?' toggles inspector pane off and back on
-    sheet.handle(TextEvent("?"))
-    assert sheet.frame().detail is None
-    sheet.handle(TextEvent("?"))
-    assert sheet.frame().detail is not None
-
-    # Ctrl+Y copies selected server's plain diagnostics
+    # Ctrl+Y copies selected server's plain diagnostics from inside activity view
     sheet.handle(KeyEvent("ctrl_y"))
     assert len(copied) == 1
     assert copied[0][1] == "linear diagnostics"
     assert "linear-mcp 0.9.2" in copied[0][0]
     assert sheet.frame().status == "copied linear diagnostics"
+
+    # 'a' or Esc returns cleanly to normal menu (does not exit sheet)
+    step_back = sheet.handle(KeyEvent("escape"))
+    assert step_back is not None and not step_back.done
+    assert sheet.frame().detail is None
+    assert sheet.frame().rows
+
+    # Pressing 'a' from normal menu opens full-pane activity view directly
+    sheet.handle(TextEvent("a"))
+    assert sheet.frame().detail is not None
+    assert sheet.frame().title == "mcp · linear"
+    sheet.handle(TextEvent("a"))
+    assert sheet.frame().detail is None
 
     # 'p' returns @print:<srv>; 'd' returns /mcp disconnect <srv>
     step_p = sheet.handle(TextEvent("p"))
