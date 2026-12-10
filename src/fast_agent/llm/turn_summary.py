@@ -98,7 +98,7 @@ def _token_totals(attempts: Sequence[TurnUsage]) -> _TokenTotals:
 class TurnSummary:
     """Everything a turn receipt shows, independent of any UI."""
 
-    # Turn delta: main + subagent + hc-child attempts new in this turn.
+    # Main-model turn token/tool totals (subagent & hc-worker costs roll into turn_cost/session_cost).
     input_tokens: int = 0
     cached_input_tokens: int = 0
     uncached_input_tokens: int = 0
@@ -110,6 +110,7 @@ class TurnSummary:
     tool_calls: int = 0
     hop_count: int = 0
     """Main-agent provider attempts in this turn."""
+    main_cost: PricedRollup = field(default_factory=lambda: aggregate_priced_attempts(()))
     turn_cost: PricedRollup = field(default_factory=lambda: aggregate_priced_attempts(()))
 
     # Session total: every main, subagent, and hc-child attempt so far.
@@ -178,6 +179,9 @@ class TurnSummary:
             cost_usd=self.turn_cost.cost_usd,
             cost_status=self.turn_cost.status,
             cost_is_approx=self.turn_cost.is_approx,
+            main_cost_usd=self.main_cost.cost_usd,
+            main_cost_status=self.main_cost.status,
+            main_cost_is_approx=self.main_cost.is_approx,
             session_cost_usd=self.session_cost.cost_usd,
             session_cost_status=self.session_cost.status,
             session_cost_is_approx=self.session_cost.is_approx,
@@ -272,28 +276,29 @@ def build_turn_summary(
 
     turn_attempts = [*main_turn_attempts, *subagent_turn_attempts, *hc_delta]
     session_attempts = [*all_main_attempts, *all_subagent_attempts, *all_hc]
-    turn = _token_totals(turn_attempts)
+    main = _token_totals(main_turn_attempts)
     session = _token_totals(session_attempts)
     if perf is None:
         perf = compute_turn_perf(turn_messages, main_turn_attempts, burst_ms=burst_ms)
 
     return TurnSummary(
-        input_tokens=turn.input_tokens,
-        cached_input_tokens=turn.cached_input_tokens,
-        uncached_input_tokens=turn.uncached_input_tokens,
-        cache_write_tokens=turn.cache_write_tokens,
+        input_tokens=main.input_tokens,
+        cached_input_tokens=main.cached_input_tokens,
+        uncached_input_tokens=main.uncached_input_tokens,
+        cache_write_tokens=main.cache_write_tokens,
         cache_hit_pct=(
-            turn.cached_input_tokens / turn.input_tokens * 100.0 if turn.input_tokens > 0 else None
+            main.cached_input_tokens / main.input_tokens * 100.0 if main.input_tokens > 0 else None
         ),
-        output_tokens=turn.output_tokens,
-        reasoning_tokens=turn.reasoning_tokens,
+        output_tokens=main.output_tokens,
+        reasoning_tokens=main.reasoning_tokens,
         reasoning_pct=(
-            turn.reasoning_tokens / turn.output_tokens * 100.0
-            if turn.output_tokens > 0 and turn.reasoning_tokens > 0
+            main.reasoning_tokens / main.output_tokens * 100.0
+            if main.output_tokens > 0 and main.reasoning_tokens > 0
             else None
         ),
-        tool_calls=turn.tool_calls,
+        tool_calls=main.tool_calls,
         hop_count=len(main_turn_attempts),
+        main_cost=aggregate_priced_attempts(main_turn_attempts),
         turn_cost=aggregate_priced_attempts(turn_attempts),
         session_cost=aggregate_priced_attempts(session_attempts),
         total_input_tokens=session.input_tokens,

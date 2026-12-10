@@ -467,6 +467,9 @@ class TurnReceiptItem:
     cost_usd: float | None = None
     cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
     cost_is_approx: bool = False
+    main_cost_usd: float | None = None
+    main_cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
+    main_cost_is_approx: bool = False
     session_cost_usd: float | None = None
     session_cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
     session_cost_is_approx: bool = False

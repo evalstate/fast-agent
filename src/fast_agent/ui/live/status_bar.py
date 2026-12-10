@@ -498,7 +498,7 @@ def _collect_gauge_tokens(
 
 
 def _collect_tdv_alert_str(world: WorldStateSnapshot) -> str:
-    """Build alert-only TDV chip (!T / !V / !D): empty string when healthy."""
+    """Build plain-language modality warning ('no vision' / 'no pdf' / 'no text'); empty when healthy."""
     tdv_alert_letters: set[str] = set()
     for raw_flag in world.tdv_alerts:
         norm = raw_flag.strip().lstrip("!").upper()
@@ -508,7 +508,8 @@ def _collect_tdv_alert_str(world: WorldStateSnapshot) -> str:
             tdv_alert_letters.add("V")
         elif norm in ("D", "DOC", "DOCUMENT", "PDF"):
             tdv_alert_letters.add("D")
-    sup_t, sup_v, sup_d = world.tdv_supported
+    # world.tdv_supported follows model_info.tdv_flags order: (Text, Document, Vision)
+    sup_t, sup_d, sup_v = world.tdv_supported
     for raw_kind in world.draft_attachment_kinds:
         k_low = raw_kind.strip().casefold()
         if k_low in ("image", "vision", "img") or k_low.startswith("image/"):
@@ -520,7 +521,8 @@ def _collect_tdv_alert_str(world: WorldStateSnapshot) -> str:
         elif k_low in ("text", "txt") or k_low.startswith("text/"):
             if not sup_t:
                 tdv_alert_letters.add("T")
-    return " ".join(f"!{ch}" for ch in ("T", "V", "D") if ch in tdv_alert_letters)
+    labels = {"T": "no text", "V": "no vision", "D": "no pdf"}
+    return " · ".join(labels[ch] for ch in ("T", "V", "D") if ch in tdv_alert_letters)
 
 
 def _build_status_bar_context(

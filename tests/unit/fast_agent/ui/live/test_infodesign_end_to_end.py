@@ -325,15 +325,16 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
     assert r1.cost_accruing is True
     assert r1.cost_usd is not None and r1.cost_usd > 0
 
-    min_lines = [ln.plain for ln in render_turn_receipt_lines(r1, cols=120, disclosure="minimal")]
-    assert len(min_lines) == 2
-    assert "≈$" in min_lines[0]
-    assert min_lines[0].rstrip().endswith("+")
-    assert "ctx 60%" in min_lines[0]
-    assert "⑂" in min_lines[1]
-    assert "1 subagent" in min_lines[1]
-    assert "reviewer" in min_lines[1]
-    assert "running" in min_lines[1]
+    # Tools/in/out remain main-model only (3 tools, 120.0k in, 400 out), while cost uses Option B 1-line sum!
+    assert r1.tool_calls == 3
+    assert r1.input_tokens == 120_000
+    assert r1.output_tokens == 400
+    min_lines = [ln.plain for ln in render_turn_receipt_lines(r1, cols=140, disclosure="minimal")]
+    assert len(min_lines) == 1
+    assert "3 tools · 120.0k in, 83% cached · 400 out · ctx 60%" in min_lines[0]
+    assert "+ 2 workers ≈$" in min_lines[0]
+    assert min_lines[0].rstrip().endswith("+)") or min_lines[0].rstrip().endswith("+")
+    assert "⑂" not in min_lines[0]
 
     calm_lines = [ln.plain for ln in render_turn_receipt_lines(r1, cols=120, disclosure="calm")]
     assert any("stream" in ln or "ttft" in ln for ln in calm_lines)

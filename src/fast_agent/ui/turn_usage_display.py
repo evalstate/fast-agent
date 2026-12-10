@@ -151,6 +151,7 @@ def receipt_cost_groups(
     include_session: bool = True,
     show_unpriced: bool = False,
     ascii_only: bool = False,
+    turn_breakdown: Sequence[ReceiptSegment] = (),
 ) -> list[list[ReceiptSegment]]:
     """Turn + session cost as separator-joined groups (``$0.05 of $0.94``, ``free`` · ``$0.94 session``)."""
     turn = receipt_money_segments(
@@ -175,8 +176,9 @@ def receipt_cost_groups(
             return [[*session, (" session", "muted")]]
         return [[("unpriced", "muted")]] if show_unpriced else []
 
+    turn_full = [*turn, *turn_breakdown] if turn_breakdown else turn
     if not session_valid or session_cost_usd is None:
-        return [turn]
+        return [turn_full]
     session = receipt_money_segments(
         session_cost_usd,
         session_cost_status,
@@ -185,10 +187,10 @@ def receipt_cost_groups(
         ascii_only=ascii_only,
     )
     if cost_status == "free":
-        return [turn, [*session, (" session", "muted")]]
+        return [turn_full, [*session, (" session", "muted")]]
     if session_cost_usd > (cost_usd or 0.0) + _SESSION_COST_EPSILON:
-        return [[*turn, (" of ", "muted"), *session]]
-    return [turn]
+        return [[*turn_full, (" of ", "muted"), *session]]
+    return [turn_full]
 
 
 def turn_usage_receipt_segments(usage: TurnUsageDisplay) -> list[ReceiptSegment]:

@@ -1663,7 +1663,6 @@ _RECEIPT_ROLE_STYLES: dict[ReceiptRole, str] = {
     "fail": "state.fail",
 }
 _RECEIPT_INDENT = "   "
-_RECEIPT_MAX_NAMED_DELEGATES = 3
 
 type _ReceiptField = list[ReceiptSegment]
 
@@ -1711,6 +1710,7 @@ def _receipt_headline_fields(
     *,
     compact_cache: bool,
     show_tools: bool,
+    show_worker_breakdown: bool = True,
     show_session: bool,
     show_unpriced: bool,
     ascii_only: bool,
@@ -1768,20 +1768,32 @@ def _receipt_headline_fields(
         else:
             fields.append([(f"ctx {pct_s}", "warn" if severity == "warn" else "critical")])
 
-    fields.extend(
-        receipt_cost_groups(
-            cost_usd=item.cost_usd,
-            cost_status=item.cost_status,
-            cost_is_approx=item.cost_is_approx,
-            session_cost_usd=item.session_cost_usd,
-            session_cost_status=item.session_cost_status,
-            session_cost_is_approx=item.session_cost_is_approx,
-            accruing=item.cost_accruing,
-            include_session=show_session,
-            show_unpriced=show_unpriced,
-            ascii_only=ascii_only,
-        )
+    breakdown = (
+        _worker_breakdown_segments(item, ascii_only=ascii_only)
+        if show_worker_breakdown and item.delegated
+        else ()
     )
+    cost_groups = receipt_cost_groups(
+        cost_usd=item.cost_usd,
+        cost_status=item.cost_status,
+        cost_is_approx=item.cost_is_approx,
+        session_cost_usd=item.session_cost_usd,
+        session_cost_status=item.session_cost_status,
+        session_cost_is_approx=item.session_cost_is_approx,
+        accruing=item.cost_accruing,
+        include_session=show_session,
+        show_unpriced=show_unpriced,
+        ascii_only=ascii_only,
+        turn_breakdown=breakdown,
+    )
+    fields.extend(cost_groups)
+    # When the turn has no priced cost at all, still surface active/completed worker count cleanly.
+    if item.delegated and (item.cost_status == "unpriced" or item.cost_usd is None) and item.cost_status != "free":
+        worker_count = _delegate_count(item.delegated)
+        running_count = _delegate_count([e for e in item.delegated if e.running])
+        noun = " worker" if worker_count == 1 else " workers"
+        suffix = " running" if running_count > 0 else ""
+        fields.append([(str(worker_count), "text"), (f"{noun}{suffix}", "muted")])
     return fields
 
 
@@ -1815,57 +1827,83 @@ def _delegate_total_money(
     )
 
 
-def _delegate_entry_field(
-    entry: DelegatedReceiptEntry, *, ascii_only: bool, mark_running: bool
-) -> _ReceiptField:
-    count = max(1, entry.count)
-    fld: _ReceiptField
-    if entry.kind == "subagent":
-        fld = [(str(count), "text"), (" subagent" if count == 1 else " subagents", "muted")]
-    else:
-        fld = [(entry.name or "worker", "muted")]
-        if count > 1:
-            fld.append((f" x{count}" if ascii_only else f" ×{count}", "muted"))
-    if mark_running and entry.running:
-        fld.append((" running", "muted"))
-    money = receipt_money_segments(
-        entry.cost_usd,
-        entry.cost_status,
-        entry.cost_is_approx,
-        entry.running,
-        ascii_only=ascii_only,
-    )
-    if money:
-        fld.append((" ", "muted"))
-        fld.extend(money)
-    return fld
+def _resolve_main_money(item: TurnReceiptItem, *, ascii_only: bool) -> list[ReceiptSegment]:
+    """Resolve the main model's own cost share for Option B parenthesized worker sum."""
+    if item.main_cost_status != "unpriced" or item.main_cost_usd is not None:
+        return receipt_money_segments(
+            item.main_cost_usd,
+            item.main_cost_status,
+            item.main_cost_is_approx,
+            False,
+            ascii_only=ascii_only,
+        )
+    if item.cost_usd is not None and item.cost_status in ("priced", "partial"):
+        delegated_sum = sum(
+            e.cost_usd or 0.0
+            for e in item.delegated
+            if e.cost_status in ("priced", "partial") and e.cost_usd is not None
+        )
+        rem = item.cost_usd - delegated_sum
+        if rem > 0.0001:
+            return receipt_money_segments(
+                rem,
+                "priced",
+                item.cost_is_approx,
+                False,
+                ascii_only=ascii_only,
+            )
+    return []
 
 
-def _receipt_delegation_fields(
-    entries: Sequence[DelegatedReceiptEntry], *, ascii_only: bool
-) -> list[_ReceiptField]:
-    if len(entries) == 1:
-        # A lone entry is its own total: never repeat the count and the name.
-        return [_delegate_entry_field(entries[0], ascii_only=ascii_only, mark_running=True)]
+def _worker_breakdown_segments(
+    item: TurnReceiptItem, *, ascii_only: bool
+) -> list[ReceiptSegment]:
+    """Option B parenthesized sum: `` ($1.35 + 7 workers $16.46)``."""
+    entries = item.delegated
+    if not entries:
+        return []
+    worker_count = _delegate_count(entries)
+    running_count = _delegate_count([e for e in entries if e.running])
+    noun = "worker" if worker_count == 1 else "workers"
+    worker_money = _delegate_total_money(entries, ascii_only=ascii_only)
+    main_money = _resolve_main_money(item, ascii_only=ascii_only)
 
-    running = [e for e in entries if e.running]
-    total = _delegate_count(running or entries)
-    noun = " running" if running else (" worker" if total == 1 else " workers")
-    lead: _ReceiptField = [(str(total), "text"), (noun, "muted")]
-    money = _delegate_total_money(entries, ascii_only=ascii_only)
-    if money:
-        lead.append((" ", "muted"))
-        lead.extend(money)
-
-    fields: list[_ReceiptField] = [lead]
-    fields.extend(
-        _delegate_entry_field(entry, ascii_only=ascii_only, mark_running=False)
-        for entry in entries[:_RECEIPT_MAX_NAMED_DELEGATES]
-    )
-    hidden = len(entries) - _RECEIPT_MAX_NAMED_DELEGATES
-    if hidden > 0:
-        fields.append([(f"+{hidden} more", "muted")])
-    return fields
+    if main_money and worker_money:
+        return [
+            (" (", "muted"),
+            *main_money,
+            (" + ", "muted"),
+            (str(worker_count), "text"),
+            (f" {noun} ", "muted"),
+            *worker_money,
+            (")", "muted"),
+        ]
+    if main_money and not worker_money:
+        if running_count > 0 and running_count == worker_count:
+            run_noun = "worker" if running_count == 1 else "workers"
+            return [
+                (" (", "muted"),
+                (str(running_count), "text"),
+                (f" {run_noun} running)", "muted"),
+            ]
+        segs: list[ReceiptSegment] = [
+            (" (", "muted"),
+            *main_money,
+            (" + ", "muted"),
+            (str(worker_count), "text"),
+            (f" {noun}", "muted"),
+        ]
+        if running_count > 0:
+            segs.append((" running", "muted"))
+        segs.append((")", "muted"))
+        return segs
+    if worker_money:
+        return [
+            (" (", "muted"),
+            (str(worker_count), "text"),
+            (f" {noun})", "muted"),
+        ]
+    return []
 
 
 def _receipt_perf_fields(
@@ -1954,16 +1992,18 @@ def render_turn_receipt_lines(
 
     # Shed the least important words first; whatever still overflows is truncated.
     headline: list[_ReceiptField] = []
-    for compact_cache, show_tools, show_session in (
-        (False, True, cols >= 52),
-        (True, True, cols >= 52),
-        (True, False, cols >= 52),
-        (True, False, False),
+    for compact_cache, show_tools, show_worker_breakdown, show_session in (
+        (False, True, True, cols >= 52),
+        (True, True, True, cols >= 52),
+        (True, False, True, cols >= 52),
+        (True, False, False, cols >= 52),
+        (True, False, False, False),
     ):
         headline = _receipt_headline_fields(
             item,
             compact_cache=compact_cache,
             show_tools=show_tools,
+            show_worker_breakdown=show_worker_breakdown,
             show_session=show_session,
             show_unpriced=show_detail,
             ascii_only=ascii_only,
@@ -1975,13 +2015,6 @@ def render_turn_receipt_lines(
         return _receipt_line(lead, fields, cols=cols, sep=sep, no_color=is_no_color)
 
     lines = [line((" - " if ascii_only else " ─ ", "edge"), headline)]
-    if item.delegated:
-        lines.append(
-            line(
-                (f"{_RECEIPT_INDENT}{'+' if ascii_only else '⑂'} ", "muted"),
-                _receipt_delegation_fields(item.delegated, ascii_only=ascii_only),
-            )
-        )
     if disclosure in ("calm", "detail"):
         perf = _receipt_perf_fields(item, show_detail=show_detail, ascii_only=ascii_only)
         if perf:

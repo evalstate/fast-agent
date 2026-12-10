@@ -516,7 +516,12 @@ def test_watermark_attributes_each_hc_attempt_to_exactly_one_turn() -> None:
         hc_children=[_child("c", [first, second, third])], watermark=watermark
     )
 
-    assert [s.input_tokens for s in (turn_one, preview, turn_two, turn_three)] == [100, 500, 500, 0]
+    # Main-model input_tokens stay 0 when only hc children ran; child deltas appear in delegated/turn_cost.
+    assert [s.input_tokens for s in (turn_one, preview, turn_two, turn_three)] == [0, 0, 0, 0]
+    assert [
+        sum(d.input_tokens for d in s.delegated)
+        for s in (turn_one, preview, turn_two, turn_three)
+    ] == [100, 500, 500, 0]
     assert turn_three.total_input_tokens == 600
     assert turn_three.delegated == ()
     assert watermark.to_dict() == {"c": 3}
@@ -572,17 +577,18 @@ def test_turn_summary_conserves_tokens_and_orders_delegated_rows() -> None:
         compaction_trigger_tokens=170_000,
     )
 
-    assert summary.input_tokens == 2000 + 300 + 400 + 40_000
+    assert summary.input_tokens == 2000
     assert summary.cached_input_tokens == 1500
     assert summary.cache_write_tokens == 100
-    assert summary.uncached_input_tokens == summary.input_tokens - 1600
-    assert summary.cache_hit_pct == pytest.approx(1500 / 42_700 * 100)
-    assert summary.output_tokens == 200 + 30 + 40 + 400
+    assert summary.uncached_input_tokens == 400
+    assert summary.cache_hit_pct == pytest.approx(1500 / 2000 * 100)
+    assert summary.output_tokens == 200
     assert summary.reasoning_tokens == 50
     assert summary.tool_calls == 2
-    assert summary.total_input_tokens == summary.input_tokens + 1000 + 10 + 5
+    assert summary.total_input_tokens == 2000 + 300 + 400 + 40_000 + 1000 + 10 + 5
     assert summary.total_cached_tokens == 1500
-    assert summary.total_output_tokens == summary.output_tokens + 100 + 1 + 5
+    assert summary.total_output_tokens == 200 + 30 + 40 + 400 + 100 + 1 + 5
+    assert summary.main_cost.cost_usd is not None
     assert summary.cost_accruing is True
     assert summary.turn_cost.status == "priced"
     assert summary.turn_cost.total_calls == 4
@@ -612,10 +618,11 @@ def test_turn_summary_conserves_tokens_and_orders_delegated_rows() -> None:
     assert receipt.ttft_s == 1.0
     assert receipt.output_tok_per_s == pytest.approx(200 / 3)
     assert receipt.tok_per_s_coverage == (1, 1)
-    assert receipt.reasoning_pct == pytest.approx(50 / 670 * 100)
+    assert receipt.reasoning_pct == pytest.approx(50 / 200 * 100)
     assert receipt.context_used_pct == pytest.approx(25.0)
     assert (receipt.context_tokens_used, receipt.context_window_max) == (50_000, 200_000)
     assert receipt.compaction_trigger_tokens == 170_000
+    assert receipt.main_cost_usd == summary.main_cost.cost_usd
     assert receipt.cost_usd == summary.turn_cost.cost_usd
     assert receipt.session_cost_usd == summary.session_cost.cost_usd
     assert (receipt.cost_status, receipt.session_cost_status) == ("priced", "priced")

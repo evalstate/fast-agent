@@ -773,7 +773,7 @@ def test_status_bar_alert_only_tdv_model_source_attachments_and_compaction() -> 
             expected_asc in render_status_bar(w, cols=120, glyphs=ASCII_GLYPHS, no_color=True).plain
         )
 
-    # 3. Alert-only !V from unsupported image draft + ▲2 + !mime (compaction is a toast, not a chip)
+    # 3. Plain-language 'no vision' from unsupported image draft + ▲2 + !mime (no cryptic '!V')
     alert_world = WorldStateSnapshot(
         model="gpt-oss-120b",
         context_used_pct=22.0,
@@ -785,14 +785,16 @@ def test_status_bar_alert_only_tdv_model_source_attachments_and_compaction() -> 
         phase="idle",
     )
     bar_alert = render_status_bar(alert_world, cols=120, glyphs=UNICODE_GLYPHS, no_color=True).plain
-    assert "!V" in bar_alert
+    assert "no vision" in bar_alert
+    assert "!V" not in bar_alert
     assert "▲2 !mime" in bar_alert
     assert "📎" not in bar_alert
     assert "compacted" not in bar_alert
 
     # ASCII mode uses att2
     bar_ascii = render_status_bar(alert_world, cols=120, glyphs=ASCII_GLYPHS, no_color=True).plain
-    assert "!V" in bar_ascii
+    assert "no vision" in bar_ascii
+    assert "!V" not in bar_ascii
     assert "att2 !mime" in bar_ascii
     assert "compacted" not in bar_ascii
 

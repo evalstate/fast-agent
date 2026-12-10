@@ -286,64 +286,117 @@ def test_detail_reports_unpriced_calls_and_explicit_cache_misses() -> None:
     assert "unpriced" not in _lines(item, disclosure="calm")[1]
 
 
-def test_single_delegate_is_not_repeated_as_a_total() -> None:
-    worker = _receipt(delegated=(DelegatedReceiptEntry("hc", "impl-mcp", 0.71, "priced"),))
-    subagent = _receipt(delegated=(DelegatedReceiptEntry("subagent", "explore", 0.08, "priced"),))
+def test_single_delegate_renders_inline_option_b_parenthesized_sum() -> None:
+    worker = _receipt(
+        tool_calls=22,
+        cost_usd=0.76,
+        main_cost_usd=0.05,
+        main_cost_status="priced",
+        session_cost_usd=1.94,
+        delegated=(DelegatedReceiptEntry("hc", "impl-mcp", 0.71, "priced"),),
+    )
+    subagent = _receipt(
+        tool_calls=22,
+        cost_usd=0.13,
+        main_cost_usd=0.05,
+        main_cost_status="priced",
+        session_cost_usd=1.94,
+        delegated=(DelegatedReceiptEntry("subagent", "explore", 0.08, "priced"),),
+    )
 
-    assert _lines(worker)[1] == "   ⑂ impl-mcp $0.71"
-    assert _lines(subagent)[1] == "   ⑂ 1 subagent $0.08"
-    assert _lines(subagent, ascii_only=True)[1] == "   + 1 subagent $0.08"
+    assert _lines(worker, cols=120) == [
+        " ─ 5.0s · 22 tools · 133.9k in, 99% cached · 179 out · ctx 13% · $0.76 ($0.05 + 1 worker $0.71) of $1.94"
+    ]
+    assert _lines(subagent, cols=120, ascii_only=True) == [
+        " - 5.0s . 22 tools . 133.9k in, 99% cached . 179 out . ctx 13% . $0.13 ($0.05 + 1 worker $0.08) of $1.94"
+    ]
 
 
-def test_delegation_line_shows_in_every_tier_with_total_and_named_entries() -> None:
+def test_multi_worker_option_b_sum_stays_one_line_without_worker_name_list() -> None:
     item = _receipt(
+        cost_usd=17.81,
+        cost_is_approx=True,
+        main_cost_usd=1.35,
+        main_cost_status="priced",
+        main_cost_is_approx=True,
+        session_cost_usd=22.22,
+        session_cost_is_approx=True,
         delegated=(
-            DelegatedReceiptEntry("hc", "impl-mcp", 0.71, "priced"),
-            DelegatedReceiptEntry("hc", "impl-a2a", 0.52, "priced"),
-            DelegatedReceiptEntry("subagent", "explore", 0.08, "priced"),
-        )
-    )
-    expected = "   ⑂ 3 workers $1.31 · impl-mcp $0.71 · impl-a2a $0.52 · 1 subagent $0.08"
-
-    for disclosure in ("minimal", "calm", "detail"):
-        assert _lines(item, disclosure=disclosure)[1] == expected
-
-
-def test_delegation_line_caps_named_entries() -> None:
-    entries = tuple(DelegatedReceiptEntry("hc", f"w{i}", 0.10, "priced") for i in range(5))
-
-    assert _lines(_receipt(delegated=entries))[1] == (
-        "   ⑂ 5 workers $0.50 · w0 $0.10 · w1 $0.10 · w2 $0.10 · +2 more"
+            DelegatedReceiptEntry("hc", "impl-telemetry", 5.64, "priced", True),
+            DelegatedReceiptEntry("hc", "impl-receipt", 3.84, "priced", True),
+            DelegatedReceiptEntry("hc", "impl-statusbar", 3.21, "priced", True),
+            DelegatedReceiptEntry("hc", "survey-a", 1.97, "priced", True),
+            DelegatedReceiptEntry("subagent", "3 subagents", 1.80, "priced", True, count=3),
+        ),
     )
 
+    min_lines = _lines(item, cols=140, disclosure="minimal")
+    assert len(min_lines) == 1
+    assert min_lines[0].endswith("≈$17.81 (≈$1.35 + 7 workers ≈$16.46) of ≈$22.22")
+    assert "⑂" not in min_lines[0]
+    assert "impl-telemetry" not in min_lines[0]
 
-def test_running_delegates_lead_with_an_accruing_total() -> None:
+
+def test_option_b_worker_breakdown_sheds_cleanly_on_narrow_terminals() -> None:
+    item = _receipt(
+        cost_usd=17.81,
+        cost_is_approx=True,
+        main_cost_usd=1.35,
+        main_cost_status="priced",
+        main_cost_is_approx=True,
+        session_cost_usd=22.22,
+        session_cost_is_approx=True,
+        delegated=(DelegatedReceiptEntry("hc", "w0", 16.46, "priced", True, count=7),),
+    )
+
+    narrow = _lines(item, cols=68, disclosure="minimal")[0]
+    assert "(≈$1.35" not in narrow
+    assert "≈$17.81 of ≈$22.22" in narrow
+
+
+def test_running_delegates_show_accruing_option_b_or_running_count() -> None:
     priced = _receipt(
+        cost_usd=1.28,
+        main_cost_usd=0.05,
+        main_cost_status="priced",
+        session_cost_usd=2.50,
+        cost_accruing=True,
         delegated=(
             DelegatedReceiptEntry("hc", "impl-mcp", 0.71, "priced", running=True),
             DelegatedReceiptEntry("hc", "impl-a2a", 0.52, "priced", running=True),
-        )
+        ),
     )
-    unpriced = _receipt(
+    just_launched = _receipt(
+        cost_usd=0.05,
+        main_cost_usd=0.05,
+        main_cost_status="priced",
+        session_cost_usd=0.94,
+        cost_accruing=True,
         delegated=(
             DelegatedReceiptEntry("hc", "impl-mcp", running=True),
             DelegatedReceiptEntry("hc", "impl-a2a", running=True),
-        )
+        ),
     )
 
-    assert _lines(priced)[1] == "   ⑂ 2 running $1.23+ · impl-mcp $0.71+ · impl-a2a $0.52+"
-    assert _lines(unpriced)[1] == "   ⑂ 2 running · impl-mcp · impl-a2a"
+    assert _lines(priced, cols=120)[0].endswith("$1.28+ ($0.05 + 2 workers $1.23+) of $2.50+")
+    assert _lines(just_launched, cols=120)[0].endswith("$0.05+ (2 workers running) of $0.94+")
 
 
 def test_partially_priced_delegation_total_is_a_floor() -> None:
     item = _receipt(
+        cost_usd=0.76,
+        cost_status="partial",
+        main_cost_usd=0.05,
+        main_cost_status="priced",
+        session_cost_usd=1.94,
+        session_cost_status="partial",
         delegated=(
             DelegatedReceiptEntry("hc", "impl-mcp", 0.71, "priced"),
             DelegatedReceiptEntry("hc", "local-model"),
-        )
+        ),
     )
 
-    assert _lines(item)[1] == "   ⑂ 2 workers ≥$0.71 · impl-mcp $0.71 · local-model"
+    assert _lines(item, cols=120)[0].endswith("≥$0.76 ($0.05 + 2 workers ≥$0.71) of ≥$1.94")
 
 
 def test_empty_receipt_renders_nothing() -> None:
@@ -410,14 +463,13 @@ def test_receipt_block_has_one_blank_line_around_and_none_inside() -> None:
 
     assert lines[start - 1] == ""
     assert lines[start - 2] != ""
-    assert [line[:9] for line in lines[start : start + 4]] == [
+    assert [line[:9] for line in lines[start : start + 3]] == [
         " ─ 5.0s ·",
-        "   ⑂ impl",
         "   3 call",
         "   cache ",
     ]
-    assert lines[start + 4] == ""
-    assert "next question" in lines[start + 5]
+    assert lines[start + 3] == ""
+    assert "next question" in lines[start + 4]
 
 
 def test_plugin_line_after_receipt_shares_a_single_blank_line() -> None:
@@ -462,11 +514,11 @@ def test_plugin_line_without_receipt_is_still_set_off_by_blank_lines() -> None:
 def test_receipt_widget_keeps_every_line_and_follows_disclosure() -> None:
     widget = build_item_widget(_multi_line_receipt(), disclosure="minimal")
     assert isinstance(widget, TurnReceiptWidget)
-    assert len(widget._render_for_width(100).plain.split("\n")) == 2
+    assert len(widget._render_for_width(100).plain.split("\n")) == 1
 
     widget.disclosure = "detail"
     rendered = widget._render_for_width(100).plain.split("\n")
-    assert [line[:9] for line in rendered] == [" ─ 5.0s ·", "   ⑂ impl", "   3 call", "   cache "]
+    assert [line[:9] for line in rendered] == [" ─ 5.0s ·", "   3 call", "   cache "]
 
 
 def test_plugin_post_turn_item_mounts_as_chrome_widget() -> None:

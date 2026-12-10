@@ -492,6 +492,35 @@ async def run_live_interactive(
         turn_started_mono = time.perf_counter()
 
         sid, stitle = _current_session_meta(session_manager, harness_session)
+        # Pre-seed watermark for pre-watermark resumed sessions so already-finished historical
+        # `hc` workers from prior runs do not lump into the new turn's delta.
+        wm_init_key = sid or "__ephemeral__"
+        if wm_init_key not in watermarks_by_session and turns_before > 0 and eff_sm is not None:
+            with suppress(Exception):
+                from fast_agent.llm.turn_summary import ReceiptWatermark
+                from fast_agent.session.snapshot import session_receipt_watermark
+                from fast_agent.session.subagent_runs import collect_hc_child_ledger_snapshots
+
+                cur_sess_init = eff_sm.current_session
+                persisted_init = (
+                    session_receipt_watermark(cur_sess_init) if cur_sess_init is not None else None
+                )
+                if (
+                    persisted_init is None
+                    and cur_sess_init is not None
+                    and hasattr(cur_sess_init, "load_snapshot_unlocked")
+                ):
+                    persisted_init = cur_sess_init.load_snapshot_unlocked().analysis.receipt_watermark
+                if not persisted_init:
+                    seeded = {
+                        child.child_session_id: len(child.attempts)
+                        for child in collect_hc_child_ledger_snapshots(
+                            eff_sm, parent_agent_name=target_agent
+                        )
+                        if not child.running and child.attempts
+                    }
+                    watermarks_by_session[wm_init_key] = ReceiptWatermark.from_dict(seeded)
+
         reducer.sync_world_from_provider(
             prompt_provider,
             target_agent,

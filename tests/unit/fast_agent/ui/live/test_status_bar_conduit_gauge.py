@@ -392,3 +392,32 @@ async def test_workbench_toasts_compaction_once_and_passes_scroll_state() -> Non
         assert "hf buckets" not in app._render_keybar().plain
         app._sticky_bottom = False
         assert "hf buckets" in app._render_keybar().plain
+
+
+def test_tdv_tuple_order_vision_true_document_false_does_not_false_alarm_on_image() -> None:
+    """`tdv_supported` is `(Text, Document, Vision)`; `(True, False, True)` must NOT warn on images."""
+    vision_model_world = WorldStateSnapshot(
+        model="gemini-4-carbon",
+        model_source="copilot",
+        tdv_supported=(True, False, True),
+        draft_attachment_count=1,
+        draft_attachment_kinds=("image/png",),
+        phase="idle",
+    )
+    bar_img = render_status_bar(vision_model_world, cols=120, no_color=True).plain
+    assert "no vision" not in bar_img
+    assert "!V" not in bar_img
+    assert "no pdf" not in bar_img
+
+    pdf_world = WorldStateSnapshot(
+        model="gemini-4-carbon",
+        model_source="copilot",
+        tdv_supported=(True, False, True),
+        draft_attachment_count=1,
+        draft_attachment_kinds=("application/pdf",),
+        phase="idle",
+    )
+    bar_pdf = render_status_bar(pdf_world, cols=120, no_color=True).plain
+    assert "no pdf" in bar_pdf
+    assert "!D" not in bar_pdf
+    assert "no vision" not in bar_pdf
