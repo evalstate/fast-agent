@@ -38,12 +38,14 @@ from fast_agent.ui.command_payloads import (
     ForkSessionCommand,
     HashAgentCommand,
     InterruptCommand,
+    ListSkillsCommand,
     ListToolsCommand,
     McpConnectCommand,
     ModelSwitchCommand,
     ResumeSessionCommand,
     ShellCommand,
     ShowMcpStatusCommand,
+    SkillsCommand,
     SwitchAgentCommand,
     SwitchSessionCommand,
     UnknownCommand,
@@ -72,9 +74,11 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
 
     from fast_agent.llm.usage_tracking import UsageAccumulator
+    from fast_agent.skills.models import SkillUpdateInfo
     from fast_agent.types import PromptMessageExtended
     from fast_agent.ui.live.composer_sheets import QueueSheet
     from fast_agent.ui.live.picker_sheets import ToolCapabilitySheet
+    from fast_agent.ui.live.skill_sheet import SkillCapabilitySheet
     from fast_agent.ui.tool_capabilities import ToolStagingResult
 
 
@@ -1315,10 +1319,13 @@ def _format_usage_report_markdown(agents: dict[str, object]) -> str:
     )
 
 
+_FALLBACK_STATIC_PROVIDER = StaticAgentProvider()
+
+
 def _resolve_agent_provider(prompt_provider: Any) -> AgentProvider:
     if prompt_provider is not None and hasattr(prompt_provider, "_agent"):
         return cast("AgentProvider", prompt_provider)
-    return StaticAgentProvider()
+    return _FALLBACK_STATIC_PROVIDER
 
 
 def _resolve_no_home(prompt_provider: Any) -> bool:
@@ -1740,7 +1747,7 @@ async def _emit_outcome(
         "handled": outcome.handled,
         "should_exit": bool(outcome.halt_loop),
         "switch_agent": outcome.switch_agent,
-        "send_message": outcome.direct_response,
+        "send_message": None,
         "buffer_prefill": outcome.buffer_prefill,
     }
     if extra:
@@ -3090,6 +3097,429 @@ async def _live_list_tools(payload: ListToolsCommand, args: _LiveDispatchArgs) -
     return out
 
 
+def _sync_after_skill_mutation(
+    *,
+    prompt_provider: Any,
+    current_agent: str,
+    reducer: Any | None,
+    managed_dir: Path | None = None,
+) -> None:
+    if reducer is not None:
+        if hasattr(reducer, "sync_world_from_provider"):
+            reducer.sync_world_from_provider(prompt_provider, current_agent)
+        if hasattr(reducer, "notify_file_mutated"):
+            reducer.notify_file_mutated(str(managed_dir) if managed_dir is not None else "")
+
+
+async def build_live_skill_capability_sheet(
+    context: CommandContext,
+    *,
+    prompt_provider: Any,
+    agent_name: str,
+    initial_tab: Literal["installed", "available", "registries"] = "installed",
+    initial_query: str = "",
+    registry_override: str | None = None,
+    reducer: Any | None = None,
+    is_turn_active: Callable[[], bool] | bool = False,
+) -> SkillCapabilitySheet:
+    """Build a unified ``SkillCapabilitySheet`` for interactive ``/skills`` workflows."""
+    from fast_agent.commands.handlers import skills as skills_handlers
+    from fast_agent.marketplace.update_status import is_update_applied
+    from fast_agent.skills.configuration import get_marketplace_url
+    from fast_agent.skills.operations import check_skill_updates, remove_local_skill
+    from fast_agent.skills.scope import resolve_skills_management_scope
+    from fast_agent.skills.source_resolver import SkillSourceResolver
+    from fast_agent.ui.live.skill_sheet import SkillCapabilitySheet
+    from fast_agent.ui.skill_capabilities import (
+        CatalogSkillEntry,
+        InstalledSkillEntry,
+        SkillCapabilityModel,
+        build_skill_capability_model,
+    )
+
+    def _resolve_agent_obj() -> Any:
+        if prompt_provider is not None and hasattr(prompt_provider, "_agent"):
+            with suppress(Exception):
+                return prompt_provider._agent(agent_name)
+        with suppress(Exception):
+            return context.agent_provider._agent(agent_name)
+        return None
+
+    settings = context.resolve_settings()
+    scope = resolve_skills_management_scope(settings)
+    managed_dir = scope.managed_directory
+    current_override: list[str | None] = [registry_override]
+    cached_updates: list[list[SkillUpdateInfo] | None] = [None]
+    catalog_was_loaded: list[bool] = [False]
+
+    async def _rebuild_model(
+        *,
+        load_catalog: bool = False,
+        updates: Sequence[SkillUpdateInfo] | None = None,
+    ) -> SkillCapabilityModel:
+        resolver = SkillSourceResolver(context, agent_name=agent_name)
+        mcp_registries: Sequence[Any] = ()
+        with suppress(Exception):
+            mcp_registries = await resolver.mcp_registries()
+
+        eff_settings = context.resolve_settings()
+        active_url = (
+            current_override[0]
+            or context.active_skill_source(agent_name)
+            or get_marketplace_url(eff_settings)
+        )
+        catalog_entries: Sequence[Any] | None = None
+        catalog_error: str | None = None
+        if load_catalog:
+            resolution = await resolver.active_source(override=current_override[0])
+            if resolution.source is None:
+                catalog_error = resolution.error or "Skill source is not available."
+            else:
+                try:
+                    catalog_entries = await resolution.source.list_skills()
+                    catalog_was_loaded[0] = True
+                except Exception as exc:
+                    catalog_error = f"Failed to load skills: {exc}"
+
+        return build_skill_capability_model(
+            settings=eff_settings,
+            agent_obj=_resolve_agent_obj(),
+            active_registry_url=active_url,
+            mcp_registries=mcp_registries,
+            catalog_entries=catalog_entries,
+            catalog_error=catalog_error,
+            updates=updates if updates is not None else cached_updates[0],
+        )
+
+    initial_model = await _rebuild_model(load_catalog=False)
+
+    async def _fetch_catalog() -> SkillCapabilityModel:
+        return await _rebuild_model(load_catalog=True)
+
+    async def _install_skill(
+        entry: CatalogSkillEntry,
+    ) -> tuple[bool, SkillCapabilityModel | None, str]:
+        resolver = SkillSourceResolver(context, agent_name=agent_name)
+        resolution = await resolver.active_source(override=current_override[0])
+        if resolution.source is None:
+            return (False, None, resolution.error or "Skill source is not available.")
+        try:
+            installed = await resolution.source.install_skill(
+                entry.name,
+                destination_root=managed_dir,
+            )
+        except Exception as exc:
+            return (False, None, f"Install failed: {exc}")
+
+        with suppress(Exception):
+            await skills_handlers._refresh_agent_skills(context, agent_name)
+        _sync_after_skill_mutation(
+            prompt_provider=prompt_provider,
+            current_agent=agent_name,
+            reducer=reducer,
+            managed_dir=managed_dir,
+        )
+        refreshed = await _rebuild_model(load_catalog=True)
+        extra_note = (
+            " · SHA-256 verified (unverified publisher)"
+            if resolution.source.ref.kind == "mcp"
+            else ""
+        )
+        return (True, refreshed, f"installed {installed.name}{extra_note}")
+
+    async def _remove_skill(
+        entry: InstalledSkillEntry,
+    ) -> tuple[bool, SkillCapabilityModel | None, str]:
+        try:
+            remove_local_skill(entry.skill_dir, destination_root=managed_dir)
+        except Exception as exc:
+            return (False, None, f"Remove failed: {exc}")
+
+        with suppress(Exception):
+            await skills_handlers._refresh_agent_skills(context, agent_name)
+        _sync_after_skill_mutation(
+            prompt_provider=prompt_provider,
+            current_agent=agent_name,
+            reducer=reducer,
+            managed_dir=managed_dir,
+        )
+        refreshed = await _rebuild_model(load_catalog=catalog_was_loaded[0])
+        return (True, refreshed, f"removed {entry.name}")
+
+    async def _check_updates() -> tuple[bool, SkillCapabilityModel | None, str]:
+        try:
+            raw = check_skill_updates(destination_root=managed_dir)
+            checked = await skills_handlers._check_skill_update_sources(
+                context, agent_name=agent_name, updates=raw
+            )
+        except Exception as exc:
+            return (False, None, f"Update check failed: {exc}")
+
+        cached_updates[0] = checked
+        refreshed = await _rebuild_model(load_catalog=catalog_was_loaded[0], updates=checked)
+        updatable = sum(1 for u in checked if u.status == "update_available")
+        dirty = sum(1 for u in checked if u.status in ("skipped_dirty", "local_modifications"))
+        if updatable:
+            msg = f"{updatable} update(s) available"
+            if dirty:
+                msg = f"{msg} · {dirty} dirty"
+        elif dirty:
+            msg = f"{dirty} skill(s) have local edits (press F to force)"
+        elif not checked:
+            msg = "no managed skills to check"
+        else:
+            msg = f"all {len(checked)} managed skill(s) up to date"
+        return (True, refreshed, msg)
+
+    async def _apply_update(
+        target: InstalledSkillEntry | None,
+        force: bool,
+    ) -> tuple[bool, SkillCapabilityModel | None, str]:
+        try:
+            raw = check_skill_updates(destination_root=managed_dir)
+            checked = await skills_handlers._check_skill_update_sources(
+                context, agent_name=agent_name, updates=raw
+            )
+            if target is not None:
+                selected = [u for u in checked if u.name.casefold() == target.name.casefold()]
+            else:
+                selected = [
+                    u
+                    for u in checked
+                    if u.status == "update_available"
+                    or (force and u.status in ("skipped_dirty", "local_modifications"))
+                ]
+            if not selected:
+                cached_updates[0] = checked
+                refreshed = await _rebuild_model(
+                    load_catalog=catalog_was_loaded[0], updates=checked
+                )
+                return (True, refreshed, "nothing to update")
+
+            applied = await skills_handlers._apply_skill_update_sources(
+                context,
+                agent_name=agent_name,
+                updates=selected,
+                force=force,
+            )
+        except Exception as exc:
+            return (False, None, f"Update failed: {exc}")
+
+        applied_n = sum(1 for r in applied if is_update_applied(r.status))
+        if applied_n > 0:
+            with suppress(Exception):
+                await skills_handlers._refresh_agent_skills(context, agent_name)
+            _sync_after_skill_mutation(
+                prompt_provider=prompt_provider,
+                current_agent=agent_name,
+                reducer=reducer,
+                managed_dir=managed_dir,
+            )
+        post_raw = check_skill_updates(destination_root=managed_dir)
+        post_checked = await skills_handlers._check_skill_update_sources(
+            context, agent_name=agent_name, updates=post_raw
+        )
+        cached_updates[0] = post_checked
+        refreshed = await _rebuild_model(load_catalog=catalog_was_loaded[0], updates=post_checked)
+        if target is not None and applied:
+            st = applied[0].status
+            if is_update_applied(st):
+                return (True, refreshed, f"updated {target.name}")
+            detail = applied[0].detail or st
+            return (False, refreshed, f"{target.name}: {detail}")
+        return (True, refreshed, f"updated {applied_n} skill(s)")
+
+    async def _set_registry(selector: str) -> tuple[bool, SkillCapabilityModel | None, str]:
+        silent_ctx = CommandContext(
+            agent_provider=context.agent_provider,
+            current_agent_name=agent_name,
+            io=LiveCommandIO(store=None, agent_name=agent_name),
+            settings=context.resolve_settings(),
+            no_home=context.no_home,
+            persist_skill_source_overrides=context.persist_skill_source_overrides,
+        )
+        out = await skills_handlers.handle_set_skills_registry(
+            silent_ctx,
+            agent_name=agent_name,
+            argument=selector,
+        )
+        err_msgs = [
+            m.plain_text().strip()
+            for m in out.messages
+            if m.channel in ("error", "warning") and m.plain_text().strip()
+        ]
+        if err_msgs:
+            return (False, None, err_msgs[0].splitlines()[0])
+
+        current_override[0] = None
+        refreshed = await _rebuild_model(load_catalog=True)
+        return (
+            True,
+            refreshed,
+            f"registry set to {refreshed.active_registry_display} · {refreshed.catalog_count} skills",
+        )
+
+    async def _reload() -> SkillCapabilityModel:
+        with suppress(Exception):
+            await skills_handlers._refresh_agent_skills(context, agent_name)
+        _sync_after_skill_mutation(
+            prompt_provider=prompt_provider,
+            current_agent=agent_name,
+            reducer=reducer,
+            managed_dir=managed_dir,
+        )
+        return await _rebuild_model(load_catalog=catalog_was_loaded[0])
+
+    turn_active_fn: Callable[[], bool] = (
+        is_turn_active if callable(is_turn_active) else (lambda: bool(is_turn_active))
+    )
+    return SkillCapabilitySheet(
+        initial_model,
+        initial_tab=initial_tab,
+        initial_query=initial_query,
+        fetch_catalog_fn=_fetch_catalog,
+        install_skill_fn=_install_skill,
+        remove_skill_fn=_remove_skill,
+        check_updates_fn=_check_updates,
+        apply_update_fn=_apply_update,
+        set_registry_fn=_set_registry,
+        reload_fn=_reload,
+        is_turn_active=turn_active_fn,
+    )
+
+
+async def _run_live_skill_sheet(
+    args: _LiveDispatchArgs,
+    *,
+    initial_tab: Literal["installed", "available", "registries"] = "installed",
+    initial_query: str = "",
+    registry_override: str | None = None,
+) -> CommandOutcome:
+    from fast_agent.ui.live.skill_sheet import SkillSheetResult
+
+    assert isinstance(args.context.io, LiveCommandIO)
+    sheet = await build_live_skill_capability_sheet(
+        args.context,
+        prompt_provider=args.prompt_provider,
+        agent_name=args.current_agent,
+        initial_tab=initial_tab,
+        initial_query=initial_query,
+        registry_override=registry_override,
+        reducer=args.reducer,
+        is_turn_active=args.is_turn_active_fn,
+    )
+    res = await args.context.io.run_sheet(sheet)
+    outcome = CommandOutcome()
+    if isinstance(res, SkillSheetResult):
+        if res.buffer_prefill:
+            outcome.buffer_prefill = res.buffer_prefill
+        if res.message:
+            outcome.add_message(res.message, channel="info", right_info="skills")
+    return outcome
+
+
+async def _live_skills_command(
+    payload: SkillsCommand,
+    args: _LiveDispatchArgs,
+) -> CommandOutcome | None:
+    from fast_agent.commands.command_catalog import normalize_command_action
+    from fast_agent.commands.handlers._marketplace_argument_parsing import (
+        optional_selector,
+        parse_add_argument,
+    )
+    from fast_agent.commands.handlers._marketplace_common import is_help_flag
+    from fast_agent.skills.command_support import parse_skills_catalog_options
+
+    raw_action = (payload.action or "list").strip()
+    raw_arg = payload.argument
+    act = normalize_command_action("skills", raw_action) or raw_action.lower()
+
+    if (
+        not is_help_flag(raw_action)
+        and not is_help_flag(raw_arg)
+        and isinstance(args.context.io, LiveCommandIO)
+        and args.context.io.has_sheet_host
+    ):
+        if act == "list" and not (raw_arg or "").strip():
+            return await _run_live_skill_sheet(args, initial_tab="installed")
+
+        if act == "available":
+            opts = parse_skills_catalog_options(raw_arg)
+            if (
+                opts.error is None
+                and not opts.argument
+                and opts.output == "auto"
+                and not opts.page_explicit
+                and opts.limit is None
+            ):
+                return await _run_live_skill_sheet(
+                    args,
+                    initial_tab="available",
+                    registry_override=opts.registry,
+                )
+
+        if act == "search":
+            opts = parse_skills_catalog_options(raw_arg)
+            if (
+                opts.error is None
+                and opts.output == "auto"
+                and not opts.page_explicit
+                and opts.limit is None
+            ):
+                return await _run_live_skill_sheet(
+                    args,
+                    initial_tab="available",
+                    initial_query=opts.argument,
+                    registry_override=opts.registry,
+                )
+
+        if act == "registry" and optional_selector(raw_arg) is None:
+            return await _run_live_skill_sheet(args, initial_tab="registries")
+
+        if act == "add":
+            add_opts = parse_add_argument(raw_arg, allow_force=False)
+            if add_opts.error is None and add_opts.selector is None and add_opts.skills_dir is None:
+                return await _run_live_skill_sheet(
+                    args,
+                    initial_tab="available",
+                    registry_override=add_opts.registry,
+                )
+
+        if act == "remove":
+            rm_opts = parse_add_argument(raw_arg, allow_registry=False, allow_force=False)
+            if rm_opts.error is None and rm_opts.selector is None and rm_opts.skills_dir is None:
+                return await _run_live_skill_sheet(args, initial_tab="installed")
+
+    out = await dispatch_standard_command_payload(
+        payload,
+        context=args.context,
+        prompt_provider=args.prompt_provider,
+        current_agent=args.current_agent,
+        quiet_send_func=args.quiet_send_func,
+        on_agents_refreshed=lambda res: _refresh_live_agents(
+            args.prompt_provider, args.current_agent, res, args.meta
+        ),
+    )
+    if (
+        out is not None
+        and act in ("add", "remove", "update")
+        and not any(m.channel == "error" for m in out.messages)
+    ):
+        _sync_after_skill_mutation(
+            prompt_provider=args.prompt_provider,
+            current_agent=args.current_agent,
+            reducer=args.reducer,
+        )
+    return out
+
+
+async def _live_list_skills(
+    _payload: ListSkillsCommand,
+    args: _LiveDispatchArgs,
+) -> CommandOutcome | None:
+    return await _live_skills_command(SkillsCommand(action="list", argument=None), args)
+
+
 async def _live_attach(payload: AttachCommand, args: _LiveDispatchArgs) -> CommandOutcome:
     outcome = CommandOutcome()
     if payload.error:
@@ -3522,7 +3952,9 @@ _LIVE_PAYLOAD_OVERRIDES: dict[type[CommandPayload], _LivePayloadHandler] = {
     ShowMcpStatusCommand: _live_show_mcp_status,
     McpConnectCommand: _live_mcp_connect,
     EventsCommand: _live_events,
+    ListSkillsCommand: _live_list_skills,
     ListToolsCommand: _live_list_tools,
+    SkillsCommand: _live_skills_command,
     ModelSwitchCommand: _live_model_switch,
     AttachCommand: _live_attach,
     A2ACommand: _live_a2a,

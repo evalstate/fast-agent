@@ -3419,9 +3419,12 @@ async def test_live_badge_scroll_up_while_busy_causes_zero_reflows(
         assert badge.display is False
         assert "↓ live (End)" in str(badge.render())
 
-        # First upward scroll shows the badge (single display transition)
+        # First upward scroll shows the badge (single display transition); let the
+        # 60Hz compositor flush its initial display-toggle layout before tracking.
         assert app._scroll_transcript_by(-3.0) is True
-        await pilot.pause()
+        await pilot.pause(0.05)
+        if app.screen._layout_required:
+            app.screen._refresh_layout()
         assert badge.display is True
         assert app._sticky_bottom is False
 

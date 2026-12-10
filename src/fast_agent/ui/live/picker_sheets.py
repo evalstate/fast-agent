@@ -1652,6 +1652,15 @@ class McpServerSheet:
                     return SheetStep()
                 if ch == "t":
                     return SheetStep(done=True, result="/tools")
+                if ch == "s":
+                    srv = self._current_server_name()
+                    if (
+                        srv is not None
+                        and self._statuses.get(srv)
+                        and self._statuses[srv].mcp_skills_enabled
+                    ):
+                        return SheetStep(done=True, result=f"/skills available --registry {srv}")
+                    return SheetStep(done=True, result="/skills")
                 if ch == "e":
                     return SheetStep(done=True, result="/events select")
                 return SheetStep()
@@ -1716,6 +1725,15 @@ class McpServerSheet:
                 return SheetStep()
             if ch == "t":
                 return SheetStep(done=True, result="/tools")
+            if ch == "s":
+                srv = self._current_server_name()
+                if (
+                    srv is not None
+                    and self._statuses.get(srv)
+                    and self._statuses[srv].mcp_skills_enabled
+                ):
+                    return SheetStep(done=True, result=f"/skills available --registry {srv}")
+                return SheetStep(done=True, result="/skills")
             if ch == "e":
                 return SheetStep(done=True, result="/events select")
             if ch == "c":

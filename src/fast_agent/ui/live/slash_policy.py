@@ -30,7 +30,23 @@ _ALWAYS_IMMEDIATE_HEADS: frozenset[str] = frozenset(
 _IMMEDIATE_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "/mcp": frozenset({"", "status", "list"}),
     "/tools": frozenset({"", "select", "add", "list", "view", "ptc", "cache"}),
-    "/skills": frozenset({"", "list"}),
+    "/skills": frozenset(
+        {
+            "",
+            "list",
+            "help",
+            "--help",
+            "-h",
+            "?",
+            "available",
+            "marketplace",
+            "browse",
+            "search",
+            "find",
+            "registry",
+            "source",
+        }
+    ),
     "/sessions": frozenset({"", "list"}),
     "/session": frozenset({"", "list"}),
     "/history": frozenset({"", "overview", "show", "detail", "review"}),
@@ -93,6 +109,9 @@ def classify_live_slash_input(
     if head == "/tools" and sub == "cache":
         sub2 = parts[2].lower() if len(parts) > 2 else ""
         return "IMMEDIATE" if sub2 in ("", "status") else "DEFER"
+
+    if head == "/skills" and sub in ("registry", "source"):
+        return "IMMEDIATE" if len(parts) == 2 else "DEFER"
 
     if head == "/model":
         if len(parts) == 1:

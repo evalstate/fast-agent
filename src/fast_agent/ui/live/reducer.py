@@ -794,6 +794,13 @@ class ActivityReducer:
         if listener not in self._file_mutated_listeners:
             self._file_mutated_listeners.append(listener)
 
+    def notify_file_mutated(self, path: str = "") -> None:
+        for listener in list(self._file_mutated_listeners):
+            try:
+                listener(path)
+            except Exception:
+                pass
+
     def _maybe_record_touched_file(self, tool_name: str, args: Mapping[str, Any] | None) -> None:
         if (
             not self._file_touched_listeners and not self._file_mutated_listeners

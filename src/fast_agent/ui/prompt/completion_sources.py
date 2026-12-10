@@ -740,6 +740,15 @@ def _session_command_completions(
     return _subcommand_completions(partial, SESSION_COMMAND_COMPLETION_DESCRIPTIONS)
 
 
+def _previous_argument_token(argument: str) -> str:
+    tokens = argument.split()
+    if argument.endswith(" ") and tokens:
+        return tokens[-1]
+    if len(tokens) >= 2:
+        return tokens[-2]
+    return ""
+
+
 def _catalog_hint_action(
     command_name: str,
     action_name: str,
@@ -748,10 +757,23 @@ def _catalog_hint_action(
     extra_hints: tuple[tuple[str, str], ...] = (),
 ) -> MarketplaceCompletionHandler:
     def _handler(
-        _completer: "AgentCompleter",
+        completer: "AgentCompleter",
         argument: str,
         results: list[Completion],
     ) -> list[Completion]:
+        prev_tok = _previous_argument_token(argument)
+        cur_tok = _current_argument_token(argument)
+        if command_name == "skills" and prev_tok in ("--registry", "-r"):
+            return _extend_registry_completions(
+                completer,
+                cur_tok,
+                results,
+                registry_completions=completer._complete_skill_registries(cur_tok),
+                include_paths=True,
+            )
+        if command_name == "skills" and prev_tok == "--skills-dir":
+            results.extend(completer._complete_registry_paths(cur_tok))
+            return results
         results.extend(_catalog_option_completions(command_name, action_name, argument))
         if not argument:
             if signature_kind is not None:

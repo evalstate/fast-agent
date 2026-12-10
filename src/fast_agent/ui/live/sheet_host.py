@@ -1152,6 +1152,11 @@ class SheetHost(Generic[T]):
         bind_finish = getattr(sheet, "set_finish_callback", None)
         if callable(bind_finish):
             bind_finish(self.finish)
+        init_effect_fn = getattr(sheet, "initial_effect", None)
+        if callable(init_effect_fn):
+            init_eff = init_effect_fn()
+            if init_eff is not None:
+                self._spawn_effect(init_eff)
 
     def _on_arm_expired(self) -> None:
         self._arm_timer = None
