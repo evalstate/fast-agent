@@ -304,7 +304,11 @@ def list_openrouter_model_specs_sync(
     if _normalize_base_url(base_url) == DEFAULT_OPENROUTER_BASE_URL:
         # Curate suggestions only; discovery still registers every model's metadata
         # so explicit legacy requests retain their gateway limits and capabilities.
-        current_minimax = ("minimax/minimax-m3.1-flash:free", "minimax/minimax-m4", "minimax/minimax-m3")
+        current_minimax = (
+            "minimax/minimax-m3.1-flash:free",
+            "minimax/minimax-m4",
+            "minimax/minimax-m3",
+        )
         minimax_text = [
             entry
             for entry in models
