@@ -299,9 +299,10 @@ def test_header_ribbon_receipt_sandbox_and_inspector_polish() -> None:
     assert receipt is not None
     receipt.wall_time_s = 2.4
     receipt.context_used_pct = 24.0
-    rec_s = render_item_parts(receipt, cols=68, no_color=True)[0].text.plain
+    rec_Text = render_item_parts(receipt, cols=68, no_color=False)[0].text
+    rec_s = rec_Text.plain
     assert "ctx 24%" in rec_s
-    assert "cache miss" in rec_s
+    assert "48% cached" in rec_s or "(48%)" in rec_s
     assert "!bust" not in rec_s
 
     # Inspector uses req, includes think column when reasoning_tokens > 0, omits empty provider

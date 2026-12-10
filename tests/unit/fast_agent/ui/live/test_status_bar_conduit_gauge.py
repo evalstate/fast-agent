@@ -316,7 +316,7 @@ def test_active_bar_shows_step_detail_and_clock_without_a_live_row() -> None:
     # Only the user's prompt exists so far: nothing above the bar narrates the step.
     turn = _turn(UserPromptItem(item_id="u1", turn_id="t1", text="go"))
     thinking = _bar(_active_world("", phase="thinking"), turn=turn, tick=0).plain
-    assert "· thinking 4.20s · 00:13" in thinking
+    assert "· thinking 4s · 00:13" in thinking
 
     # A step that started with the turn has no separate clock worth showing.
     fresh = _active_world("", phase="thinking")
@@ -324,7 +324,7 @@ def test_active_bar_shows_step_detail_and_clock_without_a_live_row() -> None:
     assert "· thinking · 00:13" in _bar(fresh, turn=turn, tick=0).plain
 
     bare = _bar(_active_world("2 calls running"), turn=turn, tick=0).plain
-    assert "· running 2 calls 4.20s · 00:13" in bare
+    assert "· running 2 calls 4s · 00:13" in bare
 
 
 def test_active_bar_restores_step_detail_when_scrolled_up() -> None:
@@ -333,7 +333,7 @@ def test_active_bar_restores_step_detail_when_scrolled_up() -> None:
     sticky = _bar(world, turn=turn, tick=0).plain
     scrolled = _bar(world, turn=turn, tick=0, scrolled_up=True).plain
     assert "hf buckets" not in sticky
-    assert "· running hf buckets 4.20s · 00:13" in scrolled
+    assert "· running hf buckets 4s · 00:13" in scrolled
 
 
 def test_stream_session_toasts_compaction_once() -> None:

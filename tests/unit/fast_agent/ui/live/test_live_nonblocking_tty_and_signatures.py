@@ -450,7 +450,7 @@ def test_stream_session_exact_hardware_cursor_and_ptc_inline_image(
         sr_mod.current_spinner_tick = orig_tick_fn
     assert vt.cursor_visible is False
     screen_text = "\n".join(vt.non_empty_lines())
-    assert screen_text.count("▏") == 1 and "· running · sandbox 1" in screen_text, (
+    assert screen_text.count("▏") == 1 and "· running · 00:" in screen_text, (
         f"Expected exactly 1 diffuse_cloud spinner in the bottom status conduit, got:\n{screen_text}"
     )
 

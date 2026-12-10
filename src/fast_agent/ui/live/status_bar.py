@@ -830,7 +830,7 @@ def _render_active_status_bar(
         clean_detail = _compact_step_detail(world.phase_detail, phase_word)
         step_elapsed = max(0.0, now - world.phase_started_at)
         if step_elapsed >= 1.0 and abs(turn_elapsed - step_elapsed) >= 1.0:
-            step_str = _fmt_duration(step_elapsed, omit_tiny=True)
+            step_str = _format_wait_elapsed(step_elapsed)
 
     def _build_active_left(
         *,

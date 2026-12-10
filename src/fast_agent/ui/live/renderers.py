@@ -1736,7 +1736,7 @@ def _receipt_headline_fields(
             (" in", "muted"),
         ]
         pct = item.cache_hit_pct
-        if pct is not None and (item.cached_input_tokens > 0 or item.cache_busted):
+        if pct is not None and (item.cached_input_tokens > 0 or pct > 0 or item.cache_busted):
             if item.cache_busted and item.cached_input_tokens == 0:
                 in_field.append((" (miss)" if compact_cache else ", cache miss", "warn"))
             else:
