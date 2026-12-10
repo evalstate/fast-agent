@@ -416,9 +416,24 @@ class ImageBlockItem:
     role: Literal["user", "assistant"] = "assistant"
 
 
+@dataclass(frozen=True, slots=True)
+class DelegatedReceiptEntry:
+    """Per-worker or subagent attribution row for the end-of-turn receipt."""
+
+    kind: Literal["subagent", "hc"]
+    name: str
+    cost_usd: float | None = None
+    cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
+    cost_is_approx: bool = False
+    input_tokens: int = 0
+    output_tokens: int = 0
+    running: bool = False
+    count: int = 1
+
+
 @dataclass(slots=True)
 class TurnReceiptItem:
-    """Compact 1-line inference receipt sealing a turn."""
+    """Compact end-of-turn receipt sealing a turn (tokens, context, perf, cost & delegated rollup)."""
 
     item_id: str
     turn_id: str
@@ -427,6 +442,7 @@ class TurnReceiptItem:
     tool_calls: int = 0
     input_tokens: int = 0
     cached_input_tokens: int = 0
+    uncached_input_tokens: int = 0
     cache_write_tokens: int = 0
     cache_hit_pct: float | None = None
     cache_busted: bool = False
@@ -434,11 +450,42 @@ class TurnReceiptItem:
     reasoning_tokens: int = 0
     reasoning_pct: float | None = None
     ttft_s: float | None = None
+    ttft_min_s: float | None = None
+    ttft_max_s: float | None = None
     output_tok_per_s: float | None = None
+    tok_per_s_coverage: tuple[int, int] | None = None
+    wait_s: float | None = None
+    stream_s: float | None = None
+    tools_s: float | None = None
+    process_s: float | None = None
+    other_s: float | None = None
     context_used_pct: float | None = None
+    context_tokens_used: int | None = None
+    context_window_max: int | None = None
+    compaction_trigger_tokens: int | None = None
+    compaction_auto: bool = True
     cost_usd: float | None = None
+    cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
+    cost_is_approx: bool = False
+    session_cost_usd: float | None = None
+    session_cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
+    session_cost_is_approx: bool = False
+    cost_accruing: bool = False
+    unpriced_calls: int = 0
+    delegated: tuple[DelegatedReceiptEntry, ...] = ()
     cancelled: bool = False
     error_summary: str | None = None
+
+
+@dataclass(slots=True)
+class PluginPostTurnItem:
+    """Custom post-turn text emitted by a plugin (rendered cleanly after the turn receipt, not as assistant prose)."""
+
+    item_id: str
+    turn_id: str
+    text: str
+    plugin_name: str = ""
+
 
 
 type TranscriptItem = (
@@ -452,6 +499,7 @@ type TranscriptItem = (
     | AssistantProseItem
     | ImageBlockItem
     | TurnReceiptItem
+    | PluginPostTurnItem
 )
 
 
@@ -574,10 +622,14 @@ class WorldStateSnapshot:
     context_tokens_used: int = 0
     context_window_max: int | None = None
     context_used_pct: float | None = None
+    compaction_trigger_tokens: int | None = None
+    compaction_auto: bool = True
     total_input_tokens: int = 0
     total_cached_tokens: int = 0
     total_output_tokens: int = 0
     total_cost_usd: float = 0.0
+    total_cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
+    total_cost_is_approx: bool = False
     cache_warm_remaining_s: float | None = None
     cache_warm_state: Literal["off", "active", "failed"] = "off"
     cache_warm_lapses_at: float | None = None
