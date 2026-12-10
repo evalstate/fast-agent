@@ -1668,7 +1668,7 @@ class ReasoningWidget(ExpandableCard):
             self._hovered,
             is_focused,
             self._tick if item.streaming else 0,
-            _flashing_cursor_visible() if (item.streaming and show_body) else False,
+            _flashing_cursor_visible() if item.streaming else False,
         )
 
     def compose(self) -> ComposeResult:

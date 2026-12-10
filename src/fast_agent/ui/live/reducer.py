@@ -640,6 +640,15 @@ def _first_meaningful_line(text: str, *, max_len: int = 120) -> str:
     return ""
 
 
+def _reasoning_summary(text: str, *, max_len: int = 100) -> str:
+    parts = [
+        cleaned
+        for line in text.lstrip()[:400].splitlines()
+        if (cleaned := line.replace("**", "").strip().strip("#*-•>_` ").strip())
+    ]
+    return " ".join(" ".join(parts).split())[:max_len]
+
+
 def extract_sandbox_code_arg(tool_args: dict[str, Any] | None) -> str:
     """Extract Python source from ``exec_sandbox`` args (``code`` or freeform input field)."""
     if not tool_args:
@@ -2170,8 +2179,8 @@ class ActivityReducer:
             self.store.register_item(turn, item)
 
         item.text += clean_delta
-        if not item.summary_line:
-            item.summary_line = _first_meaningful_line(item.text, max_len=100)
+        if len(item.summary_line) < 100:
+            item.summary_line = _reasoning_summary(item.text, max_len=100)
         self.set_phase("thinking")
         return item
 
@@ -2202,7 +2211,7 @@ class ActivityReducer:
             self.store.register_item(turn, item)
 
         item.text = clean_text
-        item.summary_line = _first_meaningful_line(item.text, max_len=100)
+        item.summary_line = _reasoning_summary(item.text, max_len=100)
         self.set_phase("thinking")
         return item
 
@@ -2228,7 +2237,7 @@ class ActivityReducer:
         item.streaming = False
         if token_count is not None:
             item.token_count = token_count
-        item.summary_line = _first_meaningful_line(item.text, max_len=100)
+        item.summary_line = _reasoning_summary(item.text, max_len=100)
         item.expanded = self.reasoning_mode == "show"
         self.store.notify()
         return item

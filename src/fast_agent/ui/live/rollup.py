@@ -24,7 +24,12 @@ from fast_agent.ui.live.model import (
     TranscriptItem,
     parse_hc_shell_commands,
 )
-from fast_agent.ui.live.status_bar import _fit_line, _fmt_duration, _fmt_tokens
+from fast_agent.ui.live.status_bar import (
+    _fit_line,
+    _fmt_duration,
+    _fmt_tokens,
+    append_streaming_cursor,
+)
 from fast_agent.ui.live.styles import (
     ASCII_GLYPHS,
     GlyphSet,
@@ -1414,6 +1419,11 @@ def _thought_step_row(
         if clean_sum and not open_:
             row.append(sep, style=muted)
             row.append(clean_sum, style=muted_emph)
+        if not open_:
+            fitted = _fit_line(row, max(1, cols - 2))
+            fitted.append(" ")
+            append_streaming_cursor(fitted, glyphs=g, no_color=no_color)
+            return fitted
     else:
         row.append(f"{g.thought} ", style=muted)
         dur = (
@@ -1584,7 +1594,10 @@ def render_minimal_machinery_rollup(
         t_row = Text("  ")
         t_row.append(f"{st.active_glyph} ", style=st.run_s)
         t_row.append(thought_streaming_summary, style=st.muted)
-        st.rows.append(_fit_line(t_row, st.cols))
+        fitted = _fit_line(t_row, max(1, st.cols - 2))
+        fitted.append(" ")
+        append_streaming_cursor(fitted, glyphs=g, no_color=is_no_color)
+        st.rows.append(fitted)
 
     if not interactive or not st.rows:
         return st.rows

@@ -1182,3 +1182,50 @@ def test_renderer_polish_40col_diff_bg_start_failed_read_and_narrow_status() -> 
     bar_34_a = render_status_bar(narrow_world, cols=34, glyphs=ASCII_GLYPHS, no_color=True).plain
     assert "▲2!" in bar_34_u
     assert "att2!" in bar_34_a
+
+
+def test_streaming_reasoning_summary_grows_single_line_and_shows_flashing_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Streaming reasoning updates summary across chunks, collapses whitespace, and flashes cursor."""
+    from fast_agent.ui.live.reducer import ActivityReducer
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("design it")
+
+    item = reducer.append_reasoning("I'm going to design this")
+    assert item is not None
+    assert item.summary_line == "I'm going to design this"
+
+    reducer.append_reasoning("\n\nwith   clean\twhitespace and more words.")
+    assert item.summary_line == "I'm going to design this with clean whitespace and more words."
+
+    # Flashing cursor appears on collapsed streaming header & minimal rollup when blink phase is on
+    monkeypatch.setattr("fast_agent.ui.live.status_bar._flashing_cursor_visible", lambda: True)
+    step_on = render_step_rows(
+        item, cols=60, open_=False, interactive=False, glyphs=UNICODE_GLYPHS, no_color=True
+    )[0].plain
+    rollup_on = render_minimal_machinery_rollup(
+        [item], cols=60, glyphs=UNICODE_GLYPHS, no_color=True
+    )[0].plain
+    assert step_on.endswith(f" {UNICODE_GLYPHS.stream_cursor}")
+    assert rollup_on.endswith(f" {UNICODE_GLYPHS.stream_cursor}")
+
+    # Off-phase replaces the cursor dot with a space (stable width, no trailing dot)
+    monkeypatch.setattr("fast_agent.ui.live.status_bar._flashing_cursor_visible", lambda: False)
+    step_off = render_step_rows(
+        item, cols=60, open_=False, interactive=False, glyphs=UNICODE_GLYPHS, no_color=True
+    )[0].plain
+    rollup_off = render_minimal_machinery_rollup(
+        [item], cols=60, glyphs=UNICODE_GLYPHS, no_color=True
+    )[0].plain
+    assert not step_off.endswith(UNICODE_GLYPHS.stream_cursor)
+    assert not rollup_off.endswith(UNICODE_GLYPHS.stream_cursor)
+
+    # Expanded header omits the cursor (body renders it instead)
+    monkeypatch.setattr("fast_agent.ui.live.status_bar._flashing_cursor_visible", lambda: True)
+    step_open = render_step_rows(
+        item, cols=60, open_=True, interactive=False, glyphs=UNICODE_GLYPHS, no_color=True
+    )[0].plain
+    assert not step_open.endswith(UNICODE_GLYPHS.stream_cursor)
