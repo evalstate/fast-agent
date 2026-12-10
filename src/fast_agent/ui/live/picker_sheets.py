@@ -1211,31 +1211,12 @@ class EventsPickerSheet:
         return SheetStep()
 
 
-def _plain_server_capabilities(status: ServerStatus) -> list[str]:
-    """Translate ``ServerStatus`` capabilities into plain words (never cryptic ``Sch✓`` codes)."""
-    caps: list[str] = []
-    sc = status.server_capabilities
-    if sc is not None:
-        if getattr(sc, "tools", None) is not None:
-            caps.append("tools")
-        if getattr(sc, "resources", None) is not None:
-            caps.append("resources")
-        if getattr(sc, "prompts", None) is not None:
-            caps.append("prompts")
-        if getattr(sc, "logging", None) is not None:
-            caps.append("logs")
-    if status.mcp_events_enabled:
-        caps.append("events")
-    if status.mcp_tasks_enabled:
-        caps.append("tasks")
-    if status.mcp_skills_enabled:
-        caps.append("skills")
-    return caps
-
-
 def _server_detail_lines(status: ServerStatus) -> list[tuple[str, str]]:
-    """Build ``(label, meta)`` child detail rows for an expanded ``ServerStatus``."""
+    """Build compact ``(label, meta)`` child rows when a server row is unfolded (<48-col fallback)."""
     details: list[tuple[str, str]] = []
+    if status.error_message:
+        details.append(("error", status.error_message.strip()))
+
     impl_parts: list[str] = []
     if status.implementation_name:
         impl = status.implementation_name
@@ -1281,14 +1262,11 @@ def _server_detail_lines(status: ServerStatus) -> list[tuple[str, str]]:
         if active_ev is not None:
             details.append(("events", f"{active_ev} active subscription(s)"))
 
-    if status.error_message:
-        details.append(("error", status.error_message.strip()))
-
     return details
 
 
 class McpServerSheet:
-    """Foldable ``fx``-style live ``/mcp`` inspector sheet."""
+    """Split-pane & foldable live ``/mcp`` technical inspector sheet."""
 
     def __init__(
         self,
@@ -1296,16 +1274,22 @@ class McpServerSheet:
         *,
         refresh_status: Callable[[], Awaitable[dict[str, ServerStatus]]] | None = None,
         reconnect_server: Callable[[str], Awaitable[str | None]] | None = None,
+        template_expected: bool = False,
+        copy_fn: Callable[[str, str], tuple[bool, str]] | None = None,
     ) -> None:
         self._statuses: dict[str, ServerStatus] = dict(statuses)
         self._refresh_status = refresh_status
         self._reconnect_server = reconnect_server
+        self._template_expected = template_expected
+        self._copy_fn = copy_fn
         self._expanded: set[str] = {
             name
             for name, st in self._statuses.items()
             if st.is_connected is False or bool(st.error_message)
         }
         self._cursor = 0
+        self._detail_scroll = 0
+        self._show_detail = True
         self._status_msg = ""
         self._status_kind: Literal["info", "warning", "error"] = "info"
 
@@ -1325,6 +1309,17 @@ class McpServerSheet:
         idx = max(0, min(self._cursor, len(entries) - 1))
         return entries[idx][0]
 
+    def _move_cursor(self, new_idx: int) -> None:
+        entries = self._visible_entries()
+        if not entries:
+            self._cursor = 0
+            self._detail_scroll = 0
+            return
+        prev_srv = self._current_server_name()
+        self._cursor = max(0, min(len(entries) - 1, new_idx))
+        if self._current_server_name() != prev_srv:
+            self._detail_scroll = 0
+
     def _collapse_server(self, srv: str) -> None:
         if srv in self._expanded:
             self._expanded.remove(srv)
@@ -1339,8 +1334,77 @@ class McpServerSheet:
         else:
             self._expanded.add(srv)
 
+    def _build_inspections(self, glyphs: Any) -> dict[str, Any]:
+        from fast_agent.ui.live.mcp_inspector import build_mcp_inspection
+
+        return {
+            name: build_mcp_inspection(
+                name,
+                st,
+                template_expected=self._template_expected,
+                glyphs=glyphs,
+            )
+            for name, st in self._statuses.items()
+        }
+
+    def _scroll_detail(self, delta: int) -> None:
+        srv = self._current_server_name()
+        if srv is None or srv not in self._statuses:
+            return
+        from fast_agent.ui.live.mcp_inspector import build_mcp_inspection
+
+        insp = build_mcp_inspection(
+            srv,
+            self._statuses[srv],
+            template_expected=self._template_expected,
+        )
+        max_scroll = max(0, len(insp.lines) - 1)
+        self._detail_scroll = max(0, min(max_scroll, self._detail_scroll + delta))
+
+    def _jump_section(self, direction: int) -> None:
+        srv = self._current_server_name()
+        if srv is None or srv not in self._statuses:
+            return
+        from fast_agent.ui.live.mcp_inspector import build_mcp_inspection
+
+        insp = build_mcp_inspection(
+            srv,
+            self._statuses[srv],
+            template_expected=self._template_expected,
+        )
+        anchors = insp.anchors
+        if not anchors:
+            return
+        if direction > 0:
+            nxt = [a for a in anchors if a > self._detail_scroll]
+            self._detail_scroll = nxt[0] if nxt else anchors[0]
+        else:
+            prv = [a for a in anchors if a < self._detail_scroll]
+            self._detail_scroll = prv[-1] if prv else anchors[-1]
+
+    def _copy_diagnostics(self) -> SheetStep[str | None]:
+        srv = self._current_server_name()
+        if srv is None or srv not in self._statuses:
+            return SheetStep()
+        from fast_agent.ui.live.clipboard import copy_text_with_fallback_file
+        from fast_agent.ui.live.mcp_inspector import render_mcp_report_text
+
+        report = render_mcp_report_text(
+            self._statuses,
+            template_expected=self._template_expected,
+            only=srv,
+        )
+        label = f"{srv} diagnostics"
+        if self._copy_fn is not None:
+            ok, msg = self._copy_fn(report, label)
+        else:
+            ok, msg = copy_text_with_fallback_file(report, label=label)
+        self._status_msg = msg
+        self._status_kind = "info" if ok or msg.startswith("saved to ") else "error"
+        return SheetStep()
+
     def on_effect_error(self, exc: Exception) -> None:
-        self._status_msg = f"Reconnect failed: {exc}"
+        self._status_msg = f"Action failed: {exc}"
         self._status_kind = "error"
 
     def frame(self) -> SheetFrame:
@@ -1351,33 +1415,68 @@ class McpServerSheet:
         else:
             self._cursor = 0
 
-        connected_n = sum(1 for st in self._statuses.values() if st.is_connected is not False)
+        inspections = self._build_inspections(g)
         total_n = len(self._statuses)
-        summary = f"{connected_n}/{total_n} connected" if total_n else "no servers"
+        connected_n = sum(1 for st in self._statuses.values() if st.is_connected is not False)
+        offline_n = sum(1 for st in self._statuses.values() if st.is_connected is False)
+        attention_n = sum(
+            1
+            for name, insp in inspections.items()
+            if self._statuses[name].is_connected is not False and insp.attention_count > 0
+        )
+
+        if not total_n:
+            summary = "no servers"
+        else:
+            sum_parts = [f"{connected_n}/{total_n} connected"]
+            if attention_n:
+                sum_parts.append(f"{attention_n} attention")
+            if offline_n:
+                sum_parts.append(f"{offline_n} offline")
+            summary = " · ".join(sum_parts)
 
         rows: list[SheetRow] = []
         for idx, (srv_name, st, det) in enumerate(entries):
             if det is None:
                 is_exp = srv_name in self._expanded
-                if st.is_connected is False or st.error_message:
+                insp = inspections[srv_name]
+                if insp.failed:
                     glyph = g.fail
                     slot = "state.fail"
+                    meta_slot = "state.fail"
+                elif insp.attention_count > 0:
+                    glyph = g.needs_you
+                    slot = "state.attention"
+                    meta_slot = "state.warn_dim"
                 elif st.is_connected is True:
                     glyph = g.done_dot
                     slot = "state.ok_tick"
+                    meta_slot = "muted"
                 else:
                     glyph = g.idle
                     slot = "muted"
+                    meta_slot = "muted"
+
                 transport = st.transport or "stdio"
-                caps = _plain_server_capabilities(st)
-                if caps:
-                    caps_txt = " ".join(caps)
-                elif st.is_connected is False:
-                    caps_txt = "disconnected"
-                elif st.is_connected is True:
-                    caps_txt = "connected"
+                total_calls = sum(st.call_counts.values()) if st.call_counts else 0
+                if insp.failed:
+                    if st.reconnect_count:
+                        r_w = "reconnect" if st.reconnect_count == 1 else "reconnects"
+                        row_meta = f"{insp.health} · {st.reconnect_count} {r_w}"
+                    else:
+                        row_meta = insp.health
+                elif insp.attention_count > 0:
+                    lead_issue = insp.first_issue or insp.health
+                    extra = f" · +{insp.attention_count - 1}" if insp.attention_count > 1 else ""
+                    row_meta = f"{lead_issue}{extra}"
                 else:
-                    caps_txt = "idle"
+                    c_sfx = (
+                        f" · {total_calls} call{'s' if total_calls != 1 else ''}"
+                        if total_calls > 0
+                        else ""
+                    )
+                    row_meta = f"{insp.health}{c_sfx}"
+
                 rows.append(
                     SheetRow(
                         key=f"srv:{srv_name}",
@@ -1387,7 +1486,8 @@ class McpServerSheet:
                         state_slot=slot,
                         badge=transport,
                         badge_slot="muted",
-                        meta=caps_txt,
+                        meta=row_meta,
+                        meta_slot=meta_slot,
                     )
                 )
             else:
@@ -1407,14 +1507,32 @@ class McpServerSheet:
                     )
                 )
 
+        detail: SheetDetail | None = None
+        cur_srv = self._current_server_name()
+        if self._show_detail and cur_srv is not None and cur_srv in inspections:
+            cur_insp = inspections[cur_srv]
+            clamped_scroll = max(0, min(max(0, len(cur_insp.lines) - 1), self._detail_scroll))
+            detail = SheetDetail(
+                lines=cur_insp.lines,
+                title=cur_insp.title,
+                meta=cur_insp.meta,
+                scroll=clamped_scroll,
+            )
+
         return SheetFrame(
             title="mcp servers",
             summary=summary,
             rows=tuple(rows),
             cursor=self._cursor,
+            detail=detail,
+            tall=True,
+            preview_share=0.56,
             status=self._status_msg,
             status_kind=self._status_kind,
-            hints="↑↓ move · Enter/Space fold · r reconnect · t tools · e events · c connect · Esc close",
+            hints=(
+                "↑↓ server · Tab section · PgDn scroll · r reconnect · d disconnect "
+                "· Ctrl+Y copy · p print · ? pane · Esc close"
+            ),
             empty_message="no MCP servers attached — press c to /connect one",
         )
 
@@ -1423,7 +1541,11 @@ class McpServerSheet:
         entries = self._visible_entries()
 
         if isinstance(event, TextEvent):
-            ch = event.text.lower()
+            raw_ch = event.text
+            if raw_ch == "?":
+                self._show_detail = not self._show_detail
+                return SheetStep()
+            ch = raw_ch.lower()
             if ch == " ":
                 srv = self._current_server_name()
                 if srv is not None:
@@ -1441,6 +1563,16 @@ class McpServerSheet:
                 return SheetStep(done=True, result="/events select")
             if ch == "c":
                 return SheetStep(done=True, result="/connect")
+            if ch == "d":
+                srv = self._current_server_name()
+                if srv is not None:
+                    return SheetStep(done=True, result=f"/mcp disconnect {srv}")
+                return SheetStep()
+            if ch == "p":
+                srv = self._current_server_name()
+                if srv is not None:
+                    return SheetStep(done=True, result=f"@print:{srv}")
+                return SheetStep()
             if ch == "r":
                 srv = self._current_server_name()
                 if srv is None:
@@ -1466,6 +1598,39 @@ class McpServerSheet:
             name = event.name
             if name in ("escape", "ctrl_c", "ctrl_d"):
                 return SheetStep(done=True, result=None)
+            if name == "ctrl_y":
+                return self._copy_diagnostics()
+            if name == "ctrl_r":
+                if self._refresh_status is None:
+                    return SheetStep()
+                self._status_msg = "refreshing…"
+                self._status_kind = "info"
+
+                async def _do_refresh() -> None:
+                    assert self._refresh_status is not None
+                    self._statuses = await self._refresh_status()
+                    self._status_msg = "refreshed"
+                    self._status_kind = "info"
+
+                return SheetStep(effect=_do_refresh)
+            if name == "tab":
+                self._jump_section(1)
+                return SheetStep()
+            if name == "shift_tab":
+                self._jump_section(-1)
+                return SheetStep()
+            if name in ("pagedown", "alt_pagedown"):
+                self._scroll_detail(_DETAIL_PAGE_STEP)
+                return SheetStep()
+            if name in ("pageup", "alt_pageup"):
+                self._scroll_detail(-_DETAIL_PAGE_STEP)
+                return SheetStep()
+            if name == "alt_down":
+                self._scroll_detail(_DETAIL_LINE_STEP)
+                return SheetStep()
+            if name == "alt_up":
+                self._scroll_detail(-_DETAIL_LINE_STEP)
+                return SheetStep()
             if name in ("enter", "space"):
                 srv = self._current_server_name()
                 if srv is not None:
@@ -1482,15 +1647,15 @@ class McpServerSheet:
                     self._collapse_server(srv)
                 return SheetStep()
             if name == "up" and entries:
-                self._cursor = max(0, self._cursor - 1)
+                self._move_cursor(self._cursor - 1)
                 return SheetStep()
             if name == "down" and entries:
-                self._cursor = min(len(entries) - 1, self._cursor + 1)
+                self._move_cursor(self._cursor + 1)
                 return SheetStep()
             if name == "home":
-                self._cursor = 0
+                self._move_cursor(0)
                 return SheetStep()
             if name == "end" and entries:
-                self._cursor = len(entries) - 1
+                self._move_cursor(len(entries) - 1)
                 return SheetStep()
         return SheetStep()

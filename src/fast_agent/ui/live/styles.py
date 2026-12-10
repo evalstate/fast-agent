@@ -82,6 +82,10 @@ LIVE_STYLES: dict[str, str] = {
     "syntax.decorator": "cyan",
     "syntax.operator": "cyan",
     "syntax.sandbox_call": "bold blue",
+    "mcp.req": "yellow",
+    "mcp.resp": "blue",
+    "mcp.notif": "cyan",
+    "mcp.ping": "dim green",
 }
 
 AGENT_IDENTITY_HUES: tuple[str, ...] = ("green", "cyan", "yellow", "magenta", "blue")

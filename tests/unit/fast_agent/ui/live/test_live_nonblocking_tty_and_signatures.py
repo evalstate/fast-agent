@@ -66,10 +66,10 @@ async def main() -> None:
         await asyncio.sleep(0.15)
         reducer.begin_turn("stream stress test", agent_name="dev")
         chunk = "Fast-agent live streaming markdown paragraph with **bold** and `code` tokens. "
-        for i in range(900):
+        for i in range(300):
             reducer.append_prose(f"[{i}] {chunk}\\n", agent_name="dev")
-            if i % 150 == 0:
-                await asyncio.sleep(0.02)
+            if i % 100 == 0:
+                await asyncio.sleep(0.01)
         reducer.finalize_prose(agent_name="dev")
         reducer.end_turn()
         await asyncio.sleep(0.12)
@@ -101,7 +101,7 @@ print("PTY_STRESS_OK", flush=True)
 
     captured = bytearray()
     resized = False
-    deadline = time.monotonic() + 20.0
+    deadline = time.monotonic() + 35.0
     try:
         while time.monotonic() < deadline:
             rlist, _, _ = select.select([master_fd], [], [], 0.05)

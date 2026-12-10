@@ -2933,7 +2933,7 @@ class ActivityReducer:
         if turn is None:
             return False
         for item in reversed(turn.items):
-            if isinstance(item, AssistantProseItem):
+            if isinstance(item, AssistantProseItem) and item.rich_text is None:
                 merged = list(item.footer_chips)
                 changed = False
                 for chip in clean_chips:
@@ -3129,6 +3129,7 @@ class ActivityReducer:
         text: Text,
         *,
         agent_name: str = "agent",
+        copyable: bool = False,
     ) -> AssistantProseItem | None:
         """Append a pre-styled Rich ``Text`` block (e.g. plugin output or citations) at column 0."""
         sanitized = sanitize_rich_text_ansi16(text)
@@ -3150,6 +3151,7 @@ class ActivityReducer:
             streaming=False,
             finalized=True,
             rich_text=sanitized,
+            copyable=copyable,
         )
         self.store.register_item(turn, item)
         self.store.notify()

@@ -3638,3 +3638,50 @@ async def test_dom_windowing_node_budget_and_active_turn_always_included() -> No
         ]
         assert len(expanded_turns) == len(store.turns)
         assert [c.turn.turn_id for c in expanded_turns] == [t.turn_id for t in store.turns]
+
+
+@pytest.mark.asyncio
+async def test_ctrl_y_copies_assistant_message_not_post_turn_plugin_text() -> None:
+    """Ctrl+Y copies the assistant response rather than post-user-turn cost/performance plugin lines."""
+    from fast_agent.ui.live.display_adapter import LiveDisplay
+    from fast_agent.ui.live.stream_session import StreamSession
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    display = LiveDisplay(store=store, reducer=reducer)
+
+    reducer.begin_turn("Summarize the architecture", agent_name="assistant")
+    reducer.finalize_prose("Here is the clean architecture summary.", agent_name="assistant")
+    # Post-user-turn cost/performance plugin and auxiliary rich status blocks run after prose:
+    display.show_plugin_post_user_turn(
+        "[dim]cost $0.014 · 74.2 tok/s · cache 96% · ttft 420ms[/dim]"
+    )
+    display.attach_assistant_footer_chips(["web_search ×2"], agent_name="assistant")
+    reducer.end_turn()
+
+    artifacts = store.copyable_artifacts()
+    assert [a.content for a in artifacts] == ["Here is the clean architecture summary."]
+    prose_items = [
+        it
+        for it in store.turns[-1].items
+        if isinstance(it, AssistantProseItem) and it.rich_text is None
+    ]
+    assert prose_items[0].footer_chips == ["web_search ×2"]
+
+    # Verify Ctrl+Y in --live=screen (WorkbenchApp)
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="assistant")
+    async with app.run_test(size=(90, 24)) as pilot:
+        await pilot.pause()
+        await pilot.press("ctrl+y")
+        await pilot.pause()
+        assert app.last_copied_text == "Here is the clean architecture summary."
+
+    # Verify Ctrl+Y in --live=stream (PrimaryStreamSession)
+    copied_stream: list[str] = []
+    session = StreamSession(
+        store=store,
+        reducer=reducer,
+        copy_fn=lambda txt: (copied_stream.append(txt), True)[1],
+    )
+    session._handle_copy_latest()
+    assert copied_stream == ["Here is the clean architecture summary."]

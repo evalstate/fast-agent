@@ -290,6 +290,7 @@ class AssistantProseItem:
     code_fences: list[CodeFenceBlock] = field(default_factory=list)
     footer_chips: list[str] = field(default_factory=list)
     rich_text: Any | None = None
+    copyable: bool = True
 
 
 @dataclass(slots=True)
@@ -721,6 +722,8 @@ class SessionActivityStore:
                         )
                     )
             elif isinstance(item, AssistantProseItem):
+                if not item.copyable:
+                    continue
                 for fence in item.code_fences:
                     artifacts.append(
                         CopyArtifact(

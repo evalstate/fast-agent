@@ -1773,7 +1773,13 @@ async def _handle_live_mcp_status(
         with suppress(Exception):
             statuses = await agent_obj.get_server_status()
             if isinstance(statuses, dict):
+                from fast_agent.ui.live.mcp_inspector import (
+                    render_mcp_report_text,
+                    template_expects_server_instructions,
+                )
                 from fast_agent.ui.live.picker_sheets import McpServerSheet
+
+                tmpl_expected = template_expects_server_instructions(agent_obj)
 
                 async def _reconnect(srv: str) -> str | None:
                     rec_out = await mcp_runtime_handlers.handle_mcp_reconnect(
@@ -1793,29 +1799,47 @@ async def _handle_live_mcp_status(
                         statuses,
                         refresh_status=agent_obj.get_server_status,
                         reconnect_server=_reconnect,
+                        template_expected=tmpl_expected,
                     )
                 )
+                if isinstance(followup, str) and followup.startswith("@print:"):
+                    target_srv = followup[len("@print:") :].strip()
+                    latest_statuses = await agent_obj.get_server_status()
+                    report = render_mcp_report_text(
+                        latest_statuses if isinstance(latest_statuses, dict) else statuses,
+                        template_expected=tmpl_expected,
+                        only=target_srv or None,
+                    )
+                    outcome.add_message(
+                        f"```\n{report}\n```",
+                        agent_name=agent_name,
+                        render_markdown=True,
+                    )
+                    return outcome
                 if isinstance(followup, str) and followup.strip() and extra_meta is not None:
                     extra_meta["followup_command"] = followup.strip()
                 return outcome
 
-    if agent_obj is not None:
+    if agent_obj is not None and callable(getattr(agent_obj, "get_server_status", None)):
         with suppress(Exception):
-            from fast_agent.ui.mcp_display import render_mcp_status_text
-
-            live_width = (
-                context.io.terminal_width
-                if isinstance(context.io, LiveCommandIO)
-                else max(40, shutil.get_terminal_size((80, 24)).columns)
+            from fast_agent.ui.live.mcp_inspector import (
+                render_mcp_report_text,
+                template_expects_server_instructions,
             )
-            rendered = await render_mcp_status_text(agent_obj, width=live_width)
-            if rendered and "No MCP status available" not in rendered:
-                outcome.add_message(
-                    f"```\n{rendered}\n```",
-                    agent_name=agent_name,
-                    render_markdown=True,
+
+            statuses_fb = await agent_obj.get_server_status()
+            if isinstance(statuses_fb, dict) and statuses_fb:
+                rendered = render_mcp_report_text(
+                    statuses_fb,
+                    template_expected=template_expects_server_instructions(agent_obj),
                 )
-                return outcome
+                if rendered and "No MCP status available" not in rendered:
+                    outcome.add_message(
+                        f"```\n{rendered}\n```",
+                        agent_name=agent_name,
+                        render_markdown=True,
+                    )
+                    return outcome
     return await mcp_runtime_handlers.handle_mcp_list(
         context, manager=prompt_provider, agent_name=agent_name
     )

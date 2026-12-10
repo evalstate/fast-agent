@@ -2918,6 +2918,9 @@ def render_inspector_lines(
         lines.append(
             _fit_line(Text(f"ptc: {ptc_status} · stored(): {keys_str}", style=muted), cols)
         )
+        lines.append(
+            _fit_line(Text("/mcp for channels, timelines & capabilities", style=muted), cols)
+        )
 
     elif tab == "tasks":
         if world.background_tasks:
