@@ -611,6 +611,8 @@ class WorldStateSnapshot:
     cwd: str = ""
     exec_cwd: str = ""
     version: str = ""
+    latest_version: str = ""
+    update_command: str = ""
     service_tier: str | None = None
     service_tier_supported: bool = False
     web_search_supported: bool = False
@@ -673,6 +675,7 @@ class SessionActivityStore:
         self.discovered_tools: set[str] = set()
         self.recent_models: list[str] = []
         self.next_sandbox_number: int = 1
+        self.startup_dismissed: bool = False
         self.version: int = 0
         self._items_by_id: dict[str, TranscriptItem] = {}
         self._listeners: list[Callable[[int], None]] = []
@@ -703,8 +706,13 @@ class SessionActivityStore:
         last = self.turns[-1]
         return last if last.ended_at is None else None
 
+    @property
+    def show_startup_screen(self) -> bool:
+        return not self.startup_dismissed and not self.turns
+
     def append_turn(self, turn: TurnRecord) -> None:
         self.turns.append(turn)
+        self.startup_dismissed = True
 
     def set_draft_attachments(
         self,

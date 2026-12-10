@@ -142,7 +142,7 @@ def test_tui_settings_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) ->
         monkeypatch.delenv(env_key, raising=False)
     settings = Settings()
     assert settings.tui.live is False
-    assert settings.tui.live_mode == "stream"
+    assert settings.tui.live_mode == "workbench"
     assert settings.tui.detail == "minimal"
     assert settings.tui.reasoning == "collapse"
     assert settings.tui.tools_expand == "failures"

@@ -238,6 +238,7 @@ class PrimaryStreamRenderer:
         # Animation & cached context for on_resize()
         self._spinner_tick: int = 0
         self._last_store: SessionActivityStore | None = None
+        self._last_startup_lines: list[TailLine | Text] | None = None
         self._last_composer_lines: list[TailLine] | None = None
         self._last_elicitation_lines: list[TailLine] | None = None
         self._last_inspector_lines: list[TailLine] | None = None
@@ -1547,6 +1548,7 @@ class PrimaryStreamRenderer:
         self,
         store: SessionActivityStore,
         *,
+        startup_lines: Sequence[TailLine | Text] | None = None,
         composer_lines: Sequence[TailLine] | None = None,
         elicitation_lines: Sequence[TailLine] | None = None,
         inspector_lines: Sequence[TailLine] | None = None,
@@ -1557,6 +1559,7 @@ class PrimaryStreamRenderer:
         """Diff ``store`` against committed scrollback and paint one atomic ``?2026h`` frame."""
         self._spinner_tick = current_spinner_tick()
         self._last_store = store
+        self._last_startup_lines = list(startup_lines) if startup_lines is not None else None
         self._last_composer_lines = list(composer_lines) if composer_lines is not None else None
         self._last_elicitation_lines = (
             list(elicitation_lines) if elicitation_lines is not None else None
@@ -1669,8 +1672,14 @@ class PrimaryStreamRenderer:
             else:
                 body_tail.extend(self._format_active_item_tail(item))
 
+        effective_body_tail: list[TailLine | Text] = list(body_tail)
+        if startup_lines and not effective_body_tail:
+            if self._has_committed_anything:
+                effective_body_tail.append(Text(""))
+            effective_body_tail.extend(startup_lines)
+
         pinned_bottom: list[TailLine] = []
-        has_above_content = bool(body_tail or self._has_committed_anything)
+        has_above_content = bool(effective_body_tail or self._has_committed_anything)
         if not composer_lines:
             ribbon = self._format_phase_ribbon(store)
             if ribbon is not None:
@@ -1695,7 +1704,7 @@ class PrimaryStreamRenderer:
         if status_lines:
             pinned_bottom.extend(status_lines)
 
-        tail_lines = self._cap_tail_lines(body_tail, pinned_bottom)
+        tail_lines = self._cap_tail_lines(effective_body_tail, pinned_bottom)
         return self._write_frame(to_commit, tail_lines, hide_cursor=hide_cursor, force=force)
 
     def clear_tail(self) -> None:
@@ -1721,6 +1730,7 @@ class PrimaryStreamRenderer:
         rows: int,
         *,
         store: SessionActivityStore | None = None,
+        startup_lines: Sequence[TailLine | Text] | None = None,
         composer_lines: Sequence[TailLine] | None = None,
         elicitation_lines: Sequence[TailLine] | None = None,
         inspector_lines: Sequence[TailLine] | None = None,
@@ -1732,6 +1742,9 @@ class PrimaryStreamRenderer:
         self._cursor_row_offset = min(self._cursor_row_offset, max(0, self._last_rows - 1))
 
         target_store = store if store is not None else self._last_store
+        target_startup = (
+            startup_lines if startup_lines is not None else self._last_startup_lines
+        )
         target_composer = (
             composer_lines if composer_lines is not None else self._last_composer_lines
         )
@@ -1745,6 +1758,7 @@ class PrimaryStreamRenderer:
         if target_store is not None:
             self.render(
                 target_store,
+                startup_lines=target_startup,
                 composer_lines=target_composer,
                 elicitation_lines=target_elicitation,
                 inspector_lines=target_inspector,

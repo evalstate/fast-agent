@@ -322,7 +322,7 @@ class CommonAgentOptions:
             None,
             "--live-mode",
             metavar="<stream|screen|workbench>",
-            help="Live renderer mode: 'stream' (default primary-screen scrollback) or 'screen'/'workbench' (full-screen interactive reflow on window resize; Ctrl+O toggles live).",
+            help="Live renderer mode: 'workbench'/'screen' (default full-screen interactive reflow on window resize) or 'stream' (primary-screen scrollback; Ctrl+O toggles live).",
         )
 
 

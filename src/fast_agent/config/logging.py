@@ -133,8 +133,8 @@ class TUISettings(BaseModel):
         description="Use the live interactive TUI renderer by default for interactive sessions.",
     )
     live_mode: LiveUIMode = Field(
-        default="stream",
-        description="Live renderer backend: 'stream' (primary-screen differential stream + Ctrl+O transcript view) or 'workbench'.",
+        default="workbench",
+        description="Live renderer backend: 'workbench' (default full-screen interactive view) or 'stream' (primary-screen differential stream; Ctrl+O toggles).",
     )
     detail: LiveDetailLevel = Field(
         default="minimal",

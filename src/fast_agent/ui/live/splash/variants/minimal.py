@@ -17,6 +17,7 @@ from rich.text import Text
 
 from fast_agent.ui.live.splash.canvas import ACCENT, INK, MUTED, BrailleCanvas, DotMask
 from fast_agent.ui.live.splash.core import (
+    PALETTES,
     Knob,
     SplashContext,
     clamp01,
@@ -186,25 +187,97 @@ def _key_strip(palette: Palette, avail: int) -> list[Text]:
     return [line for line in lines if line.plain]
 
 
-def _version_line(ctx: SplashContext, notice: str, avail: int, *, named: bool) -> Text:
-    palette = ctx.palette
-    latest, command = ctx.latest_version, ctx.update_command
-    if notice == "update" and not latest:
-        latest, command = SAMPLE_LATEST, SAMPLE_UPDATE_COMMAND
-    if notice == "first run":
-        latest = ""
+def _format_version_line(
+    *,
+    palette: Palette,
+    version: str,
+    latest: str,
+    command: str,
+    avail: int,
+    named: bool,
+    ascii_only: bool = False,
+) -> Text:
     line = Text()
     if named:
         line.append("fast-agent ", style="bold")
-    line.append(ctx.version or "dev", style=palette.muted)
+    line.append(version or "dev", style=palette.muted)
     if latest:
-        line.append("  ❯  ", style=palette.muted)
+        line.append("  >  " if ascii_only else "  ❯  ", style=palette.muted)
         line.append(latest, style=f"bold {palette.accent}")
         line.append(" available", style=palette.accent)
         if command and cell_len(line.plain) + 3 + cell_len(command) <= avail:
             line.append("   ")
             line.append(command, style=palette.muted)
     return line
+
+
+def _version_line(ctx: SplashContext, notice: str, avail: int, *, named: bool) -> Text:
+    latest, command = ctx.latest_version, ctx.update_command
+    if notice == "update" and not latest:
+        latest, command = SAMPLE_LATEST, SAMPLE_UPDATE_COMMAND
+    if notice == "first run":
+        latest = ""
+    return _format_version_line(
+        palette=ctx.palette,
+        version=ctx.version,
+        latest=latest,
+        command=command,
+        avail=avail,
+        named=named,
+    )
+
+
+def render_startup_lines(
+    *,
+    cols: int,
+    max_rows: int | None = None,
+    version: str = "",
+    latest_version: str = "",
+    update_command: str = "",
+    no_color: bool = False,
+    ascii_only: bool = False,
+) -> list[Text]:
+    """Render the minimal text-only live startup screen (version + essential shortcuts)."""
+    if max_rows is not None and max_rows <= 0:
+        return []
+    margin = 2 if cols >= 40 else 1
+    avail = max(8, cols - margin * 2)
+    palette = PALETTES[4] if no_color else PALETTES[0]
+
+    header = _format_version_line(
+        palette=palette,
+        version=version,
+        latest=latest_version,
+        command=update_command,
+        avail=avail,
+        named=True,
+        ascii_only=ascii_only,
+    )
+    keys = _key_list(palette, avail)
+    if max_rows is not None and 2 + len(keys) > max_rows:
+        keys = _key_strip(palette, avail)
+    if max_rows is not None and 2 + len(keys) > max_rows:
+        keys = []
+
+    raw_lines: list[Text] = [header, Text(""), *keys] if keys else [header]
+    if max_rows is not None:
+        raw_lines = raw_lines[:max_rows]
+
+    pad = " " * margin
+    out: list[Text] = []
+    for line in raw_lines:
+        if not line.plain:
+            out.append(Text(""))
+            continue
+        row = Text(pad)
+        if ascii_only:
+            plain_line = line.copy()
+            plain_line.plain = plain_line.plain.replace("·", "-").replace("×", "x")
+            row.append_text(plain_line)
+        else:
+            row.append_text(line)
+        out.append(row)
+    return out
 
 
 class MinimalVariant:

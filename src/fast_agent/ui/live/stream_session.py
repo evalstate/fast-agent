@@ -1532,10 +1532,19 @@ class StreamSession:
             completions=completions,
         )
         status_lines = self._build_status_and_menu_lines()
+        reserved_bottom = (
+            len(inspector_lines or ())
+            + len(elicitation_lines or ())
+            + len(composer_lines or ())
+            + len(status_lines or ())
+            + (2 if composer_lines else 0)
+        )
+        startup_lines = self._build_startup_lines(reserved_bottom_rows=reserved_bottom)
         hide_cursor = self._should_hide_cursor(sheet_frame=sheet_frame)
         try:
             self.renderer.render(
                 self.store,
+                startup_lines=startup_lines,
                 composer_lines=composer_lines,
                 elicitation_lines=elicitation_lines,
                 inspector_lines=inspector_lines,
@@ -1553,6 +1562,31 @@ class StreamSession:
         finally:
             if not from_scheduler:
                 self._frame_scheduler.note_rendered(time.monotonic() - started_at)
+
+    def _build_startup_lines(self, *, reserved_bottom_rows: int) -> list[Text] | None:
+        if (
+            not self.store.show_startup_screen
+            or self._active_sheet is not None
+            or self._help_open
+        ):
+            return None
+        max_rows = self.renderer.rows - reserved_bottom_rows - 2
+        if max_rows < 1:
+            return None
+        from fast_agent.ui.live.splash.variants.minimal import render_startup_lines
+        from fast_agent.ui.live.styles import ASCII_GLYPHS
+
+        world = self.store.world
+        lines = render_startup_lines(
+            cols=self.renderer.cols,
+            max_rows=max_rows,
+            version=world.version,
+            latest_version=world.latest_version,
+            update_command=world.update_command,
+            no_color=self.renderer._no_color,
+            ascii_only=self.renderer._glyphs is ASCII_GLYPHS,
+        )
+        return lines or None
 
     def _flush_dirty_after_event(self) -> None:
         if not self._frame_scheduler.is_dirty:
@@ -2299,6 +2333,7 @@ class StreamSession:
         if self._submit_turn is None:
             self._redraw()
             return
+        self.store.startup_dismissed = True
         self._set_world_phase("sending", "")
         # Clear idle prompt tail first so OSC 133;C lands cleanly at column 0.
         if not self._suspended_for_overlay:

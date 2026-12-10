@@ -465,6 +465,14 @@ def show_image_gen_startup(
         )
 
 
+def show_live_tui_hint() -> None:
+    rich_print(
+        "[yellow]Experimental:[/yellow] "
+        "[dim]Try the new live view with[/dim] "
+        "[cyan]fast-agent -x --live[/cyan]"
+    )
+
+
 def show_a2a_prompt_status(
     *,
     agent_name: str,
@@ -493,6 +501,7 @@ __all__ = [
     "show_fast_agent_home_summary",
     "show_image_gen_startup",
     "show_input_help_banner",
+    "show_live_tui_hint",
     "show_model_shortcut_hints",
     "show_shell_startup",
     "show_stop_hint_message",

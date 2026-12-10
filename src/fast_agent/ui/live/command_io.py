@@ -288,7 +288,7 @@ class LiveCommandIO:
         if any(f.name == "kind" for f in fields(TurnRecord)):
             turn_kwargs["kind"] = "command"
         cmd_turn = TurnRecord(**turn_kwargs)
-        self.store.turns.append(cmd_turn)
+        self.store.append_turn(cmd_turn)
         return cmd_turn
 
     def _record_command_image(

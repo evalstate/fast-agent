@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sys
 import time
 from contextlib import ExitStack, suppress
@@ -77,8 +78,18 @@ class _LiveTurnOutcomeError(RuntimeError):
     """Internal signal carrying an interactive turn error already surfaced to the reducer."""
 
 
+_RELEASE_UPDATE_RE = re.compile(
+    r"^fast-agent\s+(?P<version>\S+)\s+is\s+available\s*(?:\((?P<cmd>[^)]+)\))?\s*$"
+)
+
+
 def _drain_queued_startup_notices(reducer: ActivityReducer) -> None:
-    """Move any queued CLI startup notices into calm 1-line lifecycle whispers."""
+    """Move any queued CLI startup notices into calm 1-line lifecycle whispers.
+
+    Fast-agent release update lines are captured on ``store.world`` so the live
+    startup screen displays them in the version header instead of duplicating
+    them as separate pre-turn notices.
+    """
     try:
         from fast_agent.ui import enhanced_prompt
         from fast_agent.ui.prompt import input as prompt_input
@@ -102,8 +113,21 @@ def _drain_queued_startup_notices(reducer: ActivityReducer) -> None:
                 )
             else:
                 plain = Text.from_markup(str(notice)).plain.strip()
-            if plain:
-                reducer.add_notice("info", plain)
+            if not plain:
+                continue
+            remaining_lines: list[str] = []
+            for raw_line in plain.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                match = _RELEASE_UPDATE_RE.match(line)
+                if match is not None:
+                    reducer.store.world.latest_version = match.group("version").strip()
+                    reducer.store.world.update_command = (match.group("cmd") or "").strip()
+                    continue
+                remaining_lines.append(line)
+            if remaining_lines:
+                reducer.add_notice("info", "\n".join(remaining_lines))
     except Exception:
         pass
 
@@ -433,7 +457,7 @@ async def run_live_interactive(
     default_prompt: str = "",
     session_manager: Any | None = None,
     harness_session: Any | None = None,
-    live_mode: Literal["workbench", "stream"] = "stream",
+    live_mode: Literal["workbench", "stream"] = "workbench",
 ) -> str:
     """Run an interactive `--live` TUI session (`workbench` or `stream`)."""
     del agent_types, pinned_agent

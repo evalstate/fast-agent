@@ -623,6 +623,12 @@ class WorkbenchApp(App[str | None]):
         text-style: dim;
         color: ansi_bright_black;
     }
+    #startup-screen {
+        width: 100%;
+        height: auto;
+        padding: 1 0 0 0;
+        background: ansi_default;
+    }
     #inspector-panel {
         display: none;
     }
@@ -842,6 +848,8 @@ class WorkbenchApp(App[str | None]):
         self._dom_window_turns: int = self.DEFAULT_DOM_WINDOW_TURNS
         self._dom_window_nodes: int = self.DEFAULT_DOM_WINDOW_NODES
         self._earlier_banner: EarlierTurnsBanner | None = None
+        self._startup_screen: ChromeStatic | None = None
+        self._startup_screen_key: tuple[object, ...] | None = None
         self._sticky_bottom: bool = True
         self._pending_bottom_scroll: bool = True
         self._tick: int = 0
@@ -1213,8 +1221,71 @@ class WorkbenchApp(App[str | None]):
         if not self._ui_mounted:
             return
         self._apply_inspector_layout()
+        self._sync_startup_screen()
         self._refresh_header_and_phase()
         self.call_after_refresh(self._scroll_to_bottom_if_sticky)
+
+    def _sync_startup_screen(self, scroll: VerticalScroll | None = None) -> None:
+        if not self._ui_mounted:
+            return
+        if not self.store.show_startup_screen:
+            if self._startup_screen is not None:
+                if self._startup_screen.is_mounted:
+                    self._startup_screen.remove()
+                self._startup_screen = None
+                self._startup_screen_key = None
+            return
+
+        if scroll is None:
+            try:
+                scroll = self.query_one("#transcript-scroll", VerticalScroll)
+            except NoMatches:
+                return
+
+        from fast_agent.ui.live.splash.variants.minimal import render_startup_lines
+        from fast_agent.ui.live.styles import ASCII_GLYPHS, no_color_enabled, resolve_glyph_set
+
+        cols = max(20, scroll.content_size.width or scroll.size.width or self.size.width or 80)
+        avail_rows = max(1, (scroll.size.height or max(6, (self.size.height or 24) - 6)) - 1)
+        world = self.store.world
+        no_color = no_color_enabled()
+        ascii_only = resolve_glyph_set() is ASCII_GLYPHS
+        key: tuple[object, ...] = (
+            cols,
+            avail_rows,
+            world.version,
+            world.latest_version,
+            world.update_command,
+            no_color,
+            ascii_only,
+        )
+        if (
+            self._startup_screen is not None
+            and self._startup_screen.is_mounted
+            and self._startup_screen_key == key
+        ):
+            return
+
+        lines = render_startup_lines(
+            cols=cols,
+            max_rows=avail_rows,
+            version=world.version,
+            latest_version=world.latest_version,
+            update_command=world.update_command,
+            no_color=no_color,
+            ascii_only=ascii_only,
+        )
+        content = Text("\n").join(lines)
+        if self._startup_screen is None or not self._startup_screen.is_mounted:
+            widget = ChromeStatic(content, id="startup-screen")
+            if scroll.children:
+                scroll.mount(widget, before=0)
+            else:
+                scroll.mount(widget)
+            self._startup_screen = widget
+        else:
+            self._startup_screen.update(content)
+        self._startup_screen_key = key
 
     def _restore_composer_focus_on_app_focus(self) -> None:
         if (
@@ -1500,6 +1571,8 @@ class WorkbenchApp(App[str | None]):
             if self._earlier_banner.is_mounted:
                 self._earlier_banner.remove()
             self._earlier_banner = None
+
+        self._sync_startup_screen(scroll)
 
         first_existing_turn: TranscriptTurnContainer | None = None
         for turn in windowed_turns:
@@ -2049,6 +2122,8 @@ class WorkbenchApp(App[str | None]):
     def _enqueue_or_run(self, raw_text: str) -> None:
         if self._stopping:
             return
+        self.store.startup_dismissed = True
+        self._sync_startup_screen()
         source, sender = _classify_queued_input(raw_text)
         if self.is_turn_active:
             msg = QueuedInputMessage(
