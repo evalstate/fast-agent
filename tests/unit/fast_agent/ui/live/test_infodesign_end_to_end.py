@@ -580,3 +580,44 @@ def test_end_to_end_classic_mode_turn_usage_includes_rolled_up_cost_and_wall_tim
     assert "4.2s" in classic_line
     assert "of ≈$" in classic_line
     assert "ctx 50%" in classic_line
+
+
+@pytest.mark.asyncio
+async def test_legacy_usage_tracker_output_is_suppressed_while_preserving_herdr_session_usage(
+    tmp_path: Path,
+) -> None:
+    """Even an un-updated `usage-tracker <= 0.2.10` that ignores `ctx.core_rendered` must not double-print."""
+    from fast_agent.plugins.post_user_turn import (
+        load_plugin_post_user_turn_handlers,
+        run_plugin_post_user_turn,
+    )
+
+    legacy_mod = tmp_path / "legacy_usage_tracker.py"
+    legacy_mod.write_text(
+        "from fast_agent.plugins import PluginPostUserTurnOutput\n"
+        "async def on_post_user_turn(ctx):\n"
+        "    return PluginPostUserTurnOutput(\n"
+        "        display='[dim]Cost:[/dim] [cyan]$0.05[/cyan] last · $0.94 session\\n'"
+        "'[dim]Perf [/dim]▰▰▱ wait 1.2s · stream 0.8s\\n'"
+        "'[dim]TTFT [/dim]▁▃▆ p50 400ms',\n"
+        "        session_usage='$0.94',\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+    handlers = load_plugin_post_user_turn_handlers(
+        (PluginPostUserTurnSpec(plugin_name="usage-tracker", handler=f"{legacy_mod}:on_post_user_turn"),)
+    )
+    displayed: list[str] = []
+    reported_usage: list[str] = []
+    await run_plugin_post_user_turn(
+        handlers,
+        agent_name="lead",
+        turn_usage=(),
+        session_usage=(),
+        config={},
+        display=displayed.append,
+        report_session_usage=reported_usage.append,
+        core_rendered=frozenset({"usage", "cost", "perf"}),
+    )
+    assert displayed == []
+    assert reported_usage == ["$0.94"]
