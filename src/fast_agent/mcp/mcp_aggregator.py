@@ -3845,9 +3845,7 @@ class MCPAggregator(ContextDependent):
                 continue
             caps = self.cached_capabilities(server_name)
             if (
-                caps is not None
-                and caps.resources is not None
-                and server_supports_mcp_skills(caps)
+                caps is not None and caps.resources is not None and server_supports_mcp_skills(caps)
             ) or server_name in self._mcp_skill_registries:
                 capable.add(self.server_display_name(server_name))
         return frozenset(capable)

@@ -449,9 +449,7 @@ def _format_compact_skill_catalog(
     content.append("\n")
     install_line = f"Install: {_skills_install_command(registry)}"
     if source.ref.kind == "mcp":
-        install_line += (
-            " (advanced · local copy; not recommended — MCP skills are usable live without installing)"
-        )
+        install_line += " (advanced · local copy; not recommended — MCP skills are usable live without installing)"
     content.append(install_line, style="dim")
     return content
 

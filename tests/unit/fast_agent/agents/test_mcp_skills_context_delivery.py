@@ -181,7 +181,7 @@ async def test_mcp_skills_delivery_lifecycle_cache_refresh_retract_and_compactio
         agent.aggregator.initialized = True
         agent.aggregator.server_names = ["hf"]
         agent.aggregator._attached_server_names = ["hf"]
-        agent.aggregator._server_capabilities = {"hf": _skills_caps(directory_read=True)}
+        agent.aggregator._capabilities_cache = {"hf": _skills_caps(directory_read=True)}
         agent.aggregator._mcp_skill_registries = dict(current_registries)
         agent.aggregator._scan_mcp_skill_registry = fake_scan  # type: ignore[method-assign]
 
@@ -244,7 +244,7 @@ async def test_mcp_skills_delivery_lifecycle_cache_refresh_retract_and_compactio
         # Disconnect last skills server -> emits one retraction block, then stays silent
         agent.aggregator.server_names = []
         agent.aggregator._attached_server_names = []
-        agent.aggregator._server_capabilities = {}
+        agent.aggregator._capabilities_cache = {}
         agent.aggregator._mcp_skill_registries = {}
         agent.aggregator.mcp_skills.clear_server("hf")
 
@@ -291,7 +291,9 @@ def test_coexistence_prefix_disambiguation_local_copy_escaping_and_budget(tmp_pa
     local_dir = tmp_path / "datasets"
     local_dir.mkdir()
     local_md = local_dir / "SKILL.md"
-    local_md.write_text("---\nname: datasets\ndescription: Local datasets\n---\n# Local", encoding="utf-8")
+    local_md.write_text(
+        "---\nname: datasets\ndescription: Local datasets\n---\n# Local", encoding="utf-8"
+    )
     write_installed_skill_source(
         local_dir,
         build_mcp_installed_skill_source(
@@ -299,7 +301,11 @@ def test_coexistence_prefix_disambiguation_local_copy_escaping_and_budget(tmp_pa
             server_version="1.0",
             skill_uri="skill://acme/datasets/SKILL.md",
             fingerprint="sha256:abc",
-            resources=(McpSkillResource(uri="skill://acme/datasets/SKILL.md", digest="sha256:abc", size=10),),
+            resources=(
+                McpSkillResource(
+                    uri="skill://acme/datasets/SKILL.md", digest="sha256:abc", size=10
+                ),
+            ),
             revision="sha256:rev",
         ),
     )
@@ -312,7 +318,10 @@ def test_coexistence_prefix_disambiguation_local_copy_escaping_and_budget(tmp_pa
 
     # Local <available_skills> wording is scoped to local filesystem skills
     local_prompt = format_skills_for_prompt([local_manifest])
-    assert "For local filesystem skills, only use Skills listed in <available_skills> below." in local_prompt
+    assert (
+        "For local filesystem skills, only use Skills listed in <available_skills> below."
+        in local_prompt
+    )
     assert "\nOnly use Skills listed in <available_skills> below." not in local_prompt
 
     # 2. MCP registries: same-name collision with local skill, same-server duplicate names,
@@ -402,19 +411,17 @@ async def test_zero_tool_skill_only_server_in_ptc_tool_sources_roster(
     )
     rendered = roster.render()
     assert (
-        '- skills_only: 0 functions (no functions loaded; supports skills — see '
-        '<fastagent:mcp-skills> or read_mcp_skill(server="skills_only", ...))'
-        in rendered
+        "- skills_only: 0 functions (no functions loaded; supports skills — see "
+        '<fastagent:mcp-skills> or read_mcp_skill(server="skills_only", ...))' in rendered
     )
 
     # End-to-end McpAgent check: <fastagent:tool-sources> includes the 0-tool skills server note
     agent = McpAgent(
         AgentConfig(name="roster-agent", servers=["skills_only", "big"], shell=True),
         context=Context(
-            config=Settings(
-                ptc=ProgrammaticToolCallingSettings(enabled=True, search_forced=True)
-            ),
+            config=Settings(ptc=ProgrammaticToolCallingSettings(enabled=True)),
             ptc_enabled=True,
+            ptc_search_forced=True,
         ),
     )
     llm = _CapturingLLM()
@@ -423,7 +430,7 @@ async def test_zero_tool_skill_only_server_in_ptc_tool_sources_roster(
         agent.aggregator.initialized = True
         agent.aggregator.server_names = ["skills_only", "big"]
         agent.aggregator._attached_server_names = ["skills_only", "big"]
-        agent.aggregator._server_capabilities = {
+        agent.aggregator._capabilities_cache = {
             "skills_only": _skills_caps(),
             "big": ServerCapabilities(),
         }
@@ -486,7 +493,7 @@ async def test_clear_resets_active_mcp_skill_windows() -> None:
         agent.aggregator.initialized = True
         agent.aggregator.server_names = ["alpha"]
         agent.aggregator._attached_server_names = ["alpha"]
-        agent.aggregator._server_capabilities = {"alpha": _skills_caps()}
+        agent.aggregator._capabilities_cache = {"alpha": _skills_caps()}
         agent.aggregator._mcp_skill_registries = {
             "alpha": McpSkillRegistry(
                 server_name="alpha",
@@ -504,7 +511,9 @@ async def test_clear_resets_active_mcp_skill_windows() -> None:
         ) -> ReadResourceResult:
             del server_name, cache_mode
             return ReadResourceResult(
-                contents=[TextResourceContents(uri=resource_uri, text=body, mime_type="text/markdown")]
+                contents=[
+                    TextResourceContents(uri=resource_uri, text=body, mime_type="text/markdown")
+                ]
             )
 
         agent.aggregator.get_resource = fake_get_resource  # type: ignore[method-assign]
@@ -526,7 +535,11 @@ def test_format_mcp_skills_block_order_independent_fingerprint() -> None:
     reg_ab = McpSkillRegistry(server_name="srv", server_version="1.0", skills=[s_a, s_b])
     reg_ba = McpSkillRegistry(server_name="srv", server_version="1.0", skills=[s_b, s_a])
 
-    fp_ab, xml_ab = format_mcp_skills_block([reg_ab])
-    fp_ba, xml_ba = format_mcp_skills_block([reg_ba])
+    res_ab = format_mcp_skills_block([reg_ab])
+    res_ba = format_mcp_skills_block([reg_ba])
+    assert res_ab is not None
+    assert res_ba is not None
+    fp_ab, xml_ab = res_ab
+    fp_ba, xml_ba = res_ba
     assert fp_ab == fp_ba
     assert xml_ab == xml_ba
