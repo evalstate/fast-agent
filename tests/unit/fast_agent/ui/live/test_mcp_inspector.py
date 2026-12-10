@@ -72,12 +72,11 @@ def _make_full_nuance_statuses() -> dict[str, ServerStatus]:
             queued_count=0,
         ),
         server_capabilities=ServerCapabilities(
-            tools=ToolsCapability(listChanged=True),
-            prompts=PromptsCapability(listChanged=False),
-            resources=ResourcesCapability(subscribe=True, listChanged=True),
+            tools=ToolsCapability(list_changed=True),
+            prompts=PromptsCapability(list_changed=False),
+            resources=ResourcesCapability(subscribe=True, list_changed=True),
         ),
         transport_channels=TransportSnapshot(
-            transport="http",
             activity_bucket_seconds=30,
             activity_bucket_count=20,
             listen=ChannelSnapshot(
@@ -145,7 +144,6 @@ def _make_full_nuance_statuses() -> dict[str, ServerStatus]:
         ),
         server_capabilities=ServerCapabilities(tools=ToolsCapability()),
         transport_channels=TransportSnapshot(
-            transport="http",
             activity_bucket_seconds=30,
             activity_bucket_count=20,
             discovery=DiscoverySnapshot(
@@ -181,7 +179,6 @@ def _make_full_nuance_statuses() -> dict[str, ServerStatus]:
         call_counts={"tools/call": 19},
         server_capabilities=ServerCapabilities(tools=ToolsCapability()),
         transport_channels=TransportSnapshot(
-            transport="stdio",
             stdio=ChannelSnapshot(
                 state="open",
                 message_count=37,
@@ -291,14 +288,19 @@ async def test_mcp_server_sheet_keys_navigation_copy_and_print() -> None:
 
     # Tab jumps across section anchors and wraps
     sheet.handle(KeyEvent("tab"))
-    s1 = sheet.frame().detail.scroll  # type: ignore[union-attr]
-    assert s1 > 0
+    d1 = sheet.frame().detail
+    assert d1 is not None
+    assert d1.scroll > 0
     sheet.handle(KeyEvent("shift_tab"))
-    assert sheet.frame().detail.scroll == 0  # type: ignore[union-attr]
+    d2 = sheet.frame().detail
+    assert d2 is not None
+    assert d2.scroll == 0
 
     # Moving to next server resets scroll
     sheet.handle(KeyEvent("pagedown"))
-    assert sheet.frame().detail.scroll > 0  # type: ignore[union-attr]
+    d3 = sheet.frame().detail
+    assert d3 is not None
+    assert d3.scroll > 0
     sheet.handle(KeyEvent("down"))
     f_linear = sheet.frame()
     assert f_linear.detail is not None
