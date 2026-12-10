@@ -1257,8 +1257,11 @@ async def test_b8_idle_prompt_preserves_synchronous_osc133_mark_ordering() -> No
                 await run_task
 
 
-def test_b9_incremental_uncommitted_prose_fence_list_table_byte_equivalence() -> None:
+def test_b9_incremental_uncommitted_prose_fence_list_table_byte_equivalence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """B9: incremental uncommitted caches match uncached render_item_parts byte-for-byte."""
+    import fast_agent.ui.live.renderers as renderers_mod
     from fast_agent.ui.live.renderers import render_item_parts
     from fast_agent.ui.live.stream_renderer import _sanitize_text_object, render_text_ansi16
     from fast_agent.ui.live.styles import ASCII_GLYPHS, resolve_glyph_set
@@ -1278,6 +1281,9 @@ def test_b9_incremental_uncommitted_prose_fence_list_table_byte_equivalence() ->
             for i in range(12)
         )
     )
+
+    # The streaming cursor blinks on wall-clock time; pin it so both renders agree.
+    monkeypatch.setattr(renderers_mod, "_flashing_cursor_visible", lambda now=None: True)
 
     store = SessionActivityStore()
     turn = TurnRecord(turn_id="t1", turn_number=1)
