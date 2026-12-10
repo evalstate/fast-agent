@@ -77,6 +77,14 @@ def compaction_summary_lines(result: "CompactionResult") -> list[Text]:
         lines.append(
             Text(f"provider checkpoint ({result.strategy}{size}); not human-readable", style="dim")
         )
+    if result.turns_pruned > 0:
+        lines.append(
+            Text(
+                f"pruned reasoning from {result.turns_pruned} older assistant turn(s) "
+                f"(~{format_chars(result.tokens_freed_est)} tokens freed)",
+                style="dim",
+            )
+        )
     if result.archive_file:
         archive_line = Text("archived ", style="dim")
         archive_line.append(result.archive_file, style="dim")

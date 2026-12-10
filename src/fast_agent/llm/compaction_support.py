@@ -29,6 +29,7 @@ class CompactionStrategy(StrEnum):
     """Checkpoint strategies serialized in history metadata and ATIF."""
 
     SUMMARY = "summary"
+    PRUNE_REASONING = "prune_reasoning"
     OPENAI_COMPACTION = "openai_compaction"
 
 
@@ -85,7 +86,10 @@ class CompactionMetadata:
 
     @property
     def is_native(self) -> bool:
-        return self.strategy is not None and self.strategy != CompactionStrategy.SUMMARY.value
+        return self.strategy is not None and self.strategy not in (
+            CompactionStrategy.SUMMARY.value,
+            CompactionStrategy.PRUNE_REASONING.value,
+        )
 
 
 def read_compaction_metadata(message: PromptMessageExtended) -> CompactionMetadata | None:
@@ -323,7 +327,7 @@ def is_context_length_overflow_error(error: Exception) -> bool:
     Explicitly excludes unrelated HTTP 400 errors (invalid schema, bad tool args,
     invalid reasoning_effort) and ``max_completion_tokens > max_model_len`` errors.
     """
-    if _error_status_code(error) != 400:
+    if _error_status_code(error) not in (400, 413, 422):
         return False
 
     message = str(error).lower()

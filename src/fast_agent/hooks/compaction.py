@@ -16,7 +16,9 @@ from fast_agent.history.compaction import (
     CompactionSkipped,
     compact_conversation,
     estimate_tokens,
+    prune_reasoning_history,
     should_auto_compact,
+    uses_native_compaction,
 )
 from fast_agent.hooks.hook_messages import show_hook_failure, show_hook_message
 from fast_agent.llm.compaction_support import in_request_compaction_trigger
@@ -118,21 +120,32 @@ async def _auto_compact_history(ctx: "HookContext", *, mid_turn: bool) -> None:
             style="cyan",
         )
 
-    try:
-        result = await compact_conversation(
+    pending_tokens = _pending_context_tokens(ctx, mid_turn=mid_turn)
+    result = None
+    if agent.llm is not None and not uses_native_compaction(agent.llm, settings):
+        result = prune_reasoning_history(
             agent,
             settings=settings,
-            recent_tool_exchanges=MID_TURN_RECENT_TOOL_EXCHANGES if mid_turn else None,
-            pending_context_tokens=_pending_context_tokens(ctx, mid_turn=mid_turn),
-            on_start=announce,
+            pending_context_tokens=pending_tokens,
+            trigger="auto_mid_turn" if mid_turn else "auto",
         )
-    except CompactionSkipped as exc:
-        logger.info("Auto-compaction skipped", data={"reason": str(exc)})
-        return
-    except Exception as exc:
-        show_hook_failure(ctx, hook_name=_HOOK_NAME, error=exc)
-        logger.exception("Auto-compaction failed; history unchanged")
-        return
+
+    if result is None:
+        try:
+            result = await compact_conversation(
+                agent,
+                settings=settings,
+                recent_tool_exchanges=MID_TURN_RECENT_TOOL_EXCHANGES if mid_turn else None,
+                pending_context_tokens=pending_tokens,
+                on_start=announce,
+            )
+        except CompactionSkipped as exc:
+            logger.info("Auto-compaction skipped", data={"reason": str(exc)})
+            return
+        except Exception as exc:
+            show_hook_failure(ctx, hook_name=_HOOK_NAME, error=exc)
+            logger.exception("Auto-compaction failed; history unchanged")
+            return
 
     from rich.text import Text
 

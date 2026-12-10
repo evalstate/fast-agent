@@ -1049,6 +1049,8 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             compact_conversation,
             estimate_tokens,
             persist_compacted_session,
+            prune_reasoning_history,
+            uses_native_compaction,
         )
         from fast_agent.llm.compaction_support import (
             COMPACT_AT_MIN_TOKENS,
@@ -1135,23 +1137,34 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             else settings
         )
 
-        try:
-            await compact_conversation(
+        prune_result = (
+            None
+            if uses_native_compaction(llm, reactive_settings)
+            else prune_reasoning_history(
                 self,
                 settings=reactive_settings,
-                recent_tool_exchanges=MID_TURN_RECENT_TOOL_EXCHANGES if is_mid_turn else None,
                 pending_context_tokens=pending_context_tokens,
                 trigger="reactive_overflow",
             )
-        except (CompactionSkipped, CompactionError) as exc:
-            logger.warning(
-                "Reactive compaction could not recover from context overflow",
-                data={"agent": self.name, "reason": str(exc)},
-            )
-            return False
-        except Exception:
-            logger.exception("Reactive compaction failed; surfacing original overflow error")
-            return False
+        )
+        if prune_result is None:
+            try:
+                await compact_conversation(
+                    self,
+                    settings=reactive_settings,
+                    recent_tool_exchanges=MID_TURN_RECENT_TOOL_EXCHANGES if is_mid_turn else None,
+                    pending_context_tokens=pending_context_tokens,
+                    trigger="reactive_overflow",
+                )
+            except (CompactionSkipped, CompactionError) as exc:
+                logger.warning(
+                    "Reactive compaction could not recover from context overflow",
+                    data={"agent": self.name, "reason": str(exc)},
+                )
+                return False
+            except Exception:
+                logger.exception("Reactive compaction failed; surfacing original overflow error")
+                return False
 
         try:
             await persist_compacted_session(self)

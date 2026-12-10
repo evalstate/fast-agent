@@ -14,7 +14,15 @@ from pathlib import Path
 
 from mcp_types import TextContent
 
-from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL, FAST_AGENT_PROCESS_POLL_FOLD
+from fast_agent.constants import (
+    ANTHROPIC_THINKING_BLOCKS,
+    COPILOT_REASONING_OPAQUE,
+    FAST_AGENT_COMPACTION_CHANNEL,
+    FAST_AGENT_PROCESS_POLL_FOLD,
+    FAST_AGENT_REASONING_PRUNE_CHANNEL,
+    OPENAI_REASONING_ENCRYPTED,
+    REASONING,
+)
 from fast_agent.llm.compaction_support import CompactionStrategy
 from fast_agent.types import PromptMessageExtended
 
@@ -133,7 +141,7 @@ def reconstruct_history(
             raise HistoryReconstructionError("Compaction retained boundary mismatch")
         if archived[:index] != history[:index]:
             continue
-        if retained != history[index + 1 : index + 1 + len(retained)]:
+        if not _retained_messages_match(retained, history[index + 1 : index + 1 + len(retained)]):
             continue
         if not linked:
             # Legacy archives have no identity. Require positive sequence evidence,
@@ -222,6 +230,43 @@ def reconstruct_history(
     return original + [boundary, *copies] + history[index + 1 + retained_count :]
 
 
+
+_PRUNE_IGNORED_CHANNELS = frozenset(
+    {
+        REASONING,
+        ANTHROPIC_THINKING_BLOCKS,
+        OPENAI_REASONING_ENCRYPTED,
+        COPILOT_REASONING_OPAQUE,
+        FAST_AGENT_REASONING_PRUNE_CHANNEL,
+    }
+)
+
+
+def _strip_prunable_channels(message: PromptMessageExtended) -> PromptMessageExtended:
+    if not message.channels:
+        return message
+    filtered = {
+        name: blocks
+        for name, blocks in message.channels.items()
+        if name not in _PRUNE_IGNORED_CHANNELS
+    }
+    return message.model_copy(update={"channels": filtered or None})
+
+
+def _retained_messages_match(
+    archived_retained: list[PromptMessageExtended],
+    current_retained: list[PromptMessageExtended],
+) -> bool:
+    if archived_retained == current_retained:
+        return True
+    if len(archived_retained) != len(current_retained):
+        return False
+    return all(
+        a == b or _strip_prunable_channels(a) == _strip_prunable_channels(b)
+        for a, b in zip(archived_retained, current_retained, strict=True)
+    )
+
+
 def _copied_context(
     message: PromptMessageExtended, role: str, timestamp: datetime
 ) -> PromptMessageExtended:
@@ -231,7 +276,11 @@ def _copied_context(
         for name, blocks in (copy.channels or {}).items()
         # The copy is the model-visible form: a nested summary is plain user text,
         # and a poll fold is its folded prompt rather than another audit expansion.
-        if name not in (FAST_AGENT_COMPACTION_CHANNEL, FAST_AGENT_PROCESS_POLL_FOLD)
+        if name not in (
+            FAST_AGENT_COMPACTION_CHANNEL,
+            FAST_AGENT_PROCESS_POLL_FOLD,
+            FAST_AGENT_REASONING_PRUNE_CHANNEL,
+        )
     }
     channels[COPIED_CONTEXT] = [TextContent(type="text", text=json.dumps({"role": role}))]
     copy.channels = channels

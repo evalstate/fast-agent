@@ -17,6 +17,7 @@ from mcp_types import AudioContent, CallToolResult, ContentBlock, ImageContent, 
 from fast_agent.constants import (
     FAST_AGENT_COMPACTION_CHANNEL,
     FAST_AGENT_PENDING_MEDIA_ATTACHMENTS,
+    FAST_AGENT_REASONING_PRUNE_CHANNEL,
     FAST_AGENT_PROCESS_POLL_FOLD,
     FAST_AGENT_PROVIDER_ERROR,
     FAST_AGENT_PTC_CALLS,
@@ -456,6 +457,10 @@ def live_export_history(
 ) -> list[PromptMessageExtended]:
     """Keep no-history turn exports, but never let a transient hide compaction."""
     if not any(FAST_AGENT_COMPACTION_CHANNEL in (message.channels or {}) for message in history):
+        if history and any(
+            FAST_AGENT_REASONING_PRUNE_CHANNEL in (message.channels or {}) for message in history
+        ):
+            return _expand_pending_tool_media(list(history))
         return _expand_pending_tool_media(list(transient or history))
     restored = reconstruct_history(history, session_dir, agent_name)
     if not transient:
@@ -618,6 +623,7 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
     provider_checkpoint_boundaries = 0
     audit_items = _expand_process_poll_folds(source)
     context_boundary_count = 0
+    reasoning_prune_count = 0
 
     def append_message(
         message: PromptMessageExtended,
@@ -756,6 +762,32 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
             step_id = append_message(message, item.timestamp)
             if step_id is not None:
                 context_step_ids.append(step_id)
+            if COPIED_CONTEXT not in (message.channels or {}):
+                prune_blocks = (message.channels or {}).get(FAST_AGENT_REASONING_PRUNE_CHANNEL) or []
+                for block in prune_blocks:
+                    if not isinstance(block, TextContent):
+                        continue
+                    try:
+                        prune_event = json.loads(block.text)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(prune_event, dict):
+                        continue
+                    reasoning_prune_count += 1
+                    pruned_at = prune_event.get("pruned_at")
+                    steps.append(
+                        AtifStep(
+                            step_id=len(steps) + 1,
+                            timestamp=(
+                                pruned_at
+                                if isinstance(pruned_at, str)
+                                else iso_timestamp_or_none(item.timestamp)
+                            ),
+                            source="system",
+                            message="Pruned older reasoning_content from context",
+                            extra={"context_management": prune_event},
+                        )
+                    )
             continue
 
         copies: list[PromptMessageExtended] = []
@@ -782,7 +814,10 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
         removed_ids = body[template_count : len(body) - tail_count]
 
         summary_call = boundary.pop("summary_call", None)
-        if boundary.get("strategy") != CompactionStrategy.SUMMARY.value:
+        if boundary.get("strategy") not in (
+            CompactionStrategy.SUMMARY.value,
+            CompactionStrategy.PRUNE_REASONING.value,
+        ):
             provider_checkpoint_boundaries += 1
         boundary_step_id = len(steps) + 1
         timestamp = item.timestamp
@@ -900,6 +935,7 @@ def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
                 "total_tool_use_tokens": (total_tool_use_tokens if usage_calls_complete else None),
                 "folded_process_poll_steps": folded_polls or None,
                 "process_poll_context_rewrites": context_boundary_count or None,
+                "reasoning_prune_compactions": reasoning_prune_count or None,
                 **usage_coverage,
                 "accounting": _accounting(bool(usage_calls_complete), _token_availability(steps)),
                 **(

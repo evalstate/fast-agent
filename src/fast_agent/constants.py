@@ -70,6 +70,8 @@ FAST_AGENT_TOOL_MEDIA_MESSAGE = "fast-agent-tool-media-message"
 # Persisted provenance for user-role messages added inside a tool loop, not a new turn.
 FAST_AGENT_TOOL_LOOP_MESSAGE = "fast-agent-tool-loop-message"
 FAST_AGENT_COMPACTION_CHANNEL = "fast-agent-compaction"
+FAST_AGENT_REASONING_PRUNE_CHANNEL = "fast-agent-reasoning-prune"
+"""Metadata channel recording Tier-1 reasoning_content pruning events for ATIF export."""
 # Marks a model response that carries a provider compaction checkpoint in-band
 # (e.g. an Anthropic compaction block or an OpenAI compaction item). History
 # rewrites such as process-poll folding must keep these messages: the provider

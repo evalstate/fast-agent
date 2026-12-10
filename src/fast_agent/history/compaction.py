@@ -25,7 +25,14 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from mcp_types import ContentBlock, EmbeddedResource, ImageContent, ResourceLink, TextContent
 
-from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL, REASONING
+from fast_agent.constants import (
+    ANTHROPIC_THINKING_BLOCKS,
+    COPILOT_REASONING_OPAQUE,
+    FAST_AGENT_COMPACTION_CHANNEL,
+    FAST_AGENT_REASONING_PRUNE_CHANNEL,
+    OPENAI_REASONING_ENCRYPTED,
+    REASONING,
+)
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
 from fast_agent.history.turns import is_user_prompt, total_user_turns, user_turn_starts
@@ -34,6 +41,7 @@ from fast_agent.llm.compaction_support import (
     CompactionSupport,
     compaction_trigger_tokens,
     resolve_compaction_support,
+    safe_window_ceiling,
 )
 from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.helpers.content_helpers import get_text
@@ -94,6 +102,17 @@ _IMAGE_TOKENS: Final = 2000
 _MIN_COMPACTABLE_MESSAGES = 2
 _SUMMARY_TOKEN_ALLOWANCE = 2048
 MID_TURN_RECENT_TOOL_EXCHANGES = 3
+DEFAULT_PRUNE_REASONING_KEEP_TURNS: Final[int] = 4
+PRUNE_REASONING_MIN_FREED_FRACTION: Final[float] = 0.10
+PRUNE_REASONING_TARGET_FRACTION: Final[float] = 0.75
+PRUNABLE_REASONING_CHANNELS: Final[frozenset[str]] = frozenset(
+    {
+        REASONING,
+        ANTHROPIC_THINKING_BLOCKS,
+        OPENAI_REASONING_ENCRYPTED,
+        COPILOT_REASONING_OPAQUE,
+    }
+)
 
 
 class CompactionSkipped(Exception):
@@ -163,10 +182,17 @@ class CompactionResult:
     """``summary`` for fast-agent's own summary, or the provider-native strategy."""
     checkpoint_bytes: int | None = None
     """Encrypted size of a provider-native checkpoint; unset for summaries."""
+    turns_pruned: int = 0
+    """Assistant turns whose reasoning blocks were stripped in Tier-1 pruning."""
+    tokens_freed_est: int = 0
+    """Estimated prompt tokens reclaimed by Tier-1 reasoning pruning."""
 
     @property
     def is_native(self) -> bool:
-        return self.strategy != CompactionStrategy.SUMMARY
+        return self.strategy not in (
+            CompactionStrategy.SUMMARY,
+            CompactionStrategy.PRUNE_REASONING,
+        )
 
 
 def describe_provider_checkpoint(
@@ -847,6 +873,169 @@ def _without_channels(
 def _audit_response(response: PromptMessageExtended) -> dict[str, object]:
     """Serialize the call for exports; native content already excludes checkpoint payloads."""
     return response.model_dump(by_alias=True, mode="json", exclude_none=True)
+
+
+
+def prune_reasoning_history(
+    agent: CompactableAgent,
+    *,
+    settings: "CompactionSettings",
+    keep_recent_assistant_turns: int = DEFAULT_PRUNE_REASONING_KEEP_TURNS,
+    pending_context_tokens: int = 0,
+    trigger: str | None = None,
+) -> CompactionResult | None:
+    """Tier-1 compaction: strip reasoning blocks from assistant turns older than the last K.
+
+    Preserves the most recent ``keep_recent_assistant_turns`` assistant messages'
+    reasoning untouched, and keeps all user messages, assistant text, tool calls,
+    and tool results 100% verbatim.
+
+    Returns a ``CompactionResult`` with ``strategy=CompactionStrategy.PRUNE_REASONING``
+    when pruning reclaimed enough context to skip Tier-2 summarization, or ``None``
+    to fall through to Tier-2 full-history compaction (leaving agent history untouched).
+    """
+    llm = agent.llm
+    if llm is None:
+        return None
+
+    history = list(agent.message_history)
+    if not history:
+        return None
+
+    keep_k = max(keep_recent_assistant_turns, 0)
+    assistant_indices = [
+        idx
+        for idx, msg in enumerate(history)
+        if not msg.is_template and msg.role == "assistant"
+    ]
+    if len(assistant_indices) <= keep_k:
+        return None
+
+    prunable_indices = set(assistant_indices[:-keep_k] if keep_k > 0 else assistant_indices)
+    pruned_history: list[PromptMessageExtended] = []
+    turns_pruned = 0
+
+    for idx, msg in enumerate(history):
+        if idx in prunable_indices and msg.channels:
+            present = [ch for ch in PRUNABLE_REASONING_CHANNELS if msg.channels.get(ch)]
+            if present:
+                updated_channels = {
+                    name: blocks
+                    for name, blocks in msg.channels.items()
+                    if name not in PRUNABLE_REASONING_CHANNELS
+                }
+                pruned_history.append(
+                    msg.model_copy(update={"channels": updated_channels or None})
+                )
+                turns_pruned += 1
+                continue
+        pruned_history.append(msg)
+
+    if turns_pruned == 0:
+        return None
+
+    pending_context_tokens = max(pending_context_tokens, 0)
+    usage = agent.usage_accumulator
+    context_window = usage.context_window_size if usage else None
+    observed_tokens = (
+        usage.current_context_tokens
+        if usage is not None and (usage.current_context_tokens or 0) > 0
+        else None
+    )
+    est_before = estimate_tokens(history)
+    est_after = estimate_tokens(pruned_history)
+    tokens_freed_est = max(0, est_before - est_after)
+    if tokens_freed_est <= 0:
+        return None
+
+    if trigger == "reactive_overflow":
+        tokens_before = max(observed_tokens or 0, est_before) + pending_context_tokens
+    elif observed_tokens is not None:
+        tokens_before = observed_tokens + pending_context_tokens
+    else:
+        tokens_before = est_before + pending_context_tokens
+
+    tokens_after_estimate = max(1, tokens_before - tokens_freed_est)
+    trigger_tokens = compaction_trigger_tokens(llm, settings, context_window)
+
+    if context_window is not None and context_window > 0:
+        min_freed = int(context_window * PRUNE_REASONING_MIN_FREED_FRACTION)
+        target_after = int(context_window * PRUNE_REASONING_TARGET_FRACTION)
+        freed_enough = (
+            tokens_freed_est >= min_freed or tokens_after_estimate <= target_after
+        )
+        if trigger == "reactive_overflow":
+            within_ceiling = tokens_after_estimate <= safe_window_ceiling(context_window)
+        else:
+            within_ceiling = (
+                trigger_tokens is None or tokens_after_estimate < trigger_tokens
+            )
+        if not (freed_enough and within_ceiling):
+            return None
+    else:
+        if tokens_freed_est < max(1_000, int(tokens_before * PRUNE_REASONING_MIN_FREED_FRACTION)):
+            return None
+
+    pruned_at = datetime.now(timezone.utc).isoformat()
+    event: dict[str, object] = {
+        "type": "compaction",
+        "strategy": CompactionStrategy.PRUNE_REASONING.value,
+        "boundary": "truncate",
+        "scope": "reasoning_content",
+        "pruned_at": pruned_at,
+        "keep_recent_assistant_turns": keep_k,
+        "turns_pruned": turns_pruned,
+        "tokens_before": tokens_before,
+        "tokens_freed_est": tokens_freed_est,
+        "tokens_after_estimate": tokens_after_estimate,
+        "context_window": context_window,
+    }
+    if trigger is not None:
+        event["trigger"] = trigger
+
+    last_msg = pruned_history[-1]
+    last_channels = dict(last_msg.channels or {})
+    existing_events = list(last_channels.get(FAST_AGENT_REASONING_PRUNE_CHANNEL, []))
+    existing_events.append(TextContent(type="text", text=json.dumps(event, ensure_ascii=False)))
+    last_channels[FAST_AGENT_REASONING_PRUNE_CHANNEL] = existing_events
+    pruned_history[-1] = last_msg.model_copy(update={"channels": last_channels})
+
+    agent.load_message_history(pruned_history)
+    if usage is not None:
+        usage.set_context_estimate(tokens_after_estimate)
+
+    logger.info(
+        "Pruned older reasoning_content from conversation history (Tier-1 compaction)",
+        data={
+            "agent": agent.name,
+            "strategy": CompactionStrategy.PRUNE_REASONING.value,
+            "trigger": trigger,
+            "turns_pruned": turns_pruned,
+            "keep_recent_assistant_turns": keep_k,
+            "tokens_before": tokens_before,
+            "tokens_freed_est": tokens_freed_est,
+            "tokens_after_estimate": tokens_after_estimate,
+            "context_window": context_window,
+        },
+    )
+
+    summary_text = (
+        f"Pruned reasoning from {turns_pruned} older assistant turn(s) "
+        f"(~{tokens_freed_est:,} tokens freed; kept last {keep_k} assistant turns intact)."
+    )
+    return CompactionResult(
+        agent_name=agent.name,
+        summary_text=summary_text,
+        messages_before=len(history),
+        messages_after=len(pruned_history),
+        tokens_before=tokens_before,
+        tokens_after_estimate=tokens_after_estimate,
+        context_window=context_window,
+        archive_file=None,
+        strategy=CompactionStrategy.PRUNE_REASONING,
+        turns_pruned=turns_pruned,
+        tokens_freed_est=tokens_freed_est,
+    )
 
 
 async def compact_conversation(
