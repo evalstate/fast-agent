@@ -315,8 +315,8 @@ async def _add_tool_search_hint(
         return
     call = markdown_code_span(f"await {SEARCH_FUNCTION_NAME}(server={result.server_name!r})")
     outcome.add_message(
-        f"Tool search is available in {markdown_code_span(ptc.tool_name)}. "
-        f"Browse this server's tools with {call}.",
+        f"Tools are available via search: the model finds them with {call} in "
+        f"{markdown_code_span(ptc.tool_name)}; browse them with {markdown_code_span('/tools')}.",
         channel="info",
         right_info="mcp",
         agent_name=agent_name,
