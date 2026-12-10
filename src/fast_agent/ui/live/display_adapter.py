@@ -1136,8 +1136,14 @@ class LiveDisplay(ConsoleDisplay):
         if not line or not line.strip():
             return
         styled = render_trusted_markup_ansi16(line)
-        if styled.plain.strip():
-            self.reducer.add_rich_block(styled, agent_name=self.store.world.agent_name)
+        if not styled.plain.strip():
+            return
+        # Prefer the dedicated post-turn item (chrome under the receipt, not assistant prose).
+        add_post_turn = getattr(self.reducer, "add_plugin_post_turn", None)
+        if callable(add_post_turn):
+            add_post_turn(line)
+            return
+        self.reducer.add_rich_block(styled, agent_name=self.store.world.agent_name)
 
     async def show_prompt_loaded(
         self,

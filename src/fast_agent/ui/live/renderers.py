@@ -13,6 +13,7 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
 
+from fast_agent.ui.context_usage_display import resolve_context_severity
 from fast_agent.ui.live.animation import (
     _BRAILLE_BASE as _BRAILLE_BASE,
 )
@@ -95,10 +96,12 @@ from fast_agent.ui.live.model import (
     AssistantProseItem,
     CompactionDelta,
     CopyArtifact,
+    DelegatedReceiptEntry,
     ElicitationSheetRequest,
     ImageBlockItem,
     LifecycleNoticeItem,
     PeerReportItem,
+    PluginPostTurnItem,
     ReasoningItem,
     SandboxCellItem,
     SandboxChildBatch,
@@ -336,11 +339,21 @@ from fast_agent.ui.live.styles import (
     make_link_style,
     no_color_enabled,
     render_context_gauge,
+    render_trusted_markup_ansi16,
     resolve_glyph_set,
     resolve_style,
     sanitize_rich_text_ansi16,
     truncate_text_cells,
     width_tier,
+)
+from fast_agent.ui.turn_usage_display import (
+    ReceiptRole,
+    ReceiptSegment,
+    format_receipt_cache_percentage,
+    format_receipt_duration,
+    format_receipt_tokens,
+    receipt_cost_groups,
+    receipt_money_segments,
 )
 
 if TYPE_CHECKING:
@@ -1621,75 +1634,384 @@ def render_item_parts(
         return [RenderedBlockPart(kind="chrome", text=_fit_line(cap, cols))]
 
     if isinstance(item, TurnReceiptItem):
-        has_usage = bool(
-            item.input_tokens
-            or item.output_tokens
-            or item.context_used_pct is not None
-            or item.cache_busted
-            or item.cancelled
-            or item.error_summary
-        )
-        if not has_usage:
-            return []
-
-        in_s = resolve_style("role.user", no_color=is_no_color)
-        out_s = resolve_style("role.assistant", no_color=is_no_color)
-        warn_s = resolve_style("state.attention", no_color=is_no_color)
-        text_s = resolve_style("text", no_color=is_no_color)
-        compact = cols < 76
-
-        line = Text()
-        line.append("Last: ", style=muted)
-        has_tokens = False
-        if item.input_tokens:
-            has_tokens = True
-            line.append(f"{g.user_arrow} {_fmt_tokens(item.input_tokens)}", style=in_s)
-            if not compact:
-                line.append(" input", style=text_s)
-            if item.cache_hit_pct is not None:
-                c_pct = (
-                    ">99%"
-                    if (item.cache_hit_pct < 100 and round(item.cache_hit_pct) == 100)
-                    else f"{item.cache_hit_pct:.0f}%"
-                )
-                c_label = f" ({c_pct})" if compact else f" (cache {c_pct})"
-                line.append(c_label, style=warn_s if item.cache_busted else muted)
-
-        if item.output_tokens:
-            if has_tokens:
-                line.append("  ")
-            has_tokens = True
-            line.append(f"{g.assistant_arrow} {_fmt_tokens(item.output_tokens)}", style=out_s)
-            if not compact:
-                line.append(" output", style=text_s)
-
-        details: list[tuple[str, Style]] = []
-        if item.tool_calls > 0 and not compact:
-            details.append(
-                (f"{item.tool_calls} tool {'call' if item.tool_calls == 1 else 'calls'}", muted)
+        return [
+            RenderedBlockPart(kind="chrome", text=line)
+            for line in render_turn_receipt_lines(
+                item, cols=cols, disclosure=detail, glyphs=g, no_color=is_no_color
             )
-        if item.context_used_pct is not None:
-            ctx_sty = (
-                resolve_style("state.critical", no_color=is_no_color)
-                if item.context_used_pct > 90.0
-                else (warn_s if item.context_used_pct > 70.0 else muted)
-            )
-            details.append((f"ctx {item.context_used_pct:.0f}%", ctx_sty))
-        if item.cache_busted:
-            details.append(("cache miss", warn_s))
-        if item.cancelled:
-            details.append(("cancelled", warn_s))
-        elif item.error_summary:
-            details.append((item.error_summary, resolve_style("state.fail", no_color=is_no_color)))
+        ]
 
-        for idx_d, (d_txt, d_sty) in enumerate(details):
-            if has_tokens or idx_d > 0:
-                line.append(" · ", style=muted)
-            line.append(d_txt, style=d_sty)
-
-        return [RenderedBlockPart(kind="chrome", text=_fit_line(line, cols))]
+    if isinstance(item, PluginPostTurnItem):
+        return [
+            RenderedBlockPart(kind="chrome", text=line)
+            for line in render_plugin_post_turn_lines(item, cols=cols, no_color=is_no_color)
+        ]
 
     return []
+
+
+# ----------------------------------------------------------------------
+# End-of-turn receipt ("R2 words") and plugin post-turn lines
+# ----------------------------------------------------------------------
+
+_RECEIPT_ROLE_STYLES: dict[ReceiptRole, str] = {
+    "edge": "code.edge",
+    "muted": "muted",
+    "text": "text",
+    "warn": "state.warn_dim",
+    "critical": "state.fail_dim",
+    "fail": "state.fail",
+}
+_RECEIPT_INDENT = "   "
+_RECEIPT_MAX_NAMED_DELEGATES = 3
+
+type _ReceiptField = list[ReceiptSegment]
+
+
+def _receipt_line(
+    lead: ReceiptSegment,
+    fields: Sequence[_ReceiptField],
+    *,
+    cols: int,
+    sep: str,
+    no_color: bool,
+) -> Text:
+    line = Text(no_wrap=True)
+    segments: list[ReceiptSegment] = [lead]
+    for idx, fld in enumerate(fields):
+        if idx:
+            segments.append((sep, "muted"))
+        segments.extend(fld)
+    for seg_text, role in segments:
+        line.append(seg_text, style=resolve_style(_RECEIPT_ROLE_STYLES[role], no_color=no_color))
+    return _fit_line(line, cols)
+
+
+def _receipt_fields_width(fields: Sequence[_ReceiptField], sep: str) -> int:
+    body = sep.join("".join(seg_text for seg_text, _ in fld) for fld in fields)
+    return len(_RECEIPT_INDENT) + cell_len(body)
+
+
+def _receipt_has_content(item: TurnReceiptItem) -> bool:
+    return bool(
+        item.input_tokens
+        or item.output_tokens
+        or item.tool_calls
+        or item.context_used_pct is not None
+        or item.cache_busted
+        or item.cancelled
+        or item.error_summary
+        or item.delegated
+        or item.cost_status != "unpriced"
+    )
+
+
+def _receipt_headline_fields(
+    item: TurnReceiptItem,
+    *,
+    compact_cache: bool,
+    show_tools: bool,
+    show_session: bool,
+    show_unpriced: bool,
+    ascii_only: bool,
+) -> list[_ReceiptField]:
+    fields: list[_ReceiptField] = []
+    if item.wall_time_s > 0:
+        fields.append([(format_receipt_duration(item.wall_time_s), "text")])
+    if item.cancelled:
+        fields.append([("cancelled", "warn")])
+    elif item.error_summary:
+        fields.append([(item.error_summary, "fail")])
+    if show_tools and item.tool_calls > 0:
+        fields.append(
+            [
+                (str(item.tool_calls), "text"),
+                (" tool" if item.tool_calls == 1 else " tools", "muted"),
+            ]
+        )
+
+    if item.input_tokens > 0:
+        in_field: _ReceiptField = [
+            (format_receipt_tokens(item.input_tokens), "text"),
+            (" in", "muted"),
+        ]
+        pct = item.cache_hit_pct
+        if pct is not None and (item.cached_input_tokens > 0 or item.cache_busted):
+            if item.cache_busted and item.cached_input_tokens == 0:
+                in_field.append((" (miss)" if compact_cache else ", cache miss", "warn"))
+            else:
+                pct_s = format_receipt_cache_percentage(pct)
+                if item.cache_busted or pct < 50.0:
+                    in_field.append(
+                        (f" ({pct_s})" if compact_cache else f", {pct_s} cached", "warn")
+                    )
+                elif compact_cache:
+                    in_field += [(" (", "muted"), (pct_s, "text"), (")", "muted")]
+                else:
+                    in_field += [(", ", "muted"), (pct_s, "text"), (" cached", "muted")]
+        fields.append(in_field)
+
+    if item.output_tokens > 0 or (item.input_tokens > 0 and item.cancelled):
+        fields.append([(format_receipt_tokens(item.output_tokens), "text"), (" out", "muted")])
+
+    if item.context_used_pct is not None:
+        severity = resolve_context_severity(
+            context_used_pct=item.context_used_pct,
+            context_tokens=item.context_tokens_used,
+            context_window=item.context_window_max,
+            compaction_trigger_tokens=item.compaction_trigger_tokens,
+            compaction_auto=item.compaction_auto,
+        )
+        pct_s = f"{item.context_used_pct:.0f}%"
+        if severity == "normal":
+            fields.append([("ctx ", "muted"), (pct_s, "text")])
+        else:
+            fields.append([(f"ctx {pct_s}", "warn" if severity == "warn" else "critical")])
+
+    fields.extend(
+        receipt_cost_groups(
+            cost_usd=item.cost_usd,
+            cost_status=item.cost_status,
+            cost_is_approx=item.cost_is_approx,
+            session_cost_usd=item.session_cost_usd,
+            session_cost_status=item.session_cost_status,
+            session_cost_is_approx=item.session_cost_is_approx,
+            accruing=item.cost_accruing,
+            include_session=show_session,
+            show_unpriced=show_unpriced,
+            ascii_only=ascii_only,
+        )
+    )
+    return fields
+
+
+def _delegate_count(entries: Sequence[DelegatedReceiptEntry]) -> int:
+    return sum(max(1, entry.count) for entry in entries)
+
+
+def _delegate_total_money(
+    entries: Sequence[DelegatedReceiptEntry], *, ascii_only: bool
+) -> list[ReceiptSegment]:
+    """Summed delegated cost; a floor (``≥``) when only some entries are priced."""
+    priced = [
+        e for e in entries if e.cost_status in ("priced", "partial") and e.cost_usd is not None
+    ]
+    accruing = any(e.running for e in entries)
+    if not priced:
+        if entries and all(e.cost_status == "free" for e in entries):
+            return receipt_money_segments(None, "free")
+        return []
+    incomplete = any(
+        e.cost_status in ("partial", "unpriced") or e.cost_usd is None
+        for e in entries
+        if e.cost_status != "free"
+    )
+    return receipt_money_segments(
+        sum(e.cost_usd or 0.0 for e in priced),
+        "partial" if incomplete else "priced",
+        any(e.cost_is_approx for e in priced),
+        accruing,
+        ascii_only=ascii_only,
+    )
+
+
+def _delegate_entry_field(
+    entry: DelegatedReceiptEntry, *, ascii_only: bool, mark_running: bool
+) -> _ReceiptField:
+    count = max(1, entry.count)
+    fld: _ReceiptField
+    if entry.kind == "subagent":
+        fld = [(str(count), "text"), (" subagent" if count == 1 else " subagents", "muted")]
+    else:
+        fld = [(entry.name or "worker", "muted")]
+        if count > 1:
+            fld.append((f" x{count}" if ascii_only else f" ×{count}", "muted"))
+    if mark_running and entry.running:
+        fld.append((" running", "muted"))
+    money = receipt_money_segments(
+        entry.cost_usd,
+        entry.cost_status,
+        entry.cost_is_approx,
+        entry.running,
+        ascii_only=ascii_only,
+    )
+    if money:
+        fld.append((" ", "muted"))
+        fld.extend(money)
+    return fld
+
+
+def _receipt_delegation_fields(
+    entries: Sequence[DelegatedReceiptEntry], *, ascii_only: bool
+) -> list[_ReceiptField]:
+    if len(entries) == 1:
+        # A lone entry is its own total: never repeat the count and the name.
+        return [_delegate_entry_field(entries[0], ascii_only=ascii_only, mark_running=True)]
+
+    running = [e for e in entries if e.running]
+    total = _delegate_count(running or entries)
+    noun = " running" if running else (" worker" if total == 1 else " workers")
+    lead: _ReceiptField = [(str(total), "text"), (noun, "muted")]
+    money = _delegate_total_money(entries, ascii_only=ascii_only)
+    if money:
+        lead.append((" ", "muted"))
+        lead.extend(money)
+
+    fields: list[_ReceiptField] = [lead]
+    fields.extend(
+        _delegate_entry_field(entry, ascii_only=ascii_only, mark_running=False)
+        for entry in entries[:_RECEIPT_MAX_NAMED_DELEGATES]
+    )
+    hidden = len(entries) - _RECEIPT_MAX_NAMED_DELEGATES
+    if hidden > 0:
+        fields.append([(f"+{hidden} more", "muted")])
+    return fields
+
+
+def _receipt_perf_fields(
+    item: TurnReceiptItem, *, show_detail: bool, ascii_only: bool
+) -> list[_ReceiptField]:
+    ttft_min = item.ttft_min_s if item.ttft_min_s is not None else item.ttft_s
+    ttft_max = item.ttft_max_s if item.ttft_max_s is not None else ttft_min
+    phases: list[tuple[str, float | None]] = [
+        ("wait", item.wait_s),
+        ("stream", item.stream_s),
+        ("tools", item.tools_s),
+        ("process", item.process_s),
+    ]
+    has_perf = any(value is not None and value > 0 for _, value in phases) or any(
+        value is not None and value > 0 for value in (item.ttft_min_s, item.output_tok_per_s)
+    )
+    fields: list[_ReceiptField] = []
+    if has_perf:
+        if show_detail:
+            phases.append(("other", item.other_s))
+        if item.hop_count > 1:
+            fields.append([(str(item.hop_count), "text"), (" calls", "muted")])
+        for label, value in phases:
+            if value is not None and value > 0:
+                fields.append([(f"{label} ", "muted"), (format_receipt_duration(value), "text")])
+        if ttft_min is not None and ttft_min > 0:
+            ttft_s = format_receipt_duration(ttft_min)
+            if ttft_max is not None and ttft_max > ttft_min:
+                high = format_receipt_duration(ttft_max)
+                if high != ttft_s:
+                    ttft_s = f"{ttft_s}{'-' if ascii_only else '–'}{high}"
+            fields.append([("ttft ", "muted"), (ttft_s, "text")])
+        if item.output_tok_per_s is not None and item.output_tok_per_s > 0:
+            fields.append([(f"{item.output_tok_per_s:.0f}", "text"), (" tok/s", "muted")])
+    if show_detail and item.unpriced_calls > 0:
+        total_calls = max(item.hop_count, item.unpriced_calls)
+        fields.append(
+            [
+                (str(item.unpriced_calls), "text"),
+                (" of ", "muted"),
+                (str(total_calls), "text"),
+                (" call unpriced" if total_calls == 1 else " calls unpriced", "muted"),
+            ]
+        )
+    return fields
+
+
+def _receipt_cache_fields(item: TurnReceiptItem) -> list[_ReceiptField]:
+    if not (item.cached_input_tokens > 0 or item.cache_write_tokens > 0 or item.cache_busted):
+        return []
+    miss = (
+        item.uncached_input_tokens
+        if item.uncached_input_tokens > 0
+        else max(0, item.input_tokens - item.cached_input_tokens - item.cache_write_tokens)
+    )
+    fields: list[_ReceiptField] = [
+        [
+            ("cache ", "muted"),
+            (format_receipt_tokens(item.cached_input_tokens), "text"),
+            (" hit", "muted"),
+        ],
+        [(format_receipt_tokens(miss), "text"), (" miss", "muted")],
+    ]
+    if item.cache_write_tokens > 0:
+        fields.append(
+            [(format_receipt_tokens(item.cache_write_tokens), "text"), (" write", "muted")]
+        )
+    return fields
+
+
+def render_turn_receipt_lines(
+    item: TurnReceiptItem,
+    *,
+    cols: int,
+    disclosure: DisclosureLevel = "minimal",
+    glyphs: GlyphSet | None = None,
+    no_color: bool | None = None,
+) -> list[Text]:
+    """Render the end-of-turn receipt: headline, then delegation / perf / cache lines by tier."""
+    if not _receipt_has_content(item):
+        return []
+    is_no_color = no_color_enabled() if no_color is None else no_color
+    ascii_only = (glyphs or resolve_glyph_set()) is ASCII_GLYPHS
+    sep = " . " if ascii_only else " · "
+    show_detail = disclosure == "detail"
+
+    # Shed the least important words first; whatever still overflows is truncated.
+    headline: list[_ReceiptField] = []
+    for compact_cache, show_tools, show_session in (
+        (False, True, cols >= 52),
+        (True, True, cols >= 52),
+        (True, False, cols >= 52),
+        (True, False, False),
+    ):
+        headline = _receipt_headline_fields(
+            item,
+            compact_cache=compact_cache,
+            show_tools=show_tools,
+            show_session=show_session,
+            show_unpriced=show_detail,
+            ascii_only=ascii_only,
+        )
+        if _receipt_fields_width(headline, sep) <= cols:
+            break
+
+    def line(lead: ReceiptSegment, fields: Sequence[_ReceiptField]) -> Text:
+        return _receipt_line(lead, fields, cols=cols, sep=sep, no_color=is_no_color)
+
+    lines = [line((" - " if ascii_only else " ─ ", "edge"), headline)]
+    if item.delegated:
+        lines.append(
+            line(
+                (f"{_RECEIPT_INDENT}{'+' if ascii_only else '⑂'} ", "muted"),
+                _receipt_delegation_fields(item.delegated, ascii_only=ascii_only),
+            )
+        )
+    if disclosure in ("calm", "detail"):
+        perf = _receipt_perf_fields(item, show_detail=show_detail, ascii_only=ascii_only)
+        if perf:
+            lines.append(line((_RECEIPT_INDENT, "muted"), perf))
+    if show_detail:
+        cache = _receipt_cache_fields(item)
+        if cache:
+            lines.append(line((_RECEIPT_INDENT, "muted"), cache))
+    return lines
+
+
+def render_plugin_post_turn_lines(
+    item: PluginPostTurnItem,
+    *,
+    cols: int,
+    no_color: bool | None = None,
+) -> list[Text]:
+    """Render trusted plugin markup as wrapped chrome lines aligned under the receipt."""
+    is_no_color = no_color_enabled() if no_color is None else no_color
+    styled = render_trusted_markup_ansi16(item.text.strip("\n"), no_color=is_no_color)
+    if not styled.plain.strip():
+        return []
+    wrap_w = max(8, cols - len(_RECEIPT_INDENT))
+    lines: list[Text] = []
+    for logical in styled.split("\n"):
+        for physical in _wrap_cell_text(logical, wrap_w) or [Text()]:
+            out = Text(_RECEIPT_INDENT, no_wrap=True)
+            out.append_text(physical)
+            lines.append(out)
+    return lines
 
 
 # ----------------------------------------------------------------------

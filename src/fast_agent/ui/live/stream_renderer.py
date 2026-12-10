@@ -28,6 +28,7 @@ from fast_agent.ui.live.model import (
     ImageBlockItem,
     LifecycleNoticeItem,
     PeerReportItem,
+    PluginPostTurnItem,
     ReasoningItem,
     SandboxCellItem,
     SessionActivityStore,
@@ -141,7 +142,14 @@ def render_text_ansi16(text: Text, *, no_color: bool = False) -> str:
 def _is_item_sealed(item: TranscriptItem) -> bool:
     if isinstance(
         item,
-        (UserPromptItem, PeerReportItem, LifecycleNoticeItem, ImageBlockItem, TurnReceiptItem),
+        (
+            UserPromptItem,
+            PeerReportItem,
+            LifecycleNoticeItem,
+            ImageBlockItem,
+            TurnReceiptItem,
+            PluginPostTurnItem,
+        ),
     ):
         return True
     if isinstance(item, ReasoningItem):
@@ -217,7 +225,9 @@ class PrimaryStreamRenderer:
         self._committed_turn_headers: set[str] = set()
         self._last_header_model: str = ""
         self._has_committed_anything: bool = False
-        self._last_commit_kind: Literal["none", "closed_step", "open_step", "other"] = "none"
+        self._last_commit_kind: Literal[
+            "none", "closed_step", "open_step", "post_turn", "other"
+        ] = "none"
         self._committed_pre_turn_count: int = 0
         self._pruned_pre_turn_count: int = 0
         self._first_uncommitted_turn_idx: int = 0
@@ -343,6 +353,13 @@ class PrimaryStreamRenderer:
             pass
         return out
 
+    def _needs_gap(self) -> bool:
+        """Whether the next committed block needs a leading blank line.
+
+        Post-turn blocks (receipt, plugin lines) already end with their own blank line.
+        """
+        return self._has_committed_anything and self._last_commit_kind != "post_turn"
+
     def _format_sealed_item(self, item: TranscriptItem) -> list[str]:
         """Render a sealed item for permanent scrollback commit.
 
@@ -352,7 +369,7 @@ class PrimaryStreamRenderer:
         """
         if isinstance(item, ImageBlockItem):
             lines_img: list[str] = []
-            if self._has_committed_anything:
+            if self._needs_gap():
                 lines_img.append("")
             rendered_img = self._render_image_scrollback_lines(item)
             if rendered_img:
@@ -383,7 +400,7 @@ class PrimaryStreamRenderer:
         lines: list[str] = []
         is_closed_step = self._is_closed_step_item(item)
         if (
-            self._has_committed_anything
+            self._needs_gap()
             and not (is_closed_step and self._last_commit_kind == "closed_step")
             and isinstance(
                 item,
@@ -413,8 +430,10 @@ class PrimaryStreamRenderer:
                     lines.append("")
                 else:
                     lines.extend(rendered.split("\n"))
-        if isinstance(item, TurnReceiptItem):
-            if self._has_committed_anything:
+        if isinstance(item, (TurnReceiptItem, PluginPostTurnItem)) and lines:
+            # One blank line around the post-turn block, none between its own lines; a
+            # plugin line following the receipt reuses the receipt's trailing blank.
+            if self._needs_gap():
                 lines.insert(0, "")
             lines.append("")
 
@@ -736,7 +755,7 @@ class PrimaryStreamRenderer:
             after_machinery=after_machinery,
         )
         if hdr_str:
-            if self._has_committed_anything:
+            if self._needs_gap():
                 to_commit.append("")
             to_commit.append(hdr_str)
         self._committed_turn_headers.add(hdr_key)
@@ -824,7 +843,7 @@ class PrimaryStreamRenderer:
                         no_color=self._no_color,
                     )
                     if rollup_rows:
-                        if self._has_committed_anything:
+                        if self._needs_gap():
                             to_commit.append("")
                         for r_txt in rollup_rows:
                             trunc = truncate_text_cells(
@@ -865,7 +884,7 @@ class PrimaryStreamRenderer:
                 )
             )
             if can_commit and _is_item_sealed(item) and not is_growable_tail:
-                if is_cmd_turn and self._has_committed_anything:
+                if is_cmd_turn and self._needs_gap():
                     to_commit.append("")
                 if self._is_assistant_output_item(item):
                     self._maybe_emit_assistant_header(
@@ -913,8 +932,12 @@ class PrimaryStreamRenderer:
                         )
                     self._last_commit_kind = "other"
                 else:
-                    to_commit.extend(self._format_sealed_item(item))
-                    if isinstance(
+                    sealed_lines = self._format_sealed_item(item)
+                    to_commit.extend(sealed_lines)
+                    if isinstance(item, (TurnReceiptItem, PluginPostTurnItem)):
+                        if sealed_lines:
+                            self._last_commit_kind = "post_turn"
+                    elif isinstance(
                         item,
                         (SandboxCellItem, ReasoningItem, ToolRowItem, SubagentGroupItem),
                     ):
@@ -968,7 +991,7 @@ class PrimaryStreamRenderer:
                             else "",
                         )
                         if chunk_lines:
-                            if prev_chars == 0 and self._has_committed_anything:
+                            if prev_chars == 0 and self._needs_gap():
                                 to_commit.append("")
                             to_commit.extend(chunk_lines)
                             self._has_committed_anything = True
