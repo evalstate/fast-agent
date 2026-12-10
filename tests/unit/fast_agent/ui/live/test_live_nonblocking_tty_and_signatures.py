@@ -132,6 +132,11 @@ print("PTY_STRESS_OK", flush=True)
                     except OSError:
                         break
                 break
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=max(2.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
         assert proc.poll() is not None, "WorkbenchApp hung under PTY streaming + SIGWINCH!"
         text_out = captured.decode("utf-8", errors="replace")
         assert proc.returncode == 0, f"Child exited {proc.returncode}:\n{text_out[-2000:]}"
