@@ -77,9 +77,7 @@ def test_regular_agent_usage_displays_last_turn_when_no_turn_start_index() -> No
 
     assert display is not None
     output = format_regular_turn_usage(display)
-    assert "Last:[/dim] [blue]▶ 100[/blue] input" in output
-    assert "[green]◀ 20[/green] output" in output
-    assert "· 1 tool call" in output
+    assert output == "[dim] ─ [/dim]1[dim] tool · [/dim]100[dim] in · [/dim]20[dim] out[/dim]"
 
 
 def test_regular_agent_usage_displays_turn_delta_with_context_percentage() -> None:
@@ -93,9 +91,9 @@ def test_regular_agent_usage_displays_turn_delta_with_context_percentage() -> No
 
     assert display is not None
     output = format_regular_turn_usage(display)
-    assert "[blue]▶ 50[/blue] input" in output
-    assert "[green]◀ 10[/green] output" in output
-    assert "· 2 tool calls · context 30.0%" in output
+    assert output == (
+        "[dim] ─ [/dim]2[dim] tools · [/dim]50[dim] in · [/dim]10[dim] out · ctx [/dim]30%"
+    )
 
 
 def test_regular_agent_usage_breaks_out_subagents_used_during_turn() -> None:
@@ -128,10 +126,10 @@ def test_regular_agent_usage_breaks_out_subagents_used_during_turn() -> None:
     assert delegated.input_tokens == 300
     assert delegated.context_percentage is None
     lines = format_regular_turn_usage_with_subagents(total, delegated)
-    assert lines[0].startswith("[dim]Last:[/dim]")
-    assert "▶ 400" in lines[0]
-    assert "└─ subagents:" in lines[1]
-    assert "▶ 300" in lines[1]
+    assert lines[0].startswith("[dim] ─ [/dim]")
+    assert "400[dim] in" in lines[0]
+    assert lines[1].startswith("[dim]   ⑂ subagents [/dim]")
+    assert "300[dim] in" in lines[1]
 
 
 def test_plugin_usage_uses_parent_total_without_double_counting_subagents() -> None:
@@ -486,8 +484,8 @@ def test_regular_agent_usage_displays_cache_percentage_and_ttl() -> None:
 
     assert display is not None
     output = format_regular_turn_usage(display)
-    assert "(cache 5%, wrote 10)" in output
-    assert "· cache TTL " in output
+    assert "100[dim] in, [/dim]5%[dim] cached, [/dim]10[dim] cache write" in output
+    assert "· cache ttl [/dim]" in output
     assert "^" not in output
     assert "*" not in output
 
@@ -521,8 +519,7 @@ def test_usage_display_compacts_counts_at_one_million() -> None:
         )
     )
 
-    assert "▶ 1.23M" in display
-    assert "◀ 1.00M" in display
+    assert display == "1.2M[dim] in · [/dim]1.0M[dim] out[/dim]"
 
 
 def test_openai_responses_usage_displays_documented_minimum_cache_ttl() -> None:
@@ -542,7 +539,7 @@ def test_openai_responses_usage_displays_documented_minimum_cache_ttl() -> None:
     display = app._collect_agent_turn_usage(app["assistant"], None)
 
     assert display is not None
-    assert "cache TTL 30m+" in format_regular_turn_usage(display)
+    assert "cache ttl [/dim]30m+" in format_regular_turn_usage(display)
 
 
 @pytest.mark.parametrize(
@@ -577,4 +574,4 @@ def test_older_openai_responses_usage_omits_org_dependent_cache_ttl() -> None:
     display = app._collect_agent_turn_usage(app["assistant"], None)
 
     assert display is not None
-    assert "cache TTL" not in format_regular_turn_usage(display)
+    assert "cache ttl" not in format_regular_turn_usage(display)

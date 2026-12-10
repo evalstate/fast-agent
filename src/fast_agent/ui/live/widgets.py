@@ -39,6 +39,7 @@ from fast_agent.ui.live.model import (
     ImageBlockItem,
     LifecycleNoticeItem,
     PeerReportItem,
+    PluginPostTurnItem,
     QueuedInputMessage,
     ReasoningItem,
     SandboxCellItem,
@@ -2344,7 +2345,7 @@ class LifecycleWhisperWidget(ChromeStatic):
 
 
 class TurnReceiptWidget(ChromeStatic):
-    """Compact non-selectable 1-line inference receipt sealing a turn."""
+    """Non-selectable post-turn chrome: the multi-line turn receipt or plugin post-turn lines."""
 
     DEFAULT_CSS = """
     TurnReceiptWidget {
@@ -2355,32 +2356,43 @@ class TurnReceiptWidget(ChromeStatic):
     }
     """
 
-    def __init__(self, item: TurnReceiptItem, *, id: str | None = None) -> None:
+    def __init__(
+        self,
+        item: TurnReceiptItem | PluginPostTurnItem,
+        *,
+        disclosure: DisclosureLevel = "minimal",
+        id: str | None = None,
+    ) -> None:
         self.item = item
+        self.disclosure: DisclosureLevel = disclosure
         initial = self._render_for_width(80)
         super().__init__(initial, id=id)
         self.display = bool(initial.plain)
 
     def on_resize(self, _event: events.Resize) -> None:
-        rendered = self._render_for_width(max(20, self.size.width or 80))
-        self.update(rendered)
-        self.display = bool(rendered.plain)
+        self._refresh_rendered()
 
     def refresh_from_item(
         self,
-        item: TurnReceiptItem,
+        item: TurnReceiptItem | PluginPostTurnItem,
         *,
         disclosure: DisclosureLevel | None = None,
     ) -> None:
-        del disclosure
+        if disclosure is not None:
+            self.disclosure = disclosure
         self.item = item
+        self._refresh_rendered()
+
+    def _refresh_rendered(self) -> None:
         rendered = self._render_for_width(max(20, self.size.width or 80))
         self.update(rendered)
         self.display = bool(rendered.plain)
 
     def _render_for_width(self, cols: int) -> Text:
-        parts = render_item_parts(self.item, cols=cols, glyphs=resolve_glyph_set())
-        return parts[0].text if parts else Text()
+        parts = render_item_parts(
+            self.item, cols=cols, detail=self.disclosure, glyphs=resolve_glyph_set()
+        )
+        return Text("\n").join(part.text for part in parts)
 
 
 def _build_live_image_widget(item: ImageBlockItem) -> Widget | None:
@@ -2696,7 +2708,7 @@ def build_item_widget(
         return PeerCardWidget(item, disclosure=disclosure, id=wid)
     if isinstance(item, LifecycleNoticeItem):
         return LifecycleWhisperWidget(item, disclosure=disclosure, id=wid)
-    return TurnReceiptWidget(item, id=wid)
+    return TurnReceiptWidget(item, disclosure=disclosure, id=wid)
 
 
 create_transcript_widget = build_item_widget
