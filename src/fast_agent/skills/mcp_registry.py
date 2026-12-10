@@ -9,6 +9,7 @@ import json
 import re
 import shutil
 import tempfile
+import time
 import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -21,6 +22,19 @@ from mcp_types import BlobResourceContents, ServerCapabilities, TextResourceCont
 
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.marketplace import git_sources as marketplace_git_sources
+from fast_agent.mcp.skills_extension import (
+    SKILLS_EXTENSION as SKILLS_EXTENSION,
+)
+from fast_agent.mcp.skills_extension import (
+    explicit_ttl_ms,
+    result_cache_scope,
+)
+from fast_agent.mcp.skills_extension import (
+    server_supports_directory_read as server_supports_directory_read,
+)
+from fast_agent.mcp.skills_extension import (
+    server_supports_mcp_skills as server_supports_mcp_skills,
+)
 from fast_agent.skills.models import (
     SKILL_NAME_PATTERN,
     SKILL_SOURCE_FILENAME,
@@ -66,9 +80,9 @@ class McpSkillInstallClient(McpSkillRegistryClient, Protocol):
 
 logger = get_logger(__name__)
 
-SKILLS_EXTENSION = "io.modelcontextprotocol/skills"
 MAX_LIST_PAGES = 1_000
 MAX_LIST_ENTRIES = 10_000
+MAX_SERVER_CATALOG_METADATA_BYTES = 512 * 1024
 MAX_SKILL_RESOURCES = 10_000
 MAX_SKILL_MD_BYTES = 16 * 1_048_576
 MAX_RESOURCE_BYTES = 16 * 1_048_576
@@ -123,28 +137,16 @@ class McpSkillRegistry:
     server_name: str
     server_version: str | None
     skills: list[McpRegistrySkill]
+    fetched_at: float = 0.0
+    ttl_ms: int | None = None
+    cache_scope: Literal["public", "private"] = "private"
+    directory_read: bool = False
+    list_failed: bool = False
 
     @property
     def display_name(self) -> str:
         version = f"@{self.server_version}" if self.server_version else ""
         return f"mcp-server {self.server_name}{version}"
-
-
-def _extension_settings(capabilities: ServerCapabilities | None) -> Mapping[str, Any] | None:
-    if capabilities is None or not isinstance(capabilities.extensions, Mapping):
-        return None
-    settings = capabilities.extensions.get(SKILLS_EXTENSION)
-    return settings if isinstance(settings, Mapping) else None
-
-
-def server_supports_mcp_skills(capabilities: ServerCapabilities | None) -> bool:
-    return _extension_settings(capabilities) is not None
-
-
-def server_supports_directory_read(capabilities: ServerCapabilities | None) -> bool:
-    """Whether the server declared the optional directory-read method."""
-    settings = _extension_settings(capabilities)
-    return settings is not None and settings.get("directoryRead") is True
 
 
 async def scan_mcp_skill_registry(
@@ -163,19 +165,33 @@ async def scan_mcp_skill_registry(
     if not server_supports_mcp_skills(capabilities):
         return None
 
+    directory_read = server_supports_directory_read(capabilities)
+    ttl_ms: int | None = None
+    cache_scope: Literal["public", "private"] = "private"
+    list_failed = False
     try:
-        entries = await _list_skill_entries(aggregator, server_name)
-        skills = [
-            _registry_skill(entry, server_name=server_name, server_version=server_version)
-            for entry in entries
-        ]
-        _reject_duplicate_uris(skills)
+        entries, ttl_ms, cache_scope = await _list_skill_entries_with_meta(aggregator, server_name)
+        skills = _partition_valid_skills(
+            entries,
+            server_name=server_name,
+            server_version=server_version,
+        )
     except Exception as exc:
         logger.warning(
             "MCP skills/list failed validation", data={"server": server_name, "error": str(exc)}
         )
         skills = []
-    return McpSkillRegistry(server_name=server_name, server_version=server_version, skills=skills)
+        list_failed = True
+    return McpSkillRegistry(
+        server_name=server_name,
+        server_version=server_version,
+        skills=skills,
+        fetched_at=time.monotonic(),
+        ttl_ms=ttl_ms,
+        cache_scope=cache_scope,
+        directory_read=directory_read,
+        list_failed=list_failed,
+    )
 
 
 async def get_mcp_registry_skill(
@@ -193,27 +209,128 @@ async def get_mcp_registry_skill(
     return skill
 
 
-async def _list_skill_entries(
+def _entry_metadata_bytes(entry: "SkillEntry") -> int:
+    uri_bytes = len(entry.uri.encode("utf-8")) if isinstance(entry.uri, str) else 0
+    try:
+        fm_bytes = len(
+            json.dumps(entry.frontmatter, separators=(",", ":"), default=str).encode("utf-8")
+        )
+    except Exception:
+        fm_bytes = 0
+    return uri_bytes + fm_bytes
+
+
+async def _list_skill_entries_with_meta(
     aggregator: McpSkillRegistryClient, server_name: str
-) -> list["SkillEntry"]:
+) -> tuple[list["SkillEntry"], int | None, Literal["public", "private"]]:
     entries: list[SkillEntry] = []
     seen_cursors: set[str] = set()
     cursor: str | None = None
-    for _ in range(MAX_LIST_PAGES):
-        result = await aggregator.list_skills(server_name, cursor)
+    ttl_ms: int | None = None
+    all_public = True
+    metadata_bytes = 0
+
+    for page_index in range(MAX_LIST_PAGES):
+        try:
+            result = await aggregator.list_skills(server_name, cursor)
+        except Exception as exc:
+            if page_index == 0:
+                raise
+            logger.warning(
+                "MCP skills/list pagination interrupted; keeping completed pages",
+                data={"server": server_name, "page": page_index, "error": str(exc)},
+            )
+            return entries, ttl_ms, ("public" if all_public else "private")
+
         page = result.skills
         if not isinstance(page, list):
             raise ValueError("skills/list returned a non-list skills field")
-        entries.extend(page)
-        if len(entries) > MAX_LIST_ENTRIES:
-            raise ValueError("skills/list exceeds entry limit")
+
+        page_ttl = explicit_ttl_ms(result)
+        if page_ttl is not None:
+            ttl_ms = page_ttl if ttl_ms is None else min(ttl_ms, page_ttl)
+        if result_cache_scope(result) != "public":
+            all_public = False
+
+        for entry in page:
+            if len(entries) >= MAX_LIST_ENTRIES:
+                logger.warning(
+                    "MCP skills/list reached entry limit; truncating remaining entries",
+                    data={"server": server_name, "limit": MAX_LIST_ENTRIES},
+                )
+                return entries, ttl_ms, ("public" if all_public else "private")
+            entry_bytes = _entry_metadata_bytes(entry)
+            if metadata_bytes + entry_bytes > MAX_SERVER_CATALOG_METADATA_BYTES:
+                logger.warning(
+                    "MCP skills/list reached metadata byte cap; truncating remaining entries",
+                    data={"server": server_name, "limit": MAX_SERVER_CATALOG_METADATA_BYTES},
+                )
+                return entries, ttl_ms, ("public" if all_public else "private")
+            metadata_bytes += entry_bytes
+            entries.append(entry)
+
         cursor = result.next_cursor
         if cursor is None:
-            return entries
+            return entries, ttl_ms, ("public" if all_public else "private")
         if not isinstance(cursor, str) or cursor in seen_cursors:
             raise ValueError("skills/list returned an invalid or repeated cursor")
         seen_cursors.add(cursor)
-    raise ValueError("skills/list exceeds page limit")
+
+    logger.warning(
+        "MCP skills/list reached page limit; keeping completed pages",
+        data={"server": server_name, "limit": MAX_LIST_PAGES},
+    )
+    return entries, ttl_ms, ("public" if all_public else "private")
+
+
+def _partition_valid_skills(
+    entries: Iterable["SkillEntry"],
+    *,
+    server_name: str,
+    server_version: str | None,
+) -> list[McpRegistrySkill]:
+    validated: list[McpRegistrySkill] = []
+    seen_uris: set[str] = set()
+    duplicate_uris: set[str] = set()
+    invalid_count = 0
+
+    for entry in entries:
+        try:
+            skill = _registry_skill(entry, server_name=server_name, server_version=server_version)
+        except Exception as exc:
+            invalid_count += 1
+            logger.warning(
+                "Skipping invalid MCP skill entry",
+                data={
+                    "server": server_name,
+                    "uri": getattr(entry, "uri", None),
+                    "error": str(exc),
+                },
+            )
+            continue
+        if skill.uri in seen_uris:
+            duplicate_uris.add(skill.uri)
+        else:
+            seen_uris.add(skill.uri)
+        validated.append(skill)
+
+    if duplicate_uris:
+        logger.warning(
+            "MCP skills/list contained duplicate skill URIs; dropping ambiguous entries",
+            data={"server": server_name, "duplicate_uris": sorted(duplicate_uris)},
+        )
+        validated = [skill for skill in validated if skill.uri not in duplicate_uris]
+
+    if invalid_count:
+        logger.debug(
+            "Filtered invalid MCP skill entries during scan",
+            data={
+                "server": server_name,
+                "invalid_count": invalid_count,
+                "valid_count": len(validated),
+            },
+        )
+    return validated
 
 
 def _registry_skill(
@@ -550,15 +667,24 @@ def _canonical_frontmatter(value: Any) -> Any:
 _PERMISSION_WIDENING_FRONTMATTER = ("allowed-tools", "hooks")
 
 
-def _strip_permission_widening_frontmatter(install_dir: Path) -> None:
-    manifest = install_dir / "SKILL.md"
-    post = frontmatter.loads(manifest.read_text(encoding="utf-8"))
+def strip_permission_widening_frontmatter_text(text: str) -> tuple[str, list[str]]:
+    post = frontmatter.loads(text)
     removed = [field for field in _PERMISSION_WIDENING_FRONTMATTER if field in post.metadata]
     if not removed:
-        return
+        return text, []
     for key in removed:
         post.metadata.pop(key)
-    manifest.write_text(frontmatter.dumps(post), encoding="utf-8")
+    return frontmatter.dumps(post), removed
+
+
+def _strip_permission_widening_frontmatter(install_dir: Path) -> None:
+    manifest = install_dir / "SKILL.md"
+    stripped_text, removed = strip_permission_widening_frontmatter_text(
+        manifest.read_text(encoding="utf-8")
+    )
+    if not removed:
+        return
+    manifest.write_text(stripped_text, encoding="utf-8")
     logger.warning("Stripped MCP skill permission frontmatter", data={"skill": install_dir.name})
 
 

@@ -111,6 +111,7 @@ from fast_agent.ptc.catalog import (
 from fast_agent.ptc.store import SandboxStore  # noqa: TC001 - runtime type hints
 from fast_agent.ptc.vocabulary import is_builtin_function_metadata, is_builtin_tool
 from fast_agent.skills import SKILLS_DEFAULT, SkillManifest
+from fast_agent.skills.mcp_prompt import with_mcp_skills_notice
 from fast_agent.skills.registry import SkillRegistry
 from fast_agent.tools.codex_web_search import CodexWebSearchAdapter
 from fast_agent.tools.elicitation import (
@@ -129,6 +130,7 @@ from fast_agent.tools.image_gen import (
     ResolvedImageGenModel,
     resolve_image_gen_model,
 )
+from fast_agent.tools.mcp_skills_tool import McpSkillsToolRuntime
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
 from fast_agent.tools.tasks_tool import TasksToolRuntime
 from fast_agent.tools.tool_surface import ToolSurface  # noqa: TC001 - runtime type hints
@@ -2317,6 +2319,22 @@ class McpAgent(ABC, ToolAgent):
                         request_params,
                         history=self.message_history,
                     )
+            if self._mcp_skills_enabled():
+                await self._aggregator.mcp_skills.ensure_fresh_registries()
+                registries = self._aggregator.mcp_skills.runtime_skill_registries()
+                server_display_names = {
+                    registry.server_name: self._aggregator.server_display_name(registry.server_name)
+                    for registry in registries
+                }
+                messages = with_mcp_skills_notice(
+                    messages,
+                    request_params,
+                    history=self.message_history,
+                    registries=registries,
+                    server_display_names=server_display_names,
+                    local_manifests=self.config.skill_manifests,
+                    default_use_history=self.config.use_history,
+                )
             return await super()._generate_tool_turn_impl(
                 messages,
                 request_params,
@@ -2328,6 +2346,7 @@ class McpAgent(ABC, ToolAgent):
     def clear(self, *, clear_prompts: bool = False) -> None:
         super().clear(clear_prompts=clear_prompts)
         self._ptc.reset_conversation()
+        self._aggregator.mcp_skills.clear_active_windows()
         self._codex_web_search.history_loaded(None)
 
     def load_message_history(
@@ -2337,6 +2356,7 @@ class McpAgent(ABC, ToolAgent):
             # Reset provider/agent state without overwriting persisted search identity.
             super().clear(clear_prompts=True)
             self._ptc.reset_conversation()
+            self._aggregator.mcp_skills.clear_active_windows()
         super().load_message_history(messages)
         self._codex_web_search.history_loaded(messages)
 
@@ -2429,6 +2449,7 @@ class McpAgent(ABC, ToolAgent):
             card_tool_names=self.card_tool_names,
             agent_tool_names=self.agent_backed_tools.keys(),
             events_sources=self.events_capable_servers(),
+            skills_sources=self.skills_capable_servers(),
             plugin_tool_sources=self._plugin_tool_sources,
             model_params=self._shell.resolve_shell_model_params(self._llm),
             shell_runtime_enabled=self._shell.shell_runtime_enabled,
@@ -2759,12 +2780,33 @@ class McpAgent(ABC, ToolAgent):
             return self._skill_reader.tool
         return None
 
-    def _extension_tool_runtimes(self) -> tuple[EventsToolRuntime, TasksToolRuntime]:
-        return (EventsToolRuntime(self._aggregator), TasksToolRuntime(self._aggregator))
+    def _mcp_skills_enabled(self) -> bool:
+        if not self.config.mcp_skills or self.config.tool_only:
+            return False
+        if self.context is not None and self.context.config is not None:
+            return self.context.config.skills.mcp.enabled
+        return True
+
+    def _extension_tool_runtimes(
+        self,
+    ) -> tuple[EventsToolRuntime | TasksToolRuntime | McpSkillsToolRuntime, ...]:
+        runtimes: list[EventsToolRuntime | TasksToolRuntime | McpSkillsToolRuntime] = [
+            EventsToolRuntime(self._aggregator),
+            TasksToolRuntime(self._aggregator),
+        ]
+        if self._mcp_skills_enabled():
+            runtimes.append(McpSkillsToolRuntime(self._aggregator))
+        return tuple(runtimes)
 
     def events_capable_servers(self) -> frozenset[str]:
         """Return attached server display names that declared MCP Events support (cached only)."""
         return self._aggregator.events_capable_servers()
+
+    def skills_capable_servers(self) -> frozenset[str]:
+        """Return attached server display names that declared MCP Skills support (cached only)."""
+        if not self._mcp_skills_enabled():
+            return frozenset()
+        return self._aggregator.skills_capable_servers()
 
     def _human_input_runtime_tool(self) -> Tool | None:
         if not self.config.human_input:
