@@ -187,6 +187,8 @@ class A2AAgentSheet:
         connect_fn: Callable[[A2AConnectFormInput], Awaitable[str | None]] | None = None,
         is_turn_active: Callable[[], bool] | None = None,
         open_connect: bool = False,
+        initial_view: A2ADetailView | None = None,
+        initial_agent: str | None = None,
     ) -> None:
         self._summaries: list[A2AAgentSummary] = list(summaries)
         self._refresh_summaries = refresh_summaries
@@ -201,8 +203,23 @@ class A2AAgentSheet:
         self._status_kind: Literal["info", "warning", "error"] = "info"
         self._armed_reset_agent: str | None = None
 
+        if initial_agent and self._summaries:
+            needle = initial_agent.strip().lstrip("@")
+            needle_cf = needle.casefold()
+            for idx, summary in enumerate(self._summaries):
+                if summary.name == needle:
+                    self._cursor = idx
+                    break
+            else:
+                for idx, summary in enumerate(self._summaries):
+                    if summary.name.casefold() == needle_cf:
+                        self._cursor = idx
+                        break
+
         self._mode: A2ASheetMode = "connect" if open_connect else "browse"
         self._opened_in_connect = open_connect
+        if not open_connect and initial_view is not None and self._summaries:
+            self._open_detail(initial_view)
         self._connecting = False
         self._form_focus = 0
         self._form_values: dict[str, str] = {

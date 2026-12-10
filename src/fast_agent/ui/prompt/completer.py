@@ -257,6 +257,7 @@ class AgentCompleter(Completer):
         session_manager: "SessionManager | None" = None,
         owner_loop: asyncio.AbstractEventLoop | None = None,
         live_extra_commands: "Mapping[str, str] | None" = None,
+        live_mode: bool | None = None,
     ) -> None:
         self.agents = agents
         self.current_agent = current_agent
@@ -264,9 +265,14 @@ class AgentCompleter(Completer):
         self.no_home_mode = no_home_mode
         self.cwd = cwd
         self.session_manager = session_manager
+        self.live_mode = bool(live_extra_commands) if live_mode is None else bool(live_mode)
         # Map commands to their descriptions for better completion hints
         self.commands = {
-            "mcp": "Manage MCP runtime servers (/mcp list|connect|disconnect|reconnect)",
+            "mcp": (
+                "Manage MCP runtime servers (/mcp connect|attach|disconnect|reconnect)"
+                if self.live_mode
+                else "Manage MCP runtime servers (/mcp list|connect|disconnect|reconnect)"
+            ),
             "connect": "Alias for /mcp connect with target auto-detection",
             "history": (
                 "Show conversation history overview "
@@ -2578,7 +2584,12 @@ class AgentCompleter(Completer):
 
         if not completed:
             parts = [partial] if partial else []
-            return list(self._complete_subcommands(parts, remainder, _EVENTS_SUBCOMMANDS))
+            subcommands = (
+                {k: v for k, v in _EVENTS_SUBCOMMANDS.items() if k != "select"}
+                if self.live_mode
+                else _EVENTS_SUBCOMMANDS
+            )
+            return list(self._complete_subcommands(parts, remainder, subcommands))
 
         aggregator = self._current_events_aggregator()
         if aggregator is None:

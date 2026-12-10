@@ -1585,11 +1585,17 @@ class WorkbenchApp(App[str | None]):
             badge_label = (
                 f"↓ {new_items} new · End"
                 if (new_items > 0 and self.store.world.phase == "idle")
-                else ("↓ live · End" if self.store.world.phase != "idle" else f"↓ {new_items} new · End")
+                else (
+                    "↓ live · End"
+                    if self.store.world.phase != "idle"
+                    else f"↓ {new_items} new · End"
+                )
             )
             if badge_label != self._last_live_badge_label:
                 self._last_live_badge_label = badge_label
-                badge.update(Text(badge_label, style=resolve_style("state.attention")), layout=False)
+                badge.update(
+                    Text(badge_label, style=resolve_style("state.attention")), layout=False
+                )
         if badge.display != show_badge:
             badge.display = show_badge
 
@@ -1640,8 +1646,7 @@ class WorkbenchApp(App[str | None]):
             )
         else:
             base = (
-                f"NAV {idx}/{total}{sep}↑↓/tab move{sep}⏎ open"
-                f"{sep}←→ fold{sep}c copy{sep}esc back"
+                f"NAV {idx}/{total}{sep}↑↓/tab move{sep}⏎ open{sep}←→ fold{sep}c copy{sep}esc back"
             )
         if isinstance(focused, SandboxCellWidget):
             extra = f"{sep}s stdout{sep}o out{sep}r res"
@@ -1900,6 +1905,9 @@ class WorkbenchApp(App[str | None]):
         self.sync_from_store()
 
     def copy_latest_artifact(self) -> None:
+        if len(self.store.copyable_artifacts()) > 1:
+            self.action_open_copy_picker()
+            return
         self.action_copy_latest()
 
     def toggle_inspector(self) -> None:
@@ -3192,9 +3200,7 @@ class WorkbenchApp(App[str | None]):
                     return True
                 plugin_binding = lookup_ctrl_x_plugin_binding(self._plugin_keymap, second)
                 if plugin_binding is not None:
-                    self.run_worker(
-                        self._dispatch_plugin_shortcut(plugin_binding), exclusive=False
-                    )
+                    self.run_worker(self._dispatch_plugin_shortcut(plugin_binding), exclusive=False)
                     return True
             disp = second or event.key
             self.set_toast(f"^X {disp} undefined", duration_s=1.2)

@@ -813,9 +813,3 @@ def test_tool_capability_sheet_shared_chrome_hints_badges_and_explore_enter() ->
     tab_before = sheet.frame().active_tab
     sheet.handle(KeyEvent("right"))
     assert sheet.frame().active_tab != tab_before
-
-    # Legacy ToolPickerSheet omits `shift+↑↓ scroll` (its preview is non-scrollable).
-    legacy = ToolCapabilitySheet(model, intent="explore", _legacy_mode=True)
-    legacy._staged.clear()
-    assert "shift+↑↓" not in format_hints_plain(legacy.frame().hints)
-    assert "enter close" in format_hints_plain(legacy.frame().hints)

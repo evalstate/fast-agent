@@ -11,7 +11,7 @@ import re
 import shutil
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import redirect_stderr, suppress
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -233,12 +233,15 @@ class LiveCommandIO:
     async def pick_tools(self, surface: Any) -> Sequence[str] | None:
         if self._run_sheet_callback is None:
             return None
-        from fast_agent.ui.live.picker_sheets import ToolPickerSheet
+        from fast_agent.ui.live.picker_sheets import ToolCapabilitySheet
+        from fast_agent.ui.tool_capabilities import ToolStagingResult, build_tool_capability_model
 
         discovered = self.store.discovered_tools if self.store is not None else ()
-        return await self._run_sheet_callback(
-            ToolPickerSheet.from_surface(surface, discovered_tools=discovered)
-        )
+        model = build_tool_capability_model(None, surface, discovered=discovered)
+        res = await self._run_sheet_callback(ToolCapabilitySheet(model, intent="stage"))
+        if isinstance(res, ToolStagingResult):
+            return res.added or None
+        return None
 
     async def pick_events(
         self,
@@ -579,6 +582,38 @@ class LiveCommandIO:
         if self._prompt_selection_callback is not None:
             return await self._prompt_selection_callback(prompt, options, allow_cancel, default)
         return None
+
+    async def prompt_selection_sheet(
+        self,
+        title: str,
+        *,
+        items: Sequence[Any],
+        allow_cancel: bool = False,
+        default: str | None = None,
+    ) -> str | None:
+        if not self.has_sheet_host:
+            return None
+        from fast_agent.ui.live.sheet_host import ListItem, ListSheet
+
+        list_items = [
+            ListItem(
+                key=str(item.value),
+                label=str(item.label or item.value),
+                value=str(item.value),
+                meta=str(item.meta or ""),
+            )
+            for item in items
+        ]
+        if not list_items:
+            return None
+        return await self.run_sheet(
+            ListSheet(
+                title,
+                list_items,
+                allow_cancel=allow_cancel,
+                default_key=default,
+            )
+        )
 
     def record_recent_model(self, model_spec: str) -> None:
         """Record a successfully switched model spec into session-scoped recents."""
@@ -921,7 +956,7 @@ def _resolve_no_home(prompt_provider: Any) -> bool:
 
 
 LIVE_EXTRA_COMMANDS: dict[str, str] = {
-    "copy": "Copy latest code or response block (Alt+Y for picker)",
+    "copy": "Copy latest code or response block (picker when multiple; Alt+Y)",
     "clear": "Clear conversation history and transcript",
     "inspector": "Toggle live inspector drawer (F4)",
     "minimal": "Switch to minimal disclosure mode, collapsing sandbox code (F3)",
@@ -1016,7 +1051,7 @@ def _live_help_markdown(
     common_cmds = (
         "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/minimal` / `/calm` / `/detail` or `F3` disclosure · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
         "- Composer & search: `Alt+T` stage `^tool:` functions · `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
-        "- MCP: `/mcp` status · `/mcp list` · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"
+        "- MCP: `/mcp` servers · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"
         "- Standard commands: `/model` / `/model switch`, `/tools` / `/tools select`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins` (`/plugins review`), `/reload`, `/attach`, `!` / `!cmd` / `!!` / `!!!cmd`\n"
         "- Model shortcuts: `Shift+Tab` service tier · `F5` agent mode · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch\n"
     )
@@ -1146,11 +1181,72 @@ async def _handle_live_mcp_status(
                             return txt
                     return f"reconnected {srv}"
 
+                list_prompts_fn: Callable[[str], Awaitable[Sequence[Any]]] | None = None
+                if callable(getattr(agent_obj, "list_prompts", None)):
+
+                    async def _list_prompts(srv: str) -> Sequence[Any]:
+                        mapping = await agent_obj.list_prompts(namespace=srv)
+                        if not isinstance(mapping, Mapping):
+                            return ()
+                        if srv in mapping:
+                            return list(mapping[srv] or ())
+                        items: list[Any] = []
+                        for entries in mapping.values():
+                            if entries:
+                                items.extend(entries)
+                        return items
+
+                    list_prompts_fn = _list_prompts
+
+                agg = getattr(agent_obj, "aggregator", None)
+                has_agg_resources = agg is not None and callable(
+                    getattr(agg, "server_supports_feature", None)
+                )
+                has_agent_resources = callable(getattr(agent_obj, "list_resources", None))
+                list_resources_fn: Callable[[str], Awaitable[Sequence[Any]]] | None = None
+                if has_agg_resources or has_agent_resources:
+
+                    async def _list_resources(srv: str) -> Sequence[Any]:
+                        cur_agg = getattr(agent_obj, "aggregator", None)
+                        if cur_agg is not None and callable(
+                            getattr(cur_agg, "server_supports_feature", None)
+                        ):
+                            from fast_agent.mcp import aggregator_resources
+
+                            resolve_key = getattr(cur_agg, "resolve_server_key", None)
+                            server_key = resolve_key(srv) if callable(resolve_key) else srv
+                            resources, templates = await asyncio.gather(
+                                aggregator_resources.list_resources_from_server(
+                                    cur_agg, server_key
+                                ),
+                                aggregator_resources.list_resource_templates_from_server(
+                                    cur_agg, server_key
+                                ),
+                            )
+                            return [*resources, *templates]
+                        list_res = getattr(agent_obj, "list_resources", None)
+                        if callable(list_res):
+                            mapping = await list_res(namespace=srv)
+                            if not isinstance(mapping, Mapping):
+                                return ()
+                            if srv in mapping:
+                                return list(mapping[srv] or ())
+                            items: list[Any] = []
+                            for entries in mapping.values():
+                                if entries:
+                                    items.extend(entries)
+                            return items
+                        return ()
+
+                    list_resources_fn = _list_resources
+
                 followup = await context.io.run_sheet(
                     McpServerSheet(
                         statuses,
                         refresh_status=agent_obj.get_server_status,
                         reconnect_server=_reconnect,
+                        list_prompts=list_prompts_fn,
+                        list_resources=list_resources_fn,
                         template_expected=tmpl_expected,
                         is_turn_active=turn_active_fn,
                     )
@@ -1170,6 +1266,9 @@ async def _handle_live_mcp_status(
                         agent_name=agent_name,
                         render_markdown=True,
                     )
+                    return outcome
+                if isinstance(followup, str) and followup.startswith("@prefill:"):
+                    outcome.buffer_prefill = followup[len("@prefill:") :]
                     return outcome
                 if isinstance(followup, str) and followup.strip() and extra_meta is not None:
                     extra_meta["followup_command"] = followup.strip()
@@ -1906,6 +2005,11 @@ async def dispatch_live_slash_command(
 
     if outcome is None:
         return LiveSlashOutcome(handled=False)
+    if not entry_turn_active:
+        from fast_agent.ui.prompt.parser import deprecated_history_alias_notice
+
+        if deprecation_notice := deprecated_history_alias_notice(head_lower):
+            await io.emit(CommandMessage(text=deprecation_notice, channel="warning"))
     followup = extra_meta.pop("followup_command", None)
     emitted = await _emit_outcome(io, outcome, extra=extra_meta)
     if isinstance(followup, str) and followup.strip():
@@ -2434,9 +2538,9 @@ async def build_live_tool_capability_sheet(
 
 
 async def _live_list_tools(payload: ListToolsCommand, args: _LiveDispatchArgs) -> CommandOutcome:
-    arg = (payload.argument or "").strip()
+    arg = (payload.argument or "").strip().lower()
     if (
-        arg in ("", "select")
+        arg in ("", "select", "browse", "explore")
         and isinstance(args.context.io, LiveCommandIO)
         and args.context.io.has_sheet_host
     ):
@@ -3058,17 +3162,18 @@ async def _live_a2a(payload: A2ACommand, args: _LiveDispatchArgs) -> CommandOutc
     )
 
     raw_tokens = args.raw_input.strip().split()
-    is_bare_a2a = (not (payload.action or "").strip()) or (
-        len(raw_tokens) == 1 and raw_tokens[0].lower() == "/a2a"
-    )
+    action_lower = (payload.action or "").strip().lower()
+    is_bare_a2a = (not action_lower) or (len(raw_tokens) == 1 and raw_tokens[0].lower() == "/a2a")
+    is_browse_action = action_lower in ("list", "status")
+    is_detail_action = action_lower in ("tasks", "card", "transport")
     is_interactive_connect = (
-        payload.action == "connect"
+        action_lower == "connect"
         and not (payload.argument or "").strip()
         and not args.is_turn_active_fn()
     )
 
     if (
-        (is_bare_a2a or is_interactive_connect)
+        (is_bare_a2a or is_browse_action or is_detail_action or is_interactive_connect)
         and isinstance(args.context.io, LiveCommandIO)
         and args.context.io.has_sheet_host
     ):
@@ -3121,12 +3226,18 @@ async def _live_a2a(payload: A2ACommand, args: _LiveDispatchArgs) -> CommandOutc
                 args.meta["available_agents"] = avail
             return target_name
 
+        target_arg = (payload.argument or "").strip().lstrip("@")
         sheet_kwargs: dict[str, Any] = {
             "refresh_summaries": _refresh_summaries,
             "reset_fn": _reset_fn,
             "connect_fn": _connect_fn,
             "open_connect": is_interactive_connect,
         }
+        if is_detail_action:
+            sheet_kwargs["initial_view"] = action_lower
+            sheet_kwargs["initial_agent"] = target_arg or args.current_agent
+        elif action_lower == "status" and target_arg:
+            sheet_kwargs["initial_agent"] = target_arg
         if "is_turn_active" in inspect.signature(A2AAgentSheet.__init__).parameters:
             sheet_kwargs["is_turn_active"] = args.is_turn_active_fn
 

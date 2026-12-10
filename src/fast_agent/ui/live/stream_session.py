@@ -817,6 +817,9 @@ class StreamSession:
         self._redraw()
 
     def copy_latest_artifact(self) -> None:
+        if len(self.store.copyable_artifacts()) > 1:
+            self._handle_open_copy_picker()
+            return
         self._handle_copy_latest()
 
     def toggle_inspector(self) -> None:
@@ -1301,7 +1304,9 @@ class StreamSession:
                 Text(f"{prompt_glyph} ", style=prompt_style)
                 if i == 0
                 else Text(
-                    f"{g.prompt_multiline} " if self._multiline_mode else (f"{g.rail} " if is_mlt else "  "),
+                    f"{g.prompt_multiline} "
+                    if self._multiline_mode
+                    else (f"{g.rail} " if is_mlt else "  "),
                     style=prompt_style if self._multiline_mode else muted,
                 )
             )

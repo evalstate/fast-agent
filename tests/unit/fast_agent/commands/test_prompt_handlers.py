@@ -159,3 +159,101 @@ async def test_handle_load_prompt_prompts_for_local_file_template_args(tmp_path)
     assert outcome.buffer_prefill == "Hello Ada."
     assert agent.loaded_messages == []
     assert agent.cleared_prompts is True
+
+
+class _LiveSelectionStubIO(StubCommandIO):
+    has_sheet_host = True
+
+    def __init__(self, selection: str | None) -> None:
+        super().__init__({})
+        self._selection = selection
+        self.sheet_calls: list[tuple[str, list[object], bool, str | None]] = []
+
+    async def prompt_selection_sheet(
+        self,
+        title: str,
+        *,
+        items,
+        allow_cancel: bool = True,
+        default: str | None = None,
+    ) -> str | None:
+        self.sheet_calls.append((title, list(items), allow_cancel, default))
+        return self._selection
+
+
+class _NonLiveSelectionStubIO(StubCommandIO):
+    def __init__(self, selection: str | None) -> None:
+        super().__init__({})
+        self._selection = selection
+        self.selection_calls: list[tuple[str, list[str], bool, str | None]] = []
+
+    async def prompt_selection(
+        self,
+        prompt: str,
+        *,
+        options,
+        allow_cancel: bool = False,
+        default: str | None = None,
+    ) -> str | None:
+        self.selection_calls.append((prompt, list(options), allow_cancel, default))
+        return self._selection
+
+
+@pytest.mark.asyncio
+async def test_handle_select_prompt_uses_structured_sheet_in_live_mode(monkeypatch):
+    prompts = {
+        "github": [StubPrompt("review_pr", description="Review a pull request")],
+        "linear": [StubPrompt("triage", description="Triage an issue")],
+    }
+    agent = StubAgent(StubPromptResult())
+    provider = StubAgentProvider(prompts, agent)
+    io = _LiveSelectionStubIO(selection="2")
+    ctx = CommandContext(agent_provider=provider, current_agent_name="test-agent", io=io)
+
+    monkeypatch.setattr(
+        prompt_handlers.PromptMessageExtended,
+        "from_get_prompt_result",
+        lambda result: ["converted"],
+    )
+    monkeypatch.setattr(prompt_handlers.progress_display, "resume", lambda: None)
+    monkeypatch.setattr(prompt_handlers.progress_display, "pause", lambda: None)
+
+    await prompt_handlers.handle_select_prompt(ctx, agent_name="test-agent")
+
+    assert len(io.sheet_calls) == 1
+    title, items, allow_cancel, _default = io.sheet_calls[0]
+    assert title == "load prompt"
+    assert allow_cancel is True
+    assert [(it.value, it.label, it.meta) for it in items] == [
+        ("1", "review_pr", "github · Review a pull request"),
+        ("2", "triage", "linear · Triage an issue"),
+    ]
+    assert agent.prompt_calls == [(f"linear{SEP}triage", {})]
+
+
+@pytest.mark.asyncio
+async def test_handle_select_prompt_keeps_numbered_selection_in_non_live_mode(monkeypatch):
+    prompts = {
+        "github": [StubPrompt("review_pr", description="Review a pull request")],
+    }
+    agent = StubAgent(StubPromptResult())
+    provider = StubAgentProvider(prompts, agent)
+    io = _NonLiveSelectionStubIO(selection="1")
+    ctx = CommandContext(agent_provider=provider, current_agent_name="test-agent", io=io)
+
+    monkeypatch.setattr(
+        prompt_handlers.PromptMessageExtended,
+        "from_get_prompt_result",
+        lambda result: ["converted"],
+    )
+    monkeypatch.setattr(prompt_handlers.progress_display, "resume", lambda: None)
+    monkeypatch.setattr(prompt_handlers.progress_display, "pause", lambda: None)
+
+    await prompt_handlers.handle_select_prompt(ctx, agent_name="test-agent")
+
+    assert len(io.selection_calls) == 1
+    prompt_text, options, allow_cancel, _default = io.selection_calls[0]
+    assert "Enter prompt number" in prompt_text
+    assert options == ["1"]
+    assert allow_cancel is True
+    assert agent.prompt_calls == [(f"github{SEP}review_pr", {})]

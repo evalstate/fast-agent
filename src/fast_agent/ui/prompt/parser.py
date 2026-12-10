@@ -737,6 +737,26 @@ def _parse_fast_alias(remainder: str) -> ModelFastCommand:
     return ModelFastCommand(value=_parse_single_alias_value(remainder))
 
 
+# Scheduled for removal in 0.11.0 — see docs/update-exceptions.md ("Scheduled removals").
+_DEPRECATED_HISTORY_ALIAS_REPLACEMENTS: dict[str, str] = {
+    "save": "/history save",
+    "save_history": "/history save",
+    "load": "/history load",
+    "load_history": "/history load",
+}
+
+
+def deprecated_history_alias_notice(command: str) -> str | None:
+    """Return a one-line deprecation notice for legacy ``/save``/``/load`` aliases."""
+    normalized = command.strip().lstrip("/").lower()
+    replacement = _DEPRECATED_HISTORY_ALIAS_REPLACEMENTS.get(normalized)
+    if replacement is None:
+        return None
+    return (
+        f"/{normalized} is deprecated and will be removed in 0.11.0 — use {replacement} or sessions"
+    )
+
+
 _SLASH_ALIAS_PARSERS: dict[str, _SlashAliasParser] = {
     "save_history": _parse_save_history_alias,
     "save": _parse_save_history_alias,

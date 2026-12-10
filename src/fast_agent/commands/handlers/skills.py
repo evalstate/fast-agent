@@ -28,6 +28,7 @@ from fast_agent.commands.handlers._text_formatting import (
     format_display_path,
 )
 from fast_agent.commands.handlers.shared import (
+    SelectionOption,
     add_info_messages,
     prompt_selection_after_message,
     unique_selection_options,
@@ -449,9 +450,7 @@ def _format_compact_skill_catalog(
     content.append("\n")
     install_line = f"Install: {_skills_install_command(registry)}"
     if source.ref.kind == "mcp":
-        install_line += (
-            " (advanced · local copy; not recommended — MCP skills are usable live without installing)"
-        )
+        install_line += " (advanced · local copy; not recommended — MCP skills are usable live without installing)"
     content.append(install_line, style="dim")
     return content
 
@@ -611,6 +610,15 @@ async def _select_skill_for_add(
         prompt="Install skill by number or name (empty to cancel): ",
         options=unique_selection_options(source.selection_options(entries)),
         allow_cancel=True,
+        sheet_title="install skill",
+        sheet_options=[
+            SelectionOption(
+                value=entry.name,
+                label=entry.name,
+                meta=entry.description or "",
+            )
+            for entry in entries
+        ],
     )
 
 
@@ -1111,6 +1119,15 @@ async def handle_remove_skill(
             prompt="Remove skill by number or name (empty to cancel): ",
             options=[manifest.name for manifest in manifests],
             allow_cancel=True,
+            sheet_title="remove skill",
+            sheet_options=[
+                SelectionOption(
+                    value=manifest.name,
+                    label=manifest.name,
+                    meta=manifest.description or "",
+                )
+                for manifest in manifests
+            ],
         )
         if selection is None:
             return outcome
@@ -1262,14 +1279,19 @@ async def _handle_skills_catalog_action(
     parsed = parse_skills_catalog_options(argument)
     query = strip_to_none(parsed.argument)
     error = parsed.error
+    is_live_sheet = bool(getattr(ctx.io, "has_sheet_host", False))
     if error is None and action == "available" and query is not None:
         error = (
-            "Usage: /skills available [--registry source] [--page N] [--limit N] "
+            "Usage: /skills available [--registry source]"
+            if is_live_sheet
+            else "Usage: /skills available [--registry source] [--page N] [--limit N] "
             "[--compact|--full|--json]"
         )
     elif error is None and action == "search" and query is None:
         error = (
-            "Usage: /skills search <query> [--registry source] [--page N] [--limit N] "
+            "Usage: /skills search <query> [--registry source]"
+            if is_live_sheet
+            else "Usage: /skills search <query> [--registry source] [--page N] [--limit N] "
             "[--compact|--full|--json]"
         )
     if error is not None:

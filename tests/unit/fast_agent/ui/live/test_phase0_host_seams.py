@@ -319,7 +319,7 @@ async def test_workbench_sheet_first_key_routing_delivers_priority_keys_to_sheet
         ("/history show", "DEFER"),
         ("/mcp status", "IMMEDIATE"),
         ("/a2a", "IMMEDIATE"),
-        ("/a2a list", "DEFER"),
+        ("/a2a list", "IMMEDIATE"),
         ("/compact", "DEFER"),
         ("/clear", "DEFER"),
         ("/session new", "DEFER"),

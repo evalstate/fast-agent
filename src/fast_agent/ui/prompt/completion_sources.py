@@ -774,7 +774,17 @@ def _catalog_hint_action(
         if command_name == "skills" and prev_tok == "--skills-dir":
             results.extend(completer._complete_registry_paths(cur_tok))
             return results
-        results.extend(_catalog_option_completions(command_name, action_name, argument))
+        option_completions = _catalog_option_completions(command_name, action_name, argument)
+        if (
+            completer.live_mode
+            and command_name == "skills"
+            and action_name in ("available", "search")
+        ):
+            hidden_flags = {"--page", "--limit", "--compact", "--full"}
+            option_completions = [
+                comp for comp in option_completions if comp.text not in hidden_flags
+            ]
+        results.extend(option_completions)
         if not argument:
             if signature_kind is not None:
                 results.extend(_signature_hints(signature_kind))
@@ -1204,11 +1214,16 @@ def _mcp_subcommand_completions(
     if not text_lower.startswith("/mcp "):
         return None
 
+    subcommands = (
+        {k: v for k, v in MCP_TOP_LEVEL_ACTION_DESCRIPTIONS.items() if k not in ("status", "list")}
+        if completer.live_mode
+        else MCP_TOP_LEVEL_ACTION_DESCRIPTIONS
+    )
     _parts, _remainder, results, _needs_subcommand_only = _command_completion_context(
         completer,
         command_name="mcp",
         text=text,
-        subcommands=MCP_TOP_LEVEL_ACTION_DESCRIPTIONS,
+        subcommands=subcommands,
     )
     return results
 

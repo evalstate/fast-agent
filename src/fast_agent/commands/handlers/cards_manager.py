@@ -41,7 +41,11 @@ from fast_agent.commands.handlers.plugins import (
     _config_path_for_settings,
     _refresh_provider_plugins,
 )
-from fast_agent.commands.handlers.shared import add_info_messages, prompt_selection_after_message
+from fast_agent.commands.handlers.shared import (
+    SelectionOption,
+    add_info_messages,
+    prompt_selection_after_message,
+)
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.marketplace.formatting import (
     format_installed_revision_display,
@@ -361,6 +365,15 @@ async def _select_card_pack_for_add(
         prompt="Install card pack by number or name (empty to cancel): ",
         options=[entry.name for entry in packs],
         allow_cancel=True,
+        sheet_title="install card pack",
+        sheet_options=[
+            SelectionOption(
+                value=entry.name,
+                label=entry.name,
+                meta=entry.description or entry.kind,
+            )
+            for entry in packs
+        ],
     )
 
 
@@ -375,6 +388,7 @@ async def _select_local_card_pack(
     interactive: bool,
     prompt: str,
     usage_hint: str,
+    sheet_title: str | None = None,
 ) -> str | None:
     selection = optional_selector(argument)
     if selection:
@@ -401,6 +415,15 @@ async def _select_local_card_pack(
         prompt=prompt,
         options=[entry.name for entry in packs],
         allow_cancel=True,
+        sheet_title=sheet_title,
+        sheet_options=[
+            SelectionOption(
+                value=entry.name,
+                label=entry.name,
+                meta=entry.pack_dir.name if entry.pack_dir.name != entry.name else "",
+            )
+            for entry in packs
+        ],
     )
 
 
@@ -499,6 +522,7 @@ async def handle_remove_card_pack(
         interactive=interactive,
         prompt="Remove card pack by number or name (empty to cancel): ",
         usage_hint="Remove with `/packs remove <number|name>`.",
+        sheet_title="remove card pack",
     )
     if selector is None:
         return outcome
@@ -547,6 +571,7 @@ async def handle_card_pack_readme(
         interactive=interactive,
         prompt="Show README for card pack by number or name (empty to cancel): ",
         usage_hint="Show with `/packs readme <number|name>`.",
+        sheet_title="card pack readme",
     )
     if selected_name is None:
         return outcome

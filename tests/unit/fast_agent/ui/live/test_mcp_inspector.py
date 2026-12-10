@@ -629,3 +629,242 @@ def test_mcp_server_sheet_shared_chrome_hints_and_empty_state() -> None:
     empty_plain = format_hints_plain(empty_sheet.frame().hints)
     assert "c connect" in empty_plain
     assert "esc close" in empty_plain
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_sheet_prompts_and_resources_tabs_lazy_load_actions_and_stepping() -> None:
+    from types import SimpleNamespace
+
+    from fast_agent.mcp.common import SEP
+    from fast_agent.ui.sheet_hints import format_hints_plain
+
+    statuses = _make_full_nuance_statuses()
+    statuses["linear"] = statuses["linear"].model_copy(
+        update={
+            "server_capabilities": ServerCapabilities(
+                tools=ToolsCapability(),
+                prompts=PromptsCapability(),
+            )
+        }
+    )
+    # github has prompts + resources; linear has prompts only (resources=None); search has neither.
+    prompt_calls: list[str] = []
+    resource_calls: list[str] = []
+    copied: list[tuple[str, str]] = []
+    turn_active = False
+
+    fake_prompts: dict[str, list[object]] = {
+        "github": [
+            SimpleNamespace(
+                name="review_pr",
+                title="Review PR",
+                description="Review a GitHub pull request with diff context",
+                arguments=[
+                    SimpleNamespace(name="pr_number", required=True, description="PR #"),
+                    SimpleNamespace(name="focus", required=False, description="Area to focus on"),
+                ],
+            ),
+            SimpleNamespace(
+                name="release_notes",
+                title=None,
+                description="Draft release notes for a milestone",
+                arguments=[SimpleNamespace(name="tag", required=True, description="Release tag")],
+            ),
+        ],
+        "linear": [
+            SimpleNamespace(
+                name="triage_issue",
+                title=None,
+                description="Triage an incoming Linear issue",
+                arguments=[],
+            ),
+        ],
+    }
+    fake_resources: dict[str, list[object]] = {
+        "github": [
+            SimpleNamespace(
+                name="README.md",
+                uri="github://org/repo/README.md",
+                description="Repository overview",
+                mime_type="text/markdown",
+                size=4320,
+            ),
+            SimpleNamespace(
+                name="Issue",
+                uri_template="github://org/repo/issues/{number}",
+                description="Fetch a single issue by number",
+                mime_type="application/json",
+            ),
+        ],
+    }
+
+    async def _list_prompts(srv: str) -> list[object]:
+        prompt_calls.append(srv)
+        return list(fake_prompts.get(srv, []))
+
+    async def _list_resources(srv: str) -> list[object]:
+        resource_calls.append(srv)
+        return list(fake_resources.get(srv, []))
+
+    sheet = McpServerSheet(
+        statuses,
+        list_prompts=_list_prompts,
+        list_resources=_list_resources,
+        copy_fn=lambda text, label: (copied.append((text, label)), (True, f"copied {label}"))[1],
+        is_turn_active=lambda: turn_active,
+    )
+
+    # Open detail view on github: all 4 tabs present; prompts badge pre-populated from prompts_count.
+    sheet.handle(KeyEvent("enter"))
+    f_conn = sheet.frame(cols=100)
+    assert [t.key for t in f_conn.tabs] == ["connection", "activity", "prompts", "resources"]
+    assert f_conn.tabs[2].badge == "2"
+    assert f_conn.tabs[3].badge == ""
+    assert prompt_calls == [] and resource_calls == []
+
+    # Tab -> activity -> prompts: lazy fetch effect fires once and shows "loading…" while pending.
+    step_act = sheet.handle(KeyEvent("tab"))
+    assert step_act is not None and step_act.effect is None
+    step_p = sheet.handle(KeyEvent("tab"))
+    assert step_p is not None and step_p.effect is not None
+    f_loading = sheet.frame(cols=100)
+    assert f_loading.tabs[f_loading.active_tab].key == "prompts"
+    assert f_loading.empty_message == "loading…"
+
+    await step_p.effect()
+    assert prompt_calls == ["github"]
+    f_prompts = sheet.frame(cols=100)
+    assert f_prompts.tabs[2].badge == "2"
+    assert [r.label for r in f_prompts.rows] == ["review_pr", "release_notes"]
+    assert "Review a GitHub pull request" in f_prompts.rows[0].meta
+    assert f_prompts.rows[0].trail == "1 req · 1 opt"
+    assert f_prompts.rows[1].trail == "1 req"
+    assert len(f_prompts.hints) <= 6
+    p_hints_plain = format_hints_plain(f_prompts.hints)
+    assert "enter load" in p_hints_plain
+    assert "esc back" in p_hints_plain
+    assert "tab" not in p_hints_plain.lower()
+
+    # Mid-turn guard hides `enter load` and blocks enter with wait status.
+    turn_active = True
+    f_p_busy = sheet.frame(cols=100)
+    assert "enter load" not in format_hints_plain(f_p_busy.hints)
+    step_blocked = sheet.handle(KeyEvent("enter"))
+    assert step_blocked is not None and not step_blocked.done
+    assert sheet.frame().status == "wait for active turn to finish"
+    assert sheet.frame().status_kind == "warning"
+    turn_active = False
+
+    # Detail toggle (`?`) shows prompt arguments and command preview.
+    sheet.handle(TextEvent("?"))
+    f_p_det = sheet.frame(cols=100)
+    assert f_p_det.detail is not None
+    det_text = "\n".join(ln.plain for ln in f_p_det.detail.lines)
+    assert "pr_number" in det_text and "(required)" in det_text
+    assert f"/prompt github{SEP}review_pr" in det_text
+    sheet.handle(TextEvent("?"))
+
+    # Enter on prompt returns /prompt <server>__<name> follow-up.
+    sheet.handle(KeyEvent("down"))
+    step_load = sheet.handle(KeyEvent("enter"))
+    assert step_load is not None and step_load.done
+    assert step_load.result == f"/prompt github{SEP}release_notes"
+
+    # Tab -> resources: lazy fetch fires and populates resource + resource template rows.
+    step_r = sheet.handle(KeyEvent("tab"))
+    assert step_r is not None and step_r.effect is not None
+    assert sheet.frame(cols=100).empty_message == "loading…"
+    await step_r.effect()
+    assert resource_calls == ["github"]
+    f_res = sheet.frame(cols=100)
+    assert f_res.tabs[3].badge == "2"
+    assert [r.label for r in f_res.rows] == ["README.md", "Issue"]
+    assert f_res.rows[0].badge == ""
+    assert "text/markdown" in f_res.rows[0].meta and "4.2 KB" in f_res.rows[0].meta
+    assert f_res.rows[1].badge == "tmpl"
+    assert len(f_res.hints) <= 6
+    r_hints_plain = format_hints_plain(f_res.hints)
+    assert "enter attach" in r_hints_plain
+    assert "esc back" in r_hints_plain
+
+    # Ctrl+Y copies resource URI; Space toggles resource detail.
+    sheet.handle(KeyEvent("ctrl_y"))
+    assert copied[-1] == ("github://org/repo/README.md", "github resource URI")
+    sheet.handle(KeyEvent("space"))
+    f_r_det = sheet.frame(cols=100)
+    assert f_r_det.detail is not None
+    r_det_text = "\n".join(ln.plain for ln in f_r_det.detail.lines)
+    assert "github://org/repo/README.md" in r_det_text
+    assert "^github:github://org/repo/README.md" in r_det_text
+    sheet.handle(KeyEvent("space"))
+
+    # Enter on concrete resource returns @prefill:^server:uri (even mid-turn).
+    turn_active = True
+    step_attach = sheet.handle(KeyEvent("enter"))
+    assert step_attach is not None and step_attach.done
+    assert step_attach.result == "@prefill:^github:github://org/repo/README.md "
+    # Enter on resource template opens `{` for template argument completion.
+    sheet.handle(KeyEvent("down"))
+    step_tmpl = sheet.handle(KeyEvent("enter"))
+    assert step_tmpl is not None and step_tmpl.done
+    assert step_tmpl.result == "@prefill:^github:github://org/repo/issues/{number}{"
+    turn_active = False
+
+    # Ctrl+R refreshes current tab.
+    step_ref = sheet.handle(KeyEvent("ctrl_r"))
+    assert step_ref is not None and step_ref.effect is not None
+    await step_ref.effect()
+    assert resource_calls == ["github", "github"]
+
+    # `[ ]` stepping from github[prompts] -> linear keeps prompts tab and triggers lazy fetch for linear.
+    sheet.handle(KeyEvent("shift_tab"))  # back to prompts (cached, no refetch)
+    assert prompt_calls == ["github"]
+    step_next_srv = sheet.handle(TextEvent("]"))
+    assert step_next_srv is not None and step_next_srv.effect is not None
+    await step_next_srv.effect()
+    f_lin = sheet.frame(cols=100)
+    assert f_lin.title == "mcp · linear"
+    assert [t.key for t in f_lin.tabs] == ["connection", "activity", "prompts"]
+    assert f_lin.tabs[f_lin.active_tab].key == "prompts"
+    assert [r.label for r in f_lin.rows] == ["triage_issue"]
+
+    # Stepping to search (no prompts capability) falls back cleanly to connection with only 2 tabs.
+    sheet._select_server_by_name("linear")
+    sheet.handle(TextEvent("]"))  # filesystem
+    sheet.handle(TextEvent("]"))  # search
+    f_search = sheet.frame(cols=100)
+    assert f_search.title == "mcp · search"
+    assert [t.key for t in f_search.tabs] == ["connection", "activity"]
+    assert f_search.tabs[f_search.active_tab].key == "connection"
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_sheet_prompts_and_resources_error_and_empty_states() -> None:
+    statuses = _make_full_nuance_statuses()
+
+    async def _fail_prompts(_srv: str) -> list[object]:
+        raise RuntimeError("timed out")
+
+    async def _empty_resources(_srv: str) -> list[object]:
+        return []
+
+    sheet = McpServerSheet(
+        statuses,
+        list_prompts=_fail_prompts,
+        list_resources=_empty_resources,
+    )
+    sheet.handle(KeyEvent("enter"))
+    sheet.handle(KeyEvent("tab"))  # activity
+    step_p = sheet.handle(KeyEvent("tab"))  # prompts
+    assert step_p is not None and step_p.effect is not None
+    await step_p.effect()
+    f_err = sheet.frame(cols=100)
+    assert "timed out" in f_err.empty_message
+    assert f_err.rows == ()
+
+    step_r = sheet.handle(KeyEvent("tab"))  # resources
+    assert step_r is not None and step_r.effect is not None
+    await step_r.effect()
+    f_empty = sheet.frame(cols=100)
+    assert f_empty.empty_message == "no resources"
+    assert f_empty.tabs[3].badge == "0"

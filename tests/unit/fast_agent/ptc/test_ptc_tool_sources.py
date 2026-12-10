@@ -243,10 +243,10 @@ async def test_connect_reports_search_when_the_server_tools_are_deferred(
     text = get_text(result.content[0]) or ""
     assert "Connected MCP server 'hf'" in text
     if tool_count == 2 and search_enabled:
-        assert "Tool search is available" in text
+        assert "Tools are available via search" in text
         assert "await search_tools(server='hf')" in text
     else:
-        assert "Tool search is available" not in text
+        assert "Tools are available via search" not in text
 
 
 @pytest.mark.asyncio

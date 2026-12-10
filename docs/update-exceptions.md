@@ -316,3 +316,15 @@ When upgrading any dependency listed below:
     changes its error wording.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`,
     `tests/unit/fast_agent/ptc/test_ptc_runtime.py`.
+
+---
+
+## Scheduled removals
+
+- **Legacy history shorthand aliases `/save`, `/save_history`, `/load`, `/load_history` — remove in `0.11.0`**
+  - **What**: Deprecated top-level aliases duplicating `/history save` and `/history load` (superseded by sessions). Dropped from completion and help/discovery listings; kept working through `0.10.x` with a one-line warning.
+  - **Where in code**:
+    - `src/fast_agent/ui/prompt/parser.py`: `_SLASH_ALIAS_PARSERS` entries (`"save"`, `"save_history"`, `"load"`, `"load_history"`), `_parse_save_history_alias()`, `_parse_load_history_alias()`, `_DEPRECATED_HISTORY_ALIAS_REPLACEMENTS`, and `deprecated_history_alias_notice()`.
+    - `src/fast_agent/ui/live/command_io.py`: deprecation notice emission in `dispatch_live_slash_command()`.
+  - **Notice**: `"/<alias> is deprecated and will be removed in 0.11.0 — use /history save|load or sessions"`.
+  - **Removal plan**: Delete the four alias entries, their parser helpers, and the deprecation notice plumbing for good in `0.11.0` (keep `/resume`, `/rename`, and `/fast`).
