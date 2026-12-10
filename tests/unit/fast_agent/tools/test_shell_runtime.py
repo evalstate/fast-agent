@@ -3376,3 +3376,68 @@ async def test_parallel_waits_on_one_process_run_once() -> None:
     assert isinstance(follow_up.content[0], TextContent)
     assert "Skipped" not in follow_up.content[0].text
     await runtime.terminate_process({"process_id": "process-1"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(platform.system() == "Windows", reason="POSIX process-group survival check")
+async def test_background_true_survives_full_interpreter_exit_while_foreground_terminates(
+    tmp_path: Path,
+) -> None:
+    bg_pid_file = tmp_path / "bg.pid"
+    fg_pid_file = tmp_path / "fg.pid"
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        "import asyncio, logging, pathlib\n"
+        "from fast_agent.config import Settings, ShellSettings\n"
+        "from fast_agent.tools.shell_runtime import ShellRuntime\n"
+        "async def main() -> None:\n"
+        "    rt = ShellRuntime(\n"
+        "        activation_reason='exit-test',\n"
+        "        logger=logging.getLogger('exit-test'),\n"
+        "        foreground_yield_seconds=0.05,\n"
+        "        foreground_auto_await_max_seconds=0.05,\n"
+        "        config=Settings(shell_execution=ShellSettings(tool_profile='luna_exec')),\n"
+        "    )\n"
+        f"    await rt.call_tool('exec', {{'command': 'echo $$ > {bg_pid_file}; exec sleep 60', 'background': True}})\n"
+        f"    await rt.call_tool('exec', {{'command': 'echo $$ > {fg_pid_file}; exec sleep 60'}})\n"
+        "    await rt.close()\n"
+        "asyncio.run(main())\n",
+        encoding="utf-8",
+    )
+
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(driver),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+    assert proc.returncode == 0, stderr.decode("utf-8", errors="replace")
+
+    bg_pid = int(bg_pid_file.read_text(encoding="utf-8").strip())
+    fg_pid = int(fg_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        # Persistent background=true process MUST still be alive after full Python exit.
+        os.kill(bg_pid, 0)
+
+        # Auto-yielded foreground process MUST be terminated on session exit.
+        fg_alive = True
+        for _ in range(20):
+            try:
+                os.kill(fg_pid, 0)
+            except ProcessLookupError:
+                fg_alive = False
+                break
+            await asyncio.sleep(0.05)
+        assert fg_alive is False
+    finally:
+        for pid in (bg_pid, fg_pid):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass

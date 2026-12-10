@@ -36,6 +36,9 @@ class OpenResponsesLLM(OpenResponsesStreamingMixin, ResponsesLLM):
 
     _compatible_usage_payload = True
 
+    def _uses_extended_stream_timeouts(self) -> bool:
+        return True
+
     def _provider_api_key(self) -> str:
         from fast_agent.llm.provider_key_manager import ProviderKeyManager
 

@@ -318,10 +318,11 @@ def build_minimal_bash_tool(
         name=tool_name,
         description=(
             f"Run one shell command in {shell_name}. Set "
-            "`run_in_background=true` for a server, service, or other "
-            "long-running command; it returns a managed process ID and keeps "
-            "running after the session ends. Do not use shell `&`, `nohup`, or `disown` "
-            f"to detach services. {process_guidance}"
+            "`run_in_background=true` for a server, daemon, VM, or service "
+            "that must remain running; it returns a managed process ID and keeps "
+            "running after the session ends, whereas foreground (`run_in_background=false`) "
+            "commands still running when the session ends are terminated. Do not use shell "
+            f"`&`, `nohup`, or `disown` to detach services. {process_guidance}"
         ),
         input_schema={
             "type": "object",
@@ -470,9 +471,9 @@ def build_luna_exec_tool(*, shell_name: str, tool_name: str = LUNA_EXEC_TOOL_NAM
             "runtime auto-awaits them up to a bounded total-runtime cap and returns a "
             "managed process ID only if they remain active at that cap; those "
             "auto-yielded foreground (`background=false`) processes are session-scoped "
-            "and terminated when the agent session exits. Set `background=true` only "
-            "for a server or service that must remain running: it runs in a detached "
-            "persistent session that survives when the agent session exits (stop it "
+            "and terminated when the agent session exits. Set `background=true` "
+            "for any server, daemon, VM, or service that must remain running: it runs in a "
+            "detached persistent session that survives when the agent session exits (stop it "
             "with `process(action='stop', ...)` when no longer needed). Use `timeout` "
             "only when the user explicitly "
             "requests a hard deadline or when intentionally bounding disposable "
@@ -495,9 +496,9 @@ def build_luna_exec_tool(*, shell_name: str, tool_name: str = LUNA_EXEC_TOOL_NAM
                 "background": {
                     "type": "boolean",
                     "description": (
-                        "Only for a server or service that must remain running. "
-                        "Runs in a detached persistent session that survives when the "
-                        "agent session exits; stop with process(action='stop', ...). "
+                        "Only for a server or service (including daemons and VMs) that must "
+                        "remain running. Runs in a detached persistent session that survives "
+                        "when the agent session exits; stop with process(action='stop', ...). "
                         "Do not combine with timeout."
                     ),
                 },
@@ -523,7 +524,8 @@ def build_ptc_shell_tool(*, shell_name: str) -> Tool:
     tool.description = (
         f"{tool.description} For longer work, omit timeout and follow the returned process ID "
         "with process(action='wait') (session-scoped; terminated on exit); use "
-        "background=true for servers or services that must survive session exit."
+        "background=true for servers or services (including daemons and VMs) that must survive "
+        "session exit."
     )
     return tool
 
@@ -553,15 +555,15 @@ def build_freeform_shell_tool(*, shell_name: str, tool_name: str) -> Tool:
             "downloads, compilation, training, and scripts, even when they may be slow; the "
             "runtime auto-awaits them up to a bounded total-runtime cap and returns a managed "
             "process ID only if they remain active at that cap. Options go on an optional "
-            f'first line: `{FREEFORM_SHELL_PRAGMA} {{"background": true}}` only for a server '
-            "or service that must remain running; "
+            f'first line: `{FREEFORM_SHELL_PRAGMA} {{"background": true}}` for a server, '
+            "daemon, VM, or service that must remain running; "
             f'`{FREEFORM_SHELL_PRAGMA} {{"timeout": 300}}` only when a hard deadline is '
             "explicitly wanted (expiry terminates the process group); "
             f'`{FREEFORM_SHELL_PRAGMA} {{"workdir": "/path"}}` to run in another '
             "directory. Do not use shell `&`, `nohup`, or `disown`. Commands started "
             "without the background option are stopped when the session ends, including "
-            "any still running when they return a process ID. Start servers and services "
-            "that must keep running afterwards with a first line "
+            "any still running when they return a process ID. Start servers, daemons, VMs, "
+            "and services that must keep running afterwards with a first line "
             f'`{FREEFORM_SHELL_PRAGMA} {{"background": true}}`.'
         ),
         input_schema={

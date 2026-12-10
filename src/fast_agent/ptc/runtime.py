@@ -25,6 +25,7 @@ from mcp_types import CallToolResult, ContentBlock, TextContent, Tool
 from fast_agent.constants import (
     FAST_AGENT_PTC_CALLS,
     FAST_AGENT_PTC_VALUE,
+    FAST_AGENT_SHELL_PROCESS_METADATA,
     FAST_AGENT_SUBAGENT_RESULT_METADATA,
 )
 from fast_agent.core.logging.logger import get_logger
@@ -185,13 +186,19 @@ class _ExecutionStats:
     running: dict[str, str] = field(default_factory=dict)
 
     def track_process(self, arguments: Mapping[str, Any], result: CallToolResult) -> None:
-        value = (result.meta or {}).get(FAST_AGENT_PTC_VALUE)
+        meta = result.meta or {}
+        value = meta.get(FAST_AGENT_PTC_VALUE)
         if not isinstance(value, Mapping) or not isinstance(value.get("process_id"), str):
             return
         process_id = value["process_id"]
         if value.get("status") != "running":
             self.running.pop(process_id, None)
-        elif process_id not in self.running:
+            return
+        shell_meta = meta.get(FAST_AGENT_SHELL_PROCESS_METADATA)
+        is_persistent = (
+            isinstance(shell_meta, Mapping) and shell_meta.get("lifecycle") == "persistent"
+        ) or bool(arguments.get("background") or arguments.get("run_in_background"))
+        if not is_persistent and process_id not in self.running:
             self.running[process_id] = str(arguments.get("command") or "")
 
 
@@ -1004,7 +1011,11 @@ def _running_note(stats: _ExecutionStats, catalog: PtcCatalog) -> str:
     process_id = next(iter(stats.running))
     wait = _process_wait_call(process_id, catalog)
     how = f"Wait for {pronoun} with `{wait}`" if wait else f"Wait for {pronoun}"
-    lines.append(f"{how}, or pass `check=True` to make a command wait until it finishes.")
+    lines.append(
+        f"{how}, or pass `check=True` to make a command wait until it finishes. "
+        "Foreground commands still running when the session ends are terminated; "
+        "relaunch servers, daemons, or VMs that must survive session exit with `background=True`."
+    )
     return "\n".join(lines)
 
 

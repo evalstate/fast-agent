@@ -426,6 +426,19 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
             backend=backend,
         )
 
+    def _uses_extended_stream_timeouts(self) -> bool:
+        return not self._uses_huggingface_router()
+
+    def _should_probe_runtime_context_window(self) -> bool:
+        if getattr(self, "_runtime_context_window_probed", False):
+            return False
+        if self._explicit_context_window is not None:
+            return False
+        overlay = self._resolved_model_spec.overlay
+        if overlay is not None and overlay.manifest.metadata.context_window is not None:
+            return False
+        return not self._uses_huggingface_router() and bool(self._base_url())
+
     def _uses_huggingface_router(self) -> bool:
         effective = urlsplit(self._base_url() or "")
         default = urlsplit(HUGGINGFACE_BASE_URL)

@@ -30,9 +30,12 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
 from fast_agent.history.turns import is_user_prompt, total_user_turns, user_turn_starts
 from fast_agent.llm.compaction_support import (
+    COMPACT_AT_MIN_TOKENS,
     CompactionStrategy,
     CompactionSupport,
     compaction_trigger_tokens,
+    extract_context_limit_from_error,
+    is_context_length_overflow_error,
     resolve_compaction_support,
 )
 from fast_agent.llm.request_params import RequestParams
@@ -666,19 +669,25 @@ def _truncate_text_block(text: str, max_chars: int) -> str:
     return text[:keep] + _SUMMARY_TRUNCATION_MARKER
 
 
+_SUMMARY_BPE_SAFETY_FACTOR: Final[float] = 0.75
+
+
 def _trim_summary_source_for_budget(
     summary_source: list[PromptMessageExtended],
     request_text: str,
     *,
     context_window: int | None,
     summary_max_tokens: int,
+    budget_scale: float = 1.0,
 ) -> list[PromptMessageExtended]:
     """Trim oversized old tool outputs/text in a copy of ``summary_source`` if near ``context_window``."""
     if context_window is None or context_window <= 0:
         return summary_source
 
     request_tokens = estimate_tokens([Prompt.user(request_text)])
-    budget = max(int(context_window * 0.5), context_window - summary_max_tokens - 2_048)
+    safety_margin = min(2_048, max(256, context_window // 8))
+    available = max(256, context_window - summary_max_tokens - safety_margin)
+    budget = max(256, int(available * _SUMMARY_BPE_SAFETY_FACTOR * budget_scale))
     if estimate_tokens(summary_source) + request_tokens <= budget:
         return summary_source
 
@@ -731,10 +740,20 @@ def _trim_summary_source_for_budget(
                 return trimmed
 
     # Pass 4: drop oldest messages while keeping valid tool-call/result pairs.
-    while trimmed and estimate_tokens(trimmed) + request_tokens > budget:
+    while len(trimmed) > 1 and estimate_tokens(trimmed) + request_tokens > budget:
         trimmed.pop(0)
-        while trimmed and trimmed[0].tool_results:
+        while len(trimmed) > 1 and trimmed[0].tool_results:
             trimmed.pop(0)
+
+    if trimmed and trimmed[0].tool_results:
+        trimmed.pop(0)
+
+    # If a single remaining message still exceeds budget, clamp its remaining text blocks.
+    if trimmed and estimate_tokens(trimmed) + request_tokens > budget:
+        remaining_char_budget = max(128, (budget - request_tokens) * 3)
+        for block in trimmed[0].content:
+            if isinstance(block, TextContent) and len(block.text) > remaining_char_budget:
+                block.text = _truncate_text_block(block.text, remaining_char_budget)
 
     return trimmed
 
@@ -776,10 +795,40 @@ async def _client_summary(
         summary_max_tokens=summary_max_tokens,
     )
     summary_params = RequestParams(max_tokens=summary_max_tokens)
-    with _compacting(llm):
-        response = await llm.generate(
-            prepared_source + [Prompt.user(request_text)], summary_params, tools=None
+    try:
+        with _compacting(llm):
+            response = await llm.generate(
+                prepared_source + [Prompt.user(request_text)], summary_params, tools=None
+            )
+    except Exception as exc:
+        if not is_context_length_overflow_error(exc):
+            raise
+        reported_limit = extract_context_limit_from_error(exc)
+        candidates = [w for w in (context_window, reported_limit) if w is not None and w > 0]
+        retry_window = (
+            min(candidates)
+            if candidates
+            else max(
+                COMPACT_AT_MIN_TOKENS,
+                estimate_tokens(prepared_source)
+                + estimate_tokens([Prompt.user(request_text)])
+                + summary_max_tokens,
+            )
         )
+        retry_max_tokens = _resolve_summary_max_tokens(llm, retry_window)
+        retry_source = _trim_summary_source_for_budget(
+            summary_source,
+            request_text,
+            context_window=retry_window,
+            summary_max_tokens=retry_max_tokens,
+            budget_scale=0.5,
+        )
+        with _compacting(llm):
+            response = await llm.generate(
+                retry_source + [Prompt.user(request_text)],
+                RequestParams(max_tokens=retry_max_tokens),
+                tools=None,
+            )
     if response.stop_reason in {LlmStopReason.ERROR, LlmStopReason.CANCELLED}:
         raise CompactionError(
             f"Compaction model returned {response.stop_reason.value}; history unchanged."

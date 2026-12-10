@@ -46,6 +46,7 @@ from fast_agent.llm.compaction_support import (
     CompactionMode,
     CompactionSupport,
     NativeCompaction,
+    is_context_length_overflow_error,
 )
 from fast_agent.llm.memory import Memory, SimpleMemory
 from fast_agent.llm.model_database import ModelDatabase, ModelParameters
@@ -968,6 +969,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         if isinstance(
             error, (KeyboardInterrupt, AgentConfigError, ModelConfigError, ServerConfigError)
         ):
+            return True
+
+        if is_context_length_overflow_error(error):
             return True
 
         # Deferred: this module must stay importable without the OpenAI/WebSocket SDKs.

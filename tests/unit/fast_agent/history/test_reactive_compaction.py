@@ -571,3 +571,129 @@ class TestReactiveCompactionEndToEnd:
         assert message.last_text() == '{"value": "recovered"}'
         assert len(llm.calls) == 3
         assert any(is_compaction_message(m) for m in agent.message_history)
+
+    @pytest.mark.asyncio
+    async def test_ratchet_preserves_authoritative_window_when_reported_limit_equals_window(
+        self,
+    ) -> None:
+        # Regression: when `/v1/models` already set `context_window_size = 262_144` and vLLM
+        # 400s with `maximum context length is 262144 tokens` (or `262,144 tokens`), the
+        # ratchet must NOT fall through to the smaller `chars // 4` heuristic estimate.
+        overflow = _openai_400(
+            "This model's maximum context length is 262,144 tokens. "
+            "However, your messages resulted in 270000 tokens.",
+            body={"error": {"code": "context_length_exceeded"}},
+        )
+        assert extract_context_limit_from_error(overflow) == 262_144
+
+        llm = _ReactiveFakeLLM(
+            responses=[
+                overflow,
+                Prompt.assistant("Compacted summary."),
+                Prompt.assistant("Recovered turn."),
+            ],
+            context_window=262_144,
+            current_context_tokens=180_000,
+        )
+        agent = _make_agent(llm)
+        agent.load_message_history(
+            [
+                Prompt.user("turn 1 " + ("x" * 20_000)),
+                Prompt.assistant("reply 1"),
+                Prompt.user("turn 2"),
+                Prompt.assistant("reply 2"),
+            ]
+        )
+
+        reply = await agent.generate([Prompt.user("continue")])
+        assert reply.last_text() == "Recovered turn."
+        assert llm.usage_accumulator.context_window_size == 262_144
+        assert llm._context_window_override is None
+
+    @pytest.mark.asyncio
+    async def test_client_summary_retries_once_with_tighter_budget_when_summary_overflows(
+        self,
+    ) -> None:
+        from fast_agent.history.compaction import _client_summary, estimate_tokens
+
+        summary_overflow = _openai_400(
+            "This model's maximum context length is 32768 tokens. "
+            "However, you requested 35000 tokens.",
+            body={"error": {"code": "context_length_exceeded"}},
+        )
+        llm = _ReactiveFakeLLM(
+            responses=[
+                summary_overflow,
+                Prompt.assistant("Tighter retried checkpoint summary."),
+            ],
+            context_window=65_536,
+            current_context_tokens=50_000,
+        )
+        dense_code = [Prompt.user("def f():\n" + ("    x = 1 + 2\n" * 1_500)) for _ in range(12)]
+
+        checkpoint = await _client_summary(
+            cast("Any", llm),
+            dense_code,
+            "Summarize conversation.",
+            "Summarize conversation.",
+            context_window=65_536,
+        )
+        assert checkpoint.text == "Tighter retried checkpoint summary."
+        assert len(llm.calls) == 2
+        assert estimate_tokens(llm.calls[1]) < estimate_tokens(llm.calls[0])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_code", [413, 422, 500, 502])
+    async def test_overflow_recovery_handles_413_422_and_proxy_5xx_without_false_positives(
+        self, status_code: int
+    ) -> None:
+        from openai import APIStatusError
+
+        from fast_agent.llm.fastagent_llm import FastAgentLLM
+
+        request = httpx.Request("POST", "http://localhost:8000/v1/chat/completions")
+        overflow_body = {
+            "error": {
+                "code": "context_length_exceeded",
+                "message": "This model's maximum context length is 131072 tokens.",
+            }
+        }
+        overflow_err = APIStatusError(
+            "This model's maximum context length is 131072 tokens.",
+            response=cast("Any", httpx.Response(status_code, request=request, json=overflow_body)),
+            body=overflow_body,
+        )
+        assert is_context_length_overflow_error(overflow_err)
+        assert extract_context_limit_from_error(overflow_err) == 131_072
+        assert FastAgentLLM._is_fatal_retry_error(overflow_err) is True
+
+        generic_err = APIStatusError(
+            "Request Entity Too Large" if status_code == 413 else "Upstream failure",
+            response=cast("Any", httpx.Response(status_code, request=request)),
+            body=None,
+        )
+        assert not is_context_length_overflow_error(generic_err)
+        if status_code in {413, 500, 502}:
+            assert FastAgentLLM._is_fatal_retry_error(generic_err) is False
+
+        llm = _ReactiveFakeLLM(
+            responses=[
+                overflow_err,
+                Prompt.assistant("Summary after proxy overflow."),
+                Prompt.assistant("Recovered after proxy overflow."),
+            ],
+            context_window=262_144,
+            current_context_tokens=140_000,
+        )
+        agent = _make_agent(llm)
+        agent.load_message_history(
+            [
+                Prompt.user("turn 1"),
+                Prompt.assistant("reply 1"),
+                Prompt.user("turn 2"),
+                Prompt.assistant("reply 2"),
+            ]
+        )
+        reply = await agent.generate([Prompt.user("next")])
+        assert reply.last_text() == "Recovered after proxy overflow."
+        assert llm.usage_accumulator.context_window_size == 131_072

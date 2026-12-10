@@ -56,6 +56,7 @@ from fast_agent.llm.provider.openai.responses_files import ResponsesFileMixin
 from fast_agent.llm.provider.openai.runtime_context_window import (
     clamp_outbound_max_tokens,
     discover_runtime_context_window,
+    has_definitive_runtime_context_window,
     is_custom_openai_base_url,
 )
 from fast_agent.llm.provider.openai.schema_sanitizer import (
@@ -66,7 +67,9 @@ from fast_agent.llm.provider.openai.structured_output import OpenAIStructuredOut
 from fast_agent.llm.provider.openai.tool_notifications import OpenAIToolNotificationMixin
 from fast_agent.llm.provider.reasoning_config import reasoning_setting_from_config
 from fast_agent.llm.provider.streaming_timeouts import (
+    apply_extended_stream_idle_timeout,
     await_stream_start,
+    resolve_extended_stream_start_timeout,
     with_stream_idle_timeout,
 )
 from fast_agent.llm.provider_types import Provider
@@ -1478,7 +1481,18 @@ class OpenAILLM(
             return None
         return []
 
+    def _uses_extended_stream_timeouts(self) -> bool:
+        return self.provider == Provider.OPENAI and not self._is_official_openai_endpoint()
+
+    def get_request_params(self, request_params: RequestParams | None = None) -> RequestParams:
+        resolved = super().get_request_params(request_params)
+        if self._uses_extended_stream_timeouts():
+            return apply_extended_stream_idle_timeout(resolved)
+        return resolved
+
     def _stream_start_timeout(self, request_params: RequestParams) -> float | None:
+        if self._uses_extended_stream_timeouts():
+            return resolve_extended_stream_start_timeout(request_params)
         return request_params.streaming_timeout
 
     async def _create_openai_streaming_response(
@@ -1894,9 +1908,9 @@ class OpenAILLM(
         if not self._should_probe_runtime_context_window():
             self._runtime_context_window_probed = True
             return
-        self._runtime_context_window_probed = True
         base_url = self._effective_openai_base_url()
         if not base_url:
+            self._runtime_context_window_probed = True
             return
         try:
             api_key = self._api_key()
@@ -1908,6 +1922,8 @@ class OpenAILLM(
             api_key=api_key,
             default_headers=self._default_headers(),
         )
+        if has_definitive_runtime_context_window(base_url, model_name):
+            self._runtime_context_window_probed = True
         if runtime_window is None:
             return
         db_context_window = self._get_model_context_window(model_name)
