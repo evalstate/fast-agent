@@ -16,6 +16,7 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.template_render import extract_template_variables, render_template_text
 from fast_agent.interfaces import AgentProtocol
 from fast_agent.io.source_resolver import materialized_text_source
+from fast_agent.llm.pricing import price_turn_usage
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.usage_tracking import TurnUsage, UsageAccumulator, UsageReport, UsageSchema
 from fast_agent.mcp import mime_utils, resource_utils
@@ -37,7 +38,6 @@ logger = get_logger("prompt_load")
 _RESPONSES_USAGE_PROVIDERS = frozenset(
     {Provider.RESPONSES, Provider.CODEX_RESPONSES, Provider.OPENRESPONSES}
 )
-_REHYDRATABLE_USAGE_PROVIDERS = _RESPONSES_USAGE_PROVIDERS | {Provider.HUGGINGFACE}
 
 
 def cast_message_role(role: str) -> MessageRole:
@@ -357,7 +357,7 @@ def _rehydrate_usage(
     messages: list[PromptMessageExtended],
 ) -> str | None:
     llm = agent.llm
-    if llm is None or llm.provider not in _REHYDRATABLE_USAGE_PROVIDERS:
+    if llm is None:
         return None
 
     payloads = _extract_usage_payloads(messages)
@@ -409,9 +409,23 @@ def _rehydrate_usage(
 
     for report in reports:
         for attempt in report.provider_attempts:
-            usage_accumulator.add_turn(attempt)
+            usage_accumulator.add_turn(_with_catalog_cost(attempt))
 
     return None
+
+
+def _with_catalog_cost(attempt: TurnUsage) -> TurnUsage:
+    """Fill a missing cost from the pricing catalog when it is an exact list price.
+
+    Subscription-equivalent estimates stay unset so they are re-derived (and still
+    marked approximate) wherever the attempt is priced.
+    """
+    if attempt.cost_usd is not None:
+        return attempt
+    priced = price_turn_usage(attempt)
+    if priced.cost_usd is None or priced.is_approx:
+        return attempt
+    return attempt.model_copy(update={"cost_usd": priced.cost_usd})
 
 
 def load_transcript_into_agent(

@@ -83,6 +83,7 @@ async def run_plugin_post_user_turn(
     display_images: Callable[[Sequence[PluginCommandActionImage]], None] | None = None,
     turn_messages: tuple[PromptMessageExtended, ...] = (),
     session_id: str | None = None,
+    core_rendered: frozenset[str] = frozenset(),
 ) -> None:
     for loaded in handlers:
         ctx = PluginPostUserTurnContext(
@@ -93,6 +94,7 @@ async def run_plugin_post_user_turn(
             config=config.get(loaded.plugin_name, {}),
             turn_messages=turn_messages,
             session_id=session_id,
+            core_rendered=core_rendered,
         )
         try:
             result = loaded.handler(ctx)

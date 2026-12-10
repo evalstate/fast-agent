@@ -30,6 +30,7 @@ from .snapshot import (
     SessionSnapshot,
     is_credential_free_http_mcp_url,
     load_session_snapshot,
+    set_session_receipt_watermark,
     snapshot_from_session_info,
 )
 
@@ -161,6 +162,8 @@ class SessionHydrator:
         )
         effective_policy = policy or SessionHydrationPolicy()
         state = _HydrationState(warnings=warnings)
+        # hc child usage already attributed to sealed receipts must stay attributed.
+        set_session_receipt_watermark(session, snapshot.analysis.receipt_watermark)
 
         if effective_policy.restore_runtime_state:
             for name, agent in agents.items():

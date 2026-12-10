@@ -14,12 +14,15 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 from pydantic import BaseModel, ConfigDict, Field
 
 from fast_agent.interfaces import AgentBackedToolProvider
+from fast_agent.llm.pricing import aggregate_priced_attempts
 from fast_agent.llm.usage_tracking import UsageAccumulator
 from fast_agent.ptc.catalog import PtcBindings  # noqa: TC001 - Pydantic validates the snapshot field
 
 if TYPE_CHECKING:
+    from fast_agent.config import CompactionSettings
     from fast_agent.interfaces import AgentProtocol, FastAgentLLMProtocol
     from fast_agent.llm.request_params import RequestParams
+    from fast_agent.llm.usage_tracking import TurnUsage
     from fast_agent.ptc.store import SandboxStore
     from fast_agent.session.identity import SessionSaveIdentity
     from fast_agent.session.session_manager import Session, SessionInfo
@@ -275,12 +278,27 @@ class SessionDiagnosticSnapshot(BaseModel):
     details: dict[str, JsonValue] = Field(default_factory=dict)
 
 
+class SessionAgentContextSnapshot(BaseModel):
+    """One agent's context-window occupancy when the snapshot was captured."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    context_tokens: int | None = None
+    context_window: int | None = None
+    compaction_trigger_tokens: int | None = None
+    compaction_auto: bool = True
+
+
 class SessionAnalysisSnapshot(BaseModel):
     """Persisted analysis and diagnostics that are not live runtime truth."""
 
     model_config = ConfigDict(extra="forbid")
 
     usage_summary: SessionUsageSummarySnapshot | None = None
+    context_state: dict[str, SessionAgentContextSnapshot] = Field(default_factory=dict)
+    receipt_watermark: dict[str, int] = Field(default_factory=dict)
+    """``hc`` child session ID -> provider attempts already attributed to a sealed
+    turn receipt, so resumed sessions do not bill a child's usage twice."""
     timing_summary: SessionTimingSummarySnapshot | None = None
     provider_diagnostics: list[SessionDiagnosticSnapshot] = Field(default_factory=list)
     transport_diagnostics: list[SessionDiagnosticSnapshot] = Field(default_factory=list)
@@ -445,12 +463,16 @@ def capture_session_snapshot(
     identity: "SessionSaveIdentity",
     resolved_prompts: Mapping[str, str] | None = None,
     refresh_git: bool = True,
+    receipt_watermark: Mapping[str, int] | None = None,
 ) -> SessionSnapshot:
     """Capture the authoritative persisted snapshot for the current runtime state.
 
     Set ``refresh_git=False`` on frequent mid-turn checkpoints to reuse the
     previously captured git state instead of shelling out to git on every save;
     turn boundaries refresh it.
+
+    ``receipt_watermark`` defaults to the one attached to ``session`` (see
+    ``set_session_receipt_watermark``), else the previously persisted one.
     """
     snapshot = snapshot_from_session_info(session.info)
     existing_snapshot = _load_existing_session_snapshot(session)
@@ -482,10 +504,84 @@ def capture_session_snapshot(
         existing_snapshot=existing_snapshot,
         resolved_prompts=resolved_prompts,
     )
+    if receipt_watermark is None:
+        receipt_watermark = session_receipt_watermark(session)
+    if receipt_watermark is None and existing_snapshot is not None:
+        receipt_watermark = existing_snapshot.analysis.receipt_watermark
     snapshot.analysis = SessionAnalysisSnapshot(
         usage_summary=_capture_usage_summary(active_agent, agent_registry=agent_registry),
+        context_state=_capture_context_state(active_agent, agent_registry=agent_registry),
+        receipt_watermark=dict(receipt_watermark or {}),
     )
     return snapshot
+
+
+_RECEIPT_WATERMARK_ATTR = "receipt_watermark"
+
+
+def session_receipt_watermark(session: "Session") -> dict[str, int] | None:
+    """The receipt watermark attached to a live session, or ``None`` if never set."""
+    value = getattr(session, _RECEIPT_WATERMARK_ATTR, None)
+    if not isinstance(value, Mapping):
+        return None
+    return {
+        str(child_id): count
+        for child_id, count in value.items()
+        if isinstance(count, int) and not isinstance(count, bool) and count >= 0
+    }
+
+
+def set_session_receipt_watermark(session: "Session", watermark: Mapping[str, int]) -> None:
+    """Attach the receipt watermark so the next snapshot capture persists it."""
+    setattr(session, _RECEIPT_WATERMARK_ATTR, dict(watermark))
+
+
+def _capture_context_state(
+    agent: "AgentProtocol",
+    *,
+    agent_registry: Mapping[str, "AgentProtocol"] | None = None,
+) -> dict[str, SessionAgentContextSnapshot]:
+    agents = dict(agent_registry or {})
+    agents[agent.name] = agent
+    compaction = _compaction_settings()
+    state: dict[str, SessionAgentContextSnapshot] = {}
+    for agent_name, candidate in agents.items():
+        usage = candidate.usage_accumulator
+        if not isinstance(usage, UsageAccumulator):
+            continue
+        window = usage.context_window_size
+        state[agent_name] = SessionAgentContextSnapshot(
+            context_tokens=usage.current_context_tokens,
+            context_window=window,
+            compaction_trigger_tokens=_compaction_trigger(candidate, compaction, window),
+            compaction_auto=compaction.auto if compaction is not None else True,
+        )
+    return state
+
+
+def _compaction_settings() -> "CompactionSettings | None":
+    try:
+        from fast_agent.config import get_settings
+
+        return get_settings().compaction
+    except Exception:
+        return None
+
+
+def _compaction_trigger(
+    agent: "AgentProtocol",
+    compaction: "CompactionSettings | None",
+    context_window: int | None,
+) -> int | None:
+    if compaction is None:
+        return None
+    from fast_agent.llm.compaction_support import compaction_trigger_tokens
+
+    try:
+        return compaction_trigger_tokens(agent.llm, compaction, context_window)
+    except Exception:
+        # Inspection-only data: a partially constructed LLM must not block a save.
+        return None
 
 
 def session_info_from_snapshot(snapshot: SessionSnapshot) -> "SessionInfo":
@@ -1219,6 +1315,7 @@ def _capture_usage_summary(
     cost_total = 0.0
     cost_complete = True
     any_turns = False
+    all_turns: list[TurnUsage] = []
 
     for acc in accumulators:
         summary = acc.summary
@@ -1239,6 +1336,7 @@ def _capture_usage_summary(
             cache_read_complete = False
         else:
             cache_read_total += summary.prompt.cache_read
+        all_turns.extend(acc.turns)
         for turn in acc.turns:
             if turn.model:
                 models.add(turn.model)
@@ -1260,6 +1358,11 @@ def _capture_usage_summary(
     resolved_model = (
         next(iter(models)) if len(models) == 1 else ("multiple" if len(models) > 1 else None)
     )
+    resolved_cost = cost_total if cost_complete else None
+    if resolved_cost is None:
+        # Providers that do not report cost are priced from the catalog; a partial
+        # rollup is a lower bound across the calls that could be priced.
+        resolved_cost = aggregate_priced_attempts(all_turns).cost_usd
     snapshot = SessionUsageSummarySnapshot(
         prompt_tokens=resolved_prompt,
         completion_tokens=resolved_completion,
@@ -1268,7 +1371,7 @@ def _capture_usage_summary(
         provider_attempts=provider_attempts,
         tool_calls=tool_calls,
         model=resolved_model,
-        cost_usd=cost_total if cost_complete else None,
+        cost_usd=resolved_cost,
     )
     return snapshot if snapshot.model_dump(exclude_none=True) else None
 

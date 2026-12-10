@@ -453,3 +453,58 @@ def test_load_history_clears_stale_usage_when_history_has_no_usage_payload(tmp_p
 
     assert notice is None
     assert len(llm.usage_accumulator.turns) == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("provider", "usage_schema", "model_spec", "model"),
+    [
+        ("anthropic", "anthropic", "anthropic.claude-opus-5", "claude-opus-5"),
+        ("google", "google-generate-content", "google.gemini-4-neon", "gemini-4-neon"),
+        ("openai", "openai-chat", "openai.gpt-6.1-sol", "gpt-6.1-sol"),
+        ("copilot", "openai-responses", "copilot.gpt-6.1-sol", "gpt-6.1-sol"),
+    ],
+)
+def test_rehydrate_usage_restores_every_provider_and_prices_missing_cost(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    provider: str,
+    usage_schema: str,
+    model_spec: str,
+    model: str,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))  # bundled pricing catalog only
+    for key in ("ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.setenv(key, "test-key")
+    prompt: dict[str, int] = {"total": 1000}
+    if provider == "anthropic":
+        prompt.update(uncached=1000, cache_read=0, cache_write=0)
+    usage = {
+        "schema": "fast-agent.usage/v2",
+        "provider_attempts": [
+            {
+                "provider": provider,
+                "usage_schema": usage_schema,
+                "model": model,
+                "prompt": prompt,
+                "completion": {"total": 100},
+            }
+        ],
+    }
+    assistant = Prompt.assistant("done")
+    assistant.channels = {FAST_AGENT_USAGE: [TextContent(type="text", text=json.dumps(usage))]}
+    agent = LlmAgent(AgentConfig(f"resume-{provider}"))
+    llm = ModelFactory.create_factory(model_spec)(agent=agent)
+    assert llm.provider == Provider(provider)
+    agent._llm = llm
+
+    assert rehydrate_usage_from_history(agent, [Prompt.user("hello"), assistant]) is None
+
+    [attempt] = llm.usage_accumulator.turns
+    assert attempt.provider == Provider(provider)
+    assert attempt.total == 1100
+    if provider == "copilot":
+        # A subscription's list-price equivalent is not stored as if it were billed.
+        assert attempt.cost_usd is None
+    else:
+        assert attempt.cost_usd is not None and attempt.cost_usd > 0

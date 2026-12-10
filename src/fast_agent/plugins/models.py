@@ -127,6 +127,9 @@ class PluginPostUserTurnContext:
     may be folded; see ``restore_process_poll_history``)."""
     session_id: str | None = None
     """The active session ID, if the turn belongs to a session."""
+    core_rendered: frozenset[str] = frozenset()
+    """Telemetry facets fast-agent already rendered for this turn (for example
+    ``"cost"`` or ``"perf"``), so plugins can avoid repeating them."""
 
 
 class PluginPostUserTurnFunction(Protocol):
