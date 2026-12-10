@@ -608,6 +608,13 @@ async def idle_cache_and_wake_status_pump(
                         cur_resuming = current_hc_attachments().resuming
                         if bool(cur_resuming) != hc_attached or len(cur_resuming) != len(resuming):
                             break
+                        # Subscriptions change while idle too (session resume, /events picker).
+                        if agent is not None and active_background_waits(agent) != (
+                            ev_waits,
+                            task_waits,
+                            ev_paused,
+                        ):
+                            break
                         await asyncio.sleep(0.25)
                         ticks += 1
                         lapses_at = reducer.store.world.cache_warm_lapses_at
