@@ -403,6 +403,11 @@ class Session:
                     checkpoint=checkpoint,
                 )
 
+    async def wait_for_history_save(self) -> None:
+        """Wait for an in-flight history save, which holds the checkpoint lock across awaits."""
+        async with self._history_save_lock:
+            pass
+
     async def _save_history_transaction(
         self,
         agent: AgentProtocol,
@@ -1749,6 +1754,17 @@ class SessionManager:
         if current is not None and self.owns_session(current.info.name):
             current.set_terminal_attachment(self._terminal_binding)
             self._publish_terminal_pointer(current, self._terminal_binding)
+
+    async def close_terminal_binding_after_saves(self) -> None:
+        """Close the terminal binding once any in-flight history save has finished.
+
+        A save holds the session checkpoint lock while it awaits its write, so closing
+        mid-save from the same event loop would fail as busy.
+        """
+        current = self._current_session
+        if current is not None:
+            await current.wait_for_history_save()
+        self.close_terminal_binding_cleanly()
 
     def close_terminal_binding_cleanly(self) -> None:
         """Mark the currently bound session cleanly closed before releasing its lease."""

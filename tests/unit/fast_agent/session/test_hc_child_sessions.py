@@ -771,3 +771,45 @@ async def test_collect_hc_child_user_turn_usage_reads_persisted_attempts_and_sur
     assert combined[0] is parent_turn
     assert combined[1] == hc_turn
     resumed_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_binding_close_waits_for_in_flight_history_save(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    manager = SessionManager(
+        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+    )
+    session = manager.create_session()
+    manager.bind_terminal("t1", core_id="core-1")
+
+    release_save = asyncio.Event()
+    save_started = asyncio.Event()
+    real_transaction = session._save_history_transaction
+
+    async def slow_transaction(*args: object, **kwargs: object) -> str:
+        save_started.set()
+        await release_save.wait()
+        return await real_transaction(*args, **kwargs)  # ty: ignore[invalid-argument-type]
+
+    monkeypatch.setattr(session, "_save_history_transaction", slow_transaction)
+    save = asyncio.create_task(session.save_history(cast("AgentProtocol", _StubAgent("main"))))
+    await save_started.wait()
+
+    close = asyncio.create_task(manager.close_terminal_binding_after_saves())
+    await asyncio.sleep(0)
+    assert not close.done()  # exit waits instead of failing with a busy checkpoint
+
+    release_save.set()
+    await save
+    await close
+    import json
+
+    payload = json.loads((session.directory / "session.json").read_text(encoding="utf-8"))
+    attachment = load_session_snapshot(payload).execution.terminal_attachment
+    assert attachment is not None and attachment.active is False
+    manager.close()

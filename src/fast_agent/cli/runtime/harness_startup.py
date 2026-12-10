@@ -248,11 +248,11 @@ def _restore_core_resume_flag(
         args.resume_requested = original
 
 
-def _close_hc_terminal_binding(session_manager: "SessionManager | None") -> None:
+async def _close_hc_terminal_binding(session_manager: "SessionManager | None") -> None:
     from fast_agent.session.session_manager import SessionManager as ConcreteSessionManager
 
     if isinstance(session_manager, ConcreteSessionManager):
-        session_manager.close_terminal_binding_cleanly()
+        await session_manager.close_terminal_binding_after_saves()
 
 
 async def _bind_hc_terminal_session(
@@ -313,10 +313,10 @@ async def _run_harness_session(
                         session_manager=session.env.session_manager,
                     )
                 except PromptExitError:
-                    _close_hc_terminal_binding(session.env.session_manager)
+                    await _close_hc_terminal_binding(session.env.session_manager)
                     raise
                 else:
-                    _close_hc_terminal_binding(session.env.session_manager)
+                    await _close_hc_terminal_binding(session.env.session_manager)
     except PromptExitError as exc:
         raise SystemExit(0) from exc
     except (
