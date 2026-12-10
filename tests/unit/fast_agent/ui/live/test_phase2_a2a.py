@@ -344,7 +344,7 @@ def _sample_summaries() -> list[A2AAgentSummary]:
 
 
 @pytest.mark.asyncio
-async def test_a2a_sheet_fold_views_reset_and_switch_agent() -> None:
+async def test_a2a_sheet_detail_tabs_navigation_reset_and_switch_agent() -> None:
     summaries = _sample_summaries()
     reset_calls: list[str] = []
 
@@ -359,40 +359,78 @@ async def test_a2a_sheet_fold_views_reset_and_switch_agent() -> None:
 
     sheet = A2AAgentSheet(summaries, refresh_summaries=_refresh, reset_fn=_reset)
 
-    # Initial frame: 2 folded agent rows
+    # Initial frame: flat list with 2 rows (no fold triangles, no child rows, no tabs)
     f0 = sheet.frame()
     assert len(f0.rows) == 2
-    assert all(row.folded is True for row in f0.rows)
+    assert all(row.folded is None and row.depth == 0 for row in f0.rows)
+    assert f0.tabs == ()
 
-    # Fold/unfold via Space, Right, Left
+    # Left/Right do nothing in the flat browse list
+    sheet.handle(KeyEvent("right"))
+    assert sheet.frame().title == "a2a"
+    sheet.handle(KeyEvent("left"))
+    assert sheet.frame().title == "a2a"
+
+    # Space opens detail view on overview tab with 4 real tabs and pending badge on tasks
     step = sheet.handle(TextEvent(" "))
     assert isinstance(step, SheetStep)
-    f_exp = sheet.frame()
-    assert len(f_exp.rows) > 2
-    assert f_exp.rows[0].folded is False
-    assert all(r.folded is None and r.depth == 1 for r in f_exp.rows[1:-1])
+    f_det = sheet.frame()
+    assert f_det.title == "a2a · researcher"
+    assert [t.label for t in f_det.tabs] == ["overview", "tasks", "card", "transport"]
+    assert f_det.active_tab == 0
+    assert f_det.tabs[1].badge == "1"
+    assert f_det.tabs[1].badge_slot == "state.attention"
+    assert f_det.detail is not None
+    assert any("url" in ln.plain for ln in f_det.detail.lines)
 
-    # Switch views: t (tasks), c (card), x (transport)
-    assert isinstance(sheet.handle(TextEvent("t")), SheetStep)
-    tasks_labels = [r.label for r in sheet.frame().rows if r.depth == 1]
-    assert "tasks" in tasks_labels and "pending" in tasks_labels
+    # Switch tabs via shortcuts t (tasks), c (card), x (transport), and wrap back to overview via tab
+    sheet.handle(TextEvent("t"))
+    f_tasks = sheet.frame()
+    assert f_tasks.active_tab == 1 and f_tasks.detail is not None
+    tasks_txt = "\n".join(ln.plain for ln in f_tasks.detail.lines)
+    assert "tasks" in tasks_txt and "pending" in tasks_txt
 
-    assert isinstance(sheet.handle(TextEvent("c")), SheetStep)
-    card_labels = [r.label for r in sheet.frame().rows if r.depth == 1]
-    assert "remote" in card_labels and "skills" in card_labels
+    sheet.handle(TextEvent("c"))
+    f_card = sheet.frame()
+    assert f_card.active_tab == 2 and f_card.detail is not None
+    card_txt = "\n".join(ln.plain for ln in f_card.detail.lines)
+    assert "remote" in card_txt and "skills" in card_txt
 
-    assert isinstance(sheet.handle(TextEvent("x")), SheetStep)
-    transport_labels = [r.label for r in sheet.frame().rows if r.depth == 1]
-    assert "requested" in transport_labels and "client" in transport_labels
+    sheet.handle(TextEvent("x"))
+    f_trans = sheet.frame()
+    assert f_trans.active_tab == 3 and f_trans.detail is not None
+    trans_txt = "\n".join(ln.plain for ln in f_trans.detail.lines)
+    assert "requested" in trans_txt and "client" in trans_txt
 
-    # Collapse with Left
-    assert isinstance(sheet.handle(KeyEvent("left")), SheetStep)
-    assert len(sheet.frame().rows) == 2
+    # Tab wraps from transport (3) back to overview (0); Left wraps back to transport (3)
+    sheet.handle(KeyEvent("tab"))
+    assert sheet.frame().active_tab == 0
+    sheet.handle(KeyEvent("left"))
+    assert sheet.frame().active_tab == 3
+    sheet.handle(KeyEvent("right"))
+    assert sheet.frame().active_tab == 0
 
-    # Move down with j / up with k
-    assert isinstance(sheet.handle(TextEvent("j")), SheetStep)
+    # '[' and ']' step to next/prev agent while staying on the same tab
+    sheet.handle(TextEvent("c"))
+    assert sheet.frame().active_tab == 2
+    sheet.handle(TextEvent("]"))
+    f_next = sheet.frame()
+    assert f_next.title == "a2a · translator"
+    assert f_next.active_tab == 2
+    assert f_next.tabs[1].badge == ""  # translator has 0 pending tasks
+
+    # Esc returns to browse list with cursor preserved on translator (1)
+    esc_step = sheet.handle(KeyEvent("escape"))
+    assert esc_step.done is False
+    assert sheet.frame().title == "a2a"
     assert sheet.frame().cursor == 1
-    assert isinstance(sheet.handle(TextEvent("k")), SheetStep)
+
+    # Move up with k / down with j
+    sheet.handle(TextEvent("k"))
+    assert sheet.frame().cursor == 0
+    sheet.handle(TextEvent("j"))
+    assert sheet.frame().cursor == 1
+    sheet.handle(TextEvent("k"))
     assert sheet.frame().cursor == 0
 
     # Reset requires two-step confirmation via 'r' then 'r'
@@ -408,7 +446,9 @@ async def test_a2a_sheet_fold_views_reset_and_switch_agent() -> None:
     assert reset_calls == ["researcher"]
     assert sheet.frame().status == "reset a2a state for researcher"
 
-    # Enter returns switch_agent
+    # Enter switches agent from detail view too
+    sheet.handle(KeyEvent("space"))
+    assert sheet.frame().title == "a2a · researcher"
     enter_step = sheet.handle(KeyEvent("enter"))
     assert isinstance(enter_step, SheetStep)
     assert enter_step.done is True
@@ -498,27 +538,30 @@ def test_a2a_sheet_connect_form_validation_and_esc_behavior() -> None:
 
 
 @pytest.mark.parametrize("cols", [120, 72, 40])
-def test_a2a_sheet_layout_frame_widths_and_honest_folds(cols: int) -> None:
+def test_a2a_sheet_layout_frame_widths_list_detail_and_connect(cols: int) -> None:
     sheet = A2AAgentSheet(_sample_summaries())
-    # Unfold first agent into tasks view so both container and leaf rows render
-    step = sheet.handle(TextEvent("t"))
-    assert isinstance(step, SheetStep)
 
-    frame = sheet.frame()
-    for row in frame.rows:
-        if row.depth == 0:
-            assert row.folded is not None
-        else:
-            assert row.folded is None
-
-    lines = layout_frame(frame, cols=cols, max_rows=20)
-    assert lines
-    for text, _is_cursor in lines:
+    # Flat browse list
+    browse_frame = sheet.frame(cols=cols)
+    assert all(row.folded is None and row.depth == 0 for row in browse_frame.rows)
+    for text, _is_cursor in layout_frame(browse_frame, cols=cols, max_rows=20):
         assert cell_len(text.plain) <= cols
 
-    # Also verify connect form layout at every width
+    # Each detail tab
+    sheet.handle(KeyEvent("space"))
+    for _ in range(4):
+        det_frame = sheet.frame(cols=cols)
+        assert det_frame.tabs and det_frame.detail is not None
+        det_lines = layout_frame(det_frame, cols=cols, max_rows=20)
+        assert det_lines
+        for text, _is_cursor in det_lines:
+            assert cell_len(text.plain) <= cols
+        sheet.handle(KeyEvent("tab"))
+
+    # Return to browse and verify connect form layout at every width
+    sheet.handle(KeyEvent("escape"))
     assert isinstance(sheet.handle(TextEvent("n")), SheetStep)
-    form_frame = sheet.frame()
+    form_frame = sheet.frame(cols=cols)
     assert all(row.folded is None for row in form_frame.rows)
     form_lines = layout_frame(form_frame, cols=cols, max_rows=20)
     assert form_lines
@@ -583,16 +626,17 @@ def test_a2a_sheet_facet_toggle_pageup_pagedown_mid_turn_and_hints() -> None:
         is_turn_active=lambda: turn_active,
     )
 
-    # Pressing 't' opens tasks facet and shows active facet on badge; pressing 't' again folds it.
+    # Pressing 't' opens detail directly on tasks tab; Esc returns to flat browse list.
     sheet.handle(TextEvent("t"))
     f_open = sheet.frame()
-    assert f_open.rows[0].folded is False
-    assert "tasks" in f_open.rows[0].badge
-    assert f_open.rows[0].badge == f_open.rows[0].badge.lower()
+    assert f_open.title == "a2a · researcher"
+    assert f_open.active_tab == 1
+    assert f_open.tabs[1].label == "tasks"
 
-    sheet.handle(TextEvent("t"))
+    sheet.handle(KeyEvent("escape"))
     f_closed = sheet.frame()
-    assert f_closed.rows[0].folded is True
+    assert f_closed.title == "a2a"
+    assert all(row.folded is None for row in f_closed.rows)
 
     # Both pageup/pagedown and page_up/page_down work in browse mode.
     sheet.handle(KeyEvent("pagedown"))
@@ -655,8 +699,20 @@ def test_a2a_shared_chrome_hints_order_and_connect_form() -> None:
     assert len(idle_hints) == len(f_idle.hints)
     idle_keys = [h.key for h in idle_hints]
     assert "ctrl+c" not in idle_keys
-    assert "←→" in idle_keys
+    assert "←→" not in idle_keys
+    assert "space" in idle_keys
     assert format_hints_plain(f_idle.hints).endswith("esc close")
+
+    # Detail view hints: no tab/←→/ctrl+c, truthful esc back, enter switch
+    sheet.handle(KeyEvent("space"))
+    f_det = sheet.frame()
+    det_keys = [h.key for h in f_det.hints]
+    assert "enter" in det_keys
+    assert "←→" not in det_keys
+    assert "tab" not in det_keys
+    assert "ctrl+c" not in det_keys
+    assert format_hints_plain(f_det.hints).endswith("esc back")
+    sheet.handle(KeyEvent("escape"))
 
     turn_active = True
     f_active = sheet.frame()

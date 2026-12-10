@@ -13,7 +13,6 @@ from fast_agent.commands.tool_summaries import (
     ToolsListing,
     format_token_estimate,
 )
-from fast_agent.mcp.skills_extension import server_supports_directory_read
 from fast_agent.tools.tool_surface import LARGE_STUB_TOKENS
 from fast_agent.ui.events_picker import (
     SUBSCRIBED_GROUP,
@@ -46,7 +45,6 @@ from fast_agent.ui.live.styles import (
     resolve_glyph_set,
     resolve_style,
 )
-from fast_agent.ui.mcp_display import _has_transport_error
 from fast_agent.ui.prompt.attachment_tokens import restage_tool_mentions
 from fast_agent.ui.sheet_hints import (
     PRIO_ACTION,
@@ -1320,149 +1318,8 @@ class EventsPickerSheet:
         return SheetStep()
 
 
-@dataclass(frozen=True, slots=True)
-class _ServerChildRow:
-    """Actionable unfolded child row under one MCP server in ``McpServerSheet``."""
-
-    label: str
-    meta: str
-    action: Literal["connection", "activity", "events", "skills"]
-    trail_key: str
-    is_error: bool = False
-
-
-def _server_detail_rows(
-    status: ServerStatus,
-    *,
-    template_expected: bool = False,
-) -> list[_ServerChildRow]:
-    """Build meaningful, actionable child rows when a server row is unfolded in ``/mcp``."""
-    from fast_agent.ui.live.mcp_inspector import summarize_mcp_capabilities
-
-    details: list[_ServerChildRow] = []
-    if status.error_message:
-        details.append(
-            _ServerChildRow(
-                label="error",
-                meta=status.error_message.strip(),
-                action="connection",
-                trail_key="i",
-                is_error=True,
-            )
-        )
-
-    conn_parts: list[str] = []
-    if status.implementation_name:
-        impl = status.implementation_name
-        if status.implementation_version:
-            impl = f"{impl} {status.implementation_version}"
-        conn_parts.append(impl)
-    if status.protocol_version:
-        conn_parts.append(f"mcp {status.protocol_version}")
-    if status.protocol_era:
-        conn_parts.append(status.protocol_era)
-    if status.session_id and status.protocol_era != "modern":
-        short_sid = status.session_id[:14] + ("…" if len(status.session_id) > 14 else "")
-        conn_parts.append(f"session {short_sid}")
-    if status.auth_mode:
-        conn_parts.append(status.auth_mode)
-    if not conn_parts and status.endpoint:
-        conn_parts.append(status.endpoint)
-    if conn_parts:
-        details.append(
-            _ServerChildRow(
-                label="connection",
-                meta=" · ".join(conn_parts),
-                action="connection",
-                trail_key="i",
-            )
-        )
-
-    cap_summary = summarize_mcp_capabilities(status, template_expected=template_expected)
-    if cap_summary:
-        details.append(
-            _ServerChildRow(
-                label="capabilities",
-                meta=cap_summary,
-                action="connection",
-                trail_key="i",
-            )
-        )
-
-    total_calls = sum(status.call_counts.values()) if status.call_counts else 0
-    health_parts: list[str] = [f"calls: {total_calls}"]
-    if status.call_counts:
-        top_methods = sorted(status.call_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:2]
-        health_parts.append(", ".join(f"{m} {c}" for m, c in top_methods))
-    if status.reconnect_count:
-        health_parts.append(f"reconnects: {status.reconnect_count}")
-    if status.protocol_era != "modern" and (
-        (status.ping_ok_count or 0) > 0 or (status.ping_fail_count or 0) > 0
-    ):
-        ok_n = status.ping_ok_count or 0
-        fail_n = status.ping_fail_count or 0
-        health_parts.append(f"ping: {ok_n} ok / {fail_n} fail")
-    details.append(
-        _ServerChildRow(
-            label="activity",
-            meta=" · ".join(health_parts),
-            action="activity",
-            trail_key="a",
-        )
-    )
-
-    if (
-        status.mcp_events_subscriptions is not None
-        and status.mcp_events_subscriptions.has_subscriptions
-    ):
-        ev = status.mcp_events_subscriptions
-        sub_word = "subscription" if ev.active_count == 1 else "subscriptions"
-        ev_meta = f"{ev.active_count} active {sub_word}"
-        if ev.delivered_count:
-            ev_meta += f" · {ev.delivered_count} delivered"
-        details.append(
-            _ServerChildRow(
-                label="events",
-                meta=ev_meta,
-                action="events",
-                trail_key="e",
-            )
-        )
-    elif status.mcp_events_enabled:
-        details.append(
-            _ServerChildRow(
-                label="events",
-                meta="available",
-                action="events",
-                trail_key="e",
-            )
-        )
-
-    if status.mcp_skills_enabled:
-        sk_base = (
-            f"{status.skills_count} live at runtime"
-            if status.skills_count is not None
-            else "live at runtime"
-        )
-        sk_meta = (
-            f"{sk_base} · directoryRead"
-            if server_supports_directory_read(status.server_capabilities)
-            else sk_base
-        )
-        details.append(
-            _ServerChildRow(
-                label="skills",
-                meta=sk_meta,
-                action="skills",
-                trail_key="s",
-            )
-        )
-
-    return details
-
-
 class McpServerSheet:
-    """Full-width ``/mcp`` server menu with split ``connection`` and ``activity`` detail views."""
+    """Flat ``/mcp`` server list with tabbed ``connection`` and ``activity`` detail views."""
 
     def __init__(
         self,
@@ -1478,11 +1335,6 @@ class McpServerSheet:
         self._reconnect_server = reconnect_server
         self._template_expected = template_expected
         self._copy_fn = copy_fn
-        self._expanded: set[str] = {
-            name
-            for name, st in self._statuses.items()
-            if st.is_connected is False or bool(st.error_message) or _has_transport_error(st)
-        }
         self._cursor = 0
         self._view: Literal["list", "connection", "activity"] = "list"
         self._detail_scroll = 0
@@ -1490,81 +1342,44 @@ class McpServerSheet:
         self._status_msg = ""
         self._status_kind: Literal["info", "warning", "error"] = "info"
 
-    def _visible_entries(self) -> list[tuple[str, ServerStatus, _ServerChildRow | None]]:
-        out: list[tuple[str, ServerStatus, _ServerChildRow | None]] = []
-        for name, st in self._statuses.items():
-            out.append((name, st, None))
-            if name in self._expanded:
-                for det in _server_detail_rows(st, template_expected=self._template_expected):
-                    out.append((name, st, det))
-        return out
-
-    def _current_entry(self) -> tuple[str, ServerStatus, _ServerChildRow | None] | None:
-        entries = self._visible_entries()
-        if not entries:
-            return None
-        idx = max(0, min(self._cursor, len(entries) - 1))
-        return entries[idx]
+    def _server_names(self) -> list[str]:
+        return list(self._statuses.keys())
 
     def _current_server_name(self) -> str | None:
-        entry = self._current_entry()
-        return entry[0] if entry is not None else None
+        names = self._server_names()
+        if not names:
+            return None
+        return names[max(0, min(self._cursor, len(names) - 1))]
 
     def _select_server_by_name(self, srv: str) -> None:
-        for idx, (s_name, _, det) in enumerate(self._visible_entries()):
-            if s_name == srv and det is None:
-                self._cursor = idx
-                self._detail_scroll = 0
-                return
+        names = self._server_names()
+        if srv in names:
+            self._cursor = names.index(srv)
+            self._detail_scroll = 0
 
     def _cycle_server(self, delta: int) -> None:
-        names = list(self._statuses.keys())
+        names = self._server_names()
         if len(names) <= 1:
             return
-        cur = self._current_server_name()
-        cur_idx = names.index(cur) if cur in names else 0
-        nxt_srv = names[(cur_idx + delta) % len(names)]
-        self._select_server_by_name(nxt_srv)
+        cur_idx = max(0, min(self._cursor, len(names) - 1))
+        self._cursor = (cur_idx + delta) % len(names)
+        self._detail_scroll = 0
 
     def _move_cursor(self, new_idx: int) -> None:
-        entries = self._visible_entries()
-        if not entries:
+        names = self._server_names()
+        if not names:
             self._cursor = 0
             self._detail_scroll = 0
             return
-        prev_srv = self._current_server_name()
-        self._cursor = max(0, min(len(entries) - 1, new_idx))
-        if self._current_server_name() != prev_srv:
+        clamped = max(0, min(len(names) - 1, new_idx))
+        if clamped != self._cursor:
+            self._cursor = clamped
             self._detail_scroll = 0
 
     def _open_detail_view(self, tab: Literal["connection", "activity"]) -> None:
         if self._current_server_name() is not None:
             self._view = tab
             self._detail_scroll = 0
-
-    def _activate_child_row(self, srv: str, det: _ServerChildRow) -> SheetStep[str | None]:
-        if det.action == "connection":
-            self._open_detail_view("connection")
-            return SheetStep()
-        if det.action == "activity":
-            self._open_detail_view("activity")
-            return SheetStep()
-        if det.action == "events":
-            return SheetStep(done=True, result="/events select")
-        if det.action == "skills":
-            return SheetStep(done=True, result=f"/skills available --registry {srv}")
-        return SheetStep()
-
-    def _collapse_server(self, srv: str) -> None:
-        if srv in self._expanded:
-            self._expanded.remove(srv)
-            self._select_server_by_name(srv)
-
-    def _toggle_server(self, srv: str) -> None:
-        if srv in self._expanded:
-            self._collapse_server(srv)
-        else:
-            self._expanded.add(srv)
 
     def _build_inspections(self, glyphs: Any) -> dict[str, Any]:
         from fast_agent.ui.live.mcp_inspector import build_mcp_inspection
@@ -1664,9 +1479,9 @@ class McpServerSheet:
     def frame(self, *, cols: int = 120) -> SheetFrame:
         self._last_cols = cols
         g = resolve_glyph_set()
-        entries = self._visible_entries()
-        if entries:
-            self._cursor = max(0, min(self._cursor, len(entries) - 1))
+        names = self._server_names()
+        if names:
+            self._cursor = max(0, min(self._cursor, len(names) - 1))
         else:
             self._cursor = 0
             self._view = "list"
@@ -1674,7 +1489,7 @@ class McpServerSheet:
         inspections = self._build_inspections(g)
         cur_srv = self._current_server_name()
 
-        # Split full-width server detail views: [connection] and [activity]
+        # Tabbed server detail view: connection · activity
         if (
             self._view in ("connection", "activity")
             and cur_srv is not None
@@ -1683,18 +1498,16 @@ class McpServerSheet:
             cur_insp = inspections[cur_srv]
             view_lines = self._current_view_lines(cur_srv, cols=cols, glyphs=g)
             clamped_scroll = max(0, min(max(0, len(view_lines) - 1), self._detail_scroll))
-            names = list(self._statuses.keys())
             pos_prefix = (
                 f"server {names.index(cur_srv) + 1}/{len(names)} · " if len(names) > 1 else ""
             )
             can_scroll = len(view_lines) > 16 or clamped_scroll > 0
             detail_hints = (
                 *((scroll_hint(full_pane=True, priority=PRIO_NAV),) if can_scroll else ()),
-                *((action_hint("[ ]", "server", priority=PRIO_NAV),) if len(names) > 1 else ()),
+                *((action_hint("[ ]", "server"),) if len(names) > 1 else ()),
                 action_hint("r", "reconnect"),
                 action_hint("ctrl+r", "refresh"),
                 action_hint("ctrl+y", "copy"),
-                action_hint("p", "print"),
                 esc_step_hint(in_subview=True),
             )
             tabs = (
@@ -1752,104 +1565,95 @@ class McpServerSheet:
                 sum_parts.append(f"{offline_n} offline")
             summary = " · ".join(sum_parts)
 
-        arrow_r = "->" if g.rail == "|" else "→"
         rows: list[SheetRow] = []
-        for idx, (srv_name, st, det) in enumerate(entries):
-            if det is None:
-                is_exp = srv_name in self._expanded
-                insp = inspections[srv_name]
-                if insp.failed:
-                    glyph = g.fail
-                    slot = "state.critical"
-                    meta_slot = "state.fail"
-                elif insp.attention_count > 0:
-                    glyph = g.needs_you
-                    slot = "role.system"
-                    meta_slot = "state.warn_dim"
-                elif st.is_connected is True:
-                    glyph = g.done_dot
-                    slot = "state.ok_tick"
-                    meta_slot = "muted"
-                else:
-                    glyph = g.idle
-                    slot = "muted"
-                    meta_slot = "muted"
-
-                transport = st.transport or "stdio"
-                total_calls = sum(st.call_counts.values()) if st.call_counts else 0
-                if insp.failed:
-                    if st.reconnect_count:
-                        r_w = "reconnect" if st.reconnect_count == 1 else "reconnects"
-                        row_meta = f"{insp.health} · {st.reconnect_count} {r_w}"
-                    else:
-                        row_meta = insp.health
-                elif insp.attention_count > 0:
-                    lead_issue = insp.first_issue or insp.health
-                    extra = f" · +{insp.attention_count - 1}" if insp.attention_count > 1 else ""
-                    row_meta = f"{lead_issue}{extra}"
-                else:
-                    c_sfx = (
-                        f" · {total_calls} call{'s' if total_calls != 1 else ''}"
-                        if total_calls > 0
-                        else ""
-                    )
-                    row_meta = f"{insp.health}{c_sfx}"
-
-                rows.append(
-                    SheetRow(
-                        key=f"srv:{srv_name}",
-                        label=srv_name,
-                        folded=not is_exp,
-                        state_glyph=glyph,
-                        state_slot=slot,
-                        badge=f"{transport:<5}",
-                        badge_slot="muted",
-                        meta=row_meta,
-                        meta_slot=meta_slot,
-                    )
-                )
+        for srv_name, st in self._statuses.items():
+            insp = inspections[srv_name]
+            if insp.failed:
+                glyph = g.fail
+                slot = "state.critical"
+                meta_slot = "state.fail"
+            elif insp.attention_count > 0:
+                glyph = g.needs_you
+                slot = "role.system"
+                meta_slot = "state.warn_dim"
+            elif st.is_connected is True:
+                glyph = g.done_dot
+                slot = "state.ok_tick"
+                meta_slot = "muted"
             else:
-                rows.append(
-                    SheetRow(
-                        key=f"srv:{srv_name}:det:{idx}",
-                        label=det.label,
-                        depth=2 if det.is_error else 1,
-                        folded=None,
-                        meta=det.meta,
-                        state_glyph=g.fail if det.is_error else "",
-                        state_slot="state.critical" if det.is_error else "muted",
-                        meta_slot="state.fail" if det.is_error else "muted",
-                        dim=not det.is_error,
-                        wrap_meta=det.is_error,
-                        trail=f"{det.trail_key} {arrow_r}",
-                    )
-                )
+                glyph = g.idle
+                slot = "muted"
+                meta_slot = "muted"
 
-        cur_ent = self._current_entry()
-        if cur_ent is None:
+            transport = st.transport or "stdio"
+            total_calls = sum(st.call_counts.values()) if st.call_counts else 0
+            err_text = (st.error_message or "").strip()
+            wrap_meta = False
+            if insp.failed:
+                meta_parts = [insp.health]
+                if st.reconnect_count:
+                    r_w = "reconnect" if st.reconnect_count == 1 else "reconnects"
+                    meta_parts.append(f"{st.reconnect_count} {r_w}")
+                if err_text:
+                    meta_parts.append(err_text)
+                    wrap_meta = True
+                row_meta = " · ".join(meta_parts)
+            elif insp.attention_count > 0:
+                lead_issue = insp.first_issue or insp.health
+                extra = f" · +{insp.attention_count - 1}" if insp.attention_count > 1 else ""
+                row_meta = f"{lead_issue}{extra}"
+            else:
+                meta_parts = [insp.health]
+                if total_calls > 0:
+                    meta_parts.append(f"{total_calls} call{'s' if total_calls != 1 else ''}")
+                if st.reconnect_count:
+                    r_w = "reconnect" if st.reconnect_count == 1 else "reconnects"
+                    meta_parts.append(f"{st.reconnect_count} {r_w}")
+                row_meta = " · ".join(meta_parts)
+
+            rows.append(
+                SheetRow(
+                    key=f"srv:{srv_name}",
+                    label=srv_name,
+                    state_glyph=glyph,
+                    state_slot=slot,
+                    badge=f"{transport:<5}",
+                    badge_slot="muted",
+                    meta=row_meta,
+                    meta_slot=meta_slot,
+                    wrap_meta=wrap_meta,
+                )
+            )
+
+        list_status = self._status_msg
+        list_status_kind = self._status_kind
+        if not list_status and cur_srv is not None:
+            cur_err = (self._statuses[cur_srv].error_message or "").strip()
+            if cur_err:
+                list_status = f"{cur_srv}: {cur_err}"
+                list_status_kind = "error"
+
+        if cur_srv is None:
             frame_hints: tuple[SheetHint, ...] = (
                 action_hint("c", "connect", priority=PRIO_ACTION),
                 esc_hint("close"),
             )
         else:
-            srv_key, _, det_row = cur_ent
-            enter_verb = (
-                "open"
-                if det_row is not None
-                else ("fold" if srv_key in self._expanded else "expand")
-            )
             frame_hints = list_hints(
-                enter=enter_verb,
-                fold=True,
-                actions=(action_hint("i", "info"), action_hint("r", "reconnect")),
+                enter="open",
+                actions=(
+                    action_hint("a", "activity"),
+                    action_hint("r", "reconnect"),
+                    action_hint("c", "connect"),
+                ),
             )
         return SheetFrame(
             title="mcp servers",
             summary=summary,
             rows=tuple(rows),
             cursor=self._cursor,
-            status=self._status_msg,
-            status_kind=self._status_kind,
+            status=list_status,
+            status_kind=list_status_kind,
             hints=frame_hints,
             empty_message="no MCP servers attached — press c to /connect one",
             tall=True,
@@ -1859,6 +1663,8 @@ class McpServerSheet:
     def _handle_common_letter(self, ch: str) -> SheetStep[str | None]:
         if ch == "r":
             return self._reconnect_step()
+        if ch == "c":
+            return SheetStep(done=True, result="/connect")
         if ch == "t":
             return SheetStep(done=True, result="/tools")
         if ch == "e":
@@ -1899,9 +1705,7 @@ class McpServerSheet:
                     target: Literal["connection", "activity"] = (
                         "activity" if ch == "a" else "connection"
                     )
-                    if self._view == target:
-                        self._view = "list"
-                    else:
+                    if self._view != target:
                         self._open_detail_view(target)
                 else:
                     return self._handle_common_letter(ch)
@@ -1938,11 +1742,7 @@ class McpServerSheet:
             return SheetStep()
 
         if is_space_event(event) or (isinstance(event, KeyEvent) and event.name == "enter"):
-            if (cur_ent := self._current_entry()) is not None:
-                srv, _, det = cur_ent
-                if det is not None:
-                    return self._activate_child_row(srv, det)
-                self._toggle_server(srv)
+            self._open_detail_view("connection")
             return SheetStep()
 
         if isinstance(event, TextEvent):
@@ -1951,8 +1751,6 @@ class McpServerSheet:
                 self._open_detail_view("connection")
             elif ch == "a":
                 self._open_detail_view("activity")
-            elif ch == "c":
-                return SheetStep(done=True, result="/connect")
             else:
                 return self._handle_common_letter(ch)
             return SheetStep()
@@ -1961,18 +1759,9 @@ class McpServerSheet:
             name = event.name
             if name == "escape":
                 return SheetStep(done=True, result=None)
-            if name == "right":
-                if (cur_ent := self._current_entry()) is not None:
-                    srv, _, det = cur_ent
-                    if det is not None:
-                        return self._activate_child_row(srv, det)
-                    self._expanded.add(srv)
-            elif name == "left":
-                if (srv := self._current_server_name()) is not None:
-                    self._collapse_server(srv)
-            elif (
+            if (
                 new_cursor := step_list_cursor(
-                    self._cursor, len(self._visible_entries()), name, page_step=_PAGE_STEP
+                    self._cursor, len(self._server_names()), name, page_step=_PAGE_STEP
                 )
             ) is not None:
                 self._move_cursor(new_cursor)

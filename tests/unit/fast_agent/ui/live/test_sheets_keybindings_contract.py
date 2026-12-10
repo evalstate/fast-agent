@@ -503,11 +503,16 @@ def test_ctrl_c_closes_from_every_sub_mode(tmp_path: Path) -> None:
     step = mp_llama.handle(KeyEvent("ctrl_c"))
     assert step is not None and step.done is True
 
-    # A2AAgentSheet: connect form sub-mode
+    # A2AAgentSheet: connect form & detail sub-modes
     a2a = _make_a2a_sheet()
     a2a.handle(TextEvent("n"))
     a2a.handle(TextEvent("https://example.com"))
     step = a2a.handle(KeyEvent("ctrl_c"))
+    assert step is not None and step.done is True
+
+    a2a_det = _make_a2a_sheet()
+    a2a_det.handle(KeyEvent("space"))
+    step = a2a_det.handle(KeyEvent("ctrl_c"))
     assert step is not None and step.done is True
 
     # McpServerSheet: connection detail sub-mode
@@ -840,6 +845,9 @@ def test_all_sheets_structured_hints_notation_and_tab_navigation_contract(tmp_pa
     model_custom = _make_model_picker_sheet()
     model_custom.handle(KeyEvent("ctrl_g"))
 
+    a2a_detail = _make_a2a_sheet()
+    a2a_detail.handle(KeyEvent("space"))
+
     a2a_connect = _make_a2a_sheet()
     a2a_connect.handle(TextEvent("n"))
 
@@ -847,6 +855,7 @@ def test_all_sheets_structured_hints_notation_and_tab_navigation_contract(tmp_pa
         *_all_12_sheets(tmp_path),
         ("McpServerSheet[detail]", mcp_detail),
         ("ModelPickerSheet[custom]", model_custom),
+        ("A2AAgentSheet[detail]", a2a_detail),
         ("A2AAgentSheet[connect]", a2a_connect),
     ]
 

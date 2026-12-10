@@ -194,7 +194,7 @@ def test_honest_fold_indicators_and_strict_ansi16_across_sheets() -> None:
                 assert "38;2;" not in ansi
                 assert "48;2;" not in ansi
 
-    # 2. McpServerSheet uses ▸ on collapsed servers, ▾ on expanded servers, and NO ▸/▾ on child detail rows
+    # 2. McpServerSheet is a flat list (zero ▸/▾ on any row) while still showing server error text
     statuses = {
         "github": ServerStatus(
             server_name="github",
@@ -217,14 +217,10 @@ def test_honest_fold_indicators_and_strict_ansi16_across_sheets() -> None:
         ln.plain
         for ln, _ in layout_frame(mcp_sheet.frame(), 72, max_rows=14, glyphs=g, no_color=False)
     ]
-    # "github" starts collapsed (▸), "broken" auto-expands on failure (▾), and detail rows have no ▸/▾
-    github_rows = [ln for ln in mcp_lines if "github" in ln]
-    broken_rows = [ln for ln in mcp_lines if "broken" in ln]
-    detail_rows = [ln for ln in mcp_lines if "connection refused" in ln]
-    assert any(g.expand_closed in ln for ln in github_rows)
-    assert any(g.expand_open in ln for ln in broken_rows)
-    assert detail_rows
-    assert all(g.expand_closed not in ln and g.expand_open not in ln for ln in detail_rows)
+    assert any("github" in ln for ln in mcp_lines)
+    assert any("broken" in ln for ln in mcp_lines)
+    assert any("connection refused" in ln for ln in mcp_lines)
+    assert all(g.expand_closed not in ln and g.expand_open not in ln for ln in mcp_lines)
 
 
 @pytest.mark.asyncio

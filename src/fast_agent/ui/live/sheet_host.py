@@ -671,7 +671,8 @@ def _layout_list_body(
         lead_str = ("  " * max(0, r.depth)) + lead_slot
         cur_w = cell_len(f"{lead_str}{r.label}")
         lbl_padded = r.label + (" " * max(2, meta_col - cur_w))
-        first_pref = f"{lead_str}{lbl_padded}"
+        badge = f"{r.badge}  " if r.badge else ""
+        first_pref = f"{lead_str}{lbl_padded}{badge}"
         cont_pref = " " * min(wrap_width // 3, cell_len(first_pref))
         return _wrap_plain_with_indent(
             r.meta, width=wrap_width, first_prefix=first_pref, rest_prefix=cont_pref

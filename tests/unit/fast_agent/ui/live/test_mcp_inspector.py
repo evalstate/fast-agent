@@ -355,7 +355,7 @@ def test_mcp_server_sheet_responsive_widths_height_stability_and_ansi16_discipli
         assert token in act_wide, f"Missing {token!r} in [activity]:\n{act_wide}"
 
     # At 80 cols, tab strip cue (⇥ tab) and subsystem issues ('1 failed') remain visible without clipping
-    sheet.handle(TextEvent("i"))  # back to list
+    sheet.handle(KeyEvent("escape"))  # back to list
     sheet._select_server_by_name("github")
     sheet.handle(TextEvent("a"))
     narrow_out = "\n".join(
@@ -452,8 +452,9 @@ def test_mcp_inspector_ascii_no_color_distinct_bucket_glyphs_and_skills_director
     )
     assert "disabled in config" in dis_plain
 
+
 @pytest.mark.asyncio
-async def test_mcp_server_sheet_meaningful_rows_split_tabs_navigation_copy_and_print() -> None:
+async def test_mcp_server_sheet_flat_list_drill_in_tabs_navigation_copy_and_shortcuts() -> None:
     statuses = _make_full_nuance_statuses()
     copied: list[tuple[str, str]] = []
     sheet = McpServerSheet(
@@ -462,54 +463,50 @@ async def test_mcp_server_sheet_meaningful_rows_split_tabs_navigation_copy_and_p
         copy_fn=lambda text, label: (copied.append((text, label)), (True, f"copied {label}"))[1],
     )
 
-    # Opens in full-width menu mode with stable height
+    # Flat list: one row per server, no fold indicators, no child rows, no tabs.
     f0 = sheet.frame()
     assert f0.detail is None
-    assert f0.rows[0].label == "github"
+    assert f0.tabs == ()
+    assert [r.label for r in f0.rows] == ["github", "linear", "filesystem", "search"]
+    assert all(r.folded is None and r.depth == 0 for r in f0.rows)
+    assert "11 calls" in f0.rows[0].meta
+    assert f0.rows[0].wrap_meta is False
 
-    # Unfolding modern server produces meaningful actionable child rows:
-    # connection ('i →'), capabilities ('i →'), activity ('a →'), events ('e →'), skills ('s →')
-    sheet.handle(KeyEvent("enter"))
-    f_exp = sheet.frame()
-    child_rows = {
-        r.label: r for r in f_exp.rows if r.key.startswith("srv:github:det:")
-    }
-    assert set(child_rows) == {"connection", "capabilities", "activity", "events", "skills"}
-    assert child_rows["connection"].trail == "i →"
-    assert "github-mcp-server 1.4.0" in child_rows["connection"].meta
-    assert "oauth" in child_rows["connection"].meta
-    assert child_rows["capabilities"].trail == "i →"
-    assert "tools (53)" in child_rows["capabilities"].meta
-    assert "skills (4)" in child_rows["capabilities"].meta
-    assert "ping:" not in child_rows["activity"].meta
-    assert "tools/call 8" in child_rows["activity"].meta
-    assert child_rows["activity"].trail == "a →"
-    assert child_rows["events"].trail == "e →"
-    assert child_rows["skills"].trail == "s →"
-    assert child_rows["skills"].meta == "4 live at runtime"
+    # Offline/error server surfaces error text directly in list row meta (wrap_meta=True)
+    # and in the error status line when highlighted.
+    search_row = f0.rows[3]
+    assert "3 reconnects" in search_row.meta
+    assert "connection refused on port 8912" in search_row.meta
+    assert search_row.wrap_meta is True
 
-    def _focus_child(label: str) -> None:
-        sheet._cursor = 0
-        for _ in range(len(sheet.frame().rows)):
-            cur_row = sheet.frame().rows[sheet.frame().cursor]
-            if cur_row.key.startswith("srv:github:det:") and cur_row.label == label:
-                return
-            sheet.handle(KeyEvent("down"))
-        raise AssertionError(f"child row {label!r} not found")
+    # Left/Right do nothing in the list view (no fold tree, no tabs).
+    sheet.handle(KeyEvent("right"))
+    assert sheet.frame().detail is None
+    assert sheet.frame().cursor == 0
+    sheet.handle(KeyEvent("left"))
+    assert sheet.frame().detail is None
+    assert sheet.frame().cursor == 0
 
-    # Pressing Enter on 'connection' or 'capabilities' opens the [connection] tab
-    _focus_child("capabilities")
+    # Highlighting the error server surfaces its error in status with status_kind='error'.
+    sheet._select_server_by_name("search")
+    f_err = sheet.frame()
+    assert f_err.status_kind == "error"
+    assert "connection refused on port 8912" in f_err.status
+    sheet._select_server_by_name("github")
+
+    # Pressing Enter opens the detail view on the [connection] tab.
     sheet.handle(KeyEvent("enter"))
     f_conn = sheet.frame(cols=120)
     assert f_conn.rows == ()
     assert f_conn.detail is not None
     assert f_conn.title == "mcp · github"
+    assert [t.key for t in f_conn.tabs] == ["connection", "activity"]
     assert f_conn.tabs[f_conn.active_tab].key == "connection"
     conn_joined = "\n".join(ln.plain for ln in f_conn.detail.lines)
     assert "connection" in conn_joined and "capabilities" in conn_joined
     assert "channels" not in conn_joined
 
-    # Left/Right and Tab/Shift+Tab switch cleanly between [connection] and [activity]
+    # Left/Right, Tab/Shift+Tab, and 'a'/'i' switch cleanly between [connection] and [activity].
     sheet.handle(KeyEvent("right"))
     f_act = sheet.frame(cols=120)
     assert f_act.tabs[f_act.active_tab].key == "activity"
@@ -522,8 +519,16 @@ async def test_mcp_server_sheet_meaningful_rows_split_tabs_navigation_copy_and_p
     assert sheet.frame().tabs[sheet.frame().active_tab].key == "connection"
     sheet.handle(KeyEvent("tab"))
     assert sheet.frame().tabs[sheet.frame().active_tab].key == "activity"
+    sheet.handle(TextEvent("i"))
+    assert sheet.frame().tabs[sheet.frame().active_tab].key == "connection"
+    sheet.handle(TextEvent("a"))
+    assert sheet.frame().tabs[sheet.frame().active_tab].key == "activity"
+    # Pressing 'a' again on activity stays on activity (does not dump back to list).
+    sheet.handle(TextEvent("a"))
+    assert sheet.frame().detail is not None
+    assert sheet.frame().tabs[sheet.frame().active_tab].key == "activity"
 
-    # Up/Down scroll inside detail view; ']' cycles to next server preserving active tab
+    # Up/Down scroll inside detail view; ']' cycles to next server preserving active tab.
     sheet.handle(KeyEvent("down"))
     d_down = sheet.frame().detail
     assert d_down is not None and d_down.scroll >= 1
@@ -533,45 +538,53 @@ async def test_mcp_server_sheet_meaningful_rows_split_tabs_navigation_copy_and_p
     assert f_linear.tabs[f_linear.active_tab].key == "activity"
     assert f_linear.detail is not None and f_linear.detail.scroll == 0
 
-    # Ctrl+Y copies selected server's plain diagnostics from inside detail view
+    # Ctrl+Y copies selected server's plain diagnostics from inside detail view.
     sheet.handle(KeyEvent("ctrl_y"))
     assert len(copied) == 1
     assert copied[0][1] == "linear diagnostics"
     assert "linear-mcp 0.9.2" in copied[0][0]
     assert sheet.frame().status == "copied linear diagnostics"
 
-    # Esc returns cleanly to normal menu (does not exit sheet)
+    # Per-server shortcuts work in detail view as well (including 'c' connect).
+    step_c_det = sheet.handle(TextEvent("c"))
+    assert step_c_det is not None and step_c_det.done and step_c_det.result == "/connect"
+
+    # Esc returns cleanly to list with cursor preserved on 'linear'.
     step_back = sheet.handle(KeyEvent("escape"))
     assert step_back is not None and not step_back.done
-    assert sheet.frame().detail is None
-    assert sheet.frame().rows
+    f_back = sheet.frame()
+    assert f_back.detail is None
+    assert f_back.rows[f_back.cursor].label == "linear"
 
-    # Pressing Enter on 'events' child row dispatches '/events select'
-    _focus_child("events")
-    step_ev = sheet.handle(KeyEvent("enter"))
+    # Space from list also opens detail view on [connection].
+    sheet.handle(KeyEvent("space"))
+    assert sheet.frame().title == "mcp · linear"
+    assert sheet.frame().tabs[sheet.frame().active_tab].key == "connection"
+    sheet.handle(KeyEvent("escape"))
+
+    # 'a' from list opens directly on [activity].
+    sheet.handle(TextEvent("a"))
+    assert sheet.frame().tabs[sheet.frame().active_tab].key == "activity"
+    sheet.handle(KeyEvent("escape"))
+
+    # Per-server letters in list view: 'e', 's', 't', 'c', 'p', 'd'.
+    sheet._select_server_by_name("github")
+    step_ev = sheet.handle(TextEvent("e"))
     assert step_ev is not None and step_ev.done and step_ev.result == "/events select"
-
-    # Pressing Enter on 'skills' child row dispatches '/skills available --registry github'
-    _focus_child("skills")
-    step_sk = sheet.handle(KeyEvent("enter"))
+    step_sk = sheet.handle(TextEvent("s"))
     assert (
         step_sk is not None
         and step_sk.done
         and step_sk.result == "/skills available --registry github"
     )
+    step_t = sheet.handle(TextEvent("t"))
+    assert step_t is not None and step_t.done and step_t.result == "/tools"
+    step_c = sheet.handle(TextEvent("c"))
+    assert step_c is not None and step_c.done and step_c.result == "/connect"
 
-    # Pressing Enter on 'activity' child row opens the [activity] tab directly
-    _focus_child("activity")
-    sheet.handle(KeyEvent("enter"))
-    assert sheet.frame().tabs[sheet.frame().active_tab].key == "activity"
-    sheet.handle(TextEvent("a"))
-    assert sheet.frame().detail is None
-
-    # 'p' returns @print:<srv>; 'd' returns /mcp disconnect <srv>
     sheet._select_server_by_name("linear")
     step_p = sheet.handle(TextEvent("p"))
     assert step_p is not None and step_p.done and step_p.result == "@print:linear"
-
     step_d = sheet.handle(TextEvent("d"))
     assert step_d is not None and step_d.done and step_d.result == "/mcp disconnect linear"
 
@@ -587,16 +600,20 @@ def test_mcp_server_sheet_shared_chrome_hints_and_empty_state() -> None:
     assert isinstance(f_list.hints, tuple) and all(isinstance(h, SheetHint) for h in f_list.hints)
     assert len(f_list.hints) <= 6
     list_plain = format_hints_plain(f_list.hints)
-    assert "←→ fold" in list_plain
+    assert "enter open" in list_plain
+    assert "←→" not in list_plain
+    assert "fold" not in list_plain
     assert "esc close" in list_plain
     assert "ctrl+c" not in list_plain
     # Per-server letters are low priority so they shed first.
     low_keys = {h.key for h in f_list.hints if h.priority == PRIO_LOW}
-    assert {"i", "r"}.issubset(low_keys)
+    assert {"a", "r", "c"}.issubset(low_keys)
 
-    # Detail view has tabs, no tab-switch hint, lowercase ctrl+r/ctrl+y, truthful esc back, and [ ] server stepping.
+    # Detail view has tabs, <=6 hints, no tab-switch hint, lowercase ctrl+r/ctrl+y, truthful esc back,
+    # and low-priority [ ] server stepping.
     sheet.handle(TextEvent("i"))
     f_det = sheet.frame(cols=100)
+    assert len(f_det.hints) <= 6
     det_plain = format_hints_plain(f_det.hints)
     assert "ctrl+r refresh" in det_plain
     assert "ctrl+y copy" in det_plain
@@ -604,6 +621,8 @@ def test_mcp_server_sheet_shared_chrome_hints_and_empty_state() -> None:
     assert "esc back" in det_plain
     assert "ctrl+c" not in det_plain
     assert "←→" not in det_plain and "tab" not in det_plain.lower()
+    det_low_keys = {h.key for h in f_det.hints if h.priority == PRIO_LOW}
+    assert "[ ]" in det_low_keys
 
     # Empty server list advertises `c connect` and `esc close`.
     empty_sheet = McpServerSheet({})

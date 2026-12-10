@@ -1,10 +1,13 @@
-"""Interactive live bottom sheet for ``/a2a`` with inline connect form."""
+"""Interactive live bottom sheet for ``/a2a`` with detail tabs and inline connect form."""
 
 from __future__ import annotations
 
 import shlex
+import textwrap
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
+
+from rich.text import Text
 
 from fast_agent.a2a.connect import A2AConnectRequest, parse_a2a_connect_arguments
 from fast_agent.commands.handlers.a2a import A2AAgentSummary, default_a2a_agent_name
@@ -13,23 +16,28 @@ from fast_agent.ui.live.sheet_host import (
     InputEvent,
     KeyEvent,
     PasteEvent,
+    SheetDetail,
     SheetFrame,
     SheetHint,
     SheetRow,
     SheetStep,
+    SheetTab,
     TextEvent,
     apply_single_line_edit_key,
     step_list_cursor,
+    step_tab_index,
 )
-from fast_agent.ui.live.styles import resolve_glyph_set
+from fast_agent.ui.live.styles import resolve_glyph_set, resolve_style
 from fast_agent.ui.sheet_hints import (
     PRIO_ACTION,
     PRIO_CHROME,
+    PRIO_NAV,
     action_hint,
     enter_hint,
     esc_hint,
     esc_step_hint,
     list_hints,
+    scroll_hint,
     space_hint,
     tab_fields_hint,
 )
@@ -40,8 +48,10 @@ if TYPE_CHECKING:
 _PAGE_STEP = 8
 
 type A2ADetailView = Literal["overview", "tasks", "card", "transport"]
-type A2ASheetMode = Literal["browse", "connect"]
+type A2ASheetMode = Literal["browse", "detail", "connect"]
 
+_DETAIL_TABS: tuple[A2ADetailView, ...] = ("overview", "tasks", "card", "transport")
+_DETAIL_SHORTCUTS: dict[str, A2ADetailView] = {"t": "tasks", "c": "card", "x": "transport"}
 _FORM_FIELDS: tuple[str, ...] = ("url", "name", "transport", "auth_token")
 _TRANSPORT_CHOICES: tuple[str, ...] = ("auto", "jsonrpc", "http+json")
 
@@ -68,18 +78,22 @@ class A2AConnectFormInput:
 def _short_id(value: str | None, *, limit: int = 12) -> str:
     if not value:
         return "-"
-    if len(value) <= limit:
-        return value
-    return f"{value[: limit - 1]}…"
+    return value if len(value) <= limit else f"{value[: limit - 1]}…"
 
 
-def _agent_detail_rows(
+def _format_interfaces(summary: A2AAgentSummary) -> str:
+    return " · ".join(
+        f"{i.protocol_binding} {i.protocol_version}".strip() for i in summary.interfaces
+    )
+
+
+def _agent_detail_facts(
     summary: A2AAgentSummary,
     view: A2ADetailView,
 ) -> list[tuple[str, str, bool]]:
-    """Build indented ``(label, meta, wrap_meta)`` fact rows for one A2A agent."""
+    """Build ``(label, value, wrap)`` fact entries for one A2A detail tab."""
     if view == "tasks":
-        rows: list[tuple[str, str, bool]] = [
+        facts: list[tuple[str, str, bool]] = [
             ("tasks", f"{summary.done_count} finished, {summary.pending_count} pending", False),
             ("context", summary.context_id or "-", False),
             ("task", summary.last_task_id or "-", False),
@@ -87,66 +101,82 @@ def _agent_detail_rows(
             ("event", summary.last_event_kind or "-", False),
         ]
         if summary.pending_task_ids:
-            rows.append(("pending", ", ".join(summary.pending_task_ids), True))
-        return rows
+            facts.append(("pending", ", ".join(summary.pending_task_ids), True))
+        return facts
 
     if view == "card":
         if not summary.card_resolved:
             return [("card", "remote card not resolved yet", False)]
-        remote_label = summary.remote_title or "-"
+        remote = summary.remote_title or "-"
         if summary.version:
-            remote_label = f"{remote_label} v{summary.version}"
-        rows = [("remote", remote_label, False)]
+            remote = f"{remote} v{summary.version}"
+        facts = [("remote", remote, False)]
         if summary.description:
-            rows.append(("description", summary.description, True))
+            facts.append(("description", summary.description, True))
         if summary.skills_summary:
-            rows.append(("skills", ", ".join(summary.skills_summary), True))
+            facts.append(("skills", ", ".join(summary.skills_summary), True))
         if summary.interfaces:
-            iface_summary = " · ".join(
-                f"{iface.protocol_binding} {iface.protocol_version}".strip()
-                for iface in summary.interfaces
-            )
-            rows.append(("interfaces", iface_summary, False))
-        return rows
+            facts.append(("interfaces", _format_interfaces(summary), False))
+        return facts
 
     if view == "transport":
-        rows = [
+        facts = [
             ("requested", summary.requested_transport or "auto", False),
             ("client", summary.selected_transport_class or "uninitialized", False),
         ]
         if summary.interfaces:
             for iface in summary.interfaces:
                 binding = f"{iface.protocol_binding} {iface.protocol_version}".strip()
-                rows.append(("interface", f"{binding}: {iface.url}", False))
+                facts.append(("interface", f"{binding}: {iface.url}", False))
         else:
-            rows.append(("interfaces", "none advertised", False))
-        return rows
+            facts.append(("interfaces", "none advertised", False))
+        return facts
 
-    # Default "overview" facts
-    rows = [("url", summary.url, False)]
-    ctx_parts: list[str] = []
-    if summary.context_id:
-        ctx_parts.append(_short_id(summary.context_id))
-    if summary.last_task_id:
-        ctx_parts.append(f"task {_short_id(summary.last_task_id)}")
-    if summary.last_task_state:
-        ctx_parts.append(summary.last_task_state)
-    if summary.last_event_kind:
-        ctx_parts.append(f"last event {summary.last_event_kind}")
-    rows.append(("context", " · ".join(ctx_parts) if ctx_parts else "-", False))
-    if summary.interfaces:
-        iface_str = " · ".join(
-            f"{iface.protocol_binding} {iface.protocol_version}".strip()
-            for iface in summary.interfaces
+    ctx_parts = [
+        p
+        for p in (
+            _short_id(summary.context_id) if summary.context_id else "",
+            f"task {_short_id(summary.last_task_id)}" if summary.last_task_id else "",
+            summary.last_task_state or "",
+            f"last event {summary.last_event_kind}" if summary.last_event_kind else "",
         )
-        rows.append(("interfaces", iface_str, False))
+        if p
+    ]
+    facts = [
+        ("url", summary.url, False),
+        ("context", " · ".join(ctx_parts) if ctx_parts else "-", False),
+    ]
+    if summary.interfaces:
+        facts.append(("interfaces", _format_interfaces(summary), False))
     else:
-        rows.append(("transport", summary.requested_transport or "auto", False))
-    return rows
+        facts.append(("transport", summary.requested_transport or "auto", False))
+    return facts
+
+
+def _agent_detail_lines(
+    summary: A2AAgentSummary,
+    view: A2ADetailView,
+    *,
+    cols: int = 120,
+) -> tuple[Text, ...]:
+    """Render one A2A agent detail tab as styled full-pane lines."""
+    muted_s = resolve_style("muted")
+    text_s = resolve_style("text")
+    label_w = 12
+    value_w = max(20, cols - 2 - label_w - 1)
+    lines: list[Text] = []
+    for label, value, wrap in _agent_detail_facts(summary, view):
+        chunks = textwrap.wrap(value, width=value_w) if wrap and len(value) > value_w else [value]
+        for idx, chunk in enumerate(chunks or ["-"]):
+            line = Text()
+            line.append(f"{label:<{label_w}} " if idx == 0 else " " * (label_w + 1), style=muted_s)
+            line.append(chunk, style=text_s)
+            lines.append(line)
+    return tuple(lines)
 
 
 class A2AAgentSheet:
-    """Foldable live ``/a2a`` inspector sheet with an inline connect form."""
+    """Live ``/a2a`` inspector sheet with drill-in detail tabs and inline connect form."""
 
     def __init__(
         self,
@@ -163,9 +193,10 @@ class A2AAgentSheet:
         self._reset_fn = reset_fn
         self._connect_fn = connect_fn
         self._is_turn_active = is_turn_active
-        self._expanded: set[str] = set()
-        self._detail_views: dict[str, A2ADetailView] = {}
         self._cursor = 0
+        self._active_tab = 0
+        self._detail_scroll = 0
+        self._last_cols = 120
         self._status_msg = ""
         self._status_kind: Literal["info", "warning", "error"] = "info"
         self._armed_reset_agent: str | None = None
@@ -180,11 +211,7 @@ class A2AAgentSheet:
             "transport": "auto",
             "auth_token": "",
         }
-        self._form_carets: dict[str, int] = {
-            "url": 0,
-            "name": 0,
-            "auth_token": 0,
-        }
+        self._form_carets: dict[str, int] = {"url": 0, "name": 0, "auth_token": 0}
         self._finish_callback: Callable[..., None] | None = None
         self.last_result: A2ASheetResult | None = None
 
@@ -195,127 +222,69 @@ class A2AAgentSheet:
     def on_effect_error(self, exc: Exception) -> None:
         """Surface async reset/connect errors in the sheet status line."""
         self._connecting = False
-        self._status_msg = f"A2A action failed: {exc}"
-        self._status_kind = "error"
+        self._set_status(f"A2A action failed: {exc}", "error")
 
-    def _visible_entries(
-        self,
-    ) -> list[tuple[A2AAgentSummary, tuple[str, str, bool] | None]]:
-        out: list[tuple[A2AAgentSummary, tuple[str, str, bool] | None]] = []
-        for summary in self._summaries:
-            out.append((summary, None))
-            if summary.name in self._expanded:
-                view = self._detail_views.get(summary.name, "overview")
-                for det in _agent_detail_rows(summary, view):
-                    out.append((summary, det))
-        return out
+    def _set_status(self, msg: str, kind: Literal["info", "warning", "error"] = "info") -> None:
+        self._status_msg = msg
+        self._status_kind = kind
 
-    def _current_agent_name(self) -> str | None:
-        entries = self._visible_entries()
-        if not entries:
+    def _current_summary(self) -> A2AAgentSummary | None:
+        if not self._summaries:
+            self._cursor = 0
             return None
-        idx = max(0, min(self._cursor, len(entries) - 1))
-        return entries[idx][0].name
+        self._cursor = max(0, min(self._cursor, len(self._summaries) - 1))
+        return self._summaries[self._cursor]
 
-    def _select_agent_row(self, agent_name: str) -> None:
-        for i, (summary, det) in enumerate(self._visible_entries()):
-            if summary.name == agent_name and det is None:
-                self._cursor = i
-                return
-
-    def _collapse_agent(self, agent_name: str) -> None:
-        if agent_name in self._expanded:
-            self._expanded.remove(agent_name)
-            self._select_agent_row(agent_name)
-
-    def _toggle_agent(self, agent_name: str) -> None:
-        if agent_name in self._expanded:
-            self._collapse_agent(agent_name)
-        else:
-            self._expanded.add(agent_name)
+    def _open_detail(self, view: A2ADetailView) -> None:
+        if self._current_summary() is None:
+            return
+        self._active_tab = _DETAIL_TABS.index(view)
+        self._detail_scroll = 0
+        self._mode = "detail"
 
     def _turn_active(self) -> bool:
         return bool(self._is_turn_active()) if self._is_turn_active is not None else False
 
-    def _enter_connect_form(self) -> None:
-        self._mode = "connect"
-        self._connecting = False
-        self._form_focus = 0
-        self._status_msg = ""
-        self._status_kind = "info"
-
     def _browse_frame(self) -> SheetFrame:
         g = resolve_glyph_set()
-        entries = self._visible_entries()
-        if entries:
-            self._cursor = max(0, min(self._cursor, len(entries) - 1))
-        else:
-            self._cursor = 0
+        self._current_summary()
 
         total_agents = len(self._summaries)
         total_pending = sum(s.pending_count for s in self._summaries)
-        agent_word = "remote agent" if total_agents == 1 else "remote agents"
+        summary_txt = f"{total_agents} {'remote agent' if total_agents == 1 else 'remote agents'}"
         if total_pending > 0:
-            task_word = "pending task" if total_pending == 1 else "pending tasks"
-            summary_txt = f"{total_agents} {agent_word} · {total_pending} {task_word}"
-        else:
-            summary_txt = f"{total_agents} {agent_word}"
+            task_w = "pending task" if total_pending == 1 else "pending tasks"
+            summary_txt = f"{summary_txt} · {total_pending} {task_w}"
 
         rows: list[SheetRow] = []
-        for idx, (summary, det) in enumerate(entries):
-            if det is None:
-                is_exp = summary.name in self._expanded
-                glyph = g.done_dot if summary.ready else g.idle
-                state_slot = "state.ok_tick" if summary.ready else "muted"
-
-                if summary.ready:
-                    title_part = summary.remote_title or "ready"
-                    if summary.version:
-                        title_part = f"{title_part} v{summary.version}"
-                    meta_txt = f"ready · {title_part}"
-                else:
-                    meta_txt = "card unresolved"
-
-                if summary.done_count == 0 and summary.pending_count == 0:
-                    trail_txt = "0 tasks"
-                elif summary.pending_count > 0:
-                    trail_txt = f"{summary.done_count} done · {summary.pending_count} pending"
-                else:
-                    trail_txt = f"{summary.done_count} done"
-
-                transport_badge = (summary.active_transport or "auto").lower()
-                if is_exp:
-                    active_view = self._detail_views.get(summary.name, "overview")
-                    badge_txt = f"{transport_badge} · {active_view}"
-                else:
-                    badge_txt = transport_badge
-                rows.append(
-                    SheetRow(
-                        key=f"a2a:{summary.name}",
-                        label=summary.name,
-                        folded=not is_exp,
-                        state_glyph=glyph,
-                        state_slot=state_slot,
-                        badge=badge_txt,
-                        badge_slot="muted",
-                        meta=meta_txt,
-                        trail=trail_txt,
-                        trail_slot="state.attention" if summary.pending_count > 0 else "muted",
-                    )
+        for summary in self._summaries:
+            if summary.ready:
+                title = summary.remote_title or "ready"
+                meta_txt = (
+                    f"ready · {title} v{summary.version}" if summary.version else f"ready · {title}"
                 )
             else:
-                d_lbl, d_meta, wrap_meta = det
-                rows.append(
-                    SheetRow(
-                        key=f"a2a:{summary.name}:det:{idx}",
-                        label=d_lbl,
-                        depth=1,
-                        folded=None,
-                        meta=d_meta,
-                        dim=True,
-                        wrap_meta=wrap_meta,
-                    )
+                meta_txt = "card unresolved"
+
+            if summary.done_count == 0 and summary.pending_count == 0:
+                trail_txt = "0 tasks"
+            elif summary.pending_count > 0:
+                trail_txt = f"{summary.done_count} done · {summary.pending_count} pending"
+            else:
+                trail_txt = f"{summary.done_count} done"
+
+            rows.append(
+                SheetRow(
+                    key=f"a2a:{summary.name}",
+                    label=summary.name,
+                    state_glyph=g.done_dot if summary.ready else g.idle,
+                    state_slot="state.ok_tick" if summary.ready else "muted",
+                    badge=(summary.active_transport or "auto").lower(),
+                    meta=meta_txt,
+                    trail=trail_txt,
+                    trail_slot="state.attention" if summary.pending_count > 0 else "muted",
                 )
+            )
 
         turn_active = self._turn_active()
         actions: list[SheetHint] = []
@@ -341,77 +310,106 @@ class A2AAgentSheet:
                 enter=("switch (next turn)" if turn_active else "switch")
                 if self._summaries
                 else None,
-                fold=bool(self._summaries),
+                space="detail" if self._summaries else None,
                 actions=actions,
             ),
             empty_message="(no A2A remote agents registered — press n to connect)",
             fill_height=True,
         )
 
+    def _detail_frame(self, *, cols: int = 120) -> SheetFrame:
+        summary = self._current_summary()
+        if summary is None:
+            self._mode = "browse"
+            return self._browse_frame()
+
+        detail_lines = _agent_detail_lines(summary, _DETAIL_TABS[self._active_tab], cols=cols)
+        clamped_scroll = max(0, min(max(0, len(detail_lines) - 1), self._detail_scroll))
+        can_scroll = len(detail_lines) > 16 or clamped_scroll > 0
+
+        transport = (summary.active_transport or "auto").lower()
+        state_txt = "ready" if summary.ready else "card unresolved"
+        pos_prefix = (
+            f"agent {self._cursor + 1}/{len(self._summaries)} · "
+            if len(self._summaries) > 1
+            else ""
+        )
+
+        turn_active = self._turn_active()
+        detail_hints: list[SheetHint] = []
+        if can_scroll:
+            detail_hints.append(scroll_hint(full_pane=True, priority=PRIO_NAV))
+        detail_hints.append(enter_hint("switch (next turn)" if turn_active else "switch"))
+        if len(self._summaries) > 1:
+            detail_hints.append(action_hint("[ ]", "agent"))
+        if not turn_active and self._reset_fn is not None:
+            detail_hints.append(action_hint("r", "reset"))
+        detail_hints.append(esc_step_hint(in_subview=True))
+
+        tabs = (
+            SheetTab("overview", key="overview"),
+            SheetTab(
+                "tasks",
+                key="tasks",
+                badge=str(summary.pending_count) if summary.pending_count > 0 else "",
+                badge_slot="state.attention",
+            ),
+            SheetTab("card", key="card"),
+            SheetTab("transport", key="transport"),
+        )
+        return SheetFrame(
+            title=f"a2a · {summary.name}",
+            summary=f"{pos_prefix}{state_txt} · {transport}",
+            rows=(),
+            cursor=-1,
+            tabs=tabs,
+            active_tab=self._active_tab,
+            detail=SheetDetail(lines=detail_lines, scroll=clamped_scroll, keep_at_narrow=True),
+            tall=True,
+            fill_height=True,
+            status=self._status_msg,
+            status_kind=self._status_kind,
+            hints=tuple(detail_hints),
+            empty_message="",
+        )
+
     def _format_text_field(self, field_name: str, *, focused: bool, mask: bool = False) -> str:
         raw = self._form_values[field_name]
         display = "•" * len(raw) if mask else raw
         caret = max(0, min(self._form_carets.get(field_name, len(raw)), len(raw)))
-        if focused:
-            return f"{display[:caret]}{CARET_SENTINEL}{display[caret:]}"
-        return display
+        return f"{display[:caret]}{CARET_SENTINEL}{display[caret:]}" if focused else display
 
     def _connect_frame(self) -> SheetFrame:
-        existing_names = {s.name for s in self._summaries}
-        auto_name = default_a2a_agent_name(existing_names)
-
+        auto_name = default_a2a_agent_name({s.name for s in self._summaries})
+        placeholders = {
+            "url": ("url *", "https://agents.example.com", False),
+            "name": ("name", f"(auto: {auto_name})", False),
+            "auth_token": ("auth_token", "(optional bearer token)", True),
+        }
         rows: list[SheetRow] = []
         for idx, fld in enumerate(_FORM_FIELDS):
             focused = idx == self._form_focus
-            if fld == "url":
-                meta = self._format_text_field("url", focused=focused)
-                if not self._form_values["url"] and not focused:
-                    meta = "https://agents.example.com"
-                rows.append(
-                    SheetRow(
-                        key="form:url",
-                        label="url *",
-                        folded=None,
-                        meta=meta,
-                        dim=not self._form_values["url"] and not focused,
-                    )
-                )
-            elif fld == "name":
-                meta = self._format_text_field("name", focused=focused)
-                if not self._form_values["name"] and not focused:
-                    meta = f"(auto: {auto_name})"
-                rows.append(
-                    SheetRow(
-                        key="form:name",
-                        label="name",
-                        folded=None,
-                        meta=meta,
-                        dim=not self._form_values["name"] and not focused,
-                    )
-                )
-            elif fld == "transport":
+            if fld == "transport":
                 cur = self._form_values["transport"]
-                meta = f"◀ {cur} ▶" if focused else cur
                 rows.append(
                     SheetRow(
                         key="form:transport",
                         label="transport",
-                        folded=None,
-                        meta=meta,
+                        meta=f"◀ {cur} ▶" if focused else cur,
                     )
                 )
             else:
-                has_token = bool(self._form_values["auth_token"])
-                meta = self._format_text_field("auth_token", focused=focused, mask=True)
-                if not has_token and not focused:
-                    meta = "(optional bearer token)"
+                label, placeholder, mask = placeholders[fld]
+                has_val = bool(self._form_values[fld])
+                meta = self._format_text_field(fld, focused=focused, mask=mask)
+                if not has_val and not focused:
+                    meta = placeholder
                 rows.append(
                     SheetRow(
-                        key="form:auth_token",
-                        label="auth_token",
-                        folded=None,
+                        key=f"form:{fld}",
+                        label=label,
                         meta=meta,
-                        dim=not has_token and not focused,
+                        dim=not has_val and not focused,
                     )
                 )
 
@@ -435,9 +433,12 @@ class A2AAgentSheet:
             fill_height=True,
         )
 
-    def frame(self) -> SheetFrame:
+    def frame(self, *, cols: int = 120) -> SheetFrame:
+        self._last_cols = cols
         if self._mode == "connect":
             return self._connect_frame()
+        if self._mode == "detail":
+            return self._detail_frame(cols=cols)
         return self._browse_frame()
 
     def _cycle_transport(self, step: int) -> None:
@@ -446,7 +447,7 @@ class A2AAgentSheet:
         self._form_values["transport"] = _TRANSPORT_CHOICES[(idx + step) % len(_TRANSPORT_CHOICES)]
 
     def _insert_form_text(self, field_name: str, text: str) -> None:
-        cleaned = "".join(ch for ch in text if ch >= " " and ch != "\x7f")
+        cleaned = "".join(ch for ch in text if ch >= " " and ch != "")
         if not cleaned:
             return
         val = self._form_values[field_name]
@@ -460,9 +461,7 @@ class A2AAgentSheet:
         edited = apply_single_line_edit_key(val, caret, key)
         if edited is None:
             return False
-        new_val, new_caret, _ = edited
-        self._form_values[field_name] = new_val
-        self._form_carets[field_name] = new_caret
+        self._form_values[field_name], self._form_carets[field_name], _ = edited
         return True
 
     def _submit_connect_form(self) -> SheetStep[A2ASheetResult | None]:
@@ -482,27 +481,24 @@ class A2AAgentSheet:
         try:
             parsed_request, error = parse_a2a_connect_arguments(" ".join(parts))
         except ValueError as exc:
-            self._status_msg = f"Invalid URL: {exc}"
-            self._status_kind = "error"
+            self._set_status(f"Invalid URL: {exc}", "error")
             return SheetStep()
         if error or parsed_request is None:
-            self._status_msg = error or "Invalid A2A connection settings."
-            self._status_kind = "error"
+            self._set_status(error or "Invalid A2A connection settings.", "error")
             return SheetStep()
 
         existing_names = {s.name for s in self._summaries}
         target_name = parsed_request.name or default_a2a_agent_name(existing_names)
         if target_name in existing_names:
-            self._status_msg = f"Agent '{target_name}' already exists. Choose a different name."
-            self._status_kind = "error"
+            self._set_status(
+                f"Agent '{target_name}' already exists. Choose a different name.", "error"
+            )
             return SheetStep()
-
         if self._connect_fn is None:
-            self._status_msg = "Connect handler is not configured."
-            self._status_kind = "error"
+            self._set_status("Connect callback unavailable in this runtime.", "error")
             return SheetStep()
 
-        form_input = A2AConnectFormInput(
+        payload = A2AConnectFormInput(
             url=parsed_request.url,
             name=target_name,
             transport=parsed_request.transport,
@@ -510,32 +506,58 @@ class A2AAgentSheet:
             request=parsed_request,
         )
         self._connecting = True
-        self._status_msg = f"Connecting a2a {target_name}…"
-        self._status_kind = "info"
+        self._set_status(f"Connecting to {payload.url}…")
 
         async def _do_connect() -> None:
             assert self._connect_fn is not None
-            connected_name = await self._connect_fn(form_input) or target_name
+            connected_name = await self._connect_fn(payload)
+            self._connecting = False
+            final_name = connected_name or payload.name
             if self._refresh_summaries is not None:
                 self._summaries = list(await self._refresh_summaries())
-            self._connecting = False
-            result = A2ASheetResult(action="connected", agent_name=connected_name)
+            result = A2ASheetResult(action="connected", agent_name=final_name)
             self.last_result = result
-            receipt = f"a2a {connected_name} connected"
             if self._finish_callback is not None:
-                self._finish_callback(result, receipt=receipt)
-            else:
-                self._mode = "browse"
-                self._select_agent_row(connected_name)
-                self._status_msg = receipt
-                self._status_kind = "info"
+                self._finish_callback(result, receipt=f"a2a {final_name} connected")
 
         return SheetStep(effect=_do_connect)
+
+    def _handle_reset_press(self) -> SheetStep[A2ASheetResult | None]:
+        summary = self._current_summary()
+        if summary is None:
+            return SheetStep()
+        agent_name = summary.name
+        if self._turn_active():
+            self._armed_reset_agent = None
+            self._set_status("wait for active turn to finish")
+            return SheetStep()
+        if self._reset_fn is None:
+            self._armed_reset_agent = None
+            self._set_status(f"Reset unavailable for {agent_name}", "warning")
+            return SheetStep()
+        if self._armed_reset_agent != agent_name:
+            self._armed_reset_agent = agent_name
+            self._set_status(
+                f"press r again to reset {agent_name} (clears context & tasks)", "warning"
+            )
+            return SheetStep()
+        self._armed_reset_agent = None
+        target_agent: str = agent_name
+        self._set_status(f"Resetting a2a state for {target_agent}…")
+
+        async def _do_reset() -> None:
+            assert self._reset_fn is not None
+            msg = await self._reset_fn(target_agent)
+            if self._refresh_summaries is not None:
+                self._summaries = list(await self._refresh_summaries())
+            cleaned = msg.lstrip("●○ ").strip() if msg else ""
+            self._set_status(cleaned or f"reset a2a state for {target_agent}")
+
+        return SheetStep(effect=_do_reset)
 
     def _handle_connect_event(self, event: InputEvent) -> SheetStep[A2ASheetResult | None]:
         if self._connecting:
             if isinstance(event, KeyEvent) and event.name in ("escape", "ctrl_c", "ctrl_d"):
-                self._connecting = False
                 return SheetStep(done=True, result=None)
             return SheetStep()
 
@@ -568,7 +590,6 @@ class A2AAgentSheet:
                 if self._opened_in_connect and not self._summaries:
                     return SheetStep(done=True, result=None)
                 self._mode = "browse"
-                self._status_msg = ""
                 return SheetStep()
             if name in ("tab", "down"):
                 self._form_focus = (self._form_focus + 1) % len(_FORM_FIELDS)
@@ -589,130 +610,103 @@ class A2AAgentSheet:
 
         return SheetStep()
 
-    def _handle_browse_event(self, event: InputEvent) -> SheetStep[A2ASheetResult | None]:
-        self._status_msg = ""
-        is_reset_press = isinstance(event, TextEvent) and event.text.lower() == "r"
-        if not is_reset_press:
-            self._armed_reset_agent = None
-        entries = self._visible_entries()
-
-        if isinstance(event, TextEvent):
-            ch = event.text.lower()
-            if ch == "j" and entries:
-                self._cursor = min(len(entries) - 1, self._cursor + 1)
-                return SheetStep()
-            if ch == "k" and entries:
-                self._cursor = max(0, self._cursor - 1)
-                return SheetStep()
-            if ch == " ":
-                agent_name = self._current_agent_name()
-                if agent_name is not None:
-                    self._toggle_agent(agent_name)
-                return SheetStep()
-            if ch in ("t", "c", "x"):
-                agent_name = self._current_agent_name()
-                if agent_name is not None:
-                    view_map: dict[str, A2ADetailView] = {
-                        "t": "tasks",
-                        "c": "card",
-                        "x": "transport",
-                    }
-                    target_view = view_map[ch]
-                    if (
-                        agent_name in self._expanded
-                        and self._detail_views.get(agent_name) == target_view
-                    ):
-                        self._collapse_agent(agent_name)
-                    else:
-                        self._detail_views[agent_name] = target_view
-                        self._expanded.add(agent_name)
-                        self._select_agent_row(agent_name)
-                return SheetStep()
-            if ch == "n":
-                if self._turn_active():
-                    self._status_msg = "wait for active turn to finish"
-                    self._status_kind = "info"
-                    return SheetStep()
-                self._enter_connect_form()
-                return SheetStep()
-            if ch == "r":
-                agent_name = self._current_agent_name()
-                if agent_name is None:
-                    return SheetStep()
-                if self._turn_active():
-                    self._armed_reset_agent = None
-                    self._status_msg = "wait for active turn to finish"
-                    self._status_kind = "info"
-                    return SheetStep()
-                if self._reset_fn is None:
-                    self._armed_reset_agent = None
-                    self._status_msg = f"Reset unavailable for {agent_name}"
-                    self._status_kind = "warning"
-                    return SheetStep()
-                if self._armed_reset_agent != agent_name:
-                    self._armed_reset_agent = agent_name
-                    self._status_msg = (
-                        f"press r again to reset {agent_name} (clears context & tasks)"
-                    )
-                    self._status_kind = "warning"
-                    return SheetStep()
-                self._armed_reset_agent = None
-                target_agent: str = agent_name
-                self._status_msg = f"Resetting a2a state for {target_agent}…"
-                self._status_kind = "info"
-
-                async def _do_reset() -> None:
-                    assert self._reset_fn is not None
-                    msg = await self._reset_fn(target_agent)
-                    if self._refresh_summaries is not None:
-                        self._summaries = list(await self._refresh_summaries())
-                    cleaned = msg.lstrip("●○ ").strip() if msg else ""
-                    self._status_msg = cleaned or f"reset a2a state for {target_agent}"
-                    self._status_kind = "info"
-
-                return SheetStep(effect=_do_reset)
-            return SheetStep()
-
-        if isinstance(event, KeyEvent):
-            name = event.name
-            if name in ("escape", "ctrl_c", "ctrl_d"):
-                return SheetStep(done=True, result=None)
-            if name == "enter":
-                agent_name = self._current_agent_name()
-                if agent_name is not None:
-                    return SheetStep(
-                        done=True,
-                        result=A2ASheetResult(action="switch_agent", agent_name=agent_name),
-                    )
-                return SheetStep()
-            if name == "space":
-                agent_name = self._current_agent_name()
-                if agent_name is not None:
-                    self._toggle_agent(agent_name)
-                return SheetStep()
-            if name == "right":
-                agent_name = self._current_agent_name()
-                if agent_name is not None:
-                    self._expanded.add(agent_name)
-                return SheetStep()
-            if name == "left":
-                agent_name = self._current_agent_name()
-                if agent_name is not None:
-                    self._collapse_agent(agent_name)
-                return SheetStep()
-            new_cursor = step_list_cursor(self._cursor, len(entries), name, page_step=_PAGE_STEP)
-            if new_cursor is not None:
-                self._cursor = new_cursor
-                return SheetStep()
-            return SheetStep()
-
-        return SheetStep()
-
     def handle(self, event: InputEvent) -> SheetStep[A2ASheetResult | None]:
         """Process one input event and always return a ``SheetStep``."""
         if self._mode == "connect":
             return self._handle_connect_event(event)
-        return self._handle_browse_event(event)
+
+        self._status_msg = ""
+        if not (isinstance(event, TextEvent) and event.text.lower() == "r"):
+            self._armed_reset_agent = None
+
+        in_detail = self._mode == "detail"
+        if in_detail:
+            new_tab = step_tab_index(self._active_tab, len(_DETAIL_TABS), event)
+            if new_tab is not None:
+                self._active_tab = new_tab
+                self._detail_scroll = 0
+                return SheetStep()
+
+        if isinstance(event, TextEvent):
+            ch = event.text.lower()
+            if ch in _DETAIL_SHORTCUTS:
+                self._open_detail(_DETAIL_SHORTCUTS[ch])
+                return SheetStep()
+            if ch == "r":
+                return self._handle_reset_press()
+            if in_detail:
+                if event.text in ("[", "]") and len(self._summaries) > 1:
+                    step = -1 if event.text == "[" else 1
+                    self._cursor = (self._cursor + step) % len(self._summaries)
+                    self._detail_scroll = 0
+                elif ch in ("j", "k") and (summary := self._current_summary()) is not None:
+                    lines = _agent_detail_lines(
+                        summary, _DETAIL_TABS[self._active_tab], cols=self._last_cols
+                    )
+                    self._detail_scroll = max(
+                        0,
+                        min(max(0, len(lines) - 1), self._detail_scroll + (1 if ch == "j" else -1)),
+                    )
+                return SheetStep()
+            if ch in ("j", "k") and self._summaries:
+                self._cursor = max(
+                    0, min(len(self._summaries) - 1, self._cursor + (1 if ch == "j" else -1))
+                )
+            elif ch == " ":
+                self._open_detail("overview")
+            elif ch == "n":
+                if self._turn_active():
+                    self._set_status("wait for active turn to finish")
+                else:
+                    self._mode = "connect"
+                    self._connecting = False
+                    self._form_focus = 0
+                    self._set_status("")
+            return SheetStep()
+
+        if isinstance(event, KeyEvent):
+            name = event.name
+            if name in ("ctrl_c", "ctrl_d"):
+                return SheetStep(done=True, result=None)
+            if name == "escape":
+                if in_detail:
+                    self._mode = "browse"
+                    self._detail_scroll = 0
+                    return SheetStep()
+                return SheetStep(done=True, result=None)
+            if name == "enter":
+                summary = self._current_summary()
+                if summary is not None:
+                    return SheetStep(
+                        done=True,
+                        result=A2ASheetResult(action="switch_agent", agent_name=summary.name),
+                    )
+                return SheetStep()
+            if in_detail:
+                if (summary := self._current_summary()) is not None:
+                    lines = _agent_detail_lines(
+                        summary, _DETAIL_TABS[self._active_tab], cols=self._last_cols
+                    )
+                    new_scroll = step_list_cursor(
+                        self._detail_scroll,
+                        len(lines),
+                        name.removeprefix("shift_"),
+                        page_step=_PAGE_STEP,
+                    )
+                    if new_scroll is not None:
+                        self._detail_scroll = new_scroll
+                return SheetStep()
+            if name == "space":
+                self._open_detail("overview")
+                return SheetStep()
+            new_cursor = step_list_cursor(
+                self._cursor, len(self._summaries), name, page_step=_PAGE_STEP
+            )
+            if new_cursor is not None:
+                self._cursor = new_cursor
+            return SheetStep()
+
+        return SheetStep()
 
 
 __all__ = [
