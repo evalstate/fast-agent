@@ -202,6 +202,10 @@ def _events_source_note(server: str) -> str:
     return f'supports events — use events(action="list", server="{server}")'
 
 
+def _skills_source_note(server: str) -> str:
+    return f'supports skills — see <fastagent:mcp-skills> or read_mcp_skill(server="{server}", ...)'
+
+
 def _join_notes(*notes: str | None) -> str | None:
     parts = [note for note in notes if note]
     return "; ".join(parts) if parts else None
@@ -213,29 +217,40 @@ def build_roster(
     unavailable: Mapping[str, str],
     *,
     events_sources: Collection[str] = (),
+    skills_sources: Collection[str] = (),
 ) -> SourceRoster:
     """Count deferred functions per source; ``unavailable`` maps empty sources to a note."""
     events_set = frozenset(events_sources)
+    skills_set = frozenset(skills_sources)
+
+    def _extension_notes(name: str) -> str | None:
+        return _join_notes(
+            _events_source_note(name) if name in events_set else None,
+            _skills_source_note(name) if name in skills_set else None,
+        )
+
     counts: dict[str, int] = {}
     for python_name in deferred:
         source = sources[python_name]
         counts[source] = counts.get(source, 0) + 1
     entries = [
-        SourceEntry(name, count, _events_source_note(name) if name in events_set else None)
+        SourceEntry(name, count, _extension_notes(name))
         for name, count in counts.items()
     ]
     entries.extend(
         SourceEntry(
             name,
             0,
-            _join_notes(note, _events_source_note(name) if name in events_set else None),
+            _join_notes(note, _extension_notes(name)),
         )
         for name, note in unavailable.items()
         if name not in counts
     )
     seen = set(counts) | set(unavailable)
     entries.extend(
-        SourceEntry(name, 0, _events_source_note(name)) for name in events_set if name not in seen
+        SourceEntry(name, 0, _extension_notes(name))
+        for name in (events_set | skills_set)
+        if name not in seen
     )
     return SourceRoster(tuple(sorted(entries, key=lambda entry: entry.name.casefold())))
 

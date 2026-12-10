@@ -24,12 +24,22 @@ from fast_agent.ui.live.sheet_host import (
     SheetRow,
     SheetStep,
     TextEvent,
+    apply_single_line_edit_key,
+    detail_scroll_delta,
 )
 from fast_agent.ui.live.styles import (
     GlyphSet,
     highlight_code_ansi16,
     resolve_glyph_set,
     resolve_style,
+)
+from fast_agent.ui.sheet_hints import (
+    SheetHint,
+    action_hint,
+    enter_hint,
+    esc_hint,
+    move_hint,
+    scroll_hint,
 )
 from fast_agent.ui.tool_previews import ToolArgsPreview, build_tool_args_preview
 from fast_agent.utils.tool_names import normalize_tool_name
@@ -87,6 +97,12 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
         self._preview_scroll = 0
         self._status = ""
         self._status_kind: Literal["info", "warning", "error"] = "info"
+        max_detail_lines = max(
+            (len(self._build_detail_lines(it, built_previews[it.call.id])) for it in self._items),
+            default=1,
+        )
+        mid_rows = max(len(self._items), 1 + max_detail_lines)
+        self._min_rows = min(26, max(7, 4 + mid_rows))
 
     @property
     def mode(self) -> Literal["browse", "note"]:
@@ -301,33 +317,40 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
         status = self._status
         status_kind: Literal["info", "warning", "error"] = self._status_kind
 
+        hint_items: list[SheetHint]
         if self._mode == "note" and focused is not None:
             input_value = (self._note_buf, self._note_caret)
             if not status:
                 status = f"Deny with note for {self._base_tool_name(focused)} (sent to model)"
                 status_kind = "warning"
+            hint_items = [enter_hint("deny + note")]
             if self._edit_fn is not None:
-                hints = "⏎ deny + note · ctrl+e $EDITOR · esc back"
-            else:
-                hints = "⏎ deny + note · esc back"
+                hint_items.append(action_hint("ctrl+e", "$EDITOR"))
+            hint_items.append(esc_hint("back"))
         elif is_single and focused is not None:
             pat = self._session_pattern_for(focused)
-            parts = ["⏎/y approve"]
+            hint_items = [enter_hint("approve")]
             if pat is not None:
                 pat_disp = pat if len(pat) <= 32 else f"{pat[:31]}{g.elision}"
-                parts.append(f"a always ({pat_disp})")
-            parts.extend(["n deny", "r note", "pgdn/alt+↑↓ scroll", "esc deny"])
-            hints = " · ".join(parts)
+                hint_items.append(action_hint("a", f"always ({pat_disp})"))
+            hint_items.extend(
+                [action_hint("n", "deny"), action_hint("r", "note"), scroll_hint(), esc_hint("cancel")]
+            )
         else:
             pat = self._session_pattern_for(focused) if focused is not None else None
-            parts = ["↑↓ call", "⏎/y approve"]
+            hint_items = [move_hint("call"), enter_hint("approve")]
             if pat is not None:
-                parts.append("a always")
-            parts.extend(["n deny", "r note", "Y/N all", "pgdn/alt+↑↓ scroll"])
-            if total > 0 and decided_count >= total:
-                parts.append("ctrl+s submit")
-            parts.append("esc deny")
-            hints = " · ".join(parts)
+                hint_items.append(action_hint("a", "always"))
+            hint_items.extend(
+                [
+                    action_hint("n", "deny"),
+                    action_hint("r", "note"),
+                    action_hint("Y/N", "all"),
+                    scroll_hint(),
+                    esc_hint("cancel"),
+                ]
+            )
+        hints = tuple(hint_items)
 
         return SheetFrame(
             title=title,
@@ -341,6 +364,7 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
             hints=hints,
             empty_message="(no tool calls to review)",
             tall=True,
+            min_rows=self._min_rows,
         )
 
     def _finish(self) -> SheetStep[ToolReviewOutcome]:
@@ -470,58 +494,20 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
             self._insert_note_text(" ")
             return SheetStep()
 
-        if name == "backspace":
-            if self._note_caret > 0:
-                pos = self._note_caret
-                self._note_buf = f"{self._note_buf[: pos - 1]}{self._note_buf[pos:]}"
-                self._note_caret = pos - 1
-            return SheetStep()
-
-        if name == "delete":
-            if self._note_caret < len(self._note_buf):
-                pos = self._note_caret
-                self._note_buf = f"{self._note_buf[:pos]}{self._note_buf[pos + 1 :]}"
-            return SheetStep()
-
-        if name == "left":
-            self._note_caret = max(0, self._note_caret - 1)
-            return SheetStep()
-
-        if name == "right":
-            self._note_caret = min(len(self._note_buf), self._note_caret + 1)
-            return SheetStep()
-
-        if name in ("home", "ctrl_a"):
-            self._note_caret = 0
-            return SheetStep()
-
-        if name == "end":
-            self._note_caret = len(self._note_buf)
-            return SheetStep()
-
-        if name == "ctrl_u":
-            self._note_buf = self._note_buf[self._note_caret :]
-            self._note_caret = 0
-            return SheetStep()
-
-        if name == "ctrl_k":
-            self._note_buf = self._note_buf[: self._note_caret]
-            return SheetStep()
-
-        if name == "ctrl_w":
-            before = self._note_buf[: self._note_caret]
-            after = self._note_buf[self._note_caret :]
-            stripped = before.rstrip()
-            cut = stripped.rfind(" ") + 1 if " " in stripped else 0
-            self._note_buf = f"{before[:cut]}{after}"
-            self._note_caret = cut
-            return SheetStep()
-
         if name == "ctrl_c":
             self._mode = "browse"
             return self._finish()
 
-        return None
+        edited = apply_single_line_edit_key(self._note_buf, self._note_caret, name)
+        if edited is not None:
+            self._note_buf, self._note_caret, _ = edited
+            return SheetStep()
+
+        if name == "ctrl_d":
+            self._mode = "browse"
+            return self._finish()
+
+        return SheetStep()
 
     def _approve_session_focused(self) -> SheetStep[ToolReviewOutcome]:
         focused = self._focused_item()
@@ -579,29 +565,45 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
             if ch == "k":
                 self._move_cursor(-1)
                 return SheetStep()
-            return None
+            return SheetStep()
 
         if isinstance(event, PasteEvent):
-            return None
+            return SheetStep()
 
         name = event.name
-        if name in ("up", "shift_tab"):
+        if name in ("up", "ctrl_p"):
             self._move_cursor(-1)
             return SheetStep()
-        if name in ("down", "tab"):
+        if name in ("down", "ctrl_n"):
             self._move_cursor(1)
             return SheetStep()
+        if name == "home":
+            if self._items:
+                self._cursor = 0
+                self._preview_scroll = 0
+                self._status = ""
+                self._status_kind = "info"
+            return SheetStep()
+        if name == "end":
+            if self._items:
+                self._cursor = len(self._items) - 1
+                self._preview_scroll = 0
+                self._status = ""
+                self._status_kind = "info"
+            return SheetStep()
 
-        if name == "alt_up":
-            self._scroll_detail(-_DETAIL_SCROLL_STEP)
+        scroll_delta = detail_scroll_delta(
+            event,
+            line_step=_DETAIL_SCROLL_STEP,
+            page_step=_DETAIL_PAGE_STEP,
+        )
+        if scroll_delta is not None:
+            self._scroll_detail(scroll_delta)
             return SheetStep()
-        if name == "alt_down":
-            self._scroll_detail(_DETAIL_SCROLL_STEP)
-            return SheetStep()
-        if name in ("pageup", "page_up"):
+        if name == "pageup":
             self._scroll_detail(-_DETAIL_PAGE_STEP)
             return SheetStep()
-        if name in ("pagedown", "page_down"):
+        if name == "pagedown":
             self._scroll_detail(_DETAIL_PAGE_STEP)
             return SheetStep()
 
@@ -628,10 +630,10 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
             for item in self._items:
                 self._verdicts.setdefault(item.call.id, "deny")
             return self._finish()
-        if name in ("ctrl_s", "escape", "ctrl_c"):
+        if name in ("ctrl_s", "escape", "ctrl_c", "ctrl_d"):
             return self._finish()
 
-        return None
+        return SheetStep()
 
 
 __all__ = ["ToolReviewSheet"]

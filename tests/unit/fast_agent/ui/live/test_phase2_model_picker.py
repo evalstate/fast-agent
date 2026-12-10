@@ -529,7 +529,7 @@ def test_layout_frame_responsive_widths_and_invariants() -> None:
     s_down = sheet.handle(KeyEvent("alt_down"))
     assert isinstance(s_down, SheetStep)
     detail_after_down = sheet.frame().detail
-    assert detail_after_down is not None and detail_after_down.scroll == 2
+    assert detail_after_down is not None and detail_after_down.scroll == 3
 
     s_up = sheet.handle(KeyEvent("alt_up"))
     assert isinstance(s_up, SheetStep)
@@ -697,23 +697,27 @@ def test_model_picker_ux_polish_mid_turn_auth_hints_confirmations_and_recent() -
     ctrl = ModelPickerController(snap, initial_provider="anthropic")
     sheet = ModelPickerSheet(ctrl, is_turn_active=lambda: True)
     frame = sheet.frame()
+    from fast_agent.ui.sheet_hints import format_hints_plain
+
     assert "⧗ queued for next turn" in frame.summary
-    assert "Enter queue for next turn" in frame.hints
+    assert "enter queue for next turn" in format_hints_plain(frame.hints)
     assert frame.echo is not None and "⧗ queued for next turn" in frame.echo
     assert frame.detail is not None
     # Detail title uses alias/label instead of repeating spec.
     assert frame.detail.title == "opus"
 
-    # 72-col footer preserves ←→/Tab provider.
+    # Footer never includes a tab-switch hint; wide tab strip carries the ⇥ tab cue.
     rendered_72 = layout_frame(frame, cols=72, max_rows=20, glyphs=UNICODE_GLYPHS)
     plain_72 = _plain_lines(rendered_72)
-    assert any("←→/Tab provider" in line for line in plain_72)
+    assert all("provider" not in line for line in plain_72[-1:])
+    rendered_120 = layout_frame(frame, cols=120, max_rows=20, glyphs=UNICODE_GLYPHS)
+    assert any("⇥ tab" in line for line in _plain_lines(rendered_120))
 
     # Inactive provider (Google) requires 2nd Enter confirmation.
     assert ctrl.select_tab("google")
     first_enter = sheet.handle(KeyEvent("enter"))
     assert first_enter is not None and not first_enter.done
-    assert "press Enter again" in sheet.frame().status
+    assert "press enter again" in sheet.frame().status
     second_enter = sheet.handle(KeyEvent("enter"))
     assert second_enter is not None and second_enter.done
     assert second_enter.result is not None
@@ -726,3 +730,79 @@ def test_model_picker_ux_polish_mid_turn_auth_hints_confirmations_and_recent() -
     assert "unknown provider" in sheet.frame().status
     c2 = sheet.handle(KeyEvent("enter"))
     assert c2 is not None and c2.done
+
+
+def test_model_picker_shared_chrome_hints_custom_tab_fix_and_llamacpp_plural() -> None:
+    from fast_agent.ui.sheet_hints import format_hints_plain
+    from fast_agent.ui.sheet_primitives import SheetHint
+
+    snap = _make_snapshot()
+    ctrl = ModelPickerController(snap, initial_provider="anthropic")
+    sheet = ModelPickerSheet(ctrl)
+
+    # Browse: structured hints, no ctrl+c, no tab-switch hint, esc close -> esc clear
+    f0 = sheet.frame()
+    assert isinstance(f0.hints, tuple) and all(isinstance(h, SheetHint) for h in f0.hints)
+    plain0 = format_hints_plain(f0.hints)
+    assert "ctrl+c" not in plain0
+    assert "tab" not in plain0
+    assert plain0.endswith("esc close")
+
+    sheet.handle(TextEvent("claude"))
+    assert format_hints_plain(sheet.frame().hints).endswith("esc clear")
+    # ←/→ still switch tabs with a non-empty filter query
+    first_tab = ctrl.active_tab.key
+    sheet.handle(KeyEvent("right"))
+    assert ctrl.active_tab.key != first_tab
+    sheet.handle(KeyEvent("left"))
+    assert ctrl.active_tab.key == first_tab
+
+    # Custom-spec mode: tab fix is hinted only when a typo suggestion exists
+    sheet._enter_custom_spec_mode(initial_text="anthropic.claude-sonnet-4-5")
+    assert "tab fix" not in format_hints_plain(sheet.frame().hints)
+    assert format_hints_plain(sheet.frame().hints).endswith("esc back")
+
+    sheet._enter_custom_spec_mode(initial_text="anthrpic.claude-sonnet-4-5")
+    assert "tab fix" in format_hints_plain(sheet.frame().hints)
+    sheet.handle(KeyEvent("tab"))
+    assert sheet.frame().input_value == ("anthropic.claude-sonnet-4-5", len("anthropic.claude-sonnet-4-5"))
+    assert "tab fix" not in format_hints_plain(sheet.frame().hints)
+
+    # llama.cpp sub-mode: singular "1 model" vs plural "2 models", truthful esc clear vs back
+    sheet._mode = "llamacpp"
+    sheet._llamacpp_models = (
+        LocalLlamaCppModel(model_id="qwen3", spec="openresponses.qwen3", status="loaded"),
+    )
+    f_one = sheet.frame()
+    assert f_one.summary.startswith("1 model ·")
+    assert format_hints_plain(f_one.hints).endswith("esc back")
+    sheet.handle(TextEvent("q"))
+    assert format_hints_plain(sheet.frame().hints).endswith("esc clear")
+    sheet._llamacpp_models = (
+        LocalLlamaCppModel(model_id="qwen3", spec="openresponses.qwen3", status="loaded"),
+        LocalLlamaCppModel(model_id="llama3", spec="openresponses.llama3", status="loaded"),
+    )
+    assert sheet.frame().summary.startswith("2 models ·")
+
+
+def test_open_model_picker_shortcut_dispatches_slash_models() -> None:
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    dispatched: list[str] = []
+
+    class _StubApp:
+        _suspended_for_shell = False
+
+        def _open_sheet(self) -> None:
+            return None
+
+        async def _handle_slash_command(self, cmd: str) -> None:
+            dispatched.append(cmd)
+
+        def run_worker(self, coro: Any, *, exclusive: bool = False) -> None:
+            coro.send(None) if False else None
+            asyncio.run(coro)
+
+    stub: Any = _StubApp()
+    WorkbenchApp.action_open_model_picker(stub)
+    assert dispatched == ["/models"]

@@ -276,7 +276,7 @@ class CodeFenceBlock:
     code: str
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, init=False)
 class AssistantProseItem:
     """Streaming/finalized assistant response or pre-styled Rich block."""
 
@@ -284,13 +284,41 @@ class AssistantProseItem:
     turn_id: str
     agent_name: str = "agent"
     markdown_text: str = ""
-    plain_text: str = ""
     streaming: bool = True
     finalized: bool = False
     code_fences: list[CodeFenceBlock] = field(default_factory=list)
     footer_chips: list[str] = field(default_factory=list)
     rich_text: Any | None = None
     copyable: bool = True
+
+    def __init__(
+        self,
+        item_id: str,
+        turn_id: str,
+        agent_name: str = "agent",
+        markdown_text: str = "",
+        plain_text: str = "",
+        streaming: bool = True,
+        finalized: bool = False,
+        code_fences: list[CodeFenceBlock] | None = None,
+        footer_chips: list[str] | None = None,
+        rich_text: Any | None = None,
+        copyable: bool = True,
+    ) -> None:
+        self.item_id = item_id
+        self.turn_id = turn_id
+        self.agent_name = agent_name
+        self.markdown_text = markdown_text or plain_text
+        self.streaming = streaming
+        self.finalized = finalized
+        self.code_fences = [] if code_fences is None else code_fences
+        self.footer_chips = [] if footer_chips is None else footer_chips
+        self.rich_text = rich_text
+        self.copyable = copyable
+
+    @property
+    def plain_text(self) -> str:
+        return self.markdown_text
 
 
 @dataclass(slots=True)
@@ -581,12 +609,10 @@ class SessionActivityStore:
         self.queued_inputs: list[QueuedInputMessage] = []
         self.active_elicitation: ElicitationSheetRequest | None = None
         self.inspector_open: bool = False
-        self.raw_stream_mode: bool = False
         self.discovered_tools: set[str] = set()
         self.recent_models: list[str] = []
         self.next_sandbox_number: int = 1
         self.version: int = 0
-        self._turns_by_id: dict[str, TurnRecord] = {}
         self._items_by_id: dict[str, TranscriptItem] = {}
         self._listeners: list[Callable[[int], None]] = []
 
@@ -618,17 +644,6 @@ class SessionActivityStore:
 
     def append_turn(self, turn: TurnRecord) -> None:
         self.turns.append(turn)
-        self._turns_by_id[turn.turn_id] = turn
-
-    def get_turn(self, turn_id: str) -> TurnRecord | None:
-        turn = self._turns_by_id.get(turn_id)
-        if turn is not None:
-            return turn
-        for candidate in self.turns:
-            if candidate.turn_id == turn_id:
-                self._turns_by_id[turn_id] = candidate
-                return candidate
-        return None
 
     def set_draft_attachments(
         self,
@@ -667,7 +682,6 @@ class SessionActivityStore:
     def clear_transcript_data(self) -> None:
         self.turns.clear()
         self.pre_turn_notices.clear()
-        self._turns_by_id.clear()
         self._items_by_id.clear()
 
     def register_item(self, turn: TurnRecord, item: TranscriptItem) -> None:

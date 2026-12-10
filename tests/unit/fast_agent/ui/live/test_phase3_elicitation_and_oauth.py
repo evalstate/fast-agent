@@ -50,12 +50,14 @@ from fast_agent.ui.live.sheet_host import (
     KeyEvent,
     PasteEvent,
     SheetFrame,
+    SheetHint,
     SheetHost,
     SheetRow,
     TextEvent,
     layout_frame,
 )
 from fast_agent.ui.live.styles import UNICODE_GLYPHS
+from fast_agent.ui.sheet_hints import format_hints_plain
 
 # ---------------------------------------------------------------------------
 # 1. SheetFrame.preview_share
@@ -66,7 +68,9 @@ def test_sheet_frame_preview_share_default_and_expanded() -> None:
     preview = [Text(f"preview line {i}") for i in range(10)]
     rows = [SheetRow(key=f"r{i}", label=f"row {i}") for i in range(3)]
 
-    default_frame = SheetFrame(title="demo", rows=rows, preview=preview, hints="esc")
+    default_frame = SheetFrame(
+        title="demo", rows=rows, preview=preview, hints=(SheetHint("esc", "close", 5),)
+    )
     assert default_frame.preview_share == pytest.approx(0.33)
     default_lines = layout_frame(default_frame, cols=80, max_rows=14, glyphs=UNICODE_GLYPHS)
     default_prev = [ln.plain for ln, _ in default_lines if "preview line" in ln.plain]
@@ -75,7 +79,7 @@ def test_sheet_frame_preview_share_default_and_expanded() -> None:
         title="demo",
         rows=rows,
         preview=preview,
-        hints="esc",
+        hints=(SheetHint("esc", "close", 5),),
         preview_share=0.6,
     )
     expanded_lines = layout_frame(expanded_frame, cols=80, max_rows=14, glyphs=UNICODE_GLYPHS)
@@ -466,13 +470,14 @@ def test_elicitation_sheet_blur_and_submit_validation_and_actions() -> None:
     assert frame.status == "2 fields need attention"
     assert not frame.status.startswith("✗")
 
-    # Unhandled key in form mode (ctrl_o) returns None so Workbench can fall through
-    assert sheet.handle(KeyEvent("ctrl_o")) is None
+    # Unhandled key in form mode (ctrl_o) is consumed as a no-op SheetStep()
+    step_unhandled = sheet.handle(KeyEvent("ctrl_o"))
+    assert step_unhandled is not None and step_unhandled.done is False
 
     # Two-step Ctrl+X confirm -> first press warns, second press disables server
     step_x1 = sheet.handle(KeyEvent("ctrl_x"))
     assert step_x1 is not None and step_x1.done is False
-    assert "Press Ctrl+X again to disable github" in sheet.frame().status
+    assert "Press ctrl+x again to disable github" in sheet.frame().status
     step_x2 = sheet.handle(KeyEvent("ctrl_x"))
     assert step_x2 is not None and step_x2.done is True
     assert step_x2.result == ElicitationResponsePayload(action="disable_server", data=None)
@@ -511,7 +516,7 @@ def test_elicitation_sheet_url_consent_security_and_actions() -> None:
 
     sheet.handle(KeyEvent("ctrl_o"))
     assert opened == ["https://linear.app/oauth/authorize?client_id=fa"]
-    assert sheet.frame().status == "opened in browser · Enter when done"
+    assert sheet.frame().status == "opened in browser · enter when done"
 
     sheet.handle(KeyEvent("ctrl_y"))
     assert copied == ["https://linear.app/oauth/authorize?client_id=fa"]
@@ -741,7 +746,8 @@ def test_oauth_sheet_malformed_paste_error_callback_and_open_failure() -> None:
     frame = sheet.frame()
     assert frame.input_placeholder.startswith("paste callback URL (http://localhost:33418")
     assert "port 33418 in use" in frame.status
-    assert "1 Ctrl+O open" in frame.status
+    assert frame.rows == ()
+    assert "1 ctrl+o open" in frame.status
     assert any("münchen.de (xn--mnchen-3ya.de)" in p.plain for p in frame.preview)
     # Host appears BEFORE URL in preview
     assert frame.preview[0].plain.index("münchen.de") < frame.preview[0].plain.index("https://")
@@ -764,12 +770,13 @@ def test_oauth_sheet_malformed_paste_error_callback_and_open_failure() -> None:
     step_err = sheet.handle(KeyEvent("enter"))
     assert step_err is not None and step_err.done is False
     assert "Authorization denied (access_denied)" in sheet.frame().status
-    assert "Ctrl+O" in sheet.frame().status
+    assert "ctrl+o" in sheet.frame().status
 
-    # Narrow 40-col render keeps ^o open and host visible
+    # Narrow 40-col render keeps anchors and host visible without ^o rewrites
     rendered_40 = layout_frame(sheet.frame(), cols=40, max_rows=14, glyphs=UNICODE_GLYPHS)
     joined_40 = "\n".join(ln.plain for ln, _ in rendered_40)
-    assert "^o open" in joined_40
+    assert "enter submit" in joined_40
+    assert "esc cancel" in joined_40
     assert "münchen.de" in joined_40
 
 
@@ -819,8 +826,9 @@ def test_elicitation_multiline_last_field_enter_and_required_enum_and_url_two_st
         fields=[ElicitationFieldSpec(name="notes", title="Notes", kind="string", multiline=True)],
     )
     sheet_ml = ElicitationInteractiveSheet(req_ml)
-    assert "ctrl+x" not in sheet_ml.frame().hints
-    assert sheet_ml.handle(KeyEvent("ctrl_x")) is None
+    assert "ctrl+x" not in format_hints_plain(sheet_ml.frame().hints)
+    step_cx = sheet_ml.handle(KeyEvent("ctrl_x"))
+    assert step_cx is not None and step_cx.done is False
     sheet_ml.handle(TextEvent("line1"))
     step_enter = sheet_ml.handle(KeyEvent("enter"))
     assert step_enter is not None and step_enter.done is False
@@ -873,7 +881,7 @@ def test_elicitation_multiline_last_field_enter_and_required_enum_and_url_two_st
     step1 = sheet_url.handle(KeyEvent("enter"))
     assert step1 is not None and step1.done is False
     assert opened == ["https://linear.app/auth"]
-    assert "⏎ done" in sheet_url.frame().hints
+    assert "enter done" in format_hints_plain(sheet_url.frame().hints)
     step2 = sheet_url.handle(KeyEvent("enter"))
     assert step2 is not None and step2.done is True
     assert step2.result == ElicitationResponsePayload(action="accept", data={})

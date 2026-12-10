@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import os
 import re
 import selectors
@@ -20,7 +19,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
-from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
 from textual.css.query import NoMatches
 from textual.errors import NoWidget
@@ -52,6 +50,25 @@ from fast_agent.ui.live.controller import (
 )
 from fast_agent.ui.live.find_file_sheet import FindFileResult, FindFileSheet
 from fast_agent.ui.live.frame_scheduler import FrameScheduler
+from fast_agent.ui.live.host_services import (
+    LiveHostServices,
+    dispatch_plugin_shortcut,
+    flush_expired_chord,
+    invoke_editor_callable,
+    normalize_editor_outcome,
+)
+from fast_agent.ui.live.host_services import (
+    classify_queued_input as _classify_queued_input,
+)
+from fast_agent.ui.live.host_services import (
+    text_cache_key as _text_cache_key,
+)
+from fast_agent.ui.live.keymap_spec import (
+    build_workbench_bindings,
+    format_ctrl_x_strip,
+    lookup_ctrl_x_spec,
+    normalize_ctrl_x_second_key,
+)
 from fast_agent.ui.live.model import (
     CopyArtifact,
     ElicitationResponsePayload,
@@ -69,7 +86,9 @@ from fast_agent.ui.live.plugin_keymap import (
     ChordPending,
     PluginKeyBinding,
     PluginKeymap,
+    extract_ctrl_x_plugin_items,
     format_chord_pending,
+    lookup_ctrl_x_plugin_binding,
 )
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.renderers import (
@@ -85,7 +104,6 @@ from fast_agent.ui.live.sheet_host import (
     TextSheet,
     make_copy_picker_sheet,
     make_selection_sheet,
-    notify_questionable_attachment,
 )
 from fast_agent.ui.live.sheets import WorkbenchSheetWidget
 from fast_agent.ui.live.styles import resolve_style
@@ -100,6 +118,7 @@ from fast_agent.ui.live.widgets import (
     QueuedInputBar,
     ReasoningWidget,
     SandboxCellWidget,
+    SubagentGroupWidget,
     ToolRowWidget,
     TranscriptTurnContainer,
     _ComposerTextArea,
@@ -115,34 +134,15 @@ from fast_agent.ui.terminal_streams import use_tty_control_writer
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
+    from textual.binding import Binding
     from textual.driver import Driver
     from textual.widget import AwaitMount, Widget
 
     from fast_agent.ui.live.styles import DisclosureLevel
 
 
-def _text_cache_key(text: Text) -> tuple[str, str, tuple[tuple[int, int, str], ...]]:
-    return (
-        text.plain,
-        str(text.style),
-        tuple((s.start, s.end, str(s.style)) for s in text._spans),
-    )
-
-
-_HC_FROM_RE = re.compile(r'<hc\s+from="(?P<sender>[^"]*)"', re.S)
 _KITTY_APC_ACK_RE = re.compile(r"\x1b_G[^\x1b]*\x1b\\")
 _IN_BAND_RESIZE_RE = re.compile(r"\x1b\[48;[0-9;]*t")
-
-
-def _classify_queued_input(
-    raw_text: str,
-) -> tuple[Literal["user", "hc_peer", "hc_notice"], str | None]:
-    if not is_hc_message(raw_text):
-        return "user", None
-    match = _HC_FROM_RE.search(raw_text)
-    if match:
-        return "hc_peer", match.group("sender") or "hc"
-    return "hc_notice", None
 
 
 def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
@@ -492,13 +492,35 @@ class EarlierTurnsBanner(Static):
             if isinstance(app, WorkbenchApp):
                 event.prevent_default()
                 event.stop()
-                app.action_step_expandable(1, wrap=True)
+                app.action_step_expandable(-1, wrap=False)
         elif event.key == "shift+tab":
             app = self.app
             if isinstance(app, WorkbenchApp):
                 event.prevent_default()
                 event.stop()
-                app.action_step_expandable(-1, wrap=True)
+                app.action_step_expandable(1, wrap=False)
+        elif event.key == "home":
+            app = self.app
+            if isinstance(app, WorkbenchApp):
+                event.prevent_default()
+                event.stop()
+                app.action_focus_expandable_edge(first=True)
+        elif event.key == "end":
+            app = self.app
+            if isinstance(app, WorkbenchApp):
+                event.prevent_default()
+                event.stop()
+                app.action_focus_expandable_edge(first=False)
+
+
+class _LiveBadge(ChromeStatic):
+    """Clickable jump-to-live badge shown when scrolled away from live bottom."""
+
+    def on_click(self, event: events.Click) -> None:
+        app = self.app
+        if isinstance(app, WorkbenchApp):
+            event.stop()
+            app.action_scroll_to_live()
 
 
 _EXPANDABLE_WIDGET_TYPES = (
@@ -508,6 +530,7 @@ _EXPANDABLE_WIDGET_TYPES = (
     ToolRowWidget,
     ReasoningWidget,
     PeerCardWidget,
+    SubagentGroupWidget,
 )
 
 
@@ -587,6 +610,11 @@ class WorkbenchApp(App[str | None]):
         scrollbar-color: ansi_bright_black;
         scrollbar-background: ansi_default;
     }
+    #transcript-scroll .nav-dimmed,
+    #transcript-scroll .nav-dimmed Static {
+        text-style: dim;
+        color: ansi_bright_black;
+    }
     #inspector-panel {
         display: none;
     }
@@ -634,44 +662,10 @@ class WorkbenchApp(App[str | None]):
     }
     """
 
-    # Never bind Herdr-reserved Alt+Arrows, F2, or Ctrl+Shift+*!
-    BINDINGS: ClassVar[list[Binding | tuple[str, str] | tuple[str, str, str]]] = [
-        Binding("f1", "toggle_shortcuts", "Shortcuts", show=False, priority=True),
-        Binding("f3", "toggle_disclosure", "View mode", show=False, priority=True),
-        Binding("f4", "toggle_inspector", "Inspector", show=False, priority=True),
-        Binding("f5", "cycle_agent", "Cycle agent", show=False, priority=True),
-        Binding("f6", "cycle_reasoning", "Reasoning", show=False, priority=True),
-        Binding("f7", "cycle_verbosity", "Verbosity", show=False, priority=True),
-        Binding("f8", "cycle_web_search", "Web search", show=False, priority=True),
-        Binding("f9", "cycle_web_fetch", "Web fetch", show=False, priority=True),
-        Binding("ctrl+y", "copy_latest", "Copy latest", show=False, priority=True),
-        Binding("alt+y", "open_copy_picker", "Copy picker", show=False, priority=True),
-        Binding("alt+t", "stage_tools", "Stage tools", show=False, priority=True),
-        Binding("ctrl+l", "force_redraw", "Clear screen", show=False, priority=True),
-        Binding("alt+r", "force_redraw", "Reflow", show=False, priority=True),
-        Binding("ctrl+p", "find_file", "Find file", show=False, priority=True),
-        Binding("ctrl+e", "open_external_editor", "External editor", show=False, priority=True),
-        Binding("ctrl+r", "search_history", "History search", show=False, priority=True),
-        Binding("alt+q", "open_queue_sheet", "Queue", show=False, priority=True),
-        Binding("ctrl+g", "cycle_agent", "Cycle agent", show=False, priority=True),
-        Binding("pageup", "scroll_transcript_page(-1)", "Page up", show=False, priority=True),
-        Binding("pagedown", "scroll_transcript_page(1)", "Page down", show=False, priority=True),
-        Binding("shift+pageup", "scroll_transcript_page(-1)", "Page up", show=False, priority=True),
-        Binding(
-            "shift+pagedown", "scroll_transcript_page(1)", "Page down", show=False, priority=True
-        ),
-        Binding("ctrl+up", "scroll_transcript_lines(-4)", "Scroll up", show=False, priority=True),
-        Binding(
-            "ctrl+down", "scroll_transcript_lines(4)", "Scroll down", show=False, priority=True
-        ),
-        Binding("ctrl+home", "scroll_transcript_top", "Top", show=False, priority=True),
-        Binding("ctrl+end", "scroll_to_live", "Live bottom", show=False, priority=True),
-        Binding("end", "scroll_to_live", "Live bottom", show=False),
-        Binding("escape", "handle_escape", "Stop/Close", show=False, priority=True),
-        Binding("ctrl+c", "handle_ctrl_c", "Cancel/Exit", show=False, priority=True),
-        Binding("ctrl+d", "handle_ctrl_d", "Exit", show=False, priority=True),
-        Binding("ctrl+o", "handle_ctrl_o", "Return", show=False, priority=True),
-    ]
+    # Generated from keymap_spec.py (never binds Herdr-reserved keys, ctrl+q, ctrl+e, ctrl+y, ctrl+d).
+    BINDINGS: ClassVar[list[Binding | tuple[str, str] | tuple[str, str, str]]] = list(
+        build_workbench_bindings()
+    )
 
     _SHEET_BLOCKED_APP_ACTIONS: ClassVar[frozenset[str]] = frozenset(
         {
@@ -696,6 +690,11 @@ class WorkbenchApp(App[str | None]):
             "toggle_web_search",
             "cycle_web_fetch",
             "toggle_web_fetch",
+            "cycle_service_tier",
+            "toggle_multiline",
+            "paste_clipboard_image",
+            "open_model_picker",
+            "clear_attachments",
             "force_redraw",
             "clear_screen",
             "find_file",
@@ -706,6 +705,8 @@ class WorkbenchApp(App[str | None]):
     )
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "quit":
+            return False
         if self._open_sheet() is not None and action in self._SHEET_BLOCKED_APP_ACTIONS:
             return False
         if action == "stage_tools":
@@ -829,7 +830,6 @@ class WorkbenchApp(App[str | None]):
         self._last_sync_turn_ids: tuple[str, ...] = ()
         self._last_sync_first_visible_turn_id: str | None = None
         self._last_sync_disclosure: DisclosureLevel | None = None
-        self._last_sync_raw_mode: bool = False
         self._dom_window_turns: int = self.DEFAULT_DOM_WINDOW_TURNS
         self._dom_window_nodes: int = self.DEFAULT_DOM_WINDOW_NODES
         self._earlier_banner: EarlierTurnsBanner | None = None
@@ -837,9 +837,17 @@ class WorkbenchApp(App[str | None]):
         self._pending_bottom_scroll: bool = True
         self._tick: int = 0
         self._last_wake_refresh_sec: int = -1
+        # Unbind Textual's inherited App.BINDINGS ctrl+q -> quit so it never kills the app.
+        self._bindings.key_to_bindings.pop("ctrl+q", None)
         self._toast_text: str = ""
         self._toast_expires_at: float = 0.0
         self._last_ctrl_c_at: float = 0.0
+        self._last_ctrl_d_at: float = 0.0
+        self._ctrl_x_pending: bool = False
+        self._migration_toasts_shown: set[str] = set()
+        self._was_sticky_before_nav: bool = False
+        self._live_badge_baseline_count: int = 0
+        self._last_live_badge_label: str = "↓ live · End"
         self._sync_scheduler = FrameScheduler(self._flush_store_sync, interval_s=0.033)
         self._resize_post_pending: bool = False
         self._stopping: bool = False
@@ -854,12 +862,12 @@ class WorkbenchApp(App[str | None]):
         self._sheet_kinds: dict[WorkbenchSheetWidget, Literal["user", "blocking"]] = {}
         self._last_composer_input_at: float = 0.0
         self._last_keybar_key: tuple[str, str, tuple[tuple[int, int, str], ...]] | None = None
-        self._attachment_check_task: asyncio.Task[None] | None = None
-        self._attachment_checked_key: tuple[str, str | None, str] | None = None
-        self._attachment_pending_key: tuple[str, str | None, str] | None = None
-        self._attachment_gen: int = 0
-        self._questionable_attachment_toasted: bool = False
         self._editor_fn = editor_fn
+        self._w_keybar: ChromeStatic | None = None
+        self._w_phase_ribbon: ChromeStatic | None = None
+        self._w_composer: LiveComposer | None = None
+        self._w_shortcuts_panel: ChromeStatic | None = None
+        self._w_live_badge: ChromeStatic | None = None
 
         from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
 
@@ -875,6 +883,18 @@ class WorkbenchApp(App[str | None]):
                 session_manager=self.session_manager,
                 live_extra_commands=LIVE_EXTRA_COMMANDS,
             )
+        )
+        self._host_services = LiveHostServices(
+            self.store,
+            self.completion_adapter,
+            get_current_text=self._get_mounted_composer_text,
+            is_active=lambda: self._ui_mounted,
+            is_stopping=lambda: self._stopping,
+            notify_toast=self.set_toast,
+            on_draft_state_changed=self._refresh_header_and_phase,
+            open_url_fn=open_url_fn,
+            copy_fn=copy_fn,
+            allow_sync_attachment_fallback=True,
         )
         if hasattr(self.reducer, "add_file_touched_listener"):
             self.reducer.add_file_touched_listener(self.completion_adapter.record_agent_touched)
@@ -904,8 +924,8 @@ class WorkbenchApp(App[str | None]):
         ribbon = ChromeStatic("", id="phase-ribbon")
         ribbon.display = False
         yield ribbon
-        badge = ChromeStatic(
-            Text("↓ live (End)", style=resolve_style("state.attention")),
+        badge = _LiveBadge(
+            Text("↓ live · End", style=resolve_style("state.attention")),
             id="live-badge",
         )
         badge.display = False
@@ -1031,8 +1051,13 @@ class WorkbenchApp(App[str | None]):
                                 signal.siginterrupt(sighup, False)
 
                 self._restore_sighup = _restore_sighup
-        self.query_one("#phase-ribbon", ChromeStatic).display = False
-        self.query_one("#live-badge", ChromeStatic).display = False
+        self._w_keybar = self.query_one("#keybar", ChromeStatic)
+        self._w_phase_ribbon = self.query_one("#phase-ribbon", ChromeStatic)
+        self._w_composer = self.query_one("#live-composer", LiveComposer)
+        self._w_shortcuts_panel = self.query_one("#shortcuts-panel", ChromeStatic)
+        self._w_live_badge = self.query_one("#live-badge", ChromeStatic)
+        self._w_phase_ribbon.display = False
+        self._w_live_badge.display = False
         self.query_one("#queued-bar", QueuedInputBar).display = bool(self.store.queued_inputs)
         inspector = self.query_one("#inspector-panel", InspectorPanel)
         inspector.display = self.store.inspector_open
@@ -1093,13 +1118,14 @@ class WorkbenchApp(App[str | None]):
             comp = self.query_one("#live-composer", LiveComposer)
             self.saved_history = comp.get_history()
         self._begin_shutdown()
-        self._attachment_gen += 1
-        if self._attachment_check_task is not None and not self._attachment_check_task.done():
-            self._attachment_check_task.cancel()
-        self._attachment_check_task = None
-        self._attachment_pending_key = None
+        self._host_services.cancel_background_tasks()
         self._sync_scheduler.close()
         self._ui_mounted = False
+        self._w_keybar = None
+        self._w_phase_ribbon = None
+        self._w_composer = None
+        self._w_shortcuts_panel = None
+        self._w_live_badge = None
         if self._unsubscribe_store is not None:
             self._unsubscribe_store()
             self._unsubscribe_store = None
@@ -1364,11 +1390,7 @@ class WorkbenchApp(App[str | None]):
         turn_by_id = {t.turn_id: t for t in windowed_turns}
         retained_prev = tuple(tid for tid in self._last_sync_turn_ids if tid in turn_by_id)
         retained_curr = tuple(tid for tid in current_turn_ids if tid in self._turn_containers)
-        if (
-            retained_prev != retained_curr
-            or self._last_sync_disclosure != self.disclosure
-            or self._last_sync_raw_mode != self.store.raw_stream_mode
-        ):
+        if retained_prev != retained_curr or self._last_sync_disclosure != self.disclosure:
             self._sealed_synced_turn_ids.clear()
         elif (
             first_visible_turn_id != self._last_sync_first_visible_turn_id
@@ -1378,7 +1400,6 @@ class WorkbenchApp(App[str | None]):
         self._last_sync_turn_ids = current_turn_ids
         self._last_sync_first_visible_turn_id = first_visible_turn_id
         self._last_sync_disclosure = self.disclosure
-        self._last_sync_raw_mode = self.store.raw_stream_mode
 
         live_notice_ids = {n.item_id for n in visible_notices}
         for nid in list(self._notice_widgets):
@@ -1482,18 +1503,37 @@ class WorkbenchApp(App[str | None]):
     def _refresh_header_and_phase(self) -> None:
         if not self._ui_mounted or self._stopping:
             return
-        try:
-            keybar_widget = self.query_one("#keybar", ChromeStatic)
-        except NoMatches:
-            return
+        keybar_widget = self._w_keybar
+        ribbon_widget = self._w_phase_ribbon
+        comp = self._w_composer
+        shortcuts_widget = self._w_shortcuts_panel
+        badge = self._w_live_badge
+        if (
+            keybar_widget is None
+            or ribbon_widget is None
+            or comp is None
+            or shortcuts_widget is None
+            or badge is None
+        ):
+            try:
+                keybar_widget = self.query_one("#keybar", ChromeStatic)
+                ribbon_widget = self.query_one("#phase-ribbon", ChromeStatic)
+                comp = self.query_one("#live-composer", LiveComposer)
+                shortcuts_widget = self.query_one("#shortcuts-panel", ChromeStatic)
+                badge = self.query_one("#live-badge", ChromeStatic)
+            except NoMatches:
+                return
+            self._w_keybar = keybar_widget
+            self._w_phase_ribbon = ribbon_widget
+            self._w_composer = comp
+            self._w_shortcuts_panel = shortcuts_widget
+            self._w_live_badge = badge
         cols = max(
             24,
             keybar_widget.content_region.width or (self.size.width if self.size.width > 4 else 80),
         )
 
-        ribbon_widget = self.query_one("#phase-ribbon", ChromeStatic)
         ribbon_widget.display = False
-        comp = self.query_one("#live-composer", LiveComposer)
         comp.set_multiline(self.multiline_mode)
         comp.update_phase_rule(
             self.store.world,
@@ -1502,7 +1542,6 @@ class WorkbenchApp(App[str | None]):
             active_elicitation=self.store.active_elicitation,
         )
 
-        shortcuts_widget = self.query_one("#shortcuts-panel", ChromeStatic)
         if self.shortcuts_open and self._open_sheet() is None:
             card_lines = render_shortcuts_card(
                 self.store.world,
@@ -1521,8 +1560,20 @@ class WorkbenchApp(App[str | None]):
         else:
             shortcuts_widget.display = False
 
-        badge = self.query_one("#live-badge", ChromeStatic)
-        show_badge = (not self._sticky_bottom) and (self.store.world.phase != "idle")
+        total_items = self._count_transcript_items()
+        new_items = max(0, total_items - self._live_badge_baseline_count)
+        show_badge = (not self._sticky_bottom) and (
+            self.store.world.phase != "idle" or new_items > 0
+        )
+        if show_badge:
+            badge_label = (
+                f"↓ {new_items} new · End"
+                if (new_items > 0 and self.store.world.phase == "idle")
+                else ("↓ live · End" if self.store.world.phase != "idle" else f"↓ {new_items} new · End")
+            )
+            if badge_label != self._last_live_badge_label:
+                self._last_live_badge_label = badge_label
+                badge.update(Text(badge_label, style=resolve_style("state.attention")), layout=False)
         if badge.display != show_badge:
             badge.display = show_badge
 
@@ -1532,6 +1583,58 @@ class WorkbenchApp(App[str | None]):
             self._last_keybar_key = keybar_key
             keybar_widget.update(keybar_text, layout=False)
 
+    def _count_transcript_items(self) -> int:
+        return sum(len(turn.items) for turn in self.store.turns)
+
+    def notify_migration_toast(self, key: str, message: str) -> None:
+        """Show a one-time-per-session migration toast for a moved keybinding."""
+        if key in self._migration_toasts_shown:
+            return
+        self._migration_toasts_shown.add(key)
+        self.set_toast(message, duration_s=2.5)
+
+    def _set_ctrl_x_pending(self, active: bool) -> None:
+        if self._ctrl_x_pending == active:
+            return
+        self._ctrl_x_pending = active
+        if self._ui_mounted:
+            with suppress(NoMatches, Exception):
+                self.query_one("#live-composer", LiveComposer).set_ctrl_x_pending(active)
+            self._refresh_header_and_phase()
+
+    def _render_nav_keybar(self, *, cols: int) -> Text | None:
+        if not self._ui_mounted or self._open_sheet() is not None:
+            return None
+        focused = self.focused
+        if not isinstance(focused, _EXPANDABLE_WIDGET_TYPES):
+            return None
+        expandables = self._list_expandable_widgets()
+        if not expandables or focused not in expandables:
+            return None
+        idx = expandables.index(focused) + 1
+        total = len(expandables)
+        from fast_agent.ui.live.styles import ASCII_GLYPHS, resolve_glyph_set
+
+        ascii_mode = resolve_glyph_set() is ASCII_GLYPHS
+        sep = " . " if ascii_mode else " · "
+        if ascii_mode:
+            base = (
+                f"NAV {idx}/{total}{sep}up/dn/tab move{sep}enter open"
+                f"{sep}lt/rt fold{sep}c copy{sep}esc back"
+            )
+        else:
+            base = (
+                f"NAV {idx}/{total}{sep}↑↓/tab move{sep}⏎ open"
+                f"{sep}←→ fold{sep}c copy{sep}esc back"
+            )
+        if isinstance(focused, SandboxCellWidget):
+            extra = f"{sep}s stdout{sep}o out{sep}r res"
+            if len(base) + len(extra) <= cols:
+                base += extra
+        if len(base) > cols:
+            base = base[: max(1, cols - 1)] + ("." if ascii_mode else "…")
+        return Text(base, style=resolve_style("structure"))
+
     def _render_keybar(self, *, cols: int | None = None) -> Text:
         if cols is None:
             inner_w = 0
@@ -1539,6 +1642,20 @@ class WorkbenchApp(App[str | None]):
                 with suppress(NoMatches):
                     inner_w = self.query_one("#keybar", ChromeStatic).content_region.width
             cols = max(24, inner_w or (self.size.width if self.size.width > 4 else 80))
+        if self._ctrl_x_pending:
+            from fast_agent.ui.live.styles import ASCII_GLYPHS, resolve_glyph_set
+
+            ascii_mode = resolve_glyph_set() is ASCII_GLYPHS
+            strip = format_ctrl_x_strip(
+                max_cols=cols,
+                plugin_items=extract_ctrl_x_plugin_items(self._plugin_keymap),
+                ascii_mode=ascii_mode,
+            )
+            return Text(strip, style=resolve_style("structure"))
+        if not self._toast_text:
+            nav_bar = self._render_nav_keybar(cols=cols)
+            if nav_bar is not None:
+                return nav_bar
         has_draft = False
         with suppress(Exception):
             has_draft = bool(self.query_one("#live-composer", LiveComposer).text)
@@ -1637,112 +1754,34 @@ class WorkbenchApp(App[str | None]):
             return
         self._enqueue_or_run(text)
 
+    @property
+    def _attachment_check_task(self) -> asyncio.Task[None] | None:
+        return self._host_services.attachments.task
+
+    def _get_mounted_composer_text(self) -> str:
+        comp = self._w_composer
+        if comp is not None:
+            return comp.text
+        return self.query_one("#live-composer", LiveComposer).text
+
     def _clear_draft_attachments_state(self, *, refresh: bool = False) -> None:
-        self._attachment_gen += 1
-        if self._attachment_check_task is not None and not self._attachment_check_task.done():
-            self._attachment_check_task.cancel()
-        self._attachment_check_task = None
-        self._attachment_checked_key = None
-        self._attachment_pending_key = None
-        self._questionable_attachment_toasted = False
-        changed = self.store.set_draft_attachments(count=0, questionable=False, kinds=())
-        if changed and refresh and self._ui_mounted:
-            self._refresh_header_and_phase()
+        self._host_services.attachments.clear(notify_change=refresh)
 
     def _apply_draft_attachment_summary(
         self,
         key: tuple[str, str | None, str],
         summary: Any,
     ) -> None:
-        self._attachment_checked_key = key
-        model_name = key[1]
-        if summary is None:
-            self._questionable_attachment_toasted = False
-            changed = self.store.set_draft_attachments(count=0, questionable=False, kinds=())
-            if changed and self._ui_mounted:
-                self._refresh_header_and_phase()
-            return
-        changed = self.store.set_draft_attachments(
-            count=summary.count,
-            questionable=summary.any_questionable,
-            kinds=summary.mime_types,
-        )
-        self._questionable_attachment_toasted, toasted = notify_questionable_attachment(
-            summary,
-            model_name,
-            already_toasted=self._questionable_attachment_toasted,
-            notify_fn=self.set_toast,
-        )
-        if (changed or toasted) and self._ui_mounted:
+        if self._host_services.attachments.apply_summary(key, summary) and self._ui_mounted:
             self._refresh_header_and_phase()
 
     def _schedule_draft_attachment_check(self, text: str, *, debounce_s: float = 0.15) -> None:
-        model_name = self.store.world.model or None
-        cwd = self.completion_adapter.path_index.cwd
-        key = (text, model_name, str(cwd))
-        if "^" not in text:
-            self._clear_draft_attachments_state(refresh=True)
-            self._attachment_checked_key = key
-            return
-        if key == self._attachment_checked_key or key == self._attachment_pending_key:
-            return
-        self._attachment_gen += 1
-        gen = self._attachment_gen
-        if self._attachment_check_task is not None and not self._attachment_check_task.done():
-            self._attachment_check_task.cancel()
-        snap = text
-        self._attachment_pending_key = key
-
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-
-        if loop is None:
-            try:
-                if debounce_s <= 0 and not self._stopping:
-                    from fast_agent.ui.prompt.status_bar.attachment import (
-                        summarize_draft_attachments,
-                    )
-
-                    summary = summarize_draft_attachments(snap, model_name=model_name, cwd=cwd)
-                    if not self._stopping and gen == self._attachment_gen:
-                        self._apply_draft_attachment_summary(key, summary)
-            finally:
-                if gen == self._attachment_gen:
-                    self._attachment_pending_key = None
-            return
-
-        async def _check() -> None:
-            try:
-                if debounce_s > 0:
-                    await asyncio.sleep(debounce_s)
-                if self._stopping or gen != self._attachment_gen:
-                    return
-                if self._ui_mounted:
-                    with suppress(Exception):
-                        if self.query_one("#live-composer", LiveComposer).text != snap:
-                            return
-                from fast_agent.ui.prompt.status_bar.attachment import summarize_draft_attachments
-
-                summary = await asyncio.to_thread(
-                    summarize_draft_attachments,
-                    snap,
-                    model_name=model_name,
-                    cwd=cwd,
-                )
-                if self._stopping or gen != self._attachment_gen:
-                    return
-                if self._ui_mounted:
-                    with suppress(Exception):
-                        if self.query_one("#live-composer", LiveComposer).text != snap:
-                            return
-                self._apply_draft_attachment_summary(key, summary)
-            finally:
-                if gen == self._attachment_gen:
-                    self._attachment_pending_key = None
-
-        self._attachment_check_task = loop.create_task(_check())
+        self._host_services.attachments.schedule(
+            text,
+            cwd=self.completion_adapter.path_index.cwd,
+            debounce_s=debounce_s,
+            clear_notify=True,
+        )
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if event.text_area.id == "composer-input":
@@ -1962,30 +2001,11 @@ class WorkbenchApp(App[str | None]):
         self._chord_matcher = ChordMatcher(keymap) if keymap.bindings else None
 
     def open_external_url(self, url: str) -> bool:
-        from fast_agent.mcp.oauth_callback_parse import parse_safe_http_url
-
-        info = parse_safe_http_url(url)
-        if info is None:
-            return False
-        if self._open_url_fn is not None:
-            try:
-                return bool(self._open_url_fn(info.url))
-            except Exception:
-                return False
-        import webbrowser
-
-        try:
-            return bool(webbrowser.open(info.url))
-        except Exception:
-            return False
+        return self._host_services.open_external_url(url)
 
     def copy_text(self, text: str) -> bool:
         self.last_copied_text = text
-        if self._copy_fn is not None:
-            return bool(self._copy_fn(text))
-        from fast_agent.ui.live.clipboard import copy_text_pure
-
-        return bool(copy_text_pure(text))
+        return self._host_services.copy_text(text)
 
     async def edit_text_externally(
         self,
@@ -2017,10 +2037,9 @@ class WorkbenchApp(App[str | None]):
             if use_async_editor:
                 return await edit_in_external_editor_async(text, cursor=eff_cursor)
             editor_callable = self._editor_fn or edit_text_in_editor
-            if inspect.iscoroutinefunction(editor_callable):
-                return await editor_callable(text, cursor=eff_cursor)
-            res = await asyncio.to_thread(editor_callable, text, cursor=eff_cursor)
-            return await res if inspect.isawaitable(res) else res
+            return await invoke_editor_callable(
+                editor_callable, text, cursor=eff_cursor, pass_cursor=True
+            )
 
         outcome: Any = None
         err_msg: str | None = None
@@ -2055,11 +2074,7 @@ class WorkbenchApp(App[str | None]):
         if err_msg is not None:
             self.set_toast(err_msg)
             return None
-        if isinstance(outcome, EditorOutcome):
-            return (outcome.text, outcome.cursor) if outcome.changed else None
-        if isinstance(outcome, str):
-            return (outcome, len(outcome))
-        return None
+        return normalize_editor_outcome(outcome)
 
     async def request_elicitation(
         self,
@@ -2246,15 +2261,33 @@ class WorkbenchApp(App[str | None]):
             )
         )
 
+    def _sync_nav_lowlight(self, nav_active: bool) -> None:
+        with suppress(NoMatches, Exception):
+            scroll = self.query_one("#transcript-scroll", VerticalScroll)
+            focused = self.focused
+            for top in scroll.children:
+                if isinstance(top, TranscriptTurnContainer):
+                    for child in top.children:
+                        if nav_active and child is not focused:
+                            child.add_class("nav-dimmed")
+                        else:
+                            child.remove_class("nav-dimmed")
+                elif nav_active and top is not focused:
+                    top.add_class("nav-dimmed")
+                else:
+                    top.remove_class("nav-dimmed")
+
     def _sync_composer_nav_visuals(self) -> None:
         if not self._ui_mounted:
             return
+        nav_active = self._open_sheet() is None and isinstance(
+            self.focused, _EXPANDABLE_WIDGET_TYPES
+        )
         with suppress(NoMatches, Exception):
             composer = self.query_one("#live-composer", LiveComposer)
-            nav_active = self._open_sheet() is None and isinstance(
-                self.focused, _EXPANDABLE_WIDGET_TYPES
-            )
             composer.set_transcript_navigation_active(nav_active)
+        self._sync_nav_lowlight(nav_active)
+        self._refresh_header_and_phase()
 
     def on_descendant_focus(self, _event: events.DescendantFocus) -> None:
         sheet = self._open_sheet()
@@ -2274,6 +2307,8 @@ class WorkbenchApp(App[str | None]):
                 self._sync_composer_nav_visuals()
 
     def _register_sheet(self, sheet: WorkbenchSheetWidget) -> None:
+        if self._ctrl_x_pending:
+            self._set_ctrl_x_pending(False)
         if sheet not in self._active_sheets:
             self._active_sheets.append(sheet)
 
@@ -2328,16 +2363,13 @@ class WorkbenchApp(App[str | None]):
                     return
         if (
             event.key == "shift+tab"
-            and self._on_cycle_service_tier is not None
             and self._open_sheet() is None
             and not isinstance(self.focused, _EXPANDABLE_WIDGET_TYPES)
         ):
-            composer = self.query_one("#live-composer", LiveComposer)
-            if not composer.text.strip():
-                event.prevent_default()
-                event.stop()
-                self._invoke_shortcut(self._on_cycle_service_tier)
-                return
+            event.prevent_default()
+            event.stop()
+            self.action_cycle_service_tier()
+            return
         if self._open_sheet() is None and event.key == "tab" and self.focused is None:
             event.prevent_default()
             event.stop()
@@ -2367,6 +2399,7 @@ class WorkbenchApp(App[str | None]):
                 "enter",
                 "space",
                 "c",
+                "s",
                 "o",
                 "r",
                 "up",
@@ -2379,6 +2412,8 @@ class WorkbenchApp(App[str | None]):
                 "l",
                 "tab",
                 "shift+tab",
+                "home",
+                "end",
             )
             if focused is not inp and not is_inspector_hotkey and not is_expandable_hotkey:
                 if (event.character == "?" or event.key == "question_mark") and not composer.text:
@@ -2797,11 +2832,21 @@ class WorkbenchApp(App[str | None]):
     def _release_sticky_bottom(self) -> None:
         if not self._ui_mounted:
             return
+        if self._sticky_bottom:
+            self._live_badge_baseline_count = self._count_transcript_items()
         scroll = self.query_one("#transcript-scroll", VerticalScroll)
         self._sticky_bottom = False
         self._pending_bottom_scroll = False
         scroll.release_anchor()
         scroll._anchored = False
+
+    def _return_from_nav_to_composer(self) -> None:
+        restore_live = self._was_sticky_before_nav
+        self._was_sticky_before_nav = False
+        self._refocus_composer()
+        if restore_live:
+            self._request_bottom_scroll()
+            self._refresh_header_and_phase()
 
     def action_step_expandable(self, delta: int, *, wrap: bool = False) -> None:
         self._sync_scheduler.flush_if_dirty()
@@ -2816,42 +2861,54 @@ class WorkbenchApp(App[str | None]):
             idx = expandables.index(focused)
             nxt = idx + delta
             if nxt < 0:
-                if wrap:
-                    self._refocus_composer()
-                    return
+                # Clamp at oldest item; never wrap from top back into composer.
                 target = expandables[0]
                 target.focus()
                 target.scroll_visible(animate=False)
-                if delta < 0:
-                    self._refresh_header_and_phase()
+                if isinstance(target, EarlierTurnsBanner):
+                    self.set_toast("top · enter loads earlier", duration_s=1.5)
+                else:
+                    self.set_toast("top of transcript", duration_s=1.5)
                 self._sync_composer_nav_visuals()
                 return
             if nxt >= len(expandables):
-                self._refocus_composer()
+                self._return_from_nav_to_composer()
                 return
             expandables[nxt].focus()
             expandables[nxt].scroll_visible(animate=False)
-            if delta < 0:
-                self._refresh_header_and_phase()
             self._sync_composer_nav_visuals()
             return
+        self._was_sticky_before_nav = self._sticky_bottom
         target = expandables[-1] if delta < 0 else expandables[0]
         target.focus()
         target.scroll_visible(animate=False)
-        if delta < 0:
-            self._refresh_header_and_phase()
         self._sync_composer_nav_visuals()
 
-    def action_focus_or_toggle_latest(self) -> None:
+    def action_focus_expandable_edge(self, *, first: bool) -> None:
+        self._sync_scheduler.flush_if_dirty()
+        expandables = self._list_expandable_widgets()
+        if not expandables:
+            self._refocus_composer()
+            return
+        if first:
+            self._release_sticky_bottom()
+        target = expandables[0] if first else expandables[-1]
+        target.focus()
+        target.scroll_visible(animate=False)
+        self._sync_composer_nav_visuals()
+
+    def action_focus_or_toggle_latest(self) -> bool:
         self._sync_scheduler.flush_if_dirty()
         expandables = self._list_expandable_widgets()
         if expandables:
+            self._was_sticky_before_nav = self._sticky_bottom
             self._release_sticky_bottom()
             latest = expandables[-1]
             latest.focus()
             latest.scroll_visible(animate=False)
-            self._refresh_header_and_phase()
             self._sync_composer_nav_visuals()
+            return True
+        return False
 
     def _invoke_shortcut(self, cb: Callable[[], str | None] | None) -> None:
         if cb is None:
@@ -2898,7 +2955,28 @@ class WorkbenchApp(App[str | None]):
         self._invoke_shortcut(self._on_cycle_web_search)
 
     def action_cycle_service_tier(self) -> None:
+        if self._on_cycle_service_tier is None:
+            self.set_toast("service tier n/a", duration_s=1.8)
+            return
         self._invoke_shortcut(self._on_cycle_service_tier)
+
+    def action_open_model_picker(self) -> None:
+        if self._open_sheet() is not None or self._suspended_for_shell:
+            return
+        self.run_worker(self._handle_slash_command("/models"), exclusive=False)
+
+    def action_paste_clipboard_image(self) -> None:
+        if self._open_sheet() is not None or not self._ui_mounted:
+            return
+        with suppress(NoMatches):
+            self.query_one("#live-composer", LiveComposer).paste_clipboard_image()
+
+    def action_clear_attachments(self) -> None:
+        if self._open_sheet() is not None or not self._ui_mounted:
+            return
+        with suppress(NoMatches):
+            if not self.query_one("#live-composer", LiveComposer).clear_attachments():
+                self.set_toast("no attachments to clear", duration_s=1.5)
 
     def action_toggle_multiline(self) -> None:
         self.multiline_mode = not self.multiline_mode
@@ -3015,13 +3093,14 @@ class WorkbenchApp(App[str | None]):
 
     async def _on_chord_timeout(self) -> None:
         self._chord_timer = None
-        if self._chord_matcher is None or not self._chord_matcher.is_pending:
-            return
-        miss = self._chord_matcher.flush_timeout(now=time.monotonic())
-        if miss is not None:
-            self.set_toast("", duration_s=0.0)
-            if self._open_sheet() is None and self._ui_mounted and not self._stopping:
-                await self._replay_chord_events(miss.buffered_events)
+        await flush_expired_chord(
+            self._chord_matcher,
+            clear_toast=lambda: self.set_toast("", duration_s=0.0),
+            can_replay=lambda: (
+                self._open_sheet() is None and self._ui_mounted and not self._stopping
+            ),
+            replay_events=self._replay_chord_events,
+        )
 
     @staticmethod
     def _is_composer_typing_key(event: events.Key) -> bool:
@@ -3054,32 +3133,81 @@ class WorkbenchApp(App[str | None]):
 
     async def _dispatch_plugin_shortcut(self, binding: PluginKeyBinding) -> None:
         """Dispatch a matched plugin shortcut without modifying the composer draft."""
-        if self._on_plugin_shortcut is not None:
-            await self._on_plugin_shortcut(binding)
-            return
-
-        cmd = binding.command
-        if self.is_turn_active:
-            from fast_agent.ui.live.slash_policy import classify_live_slash_input
-
-            policy = classify_live_slash_input(cmd, is_turn_active=True)
-            if policy == "IMMEDIATE":
-                await self._handle_slash_command(cmd)
-            else:
-                self.controller.enqueue_input(
-                    QueuedInputMessage(
-                        queue_id=f"q-{uuid.uuid4().hex[:8]}",
-                        text=cmd,
-                        source="user",
-                        sender=None,
-                    )
+        await dispatch_plugin_shortcut(
+            binding,
+            is_turn_running=self.is_turn_active,
+            on_plugin_shortcut=self._on_plugin_shortcut,
+            run_immediate_slash=self._handle_slash_command,
+            enqueue_command=lambda cmd: self.controller.enqueue_input(
+                QueuedInputMessage(
+                    queue_id=f"q-{uuid.uuid4().hex[:8]}",
+                    text=cmd,
+                    source="user",
+                    sender=None,
                 )
-                self.set_toast(f"{cmd} queued")
-            return
+            ),
+            notify_toast=self.set_toast,
+            run_idle_command=self._handle_slash_command,
+        )
 
-        await self._handle_slash_command(cmd)
+    def _dispatch_ctrl_x_action(self, action_name: str) -> None:
+        method = getattr(self, f"action_{action_name}", None)
+        if callable(method):
+            method()
+
+    def _handle_ctrl_x_prefix_event(self, event: events.Key) -> bool:
+        """Handle built-in ``Ctrl+X`` prefix and second key before plugin chords.
+
+        Returns True if ``event`` was consumed.
+        """
+        if self._ctrl_x_pending:
+            event.prevent_default()
+            event.stop()
+            if event.key in ("escape", "ctrl+g"):
+                self._set_ctrl_x_pending(False)
+                return True
+            second = normalize_ctrl_x_second_key(event.key, event.character)
+            self._set_ctrl_x_pending(False)
+            if second is not None:
+                spec = lookup_ctrl_x_spec(second)
+                if spec is not None:
+                    self._dispatch_ctrl_x_action(spec.action)
+                    return True
+                plugin_binding = lookup_ctrl_x_plugin_binding(self._plugin_keymap, second)
+                if plugin_binding is not None:
+                    self.run_worker(
+                        self._dispatch_plugin_shortcut(plugin_binding), exclusive=False
+                    )
+                    return True
+            disp = second or event.key
+            self.set_toast(f"^X {disp} undefined", duration_s=1.2)
+            return True
+
+        if event.key == "ctrl+x":
+            focused = self.focused
+            if (
+                isinstance(focused, _ComposerTextArea)
+                and focused.selection.start != focused.selection.end
+            ):
+                # Non-empty text selection in composer: let Ctrl+X pass through to TextArea cut.
+                return False
+            if self._chord_matcher is not None and self._chord_matcher.is_pending:
+                self._cancel_pending_chord()
+            self._set_ctrl_x_pending(True)
+            event.prevent_default()
+            event.stop()
+            return True
+        return False
 
     async def on_event(self, event: events.Event) -> None:
+        if (
+            isinstance(event, events.Paste)
+            and not event.is_forwarded
+            and self._ui_mounted
+            and self._open_sheet() is None
+            and self._ctrl_x_pending
+        ):
+            self._set_ctrl_x_pending(False)
         if (
             isinstance(event, events.Paste)
             and not event.is_forwarded
@@ -3102,7 +3230,19 @@ class WorkbenchApp(App[str | None]):
         ):
             if event.key == "enter":
                 self._last_composer_input_at = 0.0
-            if self._chord_matcher is not None and not self._replaying_chord:
+            bypass_chord_matcher = (
+                event.key == "ctrl+x"
+                and not self._ctrl_x_pending
+                and isinstance(self.focused, _ComposerTextArea)
+                and self.focused.selection.start != self.focused.selection.end
+            )
+            if not self._replaying_chord and self._handle_ctrl_x_prefix_event(event):
+                return
+            if (
+                self._chord_matcher is not None
+                and not self._replaying_chord
+                and not bypass_chord_matcher
+            ):
                 chord_key = self._textual_event_to_chord_key(event)
                 if chord_key is None and self._chord_matcher.is_pending:
                     miss = self._chord_matcher.force_flush()
@@ -3204,6 +3344,9 @@ class WorkbenchApp(App[str | None]):
         if sheet is not None:
             sheet.action_cancel()
             return
+        if self._ctrl_x_pending:
+            self._set_ctrl_x_pending(False)
+            return
         if self.shortcuts_open:
             self.close_shortcuts()
             return
@@ -3214,9 +3357,9 @@ class WorkbenchApp(App[str | None]):
             self.action_toggle_inspector()
             return
         if isinstance(self.focused, _EXPANDABLE_WIDGET_TYPES):
-            self.query_one("#live-composer", LiveComposer).focus_input()
+            self._return_from_nav_to_composer()
             return
-        if self.is_turn_active and self._cancel_active_turn():
+        if self.is_turn_active and not comp.text.strip() and self._cancel_active_turn():
             self.set_toast("cancelling turn...")
             return
         self.query_one("#live-composer", LiveComposer).focus_input()
@@ -3246,9 +3389,9 @@ class WorkbenchApp(App[str | None]):
             return
         composer = self.query_one("#live-composer", LiveComposer)
         if composer.text.strip():
-            composer.clear_text()
+            composer.clear_text(undoable=True)
             self._clear_draft_attachments_state(refresh=False)
-            self.set_toast("composer cleared")
+            self.set_toast("draft cleared · ctrl+z restores", duration_s=2.0)
             return
         now = time.monotonic()
         if now - self._last_ctrl_c_at <= 2.0:
@@ -3265,5 +3408,14 @@ class WorkbenchApp(App[str | None]):
             sheet.action_cancel()
             return
         composer = self.query_one("#live-composer", LiveComposer)
-        if not composer.text.strip():
-            self._request_exit("ctrl_d")
+        if composer.text.strip():
+            return
+        if self.is_turn_active or bool(self.store.queued_inputs):
+            now = time.monotonic()
+            if now - self._last_ctrl_d_at <= 2.0:
+                self._request_exit("ctrl_d")
+                return
+            self._last_ctrl_d_at = now
+            self.set_toast("ctrl+d again to exit", duration_s=2.0)
+            return
+        self._request_exit("ctrl_d")

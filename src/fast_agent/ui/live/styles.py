@@ -68,6 +68,7 @@ LIVE_STYLES: dict[str, str] = {
     "code.pill": "bright_black reverse",
     "pill.idle": "bright_black reverse",
     "pill.active": "bold cyan reverse",
+    "tab.active": "bold cyan underline",
     "tree.branch": "dim magenta",
     "needs_you": "reverse yellow",
     "diff.add": "green",
@@ -165,8 +166,15 @@ class GlyphSet:
     conduit_border_right: str = "▕"
     stream_cursor: str = "●"
     prompt: str = "❯"
+    prompt_multiline: str = "▎"
     queued_rail: str = "┋"
     menu_cursor: str = "›"
+    tab_cue: str = "⇥ tab"
+    dot_sep: str = " · "
+    arrow_up: str = "↑"
+    arrow_down: str = "↓"
+    arrow_right: str = "→"
+    ellipsis: str = "…"
 
 
 UNICODE_GLYPHS = GlyphSet(
@@ -230,8 +238,15 @@ ASCII_GLYPHS = GlyphSet(
     conduit_border_right="]",
     stream_cursor="*",
     prompt=">",
+    prompt_multiline="|",
     queued_rail=":",
     menu_cursor=">",
+    tab_cue="tab",
+    dot_sep=" . ",
+    arrow_up="^",
+    arrow_down="v",
+    arrow_right="->",
+    ellipsis="...",
 )
 
 
@@ -790,20 +805,17 @@ def highlight_python_ansi16(
     return text
 
 
-def highlight_code_ansi16(
+@functools.lru_cache(maxsize=64)
+def _highlight_code_ansi16_cached(
     code: str,
-    language: str | None = None,
-    *,
-    sandbox_functions: Collection[str] = (),
-    no_color: bool | None = None,
+    lang: str,
+    sandbox_fns_key: tuple[str, ...],
+    is_no_color: bool,
 ) -> Text:
-    """Highlight code fences using strictly ANSI-16 semantic styles."""
-    is_no_color = no_color_enabled() if no_color is None else no_color
-    lang = (language or "").strip().lower()
     if lang in ("py", "python", "python3"):
         return highlight_python_ansi16(
             code,
-            sandbox_functions=sandbox_functions,
+            sandbox_functions=sandbox_fns_key,
             no_color=is_no_color,
         )
     text = Text(code, no_wrap=False)
@@ -876,3 +888,168 @@ def highlight_code_ansi16(
     except Exception:
         return Text(code, no_wrap=False)
     return text
+
+
+def highlight_code_ansi16(
+    code: str,
+    language: str | None = None,
+    *,
+    sandbox_functions: Collection[str] = (),
+    no_color: bool | None = None,
+) -> Text:
+    """Highlight code fences using strictly ANSI-16 semantic styles."""
+    is_no_color = bool(no_color_enabled() if no_color is None else no_color)
+    lang = (language or "").strip().lower()
+    fns_key = tuple(sorted(sandbox_functions)) if sandbox_functions else ()
+    return _highlight_code_ansi16_cached(code, lang, fns_key, is_no_color).copy()
+
+
+def _python_indent_prefix(indents: tuple[str, ...]) -> str:
+    if not indents:
+        return ""
+    parts: list[str] = []
+    prev = ""
+    for ind in indents:
+        parts.append(f"{prev}if 1:\n")
+        prev = ind
+    parts.append(f"{prev}pass\n")
+    return "".join(parts)
+
+
+class IncrementalCodeHighlighter:
+    """Line-prefix cache for actively streaming code fences with exact output parity."""
+
+    def __init__(self) -> None:
+        self._config_key: tuple[str, tuple[str, ...], bool] | None = None
+        self._ckpt_src: str = ""
+        self._ckpt_lines: list[Text] = []
+        self._ckpt_indents: tuple[str, ...] = ()
+        self._full_src: str | None = None
+        self._full_lines: list[Text] = []
+
+    def render_lines(
+        self,
+        code: str,
+        language: str | None = None,
+        *,
+        sandbox_functions: Collection[str] = (),
+        no_color: bool = False,
+    ) -> list[Text]:
+        lang = (language or "").strip().lower()
+        fns_key = tuple(sorted(sandbox_functions)) if sandbox_functions else ()
+        cfg = (lang, fns_key, bool(no_color))
+        if self._config_key != cfg:
+            self._config_key = cfg
+            self._ckpt_src = ""
+            self._ckpt_lines = []
+            self._ckpt_indents = ()
+            self._full_src = None
+            self._full_lines = []
+
+        if self._full_src == code and self._full_lines:
+            return self._full_lines
+
+        if not code:
+            res = [Text("", no_wrap=False)]
+            self._full_src = code
+            self._full_lines = res
+            return res
+
+        if not code.startswith(self._ckpt_src):
+            self._ckpt_src = ""
+            self._ckpt_lines = []
+            self._ckpt_indents = ()
+
+        if no_color or not lang:
+            suffix = code[len(self._ckpt_src) :]
+            last_nl = suffix.rfind("\n")
+            if last_nl != -1:
+                completed = suffix[: last_nl + 1]
+                for raw_ln in completed.splitlines():
+                    self._ckpt_lines.append(Text(raw_ln, no_wrap=False))
+                self._ckpt_src += completed
+                suffix = suffix[last_nl + 1 :]
+            res = [*self._ckpt_lines, Text(suffix, no_wrap=False)]
+            self._full_src = code
+            self._full_lines = res
+            return res
+
+        if lang in ("diff", "patch", "mermaid", "mmd"):
+            suffix = code[len(self._ckpt_src) :]
+            suffix_lines = suffix.splitlines(keepends=True)
+            if len(suffix_lines) > 4:
+                comp_count = len(suffix_lines) - 1
+                comp_src = "".join(suffix_lines[:comp_count])
+                comp_hl = list(
+                    _highlight_code_ansi16_cached(
+                        comp_src.rstrip("\n"), lang, fns_key, no_color
+                    ).split("\n")
+                )
+                self._ckpt_lines.extend(comp_hl)
+                self._ckpt_src += comp_src
+                suffix = code[len(self._ckpt_src) :]
+            tail_hl = list(
+                _highlight_code_ansi16_cached(suffix, lang, fns_key, no_color).split("\n")
+            )
+            res = [*self._ckpt_lines, *tail_hl]
+            self._full_src = code
+            self._full_lines = res
+            return res
+
+        if lang in ("py", "python", "python3"):
+            suffix = code[len(self._ckpt_src) :]
+            syn = _python_indent_prefix(self._ckpt_indents)
+            syn_line_count = syn.count("\n")
+            full_in = syn + suffix
+            suffix_lines = suffix.splitlines(keepends=True)
+            if len(suffix_lines) > 8:
+                ind_stack: list[str] = []
+                last_safe_row = 0
+                last_safe_indents: tuple[str, ...] = ()
+                try:
+                    for tok in tokenize.generate_tokens(io.StringIO(full_in).readline):
+                        if tok.type == tokenize.INDENT:
+                            ind_stack.append(tok.string)
+                        elif tok.type == tokenize.DEDENT:
+                            if ind_stack:
+                                ind_stack.pop()
+                        elif tok.type == tokenize.NEWLINE:
+                            rel_row = tok.end[0] - syn_line_count
+                            if 1 <= rel_row <= len(suffix_lines) - 2 and suffix_lines[
+                                rel_row - 1
+                            ].endswith("\n"):
+                                last_safe_row = rel_row
+                                last_safe_indents = tuple(ind_stack)
+                except (tokenize.TokenError, IndentationError, SyntaxError):
+                    pass
+
+                if last_safe_row > 0:
+                    hl_all = highlight_python_ansi16(
+                        full_in,
+                        sandbox_functions=fns_key,
+                        no_color=no_color,
+                    ).split("\n")[syn_line_count:]
+                    self._ckpt_lines.extend(hl_all[:last_safe_row])
+                    self._ckpt_src += "".join(suffix_lines[:last_safe_row])
+                    self._ckpt_indents = last_safe_indents
+                    suffix = code[len(self._ckpt_src) :]
+                    syn = _python_indent_prefix(self._ckpt_indents)
+                    syn_line_count = syn.count("\n")
+                    full_in = syn + suffix
+
+            tail_lines = list(
+                highlight_python_ansi16(
+                    full_in,
+                    sandbox_functions=fns_key,
+                    no_color=no_color,
+                ).split("\n")[syn_line_count:]
+            )
+            res = [*self._ckpt_lines, *tail_lines]
+            self._full_src = code
+            self._full_lines = res
+            return res
+
+        res = list(_highlight_code_ansi16_cached(code, lang, fns_key, no_color).split("\n"))
+        self._full_src = code
+        self._full_lines = res
+        return res

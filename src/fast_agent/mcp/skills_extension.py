@@ -5,6 +5,7 @@ The pinned MCP SDK does not yet provide Skills Extension request/result types.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
 from mcp_types import (
@@ -14,8 +15,41 @@ from mcp_types import (
     Request,
     RequestParams,
     Resource,
+    ServerCapabilities,
 )
 from pydantic import BaseModel, ConfigDict, Field
+
+SKILLS_EXTENSION = "io.modelcontextprotocol/skills"
+
+
+def _extension_settings(capabilities: ServerCapabilities | None) -> Mapping[str, Any] | None:
+    if capabilities is None or not isinstance(capabilities.extensions, Mapping):
+        return None
+    settings = capabilities.extensions.get(SKILLS_EXTENSION)
+    return settings if isinstance(settings, Mapping) else None
+
+
+def server_supports_mcp_skills(capabilities: ServerCapabilities | None) -> bool:
+    """Whether the server declared the SEP-2640 MCP Skills extension."""
+    return _extension_settings(capabilities) is not None
+
+
+def server_supports_directory_read(capabilities: ServerCapabilities | None) -> bool:
+    """Whether the server declared the optional SEP-2640 directoryRead capability."""
+    settings = _extension_settings(capabilities)
+    return settings is not None and settings.get("directoryRead") is True
+
+
+def explicit_ttl_ms(result: CacheableResult) -> int | None:
+    """Return ``ttl_ms`` only when explicitly provided by the server (distinguishing ttlMs=0 from omitted)."""
+    if "ttl_ms" not in result.model_fields_set:
+        return None
+    return result.ttl_ms if result.ttl_ms >= 0 else 0
+
+
+def result_cache_scope(result: CacheableResult) -> Literal["public", "private"]:
+    """Return the normalized cache scope for a cacheable MCP skills result."""
+    return "public" if result.cache_scope == "public" else "private"
 
 
 class SkillResource(BaseModel):

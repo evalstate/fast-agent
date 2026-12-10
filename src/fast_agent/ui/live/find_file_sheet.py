@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal
 from rich.text import Text
 
 from fast_agent.ui.live.sheet_host import (
+    FilterListNav,
     InputEvent,
     KeyEvent,
     PasteEvent,
@@ -20,6 +21,7 @@ from fast_agent.ui.live.sheet_host import (
     SheetRow,
     SheetStep,
     TextEvent,
+    detail_scroll_delta,
 )
 from fast_agent.ui.live.styles import (
     highlight_code_ansi16,
@@ -33,6 +35,7 @@ from fast_agent.ui.prompt.path_index import (
     elide_path_segments,
     format_file_size,
 )
+from fast_agent.ui.sheet_hints import action_hint, list_hints
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -174,7 +177,7 @@ def _build_file_preview(
 
     # Binary check: NUL byte in sample or invalid UTF-8
     if b"\x00" in raw[:4096]:
-        summary = f"Binary file ({size_label or 'unknown size'}) — press Ctrl+A to attach as ^file:"
+        summary = f"Binary file ({size_label or 'unknown size'}) — press ctrl+a to attach as ^file:"
         return ((Text(summary, style=muted_s),), size_label)
 
     truncated = st.st_size > len(raw)
@@ -183,7 +186,7 @@ def _build_file_preview(
         decoded = decoder.decode(raw, final=not truncated)
     except UnicodeDecodeError:
         summary = (
-            f"Binary or non-UTF-8 file ({size_label or 'unknown size'}) — press Ctrl+A to attach"
+            f"Binary or non-UTF-8 file ({size_label or 'unknown size'}) — press ctrl+a to attach"
         )
         return ((Text(summary, style=muted_s),), size_label)
 
@@ -225,16 +228,38 @@ class FindFileSheet:
         no_color: bool = False,
     ) -> None:
         self._index = path_index
-        self._query = seed
+        self._nav = FilterListNav(query=seed, page_step=_PAGE_STEP, wrap=True)
         self._limit = max(1, limit)
         self._preview_lines = max(10, preview_lines)
         self._no_color = no_color
-        self._cursor: int = 0
         self._show_detail: bool = True
-        self._detail_scroll: int = 0
         self._matches: list[PathMatch] = []
         self._preview_cache: tuple[str, tuple[Text, ...], str] | None = None
         self._requery()
+
+    @property
+    def _query(self) -> str:
+        return self._nav.query
+
+    @_query.setter
+    def _query(self, value: str) -> None:
+        self._nav.query = value
+
+    @property
+    def _cursor(self) -> int:
+        return self._nav.cursor
+
+    @_cursor.setter
+    def _cursor(self, value: int) -> None:
+        self._nav.cursor = value
+
+    @property
+    def _detail_scroll(self) -> int:
+        return self._nav.detail_scroll
+
+    @_detail_scroll.setter
+    def _detail_scroll(self, value: int) -> None:
+        self._nav.detail_scroll = value
 
     @property
     def query(self) -> str:
@@ -337,11 +362,6 @@ class FindFileSheet:
             summary = f"{summary} · git {branch}" if branch else f"{summary} · git"
 
         detail = self._detail_for_selected()
-        hints = (
-            "↑↓ move · ⏎ insert #path · ^A attach ^file: · Alt+↑↓ scroll · ? hide preview · Esc"
-            if self._show_detail
-            else "↑↓ move · ⏎ insert #path · ^A attach ^file: · ? show preview · Esc"
-        )
         return SheetFrame(
             title="find file",
             summary=summary,
@@ -350,9 +370,16 @@ class FindFileSheet:
             query=self._query,
             query_placeholder="type to filter workspace files…",
             detail=detail,
-            hints=hints,
+            hints=list_hints(
+                enter="insert #path",
+                actions=(action_hint("ctrl+a", "attach ^file:"),),
+                detail="hide preview" if self._show_detail else "show preview",
+                show_scroll=self._show_detail,
+                has_query=bool(self._query),
+            ),
             empty_message="(no matching files)",
             tall=True,
+            fill_height=True,
         )
 
     def _pop_query_segment(self) -> None:
@@ -369,36 +396,45 @@ class FindFileSheet:
 
     def handle(self, event: InputEvent) -> SheetStep[FindFileResult | None] | None:
         if isinstance(event, TextEvent):
-            if event.text == "?":
+            if event.text == "?" and not self._query:
                 self._show_detail = not self._show_detail
                 return SheetStep()
             printable = "".join(ch for ch in event.text if ch.isprintable() and ch not in "\r\n")
             if printable:
                 self._query += printable
                 self._requery()
-                return SheetStep()
-            return None
+            return SheetStep()
 
         if isinstance(event, PasteEvent):
             cleaned = event.text.replace("\r", "").replace("\n", "").strip()
             if cleaned:
                 self._query += cleaned
                 self._requery()
-                return SheetStep()
-            return None
+            return SheetStep()
 
         if not isinstance(event, KeyEvent):
-            return None
+            return SheetStep()
 
         key = event.name
-        if key == "escape":
+        if key == "ctrl_c":
+            return SheetStep(done=True, result=None)
+
+        if key == "ctrl_d":
             if self._query:
-                self._query = ""
+                return SheetStep()
+            return SheetStep(done=True, result=None)
+
+        if key == "escape":
+            if self._nav.clear_query():
                 self._requery()
                 return SheetStep()
             return SheetStep(done=True, result=None)
 
-        if key in ("enter", "return"):
+        if key == "f1":
+            self._show_detail = not self._show_detail
+            return SheetStep()
+
+        if key == "enter":
             if not self._matches:
                 return SheetStep()
             rel = self._matches[self._cursor].entry.rel_path
@@ -419,73 +455,39 @@ class FindFileSheet:
                 result=FindFileResult(action="attach", path=rel, token=f"^file:{encoded} "),
             )
 
-        if key in ("up", "ctrl_p", "ctrl_k"):
-            if self._matches:
-                self._cursor = (self._cursor - 1) % len(self._matches)
-                self._detail_scroll = 0
+        if self._nav.handle_nav_key(
+            key,
+            len(self._matches),
+            extra_up=("ctrl_k",),
+            extra_down=("ctrl_j",),
+        ):
             return SheetStep()
 
-        if key in ("down", "ctrl_n", "ctrl_j"):
-            if self._matches:
-                self._cursor = (self._cursor + 1) % len(self._matches)
-                self._detail_scroll = 0
-            return SheetStep()
-
-        if key in ("page_up", "pageup"):
-            if self._matches:
-                self._cursor = max(0, self._cursor - _PAGE_STEP)
-                self._detail_scroll = 0
-            return SheetStep()
-
-        if key in ("page_down", "pagedown"):
-            if self._matches:
-                self._cursor = min(len(self._matches) - 1, self._cursor + _PAGE_STEP)
-                self._detail_scroll = 0
-            return SheetStep()
-
-        if key == "home":
-            if self._matches:
-                self._cursor = 0
-                self._detail_scroll = 0
-            return SheetStep()
-
-        if key == "end":
-            if self._matches:
-                self._cursor = len(self._matches) - 1
-                self._detail_scroll = 0
-            return SheetStep()
-
-        if key == "alt_down":
+        scroll_delta = detail_scroll_delta(event)
+        if scroll_delta is not None:
             if self._show_detail and self._matches:
-                self._detail_scroll += 1
-            return SheetStep()
-
-        if key == "alt_up":
-            if self._show_detail and self._detail_scroll > 0:
-                self._detail_scroll -= 1
-            return SheetStep()
-
-        if key == "backspace":
-            if self._query:
-                self._query = self._query[:-1]
-                self._requery()
-            return SheetStep()
-
-        if key == "ctrl_u":
-            if self._query:
-                self._query = ""
-                self._requery()
+                self._detail_scroll = max(0, self._detail_scroll + scroll_delta)
             return SheetStep()
 
         if key in ("ctrl_w", "alt_backspace"):
             self._pop_query_segment()
             return SheetStep()
 
-        if key in ("?", "question"):
-            self._show_detail = not self._show_detail
+        handled, mutated = self._nav.handle_filter_key(key, allow_ctrl_w=False)
+        if handled:
+            if mutated:
+                self._requery()
             return SheetStep()
 
-        return None
+        if key in ("?", "question"):
+            if not self._query:
+                self._show_detail = not self._show_detail
+            else:
+                self._query += "?"
+                self._requery()
+            return SheetStep()
+
+        return SheetStep()
 
 
 __all__ = [

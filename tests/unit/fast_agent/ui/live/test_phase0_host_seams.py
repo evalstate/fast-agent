@@ -26,6 +26,7 @@ from fast_agent.ui.live.sheet_host import (
     InteractiveSheet,
     KeyEvent,
     SheetFrame,
+    SheetHint,
     SheetRow,
     SheetStep,
 )
@@ -224,13 +225,15 @@ async def test_workbench_composer_tab_does_not_steal_focus_and_accept_preserves_
         inp = app.query_one("#composer-input")
         assert app.focused is inp
 
-        # Pressing Tab on empty composer must NOT steal focus to the transcript and opens completions
+        # Pressing Tab on empty composer with cards enters transcript nav; Esc returns to composer
         await pilot.press("tab")
         await pilot.pause()
+        assert app.focused is not inp
+        await pilot.press("escape")
+        await pilot.pause()
         assert app.focused is inp
-        assert composer.has_open_completion_menu() is True
 
-        # Clear any accepted cwd entry, type `/to`, press Tab to complete to `/tools `, then Ctrl+Z undoes!
+        # Type `/to`, press Tab to complete to `/tools `, then Ctrl+Z undoes!
         composer.clear_text()
         await pilot.press("/", "t", "o")
         await pilot.pause()
@@ -256,7 +259,7 @@ async def test_workbench_sheet_first_key_routing_delivers_priority_keys_to_sheet
                 title="Probe sheet",
                 rows=(SheetRow(key="a", label="Alpha"),),
                 cursor=0,
-                hints="ctrl+o open · esc close",
+                hints=(SheetHint("ctrl+o", "open"), SheetHint("esc", "close", 5)),
             )
 
         def handle(self, event: InputEvent) -> SheetStep[str | None] | None:
@@ -660,7 +663,7 @@ async def test_workbench_sheet_receives_keys_after_clicking_transcript_widget() 
                 title="Probe sheet",
                 rows=(SheetRow(key="a", label="Alpha"),),
                 cursor=0,
-                hints="esc close",
+                hints=(SheetHint("esc", "close", 5),),
             )
 
         def handle(self, event: InputEvent) -> SheetStep[str | None] | None:

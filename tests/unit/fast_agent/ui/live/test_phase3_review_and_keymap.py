@@ -54,6 +54,7 @@ from fast_agent.ui.live.sheet_host import (
     TextEvent,
     layout_frame,
 )
+from fast_agent.ui.sheet_hints import format_hints_plain
 from fast_agent.ui.tool_previews import build_tool_args_preview
 
 if TYPE_CHECKING:
@@ -691,12 +692,20 @@ def test_review_sheet_layout_at_120_72_and_40_cols() -> None:
         step = sheet.handle(ev)
         assert step is not None
 
+    # Tab / Shift+Tab are never list-cursor keys on ToolReviewSheet
+    cursor_before = sheet.cursor
+    sheet.handle(KeyEvent("tab"))
+    assert sheet.cursor == cursor_before
+    sheet.handle(KeyEvent("shift_tab"))
+    assert sheet.cursor == cursor_before
+
     # Note mode renders CARET_SENTINEL and single status glyph
     step_r = sheet.handle(TextEvent("r"))
     assert step_r is not None
     assert sheet.mode == "note"
     note_frame = sheet.frame()
     assert note_frame.input_value is not None
+    assert "esc back" in format_hints_plain(note_frame.hints)
     assert not note_frame.status.startswith(("● ", "✗ ", "◆ "))
     note_lines = layout_frame(note_frame, cols=120, max_rows=20)
     assert any(CARET_SENTINEL in ln.plain and has_caret for ln, has_caret in note_lines)
@@ -874,7 +883,11 @@ def test_review_preview_honesty_remote_and_shell_embedded_patch(tmp_path: Path) 
         "── embedded patch preview ──"
     )
     # Compound shell command also hides "a always" and rejects 'a'
-    assert "a always" not in sheet.frame().hints
+    browse_hints = format_hints_plain(sheet.frame().hints)
+    assert "a always" not in browse_hints
+    assert "ctrl+c" not in browse_hints
+    assert "ctrl+s" not in browse_hints
+    assert "esc cancel" in browse_hints
     step_a = sheet.handle(TextEvent("a"))
     assert step_a is not None and step_a.done is False
     assert sheet.frame().status_kind == "warning"
@@ -940,7 +953,8 @@ def test_review_sheet_ux_narrow_diff_note_layout_ctrl_c_and_single_rule_owner(
         cwd=tmp_path,
         no_color=True,
     )
-    assert sheet2.handle(KeyEvent("f9")) is None
+    step_f9 = sheet2.handle(KeyEvent("f9"))
+    assert step_f9 is not None and step_f9.done is False
     step_cc = sheet2.handle(KeyEvent("ctrl_c"))
     assert step_cc is not None and step_cc.done is True
     assert step_cc.result is not None
@@ -984,7 +998,7 @@ def test_plugin_keymap_rejects_bare_leaders_and_formats_continuations() -> None:
                 name="review", description="review", handler="a.py:f", key="c-x c-r"
             ),
             "ship": PluginCommandActionSpec(
-                name="ship", description="ship", handler="a.py:f", key="c-x s"
+                name="ship", description="ship", handler="a.py:f", key="c-x p"
             ),
         }
     )
@@ -997,7 +1011,7 @@ def test_plugin_keymap_rejects_bare_leaders_and_formats_continuations() -> None:
     assert isinstance(pending, ChordPending)
     assert pending.prefix_display == "ctrl+x"
     assert ("ctrl+r", "/review") in pending.continuations
-    assert ("s", "/ship") in pending.continuations
+    assert ("p", "/ship") in pending.continuations
     toast = format_chord_pending(pending, max_cols=72)
     assert "ctrl+x …" in toast
     assert "ctrl+r /review" in toast

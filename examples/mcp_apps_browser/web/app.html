@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Stateful Counter MCP App</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      body {
+        margin: 0;
+        padding: 20px;
+        background: #0f172a;
+        color: #e2e8f0;
+      }
+      .card {
+        max-width: 520px;
+        background: #1e293b;
+        border: 1px solid #334155;
+        border-radius: 12px;
+        padding: 20px;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 1.25rem;
+      }
+      .count {
+        font-size: 3rem;
+        font-weight: 700;
+        margin: 12px 0;
+        color: #38bdf8;
+      }
+      button {
+        background: #0284c7;
+        color: #fff;
+        border: 0;
+        border-radius: 8px;
+        padding: 10px 16px;
+        font-size: 0.95rem;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: wait;
+      }
+      dl {
+        display: grid;
+        grid-template-columns: auto 1fr;
+        gap: 6px 14px;
+        margin: 16px 0 0;
+        font-size: 0.85rem;
+      }
+      dt {
+        color: #94a3b8;
+      }
+      dd {
+        margin: 0;
+        font-family: ui-monospace, SFMono-Regular, monospace;
+        word-break: break-all;
+      }
+      .status {
+        margin-top: 12px;
+        font-size: 0.85rem;
+        color: #a7f3d0;
+      }
+      .status.error {
+        color: #fca5a5;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1 id="label">Counter App</h1>
+      <div class="count" id="count">--</div>
+      <button id="increment-btn" disabled>Increment Counter (+1)</button>
+      <dl>
+        <dt>Trigger Input</dt>
+        <dd id="trigger-input">waiting...</dd>
+        <dt>Server PID</dt>
+        <dd id="server-pid">--</dd>
+        <dt>Session ID</dt>
+        <dd id="session-id">--</dd>
+        <dt>Trigger Calls</dt>
+        <dd id="trigger-calls">--</dd>
+        <dt>App-Only Callbacks</dt>
+        <dd id="increment-calls">--</dd>
+      </dl>
+      <div class="status" id="status">Connecting to MCP Apps host...</div>
+    </div>
+    <script type="module" src="/src/app.ts"></script>
+  </body>
+</html>

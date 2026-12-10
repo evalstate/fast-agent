@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
 from rich.text import Text
 
@@ -13,6 +13,7 @@ from fast_agent.commands.tool_summaries import (
     ToolsListing,
     format_token_estimate,
 )
+from fast_agent.mcp.skills_extension import server_supports_directory_read
 from fast_agent.tools.tool_surface import LARGE_STUB_TOKENS
 from fast_agent.ui.events_picker import (
     SUBSCRIBED_GROUP,
@@ -21,23 +22,42 @@ from fast_agent.ui.events_picker import (
     EventsPickerManager,
     format_event_detail_text,
 )
+from fast_agent.ui.live.markdown import _wrap_cell_text
 from fast_agent.ui.live.sheet_host import (
+    FilterListNav,
     InputEvent,
     KeyEvent,
     PasteEvent,
     SheetDetail,
     SheetFrame,
+    SheetHint,
     SheetRow,
     SheetStep,
     SheetTab,
     TextEvent,
+    apply_single_line_edit_key,
+    detail_scroll_delta,
+    is_space_event,
+    step_list_cursor,
+    step_tab_index,
 )
 from fast_agent.ui.live.styles import (
     highlight_python_ansi16,
     resolve_glyph_set,
     resolve_style,
 )
+from fast_agent.ui.mcp_display import _has_transport_error
 from fast_agent.ui.prompt.attachment_tokens import restage_tool_mentions
+from fast_agent.ui.sheet_hints import (
+    PRIO_ACTION,
+    PRIO_NAV,
+    action_hint,
+    esc_hint,
+    esc_step_hint,
+    list_hints,
+    scroll_hint,
+    space_hint,
+)
 from fast_agent.ui.tool_capabilities import (
     Tier,
     ToolCapabilityModel,
@@ -63,6 +83,21 @@ _DETAIL_PAGE_STEP = 10
 _TIER_ORDER: tuple[Tier, ...] = ("sent", "callable", "searchable", "provider")
 
 
+def _smart_space_should_toggle(query: str, focus: Literal["filter", "list"]) -> bool:
+    """Return True when Space should toggle the current row instead of inserting a space."""
+    return not query or focus == "list" or query.endswith(" ")
+
+
+def _events_status_kind(message: str) -> Literal["info", "warning", "error"]:
+    """Classify an ``EventsPickerController`` / ``EventsPickerSheet`` status line."""
+    low = message.lower()
+    if low.startswith(("error:", "cannot poll ")) or "failed:" in low:
+        return "error"
+    if "not subscribable" in low or "not found" in low:
+        return "warning"
+    return "info"
+
+
 def _compact_tokens(tokens: int) -> str:
     if tokens >= 1000:
         return f"{tokens / 1000:.1f}k"
@@ -77,6 +112,11 @@ def _format_age(seconds: int) -> str:
     return f"{seconds // 3600}h"
 
 
+def _cache_age_seconds(fetched_at: float) -> int:
+    ref = time.time() if fetched_at > 1_000_000_000 else time.monotonic()
+    return max(0, int(ref - fetched_at))
+
+
 def _mcp_cache_badge(cache: ServerToolCacheState | None) -> str:
     if cache is None:
         return ""
@@ -87,7 +127,7 @@ def _mcp_cache_badge(cache: ServerToolCacheState | None) -> str:
     if cache.is_partial:
         return "◆ partial"
     if cache.fetched_at is not None:
-        age = max(0, int(time.time() - cache.fetched_at))
+        age = _cache_age_seconds(cache.fetched_at)
         return f"warm {_format_age(age)}"
     return cache.mode
 
@@ -143,14 +183,17 @@ class ToolCapabilitySheet:
             if entry.in_draft and entry.stageable and entry.python_name
         )
         self._staged: set[str] = set(self._initial_staged)
-        self._query = initial_query
         # When opened from a partial ^tool: mention (Alt+T), start with list focus so
         # Space immediately stages the top match while typing still appends to _query.
-        self._focus: Literal["filter", "list"] = (
+        initial_focus: Literal["filter", "list"] = (
             "filter" if (initial_query and replace_partial is None) else "list"
         )
+        self._nav = FilterListNav(
+            query=initial_query,
+            focus=initial_focus,
+            page_step=_PAGE_STEP,
+        )
         self._show_detail = True
-        self._detail_scroll = 0
         self._folded_groups: set[str] = {
             group.key
             for group in model.groups
@@ -161,7 +204,39 @@ class ToolCapabilitySheet:
 
         tabs = self._tabs()
         self._active_tab: str = self._default_tab_key(tabs)
-        self._cursor = self._first_leaf_index(self._visible_rows())
+        self._nav.cursor = self._first_leaf_index(self._visible_rows())
+
+    @property
+    def _query(self) -> str:
+        return self._nav.query
+
+    @_query.setter
+    def _query(self, value: str) -> None:
+        self._nav.query = value
+
+    @property
+    def _cursor(self) -> int:
+        return self._nav.cursor
+
+    @_cursor.setter
+    def _cursor(self, value: int) -> None:
+        self._nav.cursor = value
+
+    @property
+    def _detail_scroll(self) -> int:
+        return self._nav.detail_scroll
+
+    @_detail_scroll.setter
+    def _detail_scroll(self, value: int) -> None:
+        self._nav.detail_scroll = value
+
+    @property
+    def _focus(self) -> Literal["filter", "list"]:
+        return self._nav.focus
+
+    @_focus.setter
+    def _focus(self, value: Literal["filter", "list"]) -> None:
+        self._nav.focus = value
 
     @property
     def focus(self) -> Literal["filter", "list"]:
@@ -459,7 +534,13 @@ class ToolCapabilitySheet:
                 lines.extend(hl.split("\n"))
             if entry.description and entry.description not in entry.stub:
                 lines.append(Text(""))
-                lines.append(Text(entry.description, style=muted_s))
+                for para in entry.description.splitlines():
+                    stripped = para.strip()
+                    if not stripped:
+                        lines.append(Text(""))
+                        continue
+                    for chunk in _wrap_cell_text(Text(stripped), 64):
+                        lines.append(Text(chunk.plain, style=muted_s))
 
             return SheetDetail(
                 lines=tuple(lines),
@@ -490,11 +571,12 @@ class ToolCapabilitySheet:
                     )
                 )
             if tool_names:
-                lines.append(Text(f"provides {' · '.join(tool_names)}", style=text_s))
+                for chunk in _wrap_cell_text(Text(f"provides {' · '.join(tool_names)}"), 64):
+                    lines.append(Text(chunk.plain, style=text_s))
             lines.append(Text(""))
             action_word = "disables" if enabled else "enables"
             lines.append(
-                Text(f"Ctrl+E {action_word} plugin tools (saved to config).", style=muted_s)
+                Text(f"ctrl+e {action_word} plugin tools (saved to config).", style=muted_s)
             )
             return SheetDetail(
                 lines=tuple(lines),
@@ -514,7 +596,7 @@ class ToolCapabilitySheet:
                 if cache.list_tag:
                     lines.append(Text(f"list_tag   {cache.list_tag}", style=text_s))
                 if cache.fetched_at is not None:
-                    age = max(0, int(time.time() - cache.fetched_at))
+                    age = _cache_age_seconds(cache.fetched_at)
                     lines.append(Text(f"fetched    {_format_age(age)} ago", style=text_s))
                 lines.append(
                     Text(
@@ -525,7 +607,7 @@ class ToolCapabilitySheet:
                 if cache.last_event:
                     lines.append(Text(f"last       {cache.last_event}", style=muted_s))
             lines.append(Text(""))
-            lines.append(Text("Ctrl+R refreshes this server's tool cache.", style=muted_s))
+            lines.append(Text("ctrl+r refreshes this server's tool cache.", style=muted_s))
             return SheetDetail(
                 lines=tuple(lines),
                 title=f"{group.key} · mcp",
@@ -594,52 +676,58 @@ class ToolCapabilitySheet:
         )
         return preview or None
 
-    def _build_hints(self, cur: _DisplayRow | None) -> str:
-        space_will_toggle = self._query == "" or self._focus == "list" or self._query.endswith(" ")
+    def _build_hints(self, cur: _DisplayRow | None) -> tuple[SheetHint, ...]:
         on_group = cur is not None and cur.entry is None
+        legacy_explore_close = self._legacy_mode and self._intent == "explore" and not self._staged
         non_stageable_explore = (
-            self._intent == "explore"
+            not self._legacy_mode
+            and self._intent == "explore"
             and self._staged == self._initial_staged
-            and cur is not None
-            and cur.entry is not None
-            and not cur.entry.stageable
+            and (cur is None or (cur.entry is not None and not cur.entry.stageable))
         )
         turn_active = self._turn_active()
 
-        parts: list[str] = []
         if on_group:
-            parts.append("Space/Enter fold")
-        elif not non_stageable_explore:
-            if space_will_toggle:
-                parts.append("Space toggle")
-            else:
-                parts.append("Space ␣ next word")
-                parts.append("Ctrl+Space toggle")
-        parts.append("↑↓ move")
-        parts.append("←→ tier")
-        parts.append("? pane" if self._show_detail else "? inspect")
-        if self._show_detail:
-            parts.append("Alt+↑↓ scroll")
+            enter_verb = "fold"
+        elif legacy_explore_close:
+            enter_verb = "close"
+        elif non_stageable_explore:
+            enter_verb = "detail"
+        else:
+            enter_verb = "apply"
+
+        space_item: SheetHint | None = None
+        if cur is not None and (on_group or not non_stageable_explore):
+            verb = "fold" if on_group else "toggle"
+            space_item = (
+                space_hint(verb)
+                if (self._legacy_mode or _smart_space_should_toggle(self._query, self._focus))
+                else action_hint("ctrl+space", verb, priority=PRIO_ACTION)
+            )
+        actions: list[SheetHint] = []
         if cur is not None:
             if cur.group.kind == "plugin":
-                if turn_active:
-                    parts.append("Ctrl+E after turn")
-                else:
-                    enabled = cur.group.plugin.enabled if cur.group.plugin is not None else True
-                    parts.append("Ctrl+E disable tools" if enabled else "Ctrl+E enable tools")
+                enabled = cur.group.plugin.enabled if cur.group.plugin is not None else True
+                actions.append(
+                    action_hint(
+                        "ctrl+e",
+                        "after turn"
+                        if turn_active
+                        else ("disable tools" if enabled else "enable tools"),
+                    )
+                )
             elif cur.group.kind == "mcp":
-                parts.append("Ctrl+R after turn" if turn_active else "Ctrl+R refresh cache")
-        if on_group:
-            pass
-        elif non_stageable_explore:
-            parts.append("Enter close")
-        else:
-            parts.append("Enter apply")
-        if self._query:
-            parts.append("Esc clear")
-        else:
-            parts.append("Esc")
-        return " · ".join(parts)
+                actions.append(
+                    action_hint("ctrl+r", "after turn" if turn_active else "refresh cache")
+                )
+        return list_hints(
+            enter=enter_verb,
+            space=space_item,
+            actions=actions,
+            detail=True,
+            show_scroll=self._show_detail and not self._legacy_mode,
+            has_query=bool(self._query),
+        )
 
     def frame(self) -> SheetFrame:
         visible = self._visible_rows()
@@ -648,7 +736,7 @@ class ToolCapabilitySheet:
         cur = visible[cursor] if visible else None
 
         raw_tabs = self._tabs()
-        tabs = tuple(SheetTab(label=f"{k} {cnt}", key=k) for k, cnt in raw_tabs)
+        tabs = tuple(SheetTab(label=k, badge=str(cnt), key=k) for k, cnt in raw_tabs)
         active_tab = self._active_tab_index(raw_tabs)
         detail = self._build_detail(cur)
 
@@ -675,8 +763,8 @@ class ToolCapabilitySheet:
             detail=frame_detail,
             echo=self._build_echo(),
             echo_label="draft",
-            focus=cast("Any", self._focus),
             tall=True,
+            fill_height=True,
         )
 
     def _toggle_current(self) -> None:
@@ -696,7 +784,7 @@ class ToolCapabilitySheet:
         entry = cur.entry
         if not entry.stageable or not entry.python_name:
             if not entry.enabled:
-                self._status = f"{entry.name} is disabled · Ctrl+E on {entry.source} to enable"
+                self._status = f"{entry.name} is disabled · ctrl+e on {entry.source} to enable"
             elif entry.tier == "provider":
                 self._status = f"{entry.name} is a provider-hosted tool"
             else:
@@ -715,11 +803,8 @@ class ToolCapabilitySheet:
         self._status_kind = "info"
         self._focus = "list"
 
-    def _should_space_toggle(self) -> bool:
-        return self._query == "" or self._focus == "list" or self._query.endswith(" ")
-
     def _handle_space(self) -> None:
-        if self._should_space_toggle():
+        if _smart_space_should_toggle(self._query, self._focus):
             self._toggle_current()
         else:
             self._query += " "
@@ -737,39 +822,40 @@ class ToolCapabilitySheet:
 
         if isinstance(event, PasteEvent):
             clean = " ".join(event.text.splitlines()).strip()
-            if clean:
-                self._query += clean
-                self._focus = "filter"
+            if self._nav.append_query(clean):
                 self._cursor = self._first_leaf_index(self._visible_rows())
-                self._detail_scroll = 0
             return SheetStep()
 
         if isinstance(event, TextEvent):
             for ch in event.text:
-                if ch == "?":
+                if ch == "?" and not self._query:
                     self._show_detail = not self._show_detail
                     self._detail_scroll = 0
                 elif ch == " ":
                     self._handle_space()
-                elif ch.isprintable():
-                    self._query += ch
-                    self._focus = "filter"
+                elif ch.isprintable() and self._nav.append_query(ch):
                     self._cursor = self._first_leaf_index(self._visible_rows())
-                    self._detail_scroll = 0
             return SheetStep()
 
         if not isinstance(event, KeyEvent):
             return SheetStep()
 
         name = event.name
-        if name in ("escape", "ctrl_c", "ctrl_d"):
-            if name == "escape" and self._query:
-                self._query = ""
-                self._focus = "list"
-                self._cursor = self._first_leaf_index(self._visible_rows())
-                self._detail_scroll = 0
+        if name == "ctrl_c":
+            return SheetStep(done=True, result=None)
+        if name == "ctrl_d":
+            if self._query:
                 return SheetStep()
             return SheetStep(done=True, result=None)
+        if name == "escape":
+            if self._nav.clear_query():
+                self._cursor = self._first_leaf_index(self._visible_rows())
+                return SheetStep()
+            return SheetStep(done=True, result=None)
+        if name == "f1":
+            self._show_detail = not self._show_detail
+            self._detail_scroll = 0
+            return SheetStep()
 
         if name == "ctrl_space":
             self._toggle_current()
@@ -782,87 +868,30 @@ class ToolCapabilitySheet:
                 self._handle_space()
             return SheetStep()
 
-        if name in ("tab", "right"):
-            tabs = self._tabs()
-            if tabs:
-                cur_idx = self._active_tab_index(tabs)
-                self._active_tab = tabs[(cur_idx + 1) % len(tabs)][0]
-                self._cursor = self._first_leaf_index(self._visible_rows())
-                self._detail_scroll = 0
+        tabs = self._tabs()
+        if (next_tab := step_tab_index(self._active_tab_index(tabs), len(tabs), event)) is not None:
+            self._active_tab = tabs[next_tab][0]
+            self._cursor = self._first_leaf_index(self._visible_rows())
+            self._detail_scroll = 0
             return SheetStep()
 
-        if name in ("shift_tab", "left"):
-            tabs = self._tabs()
-            if tabs:
-                cur_idx = self._active_tab_index(tabs)
-                self._active_tab = tabs[(cur_idx - 1) % len(tabs)][0]
-                self._cursor = self._first_leaf_index(self._visible_rows())
-                self._detail_scroll = 0
-            return SheetStep()
-
-        if name == "alt_up":
-            self._detail_scroll = max(0, self._detail_scroll - _DETAIL_LINE_STEP)
-            return SheetStep()
-        if name == "alt_down":
-            self._detail_scroll += _DETAIL_LINE_STEP
-            return SheetStep()
-        if name in ("alt_pageup", "alt_page_up"):
-            self._detail_scroll = max(0, self._detail_scroll - _DETAIL_PAGE_STEP)
-            return SheetStep()
-        if name in ("alt_pagedown", "alt_page_down"):
-            self._detail_scroll += _DETAIL_PAGE_STEP
+        scroll_delta = detail_scroll_delta(
+            event,
+            line_step=_DETAIL_LINE_STEP,
+            page_step=_DETAIL_PAGE_STEP,
+        )
+        if scroll_delta is not None:
+            self._detail_scroll = max(0, self._detail_scroll + scroll_delta)
             return SheetStep()
 
         visible = self._visible_rows()
-        if name in ("up", "ctrl_p"):
-            if visible:
-                self._cursor = max(0, self._clamped_cursor(visible) - 1)
-            self._detail_scroll = 0
-            self._focus = "list"
-            return SheetStep()
-        if name in ("down", "ctrl_n"):
-            if visible:
-                self._cursor = min(len(visible) - 1, self._clamped_cursor(visible) + 1)
-            self._detail_scroll = 0
-            self._focus = "list"
-            return SheetStep()
-        if name in ("pageup", "page_up"):
-            if visible:
-                self._cursor = max(0, self._clamped_cursor(visible) - _PAGE_STEP)
-            self._detail_scroll = 0
-            self._focus = "list"
-            return SheetStep()
-        if name in ("pagedown", "page_down"):
-            if visible:
-                self._cursor = min(len(visible) - 1, self._clamped_cursor(visible) + _PAGE_STEP)
-            self._detail_scroll = 0
-            self._focus = "list"
-            return SheetStep()
-        if name == "home":
-            self._cursor = 0
-            self._detail_scroll = 0
-            self._focus = "list"
-            return SheetStep()
-        if name == "end":
-            if visible:
-                self._cursor = len(visible) - 1
-            self._detail_scroll = 0
-            self._focus = "list"
+        if self._nav.handle_nav_key(name, len(visible)):
             return SheetStep()
 
-        if name == "backspace":
-            if self._query:
-                self._query = self._query[:-1]
+        handled, mutated = self._nav.handle_filter_key(name)
+        if handled:
+            if mutated:
                 self._cursor = self._first_leaf_index(self._visible_rows())
-                self._detail_scroll = 0
-            self._focus = "filter" if self._query else "list"
-            return SheetStep()
-
-        if name == "ctrl_u":
-            self._query = ""
-            self._focus = "list"
-            self._cursor = self._first_leaf_index(self._visible_rows())
-            self._detail_scroll = 0
             return SheetStep()
 
         if name == "ctrl_e":
@@ -1010,6 +1039,7 @@ class EventsPickerSheet:
         )
         self.state = self.controller.state
         self._show_preview = False
+        self._focus: Literal["filter", "list"] = "list"
         self._finish_callback: Callable[[EventsPickerResult | None], None] | None = None
 
     def set_finish_callback(self, cb: Callable[[EventsPickerResult | None], None]) -> None:
@@ -1018,12 +1048,73 @@ class EventsPickerSheet:
     def on_effect_error(self, exc: Exception) -> None:
         self.state.status_message = f"Error: {exc}"
 
+    def _build_hints(self) -> tuple[SheetHint, ...]:
+        st, cur = self.state, self.state.current
+        enter_verb: str | None = None
+        if cur is None or cur.is_subscribed:
+            enter_verb = "close"
+        elif cur.is_subscribable:
+            enter_verb = "prefill" if cur.required_args else "subscribe"
+
+        space_verb = (
+            "unsub"
+            if (cur is not None and cur.is_active and cur.subscription is not None)
+            else (
+                "sub"
+                if (
+                    cur is not None
+                    and cur.kind == "available"
+                    and cur.is_subscribable
+                    and not cur.required_args
+                )
+                else None
+            )
+        )
+        space_item = (
+            (
+                space_hint(space_verb)
+                if _smart_space_should_toggle(st.query, self._focus)
+                else action_hint("ctrl+space", space_verb, priority=PRIO_ACTION)
+            )
+            if space_verb is not None
+            else None
+        )
+        actions: list[SheetHint] = []
+        if (
+            not st.query
+            and cur is not None
+            and cur.is_subscribed
+            and cur.subscription is not None
+            and cur.is_active
+        ):
+            actions.append(action_hint("w", "wake"))
+            if cur.is_pollable or cur.descriptor is None:
+                actions.append(action_hint("p", "poll"))
+        return list_hints(
+            enter=enter_verb,
+            space=space_item,
+            actions=actions,
+            detail=True,
+            has_query=bool(st.query),
+        )
+
     def frame(self) -> SheetFrame:
         st = self.state
-        tabs = " ".join(
-            f"[{g}]" if idx == (st.group_index % len(st.groups)) else g
-            for idx, g in enumerate(st.groups)
+        tabs = tuple(
+            SheetTab(
+                label=g,
+                badge=str(
+                    len(
+                        st.subscriptions
+                        if g == SUBSCRIBED_GROUP
+                        else st.available_by_server.get(g, ())
+                    )
+                ),
+                key=g,
+            )
+            for g in st.groups
         )
+        active_tab = st.group_index % len(st.groups) if st.groups else 0
         visible = st.visible
         rows: list[SheetRow] = []
         for idx, item in enumerate(visible):
@@ -1070,21 +1161,25 @@ class EventsPickerSheet:
             preview = tuple(detail_lines[:6])
 
         empty_msg = (
-            "no subscriptions yet — press Tab to browse server events"
+            "no subscriptions yet — press tab to browse server events"
             if st.group == SUBSCRIBED_GROUP and not st.query
             else "no matching events"
         )
         return SheetFrame(
             title="events",
-            summary=f"{tabs} · {len(visible)} shown",
+            summary=f"{len(visible)} shown",
+            tabs=tabs,
+            active_tab=active_tab,
             query=st.query,
             query_placeholder="type to filter events…",
             rows=tuple(rows),
             cursor=st.cursor,
             preview=preview,
             status=st.status_message,
-            hints="↑↓ move · Tab group · Space sub/unsub · w wake · p poll · ? detail · Enter · Esc",
+            status_kind=_events_status_kind(st.status_message),
+            hints=self._build_hints(),
             empty_message=empty_msg,
+            fill_height=True,
         )
 
     def _space_step(self, item: EventsPickerItem) -> SheetStep[EventsPickerResult | None]:
@@ -1096,7 +1191,7 @@ class EventsPickerSheet:
                 self.state.status_message = f"{item.name} is not subscribable"
                 return SheetStep()
             if item.required_args:
-                self.state.status_message = "press Enter to fill required arguments in prompt"
+                self.state.status_message = "press enter to fill required arguments in prompt"
                 return SheetStep()
 
             async def _sub() -> None:
@@ -1105,48 +1200,68 @@ class EventsPickerSheet:
             return SheetStep(effect=_sub)
         return SheetStep()
 
+    def _handle_space(self) -> SheetStep[EventsPickerResult | None]:
+        st = self.state
+        if _smart_space_should_toggle(st.query, self._focus):
+            self._focus = "list"
+            return self._space_step(st.current) if st.current is not None else SheetStep()
+        st.type_text(" ")
+        self._focus = "filter"
+        return SheetStep()
+
     def handle(self, event: InputEvent) -> SheetStep[EventsPickerResult | None] | None:
         st = self.state
         if isinstance(event, PasteEvent):
             clean = " ".join(event.text.splitlines()).strip()
             if clean:
                 st.type_text(clean)
+                self._focus = "filter"
             return SheetStep()
 
         if isinstance(event, TextEvent):
-            ch = event.text
-            if ch == "?":
-                self._show_preview = not self._show_preview
-                return SheetStep()
-            if ch == " ":
-                if st.current is not None:
-                    return self._space_step(st.current)
-                return SheetStep()
-            if (
-                not st.query
-                and st.current is not None
-                and st.current.is_subscribed
-                and st.current.subscription is not None
-            ):
-                sub = st.current.subscription
-                if ch == "x":
-                    return SheetStep(effect=lambda: self.controller.unsubscribe_item(sub.key))
-                if st.current.is_active:
-                    if ch == "w":
-                        return SheetStep(effect=lambda: self.controller.toggle_wake_item(sub))
-                    if ch == "p":
+            for ch in event.text:
+                if ch == "?" and not st.query:
+                    self._show_preview = not self._show_preview
+                elif ch == " ":
+                    step = self._handle_space()
+                    if step.effect is not None or step.done:
+                        return step
+                elif (
+                    not st.query
+                    and st.current is not None
+                    and st.current.is_subscribed
+                    and st.current.subscription is not None
+                    and ch in ("x", "w", "p")
+                ):
+                    sub = st.current.subscription
+                    if ch == "x":
+                        return SheetStep(effect=lambda: self.controller.unsubscribe_item(sub.key))
+                    if st.current.is_active:
+                        if ch == "w":
+                            return SheetStep(effect=lambda: self.controller.toggle_wake_item(sub))
                         self.controller.poll_item(sub)
                         return SheetStep()
-            if ch.isprintable() and not ch.isspace():
-                st.type_text(ch)
+                elif ch.isprintable() and not ch.isspace():
+                    st.type_text(ch)
+                    self._focus = "filter"
             return SheetStep()
 
         name = event.name
-        if name in ("escape", "ctrl_c", "ctrl_d"):
-            if name == "escape" and st.query:
-                st.clear_query()
+        if name == "ctrl_c":
+            return SheetStep(done=True, result=None)
+        if name == "ctrl_d":
+            if st.query:
                 return SheetStep()
             return SheetStep(done=True, result=None)
+        if name == "escape":
+            if st.query:
+                st.clear_query()
+                self._focus = "list"
+                return SheetStep()
+            return SheetStep(done=True, result=None)
+        if name == "f1":
+            self._show_preview = not self._show_preview
+            return SheetStep()
         if name == "enter":
             action, payload = st.enter_action()
             if action == "close":
@@ -1163,73 +1278,116 @@ class EventsPickerSheet:
 
                 return SheetStep(effect=_sub_and_finish)
             return SheetStep()
+        if name == "ctrl_space":
+            self._focus = "list"
+            return self._space_step(st.current) if st.current is not None else SheetStep()
         if name == "space":
-            if st.current is not None:
-                return self._space_step(st.current)
-            return SheetStep()
+            return self._handle_space()
         if name == "delete":
-            if (
-                st.current is not None
-                and st.current.is_subscribed
-                and st.current.subscription is not None
-            ):
+            if st.current and st.current.is_subscribed and st.current.subscription:
                 sub_key = st.current.subscription.key
                 return SheetStep(effect=lambda: self.controller.unsubscribe_item(sub_key))
             return SheetStep()
-        if name in ("tab", "right"):
-            if name == "tab" or not st.query:
-                st.cycle_group(1)
+        cur_tab = st.group_index % len(st.groups) if st.groups else 0
+        if (next_tab := step_tab_index(cur_tab, len(st.groups), event)) is not None:
+            st.group_index = next_tab
+            st.cursor = 0
+            self._focus = "list"
             return SheetStep()
-        if name in ("shift_tab", "left"):
-            if name == "shift_tab" or not st.query:
-                st.cycle_group(-1)
-            return SheetStep()
-        if name == "up":
-            st.move(-1)
-            return SheetStep()
-        if name == "down":
-            st.move(1)
-            return SheetStep()
-        if name == "pageup":
-            st.move(-_PAGE_STEP)
-            return SheetStep()
-        if name == "pagedown":
-            st.move(_PAGE_STEP)
-            return SheetStep()
-        if name == "home":
-            st.move_to(0)
-            return SheetStep()
-        if name == "end":
-            st.move_to(max(0, len(st.visible) - 1))
+        new_cursor = step_list_cursor(st.cursor, len(st.visible), name, page_step=_PAGE_STEP)
+        if new_cursor is not None:
+            st.move_to(new_cursor)
+            self._focus = "list"
             return SheetStep()
         if name == "backspace":
             st.backspace()
+            self._focus = "filter" if st.query else "list"
             return SheetStep()
         if name == "ctrl_u":
             st.clear_query()
+            self._focus = "list"
+            return SheetStep()
+        if name == "ctrl_w":
+            edited = apply_single_line_edit_key(st.query, len(st.query), "ctrl_w")
+            if edited is not None:
+                new_q, _, _ = edited
+                if new_q != st.query:
+                    st.clear_query()
+                    if new_q:
+                        st.type_text(new_q)
+            self._focus = "filter" if st.query else "list"
             return SheetStep()
         return SheetStep()
 
 
-def _server_detail_lines(status: ServerStatus) -> list[tuple[str, str]]:
-    """Build compact ``(label, meta)`` child rows when a server row is unfolded in the menu."""
-    details: list[tuple[str, str]] = []
-    if status.error_message:
-        details.append(("error", status.error_message.strip()))
+@dataclass(frozen=True, slots=True)
+class _ServerChildRow:
+    """Actionable unfolded child row under one MCP server in ``McpServerSheet``."""
 
-    impl_parts: list[str] = []
+    label: str
+    meta: str
+    action: Literal["connection", "activity", "events", "skills"]
+    trail_key: str
+    is_error: bool = False
+
+
+def _server_detail_rows(
+    status: ServerStatus,
+    *,
+    template_expected: bool = False,
+) -> list[_ServerChildRow]:
+    """Build meaningful, actionable child rows when a server row is unfolded in ``/mcp``."""
+    from fast_agent.ui.live.mcp_inspector import summarize_mcp_capabilities
+
+    details: list[_ServerChildRow] = []
+    if status.error_message:
+        details.append(
+            _ServerChildRow(
+                label="error",
+                meta=status.error_message.strip(),
+                action="connection",
+                trail_key="i",
+                is_error=True,
+            )
+        )
+
+    conn_parts: list[str] = []
     if status.implementation_name:
         impl = status.implementation_name
         if status.implementation_version:
             impl = f"{impl} {status.implementation_version}"
-        impl_parts.append(impl)
+        conn_parts.append(impl)
     if status.protocol_version:
-        impl_parts.append(f"mcp {status.protocol_version}")
+        conn_parts.append(f"mcp {status.protocol_version}")
+    if status.protocol_era:
+        conn_parts.append(status.protocol_era)
     if status.session_id and status.protocol_era != "modern":
         short_sid = status.session_id[:14] + ("…" if len(status.session_id) > 14 else "")
-        impl_parts.append(f"session {short_sid}")
-    if impl_parts:
-        details.append(("server", " · ".join(impl_parts)))
+        conn_parts.append(f"session {short_sid}")
+    if status.auth_mode:
+        conn_parts.append(status.auth_mode)
+    if not conn_parts and status.endpoint:
+        conn_parts.append(status.endpoint)
+    if conn_parts:
+        details.append(
+            _ServerChildRow(
+                label="connection",
+                meta=" · ".join(conn_parts),
+                action="connection",
+                trail_key="i",
+            )
+        )
+
+    cap_summary = summarize_mcp_capabilities(status, template_expected=template_expected)
+    if cap_summary:
+        details.append(
+            _ServerChildRow(
+                label="capabilities",
+                meta=cap_summary,
+                action="connection",
+                trail_key="i",
+            )
+        )
 
     total_calls = sum(status.call_counts.values()) if status.call_counts else 0
     health_parts: list[str] = [f"calls: {total_calls}"]
@@ -1244,37 +1402,67 @@ def _server_detail_lines(status: ServerStatus) -> list[tuple[str, str]]:
         ok_n = status.ping_ok_count or 0
         fail_n = status.ping_fail_count or 0
         health_parts.append(f"ping: {ok_n} ok / {fail_n} fail")
-    details.append(("activity", " · ".join(health_parts)))
-
-    policy_parts: list[str] = []
-    if status.instructions_available:
-        state_w = (
-            "included" if status.instructions_included or status.instructions_enabled else "off"
+    details.append(
+        _ServerChildRow(
+            label="activity",
+            meta=" · ".join(health_parts),
+            action="activity",
+            trail_key="a",
         )
-        policy_parts.append(f"instructions: {state_w}")
-    if status.roots_configured:
-        policy_parts.append(f"roots: {status.roots_count or 0}")
-    if status.elicitation_mode and status.elicitation_mode != "none":
-        policy_parts.append(f"elicitation: {status.elicitation_mode}")
-    if status.sampling_mode and status.sampling_mode != "none":
-        policy_parts.append(f"sampling: {status.sampling_mode}")
-    if policy_parts:
-        details.append(("client", " · ".join(policy_parts)))
+    )
 
     if (
         status.mcp_events_subscriptions is not None
         and status.mcp_events_subscriptions.has_subscriptions
     ):
         ev = status.mcp_events_subscriptions
-        details.append(("events", f"{ev.active_count} active subscription(s)"))
+        sub_word = "subscription" if ev.active_count == 1 else "subscriptions"
+        ev_meta = f"{ev.active_count} active {sub_word}"
+        if ev.delivered_count:
+            ev_meta += f" · {ev.delivered_count} delivered"
+        details.append(
+            _ServerChildRow(
+                label="events",
+                meta=ev_meta,
+                action="events",
+                trail_key="e",
+            )
+        )
     elif status.mcp_events_enabled:
-        details.append(("events", "available"))
+        details.append(
+            _ServerChildRow(
+                label="events",
+                meta="available",
+                action="events",
+                trail_key="e",
+            )
+        )
+
+    if status.mcp_skills_enabled:
+        sk_base = (
+            f"{status.skills_count} live at runtime"
+            if status.skills_count is not None
+            else "live at runtime"
+        )
+        sk_meta = (
+            f"{sk_base} · directoryRead"
+            if server_supports_directory_read(status.server_capabilities)
+            else sk_base
+        )
+        details.append(
+            _ServerChildRow(
+                label="skills",
+                meta=sk_meta,
+                action="skills",
+                trail_key="s",
+            )
+        )
 
     return details
 
 
 class McpServerSheet:
-    """Calm full-width ``/mcp`` server menu with ``a`` / ``activity`` full-pane technical view."""
+    """Full-width ``/mcp`` server menu with split ``connection`` and ``activity`` detail views."""
 
     def __init__(
         self,
@@ -1293,24 +1481,25 @@ class McpServerSheet:
         self._expanded: set[str] = {
             name
             for name, st in self._statuses.items()
-            if st.is_connected is False or bool(st.error_message)
+            if st.is_connected is False or bool(st.error_message) or _has_transport_error(st)
         }
         self._cursor = 0
-        self._view: Literal["list", "activity"] = "list"
+        self._view: Literal["list", "connection", "activity"] = "list"
         self._detail_scroll = 0
+        self._last_cols = 120
         self._status_msg = ""
         self._status_kind: Literal["info", "warning", "error"] = "info"
 
-    def _visible_entries(self) -> list[tuple[str, ServerStatus, tuple[str, str] | None]]:
-        out: list[tuple[str, ServerStatus, tuple[str, str] | None]] = []
+    def _visible_entries(self) -> list[tuple[str, ServerStatus, _ServerChildRow | None]]:
+        out: list[tuple[str, ServerStatus, _ServerChildRow | None]] = []
         for name, st in self._statuses.items():
             out.append((name, st, None))
             if name in self._expanded:
-                for det in _server_detail_lines(st):
+                for det in _server_detail_rows(st, template_expected=self._template_expected):
                     out.append((name, st, det))
         return out
 
-    def _current_entry(self) -> tuple[str, ServerStatus, tuple[str, str] | None] | None:
+    def _current_entry(self) -> tuple[str, ServerStatus, _ServerChildRow | None] | None:
         entries = self._visible_entries()
         if not entries:
             return None
@@ -1348,10 +1537,23 @@ class McpServerSheet:
         if self._current_server_name() != prev_srv:
             self._detail_scroll = 0
 
-    def _open_activity_view(self) -> None:
+    def _open_detail_view(self, tab: Literal["connection", "activity"]) -> None:
         if self._current_server_name() is not None:
-            self._view = "activity"
+            self._view = tab
             self._detail_scroll = 0
+
+    def _activate_child_row(self, srv: str, det: _ServerChildRow) -> SheetStep[str | None]:
+        if det.action == "connection":
+            self._open_detail_view("connection")
+            return SheetStep()
+        if det.action == "activity":
+            self._open_detail_view("activity")
+            return SheetStep()
+        if det.action == "events":
+            return SheetStep(done=True, result="/events select")
+        if det.action == "skills":
+            return SheetStep(done=True, result=f"/skills available --registry {srv}")
+        return SheetStep()
 
     def _collapse_server(self, srv: str) -> None:
         if srv in self._expanded:
@@ -1377,40 +1579,28 @@ class McpServerSheet:
             for name, st in self._statuses.items()
         }
 
+    def _current_view_lines(self, srv: str, *, cols: int, glyphs: Any = None) -> tuple[Text, ...]:
+        from fast_agent.ui.live.mcp_inspector import build_mcp_view_lines
+
+        tab: Literal["connection", "activity"] = (
+            "connection" if self._view == "connection" else "activity"
+        )
+        return build_mcp_view_lines(
+            srv,
+            self._statuses[srv],
+            tab=tab,
+            cols=cols,
+            template_expected=self._template_expected,
+            glyphs=glyphs,
+        )
+
     def _scroll_detail(self, delta: int) -> None:
         srv = self._current_server_name()
-        if srv is None or srv not in self._statuses:
+        if srv is None or srv not in self._statuses or self._view == "list":
             return
-        from fast_agent.ui.live.mcp_inspector import build_mcp_inspection
-
-        insp = build_mcp_inspection(
-            srv,
-            self._statuses[srv],
-            template_expected=self._template_expected,
-        )
-        max_scroll = max(0, len(insp.lines) - 1)
+        view_lines = self._current_view_lines(srv, cols=self._last_cols)
+        max_scroll = max(0, len(view_lines) - 1)
         self._detail_scroll = max(0, min(max_scroll, self._detail_scroll + delta))
-
-    def _jump_section(self, direction: int) -> None:
-        srv = self._current_server_name()
-        if srv is None or srv not in self._statuses:
-            return
-        from fast_agent.ui.live.mcp_inspector import build_mcp_inspection
-
-        insp = build_mcp_inspection(
-            srv,
-            self._statuses[srv],
-            template_expected=self._template_expected,
-        )
-        anchors = insp.anchors
-        if not anchors:
-            return
-        if direction > 0:
-            nxt = [a for a in anchors if a > self._detail_scroll]
-            self._detail_scroll = nxt[0] if nxt else anchors[0]
-        else:
-            prv = [a for a in anchors if a < self._detail_scroll]
-            self._detail_scroll = prv[-1] if prv else anchors[-1]
 
     def _copy_diagnostics(self) -> SheetStep[str | None]:
         srv = self._current_server_name()
@@ -1471,7 +1661,8 @@ class McpServerSheet:
         self._status_msg = f"Action failed: {exc}"
         self._status_kind = "error"
 
-    def frame(self) -> SheetFrame:
+    def frame(self, *, cols: int = 120) -> SheetFrame:
+        self._last_cols = cols
         g = resolve_glyph_set()
         entries = self._visible_entries()
         if entries:
@@ -1483,48 +1674,78 @@ class McpServerSheet:
         inspections = self._build_inspections(g)
         cur_srv = self._current_server_name()
 
-        # Full-pane activity & technical diagnostics view (uses 100% of sheet width)
-        if self._view == "activity" and cur_srv is not None and cur_srv in inspections:
+        # Split full-width server detail views: [connection] and [activity]
+        if (
+            self._view in ("connection", "activity")
+            and cur_srv is not None
+            and cur_srv in inspections
+        ):
             cur_insp = inspections[cur_srv]
-            clamped_scroll = max(0, min(max(0, len(cur_insp.lines) - 1), self._detail_scroll))
+            view_lines = self._current_view_lines(cur_srv, cols=cols, glyphs=g)
+            clamped_scroll = max(0, min(max(0, len(view_lines) - 1), self._detail_scroll))
             names = list(self._statuses.keys())
-            pos_prefix = f"{names.index(cur_srv) + 1}/{len(names)} · " if len(names) > 1 else ""
-            srv_hint = " · [ ] server" if len(names) > 1 else ""
+            pos_prefix = (
+                f"server {names.index(cur_srv) + 1}/{len(names)} · " if len(names) > 1 else ""
+            )
+            can_scroll = len(view_lines) > 16 or clamped_scroll > 0
+            detail_hints = (
+                *((scroll_hint(full_pane=True, priority=PRIO_NAV),) if can_scroll else ()),
+                *((action_hint("[ ]", "server", priority=PRIO_NAV),) if len(names) > 1 else ()),
+                action_hint("r", "reconnect"),
+                action_hint("ctrl+r", "refresh"),
+                action_hint("ctrl+y", "copy"),
+                action_hint("p", "print"),
+                esc_step_hint(in_subview=True),
+            )
+            tabs = (
+                SheetTab("connection", key="connection"),
+                SheetTab("activity", key="activity"),
+            )
+            active_tab = 0 if self._view == "connection" else 1
             return SheetFrame(
                 title=f"mcp · {cur_srv}",
                 summary=f"{pos_prefix}{cur_insp.meta}",
                 rows=(),
                 cursor=-1,
+                tabs=tabs,
+                active_tab=active_tab,
                 detail=SheetDetail(
-                    lines=cur_insp.lines,
+                    lines=view_lines,
                     title="",
                     meta="",
                     scroll=clamped_scroll,
                     keep_at_narrow=True,
                 ),
                 tall=True,
+                fill_height=True,
                 status=self._status_msg,
                 status_kind=self._status_kind,
-                hints=(
-                    f"↑↓ scroll · Tab section{srv_hint} · r reconnect · Ctrl+R refresh "
-                    "· Ctrl+Y copy · p print · a/Esc back"
-                ),
+                hints=detail_hints,
                 empty_message="",
             )
 
         total_n = len(self._statuses)
         connected_n = sum(1 for st in self._statuses.values() if st.is_connected is not False)
         offline_n = sum(1 for st in self._statuses.values() if st.is_connected is False)
+        error_n = sum(
+            1
+            for name, insp in inspections.items()
+            if self._statuses[name].is_connected is not False and insp.failed
+        )
         attention_n = sum(
             1
             for name, insp in inspections.items()
-            if self._statuses[name].is_connected is not False and insp.attention_count > 0
+            if self._statuses[name].is_connected is not False
+            and not insp.failed
+            and insp.attention_count > 0
         )
 
         if not total_n:
             summary = "no servers"
         else:
             sum_parts = [f"{connected_n}/{total_n} connected"]
+            if error_n:
+                sum_parts.append(f"{error_n} {'error' if error_n == 1 else 'errors'}")
             if attention_n:
                 sum_parts.append(f"{attention_n} attention")
             if offline_n:
@@ -1539,11 +1760,11 @@ class McpServerSheet:
                 insp = inspections[srv_name]
                 if insp.failed:
                     glyph = g.fail
-                    slot = "state.fail"
+                    slot = "state.critical"
                     meta_slot = "state.fail"
                 elif insp.attention_count > 0:
                     glyph = g.needs_you
-                    slot = "state.attention"
+                    slot = "role.system"
                     meta_slot = "state.warn_dim"
                 elif st.is_connected is True:
                     glyph = g.done_dot
@@ -1581,31 +1802,47 @@ class McpServerSheet:
                         folded=not is_exp,
                         state_glyph=glyph,
                         state_slot=slot,
-                        badge=transport,
+                        badge=f"{transport:<5}",
                         badge_slot="muted",
                         meta=row_meta,
                         meta_slot=meta_slot,
                     )
                 )
             else:
-                d_lbl, d_meta = det
-                is_err = d_lbl == "error"
-                is_act = d_lbl == "activity"
                 rows.append(
                     SheetRow(
                         key=f"srv:{srv_name}:det:{idx}",
-                        label=d_lbl,
-                        depth=1,
+                        label=det.label,
+                        depth=2 if det.is_error else 1,
                         folded=None,
-                        meta=d_meta,
-                        state_glyph=g.fail if is_err else "",
-                        state_slot="state.fail" if is_err else "muted",
-                        dim=not is_err,
-                        wrap_meta=is_err,
-                        trail=f"a {arrow_r}" if is_act else "",
+                        meta=det.meta,
+                        state_glyph=g.fail if det.is_error else "",
+                        state_slot="state.critical" if det.is_error else "muted",
+                        meta_slot="state.fail" if det.is_error else "muted",
+                        dim=not det.is_error,
+                        wrap_meta=det.is_error,
+                        trail=f"{det.trail_key} {arrow_r}",
                     )
                 )
 
+        cur_ent = self._current_entry()
+        if cur_ent is None:
+            frame_hints: tuple[SheetHint, ...] = (
+                action_hint("c", "connect", priority=PRIO_ACTION),
+                esc_hint("close"),
+            )
+        else:
+            srv_key, _, det_row = cur_ent
+            enter_verb = (
+                "open"
+                if det_row is not None
+                else ("fold" if srv_key in self._expanded else "expand")
+            )
+            frame_hints = list_hints(
+                enter=enter_verb,
+                fold=True,
+                actions=(action_hint("i", "info"), action_hint("r", "reconnect")),
+            )
         return SheetFrame(
             title="mcp servers",
             summary=summary,
@@ -1613,186 +1850,130 @@ class McpServerSheet:
             cursor=self._cursor,
             status=self._status_msg,
             status_kind=self._status_kind,
-            hints=(
-                "↑↓ move · Enter fold · a activity · r reconnect · d disconnect "
-                "· t tools · e events · c connect · Ctrl+Y copy · Esc close"
-            ),
+            hints=frame_hints,
             empty_message="no MCP servers attached — press c to /connect one",
+            tall=True,
+            fill_height=True,
         )
+
+    def _handle_common_letter(self, ch: str) -> SheetStep[str | None]:
+        if ch == "r":
+            return self._reconnect_step()
+        if ch == "t":
+            return SheetStep(done=True, result="/tools")
+        if ch == "e":
+            return SheetStep(done=True, result="/events select")
+        srv = self._current_server_name()
+        if ch == "d":
+            return SheetStep(done=True, result=f"/mcp disconnect {srv}") if srv else SheetStep()
+        if ch == "p":
+            return SheetStep(done=True, result=f"@print:{srv}") if srv else SheetStep()
+        if ch == "s":
+            if srv and self._statuses.get(srv) and self._statuses[srv].mcp_skills_enabled:
+                return SheetStep(done=True, result=f"/skills available --registry {srv}")
+            return SheetStep(done=True, result="/skills")
+        return SheetStep()
 
     def handle(self, event: InputEvent) -> SheetStep[str | None] | None:
         self._status_msg = ""
-        entries = self._visible_entries()
+        if isinstance(event, KeyEvent):
+            if event.name in ("ctrl_c", "ctrl_d"):
+                return SheetStep(done=True, result=None)
+            if event.name == "ctrl_y":
+                return self._copy_diagnostics()
+            if event.name == "ctrl_r":
+                return self._refresh_step()
 
-        # Full-pane activity view keybindings
-        if self._view == "activity":
-            if isinstance(event, TextEvent):
-                raw_ch = event.text
-                if raw_ch == "[":
-                    self._cycle_server(-1)
-                    return SheetStep()
-                if raw_ch == "]":
-                    self._cycle_server(1)
-                    return SheetStep()
-                ch = raw_ch.lower()
-                if ch in ("a", "q"):
-                    self._view = "list"
-                    return SheetStep()
-                if ch == "r":
-                    return self._reconnect_step()
-                if ch == "d":
-                    srv = self._current_server_name()
-                    if srv is not None:
-                        return SheetStep(done=True, result=f"/mcp disconnect {srv}")
-                    return SheetStep()
-                if ch == "p":
-                    srv = self._current_server_name()
-                    if srv is not None:
-                        return SheetStep(done=True, result=f"@print:{srv}")
-                    return SheetStep()
-                if ch == "t":
-                    return SheetStep(done=True, result="/tools")
-                if ch == "s":
-                    srv = self._current_server_name()
-                    if (
-                        srv is not None
-                        and self._statuses.get(srv)
-                        and self._statuses[srv].mcp_skills_enabled
-                    ):
-                        return SheetStep(done=True, result=f"/skills available --registry {srv}")
-                    return SheetStep(done=True, result="/skills")
-                if ch == "e":
-                    return SheetStep(done=True, result="/events select")
+        if self._view in ("connection", "activity"):
+            if is_space_event(event):
+                self._scroll_detail(_DETAIL_PAGE_STEP)
                 return SheetStep()
-
+            if isinstance(event, TextEvent):
+                if event.text in ("[", "]"):
+                    self._cycle_server(-1 if event.text == "[" else 1)
+                    return SheetStep()
+                ch = event.text.lower()
+                if ch == "q":
+                    self._view = "list"
+                elif ch in ("a", "i"):
+                    target: Literal["connection", "activity"] = (
+                        "activity" if ch == "a" else "connection"
+                    )
+                    if self._view == target:
+                        self._view = "list"
+                    else:
+                        self._open_detail_view(target)
+                else:
+                    return self._handle_common_letter(ch)
+                return SheetStep()
             if isinstance(event, KeyEvent):
                 name = event.name
-                if name in ("ctrl_c", "ctrl_d"):
-                    return SheetStep(done=True, result=None)
-                if name in ("escape", "backspace", "left"):
+                if name in ("escape", "backspace"):
                     self._view = "list"
                     return SheetStep()
-                if name == "ctrl_y":
-                    return self._copy_diagnostics()
-                if name == "ctrl_r":
-                    return self._refresh_step()
-                if name == "tab":
-                    self._jump_section(1)
-                    return SheetStep()
-                if name == "shift_tab":
-                    self._jump_section(-1)
-                    return SheetStep()
-                if name == "down":
-                    self._scroll_detail(1)
-                    return SheetStep()
-                if name == "up":
-                    self._scroll_detail(-1)
-                    return SheetStep()
-                if name == "alt_down":
-                    self._scroll_detail(_DETAIL_LINE_STEP)
-                    return SheetStep()
-                if name == "alt_up":
-                    self._scroll_detail(-_DETAIL_LINE_STEP)
-                    return SheetStep()
-                if name in ("pagedown", "alt_pagedown", "space"):
-                    self._scroll_detail(_DETAIL_PAGE_STEP)
-                    return SheetStep()
-                if name in ("pageup", "alt_pageup"):
-                    self._scroll_detail(-_DETAIL_PAGE_STEP)
-                    return SheetStep()
-                if name == "home":
+                cur_tab = 0 if self._view == "connection" else 1
+                if (next_tab := step_tab_index(cur_tab, 2, event)) is not None:
+                    self._view = "connection" if next_tab == 0 else "activity"
                     self._detail_scroll = 0
                     return SheetStep()
-                if name == "end":
-                    self._scroll_detail(10_000)
-                    return SheetStep()
+                scroll_deltas = {
+                    "down": 1,
+                    "ctrl_n": 1,
+                    "up": -1,
+                    "ctrl_p": -1,
+                    "pagedown": _DETAIL_PAGE_STEP,
+                    "pageup": -_DETAIL_PAGE_STEP,
+                    "end": 10_000,
+                }
+                if name == "home":
+                    self._detail_scroll = 0
+                elif name in scroll_deltas:
+                    self._scroll_detail(scroll_deltas[name])
+                elif (
+                    delta := detail_scroll_delta(
+                        event, line_step=_DETAIL_LINE_STEP, page_step=_DETAIL_PAGE_STEP
+                    )
+                ) is not None:
+                    self._scroll_detail(delta)
             return SheetStep()
 
-        # Normal menu keybindings
+        if is_space_event(event) or (isinstance(event, KeyEvent) and event.name == "enter"):
+            if (cur_ent := self._current_entry()) is not None:
+                srv, _, det = cur_ent
+                if det is not None:
+                    return self._activate_child_row(srv, det)
+                self._toggle_server(srv)
+            return SheetStep()
+
         if isinstance(event, TextEvent):
             ch = event.text.lower()
-            if ch == " ":
-                cur_ent = self._current_entry()
-                if cur_ent is not None:
-                    srv, _, det = cur_ent
-                    if det is not None:
-                        self._open_activity_view()
-                    else:
-                        self._toggle_server(srv)
-                return SheetStep()
-            if ch == "a":
-                self._open_activity_view()
-                return SheetStep()
-            if ch == "t":
-                return SheetStep(done=True, result="/tools")
-            if ch == "s":
-                srv = self._current_server_name()
-                if (
-                    srv is not None
-                    and self._statuses.get(srv)
-                    and self._statuses[srv].mcp_skills_enabled
-                ):
-                    return SheetStep(done=True, result=f"/skills available --registry {srv}")
-                return SheetStep(done=True, result="/skills")
-            if ch == "e":
-                return SheetStep(done=True, result="/events select")
-            if ch == "c":
+            if ch == "i":
+                self._open_detail_view("connection")
+            elif ch == "a":
+                self._open_detail_view("activity")
+            elif ch == "c":
                 return SheetStep(done=True, result="/connect")
-            if ch == "d":
-                srv = self._current_server_name()
-                if srv is not None:
-                    return SheetStep(done=True, result=f"/mcp disconnect {srv}")
-                return SheetStep()
-            if ch == "p":
-                srv = self._current_server_name()
-                if srv is not None:
-                    return SheetStep(done=True, result=f"@print:{srv}")
-                return SheetStep()
-            if ch == "r":
-                return self._reconnect_step()
+            else:
+                return self._handle_common_letter(ch)
             return SheetStep()
 
         if isinstance(event, KeyEvent):
             name = event.name
-            if name in ("escape", "ctrl_c", "ctrl_d"):
+            if name == "escape":
                 return SheetStep(done=True, result=None)
-            if name == "ctrl_y":
-                return self._copy_diagnostics()
-            if name == "ctrl_r":
-                return self._refresh_step()
-            if name in ("enter", "space"):
-                cur_ent = self._current_entry()
-                if cur_ent is not None:
-                    srv, _, det = cur_ent
-                    if det is not None:
-                        self._open_activity_view()
-                    else:
-                        self._toggle_server(srv)
-                return SheetStep()
             if name == "right":
-                cur_ent = self._current_entry()
-                if cur_ent is not None:
+                if (cur_ent := self._current_entry()) is not None:
                     srv, _, det = cur_ent
                     if det is not None:
-                        self._open_activity_view()
-                    else:
-                        self._expanded.add(srv)
-                return SheetStep()
-            if name == "left":
-                srv = self._current_server_name()
-                if srv is not None:
+                        return self._activate_child_row(srv, det)
+                    self._expanded.add(srv)
+            elif name == "left":
+                if (srv := self._current_server_name()) is not None:
                     self._collapse_server(srv)
-                return SheetStep()
-            if name == "up" and entries:
-                self._move_cursor(self._cursor - 1)
-                return SheetStep()
-            if name == "down" and entries:
-                self._move_cursor(self._cursor + 1)
-                return SheetStep()
-            if name == "home":
-                self._move_cursor(0)
-                return SheetStep()
-            if name == "end" and entries:
-                self._move_cursor(len(entries) - 1)
-                return SheetStep()
+            elif (
+                new_cursor := step_list_cursor(
+                    self._cursor, len(self._visible_entries()), name, page_step=_PAGE_STEP
+                )
+            ) is not None:
+                self._move_cursor(new_cursor)
         return SheetStep()

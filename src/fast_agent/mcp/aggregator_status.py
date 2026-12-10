@@ -6,6 +6,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 
 from mcp_types import ServerCapabilities
 from pydantic import BaseModel, ConfigDict, Field
@@ -60,6 +61,8 @@ class ServerStatus(BaseModel):
     client_info_name: str | None = None
     client_info_version: str | None = None
     transport: str | None = None
+    endpoint: str | None = None
+    auth_mode: str | None = None
     is_connected: bool | None = None
     last_call_at: datetime | None = None
     last_error_at: datetime | None = None
@@ -78,6 +81,11 @@ class ServerStatus(BaseModel):
     subscription_state: str | None = None
     transport_channels: TransportSnapshot | None = None
     app_integration_config: AppServerConfig | None = None
+    tools_count: int | None = None
+    tool_cache_mode: str | None = None
+    prompts_count: int | None = None
+    skills_count: int | None = None
+    skills_policy: str | None = None
     mcp_skills_enabled: bool | None = None
     mcp_events_enabled: bool | None = None
     mcp_events_subscriptions: EventServerSnapshot | None = None
@@ -244,6 +252,31 @@ def server_status_from_stats(
 ) -> ServerStatus:
     stats = aggregator._server_stats.get(server_name)
     last_call = stats.last_call_at if stats else None
+
+    tool_map = getattr(aggregator, "_server_to_tool_map", None)
+    cache_map = getattr(aggregator, "_server_cache_states", None)
+    cache_state = cache_map.get(server_name) if isinstance(cache_map, Mapping) else None
+    tools_count: int | None = None
+    if isinstance(tool_map, Mapping) and server_name in tool_map:
+        tools_count = len(tool_map[server_name])
+    elif cache_state is not None:
+        tools_count = cache_state.tool_count
+
+    prompt_map = getattr(aggregator, "_prompt_cache", None)
+    prompts_count = (
+        len(prompt_map[server_name])
+        if isinstance(prompt_map, Mapping) and server_name in prompt_map
+        else None
+    )
+
+    skill_regs = getattr(aggregator, "_mcp_skill_registries", None)
+    skill_reg = skill_regs.get(server_name) if isinstance(skill_regs, Mapping) else None
+    skills_count = (
+        len(skill_reg.skills)
+        if skill_reg is not None and not getattr(skill_reg, "list_failed", False)
+        else None
+    )
+
     return ServerStatus(
         server_name=server_name,
         last_call_at=last_call,
@@ -252,6 +285,10 @@ def server_status_from_stats(
         call_counts=dict(stats.call_counts) if stats else {},
         reconnect_count=stats.reconnect_count if stats else 0,
         app_integration_config=aggregator._app_integration_configs.get(server_name),
+        tools_count=tools_count,
+        tool_cache_mode=cache_state.mode if cache_state is not None else None,
+        prompts_count=prompts_count,
+        skills_count=skills_count,
     )
 
 
@@ -468,6 +505,35 @@ def apply_config_status(
     status.sampling_mode = (
         "configured" if server_cfg.sampling is not None else auto_sampling_mode(aggregator)
     )
+    if server_cfg.skills is False:
+        status.skills_policy = "disabled"
+    elif server_cfg.skills == "static_only":
+        status.skills_policy = "static_only"
+
+    if status.endpoint is None:
+        if server_cfg.url:
+            with suppress(ValueError):
+                parsed = urlsplit(server_cfg.url.strip())
+                if parsed.scheme and parsed.hostname:
+                    port_sfx = f":{parsed.port}" if parsed.port else ""
+                    status.endpoint = f"{parsed.scheme}://{parsed.hostname}{port_sfx}{parsed.path}"
+        elif server_cfg.command:
+            first_arg = ""
+            if server_cfg.args:
+                cand = server_cfg.args[0].strip()
+                if cand and "=" not in cand and not cand.startswith(("--token", "--key", "--secret")):
+                    first_arg = f" {cand}"
+            status.endpoint = f"{server_cfg.command}{first_arg}"
+
+    if status.auth_mode is None:
+        if server_cfg.auth is not None and server_cfg.auth.oauth:
+            status.auth_mode = (
+                "oauth · hf" if server_cfg.auth.forward == "huggingface" else "oauth"
+            )
+        elif server_cfg.access_token:
+            status.auth_mode = "bearer"
+        elif server_cfg.headers and any(k.lower() == "authorization" for k in server_cfg.headers):
+            status.auth_mode = "header"
 
 
 def apply_config_session_id(

@@ -504,7 +504,12 @@ def test_queue_sheet_alt_down_does_not_reorder_and_backspace_does_not_drop() -> 
     assert f_peer.rows[0].label == "Phase 1A Done"
     assert f_peer.rows[0].badge == ""
     assert f_peer.rows[0].trail == "t260"
-    assert "⏎/e edit" not in f_peer.hints
+    from fast_agent.ui.sheet_hints import format_hints_plain
+
+    f_peer_hints = format_hints_plain(f_peer.hints)
+    assert "enter edit" not in f_peer_hints
+    assert "esc close" in f_peer_hints
+    assert "ctrl+c" not in f_peer_hints
 
     # Move to user item q2
     sheet.handle(KeyEvent("down"))

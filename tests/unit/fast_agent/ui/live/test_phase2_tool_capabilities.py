@@ -702,7 +702,6 @@ def test_tool_sheet_public_properties_remove_badge_tab_stability_and_no_double_g
 
     # Opened from replace_partial: starts with list focus so Space immediately stages top match!
     assert sheet.focus == "list"
-    assert sheet.frame().focus == "list"
     sheet.handle(KeyEvent("space"))
     frame_after_stage = sheet.frame()
     assert "list_repo_files staged" in frame_after_stage.status
@@ -716,10 +715,10 @@ def test_tool_sheet_public_properties_remove_badge_tab_stability_and_no_double_g
 
     # Unstaging an already-in-draft tool shows "- remove" badge instead of stale "in draft".
     sheet.handle(KeyEvent("ctrl_u"))
-    # 40-col layout keeps "Space toggle".
+    # 40-col layout sheds lower-priority hints cleanly, keeping anchors (`enter apply` and `esc close`).
     rendered_40 = layout_frame(sheet.frame(), 40, max_rows=20, glyphs=g, no_color=True)
     plains_40 = [ln.plain.replace(CARET_SENTINEL, "") for ln, _ in rendered_40]
-    assert any("Space toggle" in p for p in plains_40)
+    assert any("enter apply" in p and "esc close" in p for p in plains_40)
     rows = sheet.frame().rows
     get_idx = next(i for i, r in enumerate(rows) if r.label == "get_repo_file")
     sheet._cursor = get_idx
@@ -777,3 +776,46 @@ def test_tool_sheet_tab_key_stability_mid_turn_gating_and_refresh_error() -> Non
 
     # Active tab key stays "searchable" even when a new tier tab is added by model update!
     assert sheet._active_tab_key() == "searchable"
+
+
+def test_tool_capability_sheet_shared_chrome_hints_badges_and_explore_enter() -> None:
+    from fast_agent.ui.sheet_hints import format_hints_plain
+    from fast_agent.ui.sheet_primitives import SheetHint
+
+    model = _make_sample_model()
+    sheet = ToolCapabilitySheet(model, intent="explore")
+    f = sheet.frame()
+
+    # Tab counts live in SheetTab.badge, never baked into label.
+    assert all(" " not in t.label and t.badge.isdigit() for t in f.tabs)
+
+    # Structured hints: no ctrl+c, no tab-switch item, truthful esc close.
+    assert isinstance(f.hints, tuple) and all(isinstance(h, SheetHint) for h in f.hints)
+    plain = format_hints_plain(f.hints)
+    assert "ctrl+c" not in plain
+    assert "tab" not in plain.lower()
+    assert "esc close" in plain
+
+    # Non-stageable row in explore mode advertises `enter detail` and Enter toggles detail (not close).
+    sent_idx = next(i for i, r in enumerate(f.rows) if r.label == "exec_sandbox")
+    sheet._cursor = sent_idx
+    f_sent = sheet.frame()
+    assert "enter detail" in format_hints_plain(f_sent.hints)
+    assert f_sent.detail is not None
+    step = sheet.handle(KeyEvent("enter"))
+    assert step.done is False
+    assert sheet.frame().detail is None
+    assert "shift+↑↓" not in format_hints_plain(sheet.frame().hints)
+
+    # Non-empty filter advertises `esc clear`, and ←/→ still switch tabs.
+    sheet.handle(TextEvent("list"))
+    assert "esc clear" in format_hints_plain(sheet.frame().hints)
+    tab_before = sheet.frame().active_tab
+    sheet.handle(KeyEvent("right"))
+    assert sheet.frame().active_tab != tab_before
+
+    # Legacy ToolPickerSheet omits `shift+↑↓ scroll` (its preview is non-scrollable).
+    legacy = ToolCapabilitySheet(model, intent="explore", _legacy_mode=True)
+    legacy._staged.clear()
+    assert "shift+↑↓" not in format_hints_plain(legacy.frame().hints)
+    assert "enter close" in format_hints_plain(legacy.frame().hints)

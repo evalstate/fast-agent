@@ -260,7 +260,9 @@ def test_build_skill_capability_model_groups_provenance_overrides_and_matching(
     ext_entries = {e.name: e for e in by_group["external-skills"].entries}
     assert ext_entries["pdf-reader"].active_for_agent is True
     assert pdf.active_for_agent is False
-    assert model.active_count == 3  # local-linter, pdf-reader (winner), team-conventions
+    assert (
+        model.active_count == 4
+    )  # local-linter, pdf-reader (winner), team-conventions, hub-deploy (live mcp)
 
     # Agent explicit config.skills override + remote runtime warning
     override_dir = _write_skill_dir(
@@ -341,10 +343,10 @@ async def test_skill_sheet_tabs_lazy_catalog_and_initial_effect(tmp_path: Path) 
 
     sheet = SkillCapabilitySheet(base_model, fetch_catalog_fn=_fetch_catalog)
     f0 = sheet.frame()
-    assert [t.label for t in f0.tabs] == [
-        f"installed {base_model.installed_count}",
-        "available",
-        f"registries {len(base_model.registries)}",
+    assert [(t.label, t.badge) for t in f0.tabs] == [
+        ("installed", str(base_model.installed_count)),
+        ("available", ""),
+        ("registries", str(len(base_model.registries))),
     ]
 
     # Press Right -> switches to `available` and returns catalog load effect
@@ -354,7 +356,7 @@ async def test_skill_sheet_tabs_lazy_catalog_and_initial_effect(tmp_path: Path) 
     await step.effect()
     assert fetch_calls == 1
     assert sheet.model.catalog_loaded is True
-    assert sheet.frame().tabs[1].label == "available 3"
+    assert (sheet.frame().tabs[1].label, sheet.frame().tabs[1].badge) == ("available", "3")
 
     # Opening directly on initial_tab="available" with auto_check_updates=True exposes initial_effect()
     check_calls = 0
@@ -935,3 +937,43 @@ async def test_live_slash_skills_dispatch_sheet_json_guard_and_mcp_shortcut(
     step_s = mcp_sheet.handle(TextEvent("s"))
     assert step_s is not None and step_s.done
     assert step_s.result == "/skills available --registry github"
+
+
+def test_skill_sheet_shared_chrome_hints_and_tab_navigation(tmp_path: Path) -> None:
+    from fast_agent.ui.sheet_hints import format_hints_plain
+    from fast_agent.ui.sheet_primitives import SheetHint
+
+    model = _build_fixture_model(tmp_path)
+    sheet = SkillCapabilitySheet(model)
+
+    # Browse frame: structured hints, no ctrl+c, no tab-switch hint, truthful esc close
+    f0 = sheet.frame()
+    assert isinstance(f0.hints, tuple) and all(isinstance(h, SheetHint) for h in f0.hints)
+    plain0 = format_hints_plain(f0.hints)
+    assert "ctrl+c" not in plain0
+    assert "tab" not in plain0
+    assert "enter read" in plain0
+    assert "shift+↑↓ scroll" in plain0
+    assert plain0.endswith("esc close")
+
+    # Non-empty filter query: esc hint switches to clear, and ←/→ still switch tabs
+    sheet.handle(TextEvent("/pdf"))
+    plain_q = format_hints_plain(sheet.frame().hints)
+    assert plain_q.endswith("esc clear")
+    sheet.handle(KeyEvent("right"))
+    assert sheet.active_tab == "available"
+    sheet.handle(KeyEvent("left"))
+    assert sheet.active_tab == "installed"
+    sheet.handle(KeyEvent("escape"))
+    assert format_hints_plain(sheet.frame().hints).endswith("esc close")
+
+    # Reader view: full-pane ↑↓ scroll and esc back
+    sheet.handle(KeyEvent("enter"))
+    assert sheet.view == "reader"
+    plain_reader = format_hints_plain(sheet.frame().hints)
+    assert "↑↓ scroll" in plain_reader
+    assert "shift+↑↓" not in plain_reader
+    assert "ctrl+c" not in plain_reader
+    assert plain_reader.endswith("esc back")
+    sheet.handle(KeyEvent("escape"))
+    assert sheet.view == "split"

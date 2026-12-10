@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 
 SkillTabKey = Literal["installed", "available", "registries"]
 SkillGroupKind = Literal["override", "managed", "discovered", "bundle", "registry", "mcp_registry"]
-SkillProvenanceStatus = Literal["managed", "unmanaged", "invalid_metadata"]
+SkillProvenanceStatus = Literal["managed", "unmanaged", "invalid_metadata", "live_mcp"]
 SkillRegistryKind = Literal["marketplace", "mcp", "custom"]
 
 REMOTE_ENVIRONMENT_SKILLS_WARNING = (
@@ -209,6 +209,14 @@ class InstalledSkillEntry:
     update_status: str | None = None
     update_detail: str | None = None
     available_revision: str | None = None
+    remote_uri: str | None = None
+    mcp_server: str | None = None
+    mcp_skill_loaded: bool = False
+    mcp_skill_active: bool = False
+
+    @property
+    def is_live_mcp(self) -> bool:
+        return self.provenance_status == "live_mcp"
 
     def matches(self, query: str) -> bool:
         """Multi-word case-insensitive match across metadata, provenance, resources, and update status."""
@@ -560,6 +568,8 @@ def _build_catalog_groups(
     installed_keys: set[str] = set()
     updatable_keys: set[str] = set()
     for inst in installed_entries:
+        if inst.is_live_mcp:
+            continue
         folded_name = strip_casefold(inst.name)
         installed_keys.add(folded_name)
         if inst.is_managed_dir:
@@ -890,6 +900,70 @@ def build_skill_capability_model(
                 directory=resolved_dir,
                 entries=dir_entries,
                 exists=resolved_dir.exists(),
+            )
+        )
+
+    mcp_skills_enabled = bool(getattr(agent_cfg, "mcp_skills", True)) if agent_cfg is not None else True
+    mcp_runtime = getattr(getattr(agent_obj, "aggregator", None), "mcp_skills", None)
+    for reg in mcp_registries:
+        server_name = getattr(reg, "server_name", None)
+        reg_skills = getattr(reg, "skills", None) or ()
+        if not server_name or not reg_skills:
+            continue
+        group_key = f"mcp:{server_name}"
+        ordered_reg_skills = sorted(
+            reg_skills,
+            key=lambda s: (str(getattr(s, "name", "")).casefold(), str(getattr(s, "uri", ""))),
+        )
+        mcp_entries_list: list[InstalledSkillEntry] = []
+        for s in ordered_reg_skills:
+            skill_uri = str(getattr(s, "uri", ""))
+            cached_md: str | None = None
+            is_active = False
+            if mcp_runtime is not None:
+                cached_fn = getattr(mcp_runtime, "cached_skill_markdown", None)
+                if callable(cached_fn):
+                    cached_md = cached_fn(str(server_name), skill_uri)
+                active_fn = getattr(mcp_runtime, "is_skill_active", None)
+                if callable(active_fn):
+                    is_active = bool(active_fn(str(server_name), skill_uri))
+            body_preview = ""
+            if isinstance(cached_md, str) and cached_md.strip():
+                try:
+                    import frontmatter as _fm
+
+                    parsed_md = _fm.loads(cached_md)
+                    body_preview = _clean_text(str(parsed_md.content or ""), multiline=True)
+                except Exception:
+                    body_preview = _clean_text(cached_md, multiline=True)
+            mcp_entries_list.append(
+                InstalledSkillEntry(
+                    name=_clean_text(str(getattr(s, "name", ""))),
+                    description=_clean_text(str(getattr(s, "description", ""))),
+                    body_preview=body_preview,
+                    manifest_path=Path(skill_uri),
+                    skill_dir=Path(skill_uri),
+                    group_key=group_key,
+                    is_managed_dir=False,
+                    is_override=False,
+                    active_for_agent=mcp_skills_enabled,
+                    provenance_status="live_mcp",
+                    provenance_summary=f"mcp-server {server_name} (live)",
+                    source_origin="mcp",
+                    remote_uri=skill_uri,
+                    mcp_server=str(server_name),
+                    mcp_skill_loaded=cached_md is not None,
+                    mcp_skill_active=is_active,
+                )
+            )
+        mcp_entries = tuple(mcp_entries_list)
+        groups.append(
+            InstalledSkillGroup(
+                key=group_key,
+                kind="mcp_registry",
+                directory=None,
+                entries=mcp_entries,
+                exists=True,
             )
         )
 

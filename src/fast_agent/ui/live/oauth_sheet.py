@@ -23,7 +23,8 @@ from fast_agent.ui.live.sheet_host import (
     apply_single_line_edit_key,
 )
 from fast_agent.ui.live.styles import make_link_style, resolve_glyph_set, resolve_style
-from fast_agent.ui.sheet_primitives import SheetFrame, SheetRow
+from fast_agent.ui.sheet_hints import SheetHint, action_hint, enter_hint, esc_hint
+from fast_agent.ui.sheet_primitives import SheetFrame
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -67,8 +68,8 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
     def _default_info_status(self) -> str:
         if self.request.authorization_url:
             if self.request.reason:
-                return f"{self.request.reason} · 1 Ctrl+O open · 2 approve · 3 paste URL"
-            return "1 Ctrl+O open · 2 approve · 3 paste redirect URL"
+                return f"{self.request.reason} · 1 ctrl+o open · 2 approve · 3 paste URL"
+            return "1 ctrl+o open · 2 approve · 3 paste redirect URL"
         if self.request.reason:
             return f"{self.request.reason} · paste redirect URL"
         return "Paste the redirect URL from your browser"
@@ -76,50 +77,10 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
     def frame(self) -> SheetFrame:
         title = f"authorize {self.request.server_name}"
         summary = "oauth · paste callback URL"
-        rows: list[SheetRow] = []
-
-        if self.request.reason:
-            rows.append(
-                SheetRow(
-                    key="reason",
-                    label=self.request.reason,
-                    dim=True,
-                )
-            )
-
-        safe_auth = parse_safe_http_url(self.request.authorization_url)
-        auth_host_meta = safe_auth.display_host if safe_auth else ""
-        if self.request.authorization_url:
-            rows.append(
-                SheetRow(
-                    key="step1",
-                    label="1  open the authorization link",
-                    meta=auth_host_meta or self.request.authorization_url,
-                    marked=self._opened_browser,
-                )
-            )
-            rows.append(
-                SheetRow(
-                    key="step2",
-                    label="2  approve access in your browser",
-                    marked=self._opened_browser,
-                )
-            )
-            step_num = "3"
-        else:
-            step_num = "1"
-
-        rows.append(
-            SheetRow(
-                key="step3",
-                label=f"{step_num}  paste redirect URL",
-                meta=f"starts with {self.request.redirect_uri}",
-                marked=bool(self._value.strip()),
-            )
-        )
 
         preview: list[Text] = []
         if self.request.authorization_url:
+            safe_auth = parse_safe_http_url(self.request.authorization_url)
             g = resolve_glyph_set()
             url_line = Text()
             url_line.append(f"{g.ext_link} ", style=resolve_style("role.user"))
@@ -131,10 +92,10 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
                 url_line.append(self.request.authorization_url, style=resolve_style("muted"))
             preview.append(url_line)
 
-        hint_parts = ["⏎ submit"]
+        hints: list[SheetHint] = [enter_hint("submit")]
         if self.request.authorization_url:
-            hint_parts.extend(["ctrl+o open link", "ctrl+y copy link"])
-        hint_parts.extend(["ctrl+u clear", "esc cancel"])
+            hints.extend([action_hint("ctrl+o", "open link"), action_hint("ctrl+y", "copy link")])
+        hints.extend([action_hint("ctrl+u", "clear"), esc_hint("cancel")])
 
         placeholder = (
             f"paste callback URL ({self.request.redirect_uri}…)"
@@ -149,15 +110,15 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
         return SheetFrame(
             title=title,
             summary=summary,
-            rows=rows,
             cursor=-1,
             input_value=(self._value, self._caret),
             input_placeholder=placeholder,
             preview=preview,
             status=status,
             status_kind=status_kind,
-            hints=" · ".join(hint_parts),
+            hints=tuple(hints),
             preview_share=0.45,
+            min_rows=5 + (2 if preview else 0),
         )
 
     def _clear_feedback(self) -> None:
@@ -179,7 +140,7 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
             opener = self._open_url_fn or webbrowser.open
             opened = bool(opener(safe_auth.url))
             if not opened:
-                self._status = "Could not open browser — press Ctrl+Y to copy link"
+                self._status = "Could not open browser — press ctrl+y to copy link"
                 self._status_kind = "warning"
                 return SheetStep()
             self._opened_browser = True
@@ -231,7 +192,7 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
         except RuntimeError as exc:
             err_detail = _extract_oauth_error_detail(candidate)
             if err_detail is not None:
-                self._status = f"Authorization denied ({err_detail}) · press Ctrl+O to retry"
+                self._status = f"Authorization denied ({err_detail}) · press ctrl+o to retry"
             elif self.request.redirect_uri:
                 self._status = f"Expected URL starting with {self.request.redirect_uri} ({exc})"
             else:
@@ -248,7 +209,7 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
             self._pending_mismatch_url = candidate
             self._status = (
                 f"Expected URL starting with {self.request.redirect_uri} — "
-                "press Enter again to use it anyway"
+                "press enter again to use it anyway"
             )
             self._status_kind = "warning"
             return SheetStep()
@@ -282,9 +243,11 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
                 if mutated:
                     self._clear_feedback()
                 return SheetStep()
-            return None
+            if k == "ctrl_d":
+                return SheetStep(done=True, result=None)
+            return SheetStep()
 
-        return None
+        return SheetStep()
 
 
 __all__ = ["OAuthCallbackSheet"]

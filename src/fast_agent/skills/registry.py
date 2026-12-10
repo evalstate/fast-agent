@@ -320,7 +320,7 @@ def format_skills_for_prompt(
         "for standard skill resource directories.\n"
         "When a skill references relative paths, resolve them against the skill's "
         "directory (the parent of SKILL.md) and use absolute paths in tool calls.\n"
-        "Only use Skills listed in <available_skills> below.\n\n"
+        "For local filesystem skills, only use Skills listed in <available_skills> below.\n\n"
     )
 
     return preamble + skills_xml

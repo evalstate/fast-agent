@@ -103,6 +103,7 @@ class AgentConfig:
     resources: dict[str, list[str]] = field(default_factory=dict)  # MCP resource filters by server
     prompts: dict[str, list[str]] = field(default_factory=dict)  # MCP prompt filters by server
     skills: SkillConfig = SKILLS_DEFAULT
+    mcp_skills: bool = True
     skill_manifests: list[SkillManifest] = field(default_factory=list, repr=False)
     skills_resolved_for_run: bool = field(default=False, repr=False)
     model: str | None = None

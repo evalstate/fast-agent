@@ -55,7 +55,11 @@ from fast_agent.ui.live.model import (
     TurnRecord,
     UserPromptItem,
 )
-from fast_agent.ui.live.styles import sanitize_display_text, sanitize_rich_text_ansi16
+from fast_agent.ui.live.styles import (
+    _ANSI_ESCAPE_RE,
+    sanitize_display_text,
+    sanitize_rich_text_ansi16,
+)
 
 if TYPE_CHECKING:
     from rich.text import Text
@@ -465,6 +469,166 @@ def _extract_streaming_code(raw_buf: str) -> str:
     return "".join(out)
 
 
+_JSON_STR_SPECIAL_RE = re.compile(r'[\\"]')
+_NEEDS_SANITIZE_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+_INCOMPLETE_ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*\x1b?|\[[0-?]*[ -/]*)?$")
+
+
+def _sanitize_no_ansi(text: str, col: int) -> tuple[str, int]:
+    """Sanitize text with no CR/ANSI escapes while preserving ``expandtabs(4)`` column state."""
+    if not text:
+        return "", col
+    if _NEEDS_SANITIZE_RE.search(text) is None:
+        nl = text.rfind("\n")
+        new_col = len(text) - nl - 1 if nl != -1 else col + len(text)
+        return text, new_col
+
+    out: list[str] = []
+    for ch in text:
+        if ch == "\n":
+            out.append("\n")
+            col = 0
+        elif ch == "\t":
+            spaces = 4 - (col % 4)
+            out.append(" " * spaces)
+            col += spaces
+        else:
+            code = ord(ch)
+            col += 1
+            if code >= 0x20 and code != 0x7F and not (0x80 <= code <= 0x9F):
+                out.append(ch)
+    return "".join(out), col
+
+
+@dataclass(slots=True)
+class _SandboxCodeStreamDecoder:
+    """O(delta) incremental JSON ``"code"`` extractor + display sanitizer."""
+
+    mode: Literal["leading_ws", "seeking_key", "in_string", "done", "raw"] = "leading_ws"
+    header_buf: str = ""
+    pending_escape: str = ""
+    pending_cr: bool = False
+    col: int = 0
+    ansi_tail: str = ""
+    committed: str = ""
+
+    def _consume_decoded(self, decoded_delta: str) -> None:
+        if not decoded_delta:
+            return
+        if self.pending_cr:
+            if decoded_delta.startswith("\n"):
+                decoded_delta = decoded_delta[1:]
+            self.pending_cr = False
+            if not decoded_delta:
+                return
+        if decoded_delta.endswith("\r"):
+            self.pending_cr = True
+        if "\r" in decoded_delta:
+            decoded_delta = decoded_delta.replace("\r\n", "\n").replace("\r", "\n")
+
+        if not self.ansi_tail and "\x1b" not in decoded_delta:
+            clean, self.col = _sanitize_no_ansi(decoded_delta, self.col)
+            if clean:
+                self.committed += clean
+            return
+
+        buf = self.ansi_tail + decoded_delta
+        match = _INCOMPLETE_ANSI_RE.search(buf)
+        if match is None:
+            self.ansi_tail = ""
+            stripped = _ANSI_ESCAPE_RE.sub("", buf)
+            clean, self.col = _sanitize_no_ansi(stripped, self.col)
+            if clean:
+                self.committed += clean
+        else:
+            prefix = _ANSI_ESCAPE_RE.sub("", buf[: match.start()])
+            self.ansi_tail = buf[match.start() :]
+            if prefix:
+                clean, self.col = _sanitize_no_ansi(prefix, self.col)
+                if clean:
+                    self.committed += clean
+
+    def _decode_json_string_chunk(self, delta: str) -> None:
+        chunk = self.pending_escape + delta if self.pending_escape else delta
+        self.pending_escape = ""
+        n = len(chunk)
+        i = 0
+        parts: list[str] = []
+        while i < n:
+            match = _JSON_STR_SPECIAL_RE.search(chunk, i)
+            if match is None:
+                parts.append(chunk[i:])
+                break
+            pos = match.start()
+            if pos > i:
+                parts.append(chunk[i:pos])
+            ch = chunk[pos]
+            if ch == '"':
+                self.mode = "done"
+                break
+            if pos + 1 >= n:
+                self.pending_escape = "\\"
+                break
+            nxt = chunk[pos + 1]
+            if nxt == "u":
+                if pos + 6 > n:
+                    self.pending_escape = chunk[pos:]
+                    break
+                hex_part = chunk[pos + 2 : pos + 6]
+                try:
+                    parts.append(chr(int(hex_part, 16)))
+                except ValueError:
+                    parts.append(chunk[pos : pos + 6])
+                i = pos + 6
+                continue
+            parts.append(_ESCAPES.get(nxt, nxt))
+            i = pos + 2
+        if parts:
+            self._consume_decoded("".join(parts))
+
+    def feed(self, delta: str) -> str:
+        if delta:
+            if self.mode == "in_string":
+                self._decode_json_string_chunk(delta)
+            elif self.mode == "raw":
+                self._consume_decoded(delta)
+            elif self.mode == "done":
+                pass
+            elif self.mode == "leading_ws":
+                self.header_buf += delta
+                stripped = self.header_buf.lstrip()
+                if stripped:
+                    if not stripped.startswith("{"):
+                        raw = self.header_buf
+                        self.header_buf = ""
+                        self.mode = "raw"
+                        self._consume_decoded(raw)
+                    else:
+                        self.header_buf = stripped
+                        self.mode = "seeking_key"
+                        match = _CODE_KEY_RE.search(self.header_buf)
+                        if match is not None:
+                            rem = self.header_buf[match.end() :]
+                            self.header_buf = ""
+                            self.mode = "in_string"
+                            if rem:
+                                self._decode_json_string_chunk(rem)
+            elif self.mode == "seeking_key":
+                self.header_buf += delta
+                match = _CODE_KEY_RE.search(self.header_buf)
+                if match is not None:
+                    rem = self.header_buf[match.end() :]
+                    self.header_buf = ""
+                    self.mode = "in_string"
+                    if rem:
+                        self._decode_json_string_chunk(rem)
+
+        if self.ansi_tail:
+            preview, _ = _sanitize_no_ansi(_ANSI_ESCAPE_RE.sub("", self.ansi_tail), self.col)
+            return self.committed + preview
+        return self.committed
+
+
 def _first_meaningful_line(text: str, *, max_len: int = 120) -> str:
     for line in text.splitlines():
         cleaned = line.strip()
@@ -508,6 +672,67 @@ def _preview_shell_command_line(cmd: str, *, max_len: int) -> str:
     else:
         preview = f"{first_line} …"
     return preview[:max_len]
+
+
+def _extract_skill_name_from_path(raw_path: str) -> str | None:
+    """Return the parent directory skill name when ``raw_path`` points to a ``SKILL.md`` file."""
+    clean = re.sub(r":\d+(?:-\d+)?$", "", raw_path.strip()).replace("\\", "/")
+    if not clean.endswith("/SKILL.md"):
+        return None
+    parts = [p for p in clean.split("/") if p and p != "."]
+    if len(parts) >= 2 and parts[-1] == "SKILL.md":
+        parent = parts[-2]
+        if parent and parent != "..":
+            return parent
+    return None
+
+
+def _extract_skill_name_from_uri(raw_uri: str) -> str | None:
+    """Extract the skill directory name from an MCP skill URI like ``skill://acme/refunds/SKILL.md``."""
+    from_path = _extract_skill_name_from_path(raw_uri)
+    if from_path:
+        return from_path
+    stripped = re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", "", raw_uri.strip()).strip("/")
+    if not stripped:
+        return None
+    parts = [p for p in stripped.split("/") if p and p != "."]
+    if parts and parts[-1] == "SKILL.md":
+        parts = parts[:-1]
+    return parts[-1] if parts else None
+
+
+def _infer_mcp_skill_subject(
+    a: dict[str, Any],
+    server_name: str | None,
+    tool_name: str,
+) -> str:
+    """Format a concise, high-signal subject for ``read_mcp_skill`` calls."""
+    action = str(a.get("action") or "read").strip().lower()
+    srv = str(a.get("server") or a.get("server_name") or server_name or "").strip()
+    raw_uri = str(a.get("uri") or "").strip()
+    skill = str(
+        a.get("skill")
+        or a.get("name")
+        or a.get("skill_name")
+        or (_extract_skill_name_from_uri(raw_uri) if raw_uri else "")
+        or ""
+    ).strip()
+    path = str(a.get("path") or a.get("file_path") or "").strip()
+    norm_path = path.replace("\\", "/").lstrip("/")
+    target = f"{srv}:{skill}" if (srv and skill) else (skill or srv)
+
+    if action == "list_skills":
+        return f"list {srv}" if srv else "list"
+    if action == "list_files":
+        if target and norm_path:
+            return f"files {target}/{norm_path}"
+        return f"files {target}" if target else "files"
+    is_skill_md = not norm_path or norm_path == "SKILL.md" or norm_path.endswith("/SKILL.md")
+    if is_skill_md:
+        return target or tool_name
+    if target:
+        return f"file {target}/{norm_path}"
+    return f"file {norm_path}"
 
 
 def _infer_tool_verb_and_subject(
@@ -571,8 +796,14 @@ def _infer_tool_verb_and_subject(
         subj = f"{action} {pid}".strip() if pid else action
         return verb, subj
 
+    if lower == "read_mcp_skill":
+        return "skill", _infer_mcp_skill_subject(a, server_name, tool_name)
+
     if lower in ("slice_file", "read_text_file", "read_file", "view_file", "cat", "read"):
         path = str(a.get("path") or a.get("file_path") or a.get("filename") or "")
+        skill_name = _extract_skill_name_from_path(path) if path else None
+        if skill_name:
+            return "skill", skill_name
         start = a.get("start") or a.get("start_line") or a.get("line") or a.get("offset")
         end = a.get("end") or a.get("end_line")
         limit = a.get("limit")
@@ -605,7 +836,14 @@ def _infer_tool_verb_and_subject(
         return "delegate", target
 
     if "skill" in lower:
-        skill_name = str(a.get("name") or a.get("skill") or tool_name)
+        raw_path = str(a.get("path") or a.get("file_path") or "")
+        skill_name = str(
+            a.get("name")
+            or a.get("skill")
+            or a.get("skill_name")
+            or (_extract_skill_name_from_path(raw_path) if raw_path else "")
+            or tool_name
+        )
         return "skill", skill_name
 
     prefix = f"{server_name}.{tool_name}" if server_name else tool_name
@@ -775,7 +1013,7 @@ class ActivityReducer:
         self._item_seq = 0
         self._turn_epoch = 0
         self._sandbox_by_tool_use_id: dict[str, SandboxCellItem] = {}
-        self._sandbox_raw_buffers: dict[str, str] = {}
+        self._sandbox_code_decoders: dict[str, _SandboxCodeStreamDecoder] = {}
         self._child_calls_by_id: dict[str, tuple[SandboxCellItem, SandboxChildCall]] = {}
         self._tool_rows_by_id: dict[str, ToolRowItem] = {}
         self._subagent_rows_by_tool_use_id: dict[str, tuple[SubagentGroupItem, SubagentRow]] = {}
@@ -1200,6 +1438,20 @@ class ActivityReducer:
             message = f"compacted {delta.messages_before}->{delta.messages_after} msgs"
         clean_msg = sanitize_display_text(message, preserve_newlines=False)
         turn = self.store.active_turn
+        target_list = turn.items if turn is not None else self.store.pre_turn_notices
+        stale_ids = [
+            it.item_id
+            for it in target_list
+            if isinstance(it, LifecycleNoticeItem)
+            and it.kind == "compaction"
+            and it.compaction is None
+            and "compacting history" in it.message.lower()
+        ]
+        if stale_ids:
+            stale_set = set(stale_ids)
+            target_list[:] = [it for it in target_list if it.item_id not in stale_set]
+            for sid in stale_ids:
+                self.store._items_by_id.pop(sid, None)
         notice = LifecycleNoticeItem(
             item_id=self._next_id("notice"),
             turn_id=turn.turn_id if turn is not None else None,
@@ -1278,7 +1530,6 @@ class ActivityReducer:
             turn_id=turn.turn_id,
             agent_name=target_agent,
             markdown_text=body,
-            plain_text=sanitize_display_text(markdown_text, preserve_newlines=True),
             code_fences=_extract_code_fences(body),
             streaming=False,
             finalized=True,
@@ -1431,21 +1682,11 @@ class ActivityReducer:
         if notify:
             self.store.notify()
 
-    def set_inspector_open(self, open_state: bool, *, notify: bool = True) -> None:
-        self.store.inspector_open = bool(open_state)
-        if notify:
-            self.store.notify()
-
     def toggle_inspector(self, *, notify: bool = True) -> bool:
         self.store.inspector_open = not self.store.inspector_open
         if notify:
             self.store.notify()
         return self.store.inspector_open
-
-    def set_raw_stream_mode(self, enabled: bool, *, notify: bool = True) -> None:
-        self.store.raw_stream_mode = bool(enabled)
-        if notify:
-            self.store.notify()
 
     def begin_elicitation(
         self,
@@ -1676,7 +1917,7 @@ class ActivityReducer:
     def clear_transcript(self, *, notify: bool = True) -> None:
         self.store.clear_transcript_data()
         self._sandbox_by_tool_use_id.clear()
-        self._sandbox_raw_buffers.clear()
+        self._sandbox_code_decoders.clear()
         self._child_calls_by_id.clear()
         self._tool_rows_by_id.clear()
         self._subagent_rows_by_tool_use_id.clear()
@@ -1734,7 +1975,7 @@ class ActivityReducer:
                     item.ended_at = now
                     if item.duration_s is None:
                         item.duration_s = max(0.0, now - item.started_at)
-                    self._sandbox_raw_buffers.pop(item.item_id, None)
+                    self._sandbox_code_decoders.pop(item.item_id, None)
             elif isinstance(item, ToolRowItem) and item.state == "running":
                 item.state = terminal_state
                 item.ended_at = now
@@ -1981,13 +2222,15 @@ class ActivityReducer:
             cell.tool_use_id = tool_use_id
             self._sandbox_by_tool_use_id[tool_use_id] = cell
 
-        raw_buf = (
-            raw_json_or_code_delta
-            if replace
-            else self._sandbox_raw_buffers.get(cell.item_id, "") + raw_json_or_code_delta
-        )
-        self._sandbox_raw_buffers[cell.item_id] = raw_buf
-        decoded = sanitize_display_text(_extract_streaming_code(raw_buf), preserve_newlines=True)
+        if replace:
+            decoder = _SandboxCodeStreamDecoder()
+            self._sandbox_code_decoders[cell.item_id] = decoder
+        else:
+            decoder = self._sandbox_code_decoders.get(cell.item_id)
+            if decoder is None:
+                decoder = _SandboxCodeStreamDecoder()
+                self._sandbox_code_decoders[cell.item_id] = decoder
+        decoded = decoder.feed(raw_json_or_code_delta)
         if replace or decoded or not cell.code:
             cell.code = decoded
 
@@ -2019,6 +2262,7 @@ class ActivityReducer:
                 cell.tool_use_id = tool_use_id
                 self._sandbox_by_tool_use_id[tool_use_id] = cell
             cell.state = "executing"
+            self._sandbox_code_decoders.pop(cell.item_id, None)
 
         prev_failed = self._find_previous_failed_sandbox(cell)
         if prev_failed is not None and cell.code and prev_failed.code != cell.code:
@@ -2412,7 +2656,7 @@ class ActivityReducer:
         elif self.tools_expand == "always":
             cell.expanded = True
 
-        self._sandbox_raw_buffers.pop(cell.item_id, None)
+        self._sandbox_code_decoders.pop(cell.item_id, None)
         if not self._has_running_operations() and self.store.world.phase == "running":
             self.set_phase("sending")
         else:
@@ -2537,6 +2781,7 @@ class ActivityReducer:
             if (
                 prev.tool_name == tool_name
                 and prev.server_name == server_name
+                and prev.verb == verb
                 and prev.state == "completed"
             ):
                 if not prev.grouped_subjects:
@@ -3014,7 +3259,6 @@ class ActivityReducer:
             self.store.register_item(turn, item)
 
         item.markdown_text += clean_delta
-        item.plain_text += clean_delta
         self.set_phase("responding")
         return item
 
@@ -3048,7 +3292,6 @@ class ActivityReducer:
             self.store.register_item(turn, item)
 
         item.markdown_text = clean_text
-        item.plain_text = clean_text
         self.set_phase("responding")
         return item
 
@@ -3088,7 +3331,6 @@ class ActivityReducer:
                 turn_id=turn.turn_id,
                 agent_name=agent_name,
                 markdown_text=clean_full,
-                plain_text=clean_full,
                 streaming=False,
                 finalized=True,
             )
@@ -3098,7 +3340,6 @@ class ActivityReducer:
             item = hop_prose[0]
             if clean_full is not None:
                 item.markdown_text = clean_full
-                item.plain_text = clean_full
             targets = [item]
         else:
             targets = hop_prose
@@ -3110,7 +3351,6 @@ class ActivityReducer:
             )
             if cleaned_md != target.markdown_text:
                 target.markdown_text = cleaned_md
-                target.plain_text = cleaned_md
             if not target.markdown_text.strip():
                 self.store.remove_item(turn, target)
                 continue
@@ -3154,7 +3394,6 @@ class ActivityReducer:
             turn_id=turn.turn_id,
             agent_name=agent_name,
             markdown_text=plain,
-            plain_text=plain,
             streaming=False,
             finalized=True,
             rich_text=sanitized,
@@ -3540,7 +3779,7 @@ class ActivityReducer:
         if self._item_seq > 0:
             self._turn_epoch += 1
         self._sandbox_by_tool_use_id.clear()
-        self._sandbox_raw_buffers.clear()
+        self._sandbox_code_decoders.clear()
         self._child_calls_by_id.clear()
         self._tool_rows_by_id.clear()
         self._subagent_rows_by_tool_use_id.clear()

@@ -631,3 +631,57 @@ def test_a2a_visible_names_filtering() -> None:
 
     visible_only = list_a2a_agent_summaries(agents_map, visible_names={"visible_a2a"})
     assert [s.name for s in visible_only] == ["visible_a2a"]
+
+
+def test_a2a_shared_chrome_hints_order_and_connect_form() -> None:
+    from fast_agent.ui.sheet_hints import format_hints_plain
+    from fast_agent.ui.sheet_primitives import SheetHint
+
+    summaries = list_a2a_agent_summaries({"researcher": _make_remote_agent(name="researcher")})
+    turn_active = False
+
+    async def _reset(name: str) -> str | None:
+        return None
+
+    sheet = A2AAgentSheet(
+        summaries,
+        reset_fn=_reset,
+        is_turn_active=lambda: turn_active,
+    )
+
+    f_idle = sheet.frame()
+    assert isinstance(f_idle.hints, tuple)
+    idle_hints = [h for h in f_idle.hints if isinstance(h, SheetHint)]
+    assert len(idle_hints) == len(f_idle.hints)
+    idle_keys = [h.key for h in idle_hints]
+    assert "ctrl+c" not in idle_keys
+    assert "←→" in idle_keys
+    assert format_hints_plain(f_idle.hints).endswith("esc close")
+
+    turn_active = True
+    f_active = sheet.frame()
+    assert isinstance(f_active.hints, tuple)
+    active_hints = [h for h in f_active.hints if isinstance(h, SheetHint)]
+    assert len(active_hints) == len(f_active.hints)
+    active_keys = [h.key for h in active_hints]
+    # Relative order of shared hints must not change between idle and turn-active
+    shared_in_idle = [k for k in idle_keys if k in active_keys]
+    assert shared_in_idle == active_keys
+
+    # Connect form uses tab_fields_hint, shows space transport only on transport field, truthful esc back
+    turn_active = False
+    sheet.handle(TextEvent("n"))
+    f_conn = sheet.frame()
+    plain_conn = format_hints_plain(f_conn.hints)
+    assert "tab next field" in plain_conn
+    assert "space transport" not in plain_conn
+    assert plain_conn.endswith("esc back")
+
+    # Tab twice to transport field
+    sheet.handle(KeyEvent("tab"))
+    sheet.handle(KeyEvent("tab"))
+    assert "space transport" in format_hints_plain(sheet.frame().hints)
+
+    # Opened directly in connect mode with 0 agents: esc closes/cancels
+    empty_connect = A2AAgentSheet([], open_connect=True)
+    assert format_hints_plain(empty_connect.frame().hints).endswith("esc cancel")

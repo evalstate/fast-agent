@@ -45,7 +45,6 @@ from fast_agent.ui.live.model import (
 )
 from fast_agent.ui.live.plugin_keymap import build_plugin_keymap
 from fast_agent.ui.live.reducer import ActivityReducer
-from fast_agent.ui.live.runner import _StreamFrontendView
 from fast_agent.ui.live.sheet_host import (
     ElicitationInteractiveSheet,
     KeyEvent,
@@ -135,11 +134,7 @@ def _make_stream_controller_and_session(
         on_plugin_shortcut=on_plugin_shortcut,
         no_color=True,
     )
-    view = _StreamFrontendView(
-        renderer=renderer, command_io=LiveCommandIO(store=store, reducer=reducer)
-    )
-    view.bind(session)
-    controller.attach_view(view)
+    controller.attach_view(session)
     return store, reducer, controller, session
 
 
@@ -1006,13 +1001,13 @@ async def test_stream_idle_plugin_chord_opens_blocking_sheet_without_deadlock() 
     await asyncio.wait_for(session._active_turn_task, timeout=2.0)
     assert sheet_result == ["ok"]
 
-    # Chord miss with uppercase letter preserves exact case in StreamSession
+    # Built-in ^X prefix swallows unknown second key instead of replaying into composer
     session.set_buffer("")
     await session.handle_event(KeyEvent("ctrl_x"))
     await session.handle_event(TextEvent("A"))
-    assert session.buffer == "A"
+    assert session.buffer == ""
 
-    # Chord miss with uppercase letter preserves exact case in WorkbenchApp
+    # Built-in ^X prefix swallows unknown second key in WorkbenchApp as well
     store_wb = SessionActivityStore()
     app = WorkbenchApp(store=store_wb, default_agent="dev", plugin_keymap=keymap)
     async with app.run_test(size=(100, 30)) as pilot:
@@ -1021,7 +1016,7 @@ async def test_stream_idle_plugin_chord_opens_blocking_sheet_without_deadlock() 
         await pilot.pause(0.02)
         await pilot.press("A")
         await pilot.pause(0.05)
-        assert app.get_buffer() == "A"
+        assert app.get_buffer() == ""
 
 
 @pytest.mark.asyncio

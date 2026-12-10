@@ -22,7 +22,7 @@ from fast_agent.ui.live.styles import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_TITLE_RE = re.compile(r"""title\s*=\s*(?:\{([^}]+)\}|"([^"]+)"|'([^']+)'|(\S+))""")
@@ -787,27 +787,14 @@ def _pad_aligned_cell(cell: Text, width: int, align: Literal["left", "center", "
     return out
 
 
-def _allocate_table_col_widths(
-    hdr_texts: Sequence[Text],
-    rendered_rows: Sequence[Sequence[Text]],
+def _allocate_table_col_widths_from_demands(
+    demands: Sequence[float],
     natural_widths: Sequence[int],
     avail: int,
 ) -> list[int]:
-    """Allocate balanced GFM table column widths via weighted water-filling.
-
-    Prevents a moderately wide sparse/title column from hogging width and crushing
-    multi-sentence content columns down to a few characters.
-    """
     num_cols = len(natural_widths)
     if num_cols == 0 or sum(natural_widths) <= avail:
         return list(natural_widths)
-
-    demands: list[float] = []
-    for c in range(num_cols):
-        hdr_len = max(1, cell_len(hdr_texts[c].plain))
-        body_lens = [cell_len(r[c].plain) for r in rendered_rows if cell_len(r[c].plain) > 0]
-        mean_len = (sum(body_lens) / len(body_lens)) if body_lens else float(hdr_len)
-        demands.append((float(natural_widths[c]) * max(1.0, mean_len)) ** 0.35)
 
     base_floor = max(6, min(14, avail // (num_cols + 1)))
     col_widths = [
@@ -862,7 +849,78 @@ def _allocate_table_col_widths(
     return col_widths
 
 
-def _render_markdown_table(
+def _allocate_table_col_widths(
+    hdr_texts: Sequence[Text],
+    rendered_rows: Sequence[Sequence[Text]],
+    natural_widths: Sequence[int],
+    avail: int,
+) -> list[int]:
+    """Allocate balanced GFM table column widths via weighted water-filling.
+
+    Prevents a moderately wide sparse/title column from hogging width and crushing
+    multi-sentence content columns down to a few characters.
+    """
+    num_cols = len(natural_widths)
+    if num_cols == 0 or sum(natural_widths) <= avail:
+        return list(natural_widths)
+
+    demands: list[float] = []
+    for c in range(num_cols):
+        hdr_len = max(1, cell_len(hdr_texts[c].plain))
+        body_lens = [cell_len(r[c].plain) for r in rendered_rows if cell_len(r[c].plain) > 0]
+        mean_len = (sum(body_lens) / len(body_lens)) if body_lens else float(hdr_len)
+        demands.append((float(natural_widths[c]) * max(1.0, mean_len)) ** 0.35)
+
+    return _allocate_table_col_widths_from_demands(demands, natural_widths, avail)
+
+
+def _format_wrapped_table_row_lines(
+    wrapped_cols: Sequence[Sequence[Text]],
+    *,
+    alignments: Sequence[Literal["left", "center", "right"]],
+    col_widths: Sequence[int],
+    v_sep: str,
+    border_s: Style,
+    is_header: bool = False,
+) -> list[Text]:
+    num_cols = len(col_widths)
+    height = max(len(wc) for wc in wrapped_cols)
+    rows_out: list[Text] = []
+    for sub_idx in range(height):
+        ln = Text(no_wrap=False)
+        for c in range(num_cols):
+            if c > 0:
+                ln.append(v_sep, style=border_s)
+            sub_cell = wrapped_cols[c][sub_idx] if sub_idx < len(wrapped_cols[c]) else Text()
+            align = "left" if (is_header and alignments[c] == "left") else alignments[c]
+            if c == num_cols - 1 and align == "left":
+                ln.append_text(
+                    truncate_text_cells(sub_cell, col_widths[c])
+                    if cell_len(sub_cell.plain) > col_widths[c]
+                    else sub_cell
+                )
+            else:
+                ln.append_text(_pad_aligned_cell(sub_cell, col_widths[c], align))
+        rows_out.append(ln)
+    return rows_out
+
+
+def _make_table_sep_line(
+    col_widths: Sequence[int],
+    *,
+    ch: str,
+    cross: str,
+    border_s: Style,
+) -> Text:
+    ln = Text(no_wrap=False)
+    for c, cw in enumerate(col_widths):
+        if c > 0:
+            ln.append(cross, style=border_s)
+        ln.append(ch * cw, style=border_s)
+    return ln
+
+
+def _render_markdown_table_lines(
     header_cells: list[str],
     alignments: list[Literal["left", "center", "right"]],
     body_rows: list[list[str]],
@@ -872,7 +930,7 @@ def _render_markdown_table(
     ascii_mode: bool = False,
     link_refs: dict[str, str] | None = None,
     streaming_tail: bool = False,
-) -> Text:
+) -> list[Text]:
     num_cols = max(1, len(header_cells))
     strong_s = resolve_style("strong", no_color=no_color)
     border_s = resolve_style("structure", no_color=no_color)
@@ -917,27 +975,6 @@ def _render_markdown_table(
     row_h_ch = "-" if ascii_mode else "┄"
     row_cross = "-+-" if ascii_mode else "┄┼┄"
 
-    out = Text(no_wrap=False)
-
-    def _emit_wrapped_row(wrapped_cols: list[list[Text]], *, is_header: bool = False) -> None:
-        height = max(len(wc) for wc in wrapped_cols)
-        for sub_idx in range(height):
-            if out.plain:
-                out.append("\n")
-            for c in range(num_cols):
-                if c > 0:
-                    out.append(v_sep, style=border_s)
-                sub_cell = wrapped_cols[c][sub_idx] if sub_idx < len(wrapped_cols[c]) else Text()
-                align = "left" if (is_header and alignments[c] == "left") else alignments[c]
-                if c == num_cols - 1 and align == "left":
-                    out.append_text(
-                        truncate_text_cells(sub_cell, col_widths[c])
-                        if cell_len(sub_cell.plain) > col_widths[c]
-                        else sub_cell
-                    )
-                else:
-                    out.append_text(_pad_aligned_cell(sub_cell, col_widths[c], align))
-
     hdr_wrapped = [_wrap_cell_text(hdr_texts[c], col_widths[c]) for c in range(num_cols)]
     wrapped_body_rows = [
         [_wrap_cell_text(row_texts[c], col_widths[c]) for c in range(num_cols)]
@@ -947,23 +984,304 @@ def _render_markdown_table(
         max(len(wc) for wc in wrapped_cols) > 1 for wrapped_cols in wrapped_body_rows
     )
 
-    _emit_wrapped_row(hdr_wrapped, is_header=True)
-    out.append("\n")
-    for c in range(num_cols):
-        if c > 0:
-            out.append(cross, style=border_s)
-        out.append(h_ch * col_widths[c], style=border_s)
+    lines_out = _format_wrapped_table_row_lines(
+        hdr_wrapped,
+        alignments=alignments,
+        col_widths=col_widths,
+        v_sep=v_sep,
+        border_s=border_s,
+        is_header=True,
+    )
+    # Match legacy `if out.plain: out.append("\n")`: skip blank header line if completely empty
+    if len(lines_out) == 1 and not lines_out[0].plain:
+        lines_out.clear()
+    lines_out.append(_make_table_sep_line(col_widths, ch=h_ch, cross=cross, border_s=border_s))
 
     for r_idx, wrapped_cols in enumerate(wrapped_body_rows):
         if has_multiline_body and r_idx > 0:
-            out.append("\n")
-            for c in range(num_cols):
-                if c > 0:
-                    out.append(row_cross, style=border_s)
-                out.append(row_h_ch * col_widths[c], style=border_s)
-        _emit_wrapped_row(wrapped_cols, is_header=False)
+            lines_out.append(
+                _make_table_sep_line(col_widths, ch=row_h_ch, cross=row_cross, border_s=border_s)
+            )
+        lines_out.extend(
+            _format_wrapped_table_row_lines(
+                wrapped_cols,
+                alignments=alignments,
+                col_widths=col_widths,
+                v_sep=v_sep,
+                border_s=border_s,
+                is_header=False,
+            )
+        )
+    return lines_out
 
-    return out
+
+def _render_markdown_table(
+    header_cells: list[str],
+    alignments: list[Literal["left", "center", "right"]],
+    body_rows: list[list[str]],
+    *,
+    cols: int,
+    no_color: bool,
+    ascii_mode: bool = False,
+    link_refs: dict[str, str] | None = None,
+    streaming_tail: bool = False,
+) -> Text:
+    lines_out = _render_markdown_table_lines(
+        header_cells,
+        alignments,
+        body_rows,
+        cols=cols,
+        no_color=no_color,
+        ascii_mode=ascii_mode,
+        link_refs=link_refs,
+        streaming_tail=streaming_tail,
+    )
+    return Text("\n", no_wrap=False).join(lines_out) if lines_out else Text(no_wrap=False)
+
+
+class _IncrementalTableCache:
+    """Two-level cache for streaming GFM pipe tables (row inline parse + width-keyed format)."""
+
+    def __init__(self) -> None:
+        self._key: tuple[object, ...] | None = None
+        self._hdr_texts: list[Text] = []
+        self._hdr_lens: list[int] = []
+        self._completed_rows: list[tuple[tuple[str, ...], list[Text], list[int]]] = []
+        self._wrapped_cols_key: tuple[int, ...] | None = None
+        self._completed_wrapped: list[list[list[Text]]] = []
+        self._completed_multiline: bool = False
+        self._fmt_key: tuple[tuple[int, ...], bool] | None = None
+        self._fmt_lines: list[Text] = []
+        self._fmt_row_count: int = 0
+
+    def render_lines(
+        self,
+        header_cells: list[str],
+        alignments: list[Literal["left", "center", "right"]],
+        body_rows: list[list[str]],
+        *,
+        cols: int,
+        no_color: bool,
+        ascii_mode: bool,
+        link_refs: dict[str, str] | None,
+        streaming_tail: bool,
+    ) -> list[Text]:
+        num_cols = max(1, len(header_cells))
+        refs_key = tuple(sorted(link_refs.items())) if link_refs else ()
+        base_key = (tuple(header_cells), tuple(alignments), cols, no_color, ascii_mode, refs_key)
+        strong_s = resolve_style("strong", no_color=no_color)
+        border_s = resolve_style("structure", no_color=no_color)
+
+        if self._key != base_key:
+            self._key = base_key
+            self._completed_rows = []
+            self._wrapped_cols_key = None
+            self._completed_wrapped = []
+            self._completed_multiline = False
+            self._fmt_key = None
+            self._fmt_lines = []
+            self._fmt_row_count = 0
+            self._hdr_texts = []
+            for raw_c in header_cells:
+                t = Text()
+                _append_inline_md(
+                    t, raw_c, no_color=no_color, base_style=strong_s, link_refs=link_refs
+                )
+                self._hdr_texts.append(t)
+            self._hdr_lens = [cell_len(self._hdr_texts[c].plain) for c in range(num_cols)]
+
+        n_comp = max(0, len(body_rows) - 1)
+        if len(self._completed_rows) > n_comp:
+            self._completed_rows = self._completed_rows[:n_comp]
+            if len(self._completed_wrapped) > n_comp:
+                self._completed_wrapped = self._completed_wrapped[:n_comp]
+                self._completed_multiline = any(
+                    max(len(wc) for wc in wrow) > 1 for wrow in self._completed_wrapped
+                )
+            self._fmt_key = None
+
+        for r_idx in range(n_comp):
+            r = body_rows[r_idx]
+            padded = tuple((r + [""] * num_cols)[:num_cols])
+            if r_idx < len(self._completed_rows):
+                if self._completed_rows[r_idx][0] == padded:
+                    continue
+                del self._completed_rows[r_idx:]
+                if r_idx < len(self._completed_wrapped):
+                    del self._completed_wrapped[r_idx:]
+                    self._completed_multiline = any(
+                        max(len(wc) for wc in wrow) > 1 for wrow in self._completed_wrapped
+                    )
+                self._fmt_key = None
+            row_texts: list[Text] = []
+            cell_lens: list[int] = []
+            for raw_c in padded:
+                t = Text()
+                _append_inline_md(
+                    t,
+                    raw_c,
+                    no_color=no_color,
+                    link_refs=link_refs,
+                    streaming_tail=False,
+                )
+                row_texts.append(t)
+                cell_lens.append(cell_len(t.plain))
+            self._completed_rows.append((padded, row_texts, cell_lens))
+
+        last_row_texts: list[Text] | None = None
+        last_row_lens: list[int] | None = None
+        if body_rows:
+            r = body_rows[-1]
+            padded_last = (r + [""] * num_cols)[:num_cols]
+            last_cell_idx = len(r) - 1 if streaming_tail else -1
+            last_row_texts = []
+            last_row_lens = []
+            for c_idx, raw_c in enumerate(padded_last):
+                t = Text()
+                _append_inline_md(
+                    t,
+                    raw_c,
+                    no_color=no_color,
+                    link_refs=link_refs,
+                    streaming_tail=(c_idx == last_cell_idx),
+                )
+                last_row_texts.append(t)
+                last_row_lens.append(cell_len(t.plain))
+
+        natural_widths = [max(3, self._hdr_lens[c]) for c in range(num_cols)]
+        nz_sum = [0] * num_cols
+        nz_cnt = [0] * num_cols
+        for _, _, clens in self._completed_rows:
+            for c in range(num_cols):
+                cl = clens[c]
+                if cl > natural_widths[c]:
+                    natural_widths[c] = cl
+                if cl > 0:
+                    nz_sum[c] += cl
+                    nz_cnt[c] += 1
+        if last_row_lens is not None:
+            for c in range(num_cols):
+                cl = last_row_lens[c]
+                if cl > natural_widths[c]:
+                    natural_widths[c] = cl
+                if cl > 0:
+                    nz_sum[c] += cl
+                    nz_cnt[c] += 1
+
+        overhead = 3 * (num_cols - 1)
+        avail = max(num_cols * 3, max(24, cols) - overhead)
+        if sum(natural_widths) <= avail:
+            col_widths = list(natural_widths)
+        else:
+            demands = [
+                (
+                    float(natural_widths[c])
+                    * max(
+                        1.0,
+                        (nz_sum[c] / nz_cnt[c]) if nz_cnt[c] else float(max(1, self._hdr_lens[c])),
+                    )
+                )
+                ** 0.35
+                for c in range(num_cols)
+            ]
+            col_widths = _allocate_table_col_widths_from_demands(demands, natural_widths, avail)
+        cw_tuple = tuple(col_widths)
+
+        if self._wrapped_cols_key != cw_tuple:
+            self._wrapped_cols_key = cw_tuple
+            self._completed_wrapped = []
+            self._completed_multiline = False
+            self._fmt_key = None
+
+        if len(self._completed_wrapped) > n_comp:
+            self._completed_wrapped = self._completed_wrapped[:n_comp]
+            self._completed_multiline = any(
+                max(len(wc) for wc in wrow) > 1 for wrow in self._completed_wrapped
+            )
+            self._fmt_key = None
+
+        while len(self._completed_wrapped) < n_comp:
+            idx_w = len(self._completed_wrapped)
+            _, r_texts, _ = self._completed_rows[idx_w]
+            wrow = [_wrap_cell_text(r_texts[c], col_widths[c]) for c in range(num_cols)]
+            if max(len(wc) for wc in wrow) > 1:
+                self._completed_multiline = True
+            self._completed_wrapped.append(wrow)
+
+        last_wrapped = (
+            [_wrap_cell_text(last_row_texts[c], col_widths[c]) for c in range(num_cols)]
+            if last_row_texts is not None
+            else None
+        )
+        has_multiline_body = self._completed_multiline or (
+            last_wrapped is not None and max(len(wc) for wc in last_wrapped) > 1
+        )
+
+        v_sep = " | " if ascii_mode else " │ "
+        h_ch = "-" if ascii_mode else "─"
+        cross = "-+-" if ascii_mode else "─┼─"
+        row_h_ch = "-" if ascii_mode else "┄"
+        row_cross = "-+-" if ascii_mode else "┄┼┄"
+
+        desired_fmt_key = (cw_tuple, has_multiline_body)
+        if self._fmt_key != desired_fmt_key or self._fmt_row_count > n_comp:
+            self._fmt_key = desired_fmt_key
+            hdr_wrapped = [
+                _wrap_cell_text(self._hdr_texts[c], col_widths[c]) for c in range(num_cols)
+            ]
+            self._fmt_lines = _format_wrapped_table_row_lines(
+                hdr_wrapped,
+                alignments=alignments,
+                col_widths=col_widths,
+                v_sep=v_sep,
+                border_s=border_s,
+                is_header=True,
+            )
+            if len(self._fmt_lines) == 1 and not self._fmt_lines[0].plain:
+                self._fmt_lines.clear()
+            self._fmt_lines.append(
+                _make_table_sep_line(col_widths, ch=h_ch, cross=cross, border_s=border_s)
+            )
+            self._fmt_row_count = 0
+
+        while self._fmt_row_count < n_comp:
+            r_i = self._fmt_row_count
+            if has_multiline_body and r_i > 0:
+                self._fmt_lines.append(
+                    _make_table_sep_line(
+                        col_widths, ch=row_h_ch, cross=row_cross, border_s=border_s
+                    )
+                )
+            self._fmt_lines.extend(
+                _format_wrapped_table_row_lines(
+                    self._completed_wrapped[r_i],
+                    alignments=alignments,
+                    col_widths=col_widths,
+                    v_sep=v_sep,
+                    border_s=border_s,
+                    is_header=False,
+                )
+            )
+            self._fmt_row_count += 1
+
+        if last_wrapped is None:
+            return list(self._fmt_lines)
+        tail: list[Text] = []
+        if has_multiline_body and n_comp > 0:
+            tail.append(
+                _make_table_sep_line(col_widths, ch=row_h_ch, cross=row_cross, border_s=border_s)
+            )
+        tail.extend(
+            _format_wrapped_table_row_lines(
+                last_wrapped,
+                alignments=alignments,
+                col_widths=col_widths,
+                v_sep=v_sep,
+                border_s=border_s,
+                is_header=False,
+            )
+        )
+        return [*self._fmt_lines, *tail]
 
 
 def _heading_style(level: int, *, no_color: bool) -> Style:
@@ -1005,24 +1323,115 @@ def _ordered_list_marker_width(lines: Sequence[str], idx: int, indent: str) -> i
     return max_w
 
 
-def _render_markdown_prose_text(
+def extract_markdown_link_refs(
     text: str,
     *,
-    cols: int = 80,
-    no_color: bool = False,
-    streaming: bool = False,
-) -> Text:
-    """Render ANSI-16 markdown prose, links, lists, and GFM pipe tables at column 0."""
-    out = Text(no_wrap=False)
-    prose_cols = min(cols, PROSE_MAX_COLS)
-    muted_s = resolve_style("muted", no_color=no_color)
-    border_s = resolve_style("structure", no_color=no_color)
-    ok_s = resolve_style("state.ok_tick", no_color=no_color)
-    glyphs = resolve_glyph_set()
-    ascii_mode = glyphs is ASCII_GLYPHS
-
-    raw_lines = text.splitlines()
+    complete_lines_only: bool = False,
+) -> dict[str, str]:
+    """Extract reference-style link definitions outside fenced code blocks."""
+    if "]:" not in text:
+        return {}
     link_refs: dict[str, str] = {}
+    fence_ch = ""
+    fence_len = 0
+    for raw_line in text.splitlines(keepends=True):
+        if complete_lines_only and not raw_line.endswith(("\n", "\r")):
+            break
+        stripped_nl = raw_line.rstrip("\r\n")
+        if fence_ch:
+            spaces = 0
+            while spaces < 3 and spaces < len(stripped_nl) and stripped_nl[spaces] == " ":
+                spaces += 1
+            rest = stripped_nl[spaces:]
+            cnt = 0
+            while cnt < len(rest) and rest[cnt] == fence_ch:
+                cnt += 1
+            if cnt >= fence_len and not rest[cnt:].strip():
+                fence_ch = ""
+                fence_len = 0
+            continue
+        fm = _FENCE_OPEN_RE.match(stripped_nl)
+        if fm is not None:
+            delim = fm.group(1)
+            ch = delim[0]
+            info = fm.group(2).strip()
+            if not (ch == "`" and "`" in info):
+                fence_ch = ch
+                fence_len = len(delim)
+                continue
+        rm = _REF_DEF_RE.match(stripped_nl)
+        if rm is not None:
+            ref_key = rm.group(1).strip().casefold()
+            ref_uri = _normalize_link_target(rm.group(2))
+            if ref_key and ref_uri:
+                link_refs[ref_key] = ref_uri
+    return link_refs
+
+
+def _find_explicit_ref_keys_in_line(line: str) -> list[str]:
+    """Return normalized keys for explicit ``[label][ref]`` / ``[label][]`` candidates in ``line``."""
+    if "][" not in line:
+        return []
+    keys: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and i + 1 < n and line[i + 1] in _ESCAPABLE_MD_CHARS:
+            i += 2
+            continue
+        if ch == "`":
+            ticks = 1
+            while i + ticks < n and line[i + ticks] == "`":
+                ticks += 1
+            delim = "`" * ticks
+            search_from = i + ticks
+            close_idx = -1
+            while search_from < n:
+                cand = line.find(delim, search_from)
+                if cand == -1:
+                    break
+                after_cand = cand + ticks
+                if after_cand < n and line[after_cand] == "`":
+                    while after_cand < n and line[after_cand] == "`":
+                        after_cand += 1
+                    search_from = after_cand
+                    continue
+                close_idx = cand
+                break
+            i = (close_idx + ticks) if close_idx != -1 else (i + ticks)
+            continue
+        if ch == "!" and i + 1 < n and line[i + 1] == "[":
+            alt_parsed = _parse_bracket_span(line, i + 1)
+            if alt_parsed is not None:
+                i = alt_parsed[1]
+                continue
+        if ch == "[" and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
+            lbl_parsed = _parse_bracket_span(line, i)
+            if lbl_parsed is not None:
+                lbl_text, after_lbl = lbl_parsed
+                if after_lbl < n and line[after_lbl] == "[":
+                    ref_parsed = _parse_bracket_span(line, after_lbl)
+                    if ref_parsed is not None:
+                        ref_key = (ref_parsed[0] or lbl_text).strip().casefold()
+                        if ref_key:
+                            keys.append(ref_key)
+                        i = ref_parsed[1]
+                        continue
+        i += 1
+    return keys
+
+
+def _extract_prose_lines_and_refs(
+    text: str,
+    *,
+    extra_link_refs: Mapping[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    raw_lines = text.splitlines()
+    if "]:" not in text:
+        return raw_lines, (dict(extra_link_refs) if extra_link_refs else {})
+    link_refs: dict[str, str] = dict(extra_link_refs) if extra_link_refs else {}
+    saw_local_ref_def = False
     lines: list[str] = []
     for rl in raw_lines:
         rm = _REF_DEF_RE.match(rl)
@@ -1031,21 +1440,45 @@ def _render_markdown_prose_text(
             ref_uri = _normalize_link_target(rm.group(2))
             if ref_key and ref_uri:
                 link_refs[ref_key] = ref_uri
+                saw_local_ref_def = True
                 continue
         lines.append(rl)
-
-    # Collapse any trailing blank lines left behind by stripped reference definitions
-    while lines and not lines[-1].strip() and link_refs:
+    while lines and not lines[-1].strip() and saw_local_ref_def:
         lines.pop()
+    return lines, link_refs
 
-    idx = 0
-    first_out = True
-    in_blockquote = False
-    active_callout_bar_style: Style | None = None
-    while idx < len(lines):
+
+type _ProseBlockState = tuple[bool, bool, Style | None]
+
+
+def _render_prose_blocks_to_lines(
+    lines: Sequence[str],
+    *,
+    start_idx: int,
+    end_idx: int,
+    cols: int,
+    no_color: bool,
+    streaming: bool,
+    link_refs: dict[str, str] | None,
+    state: _ProseBlockState = (True, False, None),
+    table_cache: _IncrementalTableCache | None = None,
+) -> tuple[list[Text], _ProseBlockState]:
+    prose_cols = min(cols, PROSE_MAX_COLS)
+    muted_s = resolve_style("muted", no_color=no_color)
+    border_s = resolve_style("structure", no_color=no_color)
+    ok_s = resolve_style("state.ok_tick", no_color=no_color)
+    glyphs = resolve_glyph_set()
+    ascii_mode = glyphs is ASCII_GLYPHS
+
+    out_lines: list[Text] = []
+    first_out, in_blockquote, active_callout_bar_style = state
+    idx = start_idx
+    total_len = len(lines)
+
+    while idx < end_idx:
         line = lines[idx]
         # Detect GFM pipe table: header row + alignment separator row
-        if idx + 1 < len(lines) and "|" in line and "|" in lines[idx + 1]:
+        if idx + 1 < total_len and "|" in line and "|" in lines[idx + 1]:
             hdr_cells = _parse_pipe_row(line)
             if hdr_cells and len(hdr_cells) >= 2:
                 aligns = _parse_table_alignments(lines[idx + 1], len(hdr_cells))
@@ -1054,7 +1487,7 @@ def _render_markdown_prose_text(
                     active_callout_bar_style = None
                     body_rows: list[list[str]] = []
                     j = idx + 2
-                    while j < len(lines):
+                    while j < total_len:
                         cand = lines[j]
                         if not cand.strip() or "|" not in cand:
                             break
@@ -1063,27 +1496,38 @@ def _render_markdown_prose_text(
                             break
                         body_rows.append(parsed_r)
                         j += 1
-                    if not first_out:
-                        out.append("\n")
                     first_out = False
-                    out.append_text(
-                        _render_markdown_table(
-                            hdr_cells,
-                            aligns,
-                            body_rows,
-                            cols=cols,
-                            no_color=no_color,
-                            ascii_mode=ascii_mode,
-                            link_refs=link_refs or None,
-                            streaming_tail=(streaming and j == len(lines)),
+                    is_tail_table = streaming and j == total_len
+                    if table_cache is not None and idx == start_idx:
+                        out_lines.extend(
+                            table_cache.render_lines(
+                                hdr_cells,
+                                aligns,
+                                body_rows,
+                                cols=cols,
+                                no_color=no_color,
+                                ascii_mode=ascii_mode,
+                                link_refs=link_refs,
+                                streaming_tail=is_tail_table,
+                            )
                         )
-                    )
+                    else:
+                        out_lines.extend(
+                            _render_markdown_table_lines(
+                                hdr_cells,
+                                aligns,
+                                body_rows,
+                                cols=cols,
+                                no_color=no_color,
+                                ascii_mode=ascii_mode,
+                                link_refs=link_refs,
+                                streaming_tail=is_tail_table,
+                            )
+                        )
                     idx = j
                     continue
 
         was_first_out = first_out
-        if not first_out:
-            out.append("\n")
         first_out = False
 
         stripped = line.lstrip()
@@ -1092,7 +1536,9 @@ def _render_markdown_prose_text(
             active_callout_bar_style = None
             ch = "-" if ascii_mode else "─"
             hr_width = max(1, min(prose_cols, max(16, prose_cols - 2)))
-            out.append(ch * hr_width, style=border_s)
+            hr_line = Text(no_wrap=False)
+            hr_line.append(ch * hr_width, style=border_s)
+            out_lines.append(hr_line)
             idx += 1
             continue
         if stripped.startswith("#"):
@@ -1101,16 +1547,18 @@ def _render_markdown_prose_text(
                 in_blockquote = False
                 active_callout_bar_style = None
                 if not was_first_out and idx > 0 and lines[idx - 1].strip() != "":
-                    out.append("\n")
+                    out_lines.append(Text(no_wrap=False))
                 heading_text = stripped[hashes:].strip()
+                h_line = Text(no_wrap=False)
                 _append_inline_md(
-                    out,
+                    h_line,
                     heading_text,
                     no_color=no_color,
                     base_style=_heading_style(hashes, no_color=no_color),
-                    link_refs=link_refs or None,
-                    streaming_tail=(streaming and idx == len(lines) - 1),
+                    link_refs=link_refs,
+                    streaming_tail=(streaming and idx == total_len - 1),
                 )
+                out_lines.append(h_line)
                 idx += 1
                 continue
         bq_match = _BLOCKQUOTE_RE.match(line)
@@ -1131,13 +1579,14 @@ def _render_markdown_prose_text(
                     hdr_s = Style() if no_color else Style.parse(f"bold {color_name}")
                     active_callout_bar_style = bar_s
                     glyph = a_glyph if ascii_mode else u_glyph
-                    out.append(bar_prefix, style=bar_s)
-                    out.append(f"{glyph} {label}", style=hdr_s)
+                    c_hdr = Text(no_wrap=False)
+                    c_hdr.append(bar_prefix, style=bar_s)
+                    c_hdr.append(f"{glyph} {label}", style=hdr_s)
+                    out_lines.append(c_hdr)
                     trailing = (cm.group(2) or "").strip()
                     if not trailing:
                         idx += 1
                         continue
-                    out.append("\n")
                     callout_rest = trailing
             bar_style = (
                 active_callout_bar_style if active_callout_bar_style is not None else border_s
@@ -1149,15 +1598,15 @@ def _render_markdown_prose_text(
                 body_src,
                 no_color=no_color,
                 base_style=muted_s,
-                link_refs=link_refs or None,
-                streaming_tail=(streaming and idx == len(lines) - 1),
+                link_refs=link_refs,
+                streaming_tail=(streaming and idx == total_len - 1),
             )
             wrapped = _wrap_cell_text(body_text, wrap_w)
-            for sub_i, sub_line in enumerate(wrapped):
-                if sub_i > 0:
-                    out.append("\n")
-                out.append(bar_prefix, style=bar_style)
-                out.append_text(sub_line)
+            for sub_line in wrapped:
+                q_ln = Text(no_wrap=False)
+                q_ln.append(bar_prefix, style=bar_style)
+                q_ln.append_text(sub_line)
+                out_lines.append(q_ln)
             idx += 1
             continue
 
@@ -1202,60 +1651,226 @@ def _render_markdown_prose_text(
                 item_body,
                 no_color=no_color,
                 base_style=item_body_style,
-                link_refs=link_refs or None,
-                streaming_tail=(streaming and idx == len(lines) - 1),
+                link_refs=link_refs,
+                streaming_tail=(streaming and idx == total_len - 1),
             )
             prefix_width = cell_len(indent.expandtabs(2) + marker_str)
             wrap_w = max(12, prose_cols - prefix_width)
             wrapped = _wrap_cell_text(body_text, wrap_w)
             hang = " " * prefix_width
             for sub_i, sub_line in enumerate(wrapped):
+                li_ln = Text(no_wrap=False)
                 if sub_i == 0:
-                    out.append(indent)
-                    out.append(marker_str, style=marker_style)
+                    li_ln.append(indent)
+                    li_ln.append(marker_str, style=marker_style)
                 else:
-                    out.append("\n")
-                    out.append(hang)
-                out.append_text(sub_line)
+                    li_ln.append(hang)
+                li_ln.append_text(sub_line)
+                out_lines.append(li_ln)
             idx += 1
             continue
 
         if cols > PROSE_MAX_COLS:
-            para_text = Text()
+            para_text = Text(no_wrap=False)
             _append_inline_md(
                 para_text,
                 line,
                 no_color=no_color,
-                link_refs=link_refs or None,
-                streaming_tail=(streaming and idx == len(lines) - 1),
+                link_refs=link_refs,
+                streaming_tail=(streaming and idx == total_len - 1),
             )
             if cell_len(para_text.plain) > prose_cols:
-                wrapped = _wrap_cell_text(para_text, prose_cols)
-                for sub_i, sub_line in enumerate(wrapped):
-                    if sub_i > 0:
-                        out.append("\n")
-                    out.append_text(sub_line)
+                out_lines.extend(_wrap_cell_text(para_text, prose_cols))
             else:
-                out.append_text(para_text)
+                out_lines.append(para_text)
         else:
+            p_ln = Text(no_wrap=False)
             _append_inline_md(
-                out,
+                p_ln,
                 line,
                 no_color=no_color,
-                link_refs=link_refs or None,
-                streaming_tail=(streaming and idx == len(lines) - 1),
+                link_refs=link_refs,
+                streaming_tail=(streaming and idx == total_len - 1),
             )
+            out_lines.append(p_ln)
         idx += 1
-    return out
+
+    return out_lines, (first_out, in_blockquote, active_callout_bar_style)
+
+
+def _render_markdown_prose_text(
+    text: str,
+    *,
+    cols: int = 80,
+    no_color: bool = False,
+    streaming: bool = False,
+    extra_link_refs: Mapping[str, str] | None = None,
+) -> Text:
+    """Render ANSI-16 markdown prose, links, lists, and GFM pipe tables at column 0."""
+    lines, link_refs = _extract_prose_lines_and_refs(text, extra_link_refs=extra_link_refs)
+    if not lines:
+        return Text(no_wrap=False)
+    out_lines, _ = _render_prose_blocks_to_lines(
+        lines,
+        start_idx=0,
+        end_idx=len(lines),
+        cols=cols,
+        no_color=no_color,
+        streaming=streaming,
+        link_refs=link_refs or None,
+    )
+    return Text("\n", no_wrap=False).join(out_lines) if out_lines else Text(no_wrap=False)
+
+
+class IncrementalMarkdownProseRenderer:
+    """Line-prefix + incremental table renderer for actively streaming markdown prose."""
+
+    def __init__(self) -> None:
+        self._config_key: tuple[object, ...] | None = None
+        self._ckpt_source_lines: list[str] = []
+        self._ckpt_rendered_lines: list[Text] = []
+        self._ckpt_state: _ProseBlockState = (True, False, None)
+        self._table_cache = _IncrementalTableCache()
+        self._last_exact_key: tuple[object, ...] | None = None
+        self._last_exact_lines: list[Text] = []
+
+    @staticmethod
+    def _find_safe_checkpoint_end(lines: Sequence[str], start_idx: int) -> int:
+        n = len(lines)
+        limit = n - 2
+        if start_idx >= limit:
+            return start_idx
+        probe = start_idx
+        safe_end = start_idx
+        while probe < limit:
+            line = lines[probe]
+            if probe + 1 < n and "|" in line and "|" in lines[probe + 1]:
+                hdr_cells = _parse_pipe_row(line)
+                if hdr_cells and len(hdr_cells) >= 2:
+                    aligns = _parse_table_alignments(lines[probe + 1], len(hdr_cells))
+                    if aligns is not None:
+                        j = probe + 2
+                        while j < n:
+                            cand = lines[j]
+                            if not cand.strip() or "|" not in cand or _parse_pipe_row(cand) is None:
+                                break
+                            j += 1
+                        if j < limit:
+                            probe = j
+                            continue
+                        break
+
+            ol_match = _ORDERED_LIST_RE.match(line)
+            if ol_match is not None:
+                target_indent_len = len(ol_match.group(1).expandtabs(2))
+                j = probe + 1
+                while j < n:
+                    cand = lines[j]
+                    if not cand.strip():
+                        j += 1
+                        continue
+                    cm = _ORDERED_LIST_RE.match(cand)
+                    if cm is not None and len(cm.group(1).expandtabs(2)) == target_indent_len:
+                        j += 1
+                        continue
+                    expanded = cand.expandtabs(2)
+                    if len(expanded) - len(expanded.lstrip(" ")) > target_indent_len:
+                        j += 1
+                        continue
+                    break
+                if j < limit:
+                    probe = j
+                    continue
+                break
+
+            if probe + 1 >= limit and "|" in line and _parse_pipe_row(line):
+                break
+
+            probe += 1
+            safe_end = probe
+        return safe_end
+
+    def render_lines(
+        self,
+        text: str,
+        *,
+        cols: int = 80,
+        no_color: bool = False,
+        streaming: bool = False,
+        extra_link_refs: Mapping[str, str] | None = None,
+    ) -> list[Text]:
+        glyphs = resolve_glyph_set()
+        ascii_mode = glyphs is ASCII_GLYPHS
+        extra_refs_key = tuple(sorted(extra_link_refs.items())) if extra_link_refs else ()
+        exact_key = (text, cols, bool(no_color), bool(streaming), ascii_mode, extra_refs_key)
+        if self._last_exact_key == exact_key and self._last_exact_lines:
+            return self._last_exact_lines
+        lines, link_refs = _extract_prose_lines_and_refs(text, extra_link_refs=extra_link_refs)
+        refs_key = tuple(sorted(link_refs.items())) if link_refs else ()
+        cfg = (cols, bool(no_color), ascii_mode, refs_key)
+        if self._config_key != cfg:
+            self._config_key = cfg
+            self._ckpt_source_lines = []
+            self._ckpt_rendered_lines = []
+            self._ckpt_state = (True, False, None)
+
+        if not lines:
+            return [Text("", no_wrap=False)]
+
+        n_ckpt = len(self._ckpt_source_lines)
+        if n_ckpt > 0 and (len(lines) <= n_ckpt or lines[:n_ckpt] != self._ckpt_source_lines):
+            self._ckpt_source_lines = []
+            self._ckpt_rendered_lines = []
+            self._ckpt_state = (True, False, None)
+            n_ckpt = 0
+
+        safe_end = self._find_safe_checkpoint_end(lines, n_ckpt)
+        if safe_end > n_ckpt:
+            new_lines, new_state = _render_prose_blocks_to_lines(
+                lines,
+                start_idx=n_ckpt,
+                end_idx=safe_end,
+                cols=cols,
+                no_color=no_color,
+                streaming=False,
+                link_refs=link_refs or None,
+                state=self._ckpt_state,
+            )
+            self._ckpt_rendered_lines.extend(new_lines)
+            self._ckpt_source_lines = list(lines[:safe_end])
+            self._ckpt_state = new_state
+            n_ckpt = safe_end
+
+        tail_lines, _ = _render_prose_blocks_to_lines(
+            lines,
+            start_idx=n_ckpt,
+            end_idx=len(lines),
+            cols=cols,
+            no_color=no_color,
+            streaming=streaming,
+            link_refs=link_refs or None,
+            state=self._ckpt_state,
+            table_cache=self._table_cache,
+        )
+        res = (
+            (tail_lines or [Text("", no_wrap=False)])
+            if not self._ckpt_rendered_lines
+            else [*self._ckpt_rendered_lines, *tail_lines]
+        )
+        self._last_exact_key = exact_key
+        self._last_exact_lines = res
+        return res
 
 
 __all__ = [
+    "IncrementalMarkdownProseRenderer",
     "PROSE_MAX_COLS",
     "MarkdownSegment",
     "_allocate_table_col_widths",
     "_append_inline_md",
     "_combine_styles",
     "_find_closing_delim",
+    "_find_explicit_ref_keys_in_line",
     "_normalize_link_target",
     "_ordered_list_marker_width",
     "_pad_aligned_cell",
@@ -1266,5 +1881,6 @@ __all__ = [
     "_render_markdown_prose_text",
     "_render_markdown_table",
     "_wrap_cell_text",
+    "extract_markdown_link_refs",
     "split_markdown_fences",
 ]

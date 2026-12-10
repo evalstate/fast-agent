@@ -560,8 +560,10 @@ def test_minimal_rollup_chevron_handles_unicode_ascii_and_ansi16_bounds() -> Non
         focused=True,
     )
     assert len(uni_rows) == 2
-    assert uni_rows[0].plain.startswith("›▸ ")
-    assert uni_rows[1].plain.startswith("   ")
+    assert uni_rows[0].plain.startswith("▸")
+    assert not uni_rows[0].plain.startswith("▸ ")
+    assert uni_rows[1].plain.startswith(" ")
+    assert not uni_rows[1].plain.startswith("  ")
     chev_sty = _style_at(uni_rows[0], "▸")
     assert (
         getattr(chev_sty, "bold", False)
@@ -577,14 +579,16 @@ def test_minimal_rollup_chevron_handles_unicode_ascii_and_ansi16_bounds() -> Non
         active=False,
         focused=False,
     )
-    assert ascii_rows[0].plain.startswith(" > ")
-    assert ascii_rows[1].plain.startswith("   ")
+    assert ascii_rows[0].plain.startswith(">")
+    assert not ascii_rows[0].plain.startswith("> ")
+    assert ascii_rows[1].plain.startswith(" ")
+    assert not ascii_rows[1].plain.startswith("  ")
 
     # Expanded group header: unicode `▾ ... ── collapse` and ASCII `v ... -- collapse`
     exp_uni = render_minimal_rollup_expanded_header(
         items, cols=80, glyphs=UNICODE_GLYPHS, no_color=False, active=True, focused=True
     )
-    assert exp_uni.plain.startswith("›▾ 3 steps · 1.8s ── collapse")
+    assert exp_uni.plain.startswith("▾ 3 steps · 1.8s ── collapse")
     exp_chev_sty = _style_at(exp_uni, "▾")
     assert (
         getattr(exp_chev_sty, "bold", False)
@@ -594,7 +598,7 @@ def test_minimal_rollup_chevron_handles_unicode_ascii_and_ansi16_bounds() -> Non
     exp_ascii = render_minimal_rollup_expanded_header(
         items, cols=80, glyphs=ASCII_GLYPHS, no_color=True, active=False, focused=False
     )
-    assert exp_ascii.plain == " v 3 steps . 1.8s -- collapse"
+    assert exp_ascii.plain == "v 3 steps . 1.8s -- collapse"
 
     # ANSI-16 purity & strict width compliance across narrow widths
     for cols in (32, 60, 100):
@@ -653,7 +657,7 @@ def test_minimal_peer_row_unicode_ascii_and_ansi16_bounds() -> None:
         glyphs=UNICODE_GLYPHS,
         no_color=False,
     )
-    assert col_uni.plain.startswith("›▸ ◈ hc · worker-1  First line summary")
+    assert col_uni.plain.startswith("▸◈ hc · worker-1  First line summary")
     assert "(+3 lines)" in col_uni.plain
     chev_sty = _style_at(col_uni, "▸")
     assert (
@@ -671,7 +675,7 @@ def test_minimal_peer_row_unicode_ascii_and_ansi16_bounds() -> None:
         glyphs=UNICODE_GLYPHS,
         no_color=True,
     )
-    assert col_single.plain == " ▸ ◈ hc · worker-2  Single line report"
+    assert col_single.plain == "▸◈ hc · worker-2  Single line report"
 
     # Collapsed ASCII (unfocused + idle)
     col_ascii = render_minimal_peer_row(
@@ -683,7 +687,7 @@ def test_minimal_peer_row_unicode_ascii_and_ansi16_bounds() -> None:
         glyphs=ASCII_GLYPHS,
         no_color=True,
     )
-    assert col_ascii.plain.startswith(" > * hc . worker-1  First line summary")
+    assert col_ascii.plain.startswith(">* hc . worker-1  First line summary")
     assert "(+3 lines)" in col_ascii.plain
 
     # Expanded Unicode (focused + active)
@@ -696,7 +700,7 @@ def test_minimal_peer_row_unicode_ascii_and_ansi16_bounds() -> None:
         glyphs=UNICODE_GLYPHS,
         no_color=False,
     )
-    assert exp_uni.plain == "›▾ ◈ hc · worker-1 · 4 lines ── collapse"
+    assert exp_uni.plain == "▾◈ hc · worker-1 · 4 lines ── collapse"
     exp_chev_sty = _style_at(exp_uni, "▾")
     assert (
         getattr(exp_chev_sty, "bold", False)
@@ -715,7 +719,7 @@ def test_minimal_peer_row_unicode_ascii_and_ansi16_bounds() -> None:
         glyphs=ASCII_GLYPHS,
         no_color=True,
     )
-    assert exp_ascii.plain == " v * hc . worker-1 . 4 lines -- collapse"
+    assert exp_ascii.plain == "v* hc . worker-1 . 4 lines -- collapse"
 
     # ANSI-16 purity and strict width bounds across narrow & wide columns
     for cols in (28, 48, 80, 120):
@@ -869,10 +873,10 @@ def test_status_bar_idle_dim_tab_navigation_hint_and_narrow_omission() -> None:
         glyphs=UNICODE_GLYPHS,
         no_color=False,
     )
-    assert "[Tab] to navigate" in bar_wb.plain
+    assert "tab ↑ transcript" in bar_wb.plain
     assert "cache " in bar_wb.plain
     assert bar_wb.plain.endswith("?")
-    hint_idx = bar_wb.plain.index("[Tab] to navigate")
+    hint_idx = bar_wb.plain.index("tab ↑ transcript")
     assert any(
         sp.start <= hint_idx < sp.end and bool(getattr(sp.style, "dim", False))
         for sp in bar_wb.spans
@@ -886,7 +890,7 @@ def test_status_bar_idle_dim_tab_navigation_hint_and_narrow_omission() -> None:
         view_mode="workbench",
         no_color=True,
     )
-    assert "[Tab] to navigate" not in bar_startup.plain
+    assert "tab ↑ transcript" not in bar_startup.plain
     assert "? shortcuts" in bar_startup.plain
 
     # 3. Stream mode default omits workbench nav hint (backwards-compatible)
@@ -897,7 +901,7 @@ def test_status_bar_idle_dim_tab_navigation_hint_and_narrow_omission() -> None:
         view_mode="stream",
         no_color=True,
     )
-    assert "[Tab] to navigate" not in bar_stream.plain
+    assert "tab ↑ transcript" not in bar_stream.plain
 
     # 4. Narrow widths omit `[Tab] to navigate` first while preserving cache warm & `?`
     bar_tight = render_status_bar(
@@ -907,7 +911,7 @@ def test_status_bar_idle_dim_tab_navigation_hint_and_narrow_omission() -> None:
         view_mode="workbench",
         no_color=True,
     )
-    assert "[Tab] to navigate" not in bar_tight.plain
+    assert "tab ↑ transcript" not in bar_tight.plain
     assert "cache " in bar_tight.plain
     assert cell_len(bar_tight.plain) <= 50
 
@@ -921,7 +925,7 @@ def test_status_bar_idle_dim_tab_navigation_hint_and_narrow_omission() -> None:
         no_color=True,
     )
     assert "copied" in bar_toast.plain
-    assert "[Tab] to navigate" not in bar_toast.plain
+    assert "tab ↑ transcript" not in bar_toast.plain
 
     # 6. Strict ANSI-16 & width bounds
     for cols in (32, 48, 64, 100):
@@ -992,6 +996,49 @@ def test_payload_capping_cache_and_expanded_ceiling() -> None:
     bar.update_queue(q1)
     bar.update_queue(q1)
     assert len(updates) == 1
+
     bar.update_queue([])
     bar.update_queue([])
     assert len(updates) == 2
+
+
+def test_auto_compact_notice_is_yellow_tidy_and_replaces_in_progress_line() -> None:
+    """Auto-compact hook prefix is tidied, rendered in bold-yellow/yellow, and replaced on completion."""
+    from fast_agent.ui.live.display_adapter import _tidy_auto_compact_notice
+    from fast_agent.ui.live.model import CompactionDelta, LifecycleNoticeItem, SessionActivityStore
+    from fast_agent.ui.live.reducer import ActivityReducer
+    from fast_agent.ui.live.renderers import render_compaction_notice_lines
+
+    assert (
+        _tidy_auto_compact_notice(
+            "│  extension auto-compact — context at 30% — compacting history mid-turn"
+        )
+        == "auto-compact · context at 30% · compacting history mid-turn"
+    )
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("hello", agent_name="assistant")
+    reducer.add_notice("compaction", "auto-compact · context at 30% · compacting history mid-turn")
+    assert store.active_turn is not None
+    assert sum(1 for it in store.active_turn.items if isinstance(it, LifecycleNoticeItem)) == 1
+
+    done = reducer.add_compaction_notice(
+        CompactionDelta(
+            tokens_before=287_000,
+            tokens_after=8_900,
+            window=950_000,
+            messages_before=145,
+            messages_after=9,
+            strategy="summary",
+        )
+    )
+    notices = [it for it in store.active_turn.items if isinstance(it, LifecycleNoticeItem)]
+    assert notices == [done]
+
+    lines = render_compaction_notice_lines(done, cols=120, detail="minimal", no_color=False)
+    assert len(lines) == 1
+    assert lines[0].plain.startswith("⇣ compacted · ctx 30% → 1%")
+    icon_span = next(sp for sp in lines[0].spans if sp.start == 0)
+    assert getattr(icon_span.style, "bold", False) is True
+    assert getattr(getattr(icon_span.style, "color", None), "name", None) == "yellow"

@@ -282,7 +282,7 @@ async def test_workbench_ptc_stream_expand_and_pure_copy(monkeypatch: pytest.Mon
         assert "▸" not in copied[-1]
         assert "sandbox 1" not in copied[-1]
 
-        await pilot.press("ctrl+y")
+        await pilot.press("ctrl+x", "y")
         await pilot.pause()
         assert copied[-1] == "All done."
 
@@ -698,7 +698,7 @@ async def test_copy_honesty_fallback_and_command_io_fail_closed(
     app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
-        await pilot.press("ctrl+y")
+        await pilot.press("ctrl+x", "y")
         await pilot.pause()
         assert "saved" in app._toast_text
         assert "copied" not in app._toast_text
@@ -993,9 +993,9 @@ async def test_final_answer_divider_after_machinery_and_failed_sandbox_fold() ->
         await pilot.pause()
         await pilot.pause()
 
-        # 1. Sub-5ms thought omits "0ms" and aligns with `──` rail anchor
+        # 1. Sub-5ms thought omits "0ms" and aligns with tight-2 chevron at col 0
         rw = app.query_one(ReasoningWidget)
-        assert rw._render_header().plain.strip() == "▸ ∴ thought"
+        assert rw._render_header().plain.strip() == "▸∴ thought"
 
         # 2. Pre-tool prose is subdued, while concluding answer is bright with zero `▎◀` header clutter!
         prose_widgets = list(app.query(AssistantProseWidget))
@@ -1286,11 +1286,11 @@ async def test_live_composer_rule_breaks_with_conduit_and_aligns_sandbox_and_tho
         sbx_seal = sbx_w._render_seal().plain
         rw_hdr = rw._render_header().plain
 
-        # Both headers share the unified sympathetic step grammar: focus at 0, chevron at 1, glyph at 3
-        assert sbx_hdr.startswith(" ▸ ✓ read server.ts")
-        assert rw_hdr.startswith(" ▸ ∴ thought 37.3s")
-        assert sbx_hdr.index("✓") == 3
-        assert rw_hdr.index("∴") == 3
+        # Both headers share the unified tight-2 step grammar: chevron at 0, glyph at 1
+        assert sbx_hdr.startswith("▸✓ read server.ts")
+        assert rw_hdr.startswith("▸∴ thought 37.3s")
+        assert sbx_hdr.index("✓") == 1
+        assert rw_hdr.index("∴") == 1
 
         # Open sandbox seal carries stats without duplicate state glyph; closed ReasoningWidget sits tight (margin 0)
         assert sbx_stdout.startswith(" ╰─ ▸ stdout")
@@ -3197,12 +3197,8 @@ async def test_tab_walks_all_expandables_shift_tab_steps_forward_and_unfocused_t
         await pilot.pause()
         assert app.focused is e0
 
+        # At oldest card e0, Tab clamps instead of wrapping back to composer
         await pilot.press("tab")
-        await pilot.pause()
-        assert app.focused is inp
-
-        # Shift+Up -> Tab -> Tab lands on e0; Shift+Tab walks forward e0 -> e1 -> e2 -> composer
-        await pilot.press("shift+up", "tab", "tab")
         await pilot.pause()
         assert app.focused is e0
 
@@ -3417,7 +3413,7 @@ async def test_live_badge_scroll_up_while_busy_causes_zero_reflows(
 
         assert scroll.max_scroll_y > 10
         assert badge.display is False
-        assert "↓ live (End)" in str(badge.render())
+        assert "↓ live · End" in str(badge.render())
 
         # First upward scroll shows the badge (single display transition); let the
         # 60Hz compositor flush its initial display-toggle layout before tracking.
@@ -3675,7 +3671,7 @@ async def test_ctrl_y_copies_assistant_message_not_post_turn_plugin_text() -> No
     app = WorkbenchApp(store=store, reducer=reducer, default_agent="assistant")
     async with app.run_test(size=(90, 24)) as pilot:
         await pilot.pause()
-        await pilot.press("ctrl+y")
+        await pilot.press("ctrl+x", "y")
         await pilot.pause()
         assert app.last_copied_text == "Here is the clean architecture summary."
 
@@ -3688,3 +3684,63 @@ async def test_ctrl_y_copies_assistant_message_not_post_turn_plugin_text() -> No
     )
     session._handle_copy_latest()
     assert copied_stream == ["Here is the clean architecture summary."]
+
+
+@pytest.mark.asyncio
+async def test_nav_lowlight_and_multiline_prompt_glyph() -> None:
+    """NAV focus dims unfocused transcript siblings; multiline mode switches prompt glyph to bold vertical line."""
+    from fast_agent.ui.live.model import SessionActivityStore
+    from fast_agent.ui.live.reducer import ActivityReducer
+    from fast_agent.ui.live.stream_session import StreamSession
+    from fast_agent.ui.live.styles import UNICODE_GLYPHS
+    from fast_agent.ui.live.widgets import LiveComposer
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    turn = reducer.begin_turn("Inspect files", agent_name="assistant")
+    store.register_item(
+        turn,
+        ToolRowItem(
+            item_id="t-1",
+            turn_id=turn.turn_id,
+            tool_name="read",
+            verb="read",
+            subject="a.py",
+            state="completed",
+            result_text="content",
+        ),
+    )
+    reducer.finalize_prose("Done.", agent_name="assistant")
+    reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="assistant")
+    async with app.run_test(size=(100, 24)) as pilot:
+        await pilot.pause()
+        comp = app.query_one("#live-composer", LiveComposer)
+        assert comp._render_prompt("").plain == UNICODE_GLYPHS.prompt
+
+        comp.set_multiline(True)
+        await pilot.pause()
+        assert comp._render_prompt("").plain == UNICODE_GLYPHS.prompt_multiline
+
+        comp.set_multiline(False)
+        await pilot.pause()
+        assert comp._render_prompt("").plain == UNICODE_GLYPHS.prompt
+
+        # Tab into NAV mode -> unfocused siblings receive .nav-dimmed
+        await pilot.press("tab")
+        await pilot.pause()
+        assert len(app.query(".nav-dimmed")) > 0
+        assert not app.focused.has_class("nav-dimmed")
+
+        # Esc back to composer -> .nav-dimmed cleared
+        await pilot.press("escape")
+        await pilot.pause()
+        assert len(app.query(".nav-dimmed")) == 0
+
+    # StreamSession multiline prompt uses bold vertical line glyph too
+    session = StreamSession(store=store, reducer=reducer, initial_multiline=True)
+    lines = session._build_composer_lines()
+    assert any(UNICODE_GLYPHS.prompt_multiline in ln[0] for ln in lines)
+

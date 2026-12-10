@@ -909,29 +909,27 @@ async def test_open_step_zero_top_margin_and_stdout_collapsible_and_single_focus
         assert stdout_w.display is False
         assert "▸ stdout · 3 lines" in str(stdout_lbl.render())
 
-        # 3. Focusing step 1 -> step 2 -> step 3 leaves strictly ONE `›` focus cursor!
-        def _count_focus_cursors() -> int:
-            headers = [
-                str(sbx_w.query_one("#sbx-header", ChromeStatic).render()),
-                str(tool_w.query_one("#tool-header", ChromeStatic).render()),
-                str(th_w.query_one("#thought-header", ChromeStatic).render()),
-            ]
-            return sum(1 for h in headers if h.startswith("›"))
+        # 3. Focusing step 1 -> step 2 -> step 3 leaves strictly ONE focused card (and dims the rest)!
+        def _count_focused() -> int:
+            return sum(1 for w in (sbx_w, tool_w, th_w) if w.has_focus)
 
         sbx_w.focus()
         await pilot.pause()
-        assert _count_focus_cursors() == 1
-        assert str(sbx_w.query_one("#sbx-header", ChromeStatic).render()).startswith("›")
+        assert _count_focused() == 1
+        assert not sbx_w.has_class("nav-dimmed")
+        assert tool_w.has_class("nav-dimmed")
 
         tool_w.focus()
         await pilot.pause()
-        assert _count_focus_cursors() == 1
-        assert str(tool_w.query_one("#tool-header", ChromeStatic).render()).startswith("›")
+        assert _count_focused() == 1
+        assert not tool_w.has_class("nav-dimmed")
+        assert sbx_w.has_class("nav-dimmed")
 
         th_w.focus()
         await pilot.pause()
-        assert _count_focus_cursors() == 1
-        assert str(th_w.query_one("#thought-header", ChromeStatic).render()).startswith("›")
+        assert _count_focused() == 1
+        assert not th_w.has_class("nav-dimmed")
+        assert tool_w.has_class("nav-dimmed")
 
 
 @pytest.mark.asyncio

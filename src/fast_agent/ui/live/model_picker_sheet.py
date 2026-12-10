@@ -29,12 +29,17 @@ from fast_agent.llm.model_overlays import (
 )
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.live.sheet_host import (
+    FilterListNav,
     InputEvent,
     InteractiveSheet,
     KeyEvent,
     PasteEvent,
     SheetStep,
     TextEvent,
+    apply_single_line_edit_key,
+    detail_scroll_delta,
+    step_list_cursor,
+    step_tab_index,
 )
 from fast_agent.ui.live.styles import resolve_style
 from fast_agent.ui.model_picker_common import (
@@ -57,7 +62,14 @@ from fast_agent.ui.model_picker_state import (
     is_llamacpp_import_model,
     validate_custom_model_spec,
 )
-from fast_agent.ui.sheet_primitives import SheetDetail, SheetFrame, SheetRow, SheetTab
+from fast_agent.ui.sheet_hints import (
+    PRIO_ACTION,
+    action_hint,
+    enter_hint,
+    esc_hint,
+    list_hints,
+)
+from fast_agent.ui.sheet_primitives import SheetDetail, SheetFrame, SheetHint, SheetRow, SheetTab
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -281,8 +293,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         # Inline llama.cpp discovery sub-mode state
         self._llamacpp_probe_fn = llamacpp_probe_fn or probe_local_llamacpp
         self._llamacpp_overlay_fn = llamacpp_overlay_fn
-        self._llamacpp_query = ""
-        self._llamacpp_cursor = 0
+        self._llamacpp_nav = FilterListNav(page_step=8)
         self._llamacpp_models: tuple[LocalLlamaCppModel, ...] = controller.llamacpp_models
         self._llamacpp_server_url: str | None = None
         self._llamacpp_router_mode = False
@@ -297,6 +308,22 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         if callable(self._is_turn_active):
             return bool(self._is_turn_active())
         return bool(self._is_turn_active)
+
+    @property
+    def _llamacpp_query(self) -> str:
+        return self._llamacpp_nav.query
+
+    @_llamacpp_query.setter
+    def _llamacpp_query(self, value: str) -> None:
+        self._llamacpp_nav.query = value
+
+    @property
+    def _llamacpp_cursor(self) -> int:
+        return self._llamacpp_nav.cursor
+
+    @_llamacpp_cursor.setter
+    def _llamacpp_cursor(self, value: int) -> None:
+        self._llamacpp_nav.cursor = value
 
     @property
     def mode(self) -> _SheetMode:
@@ -378,24 +405,12 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             status = f"widened across all providers ({len(rows)} matches)"
             status_kind = "info"
 
-        enter_hint = "Enter queue for next turn" if turn_active else "Enter select"
-        hint_parts = [
-            "↑↓ model",
-            "←→/Tab provider",
-        ]
+        actions: list[SheetHint] = []
         if self.controller.active_tab.key == LOCAL_TAB_KEY:
-            hint_parts.append("Ctrl+R probe")
+            actions.append(action_hint("ctrl+r", "probe"))
         if not turn_active:
-            hint_parts.append("Ctrl+G custom")
-        hint_parts.extend(
-            [
-                "Alt+A/Ctrl+L all",
-                "? detail",
-                enter_hint,
-                "Esc",
-            ]
-        )
-        hints = " · ".join(hint_parts)
+            actions.append(action_hint("ctrl+g", "custom"))
+        actions.append(action_hint("alt+a", "all"))
 
         return SheetFrame(
             title="model",
@@ -406,14 +421,21 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             query_placeholder="type to filter models…",
             status=status,
             status_kind=status_kind,
-            hints=hints,
-            empty_message="(no matching models — press Ctrl+G to enter a custom spec)",
+            hints=list_hints(
+                enter="queue for next turn" if turn_active else "select",
+                actions=actions,
+                detail=True,
+                show_scroll=self._show_detail,
+                has_query=bool(self.controller.query),
+            ),
+            empty_message="(no matching models — press ctrl+g to enter a custom spec)",
             tabs=tabs,
             active_tab=self.controller.active_tab_index,
             detail=detail,
             echo=echo,
             echo_label="→",
             tall=True,
+            fill_height=True,
         )
 
     def _to_sheet_row(self, row: ModelPickerRow, *, index: int) -> SheetRow:
@@ -585,7 +607,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
 
         lines.append(Text(""))
         act_line = Text()
-        act_line.append("Enter       ", style=muted_s)
+        act_line.append("enter       ", style=muted_s)
         act_line.append(self._enter_action_description(row), style=strong_s)
         lines.append(act_line)
 
@@ -630,7 +652,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
 
     def _handle_browse(self, event: InputEvent) -> SheetStep[ModelPickerOutcome | None] | None:
         self._status = ""
-        is_enter = isinstance(event, KeyEvent) and event.name in ("enter", "return")
+        is_enter = isinstance(event, KeyEvent) and event.name == "enter"
         if not is_enter:
             self._armed_inactive_spec = None
 
@@ -652,7 +674,11 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
 
         if isinstance(event, KeyEvent):
             name = event.name
-            if name in ("ctrl_c", "ctrl_d"):
+            if name == "ctrl_c":
+                return SheetStep(done=True, result=None)
+            if name == "ctrl_d":
+                if self.controller.query:
+                    return SheetStep()
                 return SheetStep(done=True, result=None)
             if name == "escape":
                 if self.controller.query:
@@ -660,6 +686,9 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                     self._detail_scroll = 0
                     return SheetStep()
                 return SheetStep(done=True, result=None)
+            if name == "f1":
+                self._show_detail = not self._show_detail
+                return SheetStep()
             if name in ("ctrl_l", "alt_a"):
                 self.controller.toggle_catalog_source()
                 self._detail_scroll = 0
@@ -667,43 +696,27 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             if name == "ctrl_g":
                 self._enter_custom_spec_mode(initial_text=self.controller.query)
                 return SheetStep()
-            if name in ("left", "shift_tab", "backtab"):
-                self.controller.prev_tab()
+            if (
+                next_tab := step_tab_index(
+                    self.controller.active_tab_index, len(self.controller.tabs), event
+                )
+            ) is not None:
+                self.controller.select_tab(next_tab)
                 self._detail_scroll = 0
                 return SheetStep()
-            if name in ("right", "tab"):
-                self.controller.next_tab()
+            new_cursor = step_list_cursor(
+                self.controller.cursor,
+                len(self.controller.visible_rows()),
+                name,
+                page_step=8,
+            )
+            if new_cursor is not None:
+                self.controller.set_cursor(new_cursor)
                 self._detail_scroll = 0
                 return SheetStep()
-            if name in ("up", "ctrl_p"):
-                self.controller.move_cursor(-1)
-                self._detail_scroll = 0
-                return SheetStep()
-            if name in ("down", "ctrl_n"):
-                self.controller.move_cursor(1)
-                self._detail_scroll = 0
-                return SheetStep()
-            if name in ("pageup", "page_up"):
-                self.controller.page_up()
-                self._detail_scroll = 0
-                return SheetStep()
-            if name in ("pagedown", "page_down"):
-                self.controller.page_down()
-                self._detail_scroll = 0
-                return SheetStep()
-            if name == "home":
-                self.controller.home()
-                self._detail_scroll = 0
-                return SheetStep()
-            if name == "end":
-                self.controller.end()
-                self._detail_scroll = 0
-                return SheetStep()
-            if name == "alt_up":
-                self._detail_scroll = max(0, self._detail_scroll - 2)
-                return SheetStep()
-            if name == "alt_down":
-                self._detail_scroll += 2
+            scroll_delta = detail_scroll_delta(event)
+            if scroll_delta is not None:
+                self._detail_scroll = max(0, self._detail_scroll + scroll_delta)
                 return SheetStep()
             if name == "backspace":
                 self.controller.backspace_query()
@@ -719,11 +732,11 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                 return SheetStep()
             if name == "ctrl_r" and self.controller.active_tab.key == LOCAL_TAB_KEY:
                 return self._trigger_llamacpp_probe(url=None)
-            if name in ("enter", "return"):
+            if name == "enter":
                 return self._confirm_browse_selection()
             return SheetStep()
 
-        return None
+        return SheetStep()
 
     def _confirm_browse_selection(self) -> SheetStep[ModelPickerOutcome | None]:
         row = self.controller.selected_row()
@@ -778,7 +791,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                 self._armed_inactive_spec = row.option.spec
                 reason = row.disabled_reason or "not configured"
                 self._status = (
-                    f"{row.provider_label} ({reason}) — press Enter again to select anyway"
+                    f"{row.provider_label} ({reason}) — press enter again to select anyway"
                 )
                 self._status_kind = "warning"
                 return SheetStep()
@@ -818,21 +831,23 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         echo: str | None = None
         turn_active = self._turn_active()
 
+        has_suggestion = False
         if normalized:
             echo = (
                 f"/model switch {normalized} · ⧗ queued for next turn"
                 if turn_active
                 else f"/model switch {normalized}"
             )
+            validation = self._validate_custom_input(raw, normalized)
+            has_suggestion = bool(validation.suggested_provider)
             if not status:
-                validation = self._validate_custom_input(raw, normalized)
                 if validation.valid:
                     status = f"valid · {validation.provider_label or 'custom'}"
                     status_kind = "info"
                 elif validation.suggested_provider:
                     status = (
                         f"unknown provider — did you mean {validation.suggested_provider}? "
-                        "(Tab to fix)"
+                        "(tab to fix)"
                     )
                     status_kind = "warning"
                 else:
@@ -842,7 +857,12 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         summary = "Enter custom model spec (e.g. generic.llama3.2 or provider.model):"
         if turn_active:
             summary = f"{summary} · ⧗ queued for next turn"
-        enter_hint = "Enter queue for next turn" if turn_active else "Enter confirm"
+        custom_hints: list[SheetHint] = [
+            enter_hint("queue for next turn" if turn_active else "confirm"),
+        ]
+        if has_suggestion:
+            custom_hints.append(action_hint("tab", "fix", priority=PRIO_ACTION))
+        custom_hints.append(esc_hint("back"))
         return SheetFrame(
             title="model · custom spec",
             summary=summary,
@@ -851,13 +871,14 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             status_kind=status_kind,
             echo=echo,
             echo_label="→",
-            hints=f"{enter_hint} · Esc back to models",
+            hints=tuple(custom_hints),
             tall=True,
+            fill_height=True,
         )
 
     def _handle_custom_spec(self, event: InputEvent) -> SheetStep[ModelPickerOutcome | None] | None:
         self._status = ""
-        is_enter = isinstance(event, KeyEvent) and event.name in ("enter", "return")
+        is_enter = isinstance(event, KeyEvent) and event.name == "enter"
         if not is_enter:
             self._armed_custom_spec = None
 
@@ -885,51 +906,23 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
 
         if isinstance(event, KeyEvent):
             name = event.name
-            if name in ("ctrl_c", "ctrl_d"):
+            if name == "ctrl_c":
                 return SheetStep(done=True, result=None)
             if name == "escape":
                 self._mode = "browse"
                 self._status = ""
                 return SheetStep()
-            if name == "left":
-                self._custom_caret = max(0, self._custom_caret - 1)
+            edited = apply_single_line_edit_key(
+                self._custom_text,
+                self._custom_caret,
+                name,
+                clear_all_at_zero_ctrl_u=True,
+            )
+            if edited is not None:
+                self._custom_text, self._custom_caret, _ = edited
                 return SheetStep()
-            if name == "right":
-                self._custom_caret = min(len(self._custom_text), self._custom_caret + 1)
-                return SheetStep()
-            if name == "home":
-                self._custom_caret = 0
-                return SheetStep()
-            if name == "end":
-                self._custom_caret = len(self._custom_text)
-                return SheetStep()
-            if name == "backspace":
-                if self._custom_caret > 0:
-                    self._custom_text = (
-                        self._custom_text[: self._custom_caret - 1]
-                        + self._custom_text[self._custom_caret :]
-                    )
-                    self._custom_caret -= 1
-                return SheetStep()
-            if name == "delete":
-                if self._custom_caret < len(self._custom_text):
-                    self._custom_text = (
-                        self._custom_text[: self._custom_caret]
-                        + self._custom_text[self._custom_caret + 1 :]
-                    )
-                return SheetStep()
-            if name == "ctrl_u":
-                self._custom_text = ""
-                self._custom_caret = 0
-                return SheetStep()
-            if name == "ctrl_w":
-                before = self._custom_text[: self._custom_caret].rstrip()
-                idx = len(before)
-                while idx > 0 and not before[idx - 1].isspace():
-                    idx -= 1
-                self._custom_text = before[:idx] + self._custom_text[self._custom_caret :]
-                self._custom_caret = idx
-                return SheetStep()
+            if name == "ctrl_d":
+                return SheetStep(done=True, result=None)
             if name == "tab":
                 raw = self._custom_text.strip()
                 normalized = normalize_generic_model_spec(raw) if raw else None
@@ -955,12 +948,12 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                     if validation.suggested_provider:
                         self._status = (
                             f"unknown provider — did you mean {validation.suggested_provider}? "
-                            "Press Enter again to confirm anyway"
+                            "press enter again to confirm anyway"
                         )
                     else:
                         self._status = (
                             f"{validation.error or 'unverified spec'} — "
-                            "press Enter again to confirm anyway"
+                            "press enter again to confirm anyway"
                         )
                     self._status_kind = "warning"
                     return SheetStep()
@@ -976,7 +969,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                 )
             return SheetStep()
 
-        return None
+        return SheetStep()
 
     # ── Inline llama.cpp discovery sub-mode ──────────────────────────────────
 
@@ -1084,7 +1077,8 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         if self._llamacpp_probing:
             summary = "probing…"
         elif self._llamacpp_models:
-            summary = f"{len(self._llamacpp_models)} models · {summary}"
+            n_models = len(self._llamacpp_models)
+            summary = f"{n_models} model{'s' if n_models != 1 else ''} · {summary}"
         if turn_active:
             summary = f"{summary} · ⧗ queued for next turn"
 
@@ -1115,7 +1109,12 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             "warning" if self._llamacpp_error and not self._status else self._status_kind
         )
 
-        enter_hint = "Enter queue for next turn" if turn_active else "Enter confirm"
+        llamacpp_hints = list_hints(
+            enter="queue for next turn" if turn_active else "confirm",
+            actions=(action_hint("ctrl+r", "probe"),),
+            has_query=bool(self._llamacpp_query),
+            in_subview=True,
+        )
         return SheetFrame(
             title="model · llama.cpp",
             summary=summary,
@@ -1127,13 +1126,14 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             status_kind=status_kind,
             echo=echo,
             echo_label="→",
-            hints=f"↑↓ select · type model ID or URL · Ctrl+R probe · {enter_hint} · Esc back",
+            hints=llamacpp_hints,
             empty_message=(
                 "Probing local llama-server…"
                 if self._llamacpp_probing
                 else "No local llama.cpp models found — type a model ID, HF GGUF repo, or server URL"
             ),
             tall=True,
+            fill_height=True,
         )
 
     def _handle_llamacpp(self, event: InputEvent) -> SheetStep[ModelPickerOutcome | None] | None:
@@ -1155,7 +1155,11 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
 
         if isinstance(event, KeyEvent):
             name = event.name
-            if name in ("ctrl_c", "ctrl_d"):
+            if name == "ctrl_c":
+                return SheetStep(done=True, result=None)
+            if name == "ctrl_d":
+                if self._llamacpp_query:
+                    return SheetStep()
                 return SheetStep(done=True, result=None)
             if name == "escape":
                 if self._llamacpp_query:
@@ -1168,30 +1172,21 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             if name == "ctrl_r":
                 url = self._llamacpp_query.strip() if _is_http_url(self._llamacpp_query) else None
                 return self._trigger_llamacpp_probe(url=url)
-            if name in ("up", "ctrl_p"):
-                self._llamacpp_cursor = max(0, self._llamacpp_cursor - 1)
+            total = len(self._filtered_llamacpp_models()) + (
+                1 if self._llamacpp_query.strip() else 0
+            )
+            if self._llamacpp_nav.handle_nav_key(name, total):
                 return SheetStep()
-            if name in ("down", "ctrl_n"):
-                total = len(self._filtered_llamacpp_models()) + (
-                    1 if self._llamacpp_query.strip() else 0
-                )
-                if total > 0:
-                    self._llamacpp_cursor = min(total - 1, self._llamacpp_cursor + 1)
-                return SheetStep()
-            if name == "backspace":
-                if self._llamacpp_query:
-                    self._llamacpp_query = self._llamacpp_query[:-1]
+            handled, mutated = self._llamacpp_nav.handle_filter_key(name)
+            if handled:
+                if mutated:
                     self._llamacpp_cursor = 0
                 return SheetStep()
-            if name == "ctrl_u":
-                self._llamacpp_query = ""
-                self._llamacpp_cursor = 0
-                return SheetStep()
-            if name in ("enter", "return"):
+            if name == "enter":
                 return self._confirm_llamacpp_selection()
             return SheetStep()
 
-        return None
+        return SheetStep()
 
     def _resolve_discovered_llamacpp_model(
         self, chosen: LocalLlamaCppModel
@@ -1411,7 +1406,7 @@ async def run_live_model_selection(
         if outcome.refer_to_docs_provider is not None:
             pending_status = (
                 f"{outcome.refer_to_docs_provider} requires a concrete model ID "
-                "(press Ctrl+G for custom spec or pick another provider)."
+                "(press ctrl+g for custom spec or pick another provider)."
             )
             pending_status_kind = "warning"
             continue

@@ -9,6 +9,7 @@ All interactive list, tree, text-prompt, and domain picker sheets produce a pure
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 import unicodedata
 import webbrowser
@@ -36,7 +37,19 @@ from fast_agent.ui.live.styles import (
     resolve_style,
     truncate_text_cells,
 )
-from fast_agent.ui.sheet_primitives import SheetDetail, SheetFrame, SheetRow, SheetTab
+from fast_agent.ui.sheet_hints import (
+    PRIO_ANCHOR,
+    EscStep,
+    action_hint,
+    enter_hint,
+    esc_hint,
+    fold_hint,
+    list_hints,
+    move_hint,
+    space_hint,
+    tab_fields_hint,
+)
+from fast_agent.ui.sheet_primitives import SheetDetail, SheetFrame, SheetHint, SheetRow, SheetTab
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -46,9 +59,43 @@ if TYPE_CHECKING:
 CARET_SENTINEL = "\ufffe"
 
 
+_SHEET_KEY_ALIASES: dict[str, str] = {
+    "page_up": "pageup",
+    "page_down": "pagedown",
+    "alt_page_up": "alt_pageup",
+    "alt_page_down": "alt_pagedown",
+    "ctrl_page_up": "ctrl_pageup",
+    "ctrl_page_down": "ctrl_pagedown",
+    "shift_page_up": "shift_pageup",
+    "shift_page_down": "shift_pagedown",
+    "backtab": "shift_tab",
+    "return": "enter",
+    "ctrl_at": "ctrl_space",
+    "ctrl+@": "ctrl_space",
+}
+
+
+def normalize_sheet_key(name: str) -> str:
+    """Return canonical sheet key name (e.g. ``page_up`` -> ``pageup``, ``backtab`` -> ``shift_tab``)."""
+    if not name:
+        return name
+    direct = _SHEET_KEY_ALIASES.get(name)
+    if direct is not None:
+        return direct
+    if "+" in name and name != "+":
+        underscored = name.replace("+", "_")
+        return _SHEET_KEY_ALIASES.get(underscored, underscored)
+    return name
+
+
 @dataclass(frozen=True, slots=True)
 class KeyEvent:
     name: str
+
+    def __post_init__(self) -> None:
+        normalized = normalize_sheet_key(self.name)
+        if normalized != self.name:
+            object.__setattr__(self, "name", normalized)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +109,41 @@ class PasteEvent:
 
 
 type InputEvent = KeyEvent | TextEvent | PasteEvent
+
+
+def is_space_event(event: InputEvent) -> bool:
+    """Return ``True`` for both ``KeyEvent('space')`` and ``TextEvent(' ')``."""
+    return (isinstance(event, KeyEvent) and event.name == "space") or (
+        isinstance(event, TextEvent) and event.text == " "
+    )
+
+
+def detail_scroll_delta(
+    event: InputEvent,
+    *,
+    line_step: int = 3,
+    page_step: int = 10,
+) -> int | None:
+    """Return signed detail-pane scroll delta for an ``InputEvent``, or ``None``.
+
+    Primary bindings: ``shift_up`` / ``shift_down`` (±``line_step``) and
+    ``shift_pageup`` / ``shift_pagedown`` (±``page_step``).
+    Silent aliases: ``alt_up`` / ``alt_down``, ``ctrl_up`` / ``ctrl_down``,
+    and ``alt_pageup`` / ``alt_pagedown``.
+    """
+    if not isinstance(event, KeyEvent):
+        return None
+    k = event.name
+    if k in ("shift_up", "alt_up", "ctrl_up"):
+        return -line_step
+    if k in ("shift_down", "alt_down", "ctrl_down"):
+        return line_step
+    if k in ("shift_pageup", "alt_pageup"):
+        return -page_step
+    if k in ("shift_pagedown", "alt_pagedown"):
+        return page_step
+    return None
+
 
 T_co = TypeVar("T_co", covariant=True)
 T = TypeVar("T")
@@ -141,11 +223,27 @@ def _build_sheet_header_rule(
     if right_part and used + right_cells + 3 <= cols:
         fill = max(2, cols - used - right_cells)
         line.append(rule_unit * fill, style=edge_s)
-        line.append(right_part, style=muted_s)
+        line.append(" ", style=muted_s)
+        segs = summary.split(" · ")
+        for s_idx, seg in enumerate(segs):
+            if s_idx > 0:
+                line.append(glyphs.dot_sep, style=muted_s)
+            low_seg = seg.strip().lower()
+            if low_seg in {"error", "offline", "failed", "stale"} or low_seg.endswith(
+                (" error", " errors", " offline", " failed")
+            ):
+                seg_s = resolve_style("state.critical", no_color=no_color)
+            elif low_seg == "missed" or low_seg.endswith(" attention"):
+                seg_s = resolve_style("role.system", no_color=no_color)
+            elif low_seg == "connected":
+                seg_s = resolve_style("state.ok_tick", no_color=no_color)
+            else:
+                seg_s = muted_s
+            line.append(seg, style=seg_s)
     else:
         fill = max(2, cols - used)
         line.append(rule_unit * fill, style=edge_s)
-    return truncate_text_cells(line, max(1, cols))
+    return truncate_text_cells(line, max(1, cols), ellipsis=glyphs.ellipsis)
 
 
 def _row_prefix_width(row: SheetRow, *, glyphs: GlyphSet) -> int:
@@ -249,7 +347,9 @@ def _format_sheet_row(
                     vis_before = _left_elide_cells(before, max(1, rem - 1), glyphs.elision)
                     after_budget = max(0, rem - cell_len(vis_before))
                     vis_after = (
-                        truncate_text_cells(Text(after), after_budget).plain
+                        truncate_text_cells(
+                            Text(after), after_budget, ellipsis=glyphs.ellipsis
+                        ).plain
                         if after and after_budget > 0
                         else ""
                     )
@@ -262,12 +362,14 @@ def _format_sheet_row(
                 if row.elide_meta_left:
                     meta_trimmed = _left_elide_cells(row.meta, rem, glyphs.elision)
                 else:
-                    meta_trimmed = truncate_text_cells(Text(row.meta), rem).plain
+                    meta_trimmed = truncate_text_cells(
+                        Text(row.meta), rem, ellipsis=glyphs.ellipsis
+                    ).plain
                 line.append(meta_trimmed, style=meta_style)
 
     caret_extra = 1 if has_caret and CARET_SENTINEL in line.plain else 0
     if show_trail:
-        fitted = truncate_text_cells(line, left_limit + caret_extra)
+        fitted = truncate_text_cells(line, left_limit + caret_extra, ellipsis=glyphs.ellipsis)
         cur_w = cell_len(fitted.plain.replace(CARET_SENTINEL, ""))
         gap = max(2, content_cols - cur_w - trail_w)
         fitted.append(" " * gap, style=cursor_s if selected else "")
@@ -281,7 +383,7 @@ def _format_sheet_row(
                 fitted.append(" " * (safe_cols - final_w))
         return fitted
 
-    fitted = truncate_text_cells(line, content_cols + caret_extra)
+    fitted = truncate_text_cells(line, content_cols + caret_extra, ellipsis=glyphs.ellipsis)
     if selected:
         cur_w = cell_len(fitted.plain.replace(CARET_SENTINEL, ""))
         if cur_w < safe_cols:
@@ -341,65 +443,70 @@ def _left_elide_cells(text: str, max_cells: int, elision: str) -> str:
     return f"{elision}{text[cut_idx:]}"
 
 
-def _fit_hints_cells(hints: str, max_width: int) -> str:
-    """Shed lower-priority `` · `` hint segments whole while preserving commit/cancel anchors."""
-    if max_width <= 0 or " · " not in hints:
-        return hints
-    parts = hints.split(" · ")
-    if max_width < 46:
-        compacted: list[str] = []
-        for p in parts:
-            low_p = p.strip().lower()
-            if low_p.startswith("ctrl+o "):
-                compacted.append("^o open")
-            elif low_p.startswith("ctrl+y "):
-                compacted.append("^y copy")
-            else:
-                compacted.append(p)
-        parts = compacted
-    joined = " · ".join(parts)
-    if cell_len(joined) <= max_width:
-        return joined
-    kept = list(range(len(parts)))
+def _format_hint_key(key: str, glyphs: GlyphSet) -> str:
+    """Translate Unicode arrow/ellipsis glyphs in a hint key when using ASCII glyphs."""
+    if glyphs.arrow_up == "↑":
+        return key
+    out = key.replace("↑↓", "up/dn").replace("←→", "<-/->")
+    return (
+        out.replace("↑", glyphs.arrow_up)
+        .replace("↓", glyphs.arrow_down)
+        .replace("→", glyphs.arrow_right)
+        .replace("←", "<-")
+        .replace("…", glyphs.ellipsis)
+    )
 
-    def _prio(seg: str) -> int:
-        low = seg.strip().lower()
-        if (
-            low.startswith(("enter", "⏎", "esc", "ctrl+s"))
-            or " enter" in low
-            or " ⏎" in low
-            or " esc" in low
-            or "ctrl+s" in low
-        ):
-            return 5
-        if low.startswith(("n deny", "ctrl+o", "^o ", "ctrl+y", "^y ", "alt+⏎", "alt+enter")):
-            return 4
-        if low.startswith(("↑↓", "space")):
-            return 3
-        if low.startswith(("a always", "←→", "tab")):
-            return 2
-        if low.startswith(("pgdn", "pgup", "?")):
-            return 1
-        if low.startswith("alt+"):
-            return 0
-        return 3
 
+def _render_hints(
+    hints: Sequence[SheetHint],
+    max_width: int,
+    *,
+    glyphs: GlyphSet,
+    no_color: bool,
+) -> Text:
+    """Render structured ``SheetHint`` items, shedding lowest-priority hints first."""
+    items = [h for h in hints if h.key or h.verb]
+    if not items or max_width <= 0:
+        return Text()
+
+    text_s = resolve_style("text", no_color=no_color)
+    muted_s = resolve_style("muted", no_color=no_color)
+    sep = glyphs.dot_sep
+    sep_w = cell_len(sep)
+
+    rendered: list[Text] = []
+    widths: list[int] = []
+    for hint in items:
+        seg = Text()
+        key_txt = _format_hint_key(hint.key, glyphs)
+        verb_txt = hint.verb.replace("…", glyphs.ellipsis) if glyphs.ellipsis != "…" else hint.verb
+        if key_txt:
+            seg.append(key_txt, style=text_s)
+        if verb_txt:
+            seg.append(f" {verb_txt}" if key_txt else verb_txt, style=muted_s)
+        rendered.append(seg)
+        widths.append(cell_len(seg.plain))
+
+    kept = list(range(len(items)))
     while len(kept) > 1:
-        candidate = " · ".join(parts[i] for i in kept)
-        if cell_len(candidate) <= max_width:
-            return candidate
-        drop_pos: int | None = None
-        drop_prio = 5
+        total_w = sum(widths[i] for i in kept) + sep_w * (len(kept) - 1)
+        if total_w <= max_width:
+            break
+        drop_pos = 0
+        drop_prio = items[kept[0]].priority
         for pos, idx in enumerate(kept):
-            p = _prio(parts[idx])
-            if p < 5 and (drop_pos is None or p <= drop_prio):
+            p = items[idx].priority
+            if p <= drop_prio:
                 drop_prio = p
                 drop_pos = pos
-        if drop_pos is None:
-            return candidate
         kept.pop(drop_pos)
 
-    return " · ".join(parts[i] for i in kept)
+    out = Text()
+    for pos, idx in enumerate(kept):
+        if pos > 0:
+            out.append(sep, style=muted_s)
+        out.append_text(rendered[idx])
+    return truncate_text_cells(out, max(1, max_width), ellipsis=glyphs.ellipsis)
 
 
 def _fit_meta_segments(
@@ -407,21 +514,24 @@ def _fit_meta_segments(
     max_width: int,
     *,
     allow_truncate_first: bool = False,
+    sep: str = " · ",
+    ellipsis: str = "…",
 ) -> str:
     """Keep whole `` · ``-separated segments from left to right that fit within ``max_width``."""
     if not meta or max_width <= 0:
         return ""
-    if cell_len(meta) <= max_width:
-        return meta
-    if " · " in meta:
-        parts = meta.split(" · ")
+    norm = meta.replace(" · ", sep) if sep != " · " else meta
+    if cell_len(norm) <= max_width:
+        return norm
+    if sep in norm:
+        parts = norm.split(sep)
         while parts:
-            candidate = " · ".join(parts)
+            candidate = sep.join(parts)
             if cell_len(candidate) <= max_width:
                 return candidate
             parts.pop()
     if allow_truncate_first:
-        return truncate_text_cells(Text(meta), max_width).plain
+        return truncate_text_cells(Text(norm), max_width, ellipsis=ellipsis).plain
     return ""
 
 
@@ -433,10 +543,14 @@ def _render_tabs_strip(
     glyphs: GlyphSet,
     no_color: bool,
 ) -> Text:
-    """Render a compact horizontal tab strip windowed around ``active_tab``."""
+    """Render a horizontal tab strip windowed around ``active_tab`` with right-aligned cue."""
     if not tabs or max_width <= 0:
         return Text()
-    strong_s = resolve_style("strong", no_color=no_color)
+    active_s = (
+        resolve_style("strong", no_color=True)
+        if no_color
+        else resolve_style("tab.active", no_color=False)
+    )
     muted_s = resolve_style("muted", no_color=no_color)
     active_idx = max(0, min(active_tab, len(tabs) - 1))
 
@@ -445,25 +559,29 @@ def _render_tabs_strip(
     for idx, tab in enumerate(tabs):
         tok = Text()
         if idx == active_idx:
-            inner = f"{tab.label} {tab.badge}" if tab.badge else tab.label
-            tok.append(f"[{inner}]", style=strong_s)
+            tok.append(f"[{tab.label}]" if no_color else tab.label, style=active_s)
         else:
             tok.append(tab.label, style=muted_s)
-            if tab.badge:
-                badge_s = resolve_style(tab.badge_slot, no_color=no_color)
-                tok.append(f" {tab.badge}", style=badge_s)
+        if tab.badge:
+            badge_s = resolve_style(tab.badge_slot, no_color=no_color)
+            tok.append(f" {tab.badge}", style=badge_s)
         rendered.append(tok)
         widths.append(cell_len(tok.plain))
 
-    sep = " · "
+    sep = "   "
     sep_w = cell_len(sep)
     total_w = sum(widths) + sep_w * (len(rendered) - 1)
+    cue = glyphs.tab_cue
+    cue_w = cell_len(cue)
     if total_w <= max_width:
         out = Text()
         for idx, tok in enumerate(rendered):
             if idx > 0:
-                out.append(sep, style=muted_s)
+                out.append(sep)
             out.append_text(tok)
+        if cue and total_w + 2 + cue_w <= max_width:
+            out.append(" " * (max_width - total_w - cue_w))
+            out.append(cue, style=muted_s)
         return out
 
     lo = active_idx
@@ -497,11 +615,11 @@ def _render_tabs_strip(
         out.append(left_el, style=muted_s)
     for idx in range(lo, hi + 1):
         if idx > lo:
-            out.append(sep, style=muted_s)
+            out.append(sep)
         out.append_text(rendered[idx])
     if hi < len(rendered) - 1:
         out.append(right_el, style=muted_s)
-    return truncate_text_cells(out, max(1, max_width))
+    return truncate_text_cells(out, max(1, max_width), ellipsis=glyphs.ellipsis)
 
 
 def _layout_list_body(
@@ -522,7 +640,14 @@ def _layout_list_body(
     total = len(frame.rows)
     if total == 0:
         body_lines.append(
-            (truncate_text_cells(Text(f"  {frame.empty_message}", style=muted_s), width), False)
+            (
+                truncate_text_cells(
+                    Text(f"  {frame.empty_message}", style=muted_s),
+                    width,
+                    ellipsis=glyphs.ellipsis,
+                ),
+                False,
+            )
         )
         return body_lines[:height]
 
@@ -639,15 +764,19 @@ def _layout_list_body(
         below = max(0, total - (hi + 1))
         more_parts: list[str] = []
         if above:
-            more_parts.append(f"↑{above}")
+            more_parts.append(f"{glyphs.arrow_up}{above}")
         if below:
-            more_parts.append(f"↓{below} more")
+            more_parts.append(f"{glyphs.arrow_down}{below} more")
         if more_parts:
             body_lines.append(
                 (
                     truncate_text_cells(
-                        Text(f"  {glyphs.elision} {' · '.join(more_parts)}", style=muted_s),
+                        Text(
+                            f"  {glyphs.elision} {glyphs.dot_sep.join(more_parts)}",
+                            style=muted_s,
+                        ),
                         width,
+                        ellipsis=glyphs.ellipsis,
                     ),
                     False,
                 )
@@ -684,7 +813,11 @@ def _layout_detail_lines(
             sep_str = f" {rule_unit * 2} "
             meta_avail = width - cell_len(hdr.plain) - cell_len(sep_str)
             fitted_meta = _fit_meta_segments(
-                detail.meta, meta_avail, allow_truncate_first=not bool(detail.title)
+                detail.meta,
+                meta_avail,
+                allow_truncate_first=not bool(detail.title),
+                sep=glyphs.dot_sep,
+                ellipsis=glyphs.ellipsis,
             )
             if fitted_meta:
                 hdr.append(sep_str, style=edge_s)
@@ -693,7 +826,7 @@ def _layout_detail_lines(
         rem_fill = width - cell_len(hdr.plain)
         if rem_fill > 0:
             hdr.append(rule_unit * max(2, rem_fill), style=edge_s)
-        out.append(truncate_text_cells(hdr, width))
+        out.append(truncate_text_cells(hdr, width, ellipsis=glyphs.ellipsis))
     elif (detail.title or detail.meta) and height >= 2:
         hdr = Text()
         if detail.title:
@@ -701,17 +834,28 @@ def _layout_detail_lines(
         if detail.meta:
             cur_w = cell_len(hdr.plain)
             if cur_w == 0:
-                fitted_meta = _fit_meta_segments(detail.meta, width, allow_truncate_first=True)
+                fitted_meta = _fit_meta_segments(
+                    detail.meta,
+                    width,
+                    allow_truncate_first=True,
+                    sep=glyphs.dot_sep,
+                    ellipsis=glyphs.ellipsis,
+                )
                 if fitted_meta:
                     hdr.append(fitted_meta, style=muted_s)
             else:
                 meta_avail = width - cur_w - 2
-                fitted_meta = _fit_meta_segments(detail.meta, meta_avail)
+                fitted_meta = _fit_meta_segments(
+                    detail.meta,
+                    meta_avail,
+                    sep=glyphs.dot_sep,
+                    ellipsis=glyphs.ellipsis,
+                )
                 if fitted_meta:
                     meta_w = cell_len(fitted_meta)
                     hdr.append(" " * max(2, width - cur_w - meta_w))
                     hdr.append(fitted_meta, style=muted_s)
-        out.append(truncate_text_cells(hdr, width))
+        out.append(truncate_text_cells(hdr, width, ellipsis=glyphs.ellipsis))
 
     content_h = height - len(out)
     if content_h <= 0:
@@ -723,27 +867,36 @@ def _layout_detail_lines(
     max_scroll = max(0, len(all_lines) - visible_count)
     scroll = max(0, min(detail.scroll, max_scroll))
     indent = "  " if (is_drawer or full_pane) else ""
-    scroll_hint = "↑↓ scroll" if full_pane else "Alt+↑↓"
+    scroll_hint = _format_hint_key("↑↓ scroll" if full_pane else "shift+↑↓", glyphs)
 
     for ln in all_lines[scroll : scroll + visible_count]:
         if indent:
             row_ln = Text(indent)
             row_ln.append_text(ln)
-            out.append(truncate_text_cells(row_ln, width))
+            out.append(truncate_text_cells(row_ln, width, ellipsis=glyphs.ellipsis))
         else:
-            out.append(truncate_text_cells(ln, width))
+            out.append(truncate_text_cells(ln, width, ellipsis=glyphs.ellipsis))
 
     if needs_indicator:
         remaining = max(0, len(all_lines) - (scroll + visible_count))
         if scroll == 0 and remaining > 0:
-            ind = f"{glyphs.elision} ↓{remaining} more · {scroll_hint}"
+            ind = (
+                f"{glyphs.elision} {glyphs.arrow_down}{remaining} more{glyphs.dot_sep}{scroll_hint}"
+            )
             if cell_len(f"{indent}{ind}") > width:
-                ind = f"{glyphs.elision} ↓{remaining} more"
+                ind = f"{glyphs.elision} {glyphs.arrow_down}{remaining} more"
         elif scroll > 0 and remaining > 0:
-            ind = f"{glyphs.elision} ↑{scroll} · ↓{remaining} more"
+            ind = (
+                f"{glyphs.elision} {glyphs.arrow_up}{scroll}"
+                f"{glyphs.dot_sep}{glyphs.arrow_down}{remaining} more"
+            )
         else:
-            ind = f"{glyphs.elision} ↑{scroll}"
-        out.append(truncate_text_cells(Text(f"{indent}{ind}", style=muted_s), width))
+            ind = f"{glyphs.elision} {glyphs.arrow_up}{scroll}"
+        out.append(
+            truncate_text_cells(
+                Text(f"{indent}{ind}", style=muted_s), width, ellipsis=glyphs.ellipsis
+            )
+        )
 
     return out[:height]
 
@@ -787,31 +940,7 @@ def layout_frame(
             )
         )
 
-    tabs_rendered_inline = False
-    if frame.query is not None:
-        q_line = Text()
-        q_line.append("  filter: ", style=muted_s)
-        if frame.query:
-            q_line.append(frame.query, style=text_s)
-            q_line.append(CARET_SENTINEL)
-        else:
-            q_line.append(CARET_SENTINEL)
-            q_line.append(frame.query_placeholder, style=muted_s)
-
-        if frame.tabs and cols >= 96:
-            q_vis_w = cell_len(q_line.plain.replace(CARET_SENTINEL, ""))
-            full_tabs = _render_tabs_strip(
-                frame.tabs, frame.active_tab, safe_cols, glyphs=g, no_color=no_color
-            )
-            tabs_w = cell_len(full_tabs.plain)
-            if q_vis_w + 2 + tabs_w <= safe_cols:
-                q_line.append(" " * (safe_cols - q_vis_w - tabs_w))
-                q_line.append_text(full_tabs)
-                tabs_rendered_inline = True
-
-        query_lines.append((truncate_text_cells(q_line, safe_cols + 1), True))
-
-    if frame.tabs and not tabs_rendered_inline:
+    if frame.tabs:
         tab_line = Text("  ")
         tab_line.append_text(
             _render_tabs_strip(
@@ -822,7 +951,23 @@ def layout_frame(
                 no_color=no_color,
             )
         )
-        tab_lines.append((truncate_text_cells(tab_line, safe_cols), False))
+        tab_lines.append((truncate_text_cells(tab_line, safe_cols, ellipsis=g.ellipsis), False))
+
+    if frame.query is not None:
+        q_line = Text()
+        q_line.append("  filter: ", style=muted_s)
+        if frame.query:
+            q_line.append(frame.query, style=text_s)
+            q_line.append(CARET_SENTINEL)
+        else:
+            q_line.append(CARET_SENTINEL)
+            placeholder = (
+                frame.query_placeholder.replace("…", g.ellipsis)
+                if g.ellipsis != "…"
+                else frame.query_placeholder
+            )
+            q_line.append(placeholder, style=muted_s)
+        query_lines.append((truncate_text_cells(q_line, safe_cols + 1, ellipsis=g.ellipsis), True))
 
     if frame.input_value is not None:
         val, caret = frame.input_value
@@ -852,20 +997,28 @@ def layout_frame(
         if vis_after:
             inp_line.append(vis_after, style=text_s)
         elif not val and frame.input_placeholder:
-            ph_fit = truncate_text_cells(Text(frame.input_placeholder), max(4, avail - 1)).plain
+            ph_txt = (
+                frame.input_placeholder.replace("…", g.ellipsis)
+                if g.ellipsis != "…"
+                else frame.input_placeholder
+            )
+            ph_fit = truncate_text_cells(Text(ph_txt), max(4, avail - 1), ellipsis=g.ellipsis).plain
             inp_line.append(ph_fit, style=muted_s)
         if right_elide:
             inp_line.append(right_elide, style=muted_s)
         input_lines.append((inp_line, True))
 
     if frame.echo:
-        echo_prefix = f"  {frame.echo_label} " if frame.echo_label else "  "
+        echo_lbl = (
+            g.arrow_right if frame.echo_label == "→" and g.arrow_right != "→" else frame.echo_label
+        )
+        echo_prefix = f"  {echo_lbl} " if echo_lbl else "  "
         echo_avail = max(4, safe_cols - cell_len(echo_prefix))
         elided_echo = _left_elide_cells(frame.echo, echo_avail, g.elision)
         echo_line = Text()
         echo_line.append(echo_prefix, style=muted_s)
         echo_line.append(elided_echo, style=text_s)
-        echo_lines.append((truncate_text_cells(echo_line, safe_cols), False))
+        echo_lines.append((truncate_text_cells(echo_line, safe_cols, ellipsis=g.ellipsis), False))
 
     if frame.status:
         st_slot = {
@@ -886,9 +1039,16 @@ def layout_frame(
             status_lines.append((Text(st_ln, style=st_style), False))
 
     if frame.hints:
-        fitted_hints = _fit_hints_cells(frame.hints, max(4, safe_cols - 2))
-        hint_line = Text(f"  {fitted_hints}", style=muted_s)
-        hint_lines.append((truncate_text_cells(hint_line, safe_cols), False))
+        hint_line = Text("  ")
+        hint_line.append_text(
+            _render_hints(
+                frame.hints,
+                max(4, safe_cols - 2),
+                glyphs=g,
+                no_color=no_color,
+            )
+        )
+        hint_lines.append((truncate_text_cells(hint_line, safe_cols, ellipsis=g.ellipsis), False))
 
     min_body = 0 if frame.input_value is not None else 1
     max_chrome = max(0, budget - min_body)
@@ -909,9 +1069,19 @@ def layout_frame(
             break
         bucket.clear()
 
-    top_lines = [*header_lines, *query_lines, *tab_lines, *input_lines]
+    top_lines = [*header_lines, *tab_lines, *query_lines, *input_lines]
     bottom_lines = [*echo_lines, *status_lines, *hint_lines]
     avail_mid = max(0, budget - len(top_lines) - len(bottom_lines))
+    target_total = (
+        budget if frame.fill_height else (min(budget, frame.min_rows) if frame.min_rows > 0 else 0)
+    )
+    target_mid = min(avail_mid, max(0, target_total - len(top_lines) - len(bottom_lines)))
+
+    def _pad_mid(lines: list[tuple[Text, bool]]) -> list[tuple[Text, bool]]:
+        clipped = lines[:avail_mid]
+        if len(clipped) < target_mid:
+            clipped.extend((Text(""), False) for _ in range(target_mid - len(clipped)))
+        return clipped
 
     if frame.detail is None:
         rule_unit = g.turn_rule[0] if g.turn_rule else "─"
@@ -920,11 +1090,13 @@ def layout_frame(
             share = min(0.75, max(0.15, frame.preview_share))
             max_prev = min(len(frame.preview), max(2, round(avail_mid * share)))
             sep = Text(f"  {rule_unit * max(4, safe_cols - 4)}", style=edge_s)
-            preview_lines.append((truncate_text_cells(sep, safe_cols), False))
+            preview_lines.append((truncate_text_cells(sep, safe_cols, ellipsis=g.ellipsis), False))
             for p_ln in frame.preview[:max_prev]:
                 pref = Text("  ")
                 pref.append_text(p_ln)
-                preview_lines.append((truncate_text_cells(pref, safe_cols), False))
+                preview_lines.append(
+                    (truncate_text_cells(pref, safe_cols, ellipsis=g.ellipsis), False)
+                )
 
         if len(preview_lines) >= avail_mid:
             preview_lines = []
@@ -937,7 +1109,11 @@ def layout_frame(
             no_color=no_color,
             center_cursor=False,
         )
-        trimmed_mid = [*body_lines[:body_budget], *preview_lines][:avail_mid]
+        kept_body = body_lines[:body_budget]
+        if preview_lines and len(kept_body) + len(preview_lines) < target_mid:
+            pad_n = target_mid - len(kept_body) - len(preview_lines)
+            kept_body = [*kept_body, *((Text(""), False) for _ in range(pad_n))]
+        trimmed_mid = _pad_mid([*kept_body, *preview_lines])
         return [*top_lines, *trimmed_mid, *bottom_lines][:budget]
 
     # Stacked full-width input + detail drawer at ALL widths (e.g. ToolReviewSheet note mode)
@@ -953,7 +1129,7 @@ def layout_frame(
                 is_drawer=True,
             )
         ]
-        return [*top_lines, *drawer_lines[:avail_mid], *bottom_lines][:budget]
+        return [*top_lines, *_pad_mid(drawer_lines), *bottom_lines][:budget]
 
     # Full-pane detail view (no list rows / split pane — uses the entire sheet width)
     if not frame.rows and not frame.empty_message:
@@ -969,7 +1145,7 @@ def layout_frame(
                 full_pane=True,
             )
         ]
-        return [*top_lines, *full_lines[:avail_mid], *bottom_lines][:budget]
+        return [*top_lines, *_pad_mid(full_lines), *bottom_lines][:budget]
 
     if cols >= 96:
         left_w = max(36, min(safe_cols - 34, int(safe_cols * 0.44)))
@@ -992,12 +1168,13 @@ def layout_frame(
             no_color=no_color,
             is_drawer=False,
         )
-        n_mid = min(avail_mid, max(len(left_lines), len(right_lines)))
+        natural_mid = min(avail_mid, max(len(left_lines), len(right_lines)))
+        n_mid = min(avail_mid, max(natural_mid, target_mid))
         split_mid: list[tuple[Text, bool]] = []
         for idx in range(n_mid):
             if idx < len(left_lines):
                 l_txt, l_caret = left_lines[idx]
-                l_fit = truncate_text_cells(l_txt, left_w)
+                l_fit = truncate_text_cells(l_txt, left_w, ellipsis=g.ellipsis)
             else:
                 l_fit, l_caret = Text(""), False
             pad = left_w - cell_len(l_fit.plain)
@@ -1007,7 +1184,9 @@ def layout_frame(
                 combined.append(" " * pad)
             combined.append(gutter, style=edge_s)
             if idx < len(right_lines):
-                combined.append_text(truncate_text_cells(right_lines[idx], right_w))
+                combined.append_text(
+                    truncate_text_cells(right_lines[idx], right_w, ellipsis=g.ellipsis)
+                )
             split_mid.append((combined, l_caret))
         return [*top_lines, *split_mid, *bottom_lines][:budget]
 
@@ -1021,7 +1200,7 @@ def layout_frame(
             no_color=no_color,
             center_cursor=True,
         )
-        return [*top_lines, *narrow_body[:avail_mid], *bottom_lines][:budget]
+        return [*top_lines, *_pad_mid(narrow_body), *bottom_lines][:budget]
 
     if cols < 48:
         narrow_list: list[tuple[Text, bool]] = []
@@ -1047,15 +1226,16 @@ def layout_frame(
                 below = max(0, total_rows - sel - 1)
                 ind_parts: list[str] = []
                 if above:
-                    ind_parts.append(f"↑{above}")
+                    ind_parts.append(f"{g.arrow_up}{above}")
                 if below:
-                    ind_parts.append(f"↓{below}")
+                    ind_parts.append(f"{g.arrow_down}{below}")
                 if ind_parts:
                     narrow_list.append(
                         (
                             truncate_text_cells(
                                 Text(f"  {g.elision} {' '.join(ind_parts)}", style=muted_s),
                                 safe_cols,
+                                ellipsis=g.ellipsis,
                             ),
                             False,
                         )
@@ -1076,7 +1256,7 @@ def layout_frame(
             if drawer_h >= 2
             else []
         )
-        stacked_narrow = [*narrow_list, *drawer_lines][:avail_mid]
+        stacked_narrow = _pad_mid([*narrow_list, *drawer_lines])
         return [*top_lines, *stacked_narrow, *bottom_lines][:budget]
 
     # Mid-width stacked drawer (48 <= cols < 96)
@@ -1089,16 +1269,18 @@ def layout_frame(
             no_color=no_color,
             center_cursor=True,
         )
-        return [*top_lines, *narrow_body[:avail_mid], *bottom_lines][:budget]
+        return [*top_lines, *_pad_mid(narrow_body), *bottom_lines][:budget]
 
-    if not frame.rows:
+    target_list = max(3, avail_mid * 2 // 5)
+    fixed_list_slot = target_mid >= 8
+    if fixed_list_slot:
+        list_h = min(target_list, avail_mid - 2)
+    elif not frame.rows:
         list_h = 1
+    elif len(frame.rows) < target_list:
+        list_h = len(frame.rows)
     else:
-        target_list = max(3, avail_mid * 2 // 5)
-        if len(frame.rows) < target_list:
-            list_h = len(frame.rows)
-        else:
-            list_h = min(target_list, avail_mid - 2)
+        list_h = min(target_list, avail_mid - 2)
     drawer_h = max(0, avail_mid - list_h)
     list_lines = _layout_list_body(
         frame,
@@ -1108,6 +1290,8 @@ def layout_frame(
         no_color=no_color,
         center_cursor=True,
     )
+    if fixed_list_slot and len(list_lines) < list_h:
+        list_lines = [*list_lines, *((Text(""), False) for _ in range(list_h - len(list_lines)))]
     drawer_lines = [
         (ln, False)
         for ln in _layout_detail_lines(
@@ -1119,7 +1303,7 @@ def layout_frame(
             is_drawer=True,
         )
     ]
-    stacked_mid = [*list_lines, *drawer_lines][:avail_mid]
+    stacked_mid = _pad_mid([*list_lines, *drawer_lines])
     return [*top_lines, *stacked_mid, *bottom_lines][:budget]
 
 
@@ -1145,6 +1329,13 @@ class SheetHost(Generic[T]):
         self._tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
         self._effect_error = ""
+        try:
+            self._frame_accepts_cols = "cols" in inspect.signature(sheet.frame).parameters
+        except (TypeError, ValueError):
+            self._frame_accepts_cols = False
+        self._viewport_cols: int | None = None
+        self._high_water_rows: int = 0
+        self._high_water_geom: tuple[int, int] | None = None
         self._armed_at: float = time.monotonic() + float(arm_delay_s) if arm_delay_s > 0.0 else 0.0
         self._arm_timer: asyncio.TimerHandle | None = None
         if arm_delay_s > 0.0:
@@ -1171,12 +1362,32 @@ class SheetHost(Generic[T]):
     def closed(self) -> bool:
         return self._closed
 
-    def frame(self) -> SheetFrame:
-        f = self.sheet.frame()
+    def set_viewport_cols(self, cols: int) -> None:
+        self._viewport_cols = cols
+
+    def note_rendered_rows(self, count: int, *, cols: int, max_rows: int) -> None:
+        self._viewport_cols = cols
+        geom = (cols, max_rows)
+        if self._high_water_geom != geom:
+            self._high_water_geom = geom
+            self._high_water_rows = max(0, count)
+        elif count > self._high_water_rows:
+            self._high_water_rows = count
+
+    def frame(self, *, cols: int | None = None) -> SheetFrame:
+        eff_cols = cols if cols is not None else self._viewport_cols
+        raw_sheet: Any = self.sheet
+        f: SheetFrame = (
+            raw_sheet.frame(cols=eff_cols)
+            if (eff_cols is not None and self._frame_accepts_cols)
+            else self.sheet.frame()
+        )
         if self._effect_error and not f.status:
-            return replace(f, status=self._effect_error, status_kind="error")
-        if not self.is_armed() and not f.status:
-            return replace(f, status="input paused briefly", status_kind="info")
+            f = replace(f, status=self._effect_error, status_kind="error")
+        elif not self.is_armed() and not f.status:
+            f = replace(f, status="input paused briefly", status_kind="info")
+        if not f.fill_height and self._high_water_rows > f.min_rows:
+            f = replace(f, min_rows=self._high_water_rows)
         return f
 
     def handle_event(self, event: InputEvent) -> bool:
@@ -1278,25 +1489,45 @@ class ListSheet(Generic[T]):
         *,
         allow_cancel: bool = True,
         default_key: str | None = None,
-        hints: str | None = None,
+        hints: Sequence[SheetHint] | None = None,
+        enter_verb: str = "select",
+        esc_step: EscStep = "cancel",
         receipt_fn: Callable[[ListItem[T]], str | None] | None = None,
     ) -> None:
         self.title = title
         self._all = list(items)
         self._filtered = list(items)
-        self._query = ""
+        self._nav = FilterListNav(page_step=6, wrap=True)
         self._allow_cancel = allow_cancel
+        self._enter_verb = enter_verb
+        self._esc_step: EscStep = esc_step
         self._receipt_fn = receipt_fn
-        self._cursor = 0
         if default_key is not None:
             for i, it in enumerate(self._filtered):
                 if it.key == default_key:
-                    self._cursor = i
+                    self._nav.cursor = i
                     break
         self._status = ""
-        self._hints = hints or (
-            "↑↓ move · type to filter · ⏎ select" + (" · esc cancel" if allow_cancel else "")
-        )
+        self._hints = hints
+        max_prev = max((len(it.preview) for it in self._all), default=0)
+        prev_extra = (1 + min(max_prev, 6)) if max_prev > 0 else 0
+        self._min_rows = min(18, 3 + max(1, len(self._all)) + prev_extra)
+
+    @property
+    def _query(self) -> str:
+        return self._nav.query
+
+    @_query.setter
+    def _query(self, value: str) -> None:
+        self._nav.query = value
+
+    @property
+    def _cursor(self) -> int:
+        return self._nav.cursor
+
+    @_cursor.setter
+    def _cursor(self, value: int) -> None:
+        self._nav.cursor = value
 
     def _refilter(self) -> None:
         q = self._query.strip().casefold()
@@ -1322,6 +1553,15 @@ class ListSheet(Generic[T]):
         if self._filtered and 0 <= self._cursor < len(self._filtered):
             preview = self._filtered[self._cursor].preview
         summary = f"{len(self._filtered)}/{len(self._all)}" if self._query else f"{len(self._all)}"
+        frame_hints: Sequence[SheetHint] = (
+            self._hints
+            if self._hints is not None
+            else list_hints(
+                enter=self._enter_verb,
+                has_query=bool(self._query),
+                esc=self._esc_step if self._allow_cancel else False,
+            )
+        )
         return SheetFrame(
             title=self.title,
             summary=summary,
@@ -1331,7 +1571,8 @@ class ListSheet(Generic[T]):
             preview=preview,
             status=self._status,
             status_kind="warning" if self._status else "info",
-            hints=self._hints,
+            hints=frame_hints,
+            min_rows=self._min_rows,
         )
 
     def handle(self, event: InputEvent) -> SheetStep[T] | None:
@@ -1348,33 +1589,11 @@ class ListSheet(Generic[T]):
             return SheetStep()
         if isinstance(event, KeyEvent):
             k = event.name
-            n = len(self._filtered)
-            if k == "up" and n:
-                self._cursor = (self._cursor - 1) % n
+            if self._nav.handle_nav_key(k, len(self._filtered)):
                 return SheetStep()
-            if k == "down" and n:
-                self._cursor = (self._cursor + 1) % n
-                return SheetStep()
-            if k == "pageup" and n:
-                self._cursor = max(0, self._cursor - 6)
-                return SheetStep()
-            if k == "pagedown" and n:
-                self._cursor = min(n - 1, self._cursor + 6)
-                return SheetStep()
-            if k == "home" and n:
-                self._cursor = 0
-                return SheetStep()
-            if k == "end" and n:
-                self._cursor = n - 1
-                return SheetStep()
-            if k == "backspace":
-                if self._query:
-                    self._query = self._query[:-1]
-                    self._refilter()
-                return SheetStep()
-            if k in ("ctrl_u", "ctrl_w"):
-                if self._query:
-                    self._query = ""
+            handled, mutated = self._nav.handle_filter_key(k, allow_ctrl_w=True)
+            if handled:
+                if mutated:
                     self._refilter()
                 return SheetStep()
             if k == "enter":
@@ -1384,8 +1603,18 @@ class ListSheet(Generic[T]):
                     return SheetStep(done=True, result=chosen.value, receipt=rec)
                 self._status = "no matching items"
                 return SheetStep()
-            if k in ("escape", "ctrl_c", "ctrl_d"):
-                if self._query and k == "escape":
+            if k == "ctrl_c":
+                if self._allow_cancel:
+                    return SheetStep(done=True, result=None)
+                return SheetStep()
+            if k == "ctrl_d":
+                if self._query:
+                    return SheetStep()
+                if self._allow_cancel:
+                    return SheetStep(done=True, result=None)
+                return SheetStep()
+            if k == "escape":
+                if self._query:
                     self._query = ""
                     self._refilter()
                     return SheetStep()
@@ -1417,7 +1646,8 @@ class TextSheet:
             input_value=(self._value, self._caret),
             status=self._error,
             status_kind="error" if self._error else "info",
-            hints="⏎ submit · esc cancel",
+            hints=(enter_hint("submit"), esc_hint("cancel")),
+            min_rows=3,
         )
 
     def handle(self, event: InputEvent) -> SheetStep[str] | None:
@@ -1433,7 +1663,7 @@ class TextSheet:
             edited = apply_single_line_edit_key(self._value, self._caret, k)
             if edited is not None:
                 self._value, self._caret, mutated = edited
-                if mutated and k in ("backspace", "delete", "ctrl_u"):
+                if mutated:
                     self._error = ""
                 return SheetStep()
             if k == "enter":
@@ -1484,7 +1714,8 @@ def make_copy_picker_sheet(artifacts: Sequence[CopyArtifact]) -> ListSheet[CopyA
         "copy artifact",
         items,
         allow_cancel=True,
-        hints="↑↓ move · type to filter · ⏎ copy · esc close",
+        enter_verb="copy",
+        esc_step="close",
     )
 
 
@@ -1555,6 +1786,25 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
                 val = str(fld.default) if fld.default is not None else ""
                 self._values[fld.name] = val
                 self._carets[fld.name] = len(val)
+
+        if request.mode == "url" and not request.fields:
+            url_rows = (1 if request.message else 0) + (1 if request.url else 0)
+            prev_rows = 2 if (request.url and parse_safe_http_url(request.url) is not None) else 0
+            self._min_rows = min(18, 3 + max(1, url_rows) + prev_rows)
+        else:
+            fld_rows = (
+                sum(
+                    (1 + len(fld.options))
+                    if (fld.kind == "multi_enum" and len(fld.options) <= 6)
+                    else 1
+                    for fld in request.fields
+                )
+                or 1
+            )
+            prev_rows = (2 if request.message else 0) + (
+                1 if (request.mode == "url" and request.url) else 0
+            )
+            self._min_rows = min(18, 3 + fld_rows + prev_rows + min(2, len(request.fields)))
 
     @property
     def current_field(self) -> ElicitationFieldSpec | None:
@@ -1821,20 +2071,20 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
                 else:
                     rows.append(SheetRow(key="url", label="URL", meta=self.request.url))
             if self._url_opened:
-                enter_hint = "⏎ done"
+                url_enter_verb = "done"
             elif self._open_url_fn is not None:
-                enter_hint = "⏎ open link"
+                url_enter_verb = "open link"
             else:
-                enter_hint = "⏎ accept"
-            hint_parts = [
-                enter_hint,
-                "ctrl+o open in browser",
-                "ctrl+y copy URL",
-                "ctrl+d decline",
+                url_enter_verb = "accept"
+            hint_items: list[SheetHint] = [
+                enter_hint(url_enter_verb),
+                action_hint("ctrl+o", "open in browser"),
+                action_hint("ctrl+y", "copy URL"),
+                action_hint("ctrl+d", "decline"),
             ]
             if self.request.can_disable_server:
-                hint_parts.append("ctrl+x disable server")
-            hint_parts.append("esc cancel")
+                hint_items.append(action_hint("ctrl+x", "disable server"))
+            hint_items.append(esc_hint("cancel"))
         else:
             title = f"{self.request.server_name} needs input"
             n_fields = len(self.request.fields)
@@ -1875,25 +2125,35 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
                 preview = []
 
             fld = self.current_field
-            hint_parts = []
-            if self.request.mode == "url" and self.request.url:
-                hint_parts.extend(["ctrl+o open URL", "ctrl+y copy URL"])
+            hint_items = []
             if fld is not None and fld.kind == "multi_enum":
-                hint_parts.extend(["⏎/space toggle", "↑↓ option"])
+                hint_items.extend([move_hint("option"), space_hint("toggle")])
                 if len(fld.options) > 6:
-                    hint_parts.append("←→ fold")
-                hint_parts.append("tab field")
+                    hint_items.append(fold_hint())
+                hint_items.append(tab_fields_hint("field"))
             elif fld is not None and fld.kind == "string" and fld.multiline:
-                hint_parts.extend(["alt+⏎ newline", "tab field"])
+                hint_items.extend([enter_hint("newline"), tab_fields_hint("field")])
             elif self.request.fields:
-                hint_parts.append("tab/↑↓ move")
-            hint_parts.append("ctrl+s submit")
+                hint_items.extend(
+                    [
+                        tab_fields_hint("field"),
+                        enter_hint("submit" if self._focus_idx == n_fields - 1 else "next"),
+                    ]
+                )
+            else:
+                hint_items.append(enter_hint("submit"))
+            if self.request.fields:
+                hint_items.append(action_hint("ctrl+s", "submit", priority=PRIO_ANCHOR))
+            if self.request.mode == "url" and self.request.url:
+                hint_items.extend(
+                    [action_hint("ctrl+o", "open URL"), action_hint("ctrl+y", "copy URL")]
+                )
             if fld is not None and fld.kind == "string" and self._edit_fn is not None:
-                hint_parts.append("ctrl+e editor")
-            hint_parts.append("ctrl+d decline")
+                hint_items.append(action_hint("ctrl+e", "editor"))
+            hint_items.append(action_hint("ctrl+d", "decline"))
             if self.request.can_disable_server:
-                hint_parts.append("ctrl+x disable server")
-            hint_parts.append("esc cancel")
+                hint_items.append(action_hint("ctrl+x", "disable server"))
+            hint_items.append(esc_hint("cancel"))
 
         status = self._error or self._status
         status_kind: Literal["info", "warning", "error"] = (
@@ -1907,7 +2167,8 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             preview=preview,
             status=status,
             status_kind=status_kind,
-            hints=" · ".join(hint_parts),
+            hints=tuple(hint_items),
+            min_rows=self._min_rows,
         )
 
     def render(
@@ -1976,11 +2237,11 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             opener = self._open_url_fn or webbrowser.open
             opened = bool(opener(safe_url.url))
             if not opened:
-                self._status = "Could not open browser — press Ctrl+Y to copy link"
+                self._status = "Could not open browser — press ctrl+y to copy link"
                 self._status_kind = "warning"
                 return SheetStep()
             self._url_opened = True
-            self._status = "opened in browser · Enter when done"
+            self._status = "opened in browser · enter when done"
             self._status_kind = "info"
         except Exception as exc:
             self._error = f"Failed to open URL: {exc}"
@@ -2160,16 +2421,24 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
                     result=ElicitationResponsePayload(action="cancel", data=None),
                 )
             if k == "ctrl_d":
+                fld = self.current_field
+                if fld is not None and fld.kind in ("string", "integer", "number"):
+                    val = str(self._values.get(fld.name, ""))
+                    caret = max(0, min(self._carets.get(fld.name, len(val)), len(val)))
+                    if val and caret < len(val):
+                        self._values[fld.name] = val[:caret] + val[caret + 1 :]
+                        self._clear_field_error(fld.name)
+                        return SheetStep()
                 return SheetStep(
                     done=True,
                     result=ElicitationResponsePayload(action="decline", data=None),
                 )
             if k == "ctrl_x":
                 if not self.request.can_disable_server:
-                    return None
+                    return SheetStep()
                 if not self._confirm_disable:
                     self._confirm_disable = True
-                    self._status = f"Press Ctrl+X again to disable {self.request.server_name}"
+                    self._status = f"Press ctrl+x again to disable {self.request.server_name}"
                     self._status_kind = "warning"
                     return SheetStep()
                 self._confirm_disable = False
@@ -2183,17 +2452,17 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             if k == "ctrl_o":
                 if self.request.mode == "url" and self.request.url:
                     return self._open_url()
-                return None
+                return SheetStep()
             if k == "ctrl_y":
                 if self.request.mode == "url" and self.request.url:
                     return self._copy_url()
-                return None
+                return SheetStep()
 
             n = len(self.request.fields)
             if n == 0:
                 if k in ("enter", "alt_enter", "ctrl_enter"):
                     return self._submit()
-                return None
+                return SheetStep()
 
             fld = self.current_field
             assert fld is not None
@@ -2287,7 +2556,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
                     self._values[fld.name] = not bool(self._values.get(fld.name, False))
                     self._clear_field_error(fld.name)
                     return SheetStep()
-                return None
+                return SheetStep()
 
             if fld.kind == "enum":
                 if k in ("left", "right") and fld.options:
@@ -2298,7 +2567,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
                         self._values[fld.name] = None
                         self._clear_field_error(fld.name)
                     return SheetStep()
-                return None
+                return SheetStep()
 
             if fld.kind == "multi_enum":
                 if k in ("left", "right") and len(fld.options) > 6:
@@ -2306,16 +2575,16 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
                     return SheetStep()
                 if k in ("left", "right"):
                     return SheetStep()
-                return None
+                return SheetStep()
 
             if self._handle_text_field_key(fld, k):
                 return SheetStep()
-            return None
+            return SheetStep()
 
         if isinstance(event, (TextEvent, PasteEvent)):
             fld = self.current_field
             if fld is None:
-                return None
+                return SheetStep()
             if fld.kind == "string" and fld.multiline:
                 chunk = event.text.replace("\r\n", "\n").replace("\r", "\n")
             else:
@@ -2356,7 +2625,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
 
             return self._insert_field_text(fld, chunk)
 
-        return None
+        return SheetStep()
 
 
 def apply_single_line_edit_key(
@@ -2383,6 +2652,12 @@ def apply_single_line_edit_key(
         if caret < len(value):
             return value[:caret] + value[caret + 1 :], caret, True
         return value, caret, False
+    if key == "ctrl_d":
+        if not value:
+            return None
+        if caret < len(value):
+            return value[:caret] + value[caret + 1 :], caret, True
+        return value, caret, False
     if key == "ctrl_u":
         if caret == 0 and clear_all_at_zero_ctrl_u:
             return "", 0, True
@@ -2395,6 +2670,170 @@ def apply_single_line_edit_key(
         new_before = before[: idx + 1] if idx != -1 else ""
         return new_before + value[caret:], len(new_before), True
     return None
+
+
+def step_list_cursor(
+    cursor: int,
+    count: int,
+    key: str,
+    *,
+    page_step: int = 8,
+    wrap: bool = False,
+    extra_up: tuple[str, ...] = (),
+    extra_down: tuple[str, ...] = (),
+) -> int | None:
+    """Compute next cursor index for list navigation keys, or ``None`` if ``key`` is not a nav key.
+
+    Recognizes ``up``/``ctrl_p`` (+ ``extra_up``), ``down``/``ctrl_n`` (+ ``extra_down``),
+    ``pageup``, ``pagedown``, ``home``, and ``end``.
+    """
+    k = normalize_sheet_key(key)
+    is_up = k in ("up", "ctrl_p") or (bool(extra_up) and k in extra_up)
+    is_down = k in ("down", "ctrl_n") or (bool(extra_down) and k in extra_down)
+    if not (is_up or is_down or k in ("pageup", "pagedown", "home", "end")):
+        return None
+    if count <= 0:
+        return 0
+    clamped = max(0, min(cursor, count - 1))
+    if is_up:
+        return (clamped - 1) % count if wrap else max(0, clamped - 1)
+    if is_down:
+        return (clamped + 1) % count if wrap else min(count - 1, clamped + 1)
+    if k == "pageup":
+        return max(0, clamped - page_step)
+    if k == "pagedown":
+        return min(count - 1, clamped + page_step)
+    if k == "home":
+        return 0
+    return count - 1
+
+
+def step_tab_index(
+    active: int,
+    count: int,
+    event_or_key: InputEvent | str,
+) -> int | None:
+    """Return the next wrapped tab index for ``tab``/``shift_tab``/``left``/``right``, or ``None``.
+
+    Accepts either an ``InputEvent`` (only ``KeyEvent`` matches) or a key-name ``str``
+    (normalized via ``normalize_sheet_key``, so ``backtab`` maps to ``shift_tab``).
+    Returns ``None`` if ``event_or_key`` is not a tab-navigation key or ``count <= 0``.
+    """
+    if isinstance(event_or_key, str):
+        key = normalize_sheet_key(event_or_key)
+    elif isinstance(event_or_key, KeyEvent):
+        key = event_or_key.name
+    else:
+        return None
+
+    if key in ("tab", "right"):
+        delta = 1
+    elif key in ("shift_tab", "left"):
+        delta = -1
+    else:
+        return None
+
+    if count <= 0:
+        return None
+    clamped = max(0, min(active, count - 1))
+    return (clamped + delta) % count
+
+
+@dataclass
+class FilterListNav:
+    """Shared filter-query, list-cursor, detail-scroll, and focus state for interactive sheets."""
+
+    query: str = ""
+    cursor: int = 0
+    detail_scroll: int = 0
+    focus: Literal["list", "filter"] = "list"
+    page_step: int = 8
+    wrap: bool = False
+
+    def clamp_cursor(self, count: int) -> int:
+        if count <= 0:
+            self.cursor = 0
+            return 0
+        self.cursor = max(0, min(self.cursor, count - 1))
+        return self.cursor
+
+    def handle_nav_key(
+        self,
+        key: str,
+        count: int,
+        *,
+        extra_up: tuple[str, ...] = (),
+        extra_down: tuple[str, ...] = (),
+    ) -> bool:
+        """Handle list cursor movement keys, resetting ``detail_scroll`` and focusing ``list``."""
+        new_cursor = step_list_cursor(
+            self.cursor,
+            count,
+            key,
+            page_step=self.page_step,
+            wrap=self.wrap,
+            extra_up=extra_up,
+            extra_down=extra_down,
+        )
+        if new_cursor is None:
+            return False
+        self.cursor = new_cursor
+        self.detail_scroll = 0
+        self.focus = "list"
+        return True
+
+    def handle_filter_key(self, key: str, *, allow_ctrl_w: bool = True) -> tuple[bool, bool]:
+        """Handle filter editing keys (``backspace``/``ctrl_u``/optional ``ctrl_w``).
+
+        Returns ``(handled, mutated)``.
+        """
+        k = normalize_sheet_key(key)
+        if k == "backspace":
+            edited = apply_single_line_edit_key(self.query, len(self.query), "backspace")
+            assert edited is not None
+            new_q, _, mutated = edited
+            self.query = new_q
+            if mutated:
+                self.detail_scroll = 0
+            self.focus = "filter" if self.query else "list"
+            return True, mutated
+        if k == "ctrl_u":
+            mutated = bool(self.query)
+            self.query = ""
+            self.focus = "list"
+            if mutated:
+                self.detail_scroll = 0
+            return True, mutated
+        if allow_ctrl_w and k == "ctrl_w":
+            edited = apply_single_line_edit_key(self.query, len(self.query), "ctrl_w")
+            assert edited is not None
+            new_q, _, _ = edited
+            mutated = new_q != self.query
+            self.query = new_q
+            if mutated:
+                self.detail_scroll = 0
+            self.focus = "filter" if self.query else "list"
+            return True, mutated
+        return False, False
+
+    def append_query(self, text: str) -> bool:
+        """Append printable text to ``query``, focusing ``filter`` and resetting ``detail_scroll``."""
+        if not text:
+            return False
+        self.query += text
+        self.focus = "filter"
+        self.detail_scroll = 0
+        return True
+
+    def clear_query(self) -> bool:
+        """Clear ``query``, returning ``True`` if it was non-empty."""
+        if not self.query:
+            self.focus = "list"
+            return False
+        self.query = ""
+        self.focus = "list"
+        self.detail_scroll = 0
+        return True
 
 
 def should_keep_completion_dir_drill(
@@ -2440,13 +2879,14 @@ def notify_questionable_attachment(
             bad_mime = mime
             break
     model_label = model_name or "model"
-    notify_fn(f"{bad_mime} not supported by {model_label} · F10 clears attachments")
+    notify_fn(f"{bad_mime} not supported by {model_label} · f10 clears attachments")
     return True, True
 
 
 __all__ = [
     "CARET_SENTINEL",
     "ElicitationInteractiveSheet",
+    "FilterListNav",
     "InputEvent",
     "InteractiveSheet",
     "KeyEvent",
@@ -2462,9 +2902,13 @@ __all__ = [
     "TextEvent",
     "TextSheet",
     "apply_single_line_edit_key",
+    "detail_scroll_delta",
+    "is_space_event",
     "layout_frame",
     "make_copy_picker_sheet",
     "make_selection_sheet",
+    "normalize_sheet_key",
     "notify_questionable_attachment",
     "should_keep_completion_dir_drill",
+    "step_list_cursor",
 ]

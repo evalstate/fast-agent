@@ -27,7 +27,8 @@ from fast_agent.ui.live.model import (
     ToolRowItem,
     UserPromptItem,
 )
-from fast_agent.ui.live.reducer import ActivityReducer
+from fast_agent.ui.live.reducer import ActivityReducer, _extract_streaming_code
+from fast_agent.ui.live.styles import sanitize_display_text
 
 if TYPE_CHECKING:
     import pytest
@@ -557,3 +558,110 @@ def test_set_model_and_assistant_message_strip_display_suffixes() -> None:
         output_tokens=20,
     )
     assert store.world.model == "gemini-4-neon"
+
+
+def test_incremental_sandbox_code_decoding_matches_full_buffer_across_splits() -> None:
+    payloads = [
+        # Leading whitespace, preceding JSON key, all escapes, unicode & invalid unicode, trailing key
+        '   \n\t {"other": 1, "code" : "hello\\n\\tworld\\r\\n\\"q\\"\\\\end\\u0041\\u2603\\uZZZZ\\b\\f\\/\\q", "after": "ignored"}',
+        # Split CRLF / CR / LF and tabs across chunk boundaries
+        '{"code": "a\\r\\nb\\rc\\nd\\nab\\tc\\td"}',
+        # Split ANSI CSI and OSC sequences inside JSON unicode escapes
+        '{"code": "pre\\u001b[31mred\\u001b[0mpost\\u001b]52;c;SGVsbG8=\\u0007ok"}',
+        # Raw non-JSON fallback with leading whitespace
+        '   raw_x = 1\r\n\tprint("hi")\n',
+        # Whitespace-only input and JSON without code key
+        "   \t  ",
+        '{"not_code": "value"}',
+        # Empty code string
+        '{"code": ""}',
+    ]
+
+    for idx, payload in enumerate(payloads):
+        for step in (1, 2, 3, 5, 11):
+            store = SessionActivityStore()
+            reducer = ActivityReducer(store)
+            reducer.begin_turn("decode")
+            acc = ""
+            for pos in range(0, len(payload), step):
+                chunk = payload[pos : pos + step]
+                acc += chunk
+                cell = reducer.stream_sandbox_code_delta("call-eq", chunk, agent_name="dev")
+                expected = sanitize_display_text(
+                    _extract_streaming_code(acc), preserve_newlines=True
+                )
+                assert cell.code == expected, (
+                    f"payload[{idx}] step={step} pos={pos}: {cell.code!r} != {expected!r}"
+                )
+
+
+def test_sandbox_code_delta_replace_and_decoder_cleanup() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("replace test")
+
+    # Start streaming JSON with a pending backslash at chunk end
+    cell = reducer.stream_sandbox_code_delta("call-r", '{"code": "line1\\', agent_name="dev")
+    assert cell.code == "line1"
+    assert cell.item_id in reducer._sandbox_code_decoders
+
+    # replace=True resets decoder state cleanly (no stale pending escape)
+    cell = reducer.stream_sandbox_code_delta(
+        "call-r", '{"code": "fresh\\n', agent_name="dev", replace=True
+    )
+    assert cell.code == "fresh\n"
+    cell = reducer.stream_sandbox_code_delta("call-r", 'second"}', agent_name="dev")
+    assert cell.code == "fresh\nsecond"
+
+    # replace=True switching from JSON to raw code
+    cell = reducer.stream_sandbox_code_delta("call-r", "raw = 42", agent_name="dev", replace=True)
+    assert cell.code == "raw = 42"
+    cell = reducer.stream_sandbox_code_delta("call-r", "\nprint(raw)", agent_name="dev")
+    assert cell.code == "raw = 42\nprint(raw)"
+
+    # replace=True with empty/incomplete header clears code
+    cell = reducer.stream_sandbox_code_delta("call-r", "{", agent_name="dev", replace=True)
+    assert cell.code == ""
+
+    # Starting execution cleans up the streaming decoder
+    reducer.start_sandbox_cell("call-r", "final = 1", agent_name="dev")
+    assert cell.item_id not in reducer._sandbox_code_decoders
+
+    # end_turn and clear_transcript clean up any lingering streaming decoders
+    cell2 = reducer.stream_sandbox_code_delta("call-r2", '{"code": "abc', agent_name="dev")
+    assert cell2.item_id in reducer._sandbox_code_decoders
+    reducer.end_turn()
+    assert cell2.item_id not in reducer._sandbox_code_decoders
+
+    reducer.begin_turn("clear test")
+    cell3 = reducer.stream_sandbox_code_delta("call-r3", '{"code": "xyz', agent_name="dev")
+    assert cell3.item_id in reducer._sandbox_code_decoders
+    reducer.clear_transcript()
+    assert not reducer._sandbox_code_decoders
+
+
+def test_assistant_prose_plain_text_mirrors_markdown_text() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("prose test")
+
+    item = reducer.append_prose("Hello ")
+    assert item.markdown_text == "Hello "
+    assert item.plain_text == "Hello "
+
+    reducer.append_prose("**world**")
+    assert item.markdown_text == "Hello **world**"
+    assert item.plain_text == "Hello **world**"
+
+    reducer.replace_prose("Replaced")
+    assert item.markdown_text == "Replaced"
+    assert item.plain_text == "Replaced"
+
+    reducer.finalize_prose("Final answer")
+    assert item.markdown_text == "Final answer"
+    assert item.plain_text == "Final answer"
+
+    # Constructor compatibility when callers pass plain_text=...
+    legacy = AssistantProseItem(item_id="p1", turn_id="t1", plain_text="fallback text")
+    assert legacy.markdown_text == "fallback text"
+    assert legacy.plain_text == "fallback text"

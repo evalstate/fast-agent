@@ -43,6 +43,7 @@ def test_stream_modules_do_not_import_textual() -> None:
             "-c",
             (
                 "import sys, "
+                "fast_agent.ui.live.host_services, "
                 "fast_agent.ui.live.sheet_host, "
                 "fast_agent.ui.live.stream_renderer, "
                 "fast_agent.ui.live.stream_session; "
@@ -867,3 +868,109 @@ async def test_workbench_ctrl_d_exit_prints_resume_on_dedicated_line(
         "Ctrl+D received; exiting fast-agent session.\nResume with:\nfast-agent --resume sess-wb-999\n"
         in out
     )
+
+
+def test_stream_and_workbench_implement_live_frontend_view_directly() -> None:
+    """Both StreamSession and WorkbenchApp satisfy LiveFrontendView directly (no wrapper)."""
+    from fast_agent.ui.live import runner as runner_mod
+    from fast_agent.ui.live.controller import LiveFrontendView
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    assert not hasattr(runner_mod, "_StreamFrontendView")
+    assert hasattr(runner_mod, "HostHandoff")
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    session = StreamSession(store, reducer=reducer, output_stream=io.StringIO(), cols=80, rows=24)
+    wb = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+
+    assert isinstance(session, LiveFrontendView)
+    assert isinstance(wb, LiveFrontendView)
+    assert not hasattr(store, "raw_stream_mode")
+    assert not hasattr(reducer, "set_raw_stream_mode")
+
+
+def test_host_services_hc_classifier_accepts_single_and_double_quotes() -> None:
+    """Shared HC classifier handles both single- and double-quoted sender attributes."""
+    from fast_agent.ui.live.host_services import classify_hc_paste, classify_queued_input
+
+    assert classify_hc_paste('<hc from="t28t">hello</hc>') == ("hc_peer", "t28t")
+    assert classify_hc_paste("<hc from='t28t'>hello</hc>") == ("hc_peer", "t28t")
+    assert classify_hc_paste("<hc>notice</hc>") == ("hc_notice", None)
+    assert classify_queued_input("<hc from='peer1'>hi</hc>") == ("hc_peer", "peer1")
+    assert classify_queued_input('<hc from="peer2">hi</hc>') == ("hc_peer", "peer2")
+    assert classify_queued_input("plain text") == ("user", None)
+
+
+@pytest.mark.asyncio
+async def test_stream_redraw_dedups_frame_inspector_completions_and_stamps_scheduler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_redraw() builds frame/inspector/completions at most once and stamps note_rendered()."""
+    from fast_agent.ui.live.sheet_host import ListItem, ListSheet, SheetHost
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    store.inspector_open = True
+    session = StreamSession(
+        store, reducer=reducer, output_stream=io.StringIO(), cols=100, rows=30, no_color=True
+    )
+
+    # 1. With no sheet open: _query_completions runs once per _redraw, and composer memoises.
+    session.set_buffer("/mo")
+    query_calls = 0
+    orig_query = session._query_completions
+
+    def _counting_query(*, requested: bool = False):
+        nonlocal query_calls
+        query_calls += 1
+        return orig_query(requested=requested)
+
+    monkeypatch.setattr(session, "_query_completions", _counting_query)
+    note_calls: list[float] = []
+    orig_note = session._frame_scheduler.note_rendered
+
+    def _counting_note(duration: float = 0.0) -> None:
+        note_calls.append(duration)
+        orig_note(duration)
+
+    monkeypatch.setattr(session._frame_scheduler, "note_rendered", _counting_note)
+
+    session._redraw(force=True)
+    assert query_calls == 1
+    assert len(note_calls) == 1
+
+    # Composer memo invalidates when cursor, cols, multiline, or external_wake_active changes.
+    first_lines = session._build_composer_lines()
+    second_lines = session._build_composer_lines()
+    assert first_lines == second_lines
+    session._cursor = 1
+    assert session._build_composer_lines() != first_lines
+
+    # 2. With a sheet open: host.frame() and _build_inspector_lines() each run once per _redraw.
+    host = SheetHost(ListSheet("Pick", [ListItem(key="a", label="Alpha", value="a")]))
+    session._active_sheet = host
+    frame_calls = 0
+    orig_frame = host.frame
+
+    def _counting_frame():
+        nonlocal frame_calls
+        frame_calls += 1
+        return orig_frame()
+
+    monkeypatch.setattr(host, "frame", _counting_frame)
+
+    insp_calls = 0
+    orig_insp = session._build_inspector_lines
+
+    def _counting_insp():
+        nonlocal insp_calls
+        insp_calls += 1
+        return orig_insp()
+
+    monkeypatch.setattr(session, "_build_inspector_lines", _counting_insp)
+
+    session._redraw(force=True)
+    assert frame_calls == 1
+    assert insp_calls == 1
+    assert len(note_calls) == 2

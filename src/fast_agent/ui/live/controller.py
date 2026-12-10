@@ -70,6 +70,8 @@ class LiveFrontendView(Protocol):
 
     def set_buffer(self, text: str) -> None: ...
     def get_buffer(self) -> str: ...
+    def get_caret(self) -> int: ...
+    def set_buffer_with_caret(self, text: str, caret: int | None = None) -> None: ...
     def set_agents(
         self,
         agents: Sequence[str],
@@ -87,6 +89,21 @@ class LiveFrontendView(Protocol):
     async def request_elicitation(
         self, request: ElicitationSheetRequest
     ) -> ElicitationResponsePayload: ...
+    async def run_sheet(
+        self,
+        sheet: Any,
+        *,
+        on_receipt: Callable[[str], None] | None = None,
+        kind: Literal["user", "blocking"] = "user",
+    ) -> Any: ...
+    def open_external_url(self, url: str) -> bool: ...
+    def copy_text(self, text: str) -> bool: ...
+    async def edit_text_externally(
+        self,
+        text: str,
+        cursor: int | None = None,
+    ) -> tuple[str, int] | None: ...
+    def set_plugin_keymap(self, keymap: PluginKeymap) -> None: ...
 
 
 def _current_session_meta(
@@ -733,9 +750,9 @@ class LiveSessionController:
     def attach_view(self, view: LiveFrontendView | None) -> None:
         self.active_view = view
         if view is not None:
-            session = getattr(view, "session", None)
-            if session is not None and hasattr(session, "set_tool_sheet_builder"):
-                session.set_tool_sheet_builder(self.build_tool_capability_sheet)
+            set_tool_sheet_builder = getattr(view, "set_tool_sheet_builder", None)
+            if callable(set_tool_sheet_builder):
+                set_tool_sheet_builder(self.build_tool_capability_sheet)
             self.rebuild_plugin_keymap()
 
     def rebuild_plugin_keymap(self) -> PluginKeymap:
@@ -766,9 +783,7 @@ class LiveSessionController:
 
         view = self.active_view
         if view is not None and (self.prompt_provider is not None or keymap.bindings):
-            setter = getattr(view, "set_plugin_keymap", None)
-            if callable(setter):
-                setter(keymap)
+            view.set_plugin_keymap(keymap)
         return keymap
 
     async def build_tool_capability_sheet(
@@ -944,8 +959,7 @@ class LiveSessionController:
     ) -> str | None:
         """Open ``OAuthCallbackSheet`` in the active live view without touching raw stdin."""
         view = self.active_view
-        run_sheet = getattr(view, "run_sheet", None) if view is not None else None
-        if view is None or not callable(run_sheet):
+        if view is None:
             return None
 
         from fast_agent.ui.live.oauth_sheet import OAuthCallbackSheet
@@ -956,10 +970,10 @@ class LiveSessionController:
             try:
                 sheet = OAuthCallbackSheet(
                     request,
-                    open_url_fn=getattr(view, "open_external_url", None),
-                    copy_fn=getattr(view, "copy_text", None),
+                    open_url_fn=view.open_external_url,
+                    copy_fn=view.copy_text,
                 )
-                result = await run_sheet(sheet, kind="blocking")
+                result = await view.run_sheet(sheet, kind="blocking")
                 return str(result) if isinstance(result, str) and result.strip() else None
             finally:
                 self._pop_modal_waiter(token)
@@ -970,8 +984,7 @@ class LiveSessionController:
     ) -> ToolReviewOutcome:
         """Run interactive plugin tool-call review with session-scoped auto-approve rules."""
         view = self.active_view
-        run_sheet = getattr(view, "run_sheet", None) if view is not None else None
-        if view is None or not callable(run_sheet):
+        if view is None:
             return ToolReviewOutcome(
                 decisions={
                     item.call.id: ToolReviewDecision(call_id=item.call.id, verdict="deny")
@@ -990,19 +1003,13 @@ class LiveSessionController:
                 f"review · {request.plugin_name} · auto-approved {item.call.name}",
             )
 
-        edit_externally = getattr(view, "edit_text_externally", None)
-        edit_fn: Callable[[str], Awaitable[str | None]] | None = None
-        if callable(edit_externally):
-
-            async def _edit_note(note_text: str) -> str | None:
-                res = await edit_externally(note_text, len(note_text))
-                if isinstance(res, tuple) and res:
-                    return str(res[0])
-                if isinstance(res, str):
-                    return res
-                return None
-
-            edit_fn = _edit_note
+        async def _edit_note(note_text: str) -> str | None:
+            res = await view.edit_text_externally(note_text, len(note_text))
+            if isinstance(res, tuple):
+                return str(res[0])
+            if isinstance(res, str):
+                return res
+            return None
 
         active_cwd = self.resolve_active_cwd(request.agent_name)
 
@@ -1017,9 +1024,9 @@ class LiveSessionController:
                         sub_request,
                         rules=self.review_rules,
                         cwd=self.resolve_active_cwd(sub_request.agent_name),
-                        edit_fn=edit_fn,
+                        edit_fn=_edit_note,
                     )
-                    result = await run_sheet(sheet, kind="blocking")
+                    result = await view.run_sheet(sheet, kind="blocking")
                     if isinstance(result, ToolReviewOutcome):
                         return result
                     return ToolReviewOutcome(
@@ -1099,19 +1106,14 @@ class LiveSessionController:
                 from fast_agent.ui.prompt.attachment_tokens import restage_tool_mentions
 
                 draft = view.get_buffer()
-                get_caret = getattr(view, "get_caret", None)
-                caret = int(get_caret()) if callable(get_caret) else len(draft)
+                caret = int(view.get_caret())
                 new_draft, new_caret = restage_tool_mentions(
                     draft,
                     caret,
                     added=staging.added,
                     removed=staging.removed,
                 )
-                set_buf_with_caret = getattr(view, "set_buffer_with_caret", None)
-                if callable(set_buf_with_caret):
-                    set_buf_with_caret(new_draft, new_caret)
-                else:
-                    view.set_buffer(new_draft)
+                view.set_buffer_with_caret(new_draft, new_caret)
         if outcome.buffer_prefill is not None and view is not None:
             prefill = str(outcome.buffer_prefill)
             if outcome.append_prefill:

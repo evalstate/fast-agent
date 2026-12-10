@@ -271,7 +271,7 @@ async def test_ctrl_e_external_editor_workbench_and_stream(
         comp.apply_external_edit("draft")
         await pilot.pause()
 
-        await pilot.press("ctrl+e")
+        await pilot.press("ctrl+x", "e")
         await pilot.pause()
 
         assert len(calls) == 1

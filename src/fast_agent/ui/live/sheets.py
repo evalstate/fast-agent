@@ -18,6 +18,7 @@ from fast_agent.ui.live.sheet_host import (
     SheetHost,
     TextEvent,
     layout_frame,
+    normalize_sheet_key,
 )
 from fast_agent.ui.live.styles import resolve_style
 
@@ -67,6 +68,15 @@ _TEXTUAL_SPECIAL_KEYS: dict[str, str] = {
     "ctrl+j": "ctrl_j",
     "alt+up": "alt_up",
     "alt+down": "alt_down",
+    "alt+pageup": "alt_pageup",
+    "alt+pagedown": "alt_pagedown",
+    "shift+up": "shift_up",
+    "shift+down": "shift_down",
+    "shift+pageup": "shift_pageup",
+    "shift+pagedown": "shift_pagedown",
+    "ctrl+up": "ctrl_up",
+    "ctrl+down": "ctrl_down",
+    "f1": "f1",
 }
 
 
@@ -77,12 +87,12 @@ def textual_key_to_input_event(event: events.Key) -> InputEvent | None:
         return TextEvent(" ")
     mapped = _TEXTUAL_SPECIAL_KEYS.get(k)
     if mapped is not None:
-        return KeyEvent(mapped)
+        return KeyEvent(normalize_sheet_key(mapped))
     if k.startswith(("ctrl+", "alt+")):
-        return KeyEvent(k.replace("+", "_"))
+        return KeyEvent(normalize_sheet_key(k))
     if event.is_printable and event.character:
         return TextEvent(event.character)
-    return KeyEvent(k.replace("+", "_"))
+    return KeyEvent(normalize_sheet_key(k))
 
 
 def render_caret_text_for_textual(line: Text, *, no_color: bool = False) -> Text:
@@ -160,10 +170,12 @@ class WorkbenchSheetWidget(Widget):
             or 80,
         )
         app_h = (self.app.size.height if self.app else 30) or 30
+        self.host.set_viewport_cols(cols)
         frame = self.host.frame()
         cap = 26 if frame.tall else 18
         max_rows = min(cap, max(5, app_h - 6))
         lines = layout_frame(frame, cols, max_rows)
+        self.host.note_rendered_rows(len(lines), cols=cols, max_rows=max_rows)
         out = Text()
         for idx, (ln, has_caret) in enumerate(lines):
             if idx > 0:

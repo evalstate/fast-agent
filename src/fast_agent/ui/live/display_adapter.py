@@ -219,6 +219,15 @@ def _locate_edit_anchor_line(
     return 1 + content[:first_idx].count("\n")
 
 
+def _tidy_auto_compact_notice(raw: str) -> str:
+    """Strip leaked A3 hook framing (e.g. ``│  extension auto-compact — ``) for live notices."""
+    text = raw.strip().lstrip("│|▎").strip()
+    if text.lower().startswith("extension "):
+        text = text[len("extension ") :].strip()
+    text = text.replace(" — ", " · ").replace(" -- ", " · ")
+    return text
+
+
 def _extract_message_text(message: Any) -> str:
     if message is None:
         return ""
@@ -941,7 +950,8 @@ class LiveDisplay(ConsoleDisplay):
                 self.reducer.add_notice("web", plain)
                 return
             if is_auto_compact:
-                self.reducer.add_notice("compaction", plain)
+                clean_compact = _tidy_auto_compact_notice(plain)
+                self.reducer.add_notice("compaction", clean_compact)
                 if "compacting history" in plain_lower:
                     self.reducer.set_phase("compacting", "")
                 elif self.store.world.phase == "compacting":
@@ -959,7 +969,7 @@ class LiveDisplay(ConsoleDisplay):
                 self.reducer.add_notice("web", text)
                 return
             if "auto-compact" in text_lower:
-                self.reducer.add_notice("compaction", text)
+                self.reducer.add_notice("compaction", _tidy_auto_compact_notice(text))
                 if "compacting history" in text_lower:
                     self.reducer.set_phase("compacting", "")
                 elif self.store.world.phase == "compacting":

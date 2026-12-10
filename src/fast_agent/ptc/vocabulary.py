@@ -10,6 +10,7 @@ import re
 from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING, Final, Literal, Protocol, runtime_checkable
 
+from fast_agent.constants import READ_MCP_SKILL_TOOL_NAME
 from fast_agent.tools.tool_sources import SHELL_TOOL_SOURCE, SKILL_TOOL_SOURCE, tool_source
 
 if TYPE_CHECKING:
@@ -27,6 +28,7 @@ PTC_BUILTIN_ORDER: Final = (
     "edit_file",
     "attach_media",
     "get_resource",
+    READ_MCP_SKILL_TOOL_NAME,
     "subagent",
 )
 """Order of built-in functions in the code tool's stubs; other tools follow alphabetically."""

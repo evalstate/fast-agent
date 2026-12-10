@@ -345,6 +345,7 @@ class ProgrammaticToolRuntime:
         sources: Mapping[str, str] | None = None,
         unavailable_sources: Mapping[str, str] | None = None,
         events_sources: Collection[str] = (),
+        skills_sources: Collection[str] = (),
         routes: Mapping[str, ToolRoute] | None = None,
     ) -> list[Tool]:
         """Replace the agent's tools with the code tool, keeping configured direct tools.
@@ -389,6 +390,7 @@ class ProgrammaticToolRuntime:
             sources=sources or {},
             unavailable_sources=unavailable_sources or {},
             events_sources=events_sources,
+            skills_sources=skills_sources,
             routes=routes or {},
         )
         return [self.tool(), *direct]
@@ -401,6 +403,7 @@ class ProgrammaticToolRuntime:
         sources: Mapping[str, str],
         unavailable_sources: Mapping[str, str],
         events_sources: Collection[str] = (),
+        skills_sources: Collection[str] = (),
         routes: Mapping[str, ToolRoute],
     ) -> PtcCatalog:
         canonical = self.vocabulary == 1
@@ -450,6 +453,7 @@ class ProgrammaticToolRuntime:
                     deferred,
                     unavailable_sources,
                     events_sources=events_sources,
+                    skills_sources=skills_sources,
                 )
                 if search_active
                 else SourceRoster()

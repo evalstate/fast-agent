@@ -11,6 +11,7 @@ from rich.text import Text
 
 from fast_agent.ui.live.model import QueuedInputMessage
 from fast_agent.ui.live.sheet_host import (
+    FilterListNav,
     InputEvent,
     KeyEvent,
     PasteEvent,
@@ -19,8 +20,15 @@ from fast_agent.ui.live.sheet_host import (
     SheetRow,
     SheetStep,
     TextEvent,
+    detail_scroll_delta,
+    step_list_cursor,
 )
 from fast_agent.ui.live.styles import sanitize_display_text
+from fast_agent.ui.sheet_hints import (
+    SheetHint,
+    action_hint,
+    list_hints,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -97,10 +105,32 @@ class HistorySearchSheet:
             entries.append((len(entries) + 1, raw))
 
         self._entries: list[tuple[int, str]] = entries
-        self._query: str = initial_query
-        self._cursor: int = 0
+        self._nav = FilterListNav(query=initial_query, page_step=_PAGE_STEP)
         self._show_detail: bool = True
-        self._detail_scroll: int = 0
+
+    @property
+    def _query(self) -> str:
+        return self._nav.query
+
+    @_query.setter
+    def _query(self, value: str) -> None:
+        self._nav.query = value
+
+    @property
+    def _cursor(self) -> int:
+        return self._nav.cursor
+
+    @_cursor.setter
+    def _cursor(self, value: int) -> None:
+        self._nav.cursor = value
+
+    @property
+    def _detail_scroll(self) -> int:
+        return self._nav.detail_scroll
+
+    @_detail_scroll.setter
+    def _detail_scroll(self, value: int) -> None:
+        self._nav.detail_scroll = value
 
     def _filtered_entries(self) -> list[tuple[int, str]]:
         if not self._query.strip():
@@ -158,8 +188,15 @@ class HistorySearchSheet:
             query=self._query,
             query_placeholder="type to filter history…",
             detail=detail,
-            hints="↑↓/^R move · ⏎ load · Alt+⏎ send · ? preview · Alt+↑↓ scroll · Esc",
+            hints=list_hints(
+                enter="load",
+                actions=(action_hint("alt+enter", "send"),),
+                detail="preview",
+                show_scroll=self._show_detail,
+                has_query=bool(self._query),
+            ),
             empty_message="(no matching history)" if self._entries else "(no history yet)",
+            fill_height=True,
         )
 
     def handle(self, event: InputEvent) -> SheetStep[HistorySelection | None] | None:
@@ -168,24 +205,23 @@ class HistorySearchSheet:
 
         if isinstance(event, KeyEvent):
             name = event.name
-            if name == "escape":
+            if name == "ctrl_c":
+                return SheetStep(done=True, result=None)
+
+            if name == "ctrl_d":
                 if self._query:
-                    self._query = ""
-                    self._cursor = 0
-                    self._detail_scroll = 0
                     return SheetStep()
                 return SheetStep(done=True, result=None)
 
-            if name == "up":
-                if filtered:
-                    self._cursor = max(0, self._cursor - 1)
-                    self._detail_scroll = 0
-                return SheetStep()
+            if name == "escape":
+                if self._nav.clear_query():
+                    self._cursor = 0
+                    return SheetStep()
+                return SheetStep(done=True, result=None)
 
-            if name == "down":
-                if filtered:
-                    self._cursor = min(len(filtered) - 1, self._cursor + 1)
-                    self._detail_scroll = 0
+            if name == "f1":
+                self._show_detail = not self._show_detail
+                self._detail_scroll = 0
                 return SheetStep()
 
             if name == "ctrl_r":
@@ -194,52 +230,22 @@ class HistorySearchSheet:
                     self._detail_scroll = 0
                 return SheetStep()
 
-            if name in ("page_up", "pageup"):
-                if filtered:
-                    self._cursor = max(0, self._cursor - _PAGE_STEP)
-                    self._detail_scroll = 0
+            if self._nav.handle_nav_key(name, len(filtered)):
                 return SheetStep()
 
-            if name in ("page_down", "pagedown"):
-                if filtered:
-                    self._cursor = min(len(filtered) - 1, self._cursor + _PAGE_STEP)
-                    self._detail_scroll = 0
-                return SheetStep()
-
-            if name == "home":
-                self._cursor = 0
-                self._detail_scroll = 0
-                return SheetStep()
-
-            if name == "end":
-                if filtered:
-                    self._cursor = len(filtered) - 1
-                    self._detail_scroll = 0
-                return SheetStep()
-
-            if name == "alt_up":
-                if self._show_detail:
-                    self._detail_scroll = max(0, self._detail_scroll - 1)
-                return SheetStep()
-
-            if name == "alt_down":
+            scroll_delta = detail_scroll_delta(event)
+            if scroll_delta is not None:
                 if self._show_detail and filtered:
                     max_scroll = max(0, len(_detail_lines_for_text(filtered[self._cursor][1])) - 1)
-                    self._detail_scroll = min(max_scroll, self._detail_scroll + 1)
+                    self._detail_scroll = max(
+                        0, min(max_scroll, self._detail_scroll + scroll_delta)
+                    )
                 return SheetStep()
 
-            if name == "backspace":
-                if self._query:
-                    self._query = self._query[:-1]
+            handled, mutated = self._nav.handle_filter_key(name)
+            if handled:
+                if mutated:
                     self._cursor = 0
-                    self._detail_scroll = 0
-                return SheetStep()
-
-            if name == "ctrl_u":
-                if self._query:
-                    self._query = ""
-                    self._cursor = 0
-                    self._detail_scroll = 0
                 return SheetStep()
 
             if name == "enter":
@@ -258,31 +264,25 @@ class HistorySearchSheet:
                     )
                 return SheetStep()
 
-            return None
+            return SheetStep()
 
         if isinstance(event, TextEvent):
-            if event.text == "?":
+            if event.text == "?" and not self._query:
                 self._show_detail = not self._show_detail
                 self._detail_scroll = 0
                 return SheetStep()
             cleaned = "".join(ch for ch in event.text if ch.isprintable() and ch not in "\r\n")
-            if cleaned:
-                self._query += cleaned
+            if self._nav.append_query(cleaned):
                 self._cursor = 0
-                self._detail_scroll = 0
-                return SheetStep()
-            return None
+            return SheetStep()
 
         if isinstance(event, PasteEvent):
             cleaned = " ".join(event.text.splitlines()).strip()
-            if cleaned:
-                self._query += cleaned
+            if self._nav.append_query(cleaned):
                 self._cursor = 0
-                self._detail_scroll = 0
-                return SheetStep()
-            return None
+            return SheetStep()
 
-        return None
+        return SheetStep()
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,12 +533,14 @@ class QueueSheet:
 
         count = len(items)
         summary = f"{count} item{'s' if count != 1 else ''}"
-        if selected is not None and selected.source != "user":
-            hints = "[ ] reorder · ? preview · Esc close"
-        elif self._last_dropped is not None:
-            hints = "⏎/e edit · d/Del drop · u undo · [ ] reorder · ? preview · Esc close"
-        else:
-            hints = "⏎/e edit · d/Del drop · [ ] reorder · ? preview · Esc close"
+        actions: list[SheetHint] = []
+        is_user = selected is not None and selected.source == "user"
+        if is_user:
+            actions.append(action_hint("d", "drop"))
+        if self._last_dropped is not None:
+            actions.append(action_hint("u", "undo"))
+        if len(items) > 1:
+            actions.append(action_hint("[ ]", "reorder"))
         return SheetFrame(
             title="queue",
             summary=summary,
@@ -547,8 +549,16 @@ class QueueSheet:
             detail=detail,
             status=self._status,
             status_kind=self._status_kind,
-            hints=hints,
+            hints=list_hints(
+                move=bool(items),
+                enter="edit" if is_user else None,
+                actions=actions,
+                detail="preview" if selected is not None else False,
+                show_scroll=selected is not None and self._show_detail,
+                esc="close",
+            ),
             empty_message="(queue is empty)",
+            fill_height=True,
         )
 
     def _drop_selected(self, *, force: bool = False) -> SheetStep[QueueActionResult | None]:
@@ -617,8 +627,13 @@ class QueueSheet:
 
         if isinstance(event, KeyEvent):
             name = event.name
-            if name == "escape":
+            if name in ("escape", "ctrl_c", "ctrl_d"):
                 return SheetStep(done=True, result=None)
+
+            if name == "f1":
+                self._show_detail = not self._show_detail
+                self._detail_scroll = 0
+                return SheetStep()
 
             if name == "enter":
                 return self._edit_selected()
@@ -628,63 +643,26 @@ class QueueSheet:
 
             selected = self._sync_selection(items)
 
-            if name == "up":
+            new_cursor = step_list_cursor(self._cursor, len(items), name, page_step=_PAGE_STEP)
+            if new_cursor is not None:
                 if items:
-                    self._cursor = max(0, self._cursor - 1)
+                    self._cursor = new_cursor
                     self._selected_id = items[self._cursor].queue_id
-                    self._detail_scroll = 0
-                    self._status = ""
-                return SheetStep()
-
-            if name == "down":
-                if items:
-                    self._cursor = min(len(items) - 1, self._cursor + 1)
-                    self._selected_id = items[self._cursor].queue_id
-                    self._detail_scroll = 0
-                    self._status = ""
-                return SheetStep()
-
-            if name in ("page_up", "pageup"):
-                if items:
-                    self._cursor = max(0, self._cursor - _PAGE_STEP)
-                    self._selected_id = items[self._cursor].queue_id
-                    self._detail_scroll = 0
-                return SheetStep()
-
-            if name in ("page_down", "pagedown"):
-                if items:
-                    self._cursor = min(len(items) - 1, self._cursor + _PAGE_STEP)
-                    self._selected_id = items[self._cursor].queue_id
-                    self._detail_scroll = 0
-                return SheetStep()
-
-            if name == "home":
-                if items:
-                    self._cursor = 0
-                    self._selected_id = items[0].queue_id
+                    if name in ("up", "down", "ctrl_p", "ctrl_n"):
+                        self._status = ""
                 self._detail_scroll = 0
                 return SheetStep()
 
-            if name == "end":
-                if items:
-                    self._cursor = len(items) - 1
-                    self._selected_id = items[self._cursor].queue_id
-                    self._detail_scroll = 0
-                return SheetStep()
-
-            if name == "alt_up":
-                if self._show_detail and selected is not None and self._detail_scroll > 0:
-                    self._detail_scroll = max(0, self._detail_scroll - 1)
-                return SheetStep()
-
-            if name == "alt_down":
+            scroll_delta = detail_scroll_delta(event)
+            if scroll_delta is not None:
                 if self._show_detail and selected is not None:
                     max_scroll = max(0, len(self._detail_lines_for_item(selected)) - 1)
-                    if self._detail_scroll < max_scroll:
-                        self._detail_scroll += 1
+                    self._detail_scroll = max(
+                        0, min(max_scroll, self._detail_scroll + scroll_delta)
+                    )
                 return SheetStep()
 
-            return None
+            return SheetStep()
 
         if isinstance(event, TextEvent):
             ch = event.text
@@ -706,9 +684,9 @@ class QueueSheet:
                 self._show_detail = not self._show_detail
                 self._detail_scroll = 0
                 return SheetStep()
-            return None
+            return SheetStep()
 
-        return None
+        return SheetStep()
 
 
 def pop_last_user_queued_input(

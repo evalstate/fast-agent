@@ -30,6 +30,16 @@ from fast_agent.ui.prompt.path_index import (
     elide_path_segments,
     format_file_size,
 )
+from fast_agent.ui.sheet_hints import (
+    PRIO_ACTION,
+    PRIO_ANCHOR,
+    PRIO_CHROME,
+    SheetHint,
+    action_hint,
+    enter_hint,
+    esc_hint,
+    move_hint,
+)
 from fast_agent.ui.sheet_primitives import SheetFrame, SheetRow
 
 if TYPE_CHECKING:
@@ -37,7 +47,7 @@ if TYPE_CHECKING:
 
 
 def _format_at_path_whisper(tok: str) -> str:
-    return f'no agent "{tok}" · Tab → #files'
+    return f'no agent "{tok}" · tab → #files'
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +187,7 @@ def completion_frame(
     *,
     cols: int = 120,
     context_label: str = "",
+    min_rows: int = 0,
 ) -> SheetFrame:
     """Build a compact headerless ``SheetFrame`` rendered via ``sheet_host.layout_frame``."""
     max_meta_width = max((cell_len(c.meta) for c in candidates), default=0)
@@ -200,38 +211,76 @@ def completion_frame(
     is_tool_ctx = active is not None and active.text.startswith("^tool:")
     active_is_dir = active is not None and CompletionAdapter.is_directory_candidate(active)
 
+    hint_items: list[SheetHint]
     if is_file_ctx:
         if sel < 0:
             if active_is_dir:
-                hints = "Tab drill · ↑↓ select · Esc"
+                hint_items = [
+                    action_hint("tab", "drill", priority=PRIO_ANCHOR),
+                    move_hint("select"),
+                    esc_hint("close"),
+                ]
             elif is_attach_ctx:
-                hints = "Tab accept · ↑↓ select · Esc"
+                hint_items = [
+                    action_hint("tab", "accept", priority=PRIO_ANCHOR),
+                    move_hint("select"),
+                    esc_hint("close"),
+                ]
             else:
-                hints = "Tab accept · ↑↓ select · ^A attach · Esc"
+                hint_items = [
+                    action_hint("tab", "accept", priority=PRIO_ANCHOR),
+                    move_hint("select"),
+                    action_hint("ctrl+a", "attach"),
+                    esc_hint("close"),
+                ]
         elif active_is_dir:
-            hints = "Tab/⏎ drill · Esc"
+            hint_items = [
+                action_hint("tab/enter", "drill", priority=PRIO_ANCHOR),
+                esc_hint("close"),
+            ]
         elif is_attach_ctx:
-            hints = "Tab · ⏎ attach · Esc" if cols < 88 else "Tab drill · ⏎ attach ^file: · Esc"
-        elif cols < 88:
-            hints = "Tab drill · ⏎ insert · ^A attach · Esc"
+            hint_items = [
+                action_hint("tab", "drill" if cols >= 88 else "", priority=PRIO_ACTION),
+                enter_hint("attach ^file:" if cols >= 88 else "attach"),
+                esc_hint("close"),
+            ]
         else:
-            hints = "Tab drill · ⏎ insert · ^A attach ^file: · Esc"
+            hint_items = [
+                action_hint("tab", "drill", priority=PRIO_ACTION),
+                enter_hint("insert"),
+                action_hint("ctrl+a", "attach ^file:" if cols >= 88 else "attach"),
+                esc_hint("close"),
+            ]
     elif is_tool_ctx and len(candidates) > 4:
-        hints = "↑↓ select · Tab accept · Alt+T browse · Esc"
+        hint_items = [
+            move_hint("select"),
+            action_hint("tab", "accept", priority=PRIO_ANCHOR),
+            action_hint("alt+t", "browse"),
+            esc_hint("close"),
+        ]
     elif sel >= 0:
-        hints = "↑↓ select · Enter/Tab accept · Esc close"
+        hint_items = [
+            move_hint("select"),
+            action_hint("enter/tab", "accept", priority=PRIO_ANCHOR),
+            esc_hint("close"),
+        ]
     else:
-        hints = "Tab complete · ↑↓ select · Esc close"
+        hint_items = [
+            action_hint("tab", "complete", priority=PRIO_ANCHOR),
+            move_hint("select"),
+            esc_hint("close"),
+        ]
 
     if context_label and cols >= 56:
-        hints = f"{context_label} · {hints}"
+        hint_items.insert(0, SheetHint("", context_label, PRIO_CHROME))
 
     return SheetFrame(
         title="",
         show_header=False,
         rows=rows,
         cursor=sel,
-        hints=hints,
+        hints=tuple(hint_items),
+        min_rows=min_rows,
     )
 
 

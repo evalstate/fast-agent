@@ -44,6 +44,19 @@ class SheetTab:
 
 
 @dataclass(frozen=True, slots=True)
+class SheetHint:
+    """One structured footer keybinding hint in a ``SheetFrame``.
+
+    Higher ``priority`` items survive narrow widths longer; lowest-priority
+    items are shed first while preserving the original order of remaining hints.
+    """
+
+    key: str
+    verb: str = ""
+    priority: int = 2
+
+
+@dataclass(frozen=True, slots=True)
 class SheetDetail:
     """Inspector content for the highlighted row in a ``SheetFrame``."""
 
@@ -69,7 +82,7 @@ class SheetFrame:
     preview: Sequence[Text] = ()
     status: str = ""
     status_kind: Literal["info", "warning", "error"] = "info"
-    hints: str = ""
+    hints: Sequence[SheetHint] = ()
     empty_message: str = "(no matching items)"
     show_header: bool = True
     tabs: Sequence[SheetTab] = ()
@@ -77,14 +90,16 @@ class SheetFrame:
     detail: SheetDetail | None = None
     echo: str | None = None
     echo_label: str = "→"
-    focus: Literal["list", "detail"] = "list"
     tall: bool = False
     preview_share: float = 0.33
+    min_rows: int = 0
+    fill_height: bool = False
 
 
 __all__ = [
     "SheetDetail",
     "SheetFrame",
+    "SheetHint",
     "SheetRow",
     "SheetTab",
 ]

@@ -19,6 +19,7 @@ from fast_agent.ui.prompt.completion_adapter import (
     completion_frame,
 )
 from fast_agent.ui.prompt.path_index import PathIndex, elide_path_segments
+from fast_agent.ui.sheet_hints import format_hints_plain
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -192,12 +193,12 @@ async def test_completion_adapter_fuzzy_hash_file_mention_at_whisper_and_helpers
         CompletionQuery(text_before_cursor="ask @ui/l/sh", requested=False)
     )
     assert at_cands == []
-    assert at_ghost == 'no agent "ui/l/sh" · Tab → #files'
+    assert at_ghost == 'no agent "ui/l/sh" · tab → #files'
 
     at_tab_cands, at_tab_ghost = adapter.query(
         CompletionQuery(text_before_cursor="ask @ui/l/sh", requested=True)
     )
-    assert at_tab_ghost == 'no agent "ui/l/sh" · Tab → #files'
+    assert at_tab_ghost == 'no agent "ui/l/sh" · tab → #files'
     assert at_tab_cands
     assert at_tab_cands[0].text == "#src/fast_agent/ui/live/sheet_host.py "
     buf_after_at, _ = CompletionAdapter.apply_candidate("ask @ui/l/sh", 12, at_tab_cands, 0)
@@ -244,7 +245,7 @@ async def test_completion_adapter_fuzzy_hash_file_mention_at_whisper_and_helpers
 
     # Responsive completion_frame: wide vs 72-col elision and contextual hints
     wide_frame = completion_frame(warmed_cands[:3], 0, cols=120)
-    assert "^A attach ^file:" in wide_frame.hints
+    assert "ctrl+a attach ^file:" in format_hints_plain(wide_frame.hints)
     assert wide_frame.rows[0].state_glyph == "M"
     assert wide_frame.rows[0].label == "#src/fast_agent/ui/live/sheet_host.py"
 
@@ -254,13 +255,14 @@ async def test_completion_adapter_fuzzy_hash_file_mention_at_whisper_and_helpers
 
     # Honest hints when sel < 0: never advertise Enter insert/attach
     unselected_frame = completion_frame(warmed_cands[:3], None, cols=120)
-    assert "⏎ insert" not in unselected_frame.hints
-    assert "⏎ attach" not in unselected_frame.hints
-    assert "Tab accept" in unselected_frame.hints
+    unselected_hints = format_hints_plain(unselected_frame.hints)
+    assert "enter insert" not in unselected_hints
+    assert "enter attach" not in unselected_hints
+    assert "tab accept" in unselected_hints
 
     # Context label dropped at <56 cols
     tight_frame = completion_frame(warmed_cands[:3], 0, cols=50, context_label="ctx")
-    assert not tight_frame.hints.startswith("ctx ·")
+    assert not format_hints_plain(tight_frame.hints).startswith("ctx ·")
 
 
 def test_find_file_sheet_filter_preview_scroll_actions_and_layout(tmp_path: Path) -> None:
@@ -285,20 +287,24 @@ def test_find_file_sheet_filter_preview_scroll_actions_and_layout(tmp_path: Path
     assert filtered.detail.title == "src/fast_agent/ui/live/sheet_host.py"
     assert len(filtered.detail.lines) >= 20
     assert any(len(line.spans) > 1 for line in filtered.detail.lines)
-    assert "? hide preview" in filtered.hints
+    assert "esc close" in format_hints_plain(initial.hints)
+    filtered_hints = format_hints_plain(filtered.hints)
+    assert "? hide preview" in filtered_hints
+    assert "esc clear" in filtered_hints
+    assert "ctrl+c" not in filtered_hints
     assert "matches ·" in filtered.summary
 
-    # Alt+Down / Alt+Up scrolls detail preview and returns SheetStep()
+    # Alt+Down / Alt+Up (and Shift+Down / Shift+Up) scroll detail preview by 3 lines and return SheetStep()
     step_ad = sheet.handle(KeyEvent("alt_down"))
     assert isinstance(step_ad, SheetStep) and not step_ad.done
     assert isinstance(sheet.handle(KeyEvent("alt_down")), SheetStep)
     scrolled_down = sheet.frame().detail
     assert scrolled_down is not None
-    assert scrolled_down.scroll == 2
+    assert scrolled_down.scroll == 6
     assert isinstance(sheet.handle(KeyEvent("alt_up")), SheetStep)
     scrolled_up = sheet.frame().detail
     assert scrolled_up is not None
-    assert scrolled_up.scroll == 1
+    assert scrolled_up.scroll == 3
 
     # Render cleanly via layout_frame at both 120 cols and 72 cols
     rendered_120 = layout_frame(sheet.frame(), cols=120, max_rows=20, no_color=True)
@@ -310,13 +316,13 @@ def test_find_file_sheet_filter_preview_scroll_actions_and_layout(tmp_path: Path
     assert rendered_72
     assert all(cell_len(line.plain) <= 72 for line, _ in rendered_72)
 
-    # `?` toggles detail pane visibility and returns SheetStep()
-    step_toggle = sheet.handle(TextEvent("?"))
+    # `F1` toggles detail pane visibility mid-filter and returns SheetStep()
+    step_toggle = sheet.handle(KeyEvent("f1"))
     assert isinstance(step_toggle, SheetStep) and not step_toggle.done
     hidden_frame = sheet.frame()
     assert hidden_frame.detail is None
-    assert "? show preview" in hidden_frame.hints
-    assert isinstance(sheet.handle(TextEvent("?")), SheetStep)
+    assert "? show preview" in format_hints_plain(hidden_frame.hints)
+    assert isinstance(sheet.handle(KeyEvent("f1")), SheetStep)
     assert sheet.frame().detail is not None
 
     # Enter returns `#path ` reference

@@ -2,78 +2,25 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+
+from fast_agent.ui.live.keymap_spec import (
+    RESERVED_CTRL_X_SECOND_KEYS,
+    RESERVED_LIVE_KEYS,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from fast_agent.command_actions.models import PluginCommandActionSpec
 
-DEFAULT_CHORD_TIMEOUT_S: float = 2.0
+logger = logging.getLogger(__name__)
 
-# Built-in global and composer keys protected from plugin overrides.
-# Note: ``ctrl_x`` is intentionally NOT reserved so plugins can bind ``c-x ...`` chords.
-RESERVED_LIVE_KEYS: frozenset[str] = frozenset(
-    {
-        # Function keys
-        "f1",
-        "f3",
-        "f4",
-        "f5",
-        "f6",
-        "f7",
-        "f8",
-        "f9",
-        "f10",
-        # Ctrl shortcuts (global + composer)
-        "ctrl_a",
-        "ctrl_c",
-        "ctrl_d",
-        "ctrl_e",
-        "ctrl_g",
-        "ctrl_j",
-        "ctrl_k",
-        "ctrl_l",
-        "ctrl_n",
-        "ctrl_o",
-        "ctrl_p",
-        "ctrl_r",
-        "ctrl_t",
-        "ctrl_u",
-        "ctrl_v",
-        "ctrl_w",
-        "ctrl_y",
-        "ctrl_z",
-        "ctrl_space",
-        # Alt / Ctrl+Alt shortcuts
-        "alt_q",
-        "alt_r",
-        "alt_t",
-        "alt_v",
-        "alt_y",
-        "ctrl_alt_v",
-        # Navigation & editing
-        "tab",
-        "shift_tab",
-        "enter",
-        "alt_enter",
-        "shift_enter",
-        "escape",
-        "up",
-        "down",
-        "left",
-        "right",
-        "home",
-        "end",
-        "pageup",
-        "pagedown",
-        "backspace",
-        "delete",
-    }
-)
+DEFAULT_CHORD_TIMEOUT_S: float = 2.0
 
 _NAMED_KEY_ALIASES: dict[str, str] = {
     "tab": "tab",
@@ -290,6 +237,7 @@ def build_plugin_keymap(
     commands: Mapping[str, PluginCommandActionSpec],
     *,
     reserved: frozenset[str] = RESERVED_LIVE_KEYS,
+    reserved_ctrl_x_second: frozenset[str] = RESERVED_CTRL_X_SECOND_KEYS,
     plugin_names: Mapping[str, str] | None = None,
 ) -> PluginKeymap:
     """Compile plugin command ``spec.key`` definitions into a conflict-free ``PluginKeymap``."""
@@ -321,6 +269,22 @@ def build_plugin_keymap(
                 f"key {disp} for {slash_cmd} ignored (conflicts with built-in {seq[0]})"
             )
             continue
+
+        if seq[0] == "ctrl_x":
+            if len(seq) == 1:
+                msg = f"key {disp} for {slash_cmd} ignored (ctrl+x is reserved as built-in chord prefix)"
+                logger.warning(msg)
+                conflicts.append(msg)
+                continue
+            second_norm = seq[1][len("ctrl_") :] if seq[1].startswith("ctrl_") else seq[1]
+            if second_norm in reserved_ctrl_x_second:
+                msg = (
+                    f"key {disp} for {slash_cmd} ignored "
+                    f"(conflicts with built-in ^X {second_norm})"
+                )
+                logger.warning(msg)
+                conflicts.append(msg)
+                continue
 
         # Exact collision: later (e.g. agent-level) overrides earlier.
         if seq in accepted:
@@ -545,9 +509,47 @@ class ChordMatcher:
         )
 
 
+def extract_ctrl_x_plugin_items(
+    keymap: PluginKeymap | None,
+) -> tuple[tuple[str, str], ...]:
+    """Return ``(second_key, label)`` pairs for plugin 2-key ``ctrl_x`` chords."""
+    if keymap is None or not keymap.bindings:
+        return ()
+    out: list[tuple[str, str]] = []
+    for binding in keymap.bindings:
+        if len(binding.sequence) == 2 and binding.sequence[0] == "ctrl_x":
+            sec = binding.sequence[1]
+            disp = sec[len("ctrl_") :] if sec.startswith("ctrl_") else sec
+            label = binding.command.lstrip("/")
+            out.append((disp, label))
+    return tuple(out)
+
+
+def lookup_ctrl_x_plugin_binding(
+    keymap: PluginKeymap | None,
+    second_key: str,
+) -> PluginKeyBinding | None:
+    """Find a plugin 2-key ``ctrl_x`` binding matching ``second_key`` (with or without Ctrl)."""
+    if keymap is None or not keymap.bindings:
+        return None
+    norm = second_key.strip().lower()
+    if norm.startswith("ctrl_"):
+        norm = norm[len("ctrl_") :]
+    for binding in keymap.bindings:
+        if len(binding.sequence) == 2 and binding.sequence[0] == "ctrl_x":
+            sec = binding.sequence[1]
+            sec_norm = sec[len("ctrl_") :] if sec.startswith("ctrl_") else sec
+            if sec_norm == norm:
+                return binding
+    return None
+
+
 __all__ = [
     "DEFAULT_CHORD_TIMEOUT_S",
+    "RESERVED_CTRL_X_SECOND_KEYS",
     "RESERVED_LIVE_KEYS",
+    "extract_ctrl_x_plugin_items",
+    "lookup_ctrl_x_plugin_binding",
     "ChordHit",
     "ChordMatch",
     "ChordMatcher",

@@ -457,8 +457,41 @@ async def test_events_picker_sheet_shares_controller_and_prefills_required_args(
     await step_w.effect()
     assert mgr.subscriptions()[0].wake is False
 
-    # Tab to `jobs` group -> `job.status_changed` requires `job_id`, so Enter prefills `/events subscribe ...`
-    sheet.handle(KeyEvent("tab"))
+    from fast_agent.ui.sheet_hints import format_hints_plain
+
+    # Real SheetFrame.tabs with count badges (not fake '[group]' in summary) and truthful hints
+    f_sub = sheet.frame()
+    assert [(t.label, t.badge) for t in f_sub.tabs] == [("subscribed", "1"), ("jobs", "2")]
+    assert f_sub.active_tab == 0
+    assert "[" not in f_sub.summary
+    sub_hints = format_hints_plain(f_sub.hints)
+    assert "w wake" in sub_hints and "p poll" in sub_hints
+    assert "enter close" in sub_hints and "esc close" in sub_hints
+    assert "ctrl+c" not in sub_hints and "tab" not in sub_hints.lower()
+
+    # Smart-Space: Space types into a non-empty filter query mid-word; w/p drop while filtering; ←/→ still switch tabs
+    sheet.handle(TextEvent("job"))
+    sheet.handle(TextEvent(" "))
+    sheet.handle(TextEvent("heart"))
+    assert sheet.frame().query == "job heart"
+    filt_hints = format_hints_plain(sheet.frame().hints)
+    assert "w wake" not in filt_hints and "p poll" not in filt_hints
+    assert "esc clear" in filt_hints
+    sheet.handle(KeyEvent("right"))
+    assert sheet.frame().active_tab == 1
+    sheet.handle(KeyEvent("escape"))
+    assert sheet.frame().query == ""
+
+    # On server tab, w/p are dropped and Enter advertises `enter prefill` for required-arg event
+    jobs_hints = format_hints_plain(sheet.frame().hints)
+    assert "w wake" not in jobs_hints and "p poll" not in jobs_hints
+    assert "enter prefill" in jobs_hints
+
+    # Effect errors set status_kind == "error"
+    sheet.on_effect_error(RuntimeError("boom"))
+    assert sheet.frame().status_kind == "error"
+
+    # Enter prefills `/events subscribe ...` on `job.status_changed`
     step_enter = sheet.handle(KeyEvent("enter"))
     assert step_enter is not None and step_enter.done is True
     assert step_enter.result is not None

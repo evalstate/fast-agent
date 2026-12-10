@@ -542,7 +542,7 @@ async def test_stream_session_draft_attachments_and_one_shot_toast(tmp_path: Pat
     toast = session._active_toast()
     assert toast is not None
     assert "image/png not supported by unknown-text-only-model" in toast
-    assert "F10 clears attachments" in toast
+    assert "f10 clears attachments" in toast
 
     # Second edit with same questionable draft must NOT re-fire the one-shot toast
     session._flash_toast(None)
@@ -576,7 +576,7 @@ def test_workbench_draft_attachments_and_one_shot_toast(tmp_path: Path) -> None:
     assert store.world.draft_attachment_questionable is True
     assert store.world.draft_attachment_kinds == ("image/png",)
     assert "image/png not supported by unknown-text-only-model" in app._toast_text
-    assert "F10 clears attachments" in app._toast_text
+    assert "f10 clears attachments" in app._toast_text
 
     # Second questionable check is one-shot
     app._toast_text = ""

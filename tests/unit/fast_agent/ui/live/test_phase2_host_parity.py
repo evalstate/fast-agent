@@ -370,8 +370,10 @@ def test_tool_completion_frame_shows_alt_t_browse_when_more_than_four_candidates
         )
         for i in range(6)
     ]
+    from fast_agent.ui.sheet_hints import format_hints_plain
+
     frame = completion_frame(cands, selected_idx=0, cols=100)
-    assert "Alt+T browse" in frame.hints
+    assert "alt+t browse" in format_hints_plain(frame.hints)
 
 
 @pytest.mark.asyncio
@@ -689,7 +691,7 @@ async def test_mid_turn_slash_policy_parity_stream_and_workbench(
 def test_stream_parser_decodes_ctrl_g_and_ctrl_n_and_view_forwards_caret(
     tmp_path: Path,
 ) -> None:
-    from fast_agent.ui.live.runner import _StreamFrontendView
+    from fast_agent.ui.live.controller import LiveFrontendView
 
     parser = TerminalInputParser()
     assert parser.feed(b"\x07") == [KeyEvent("ctrl_g")]
@@ -698,13 +700,11 @@ def test_stream_parser_decodes_ctrl_g_and_ctrl_n_and_view_forwards_caret(
     assert parser.feed(b"\x1b[110;5u") == [KeyEvent("ctrl_n")]
 
     session = _make_stream_session(tmp_path)
-    io_adapter = LiveCommandIO(store=session.store, agent_name="dev")
-    view = _StreamFrontendView(renderer=session.renderer, command_io=io_adapter)
-    view.bind(session)
+    assert isinstance(session, LiveFrontendView)
 
-    view.set_buffer_with_caret("hello ^tool:find world", 16)
-    assert view.get_buffer() == "hello ^tool:find world"
-    assert view.get_caret() == 16
+    session.set_buffer_with_caret("hello ^tool:find world", 16)
+    assert session.get_buffer() == "hello ^tool:find world"
+    assert session.get_caret() == 16
     assert session.buffer == "hello ^tool:find world"
     assert session.get_caret() == 16
 

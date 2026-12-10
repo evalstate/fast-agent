@@ -13,21 +13,35 @@ from fast_agent.marketplace.update_status import COMMON_UPDATE_STATUS_LABELS
 from fast_agent.skills.source_resolver import MCP_REGISTRY_PREFIX
 from fast_agent.ui.live.clipboard import copy_text_with_fallback_file
 from fast_agent.ui.live.sheet_host import (
+    FilterListNav,
     InputEvent,
     KeyEvent,
     PasteEvent,
     SheetDetail,
     SheetFrame,
+    SheetHint,
     SheetRow,
     SheetStep,
     SheetTab,
     TextEvent,
+    apply_single_line_edit_key,
+    detail_scroll_delta,
+    is_space_event,
+    step_tab_index,
 )
 from fast_agent.ui.live.styles import (
     GlyphSet,
     resolve_glyph_set,
     resolve_style,
     sanitize_display_text,
+)
+from fast_agent.ui.sheet_hints import (
+    PRIO_NAV,
+    action_hint,
+    enter_hint,
+    esc_hint,
+    list_hints,
+    scroll_hint,
 )
 
 if TYPE_CHECKING:
@@ -112,6 +126,8 @@ def _kv_line(key: str, value: str, *, value_slot: str = "text", key_width: int =
 
 def _read_full_skill_markdown(entry: InstalledSkillEntry) -> list[str]:
     """Read full frontmatter-stripped ``SKILL.md`` from disk if available, else ``body_preview``."""
+    if entry.is_live_mcp:
+        return []
     raw_body = ""
     try:
         if entry.manifest_path.exists() and entry.manifest_path.is_file():
@@ -177,12 +193,18 @@ class SkillCapabilitySheet:
         reload_fn: Callable[[], Awaitable[SkillCapabilityModel]] | None = None,
         copy_fn: Callable[[str, str], tuple[bool, str]] | None = None,
         stage_skill_fn: Callable[[InstalledSkillEntry], str] | None = None,
+        fetch_mcp_skill_fn: (
+            Callable[[InstalledSkillEntry], Awaitable[tuple[bool, str | None, str]]] | None
+        ) = None,
         is_turn_active: Callable[[], bool] | None = None,
     ) -> None:
         self._model = model
         self._active_tab: SkillTabKey = initial_tab if initial_tab in _TAB_SEQUENCE else "installed"
-        self._query = initial_query
-        self._focus: Literal["filter", "list"] = "filter" if initial_query else "list"
+        self._nav = FilterListNav(
+            query=initial_query,
+            focus="filter" if initial_query else "list",
+            page_step=_LIST_PAGE_STEP,
+        )
         self._auto_check_updates = auto_check_updates
 
         self._fetch_catalog_fn = fetch_catalog_fn
@@ -194,11 +216,12 @@ class SkillCapabilitySheet:
         self._reload_fn = reload_fn
         self._copy_fn = copy_fn
         self._stage_skill_fn = stage_skill_fn
+        self._fetch_mcp_skill_fn = fetch_mcp_skill_fn
         self._is_turn_active = is_turn_active
+        self._fetched_mcp_markdown: dict[tuple[str, str], str] = {}
 
         self._view: Literal["split", "reader"] = "split"
         self._show_detail = True
-        self._detail_scroll = 0
         self._reader_entry: InstalledSkillEntry | None = None
         self._reader_scroll = 0
 
@@ -214,7 +237,39 @@ class SkillCapabilitySheet:
         self._status = ""
         self._status_kind: Literal["info", "warning", "error"] = "info"
 
-        self._cursor = self._first_leaf_index(self._build_nodes())
+        self._nav.cursor = self._first_leaf_index(self._build_nodes())
+
+    @property
+    def _query(self) -> str:
+        return self._nav.query
+
+    @_query.setter
+    def _query(self, value: str) -> None:
+        self._nav.query = value
+
+    @property
+    def _cursor(self) -> int:
+        return self._nav.cursor
+
+    @_cursor.setter
+    def _cursor(self, value: int) -> None:
+        self._nav.cursor = value
+
+    @property
+    def _detail_scroll(self) -> int:
+        return self._nav.detail_scroll
+
+    @_detail_scroll.setter
+    def _detail_scroll(self, value: int) -> None:
+        self._nav.detail_scroll = value
+
+    @property
+    def _focus(self) -> Literal["filter", "list"]:
+        return self._nav.focus
+
+    @_focus.setter
+    def _focus(self, value: Literal["filter", "list"]) -> None:
+        self._nav.focus = value
 
     @property
     def model(self) -> SkillCapabilityModel:
@@ -238,6 +293,18 @@ class SkillCapabilitySheet:
 
     def _turn_active(self) -> bool:
         return bool(self._is_turn_active()) if self._is_turn_active is not None else False
+
+    def _is_active_registry_mcp(self) -> bool:
+        url = self._model.active_registry_url.strip().lower()
+        if url.startswith("mcp:") or url.startswith(MCP_REGISTRY_PREFIX):
+            return True
+        return any(r.active and r.kind == "mcp" for r in self._model.registries)
+
+    def _is_mcp_catalog_entry(self, entry: CatalogSkillEntry) -> bool:
+        if self._is_active_registry_mcp():
+            return True
+        label = entry.source_label.strip().lower()
+        return label.startswith("mcp:") or label.startswith(MCP_REGISTRY_PREFIX)
 
     def _guard_mutation(self) -> bool:
         if self._turn_active():
@@ -433,6 +500,8 @@ class SkillCapabilitySheet:
                     meta = f"managed · {node.child_count} {noun}"
                 elif grp.kind == "override":
                     meta = f"agent override · {node.child_count} {noun}"
+                elif grp.kind == "mcp_registry":
+                    meta = f"live MCP · {node.child_count} {noun}"
                 else:
                     meta = f"{node.child_count} {noun}"
                 return SheetRow(
@@ -476,6 +545,9 @@ class SkillCapabilitySheet:
                 badge = "shadowed"
                 badge_slot = "muted"
                 dim = True
+            elif ent.is_live_mcp:
+                badge = "live mcp"
+                badge_slot = "role.peer"
             elif ent.source_origin == "mcp":
                 badge = "mcp"
                 badge_slot = "role.peer"
@@ -562,7 +634,7 @@ class SkillCapabilitySheet:
                     else (
                         f"Error: {self._model.catalog_error}"
                         if self._model.catalog_error
-                        else "Press Ctrl+R or Enter to fetch skills from the active registry."
+                        else "Press ctrl+r or enter to fetch skills from the active registry."
                     )
                 )
                 slot = "state.fail" if self._model.catalog_error else "muted"
@@ -582,13 +654,25 @@ class SkillCapabilitySheet:
 
         if node.installed_entry is not None:
             ent = node.installed_entry
-            state_word = "active" if ent.active_for_agent else "shadowed"
-            meta = f"{ent.group_key} · {ent.provenance_status} · {state_word}"
+            if ent.is_live_mcp:
+                if not ent.active_for_agent:
+                    state_word = "disabled"
+                elif ent.mcp_skill_active:
+                    state_word = "active"
+                else:
+                    state_word = "live"
+                meta = f"{ent.group_key} · mcp · {state_word}"
+            else:
+                state_word = "active" if ent.active_for_agent else "shadowed"
+                meta = f"{ent.group_key} · {ent.provenance_status} · {state_word}"
             lines: list[Text] = []
             if ent.description:
                 lines.extend(_wrap_description_lines(ent.description))
                 lines.append(Text(""))
-            lines.append(_kv_line("location", str(ent.manifest_path)))
+            if ent.is_live_mcp:
+                lines.append(_kv_line("uri", ent.remote_uri or str(ent.manifest_path)))
+            else:
+                lines.append(_kv_line("location", str(ent.manifest_path)))
             lines.append(_kv_line("source", ent.provenance_summary or ent.provenance_status))
             if ent.installed_detail:
                 lines.append(_kv_line("installed", ent.installed_detail))
@@ -596,14 +680,18 @@ class SkillCapabilitySheet:
                 lines.append(_kv_line("resources", " · ".join(ent.resource_dirs)))
             if not ent.active_for_agent:
                 shadow_reason = (
-                    "shadowed by per-agent config.skills override"
-                    if self._model.has_agent_override
-                    else "shadowed by later duplicate skill"
+                    "disabled by agent mcp_skills=False"
+                    if ent.is_live_mcp
+                    else (
+                        "shadowed by per-agent config.skills override"
+                        if self._model.has_agent_override
+                        else "shadowed by later duplicate skill"
+                    )
                 )
                 lines.append(_kv_line("status", shadow_reason, value_slot="state.warn_dim"))
             if ent.update_status:
                 lines.extend(self._format_update_callout(ent, glyphs))
-            if self._model.remote_env_warning:
+            if self._model.remote_env_warning and not ent.is_live_mcp:
                 lines.append(Text(""))
                 lines.extend(
                     _wrap_description_lines(self._model.remote_env_warning, slot="state.warn_dim")
@@ -614,8 +702,16 @@ class SkillCapabilitySheet:
             rule.append(f"{rule_ch * 2} SKILL.md ", style=muted_s)
             rule.append(rule_ch * 28, style=edge_s)
             lines.append(rule)
-            if ent.body_preview:
-                for body_line in ent.body_preview.splitlines():
+            body_text = self._live_mcp_body(ent) if ent.is_live_mcp else ent.body_preview
+            if ent.is_live_mcp and body_text is None:
+                hint_msg = (
+                    "Not fetched yet — press v to fetch and read SKILL.md."
+                    if self._fetch_mcp_skill_fn is not None
+                    else "Loaded lazily on demand via read_mcp_skill (not prefetched)."
+                )
+                lines.append(Text(hint_msg, style=muted_s))
+            elif body_text:
+                for body_line in body_text.splitlines():
                     lines.append(Text(body_line, style=text_s))
             else:
                 lines.append(Text("(empty SKILL.md body)", style=muted_s))
@@ -630,11 +726,22 @@ class SkillCapabilitySheet:
         if node.installed_group is not None:
             grp = node.installed_group
             lines = []
-            if grp.directory is not None:
-                lines.append(_kv_line("directory", str(grp.directory)))
+            if grp.kind == "mcp_registry":
+                lines.append(_kv_line("scope", "live MCP server"))
+                lines.append(_kv_line("skills", str(len(grp.entries))))
+                lines.append(Text(""))
+                lines.extend(
+                    _wrap_description_lines(
+                        "Available live at runtime via read_mcp_skill (no local install required).",
+                        slot="muted",
+                    )
+                )
             else:
-                lines.append(_kv_line("scope", "explicit per-agent config.skills"))
-            lines.append(_kv_line("skills", str(len(grp.entries))))
+                if grp.directory is not None:
+                    lines.append(_kv_line("directory", str(grp.directory)))
+                else:
+                    lines.append(_kv_line("scope", "explicit per-agent config.skills"))
+                lines.append(_kv_line("skills", str(len(grp.entries))))
             if not grp.exists:
                 lines.append(Text(""))
                 lines.append(
@@ -660,6 +767,7 @@ class SkillCapabilitySheet:
 
         if node.catalog_entry is not None:
             cent = node.catalog_entry
+            is_mcp = self._is_mcp_catalog_entry(cent)
             meta = f"{cent.source_label} · {'installed' if cent.installed else 'available'}"
             lines = []
             if cent.description:
@@ -678,20 +786,27 @@ class SkillCapabilitySheet:
                 )
                 lines.append(_kv_line("bundle", bundle_txt))
             lines.append(Text(""))
+            if is_mcp:
+                lines.extend(
+                    _wrap_description_lines(
+                        "advanced · local copy (not recommended — MCP skills are usable live without installing)",
+                        slot="state.warn_dim",
+                    )
+                )
             if cent.installed:
-                lines.append(
-                    Text(
+                lines.extend(
+                    _wrap_description_lines(
                         f"{glyphs.done_dot} Installed in {self._model.managed_directory_display}",
-                        style=resolve_style("state.ok_dim"),
+                        slot="state.ok_dim",
                     )
                 )
             else:
-                lines.append(
-                    Text(
-                        f"Enter / i to install into {self._model.managed_directory_display}",
-                        style=muted_s,
-                    )
+                install_hint = (
+                    f"enter / i to install local copy into {self._model.managed_directory_display} (advanced)"
+                    if is_mcp
+                    else f"enter / i to install into {self._model.managed_directory_display}"
                 )
+                lines.extend(_wrap_description_lines(install_hint, slot="muted"))
             return SheetDetail(
                 lines=tuple(lines),
                 title=cent.name,
@@ -725,9 +840,17 @@ class SkillCapabilitySheet:
             if rent.description:
                 lines.append(Text(""))
                 lines.extend(_wrap_description_lines(rent.description, slot="muted"))
+            if rent.kind == "mcp":
+                lines.append(Text(""))
+                lines.extend(
+                    _wrap_description_lines(
+                        "advanced · local copy (not recommended — MCP skills are usable live without installing)",
+                        slot="state.warn_dim",
+                    )
+                )
             lines.append(Text(""))
             lines.append(
-                Text("Enter to set active registry · n to add custom URL/repo/path", style=muted_s)
+                Text("enter to set active registry · n to add custom URL/repo/path", style=muted_s)
             )
             return SheetDetail(
                 lines=tuple(lines),
@@ -782,19 +905,38 @@ class SkillCapabilitySheet:
         if entry.description:
             lines.extend(_wrap_description_lines(entry.description, width=88))
             lines.append(Text(""))
-        lines.append(_kv_line("location", str(entry.manifest_path)))
+        if entry.is_live_mcp:
+            lines.append(_kv_line("uri", entry.remote_uri or str(entry.manifest_path)))
+        else:
+            lines.append(_kv_line("location", str(entry.manifest_path)))
         lines.append(_kv_line("source", entry.provenance_summary or entry.provenance_status))
         if entry.resource_dirs:
             lines.append(_kv_line("resources", " · ".join(entry.resource_dirs)))
         lines.append(Text(""))
         lines.append(Text(rule_ch * 48, style=edge_s))
 
-        md_lines = _read_full_skill_markdown(entry)
-        if not md_lines:
-            lines.append(Text("(empty SKILL.md body)", style=muted_s))
+        if entry.is_live_mcp:
+            cached_body = self._live_mcp_body(entry)
+            if cached_body is None:
+                lines.append(
+                    Text(
+                        "Not fetched yet — press v from the list to fetch SKILL.md.",
+                        style=muted_s,
+                    )
+                )
+            elif not cached_body.strip():
+                lines.append(Text("(empty SKILL.md body)", style=muted_s))
+            else:
+                cleaned = sanitize_display_text(cached_body, preserve_newlines=True)
+                for ln in cleaned.splitlines():
+                    lines.append(Text(ln.rstrip(), style=text_s))
         else:
-            for ln in md_lines:
-                lines.append(Text(ln, style=text_s))
+            md_lines = _read_full_skill_markdown(entry)
+            if not md_lines:
+                lines.append(Text("(empty SKILL.md body)", style=muted_s))
+            else:
+                for ln in md_lines:
+                    lines.append(Text(ln, style=text_s))
         return lines
 
     def _build_summary(self, glyphs: GlyphSet) -> str:
@@ -809,61 +951,79 @@ class SkillCapabilitySheet:
             parts.append(short_active)
         return " · ".join(parts)
 
-    def _build_hints(self, cur: _SkillRowNode | None) -> str:
+    def _build_hints(self, cur: _SkillRowNode | None) -> tuple[SheetHint, ...]:
         if self._confirm_remove is not None:
-            return "Enter/y confirm remove · Esc cancel"
+            return (enter_hint("confirm remove"), esc_hint("cancel"))
         if self._custom_input_active:
-            return "Enter set registry · Ctrl+U clear · Esc cancel"
+            return (
+                enter_hint("set registry"),
+                action_hint("ctrl+u", "clear"),
+                esc_hint("cancel"),
+            )
 
-        parts: list[str] = ["↑↓ move", "←→ tab"]
+        enter_verb: str | None = None
+        actions: list[SheetHint] = []
         on_group = cur is not None and cur.is_group
         if on_group:
-            parts.append("Space/Enter fold")
+            enter_verb = "fold"
         elif (
             self._active_tab == "installed" and cur is not None and cur.installed_entry is not None
         ):
             ent = cur.installed_entry
-            parts.append("v read")
+            enter_verb = (
+                "fetch & read"
+                if ent.is_live_mcp
+                and self._live_mcp_body(ent) is None
+                and self._fetch_mcp_skill_fn is not None
+                else "read"
+            )
             if not self._model.updates_checked:
-                parts.append("u check updates")
+                actions.append(action_hint("u", "check updates"))
             elif ent.update_status == "update_available":
-                parts.append("u update")
+                actions.append(action_hint("u", "update"))
             elif ent.update_status in _DIRTY_STATUSES:
-                parts.append("F force update")
+                actions.append(action_hint("F", "force update"))
             if self._model.updatable_count > 1:
-                parts.append("U update all")
+                actions.append(action_hint("U", "update all"))
             if ent.is_managed_dir:
-                parts.append("x remove")
-            parts.append("s stage")
+                actions.append(action_hint("x", "remove"))
+            actions.append(action_hint("s", "stage"))
         elif self._active_tab == "available":
             if not self._model.catalog_loaded:
-                parts.append("Enter/Ctrl+R load")
+                if self._fetch_catalog_fn is not None:
+                    enter_verb = "load"
             elif (
                 cur is not None
                 and cur.catalog_entry is not None
                 and not cur.catalog_entry.installed
             ):
-                parts.append("Enter/i install")
+                enter_verb = (
+                    "install local copy (advanced)"
+                    if self._is_mcp_catalog_entry(cur.catalog_entry)
+                    else "install"
+                )
         elif self._active_tab == "registries":
             if cur is not None and cur.registry_entry is not None:
-                parts.append("Enter activate")
-            parts.append("n custom URL")
+                enter_verb = "activate"
+            actions.append(action_hint("n", "custom URL"))
 
-        parts.append("? pane" if self._show_detail else "? inspect")
-        if self._show_detail:
-            parts.append("Alt+↑↓ scroll")
-        parts.append("Ctrl+Y copy")
-        parts.append("Esc clear" if self._query else "Esc")
-        return " · ".join(parts)
+        return list_hints(
+            enter=enter_verb,
+            actions=actions,
+            detail=True,
+            show_scroll=self._show_detail,
+            has_query=bool(self._query),
+        )
 
     def _tabs(self) -> tuple[SheetTab, ...]:
-        avail_lbl = (
-            f"available {self._model.catalog_count}" if self._model.catalog_loaded else "available"
-        )
         return (
-            SheetTab(label=f"installed {self._model.installed_count}", key="installed"),
-            SheetTab(label=avail_lbl, key="available"),
-            SheetTab(label=f"registries {len(self._model.registries)}", key="registries"),
+            SheetTab(label="installed", key="installed", badge=str(self._model.installed_count)),
+            SheetTab(
+                label="available",
+                key="available",
+                badge=str(self._model.catalog_count) if self._model.catalog_loaded else "",
+            ),
+            SheetTab(label="registries", key="registries", badge=str(len(self._model.registries))),
         )
 
     def _empty_list_message(self) -> str:
@@ -875,7 +1035,7 @@ class SkillCapabilitySheet:
             if self._model.catalog_error:
                 return f"catalog unavailable: {self._model.catalog_error}"
             if not self._model.catalog_loaded:
-                return "press Enter or Ctrl+R to load available skills"
+                return "press enter or ctrl+r to load available skills"
             return "no skills found in active registry"
         if self._active_tab == "registries":
             return "no skill registries configured — press n to add one"
@@ -901,10 +1061,14 @@ class SkillCapabilitySheet:
                     keep_at_narrow=True,
                 ),
                 tall=True,
-                focus="detail",
+                fill_height=True,
                 status=self._status,
                 status_kind=self._status_kind,
-                hints="↑↓/PgDn scroll · Home/End · Ctrl+Y copy path · v/Esc/← back",
+                hints=(
+                    scroll_hint(full_pane=True, priority=PRIO_NAV),
+                    action_hint("ctrl+y", "copy path"),
+                    esc_hint("back"),
+                ),
                 empty_message="",
             )
 
@@ -913,7 +1077,7 @@ class SkillCapabilitySheet:
         self._cursor = cursor
         cur = nodes[cursor] if nodes else None
 
-        tabs = self._tabs()
+        tabs = () if self._custom_input_active else self._tabs()
         active_idx = _TAB_SEQUENCE.index(self._active_tab)
         detail = self._build_split_detail(cur, g)
 
@@ -941,8 +1105,8 @@ class SkillCapabilitySheet:
             tabs=tabs,
             active_tab=active_idx,
             detail=detail,
-            focus="list",
             tall=True,
+            fill_height=True,
         )
 
     # ------------------------------------------------------------------
@@ -990,19 +1154,28 @@ class SkillCapabilitySheet:
         self._status = f"installing {entry.name}…"
         self._status_kind = "info"
 
+        is_mcp = self._is_mcp_catalog_entry(entry)
+
         async def _install() -> None:
             ok, next_model, msg = await fn(entry)
             if next_model is not None:
                 self._model = next_model
-            self._status = msg or (
-                f"installed {entry.name}" if ok else f"failed to install {entry.name}"
+            default_ok = (
+                f"installed local copy of {entry.name} (advanced — MCP skills are usable live)"
+                if is_mcp
+                else f"installed {entry.name}"
             )
+            self._status = msg or (default_ok if ok else f"failed to install {entry.name}")
             self._status_kind = "info" if ok else "error"
 
         return SheetStep(effect=_install)
 
     def _arm_remove(self, entry: InstalledSkillEntry) -> SheetStep[SkillSheetResult | None]:
         if self._guard_mutation():
+            return SheetStep()
+        if entry.is_live_mcp:
+            self._status = "live MCP skill — disconnect the MCP server to remove"
+            self._status_kind = "info"
             return SheetStep()
         if not entry.is_managed_dir:
             self._status = (
@@ -1017,7 +1190,7 @@ class SkillCapabilitySheet:
             return SheetStep()
         self._confirm_remove = entry.name
         self._confirm_remove_entry = entry
-        self._status = f"remove '{entry.name}'? press Enter/y to confirm · Esc to cancel"
+        self._status = f"remove '{entry.name}'? press enter/y to confirm · esc to cancel"
         self._status_kind = "warning"
         return SheetStep()
 
@@ -1171,12 +1344,20 @@ class SkillCapabilitySheet:
         text = ""
         label = "skill info"
         if self._view == "reader" and self._reader_entry is not None:
-            text = str(self._reader_entry.manifest_path)
-            label = f"{self._reader_entry.name} path"
+            if self._reader_entry.is_live_mcp and self._reader_entry.remote_uri:
+                text = self._reader_entry.remote_uri
+                label = f"{self._reader_entry.name} URI"
+            else:
+                text = str(self._reader_entry.manifest_path)
+                label = f"{self._reader_entry.name} path"
         elif cur is not None:
             if cur.installed_entry is not None:
-                text = str(cur.installed_entry.manifest_path)
-                label = f"{cur.installed_entry.name} path"
+                if cur.installed_entry.is_live_mcp and cur.installed_entry.remote_uri:
+                    text = cur.installed_entry.remote_uri
+                    label = f"{cur.installed_entry.name} URI"
+                else:
+                    text = str(cur.installed_entry.manifest_path)
+                    label = f"{cur.installed_entry.name} path"
             elif cur.installed_group is not None and cur.installed_group.directory is not None:
                 text = str(cur.installed_group.directory)
                 label = f"{cur.installed_group.key} directory"
@@ -1206,7 +1387,38 @@ class SkillCapabilitySheet:
         self._status_kind = "info" if ok or msg.startswith("saved to ") else "error"
         return SheetStep()
 
+    def _live_mcp_body(self, entry: InstalledSkillEntry) -> str | None:
+        if not entry.is_live_mcp:
+            return entry.body_preview
+        key = (entry.mcp_server or "", entry.remote_uri or "")
+        if key in self._fetched_mcp_markdown:
+            return self._fetched_mcp_markdown[key]
+        if entry.mcp_skill_loaded or entry.body_preview:
+            return entry.body_preview
+        return None
+
     def _open_reader(self, entry: InstalledSkillEntry) -> SheetStep[SkillSheetResult | None]:
+        if entry.is_live_mcp and self._live_mcp_body(entry) is None:
+            if self._fetch_mcp_skill_fn is not None:
+                fn = self._fetch_mcp_skill_fn
+                key = (entry.mcp_server or "", entry.remote_uri or "")
+                self._status = f"fetching {entry.name} SKILL.md…"
+                self._status_kind = "info"
+
+                async def _fetch() -> None:
+                    ok, body, msg = await fn(entry)
+                    if ok and body is not None:
+                        self._fetched_mcp_markdown[key] = body
+                        self._reader_entry = entry
+                        self._reader_scroll = 0
+                        self._view = "reader"
+                        self._status = msg or f"loaded {entry.name} SKILL.md"
+                        self._status_kind = "info"
+                    else:
+                        self._status = msg or f"failed to fetch {entry.name} SKILL.md"
+                        self._status_kind = "error"
+
+                return SheetStep(effect=_fetch)
         self._reader_entry = entry
         self._reader_scroll = 0
         self._view = "reader"
@@ -1219,8 +1431,7 @@ class SkillCapabilitySheet:
             self._folded_groups.add(group_id)
         self._focus = "list"
 
-    def _switch_tab(self, delta: int) -> SheetStep[SkillSheetResult | None]:
-        idx = (_TAB_SEQUENCE.index(self._active_tab) + delta) % len(_TAB_SEQUENCE)
+    def _select_tab(self, idx: int) -> SheetStep[SkillSheetResult | None]:
         self._active_tab = _TAB_SEQUENCE[idx]
         self._focus = "list"
         self._detail_scroll = 0
@@ -1240,6 +1451,10 @@ class SkillCapabilitySheet:
 
     def _handle_reader_event(self, event: InputEvent) -> SheetStep[SkillSheetResult | None]:
         self._status = ""
+        if is_space_event(event):
+            self._reader_scroll += _DETAIL_PAGE_SCROLL
+            return SheetStep()
+
         if isinstance(event, TextEvent):
             ch = event.text.lower()
             if ch in ("v", "q"):
@@ -1250,9 +1465,6 @@ class SkillCapabilitySheet:
                 return SheetStep()
             if ch == "k":
                 self._reader_scroll = max(0, self._reader_scroll - 1)
-                return SheetStep()
-            if ch == " ":
-                self._reader_scroll += _DETAIL_PAGE_SCROLL
                 return SheetStep()
             return SheetStep()
 
@@ -1271,16 +1483,18 @@ class SkillCapabilitySheet:
             if name in ("up", "ctrl_p"):
                 self._reader_scroll = max(0, self._reader_scroll - 1)
                 return SheetStep()
-            if name == "alt_down":
-                self._reader_scroll += _DETAIL_SCROLL_STEP
+            scroll_delta = detail_scroll_delta(
+                event,
+                line_step=_DETAIL_SCROLL_STEP,
+                page_step=_DETAIL_PAGE_SCROLL,
+            )
+            if scroll_delta is not None:
+                self._reader_scroll = max(0, self._reader_scroll + scroll_delta)
                 return SheetStep()
-            if name == "alt_up":
-                self._reader_scroll = max(0, self._reader_scroll - _DETAIL_SCROLL_STEP)
-                return SheetStep()
-            if name in ("pagedown", "page_down", "alt_pagedown", "alt_page_down", "space"):
+            if name == "pagedown":
                 self._reader_scroll += _DETAIL_PAGE_SCROLL
                 return SheetStep()
-            if name in ("pageup", "page_up", "alt_pageup", "alt_page_up"):
+            if name == "pageup":
                 self._reader_scroll = max(0, self._reader_scroll - _DETAIL_PAGE_SCROLL)
                 return SheetStep()
             if name == "home":
@@ -1314,7 +1528,7 @@ class SkillCapabilitySheet:
 
         if isinstance(event, KeyEvent):
             name = event.name
-            if name in ("ctrl_c", "ctrl_d"):
+            if name == "ctrl_c":
                 return SheetStep(done=True, result=None)
             if name == "escape":
                 self._custom_input_active = False
@@ -1323,35 +1537,17 @@ class SkillCapabilitySheet:
                 return SheetStep()
             if name == "enter":
                 return self._trigger_set_registry(self._custom_buf, from_custom_input=True)
-            if name == "backspace":
-                if self._custom_caret > 0:
-                    before = self._custom_buf[: self._custom_caret - 1]
-                    after = self._custom_buf[self._custom_caret :]
-                    self._custom_buf = f"{before}{after}"
-                    self._custom_caret -= 1
+            edited = apply_single_line_edit_key(
+                self._custom_buf,
+                self._custom_caret,
+                name,
+                clear_all_at_zero_ctrl_u=True,
+            )
+            if edited is not None:
+                self._custom_buf, self._custom_caret, _ = edited
                 return SheetStep()
-            if name == "delete":
-                if self._custom_caret < len(self._custom_buf):
-                    before = self._custom_buf[: self._custom_caret]
-                    after = self._custom_buf[self._custom_caret + 1 :]
-                    self._custom_buf = f"{before}{after}"
-                return SheetStep()
-            if name == "left":
-                self._custom_caret = max(0, self._custom_caret - 1)
-                return SheetStep()
-            if name == "right":
-                self._custom_caret = min(len(self._custom_buf), self._custom_caret + 1)
-                return SheetStep()
-            if name in ("home", "ctrl_a"):
-                self._custom_caret = 0
-                return SheetStep()
-            if name in ("end", "ctrl_e"):
-                self._custom_caret = len(self._custom_buf)
-                return SheetStep()
-            if name == "ctrl_u":
-                self._custom_buf = ""
-                self._custom_caret = 0
-                return SheetStep()
+            if name == "ctrl_d":
+                return SheetStep(done=True, result=None)
         return SheetStep()
 
     def _handle_list_shortcut_char(
@@ -1415,10 +1611,13 @@ class SkillCapabilitySheet:
                 return SheetStep()
             if ch == "s" and cur is not None and cur.installed_entry is not None:
                 ent = cur.installed_entry
-                prefill = (
-                    self._stage_skill_fn(ent)
-                    if self._stage_skill_fn is not None
+                default_stage = (
+                    f"Use the {ent.name} skill from MCP server {ent.mcp_server} "
+                    if ent.is_live_mcp and ent.mcp_server
                     else f"Use the {ent.name} skill "
+                )
+                prefill = (
+                    self._stage_skill_fn(ent) if self._stage_skill_fn is not None else default_stage
                 )
                 return SheetStep(done=True, result=SkillSheetResult(buffer_prefill=prefill))
             return None
@@ -1486,18 +1685,15 @@ class SkillCapabilitySheet:
 
         if isinstance(event, PasteEvent):
             pasted = " ".join(event.text.splitlines()).strip()
-            if pasted:
-                self._query += pasted
-                self._focus = "filter"
+            if self._nav.append_query(pasted):
                 self._cursor = self._first_leaf_index(self._build_nodes())
-                self._detail_scroll = 0
             return SheetStep()
 
         if isinstance(event, TextEvent):
             # Single-character event while in list focus can trigger tab shortcuts
             if len(event.text) == 1:
                 ch = event.text
-                if ch == "?":
+                if ch == "?" and not self._query:
                     self._show_detail = not self._show_detail
                     self._detail_scroll = 0
                     return SheetStep()
@@ -1508,59 +1704,60 @@ class SkillCapabilitySheet:
                     shortcut_step = self._handle_list_shortcut_char(ch, self._current_node())
                     if shortcut_step is not None:
                         return shortcut_step
-                if ch.isprintable():
-                    self._query += ch
-                    self._focus = "filter"
+                if ch.isprintable() and self._nav.append_query(ch):
                     self._cursor = self._first_leaf_index(self._build_nodes())
-                    self._detail_scroll = 0
                 return SheetStep()
 
             # Multi-character TextEvent (e.g. batched filter input in tests)
             for ch in event.text:
-                if ch == "?":
+                if ch == "?" and not self._query:
                     self._show_detail = not self._show_detail
                     self._detail_scroll = 0
                 elif ch == " ":
                     self._handle_space_action(self._current_node())
-                elif ch.isprintable():
-                    self._query += ch
-                    self._focus = "filter"
+                elif ch.isprintable() and self._nav.append_query(ch):
                     self._cursor = self._first_leaf_index(self._build_nodes())
-                    self._detail_scroll = 0
             return SheetStep()
 
         if not isinstance(event, KeyEvent):
             return SheetStep()
 
         name = event.name
-        if name in ("ctrl_c", "ctrl_d"):
+        if name == "ctrl_c":
             return SheetStep(done=True, result=None)
 
-        if name == "escape":
+        if name == "ctrl_d":
             if self._query:
-                self._query = ""
-                self._focus = "list"
-                self._cursor = self._first_leaf_index(self._build_nodes())
-                self._detail_scroll = 0
                 return SheetStep()
             return SheetStep(done=True, result=None)
 
-        if name in ("tab", "right"):
-            return self._switch_tab(1)
-        if name in ("shift_tab", "left"):
-            return self._switch_tab(-1)
+        if name == "escape":
+            if self._nav.clear_query():
+                self._cursor = self._first_leaf_index(self._build_nodes())
+                return SheetStep()
+            return SheetStep(done=True, result=None)
 
-        if name == "alt_up":
-            self._detail_scroll = max(0, self._detail_scroll - _DETAIL_SCROLL_STEP)
+        if name == "f1":
+            self._show_detail = not self._show_detail
+            self._detail_scroll = 0
             return SheetStep()
-        if name == "alt_down":
-            self._detail_scroll += _DETAIL_SCROLL_STEP
-            return SheetStep()
-        if name in ("alt_pageup", "alt_page_up"):
-            self._detail_scroll = max(0, self._detail_scroll - _DETAIL_PAGE_SCROLL)
-            return SheetStep()
-        if name in ("alt_pagedown", "alt_page_down"):
-            self._detail_scroll += _DETAIL_PAGE_SCROLL
+
+        if (
+            next_tab := step_tab_index(
+                _TAB_SEQUENCE.index(self._active_tab),
+                len(_TAB_SEQUENCE),
+                event,
+            )
+        ) is not None:
+            return self._select_tab(next_tab)
+
+        scroll_delta = detail_scroll_delta(
+            event,
+            line_step=_DETAIL_SCROLL_STEP,
+            page_step=_DETAIL_PAGE_SCROLL,
+        )
+        if scroll_delta is not None:
+            self._detail_scroll = max(0, self._detail_scroll + scroll_delta)
             return SheetStep()
 
         nodes = self._build_nodes()
@@ -1575,55 +1772,13 @@ class SkillCapabilitySheet:
             self._handle_space_action(cur)
             return SheetStep()
 
-        if name in ("up", "ctrl_p"):
-            if nodes:
-                self._cursor = max(0, self._clamped_cursor(nodes) - 1)
-            self._detail_scroll = 0
-            self._focus = "list"
-            return SheetStep()
-        if name in ("down", "ctrl_n"):
-            if nodes:
-                self._cursor = min(len(nodes) - 1, self._clamped_cursor(nodes) + 1)
-            self._detail_scroll = 0
-            self._focus = "list"
-            return SheetStep()
-        if name in ("pageup", "page_up"):
-            if nodes:
-                self._cursor = max(0, self._clamped_cursor(nodes) - _LIST_PAGE_STEP)
-            self._detail_scroll = 0
-            self._focus = "list"
-            return SheetStep()
-        if name in ("pagedown", "page_down"):
-            if nodes:
-                self._cursor = min(len(nodes) - 1, self._clamped_cursor(nodes) + _LIST_PAGE_STEP)
-            self._detail_scroll = 0
-            self._focus = "list"
-            return SheetStep()
-        if name == "home":
-            self._cursor = 0
-            self._detail_scroll = 0
-            self._focus = "list"
-            return SheetStep()
-        if name == "end":
-            if nodes:
-                self._cursor = len(nodes) - 1
-            self._detail_scroll = 0
-            self._focus = "list"
+        if self._nav.handle_nav_key(name, len(nodes)):
             return SheetStep()
 
-        if name == "backspace":
-            if self._query:
-                self._query = self._query[:-1]
+        handled, mutated = self._nav.handle_filter_key(name)
+        if handled:
+            if mutated:
                 self._cursor = self._first_leaf_index(self._build_nodes())
-                self._detail_scroll = 0
-            self._focus = "filter" if self._query else "list"
-            return SheetStep()
-
-        if name == "ctrl_u":
-            self._query = ""
-            self._focus = "list"
-            self._cursor = self._first_leaf_index(self._build_nodes())
-            self._detail_scroll = 0
             return SheetStep()
 
         if name == "delete":

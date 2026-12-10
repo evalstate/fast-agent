@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import functools
 import io
-import math
-import random
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -16,7 +13,36 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
 
-from fast_agent.ui.live.hc_parser import extract_embedded_hc_commands
+from fast_agent.ui.live.animation import (
+    _BRAILLE_BASE as _BRAILLE_BASE,
+)
+from fast_agent.ui.live.animation import (
+    _BRAILLE_DOT_BIT as _BRAILLE_DOT_BIT,
+)
+from fast_agent.ui.live.animation import (
+    _CLOUD_PHASE_ANCHOR_TICK as _CLOUD_PHASE_ANCHOR_TICK,
+)
+from fast_agent.ui.live.animation import (
+    SPINNER_FRAME_SECONDS as SPINNER_FRAME_SECONDS,
+)
+from fast_agent.ui.live.animation import (
+    _diffuse_cloud_cycle_frames as _diffuse_cloud_cycle_frames,
+)
+from fast_agent.ui.live.animation import (
+    _render_braille_lit as _render_braille_lit,
+)
+from fast_agent.ui.live.animation import (
+    _weighted_dot_pop as _weighted_dot_pop,
+)
+from fast_agent.ui.live.animation import (
+    current_spinner_tick as current_spinner_tick,
+)
+from fast_agent.ui.live.animation import (
+    render_diffuse_cloud_frame as render_diffuse_cloud_frame,
+)
+from fast_agent.ui.live.markdown import (
+    IncrementalMarkdownProseRenderer,
+)
 from fast_agent.ui.live.markdown import (
     MarkdownSegment as MarkdownSegment,
 )
@@ -60,6 +86,9 @@ from fast_agent.ui.live.markdown import (
     _wrap_cell_text as _wrap_cell_text,
 )
 from fast_agent.ui.live.markdown import (
+    extract_markdown_link_refs as extract_markdown_link_refs,
+)
+from fast_agent.ui.live.markdown import (
     split_markdown_fences as split_markdown_fences,
 )
 from fast_agent.ui.live.model import (
@@ -69,7 +98,6 @@ from fast_agent.ui.live.model import (
     ElicitationSheetRequest,
     ImageBlockItem,
     LifecycleNoticeItem,
-    ParsedHcCommand,
     PeerReportItem,
     ReasoningItem,
     SandboxCellItem,
@@ -78,20 +106,231 @@ from fast_agent.ui.live.model import (
     SessionActivityStore,
     SubagentGroupItem,
     SubagentRow,
-    ToolResultSummary,
     ToolRowItem,
     TranscriptItem,
     TurnReceiptItem,
     TurnRecord,
     UserPromptItem,
     WorldStateSnapshot,
-    parse_hc_shell_commands,
+)
+from fast_agent.ui.live.rollup import (
+    _CODE_READ_RE as _CODE_READ_RE,
+)
+from fast_agent.ui.live.rollup import (
+    _CODE_SEARCH_RE as _CODE_SEARCH_RE,
+)
+from fast_agent.ui.live.rollup import (
+    _CODE_WRITE_RE as _CODE_WRITE_RE,
+)
+from fast_agent.ui.live.rollup import (
+    _EDIT_TOOL_NAMES as _EDIT_TOOL_NAMES,
+)
+from fast_agent.ui.live.rollup import (
+    _HC_MANUAL_SUBCMDS as _HC_MANUAL_SUBCMDS,
+)
+from fast_agent.ui.live.rollup import (
+    _INTERNAL_STATE_TOOLS as _INTERNAL_STATE_TOOLS,
+)
+from fast_agent.ui.live.rollup import (
+    _PROCESS_LIFE_TOOL_NAMES as _PROCESS_LIFE_TOOL_NAMES,
+)
+from fast_agent.ui.live.rollup import (
+    _RAW_HC_TERMINAL_ID_RE as _RAW_HC_TERMINAL_ID_RE,
+)
+from fast_agent.ui.live.rollup import (
+    _READ_TOOL_NAMES as _READ_TOOL_NAMES,
+)
+from fast_agent.ui.live.rollup import (
+    _SEARCH_TOOL_NAMES as _SEARCH_TOOL_NAMES,
+)
+from fast_agent.ui.live.rollup import (
+    _SHELL_CMD_TOOL_NAMES as _SHELL_CMD_TOOL_NAMES,
+)
+from fast_agent.ui.live.rollup import (
+    _SHELL_EXIT_TAG_RE as _SHELL_EXIT_TAG_RE,
+)
+from fast_agent.ui.live.rollup import (
+    _SHELL_TOOL_NAMES as _SHELL_TOOL_NAMES,
+)
+from fast_agent.ui.live.rollup import (
+    _add_unique as _add_unique,
+)
+from fast_agent.ui.live.rollup import (
+    _append_result_preview_to_row as _append_result_preview_to_row,
+)
+from fast_agent.ui.live.rollup import (
+    _code_writes_before_calls as _code_writes_before_calls,
+)
+from fast_agent.ui.live.rollup import (
+    _decorate_step_rows as _decorate_step_rows,
+)
+from fast_agent.ui.live.rollup import (
+    _emit_rollup_external_call as _emit_rollup_external_call,
+)
+from fast_agent.ui.live.rollup import (
+    _emit_rollup_failure as _emit_rollup_failure,
+)
+from fast_agent.ui.live.rollup import (
+    _emit_rollup_shell_group as _emit_rollup_shell_group,
+)
+from fast_agent.ui.live.rollup import (
+    _extract_call_hc as _extract_call_hc,
+)
+from fast_agent.ui.live.rollup import (
+    _extract_code_host_ops as _extract_code_host_ops,
+)
+from fast_agent.ui.live.rollup import (
+    _flush_rollup_edits as _flush_rollup_edits,
+)
+from fast_agent.ui.live.rollup import (
+    _flush_rollup_explore as _flush_rollup_explore,
+)
+from fast_agent.ui.live.rollup import (
+    _flush_rollup_hc as _flush_rollup_hc,
+)
+from fast_agent.ui.live.rollup import (
+    _flush_rollup_tool_shells as _flush_rollup_tool_shells,
+)
+from fast_agent.ui.live.rollup import (
+    _fmt_rollup_duration as _fmt_rollup_duration,
+)
+from fast_agent.ui.live.rollup import (
+    _format_file_list as _format_file_list,
+)
+from fast_agent.ui.live.rollup import (
+    _format_process_lifecycle_label as _format_process_lifecycle_label,
+)
+from fast_agent.ui.live.rollup import (
+    _format_rollup_external_label as _format_rollup_external_label,
+)
+from fast_agent.ui.live.rollup import (
+    _MinimalRollupState as _MinimalRollupState,
+)
+from fast_agent.ui.live.rollup import (
+    _process_rollup_non_shell_call as _process_rollup_non_shell_call,
+)
+from fast_agent.ui.live.rollup import (
+    _process_rollup_sandbox_cell as _process_rollup_sandbox_cell,
+)
+from fast_agent.ui.live.rollup import (
+    _process_rollup_tool_row as _process_rollup_tool_row,
+)
+from fast_agent.ui.live.rollup import (
+    _record_rollup_hc_call as _record_rollup_hc_call,
+)
+from fast_agent.ui.live.rollup import (
+    _short_rollup_file as _short_rollup_file,
+)
+from fast_agent.ui.live.rollup import (
+    _short_shell_cmd as _short_shell_cmd,
+)
+from fast_agent.ui.live.rollup import (
+    _step_has_body as _step_has_body,
+)
+from fast_agent.ui.live.rollup import (
+    _strip_error_prefix as _strip_error_prefix,
+)
+from fast_agent.ui.live.rollup import (
+    _thought_step_row as _thought_step_row,
+)
+from fast_agent.ui.live.rollup import (
+    is_minimal_machinery_item as is_minimal_machinery_item,
+)
+from fast_agent.ui.live.rollup import (
+    render_minimal_machinery_rollup as render_minimal_machinery_rollup,
+)
+from fast_agent.ui.live.rollup import (
+    render_minimal_peer_row as render_minimal_peer_row,
+)
+from fast_agent.ui.live.rollup import (
+    render_minimal_rollup_expanded_header as render_minimal_rollup_expanded_header,
+)
+from fast_agent.ui.live.rollup import (
+    render_step_rows as render_step_rows,
+)
+from fast_agent.ui.live.rollup import (
+    tool_row_body_text as tool_row_body_text,
+)
+from fast_agent.ui.live.status_bar import (
+    _DEFAULT_AGENT_NAMES as _DEFAULT_AGENT_NAMES,
+)
+from fast_agent.ui.live.status_bar import (
+    _MODEL_DATE_SUFFIX_RE as _MODEL_DATE_SUFFIX_RE,
+)
+from fast_agent.ui.live.status_bar import (
+    _REASONING_GAUGE_MAP as _REASONING_GAUGE_MAP,
+)
+from fast_agent.ui.live.status_bar import (
+    _VERBOSITY_GAUGE_MAP as _VERBOSITY_GAUGE_MAP,
+)
+from fast_agent.ui.live.status_bar import (
+    _build_bar_alert as _build_bar_alert,
+)
+from fast_agent.ui.live.status_bar import (
+    _build_live_code_rule as _build_live_code_rule,
+)
+from fast_agent.ui.live.status_bar import (
+    _center_cell_str as _center_cell_str,
+)
+from fast_agent.ui.live.status_bar import (
+    _clean_phase_detail as _clean_phase_detail,
+)
+from fast_agent.ui.live.status_bar import (
+    _fit_line as _fit_line,
+)
+from fast_agent.ui.live.status_bar import (
+    _flashing_cursor_visible as _flashing_cursor_visible,
+)
+from fast_agent.ui.live.status_bar import (
+    _fmt_duration as _fmt_duration,
+)
+from fast_agent.ui.live.status_bar import (
+    _fmt_live_seconds as _fmt_live_seconds,
+)
+from fast_agent.ui.live.status_bar import (
+    _fmt_tokens as _fmt_tokens,
+)
+from fast_agent.ui.live.status_bar import (
+    _format_bar_cache_warm as _format_bar_cache_warm,
+)
+from fast_agent.ui.live.status_bar import (
+    _format_wait_elapsed as _format_wait_elapsed,
+)
+from fast_agent.ui.live.status_bar import (
+    _join_left_right as _join_left_right,
+)
+from fast_agent.ui.live.status_bar import (
+    _render_active_pulse as _render_active_pulse,
+)
+from fast_agent.ui.live.status_bar import (
+    _short_model_name as _short_model_name,
+)
+from fast_agent.ui.live.status_bar import (
+    _shorten_home_path as _shorten_home_path,
+)
+from fast_agent.ui.live.status_bar import (
+    append_streaming_cursor as append_streaming_cursor,
+)
+from fast_agent.ui.live.status_bar import (
+    build_expandable_pill as build_expandable_pill,
+)
+from fast_agent.ui.live.status_bar import (
+    render_assistant_turn_header as render_assistant_turn_header,
+)
+from fast_agent.ui.live.status_bar import (
+    render_header_bar as render_header_bar,
+)
+from fast_agent.ui.live.status_bar import (
+    render_shortcuts_card as render_shortcuts_card,
+)
+from fast_agent.ui.live.status_bar import (
+    render_status_bar as render_status_bar,
 )
 from fast_agent.ui.live.styles import (
     ASCII_GLYPHS,
     DisclosureLevel,
     GlyphSet,
-    agent_identity_color,
+    IncrementalCodeHighlighter,
     highlight_code_ansi16,
     highlight_python_ansi16,
     make_link_style,
@@ -105,11 +344,9 @@ from fast_agent.ui.live.styles import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from rich.style import Style
-
-_MODEL_DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
 
 
 @dataclass(slots=True)
@@ -120,1542 +357,6 @@ class RenderedBlockPart:
     text: Text
     copy_artifact: CopyArtifact | None = None
 
-
-def _fmt_duration(seconds: float | None, *, omit_tiny: bool = False) -> str:
-    if seconds is None:
-        return ""
-    if omit_tiny and seconds < 0.05:
-        return ""
-    if seconds < 1.0:
-        ms = int(round(seconds * 1000))
-        if omit_tiny and ms == 0:
-            return ""
-        return f"{ms}ms"
-    if seconds < 60.0:
-        return f"{seconds:.1f}s" if seconds >= 10.0 else f"{seconds:.2f}s"
-    mins, secs = divmod(int(seconds), 60)
-    return f"{mins}m{secs:02d}s"
-
-
-def _fmt_live_seconds(seconds: float) -> str:
-    """Constant-width 1 Hz live clock (``00:04``, ``01:05``) so broken horizontal rules never jitter."""
-    whole = max(0, int(seconds))
-    hours, rem = divmod(whole, 3600)
-    mins, secs = divmod(rem, 60)
-    if hours > 0:
-        return f"{hours}:{mins:02d}:{secs:02d}"
-    return f"{mins:02d}:{secs:02d}"
-
-
-def _format_wait_elapsed(seconds: float) -> str:
-    """Format compact external-wake elapsed duration (``45s``, ``1m12s``, ``1h05m``)."""
-    whole = max(0, int(seconds))
-    if whole < 60:
-        return f"{whole}s"
-    mins, secs = divmod(whole, 60)
-    if mins < 60:
-        return f"{mins}m{secs:02d}s"
-    hours, rem_mins = divmod(mins, 60)
-    return f"{hours}h{rem_mins:02d}m"
-
-
-def _short_model_name(model: str) -> str:
-    label = model.split("/")[-1]
-    return _MODEL_DATE_SUFFIX_RE.sub("", label)
-
-
-def _fmt_tokens(count: int) -> str:
-    if count >= 1_000_000:
-        return f"{count / 1_000_000:.1f}M"
-    if count >= 1_000:
-        return f"{count / 1_000:.1f}k"
-    return str(count)
-
-
-def _fit_line(text: Text, cols: int) -> Text:
-    return truncate_text_cells(text, max(1, cols))
-
-
-def _join_left_right(left: Text, right: Text, *, cols: int) -> Text:
-    """Compose a single line of width ``<= cols`` with right-aligned ``right`` zone."""
-    safe_cols = max(1, cols)
-    right_len = cell_len(right.plain)
-    if right_len == 0:
-        return _fit_line(left, safe_cols)
-    if right_len >= safe_cols:
-        return _fit_line(right, safe_cols)
-
-    max_left = safe_cols - right_len - 1
-    if max_left <= 0:
-        return _fit_line(right, safe_cols)
-
-    fitted_left = _fit_line(left, max_left)
-    pad = max(1, safe_cols - cell_len(fitted_left.plain) - right_len)
-    out = Text()
-    out.append_text(fitted_left)
-    out.append(" " * pad)
-    out.append_text(right)
-    return _fit_line(out, safe_cols)
-
-
-def _state_glyph_and_style(
-    state: str,
-    glyphs: GlyphSet,
-    *,
-    tick: int,
-    no_color: bool,
-    recovered: bool = False,
-) -> tuple[str, Style]:
-    _ = tick
-    if state in ("running", "executing", "streaming_code", "waiting_human"):
-        return "", resolve_style("muted", no_color=no_color)
-    if state == "completed":
-        return glyphs.done, resolve_style("state.ok_tick", no_color=no_color)
-    if state == "failed":
-        if recovered:
-            return glyphs.fail, resolve_style("muted", no_color=no_color)
-        return glyphs.fail, resolve_style("state.fail", no_color=no_color)
-    if state == "cancelled":
-        return glyphs.cancelled, resolve_style("muted", no_color=no_color)
-    return "", resolve_style("muted", no_color=no_color)
-
-
-_DEFAULT_AGENT_NAMES: frozenset[str] = frozenset({"", "agent", "default", "fast-agent"})
-_REASONING_GAUGE_MAP: dict[str, str] = {
-    "none": "⠀",
-    "minimal": "⣀",
-    "low": "⣀",
-    "medium": "⣤",
-    "high": "⣶",
-    "xhigh": "⣿",
-    "max": "⣿",
-    "adaptive": "⣿",
-}
-_VERBOSITY_GAUGE_MAP: dict[str, str] = {
-    "low": "▼",
-    "medium": "▲",
-    "high": "▲",
-}
-
-
-def build_expandable_pill(
-    label: str,
-    *,
-    expanded: bool,
-    active: bool = False,
-    interactive: bool = True,
-    lead_rule: bool = False,
-    glyphs: GlyphSet | None = None,
-    no_color: bool = False,
-) -> Text:
-    """Build a terse dark-inverse pill with ``▸``/``▾`` disclosure arrow and optional ``──`` rail anchor."""
-    g = glyphs or resolve_glyph_set()
-    pill_s = resolve_style("pill.active" if active else "pill.idle", no_color=no_color)
-    clean = label.strip()
-    out = Text()
-    if lead_rule:
-        edge_ch = "-" if g is ASCII_GLYPHS else "─"
-        out.append(edge_ch, style=resolve_style("code.edge", no_color=no_color))
-    if interactive:
-        arrow = g.expand_open if expanded else g.expand_closed
-        out.append(f" {arrow} {clean} ", style=pill_s)
-    else:
-        out.append(f" {clean} ", style=pill_s)
-    return out
-
-
-def _build_live_code_rule(
-    label: str,
-    *,
-    cols: int,
-    suffix: Text | None = None,
-    prefix: Text | None = None,
-    interactive: bool = False,
-    pill_active: bool = False,
-    glyphs: GlyphSet,
-    no_color: bool,
-) -> Text:
-    """Build a classic fast-agent ANSI-16 short code-rule line (inverse pill when expandable, muted label when static)."""
-    edge_ch = "-" if glyphs is ASCII_GLYPHS else "─"
-    edge_s = resolve_style("code.edge", no_color=no_color)
-    target = min(max(12, cols), 56)
-
-    line = Text()
-    if prefix is not None and prefix.plain:
-        line.append_text(prefix)
-    else:
-        line.append(edge_ch, style=edge_s)
-
-    clean = label.strip()
-    if clean:
-        if interactive:
-            pill_s = resolve_style("pill.active" if pill_active else "pill.idle", no_color=no_color)
-            line.append(f" {clean} ", style=pill_s)
-        else:
-            lbl_s = resolve_style("muted_emph", no_color=no_color)
-            line.append(f" {clean} ", style=lbl_s)
-
-    if suffix is not None and suffix.plain:
-        line.append(" ")
-        line.append_text(suffix)
-
-    used = cell_len(line.plain)
-    rem = target - used
-    if rem >= 3:
-        line.append(" ")
-        line.append(edge_ch * (rem - 1), style=edge_s)
-    elif rem >= 1 and (suffix is None or not suffix.plain):
-        line.append(edge_ch * rem, style=edge_s)
-    return _fit_line(line, cols)
-
-
-def render_assistant_turn_header(
-    agent_name: str,
-    *,
-    cols: int,
-    model: str | None = None,
-    after_machinery: bool = False,
-    glyphs: GlyphSet | None = None,
-    no_color: bool | None = None,
-) -> Text:
-    """Assistant prose sits directly in the transcript with whitespace separation (no ``▎◀`` rail/rule)."""
-    _ = (agent_name, cols, model, after_machinery, glyphs, no_color)
-    return Text()
-
-
-def _shorten_home_path(raw_path: str) -> str:
-    clean = raw_path.strip()
-    if not clean:
-        return ""
-    try:
-        home = str(Path.home())
-    except Exception:
-        home = ""
-    if home and clean.startswith(home):
-        suffix = clean[len(home) :]
-        return "~" if not suffix else f"~{suffix}"
-    return clean
-
-
-def _build_bar_alert(
-    world: WorldStateSnapshot,
-    *,
-    glyphs: GlyphSet,
-    ascii_mode: bool,
-    no_color: bool,
-) -> tuple[str, Style] | None:
-    """Return the highest-priority actionable MCP or background-task alert, or None when healthy."""
-    fail_s = resolve_style("state.fail", no_color=no_color)
-    warn_s = resolve_style("state.attention", no_color=no_color)
-    arrow = "->" if ascii_mode else "→"
-
-    unhealthy_mcp = [
-        srv
-        for srv in world.mcp_servers.values()
-        if srv.state in ("auth_expired", "disconnected", "degraded", "reconnecting")
-    ]
-    if unhealthy_mcp:
-        rank = {"auth_expired": 0, "disconnected": 1, "degraded": 2, "reconnecting": 3}
-        unhealthy_mcp.sort(key=lambda s: (rank.get(s.state, 9), s.server_name))
-        primary = unhealthy_mcp[0]
-        extra = f" +{len(unhealthy_mcp) - 1}" if len(unhealthy_mcp) > 1 else ""
-        if primary.state == "auth_expired":
-            return (f"{glyphs.fail} {primary.server_name} auth {arrow} /mcp{extra}", fail_s)
-        if primary.state == "disconnected":
-            return (f"{glyphs.fail} {primary.server_name} {arrow} /mcp{extra}", fail_s)
-        return (f"{glyphs.running} {primary.server_name}{extra}", warn_s)
-
-    blocked_tasks = [t for t in world.background_tasks.values() if t.state == "blocked"]
-    if blocked_tasks:
-        t0 = blocked_tasks[0]
-        extra = f" +{len(blocked_tasks) - 1}" if len(blocked_tasks) > 1 else ""
-        return (f"{glyphs.needs_you} {t0.label} needs input{extra}", warn_s)
-
-    failed_tasks = [t for t in world.background_tasks.values() if t.state == "failed"]
-    if failed_tasks:
-        t0 = failed_tasks[0]
-        extra = f" +{len(failed_tasks) - 1}" if len(failed_tasks) > 1 else ""
-        return (f"{glyphs.fail} {t0.label} failed{extra}", fail_s)
-
-    return None
-
-
-def _format_bar_cache_warm(
-    world: WorldStateSnapshot,
-    *,
-    ascii_mode: bool,
-    no_color: bool,
-    now_ts: float | None = None,
-) -> tuple[str, Style] | None:
-    """Format prompt-cache warmth in a calm dim semantic style for the single bottom bar."""
-    warm_s = resolve_style("state.ok_dim", no_color=no_color)
-    miss_s = resolve_style("state.warn_dim", no_color=no_color)
-    expired_s = resolve_style("state.fail_dim", no_color=no_color)
-    now_val = time.time() if now_ts is None else now_ts
-
-    if world.cache_warm_state == "failed":
-        return ("warm failed", expired_s)
-
-    if world.cache_warm_state == "active":
-        if world.cache_warm_last_outcome == "miss":
-            return ("warm miss", miss_s)
-        if world.cache_warm_pings_total > 0:
-            tick = "+" if ascii_mode else "✓"
-            if world.cache_warm_pings_ok == world.cache_warm_pings_total:
-                return (f"warm {tick} {world.cache_warm_pings_ok}", warm_s)
-            return (
-                f"warm {tick} {world.cache_warm_pings_ok}/{world.cache_warm_pings_total}",
-                miss_s,
-            )
-        if world.cache_warm_until is not None and world.cache_warm_until > now_val:
-            rem_m = max(1, int(math.ceil((world.cache_warm_until - now_val) / 60.0)))
-            return (f"warm {rem_m}m", warm_s)
-        return ("warm", warm_s)
-
-    rem_s: float | None = None
-    if world.cache_warm_lapses_at is not None:
-        rem_s = world.cache_warm_lapses_at - now_val
-    elif world.cache_warm_remaining_s is not None:
-        rem_s = world.cache_warm_remaining_s
-
-    if rem_s is None:
-        return None
-    if rem_s <= 0:
-        return ("cache cold", expired_s)
-    rem_i = max(1, int(rem_s))
-    if rem_i >= 3600:
-        hrs = rem_i // 3600
-        mins = (rem_i % 3600) // 60
-        return (f"cache {hrs}h{mins:02d}m" if mins else f"cache {hrs}h", warm_s)
-    if rem_i >= 600:
-        return (f"cache {int(round(rem_i / 60.0))}m", warm_s)
-    return (f"cache {rem_i // 60}:{rem_i % 60:02d}", warm_s)
-
-
-def _center_cell_str(text: str, width: int) -> str:
-    w = cell_len(text)
-    if w >= width:
-        return text
-    pad = width - w
-    left_pad = pad // 2
-    right_pad = pad - left_pad
-    return (" " * left_pad) + text + (" " * right_pad)
-
-
-def _render_active_pulse(
-    world: WorldStateSnapshot,
-    turn: TurnRecord | None,
-    *,
-    cols: int,
-    tick: int | None,
-    glyphs: GlyphSet,
-) -> str:
-    frame_idx = current_spinner_tick() if tick is None else tick
-    is_inbound = world.phase in ("responding", "scripting")
-    is_running_ops = world.phase == "running"
-    narrow = cols < 46
-
-    if world.phase == "compacting":
-        comp_frames = glyphs.compacting_frames
-        step = (frame_idx // 2) if tick is None else frame_idx
-        pulse_comp = comp_frames[step % len(comp_frames)]
-        if narrow:
-            target_w = 3 if glyphs is ASCII_GLYPHS else 4
-            pulse_comp = pulse_comp[:target_w]
-        return pulse_comp
-
-    if is_running_ops:
-        cloud_cells = (3 if narrow else 5) if glyphs is ASCII_GLYPHS else (4 if narrow else 7)
-        op_count = (
-            sum(
-                (1 + it.call_count)
-                if isinstance(it, SandboxCellItem)
-                else (1 if isinstance(it, ToolRowItem) else 0)
-                for it in turn.items
-            )
-            if turn is not None
-            else 0
-        )
-        seed_tok = round(world.phase_started_at, 3) + op_count * 0.001
-        return render_diffuse_cloud_frame(
-            cells=cloud_cells,
-            tick=frame_idx,
-            seed_token=seed_tok,
-            ascii_mode=(glyphs is ASCII_GLYPHS),
-        )
-
-    base_frames = glyphs.braille_pulse_reverse_frames if is_inbound else glyphs.braille_pulse_frames
-    pulse = base_frames[frame_idx % len(base_frames)]
-    if narrow and len(pulse) > 4:
-        if glyphs is ASCII_GLYPHS:
-            compact_frames = (
-                ("--|", "-|-", "|--", "---") if is_inbound else ("|--", "-|-", "--|", "---")
-            )
-        else:
-            compact_fwd = (
-                "⠆   ",
-                "⠶   ",
-                "⠰⠆  ",
-                " ⠶  ",
-                " ⠰⠆ ",
-                "  ⠶ ",
-                "  ⠰⠆",
-                "   ⠶",
-                "   ⠰",
-                "    ",
-            )
-            compact_frames = (
-                (*compact_fwd[:-1][::-1], compact_fwd[-1]) if is_inbound else compact_fwd
-            )
-        pulse = compact_frames[frame_idx % len(compact_frames)]
-    return pulse
-
-
-def _clean_phase_detail(raw_detail: str) -> str:
-    raw_parts = [p.strip() for p in raw_detail.split("·") if p.strip()]
-    dedup_parts: list[str] = []
-    for p in raw_parts:
-        if not dedup_parts or dedup_parts[-1].casefold() != p.casefold():
-            dedup_parts.append(p)
-    return " · ".join(dedup_parts)
-
-
-def render_status_bar(
-    world: WorldStateSnapshot,
-    *,
-    cols: int,
-    turn: TurnRecord | None = None,
-    tick: int | None = None,
-    active_elicitation: ElicitationSheetRequest | None = None,
-    multiline: bool = False,
-    disclosure: DisclosureLevel = "minimal",
-    toast: str | None = None,
-    show_startup_hints: bool = False,
-    show_nav_hint: bool | None = None,
-    view_mode: Literal["stream", "workbench"] = "stream",
-    glyphs: GlyphSet | None = None,
-    no_color: bool | None = None,
-) -> Text:
-    """Render fast-agent's ultra-quiet signal-only 1-line ANSI-16 bottom status bar."""
-    is_no_color = no_color_enabled() if no_color is None else no_color
-    g = glyphs or resolve_glyph_set()
-    ascii_mode = g is ASCII_GLYPHS
-    muted = resolve_style("muted", no_color=is_no_color)
-    strong = resolve_style("strong", no_color=is_no_color)
-    edge_s = resolve_style("code.edge", no_color=is_no_color)
-    pulse_s = resolve_style("state.pulse", no_color=is_no_color)
-    peer_s = resolve_style("role.peer", no_color=is_no_color)
-    warn_s = resolve_style("state.attention", no_color=is_no_color)
-    ok_dim_s = resolve_style("state.ok_dim", no_color=is_no_color)
-    warn_dim_s = resolve_style("state.warn_dim", no_color=is_no_color)
-    fail_dim_s = resolve_style("state.fail_dim", no_color=is_no_color)
-    sep = " . " if ascii_mode else " · "
-    narrow = cols < 46
-    inner_w = (3 if narrow else 5) if ascii_mode else (4 if narrow else 7)
-
-    raw_model_label = (
-        _short_model_name(world.model) if world.model else (world.agent_name or "fast-agent")
-    )
-    source_prefix = {
-        "codex": "inf:" if ascii_mode else "∞",
-        "overlay": "v:" if ascii_mode else "▼",
-        "copilot": "(cp) ",
-        "copilot_codex": "(cp) inf:" if ascii_mode else "(cp) ∞",
-    }.get(world.model_source, "")
-    model_label = f"{source_prefix}{raw_model_label}"
-    pct_val = world.context_used_pct
-    if pct_val is not None:
-        pct_clamped = max(0, min(999, int(round(pct_val))))
-        ctx_str = f"ctx {pct_clamped}%"
-        ctx_style = fail_dim_s if pct_val > 90.0 else (warn_dim_s if pct_val > 70.0 else ok_dim_s)
-    else:
-        ctx_str = ""
-        ctx_style = muted
-
-    warm_token = _format_bar_cache_warm(world, ascii_mode=ascii_mode, no_color=is_no_color)
-
-    gauge_tokens: list[tuple[str, Style]] = []
-    if not ascii_mode:
-        r_glyph = _REASONING_GAUGE_MAP.get((world.reasoning_effort or "").casefold(), "")
-        v_glyph = _VERBOSITY_GAUGE_MAP.get((world.text_verbosity or "").casefold(), "")
-        if r_glyph:
-            gauge_tokens.append((r_glyph, peer_s))
-        if v_glyph:
-            gauge_tokens.append((v_glyph, peer_s))
-    if world.service_tier_supported or world.service_tier:
-        st_val = (world.service_tier or "").casefold()
-        st_glyph = ">>" if ascii_mode else "»"
-        if st_val == "ultrafast":
-            st_style = resolve_style("needs_you", no_color=is_no_color)
-        elif st_val == "fast":
-            st_style = resolve_style("state.fail", no_color=is_no_color)
-        elif st_val == "flex":
-            st_style = peer_s
-        else:
-            st_style = resolve_style("structure", no_color=is_no_color)
-        gauge_tokens.append((st_glyph, st_style))
-    if world.web_search_supported:
-        ws_glyph = "+" if ascii_mode else "⊕"
-        ws_style = (
-            resolve_style("role.assistant", no_color=is_no_color)
-            if world.web_search_enabled
-            else resolve_style("structure", no_color=is_no_color)
-        )
-        gauge_tokens.append((ws_glyph, ws_style))
-    if world.web_fetch_supported:
-        wf_glyph = "v" if ascii_mode else "⇣"
-        wf_style = (
-            resolve_style("role.assistant", no_color=is_no_color)
-            if world.web_fetch_enabled
-            else resolve_style("structure", no_color=is_no_color)
-        )
-        gauge_tokens.append((wf_glyph, wf_style))
-
-    cap_mode = (
-        world.capability_mode
-        if world.capability_mode and world.capability_mode.casefold() != "standard"
-        else ""
-    )
-    agent_prefix = (
-        world.agent_name
-        if world.agent_name
-        and world.model
-        and world.agent_name not in ("agent", "fast-agent", "default")
-        else ""
-    )
-
-    alert = _build_bar_alert(world, glyphs=g, ascii_mode=ascii_mode, no_color=is_no_color)
-    toast_token: tuple[str, Style] | None = None
-    if toast:
-        toast_style = (
-            warn_s
-            if any(k in toast.lower() for k in ("ctrl+c", "cancel", "interrupt", "fail"))
-            else muted
-        )
-        toast_token = (toast, toast_style)
-
-    def _build_conduit(inner_text: str | Text, inner_style: Style | None = None) -> Text:
-        slot = Text()
-        slot.append(g.conduit_border_left, style=edge_s)
-        if isinstance(inner_text, Text):
-            slot.append_text(inner_text)
-        else:
-            slot.append(inner_text, style=inner_style or "")
-        slot.append(g.conduit_border_right, style=edge_s)
-        return slot
-
-    # Alert-only TDV chip (!T / !V / !D): zero characters when healthy.
-    tdv_alert_letters: set[str] = set()
-    for raw_flag in world.tdv_alerts:
-        norm = raw_flag.strip().lstrip("!").upper()
-        if norm in ("T", "TEXT"):
-            tdv_alert_letters.add("T")
-        elif norm in ("V", "VISION", "IMAGE"):
-            tdv_alert_letters.add("V")
-        elif norm in ("D", "DOC", "DOCUMENT", "PDF"):
-            tdv_alert_letters.add("D")
-    sup_t, sup_v, sup_d = world.tdv_supported
-    for raw_kind in world.draft_attachment_kinds:
-        k_low = raw_kind.strip().casefold()
-        if k_low in ("image", "vision", "img") or k_low.startswith("image/"):
-            if not sup_v:
-                tdv_alert_letters.add("V")
-        elif k_low in ("document", "pdf", "doc") or k_low == "application/pdf":
-            if not sup_d:
-                tdv_alert_letters.add("D")
-        elif k_low in ("text", "txt") or k_low.startswith("text/"):
-            if not sup_t:
-                tdv_alert_letters.add("T")
-    tdv_alert_str = " ".join(f"!{ch}" for ch in ("T", "V", "D") if ch in tdv_alert_letters)
-
-    def _build_steady_model(
-        *,
-        inc_cap: bool,
-        inc_agent: bool,
-        inc_gauges: bool,
-        inc_view: bool,
-        inc_tdv: bool = True,
-    ) -> Text:
-        left = Text()
-        if inc_cap and cap_mode:
-            left.append(cap_mode, style=peer_s)
-            left.append(" ")
-        if inc_agent and agent_prefix:
-            left.append(agent_prefix, style=muted)
-            left.append(sep, style=muted)
-        left.append(model_label, style=peer_s)
-        if inc_gauges and gauge_tokens:
-            for tok, sty in gauge_tokens:
-                left.append(" ")
-                left.append(tok, style=sty)
-        if inc_tdv and tdv_alert_str:
-            left.append(" ")
-            left.append(tdv_alert_str, style=fail_dim_s)
-        if inc_view and disclosure != "minimal":
-            left.append(sep, style=muted)
-            left.append(disclosure, style=peer_s)
-        return left
-
-    # --- Active mode: elicitation or non-idle phase ---
-    if active_elicitation is not None or world.phase != "idle":
-        if active_elicitation is not None:
-            conduit = _build_conduit(_center_cell_str(g.needs_you, inner_w), warn_s)
-
-            def _build_elicit_left(
-                *, inc_cap: bool, inc_agent: bool, inc_gauges: bool, inc_view: bool
-            ) -> Text:
-                left = conduit.copy()
-                left.append(" ")
-                left.append_text(
-                    _build_steady_model(
-                        inc_cap=inc_cap,
-                        inc_agent=inc_agent,
-                        inc_gauges=inc_gauges,
-                        inc_view=inc_view,
-                    )
-                )
-                left.append(sep, style=muted)
-                left.append(active_elicitation.server_name, style=strong)
-                left.append(" needs input", style=muted)
-                return left
-
-            compact_elicit = conduit.copy()
-            compact_elicit.append(" ")
-            compact_elicit.append(active_elicitation.server_name, style=strong)
-            compact_elicit.append(" needs input", style=muted)
-
-            elicit_left_opts = [
-                _build_elicit_left(inc_cap=True, inc_agent=True, inc_gauges=True, inc_view=True),
-                _build_elicit_left(inc_cap=True, inc_agent=False, inc_gauges=True, inc_view=True),
-                _build_elicit_left(inc_cap=False, inc_agent=False, inc_gauges=True, inc_view=True),
-                _build_elicit_left(
-                    inc_cap=False, inc_agent=False, inc_gauges=False, inc_view=False
-                ),
-                compact_elicit,
-            ]
-            elicit_right_opts: list[Text] = []
-            for inc_a, inc_t, inc_c in (
-                (True, True, True),
-                (True, True, False),
-                (True, False, True),
-                (False, True, True),
-                (False, False, True),
-                (False, False, False),
-            ):
-                segs: list[tuple[str, Style]] = []
-                if inc_a and alert is not None:
-                    segs.append(alert)
-                if inc_t and toast_token is not None:
-                    segs.append(toast_token)
-                if inc_c and ctx_str:
-                    segs.append((ctx_str, ctx_style))
-                rt = Text()
-                for idx, (stxt, ssty) in enumerate(segs):
-                    if idx > 0:
-                        rt.append(sep, style=muted)
-                    rt.append(stxt, style=ssty)
-                elicit_right_opts.append(rt)
-
-            for left_cand in elicit_left_opts:
-                for right_cand in elicit_right_opts:
-                    need = cell_len(left_cand.plain) + (
-                        cell_len(right_cand.plain) + 2 if right_cand.plain else 0
-                    )
-                    if need <= cols:
-                        return _join_left_right(left_cand, right_cand, cols=cols)
-            return _fit_line(compact_elicit, cols)
-
-        # Active non-idle phase
-        pulse = _render_active_pulse(world, turn, cols=cols, tick=tick, glyphs=g)
-        active_pulse_s = peer_s if world.phase == "compacting" else pulse_s
-        conduit = _build_conduit(pulse, active_pulse_s)
-        phase_map = {
-            "responding": "writing",
-            "scripting": "writing",
-        }
-        phase_word = phase_map.get(world.phase, world.phase)
-        started = turn.started_at if turn is not None else world.phase_started_at
-        elapsed_str = _fmt_live_seconds(max(0.0, time.monotonic() - started))
-        clean_detail = _clean_phase_detail(world.phase_detail) if world.phase_detail else ""
-
-        def _build_active_left(
-            *,
-            inc_model: bool,
-            inc_cap: bool,
-            inc_agent: bool,
-            inc_gauges: bool,
-            inc_view: bool,
-            detail_text: str = "",
-        ) -> Text:
-            left = conduit.copy()
-            left.append(" ")
-            if inc_model:
-                left.append_text(
-                    _build_steady_model(
-                        inc_cap=inc_cap,
-                        inc_agent=inc_agent,
-                        inc_gauges=inc_gauges,
-                        inc_view=inc_view,
-                    )
-                )
-                left.append(sep, style=muted)
-            left.append(phase_word, style=strong)
-            if detail_text:
-                left.append(sep, style=muted)
-                left.append(detail_text, style=muted)
-            left.append(f"{sep}{elapsed_str}", style=muted)
-            return left
-
-        esc_hint = "esc to interrupt" if cols >= 84 else ("esc stop" if cols >= 64 else "")
-
-        def _build_active_right(
-            *, inc_alert: bool, inc_toast: bool, inc_esc: bool, inc_ctx: bool
-        ) -> Text:
-            segs: list[tuple[str, Style]] = []
-            if inc_alert and alert is not None:
-                segs.append(alert)
-            if inc_toast and toast_token is not None:
-                segs.append(toast_token)
-            if (
-                inc_esc
-                and esc_hint
-                and not (inc_alert and alert)
-                and not (inc_toast and toast_token)
-            ):
-                segs.append((esc_hint, muted))
-            if inc_ctx and ctx_str:
-                segs.append((ctx_str, ctx_style))
-            rt = Text()
-            for idx, (stxt, ssty) in enumerate(segs):
-                if idx > 0:
-                    rt.append(sep, style=muted)
-                rt.append(stxt, style=ssty)
-            return rt
-
-        active_right_opts = [
-            _build_active_right(inc_alert=True, inc_toast=True, inc_esc=True, inc_ctx=True),
-            _build_active_right(inc_alert=True, inc_toast=True, inc_esc=False, inc_ctx=True),
-            _build_active_right(inc_alert=True, inc_toast=True, inc_esc=True, inc_ctx=False),
-            _build_active_right(inc_alert=True, inc_toast=True, inc_esc=False, inc_ctx=False),
-            _build_active_right(inc_alert=False, inc_toast=False, inc_esc=True, inc_ctx=True),
-            _build_active_right(inc_alert=False, inc_toast=False, inc_esc=False, inc_ctx=True),
-            _build_active_right(inc_alert=False, inc_toast=False, inc_esc=True, inc_ctx=False),
-            Text(),
-        ]
-        active_left_specs = (
-            (True, True, True, True, True),
-            (True, True, False, True, True),
-            (True, False, False, True, True),
-            (True, False, False, False, True),
-            (True, False, False, False, False),
-            (False, False, False, False, False),
-        )
-        for inc_m, inc_c, inc_a, inc_g, inc_v in active_left_specs:
-            base_left = _build_active_left(
-                inc_model=inc_m,
-                inc_cap=inc_c,
-                inc_agent=inc_a,
-                inc_gauges=inc_g,
-                inc_view=inc_v,
-            )
-            for right_cand in active_right_opts:
-                need = cell_len(base_left.plain) + (
-                    cell_len(right_cand.plain) + 2 if right_cand.plain else 0
-                )
-                if need <= cols:
-                    if clean_detail:
-                        detail_budget = cols - need - cell_len(sep)
-                        if detail_budget >= 6:
-                            trimmed_detail = truncate_text_cells(
-                                Text(clean_detail), detail_budget
-                            ).plain
-                            base_left = _build_active_left(
-                                inc_model=inc_m,
-                                inc_cap=inc_c,
-                                inc_agent=inc_a,
-                                inc_gauges=inc_g,
-                                inc_view=inc_v,
-                                detail_text=trimmed_detail,
-                            )
-                    return _join_left_right(base_left, right_cand, cols=cols)
-
-        if toast_token is not None:
-            return _fit_line(Text(toast_token[0], style=toast_token[1]), cols)
-        return _fit_line(
-            _build_active_left(
-                inc_model=False, inc_cap=False, inc_agent=False, inc_gauges=False, inc_view=False
-            ),
-            cols,
-        )
-
-    # --- Idle mode: permanent carved-out conduit slot ---
-    running_bg = sum(1 for t in world.background_tasks.values() if t.state == "running")
-    wake_token: tuple[str, Style] | None = None
-    if world.external_wake_active or running_bg > 0:
-        ctx_in_conduit = False
-        if world.external_wake_active:
-            summary_raw = (world.external_wake_summary or "").strip()
-            wait_count = world.external_wake_count if world.external_wake_count > 0 else running_bg
-            if wait_count > 0 and not narrow:
-                candidate_inner = f"{g.queued} {wait_count}"
-                raw_inner = candidate_inner if cell_len(candidate_inner) <= inner_w else g.queued
-            elif (
-                "hc" in summary_raw.casefold()
-                and not narrow
-                and cell_len(f"{g.queued} hc") <= inner_w
-            ):
-                raw_inner = f"{g.queued} hc"
-            else:
-                raw_inner = g.queued
-            elapsed_wait = (
-                _format_wait_elapsed(max(0.0, time.monotonic() - world.external_wake_since))
-                if world.external_wake_since is not None
-                else ""
-            )
-            if summary_raw and elapsed_wait:
-                wake_label = f"{summary_raw}{sep}{elapsed_wait}"
-            elif summary_raw:
-                wake_label = summary_raw
-            elif elapsed_wait and wait_count > 0:
-                wake_label = f"{g.queued} {wait_count}{sep}{elapsed_wait}"
-            elif elapsed_wait:
-                wake_label = f"{g.queued} {elapsed_wait}"
-            else:
-                wake_label = ""
-            if wake_label:
-                wake_token = (wake_label, peer_s)
-        else:
-            raw_inner = f"{g.background} {running_bg}"
-        centered_inner = _center_cell_str(raw_inner, inner_w)
-        if world.external_wake_active and raw_inner.startswith(g.queued):
-            idx_q = centered_inner.find(g.queued)
-            conduit_inner = Text()
-            conduit_inner.append(centered_inner[:idx_q])
-            conduit_inner.append(g.queued, style=muted)
-            conduit_inner.append(centered_inner[idx_q + len(g.queued) :], style=peer_s)
-            idle_conduit = _build_conduit(conduit_inner)
-        else:
-            idle_conduit = _build_conduit(centered_inner, peer_s)
-    elif pct_val is not None:
-        ctx_in_conduit = True
-        pct_str = f"{pct_clamped}%"
-        idle_inner = _center_cell_str(pct_str, inner_w) if cell_len(pct_str) <= inner_w else pct_str
-        idle_conduit = _build_conduit(idle_inner, ctx_style)
-    else:
-        ctx_in_conduit = True
-        idle_inner = " " * inner_w
-        idle_conduit = _build_conduit(idle_inner, muted)
-
-    ctrl_o_label = "ctrl+o stream" if view_mode == "workbench" else "ctrl+o screen"
-    startup_tiers = (
-        [
-            f"? shortcuts{sep}/ commands{sep}F3 view{sep}F4 stats{sep}{ctrl_o_label}",
-            f"? shortcuts{sep}/ commands{sep}F3 view{sep}ctrl+o",
-            f"? shortcuts{sep}/ cmds",
-        ]
-        if show_startup_hints and not toast_token and not alert
-        else []
-    )
-    want_nav_hint = (
-        (view_mode == "workbench" and not show_startup_hints)
-        if show_nav_hint is None
-        else show_nav_hint
-    )
-    nav_hint_text = (
-        "[Tab] to navigate"
-        if want_nav_hint and not show_startup_hints and not toast_token and not alert
-        else ""
-    )
-    nav_hint_s = resolve_style("structure", no_color=is_no_color) + muted
-
-    def _build_left(
-        *,
-        inc_cap: bool,
-        inc_agent: bool,
-        inc_gauges: bool,
-        inc_view: bool,
-        inc_tdv: bool = True,
-    ) -> Text:
-        left = idle_conduit.copy()
-        left.append(" ")
-        left.append_text(
-            _build_steady_model(
-                inc_cap=inc_cap,
-                inc_agent=inc_agent,
-                inc_gauges=inc_gauges,
-                inc_view=inc_view,
-                inc_tdv=inc_tdv,
-            )
-        )
-        return left
-
-    show_right_ctx = not ctx_in_conduit
-
-    attach_base: tuple[str, Style] | None = None
-    attach_full: tuple[str, Style] | None = None
-    if world.draft_attachment_count > 0:
-        att_lbl = (
-            f"att{world.draft_attachment_count}"
-            if ascii_mode
-            else f"▲{world.draft_attachment_count}"
-        )
-        att_sty = warn_s if world.draft_attachment_questionable else ok_dim_s
-        attach_base = (
-            (f"{att_lbl}!", att_sty) if world.draft_attachment_questionable else (att_lbl, att_sty)
-        )
-        attach_full = (
-            (f"{att_lbl} !mime", att_sty) if world.draft_attachment_questionable else attach_base
-        )
-
-    compact_chip: Text | None = None
-    if world.last_compaction_pct is not None and world.phase == "idle":
-        b_pct, a_pct = world.last_compaction_pct
-        c_arrow = "->" if ascii_mode else "→"
-        a_sty = fail_dim_s if a_pct > 90 else (warn_dim_s if a_pct > 70 else ok_dim_s)
-        compact_chip = Text()
-        compact_chip.append(f"compacted {b_pct}{c_arrow}", style=muted)
-        compact_chip.append(f"{a_pct}%", style=a_sty)
-
-    def _build_right(
-        *,
-        inc_alert: bool,
-        inc_toast: bool,
-        startup_hint: str,
-        inc_nav: bool = False,
-        inc_attach: bool = True,
-        inc_attach_mime: bool = True,
-        inc_wake: bool,
-        inc_warm: bool,
-        inc_compact: bool = True,
-        inc_ctx: bool,
-        inc_qmark: bool,
-    ) -> Text:
-        segments: list[Text | tuple[str, Style]] = []
-        if inc_alert and alert is not None:
-            segments.append(alert)
-        if inc_toast and toast_token is not None:
-            segments.append(toast_token)
-        if inc_attach and attach_base is not None:
-            segments.append(
-                attach_full if (inc_attach_mime and attach_full is not None) else attach_base
-            )
-        if startup_hint:
-            segments.append((startup_hint, muted))
-        if inc_nav and nav_hint_text and not startup_hint:
-            segments.append((nav_hint_text, nav_hint_s))
-        if inc_wake and wake_token is not None:
-            segments.append(wake_token)
-        if inc_warm and warm_token is not None:
-            segments.append(warm_token)
-        if inc_compact and compact_chip is not None:
-            segments.append(compact_chip)
-        if inc_ctx and show_right_ctx and ctx_str:
-            segments.append((ctx_str, ctx_style))
-        if inc_qmark and not startup_hint:
-            segments.append(("?", muted))
-
-        right = Text()
-        for idx, seg in enumerate(segments):
-            if idx > 0:
-                right.append(sep, style=muted)
-            if isinstance(seg, Text):
-                right.append_text(seg)
-            else:
-                right.append(seg[0], style=seg[1])
-        return right
-
-    right_options: list[Text] = []
-    if startup_tiers:
-        for hint_str in startup_tiers:
-            right_options.append(
-                _build_right(
-                    inc_alert=False,
-                    inc_toast=False,
-                    startup_hint=hint_str,
-                    inc_wake=True,
-                    inc_warm=True,
-                    inc_ctx=True,
-                    inc_qmark=False,
-                )
-            )
-            right_options.append(
-                _build_right(
-                    inc_alert=False,
-                    inc_toast=False,
-                    startup_hint=hint_str,
-                    inc_wake=True,
-                    inc_warm=False,
-                    inc_compact=False,
-                    inc_ctx=True,
-                    inc_qmark=False,
-                )
-            )
-            right_options.append(
-                _build_right(
-                    inc_alert=False,
-                    inc_toast=False,
-                    startup_hint=hint_str,
-                    inc_attach_mime=False,
-                    inc_wake=False,
-                    inc_warm=False,
-                    inc_compact=False,
-                    inc_ctx=True,
-                    inc_qmark=False,
-                )
-            )
-    if nav_hint_text:
-        right_options.append(
-            _build_right(
-                inc_alert=True,
-                inc_toast=True,
-                startup_hint="",
-                inc_nav=True,
-                inc_wake=True,
-                inc_warm=True,
-                inc_ctx=True,
-                inc_qmark=True,
-            )
-        )
-    right_options.extend(
-        [
-            _build_right(
-                inc_alert=True,
-                inc_toast=True,
-                startup_hint="",
-                inc_wake=True,
-                inc_warm=True,
-                inc_ctx=True,
-                inc_qmark=True,
-            ),
-            _build_right(
-                inc_alert=True,
-                inc_toast=True,
-                startup_hint="",
-                inc_wake=True,
-                inc_warm=True,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=True,
-            ),
-            _build_right(
-                inc_alert=True,
-                inc_toast=True,
-                startup_hint="",
-                inc_wake=True,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=True,
-            ),
-            _build_right(
-                inc_alert=True,
-                inc_toast=True,
-                startup_hint="",
-                inc_attach_mime=False,
-                inc_wake=False,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=True,
-            ),
-            _build_right(
-                inc_alert=True,
-                inc_toast=bool(not alert),
-                startup_hint="",
-                inc_attach_mime=False,
-                inc_wake=True,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=False,
-            ),
-            _build_right(
-                inc_alert=True,
-                inc_toast=bool(not alert),
-                startup_hint="",
-                inc_attach_mime=False,
-                inc_wake=False,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=False,
-            ),
-            _build_right(
-                inc_alert=False,
-                inc_toast=True,
-                startup_hint="",
-                inc_attach=False,
-                inc_wake=False,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=False,
-            ),
-            _build_right(
-                inc_alert=False,
-                inc_toast=False,
-                startup_hint="",
-                inc_attach=False,
-                inc_wake=True,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=False,
-            ),
-            _build_right(
-                inc_alert=False,
-                inc_toast=False,
-                startup_hint="",
-                inc_attach=True,
-                inc_attach_mime=False,
-                inc_wake=False,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=True,
-            ),
-            _build_right(
-                inc_alert=False,
-                inc_toast=False,
-                startup_hint="",
-                inc_attach=False,
-                inc_wake=False,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=True,
-            ),
-            _build_right(
-                inc_alert=False,
-                inc_toast=False,
-                startup_hint="",
-                inc_attach=False,
-                inc_wake=False,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=False,
-            ),
-        ]
-    )
-
-    left_options = [
-        _build_left(inc_cap=True, inc_agent=True, inc_gauges=True, inc_view=True, inc_tdv=True),
-        _build_left(inc_cap=True, inc_agent=False, inc_gauges=True, inc_view=True, inc_tdv=True),
-        _build_left(inc_cap=False, inc_agent=False, inc_gauges=True, inc_view=True, inc_tdv=True),
-        _build_left(inc_cap=False, inc_agent=False, inc_gauges=False, inc_view=True, inc_tdv=True),
-        _build_left(inc_cap=False, inc_agent=False, inc_gauges=False, inc_view=False, inc_tdv=True),
-        _build_left(
-            inc_cap=False, inc_agent=False, inc_gauges=False, inc_view=False, inc_tdv=False
-        ),
-    ]
-
-    for left_cand in left_options:
-        for right_cand in right_options:
-            need = cell_len(left_cand.plain) + (
-                cell_len(right_cand.plain) + 2 if right_cand.plain else 0
-            )
-            if need <= cols:
-                return _join_left_right(left_cand, right_cand, cols=cols)
-
-    if toast_token is not None:
-        return _fit_line(Text(toast_token[0], style=toast_token[1]), cols)
-    return _fit_line(left_options[-1], cols)
-
-
-def render_shortcuts_card(
-    world: WorldStateSnapshot,
-    *,
-    cols: int,
-    disclosure: DisclosureLevel = "calm",
-    multiline: bool = False,
-    view_mode: Literal["stream", "workbench"] = "stream",
-    glyphs: GlyphSet | None = None,
-    no_color: bool | None = None,
-) -> list[Text]:
-    """Render the unified `?` / `F1` live keymap & ambient status card for StreamSession and WorkbenchApp."""
-    is_no_color = no_color_enabled() if no_color is None else no_color
-    g = glyphs or resolve_glyph_set()
-    ascii_mode = g is ASCII_GLYPHS
-    safe_cols = max(20, cols)
-    edge_ch = "-" if ascii_mode else "─"
-    sep = " . " if ascii_mode else " · "
-    edge_s = resolve_style("code.edge", no_color=is_no_color)
-    muted = resolve_style("muted", no_color=is_no_color)
-    key_s = resolve_style("text", no_color=is_no_color)
-    val_s = resolve_style("role.peer", no_color=is_no_color)
-    ok_s = resolve_style("state.ok", no_color=is_no_color)
-    fail_s = resolve_style("state.fail", no_color=is_no_color)
-    warn_s = resolve_style("state.attention", no_color=is_no_color)
-
-    header = Text()
-    header.append(f"{edge_ch * 2} ", style=edge_s)
-    header.append("shortcuts & status ", style=muted)
-    right_hint = Text()
-    right_hint.append(" ? or esc to close ", style=muted)
-    right_hint.append(edge_ch * 2, style=edge_s)
-    rem = safe_cols - cell_len(header.plain) - cell_len(right_hint.plain)
-    if rem >= 2:
-        header.append(edge_ch * rem, style=edge_s)
-        header.append_text(right_hint)
-    elif safe_cols > cell_len(header.plain):
-        header.append(edge_ch * (safe_cols - cell_len(header.plain)), style=edge_s)
-    lines: list[Text] = [_fit_line(header, safe_cols)]
-
-    def _row(cat: str, items: list[tuple[str, str, str | None]]) -> Text:
-        row = Text()
-        row.append(f"  {cat:<7} ", style=muted)
-        for idx, (k_txt, desc_txt, live_val) in enumerate(items):
-            if idx > 0:
-                row.append(sep, style=muted)
-            if k_txt:
-                row.append(k_txt, style=key_s)
-            if desc_txt:
-                row.append(f" {desc_txt}" if k_txt else desc_txt, style=muted)
-            if live_val:
-                row.append(f": {live_val}", style=val_s)
-        return _fit_line(row, safe_cols)
-
-    ctrl_o_desc = "stream" if view_mode == "workbench" else "screen"
-    lines.append(
-        _row(
-            "view",
-            [
-                ("F3", "view", disclosure),
-                ("F4", "stats & mcp", None),
-                ("ctrl+o", ctrl_o_desc, None),
-            ],
-        )
-    )
-
-    tier_val = (
-        (world.service_tier or "off")
-        if (world.service_tier_supported or world.service_tier)
-        else None
-    )
-    effort_val = world.reasoning_effort or None
-    model_items: list[tuple[str, str, str | None]] = [
-        ("shift+tab", "tier", tier_val),
-        ("F6", "effort", effort_val),
-        ("F7", "verbosity", world.text_verbosity or None),
-        ("F8/F9", "web", None),
-        ("F5", "agent", None),
-    ]
-    lines.append(_row("model", model_items))
-
-    lines.append(
-        _row(
-            "input",
-            [
-                ("enter", "send", None),
-                ("alt+enter", "newline", None),
-                ("ctrl+t", "multiline", "on" if multiline else None),
-                ("/", "commands", None),
-                ("@", "agents", None),
-                ("!", "shell", None),
-                ("ctrl+v", "image", None),
-                ("ctrl+y", "copy", None),
-            ],
-        )
-    )
-
-    env_row = Text()
-    env_row.append(f"  {'env':<7} ", style=muted)
-    env_started = False
-
-    def _env_sep() -> None:
-        nonlocal env_started
-        if env_started:
-            env_row.append(sep, style=muted)
-        env_started = True
-
-    if world.mcp_servers:
-        _env_sep()
-        unhealthy = [s for s in world.mcp_servers.values() if s.state != "connected"]
-        if not unhealthy:
-            env_row.append("mcp: ", style=muted)
-            env_row.append(f"{len(world.mcp_servers)} healthy", style=ok_s)
-        else:
-            env_row.append("mcp: ", style=muted)
-            names = ", ".join(f"{s.server_name} ({s.state})" for s in unhealthy[:2])
-            st = (
-                fail_s
-                if any(s.state in ("disconnected", "auth_expired") for s in unhealthy)
-                else warn_s
-            )
-            env_row.append(names, style=st)
-            env_row.append(" -> /mcp" if ascii_mode else " → /mcp", style=muted)
-
-    if world.capabilities.strip():
-        _env_sep()
-        env_row.append(f"caps: {world.capabilities.strip()}", style=muted)
-
-    short_cwd = _shorten_home_path(world.cwd)
-    if short_cwd:
-        _env_sep()
-        env_row.append(f"cwd: {short_cwd}", style=muted)
-
-    if world.version:
-        _env_sep()
-        env_row.append(f"fast-agent {world.version}", style=muted)
-
-    if env_started:
-        lines.append(_fit_line(env_row, safe_cols))
-
-    return lines
-
-
-# ----------------------------------------------------------------------
-# Header Bar & Phase Ribbon
-# ----------------------------------------------------------------------
-
-
-def _flashing_cursor_visible(now: float | None = None) -> bool:
-    ts = time.monotonic() if now is None else now
-    return int(ts / 0.5) % 2 == 0
-
-
-def append_streaming_cursor(
-    text: Text,
-    *,
-    glyphs: GlyphSet,
-    no_color: bool,
-    visible: bool | None = None,
-) -> None:
-    """Append fast-agent's signature 1 Hz flashing `●` dot to an actively streaming segment."""
-    is_on = _flashing_cursor_visible() if visible is None else visible
-    if is_on:
-        text.append(glyphs.stream_cursor, style=resolve_style("state.cursor", no_color=no_color))
-    else:
-        text.append(" ")
-
-
-def render_header_bar(
-    world: WorldStateSnapshot,
-    *,
-    cols: int,
-    tick: int = 0,
-    disclosure: DisclosureLevel | None = None,
-    glyphs: GlyphSet | None = None,
-    no_color: bool | None = None,
-) -> Text:
-    """Render the calm 1-line ambient header bar, degrading cleanly across all width tiers."""
-    is_no_color = no_color_enabled() if no_color is None else no_color
-    g = glyphs or resolve_glyph_set()
-    tier = width_tier(cols)
-    ascii_mode = g is ASCII_GLYPHS
-
-    # Right zone: ctx label + optional braille context gauge + %
-    right = Text()
-    if world.context_used_pct is not None:
-        pct = world.context_used_pct
-        if pct > 90.0:
-            pct_style = resolve_style("state.critical", no_color=is_no_color)
-        elif pct > 70.0:
-            pct_style = resolve_style("state.attention", no_color=is_no_color)
-        else:
-            pct_style = resolve_style("muted", no_color=is_no_color)
-        if tier in ("s", "m", "l"):
-            right.append("ctx ", style=resolve_style("muted", no_color=is_no_color))
-        if tier in ("m", "l"):
-            gauge = render_context_gauge(pct, tier=tier, ascii_mode=ascii_mode)
-            if gauge:
-                right.append(gauge, style=pct_style)
-                right.append(" ")
-        right.append(f"{pct:.0f}%", style=pct_style)
-
-    # Left zone: calm static status dot (single braille spinner lives exclusively on the bottom phase ribbon!)
-    _ = tick
-    left = Text()
-    if world.phase == "idle":
-        left.append(g.idle, style=resolve_style("muted", no_color=is_no_color))
-        left.append(" ")
-    elif world.phase == "error":
-        left.append(g.fail, style=resolve_style("state.fail", no_color=is_no_color))
-        left.append(" ")
-    else:
-        left.append(g.done_dot, style=resolve_style("state.pulse", no_color=is_no_color))
-        left.append(" ")
-
-    agent_style = resolve_style(
-        f"bold {agent_identity_color(world.agent_name, no_color=is_no_color)}",
-        no_color=is_no_color,
-    )
-    left.append(world.agent_name or "fast-agent", style=agent_style)
-
-    muted = resolve_style("muted", no_color=is_no_color)
-    warn = resolve_style("state.attention", no_color=is_no_color)
-    fail = resolve_style("state.fail", no_color=is_no_color)
-    sep = " · "
-
-    if world.model and tier != "xs":
-        left.append(sep, style=muted)
-        left.append(
-            _short_model_name(world.model), style=resolve_style("text", no_color=is_no_color)
-        )
-        if world.reasoning_effort and tier in ("m", "l"):
-            left.append(f" ({world.reasoning_effort})", style=muted)
-
-    if world.mcp_servers and tier in ("s", "m", "l"):
-        left.append(sep, style=muted)
-        left.append("mcp ", style=muted)
-        for srv in world.mcp_servers.values():
-            if srv.state == "connected":
-                left.append(g.done_dot, style=muted)
-            elif srv.state in ("disconnected", "auth_expired"):
-                left.append(g.fail, style=fail)
-            else:
-                left.append(g.running, style=warn)
-
-    if world.ptc_enabled and tier in ("m", "l"):
-        left.append(sep, style=muted)
-        left.append("ptc", style=resolve_style("role.tool", no_color=is_no_color))
-
-    if disclosure is not None and tier in ("s", "m", "l"):
-        left.append(sep, style=muted)
-        disc_style = (
-            resolve_style("role.peer", no_color=is_no_color) if disclosure != "minimal" else muted
-        )
-        left.append(disclosure, style=disc_style)
-
-    return _join_left_right(left, right, cols=cols)
-
-
-# Exact 110ms per-frame cadence matching classic fast-agent `_BRAILLE_DENSE["interval"] = 110`.
-SPINNER_FRAME_SECONDS: float = 0.110
-
-
-def current_spinner_tick(now: float | None = None) -> int:
-    """Return the monotonic 110ms spinner frame index matching classic fast-agent."""
-    ts = time.monotonic() if now is None else now
-    return int(ts / SPINNER_FRAME_SECONDS)
-
-
-_BRAILLE_BASE = 0x2800
-_BRAILLE_DOT_BIT: tuple[tuple[int, int], ...] = (
-    (0x01, 0x08),
-    (0x02, 0x10),
-    (0x04, 0x20),
-    (0x40, 0x80),
-)
-
-
-def _weighted_dot_pop(
-    candidates: list[tuple[int, int]],
-    weights: list[float],
-    rng: random.Random,
-) -> tuple[int, int]:
-    total = sum(weights)
-    r = rng.random() * total
-    acc = 0.0
-    for idx, w in enumerate(weights):
-        acc += w
-        if acc >= r:
-            weights.pop(idx)
-            return candidates.pop(idx)
-    weights.pop()
-    return candidates.pop()
-
-
-def _render_braille_lit(cells: int, lit: set[tuple[int, int]]) -> str:
-    chars: list[str] = []
-    for cell in range(cells):
-        mask = 0
-        base_x = cell * 2
-        for y in range(4):
-            if (base_x, y) in lit:
-                mask |= _BRAILLE_DOT_BIT[y][0]
-            if (base_x + 1, y) in lit:
-                mask |= _BRAILLE_DOT_BIT[y][1]
-        chars.append(" " if mask == 0 else chr(_BRAILLE_BASE + mask))
-    return "".join(chars)
-
-
-@functools.lru_cache(maxsize=16)
-def _diffuse_cloud_cycle_frames(cells: int, seed_token: float, cycle_idx: int) -> tuple[str, ...]:
-    """Generate one Gaussian center-nucleating / edge-evaporating ``diffuse_cloud`` breath cycle."""
-    safe_cells = max(1, cells)
-    width = safe_cells * 2
-    height = 4
-    all_coords = [(x, y) for y in range(height) for x in range(width)]
-    cx = (width - 1) / 2.0
-    cy = (height - 1) / 2.0
-
-    def _center_weight(x: int, y: int, *, invert: bool) -> float:
-        nx = (x - cx) / max(1.0, cx)
-        ny = (y - cy) / max(1.0, cy)
-        dist_sq = nx * nx + ny * ny
-        return (0.25 + dist_sq * 1.8) if invert else (0.25 + math.exp(-1.6 * dist_sq) * 2.0)
-
-    rng = random.Random(f"diffuse_cloud:{safe_cells}:{seed_token:.6f}:{cycle_idx}")
-    dots_per_step = 2 if safe_cells >= 6 else 1
-    lit: set[tuple[int, int]] = set()
-    frames: list[str] = []
-
-    # 1. Center-biased condensation (fill)
-    unlit = list(all_coords)
-    fill_weights = [_center_weight(x, y, invert=False) for x, y in unlit]
-    while unlit:
-        for _ in range(min(dots_per_step, len(unlit))):
-            lit.add(_weighted_dot_pop(unlit, fill_weights, rng))
-        frames.append(_render_braille_lit(safe_cells, lit))
-
-    # 2. Brief full-cloud hold (3 ticks)
-    full_frame = frames[-1]
-    frames.extend((full_frame, full_frame, full_frame))
-
-    # 3. Edge-biased evaporation inward (drain)
-    lit_list = list(lit)
-    drain_weights = [_center_weight(x, y, invert=True) for x, y in lit_list]
-    while lit_list:
-        for _ in range(min(dots_per_step, len(lit_list))):
-            lit.discard(_weighted_dot_pop(lit_list, drain_weights, rng))
-        frames.append(_render_braille_lit(safe_cells, lit))
-
-    return tuple(frames)
-
-
-_CLOUD_PHASE_ANCHOR_TICK: dict[float, int] = {}
-
-
-def render_diffuse_cloud_frame(
-    *,
-    cells: int,
-    tick: int,
-    seed_token: float,
-    ascii_mode: bool = False,
-) -> str:
-    """Render the ``diffuse_cloud`` frame for ``tick``, reseeding on new operations and cycles."""
-    safe_cells = max(1, cells)
-    key = round(seed_token, 4)
-    if key in _CLOUD_PHASE_ANCHOR_TICK:
-        anchor = _CLOUD_PHASE_ANCHOR_TICK[key]
-    elif tick > 256:
-        anchor = tick
-        if len(_CLOUD_PHASE_ANCHOR_TICK) >= 16:
-            _CLOUD_PHASE_ANCHOR_TICK.pop(next(iter(_CLOUD_PHASE_ANCHOR_TICK)))
-        _CLOUD_PHASE_ANCHOR_TICK[key] = anchor
-    else:
-        anchor = 0
-    step = max(0, tick - anchor)
-    if ascii_mode:
-        ascii_cycle = (
-            " " * safe_cells,
-            ".".center(safe_cells),
-            "..".center(safe_cells),
-            "::".center(safe_cells),
-            "#" * safe_cells,
-            "::".center(safe_cells),
-            ".".center(safe_cells),
-        )
-        return ascii_cycle[step % len(ascii_cycle)]
-    # Peak-computing cycle length is deterministic per cell count (all 4 braille rows = 8 dots/cell):
-    dots_per_step = 2 if safe_cells >= 6 else 1
-    steps_half = math.ceil((safe_cells * 8) / dots_per_step)
-    cycle_len = steps_half + 3 + steps_half
-    cycle_idx, step_in_cycle = divmod(step, cycle_len)
-    frames = _diffuse_cloud_cycle_frames(safe_cells, round(seed_token, 3), cycle_idx)
-    return frames[min(step_in_cycle, len(frames) - 1)]
 
 
 def render_phase_ribbon(
@@ -2049,8 +750,9 @@ def _render_sandbox_cell_parts(
             parts.append(RenderedBlockPart(kind="chrome", text=_fit_line(elision, cols)))
             parts.append(RenderedBlockPart(kind="payload", text=tail_hl))
         else:
-            highlighted = highlight_python_ansi16(
+            highlighted = highlight_code_ansi16(
                 cell.code,
+                "python",
                 sandbox_functions=sandbox_functions,
                 no_color=no_color,
             )
@@ -2343,6 +1045,154 @@ def _wrap_and_indent_text(
     return out
 
 
+class IncrementalProseTailCache:
+    """Per-item incremental tail renderer for unsealed ``AssistantProseItem`` blocks."""
+
+    def __init__(self) -> None:
+        self._config_key: tuple[int, bool, GlyphSet, tuple[str, ...]] | None = None
+        self._seg_caches: list[
+            tuple[
+                Literal["prose", "fence"],
+                IncrementalMarkdownProseRenderer | IncrementalCodeHighlighter,
+            ]
+        ] = []
+
+    def render_tail_lines(
+        self,
+        item: AssistantProseItem,
+        *,
+        cols: int,
+        glyphs: GlyphSet | None = None,
+        sandbox_functions: Collection[str] = (),
+        no_color: bool | None = None,
+        extra_link_refs: Mapping[str, str] | None = None,
+    ) -> list[Text] | None:
+        if item.rich_text is not None:
+            return None
+        src = item.markdown_text
+        if "\x1b" in src or "\r" in src:
+            return None
+
+        is_no_color = bool(no_color_enabled() if no_color is None else no_color)
+        g = glyphs or resolve_glyph_set()
+        fns_key = tuple(sorted(sandbox_functions)) if sandbox_functions else ()
+        cfg = (cols, is_no_color, g, fns_key)
+        if self._config_key != cfg:
+            self._config_key = cfg
+            self._seg_caches = []
+
+        is_streaming = bool(item.streaming and not item.finalized)
+        cursor_on = _flashing_cursor_visible() if is_streaming else False
+        md_segments = split_markdown_fences(src, streaming=is_streaming)
+        if not md_segments:
+            tail_t = Text()
+            if is_streaming:
+                append_streaming_cursor(
+                    tail_t, glyphs=g, no_color=is_no_color, visible=cursor_on
+                )
+            out_empty: list[Text] = [tail_t]
+            if item.footer_chips and not is_streaming:
+                chip_t = render_footer_chips_line(
+                    item.footer_chips, cols=cols, glyphs=g, no_color=is_no_color
+                )
+                out_empty.append(chip_t)
+            return out_empty
+
+        if len(self._seg_caches) > len(md_segments):
+            del self._seg_caches[len(md_segments) :]
+
+        doc_refs: dict[str, str] | None = None
+        if extra_link_refs or (len(md_segments) > 1 and "]:" in src):
+            merged = dict(extra_link_refs) if extra_link_refs else {}
+            if "]:" in src:
+                merged.update(extract_markdown_link_refs(src, complete_lines_only=is_streaming))
+            doc_refs = merged or None
+
+        out: list[Text] = []
+        last_seg_idx = len(md_segments) - 1
+        for seg_idx, seg in enumerate(md_segments):
+            is_last = seg_idx == last_seg_idx
+            if seg_idx < len(self._seg_caches) and self._seg_caches[seg_idx][0] == seg.kind:
+                seg_cache = self._seg_caches[seg_idx][1]
+            else:
+                del self._seg_caches[seg_idx:]
+                seg_cache = (
+                    IncrementalMarkdownProseRenderer()
+                    if seg.kind == "prose"
+                    else IncrementalCodeHighlighter()
+                )
+                self._seg_caches.append((seg.kind, seg_cache))
+
+            if seg.kind == "prose":
+                assert isinstance(seg_cache, IncrementalMarkdownProseRenderer)
+                prose_lines = seg_cache.render_lines(
+                    seg.text,
+                    cols=cols,
+                    no_color=is_no_color,
+                    streaming=is_streaming and is_last,
+                    extra_link_refs=doc_refs,
+                )
+                is_ref_only_empty = (
+                    len(md_segments) > 1
+                    and len(prose_lines) == 1
+                    and not prose_lines[0].plain
+                    and "]:" in seg.text
+                )
+                if is_streaming and is_last:
+                    if is_ref_only_empty and out:
+                        last_ln = out[-1].copy()
+                        append_streaming_cursor(
+                            last_ln, glyphs=g, no_color=is_no_color, visible=cursor_on
+                        )
+                        out[-1] = last_ln
+                    else:
+                        last_ln = prose_lines[-1].copy()
+                        append_streaming_cursor(
+                            last_ln, glyphs=g, no_color=is_no_color, visible=cursor_on
+                        )
+                        out.extend(prose_lines[:-1])
+                        out.append(last_ln)
+                elif not is_ref_only_empty:
+                    out.extend(prose_lines)
+            else:
+                assert isinstance(seg_cache, IncrementalCodeHighlighter)
+                rule_label = (
+                    f"{seg.language} · {seg.title}"
+                    if seg.language and seg.title
+                    else (seg.language or seg.title)
+                )
+                if rule_label:
+                    out.append(
+                        _build_live_code_rule(
+                            rule_label, cols=cols, glyphs=g, no_color=is_no_color
+                        )
+                    )
+                code_lines = seg_cache.render_lines(
+                    seg.text,
+                    seg.language,
+                    sandbox_functions=fns_key,
+                    no_color=is_no_color,
+                )
+                if is_streaming and is_last:
+                    last_ln = code_lines[-1].copy()
+                    append_streaming_cursor(
+                        last_ln, glyphs=g, no_color=is_no_color, visible=cursor_on
+                    )
+                    out.extend(code_lines[:-1])
+                    out.append(last_ln)
+                else:
+                    out.extend(code_lines)
+
+        if item.footer_chips and not is_streaming:
+            chip_t = render_footer_chips_line(
+                item.footer_chips, cols=cols, glyphs=g, no_color=is_no_color
+            )
+            if "\x1b" in chip_t.plain or "\r" in chip_t.plain:
+                return None
+            out.append(chip_t)
+        return out
+
+
 def render_item_parts(
     item: TranscriptItem,
     *,
@@ -2354,6 +1204,7 @@ def render_item_parts(
     sandbox_functions: Collection[str] = (),
     no_color: bool | None = None,
     show_chevron: bool = True,
+    extra_link_refs: Mapping[str, str] | None = None,
 ) -> list[RenderedBlockPart]:
     """Render any ``TranscriptItem`` into chrome and pure-payload parts."""
     is_no_color = no_color_enabled() if no_color is None else no_color
@@ -2438,7 +1289,7 @@ def render_item_parts(
         web_glyph = "*" if g is ASCII_GLYPHS else "◇"
         glyph, slot = {
             "hc_notice": (g.wake, "role.peer"),
-            "compaction": (g.compacted, "muted"),
+            "compaction": (g.compacted, "state.attention"),
             "mcp_notice": (g.done_dot, "role.tool"),
             "web": (web_glyph, "role.peer"),
             "info": (g.done_dot, "muted"),
@@ -2447,7 +1298,9 @@ def render_item_parts(
         }.get(item.kind, (g.done_dot, "muted"))
         glyph_style = resolve_style(slot, no_color=is_no_color)
         msg_style = resolve_style(
-            slot if item.kind in ("warning", "error", "web") else "muted",
+            "role.system"
+            if item.kind == "compaction"
+            else (slot if item.kind in ("warning", "error", "web") else "muted"),
             no_color=is_no_color,
         )
         body = Text(item.message, style=msg_style)
@@ -2615,10 +1468,13 @@ def render_item_parts(
         src = item.markdown_text
         is_streaming = bool(item.streaming and not item.finalized)
         md_segments = split_markdown_fences(src, streaming=is_streaming)
+        cursor_on = _flashing_cursor_visible() if is_streaming else False
         if not md_segments:
             tail_t = Text()
             if is_streaming:
-                append_streaming_cursor(tail_t, glyphs=g, no_color=is_no_color)
+                append_streaming_cursor(
+                    tail_t, glyphs=g, no_color=is_no_color, visible=cursor_on
+                )
             empty_parts = [RenderedBlockPart(kind="payload", text=tail_t)]
             if item.footer_chips and not is_streaming:
                 chip_t = render_footer_chips_line(
@@ -2638,7 +1494,15 @@ def render_item_parts(
             if src.strip()
             else None
         )
+        doc_refs: dict[str, str] | None = None
+        if extra_link_refs or (len(md_segments) > 1 and "]:" in src):
+            merged = dict(extra_link_refs) if extra_link_refs else {}
+            if "]:" in src:
+                merged.update(extract_markdown_link_refs(src, complete_lines_only=is_streaming))
+            doc_refs = merged or None
+
         fence_idx = 0
+        last_prose_part_idx: int | None = None
         last_seg_idx = len(md_segments) - 1
         for seg_idx, seg in enumerate(md_segments):
             is_last = seg_idx == last_seg_idx
@@ -2648,9 +1512,31 @@ def render_item_parts(
                     cols=cols,
                     no_color=is_no_color,
                     streaming=is_streaming and is_last,
+                    extra_link_refs=doc_refs,
                 )
+                if (
+                    len(md_segments) > 1
+                    and not prose_t.plain
+                    and "]:" in seg.text
+                    and not (is_streaming and is_last and not parts)
+                ):
+                    if is_streaming and is_last and parts:
+                        prev_p = parts[-1]
+                        cur_t = prev_p.text.copy()
+                        append_streaming_cursor(
+                            cur_t, glyphs=g, no_color=is_no_color, visible=cursor_on
+                        )
+                        parts[-1] = RenderedBlockPart(
+                            kind=prev_p.kind,
+                            text=cur_t,
+                            copy_artifact=prev_p.copy_artifact,
+                        )
+                    continue
                 if is_streaming and is_last:
-                    append_streaming_cursor(prose_t, glyphs=g, no_color=is_no_color)
+                    append_streaming_cursor(
+                        prose_t, glyphs=g, no_color=is_no_color, visible=cursor_on
+                    )
+                last_prose_part_idx = len(parts)
                 parts.append(
                     RenderedBlockPart(
                         kind="payload",
@@ -2687,7 +1573,9 @@ def render_item_parts(
                     no_color=is_no_color,
                 )
                 if is_streaming and is_last:
-                    append_streaming_cursor(code_t, glyphs=g, no_color=is_no_color)
+                    append_streaming_cursor(
+                        code_t, glyphs=g, no_color=is_no_color, visible=cursor_on
+                    )
                 parts.append(
                     RenderedBlockPart(
                         kind="payload",
@@ -2696,6 +1584,17 @@ def render_item_parts(
                     )
                 )
                 fence_idx += 1
+        if (
+            prose_art is not None
+            and last_prose_part_idx is not None
+            and not any(p.copy_artifact is prose_art for p in parts)
+        ):
+            prev_prose = parts[last_prose_part_idx]
+            parts[last_prose_part_idx] = RenderedBlockPart(
+                kind=prev_prose.kind,
+                text=prev_prose.text,
+                copy_artifact=prose_art,
+            )
         if item.footer_chips and not is_streaming:
             chip_t = render_footer_chips_line(
                 item.footer_chips, cols=cols, glyphs=g, no_color=is_no_color
@@ -2972,1549 +1871,6 @@ def render_inspector_lines(
     return lines
 
 
-# ----------------------------------------------------------------------
-# Minimal Mode Coalesced Machinery Rollup (Option 2)
-# ----------------------------------------------------------------------
-
-_CODE_READ_RE = re.compile(
-    r"""(?:slice_file|read_text_file|read_file)\(\s*(?:path\s*=\s*)?["']([^"']+)["']"""
-    r"""|Path\(\s*["']([^"']+)["']\s*\)\.read_(?:text|bytes)"""
-    r"""|\bopen\(\s*["']([^"']+)["'](?:\s*,\s*["']r[bt]?["'])?\s*(?:,|\))"""
-)
-_CODE_WRITE_RE = re.compile(
-    r"""\bopen\(\s*["']([^"']+)["']\s*,\s*["'][wax][bt+]*["']"""
-    r"""|Path\(\s*["']([^"']+)["']\s*\)\.write_(?:text|bytes)"""
-)
-_CODE_SEARCH_RE = re.compile(r"\b(?:os\.walk|os\.listdir|glob|fnmatch|re\.search|re\.findall)\s*\(")
-_RAW_HC_TERMINAL_ID_RE = re.compile(r"^(?:[\w.-]+/)?t\d[0-9a-z]*$")
-_HC_MANUAL_SUBCMDS: frozenset[str] = frozenset(
-    {"--skill", "--help", "-h", "--version", "-V", "--licenses", "schema"}
-)
-_INTERNAL_STATE_TOOLS: frozenset[str] = frozenset({"store", "load", "stored"})
-_SHELL_CMD_TOOL_NAMES: frozenset[str] = frozenset(
-    {
-        "shell",
-        "bash",
-        "execute",
-        "exec",
-        "sh",
-        "zsh",
-        "pwsh",
-        "powershell",
-        "cmd",
-        "run_command",
-        "run_shell",
-    }
-)
-_PROCESS_LIFE_TOOL_NAMES: frozenset[str] = frozenset(
-    {"process", "poll_process", "terminate_process"}
-)
-_SHELL_TOOL_NAMES: frozenset[str] = _SHELL_CMD_TOOL_NAMES | _PROCESS_LIFE_TOOL_NAMES
-_SHELL_EXIT_TAG_RE = re.compile(r"^exit -?\d+$")
-
-
-def _strip_error_prefix(text: str) -> str:
-    s = text.strip()
-    if s.lower().startswith("error:"):
-        return s[6:].strip()
-    return s
-
-
-def tool_row_body_text(item: ToolRowItem) -> str:
-    """Return expandable body text for ``item``, omitting header-only shell exit tags and duplicate 1-line errors."""
-    candidate = ""
-    if item.result_text.strip():
-        candidate = item.result_text
-    elif item.error_text:
-        if item.tool_name.lower() in _SHELL_CMD_TOOL_NAMES and _SHELL_EXIT_TAG_RE.match(
-            item.error_text.strip()
-        ):
-            return ""
-        candidate = item.error_text
-    if not candidate:
-        return ""
-    if item.state == "failed" and item.file_edit is None and item.error_text:
-        trimmed = candidate.strip()
-        if "\n" not in trimmed:
-            cand_norm = _strip_error_prefix(trimmed)
-            err_norm = _strip_error_prefix(item.error_text)
-            if cand_norm and cand_norm in err_norm:
-                return ""
-    return candidate
-
-
-_READ_TOOL_NAMES: frozenset[str] = frozenset(
-    {"slice_file", "read_text_file", "read_file", "view_file", "cat", "read"}
-)
-_SEARCH_TOOL_NAMES: frozenset[str] = frozenset(
-    {"sessions_search", "sessions_read", "search_tools", "grep", "rg", "find", "glob", "ripgrep"}
-)
-_EDIT_TOOL_NAMES: frozenset[str] = frozenset(
-    {
-        "edit_file",
-        "write_text_file",
-        "write_file",
-        "create_file",
-        "save_file",
-        "apply_patch",
-        "replace_in_file",
-        "patch_file",
-        "str_replace",
-    }
-)
-
-
-def is_minimal_machinery_item(item: TranscriptItem) -> bool:
-    """Return True when ``item`` belongs in a minimal-mode coalesced machinery rollup."""
-    if isinstance(item, ReasoningItem):
-        return not item.expanded
-    if isinstance(item, SandboxCellItem):
-        return not (item.expanded and item.auto_expanded_reason == "user")
-    if isinstance(item, ToolRowItem):
-        return not item.expanded
-    return False
-
-
-def _short_rollup_file(raw: str) -> str:
-    clean = re.sub(r":\d+(?:-\d+)?$", "", raw.strip())
-    if not clean:
-        return ""
-    name = Path(clean).name
-    return name or clean
-
-
-def _extract_code_host_ops(code: str) -> tuple[list[str], list[str], int]:
-    """Inspect Monty sandbox Python code for built-in host reads/writes/searches."""
-    if not code:
-        return ([], [], 0)
-    reads: list[str] = []
-    writes: list[str] = []
-    for m in _CODE_WRITE_RE.finditer(code):
-        raw = next((g for g in m.groups() if g), "")
-        short = _short_rollup_file(raw)
-        if short and short not in writes:
-            writes.append(short)
-    for m in _CODE_READ_RE.finditer(code):
-        raw = next((g for g in m.groups() if g), "")
-        short = _short_rollup_file(raw)
-        if short and short not in writes and short not in reads:
-            reads.append(short)
-    searches = len(_CODE_SEARCH_RE.findall(code))
-    return (reads, writes, searches)
-
-
-def _short_shell_cmd(raw_cmd: str, *, max_len: int = 56) -> str:
-    first = ""
-    for ln in raw_cmd.splitlines():
-        s = ln.strip()
-        if s and not s.startswith("#"):
-            first = s
-            break
-    if not first:
-        return "shell"
-    first = re.sub(r"^cd\s+\S+\s*&&\s*", "", first)
-    first = re.sub(r"\s+", " ", first)
-    if len(first) > max_len:
-        return first[: max_len - 1].rstrip() + "…"
-    return first
-
-
-def _fmt_rollup_duration(seconds: float) -> str:
-    if seconds < 60.0:
-        return f"{seconds:.1f}s"
-    mins, secs = divmod(int(seconds), 60)
-    return f"{mins}m{secs:02d}s"
-
-
-def _format_file_list(files: Sequence[str], *, max_shown: int = 3) -> str:
-    if not files:
-        return ""
-    if len(files) <= max_shown:
-        return ", ".join(files)
-    shown = ", ".join(files[:2])
-    return f"{shown}, +{len(files) - 2}"
-
-
-@dataclass(slots=True)
-class _MinimalRollupState:
-    """Mutable coalescing state for ``render_minimal_machinery_rollup``."""
-
-    cols: int
-    glyphs: GlyphSet
-    ascii_mode: bool
-    sep: str
-    active_glyph: str
-    hc_glyph: str
-    muted: Style
-    text_s: Style
-    peer_s: Style
-    ok_s: Style
-    run_s: Style
-    fail_s: Style
-    no_color: bool = False
-    cmd_max: int = 28
-    rows: list[Text] = field(default_factory=list)
-    exp_files: list[str] = field(default_factory=list)
-    exp_searches: int = 0
-    exp_steps: int = 0
-    exp_recovered: int = 0
-    exp_dur_s: float = 0.0
-    exp_return: str | None = None
-    exp_running: str | None = None
-    exp_hc_manual: bool = False
-    exp_hc_check: bool = False
-    exp_hc_targets: list[str] = field(default_factory=list)
-    edit_files: list[str] = field(default_factory=list)
-    edit_deltas: dict[str, tuple[str, int, int]] = field(default_factory=dict)
-    edit_total_added: int = 0
-    edit_total_removed: int = 0
-    edit_dur_s: float = 0.0
-    edit_recovered: int = 0
-    edit_running: bool = False
-    hc_bucket: Literal["spawn", "send", "wait_read", "cleanup"] | None = None
-    hc_targets: list[str] = field(default_factory=list)
-    hc_models: list[str] = field(default_factory=list)
-    hc_had_read: bool = False
-    hc_had_wait: bool = False
-    hc_last_kind: Literal["wait", "read"] | None = None
-    hc_running: bool = False
-    hc_recovered: int = 0
-    hc_dur_s: float = 0.0
-    hc_live_started_at: float | None = None
-    hc_last_wr_row_idx: int = -1
-    hc_last_wr_targets: tuple[str, ...] = ()
-    hc_last_wr_verb: str = ""
-    hc_last_wr_dur_s: float = 0.0
-    hc_last_wr_recovered: int = 0
-    pending_tool_shells: list[SandboxChildCall] = field(default_factory=list)
-
-
-def _add_unique(dst: list[str], val: str) -> None:
-    if val and val not in dst:
-        dst.append(val)
-
-
-def _extract_call_hc(call: SandboxChildCall) -> list[ParsedHcCommand] | None:
-    t_low_c = call.tool_name.lower()
-    if t_low_c in _PROCESS_LIFE_TOOL_NAMES:
-        origin = str(call.args.get("_origin_command") or "").strip()
-        if not origin:
-            return None
-        parsed_orig = parse_hc_shell_commands(origin)
-        if not parsed_orig:
-            return None
-        if t_low_c == "terminate_process":
-            act = "stop"
-        elif t_low_c == "poll_process":
-            act = "wait"
-        else:
-            act = str(call.args.get("action") or "wait").lower()
-        if act == "stop":
-            return [
-                ParsedHcCommand(kind="cleanup", subcmd="stop", targets=p.targets)
-                for p in parsed_orig
-            ]
-        return [ParsedHcCommand(kind="wait", subcmd="wait", targets=p.targets) for p in parsed_orig]
-    if t_low_c in _SHELL_CMD_TOOL_NAMES:
-        raw_c = str(call.args.get("command") or call.args.get("cmd") or "").strip()
-        return parse_hc_shell_commands(raw_c)
-    return None
-
-
-def _format_rollup_external_label(
-    tool_name: str, server_name: str | None, verb: str, subject: str
-) -> str:
-    if verb == "delegate":
-        return f"delegated {subject}"
-    if server_name:
-        return f"{server_name}.{tool_name}"
-    if subject and subject.casefold() != tool_name.lower():
-        return f"{tool_name} {subject}"
-    return tool_name
-
-
-def _flush_rollup_explore(st: _MinimalRollupState) -> None:
-    if not (st.exp_files or st.exp_searches or st.exp_steps or st.exp_running):
-        return
-    row = Text(" ")
-    if st.exp_running is not None:
-        row.append(f"{st.active_glyph} ", style=st.run_s)
-    else:
-        row.append(f"{st.glyphs.done} ", style=st.ok_s)
-
-    if st.exp_files:
-        if len(st.exp_files) <= 3 and not st.exp_searches:
-            verb_w = "reading " if st.exp_running else "read "
-            row.append(verb_w, style=st.muted)
-            row.append(_format_file_list(st.exp_files, max_shown=3), style=st.muted)
-        else:
-            verb_w = "exploring " if st.exp_running else "explored "
-            n_f = len(st.exp_files)
-            f_word = "file" if n_f == 1 else "files"
-            row.append(
-                f"{verb_w}{n_f} {f_word} ({_format_file_list(st.exp_files, max_shown=2)})",
-                style=st.muted,
-            )
-        if st.exp_searches:
-            s_word = "search" if st.exp_searches == 1 else "searches"
-            row.append(f"{st.sep}{st.exp_searches} {s_word}", style=st.muted)
-    elif st.exp_searches:
-        verb_w = "searching" if st.exp_running else "searched"
-        suffix_n = f" ×{st.exp_searches}" if st.exp_searches > 1 else ""
-        row.append(f"{verb_w}{suffix_n}", style=st.muted)
-    elif st.exp_running:
-        row.append(st.exp_running, style=st.muted)
-    elif st.exp_hc_manual or st.exp_hc_check:
-        if st.exp_hc_manual and not st.exp_hc_check:
-            row.append("read hc manual", style=st.muted)
-        else:
-            tgt = (
-                _format_file_list(st.exp_hc_targets, max_shown=3)
-                if st.exp_hc_targets
-                else "workers"
-            )
-            row.append("checked ", style=st.muted)
-            row.append(tgt, style=st.peer_s if st.exp_hc_targets else st.muted)
-    elif st.exp_return and st.exp_steps == 1:
-        arrow = "->" if st.ascii_mode else "→"
-        row.append(f"computed {arrow} {st.exp_return}", style=st.muted)
-    elif st.exp_steps == 1:
-        row.append("ran python step", style=st.muted)
-    else:
-        row.append(f"ran {st.exp_steps} python steps", style=st.muted)
-
-    if st.exp_recovered:
-        row.append(f"{st.sep}{st.exp_recovered} recovered", style=st.muted)
-    if st.exp_dur_s >= 1.0:
-        row.append(f"{st.sep}{_fmt_rollup_duration(st.exp_dur_s)}", style=st.muted)
-    st.rows.append(_fit_line(row, st.cols))
-
-    st.exp_files = []
-    st.exp_searches = 0
-    st.exp_steps = 0
-    st.exp_recovered = 0
-    st.exp_dur_s = 0.0
-    st.exp_return = None
-    st.exp_running = None
-    st.exp_hc_manual = False
-    st.exp_hc_check = False
-    st.exp_hc_targets = []
-
-
-def _flush_rollup_edits(st: _MinimalRollupState) -> None:
-    if not st.edit_files and not st.edit_running:
-        return
-    add_s = resolve_style("diff.add", no_color=st.no_color)
-    del_s = resolve_style("diff.del", no_color=st.no_color)
-    minus = "-" if st.ascii_mode else "−"
-    all_writes = (
-        bool(st.edit_files)
-        and bool(st.edit_deltas)
-        and all(
-            st.edit_deltas.get(f, ("edit", 0, 0))[0] in ("write", "create")
-            and st.edit_deltas.get(f, ("edit", 0, 0))[2] == 0
-            for f in st.edit_files
-            if f in st.edit_deltas
-        )
-    )
-    mixed_edit_and_write = not all_writes and any(
-        st.edit_deltas.get(f, ("edit", 0, 0))[0] in ("write", "create")
-        and st.edit_deltas.get(f, ("edit", 0, 0))[2] == 0
-        for f in st.edit_files
-        if f in st.edit_deltas
-    )
-
-    row = Text(" ")
-    if st.edit_running:
-        row.append(f"{st.active_glyph} ", style=st.run_s)
-        row.append("writing " if all_writes else "editing ", style=st.muted)
-    else:
-        row.append(f"{st.glyphs.done} ", style=st.ok_s)
-        row.append("wrote " if all_writes else "edited ", style=st.muted)
-
-    if len(st.edit_files) <= 3:
-        files_to_show = st.edit_files or ["file"]
-        has_per_file = any(f in st.edit_deltas for f in files_to_show)
-        item_sep = st.sep if has_per_file else ", "
-        for idx_f, fname in enumerate(files_to_show):
-            if idx_f > 0:
-                row.append(item_sep, style=st.muted if has_per_file else st.text_s)
-            row.append(fname, style=st.text_s)
-            delta = st.edit_deltas.get(fname)
-            if delta is not None:
-                d_kind, d_add, d_rem = delta
-                if d_kind == "create":
-                    row.append(
-                        f" (new, {d_add} line{'s' if d_add != 1 else ''})",
-                        style=st.muted,
-                    )
-                elif d_kind == "write" and d_rem == 0:
-                    prefix_new = "new, " if mixed_edit_and_write else ""
-                    row.append(
-                        f" ({prefix_new}{d_add} line{'s' if d_add != 1 else ''})",
-                        style=st.muted,
-                    )
-                elif d_add or d_rem:
-                    row.append(f" +{d_add}", style=add_s)
-                    row.append(f" {minus}{d_rem}", style=del_s)
-        if not has_per_file and (st.edit_total_added or st.edit_total_removed):
-            row.append(f" +{st.edit_total_added}", style=add_s)
-            row.append(f" {minus}{st.edit_total_removed}", style=del_s)
-    else:
-        row.append(
-            f"{len(st.edit_files)} files ({_format_file_list(st.edit_files, max_shown=2)})",
-            style=st.text_s,
-        )
-        tot_add = st.edit_total_added + sum(d[1] for d in st.edit_deltas.values())
-        tot_rem = st.edit_total_removed + sum(d[2] for d in st.edit_deltas.values())
-        if tot_add or tot_rem:
-            row.append(f" +{tot_add}", style=add_s)
-            row.append(f" {minus}{tot_rem}", style=del_s)
-
-    if st.edit_recovered:
-        row.append(f"{st.sep}{st.edit_recovered} recovered", style=st.muted)
-    if st.edit_dur_s >= 1.0:
-        row.append(f"{st.sep}{_fmt_rollup_duration(st.edit_dur_s)}", style=st.muted)
-    st.rows.append(_fit_line(row, st.cols))
-
-    st.edit_files = []
-    st.edit_deltas = {}
-    st.edit_total_added = 0
-    st.edit_total_removed = 0
-    st.edit_dur_s = 0.0
-    st.edit_recovered = 0
-    st.edit_running = False
-
-
-def _flush_rollup_hc(st: _MinimalRollupState) -> None:
-    if st.hc_bucket is None:
-        return
-    concrete_targets = [t for t in st.hc_targets if t != "children"]
-    tgt_label = _format_file_list(concrete_targets, max_shown=3) if concrete_targets else "workers"
-    row = Text(" ")
-    if st.hc_running:
-        row.append(f"{st.active_glyph} ", style=st.run_s)
-    else:
-        row.append(f"{st.hc_glyph} ", style=st.peer_s)
-
-    if st.hc_bucket == "spawn":
-        row.append("spawning " if st.hc_running else "spawned ", style=st.muted)
-        row.append(tgt_label, style=st.peer_s)
-        if st.hc_running:
-            row.append("…", style=st.muted)
-        elif st.hc_models:
-            row.append(f" ({_format_file_list(st.hc_models, max_shown=2)})", style=st.muted)
-    elif st.hc_bucket == "send":
-        is_raw_tid = bool(concrete_targets) and all(
-            _RAW_HC_TERMINAL_ID_RE.match(t) for t in concrete_targets
-        )
-        if is_raw_tid:
-            verb_s = "sending to " if st.hc_running else "sent to "
-        else:
-            verb_s = "tasking " if st.hc_running else "tasked "
-        row.append(verb_s, style=st.muted)
-        row.append(tgt_label, style=st.peer_s)
-        if st.hc_running:
-            row.append("…", style=st.muted)
-    elif st.hc_bucket == "wait_read":
-        if st.hc_running:
-            verb_w = (
-                "reading "
-                if (st.hc_last_kind == "read" or (st.hc_had_read and not st.hc_had_wait))
-                else "awaiting "
-            )
-        else:
-            verb_w = "collected " if (st.hc_had_read and st.hc_last_kind != "wait") else "awaited "
-        row.append(verb_w, style=st.muted)
-        row.append(tgt_label, style=st.peer_s)
-    else:
-        verb_w = ""
-        row.append("cleaning up " if st.hc_running else "cleaned up ", style=st.muted)
-        row.append(tgt_label, style=st.muted)
-
-    if st.hc_bucket != "wait_read":
-        verb_w = ""
-
-    total_d = st.hc_dur_s
-    if st.hc_running and st.hc_live_started_at is not None:
-        total_d += max(0.0, time.monotonic() - st.hc_live_started_at)
-    total_rec = st.hc_recovered
-
-    coalesce_prev_wr = (
-        st.hc_bucket == "wait_read"
-        and not st.hc_running
-        and st.hc_last_wr_row_idx >= 0
-        and st.hc_last_wr_row_idx == len(st.rows) - 1
-        and tuple(concrete_targets) == st.hc_last_wr_targets
-        and verb_w == st.hc_last_wr_verb
-    )
-    if coalesce_prev_wr:
-        total_d += st.hc_last_wr_dur_s
-        total_rec += st.hc_last_wr_recovered
-
-    if total_rec:
-        row.append(f"{st.sep}{total_rec} recovered", style=st.muted)
-    if total_d >= 1.0:
-        row.append(f"{st.sep}{_fmt_rollup_duration(total_d)}", style=st.muted)
-
-    if coalesce_prev_wr:
-        st.rows[st.hc_last_wr_row_idx] = _fit_line(row, st.cols)
-        st.hc_last_wr_dur_s = total_d
-        st.hc_last_wr_recovered = total_rec
-    else:
-        st.rows.append(_fit_line(row, st.cols))
-        if st.hc_bucket == "wait_read" and not st.hc_running:
-            st.hc_last_wr_row_idx = len(st.rows) - 1
-            st.hc_last_wr_targets = tuple(concrete_targets)
-            st.hc_last_wr_verb = verb_w
-            st.hc_last_wr_dur_s = total_d
-            st.hc_last_wr_recovered = total_rec
-        else:
-            st.hc_last_wr_row_idx = -1
-
-    st.hc_bucket = None
-    st.hc_targets = []
-    st.hc_models = []
-    st.hc_had_read = False
-    st.hc_had_wait = False
-    st.hc_last_kind = None
-    st.hc_running = False
-    st.hc_recovered = 0
-    st.hc_dur_s = 0.0
-    st.hc_live_started_at = None
-
-
-def _record_rollup_hc_call(
-    st: _MinimalRollupState,
-    call: SandboxChildCall,
-    parsed_cmds: Sequence[ParsedHcCommand],
-    *,
-    fallback_dur_s: float | None = None,
-) -> bool:
-    """Absorb an ``hc`` child call; returns True if it counted as a side-effect row."""
-    call_dur = call.duration_s if call.duration_s is not None else (fallback_dur_s or 0.0)
-    non_info = [p for p in parsed_cmds if p.kind != "info"]
-    if not non_info:
-        _flush_rollup_edits(st)
-        _flush_rollup_hc(st)
-        for pc in parsed_cmds:
-            if pc.subcmd in _HC_MANUAL_SUBCMDS:
-                st.exp_hc_manual = True
-            else:
-                st.exp_hc_check = True
-                for tgt in pc.targets:
-                    _add_unique(st.exp_hc_targets, tgt)
-        if call.state == "failed":
-            st.exp_recovered += 1
-        if call.state == "running" and st.exp_running is None:
-            if st.exp_hc_manual and not st.exp_hc_check:
-                st.exp_running = "reading hc manual…"
-            else:
-                tgt = (
-                    _format_file_list(st.exp_hc_targets, max_shown=3)
-                    if st.exp_hc_targets
-                    else "workers"
-                )
-                st.exp_running = f"checking {tgt}…"
-        return False
-
-    _flush_rollup_explore(st)
-    _flush_rollup_edits(st)
-    for idx_p, pc in enumerate(non_info):
-        target_bucket: Literal["spawn", "send", "wait_read", "cleanup"] = (
-            "wait_read"
-            if pc.kind in ("wait", "read")
-            else ("spawn" if pc.kind == "spawn" else ("send" if pc.kind == "send" else "cleanup"))
-        )
-        if st.hc_bucket is not None and st.hc_bucket != target_bucket:
-            _flush_rollup_hc(st)
-        elif st.hc_bucket == "wait_read" and target_bucket == "wait_read":
-            existing_concrete = [t for t in st.hc_targets if t != "children"]
-            incoming_concrete = [t for t in pc.targets if t != "children"]
-            incoming_children_only = ("children" in pc.targets) and not incoming_concrete
-            if existing_concrete and incoming_children_only:
-                _flush_rollup_hc(st)
-            elif (
-                existing_concrete
-                and incoming_concrete
-                and pc.kind == "wait"
-                and st.hc_last_kind == "read"
-                and set(incoming_concrete) != set(existing_concrete)
-            ):
-                _flush_rollup_hc(st)
-        st.hc_bucket = target_bucket
-        for tgt in pc.targets:
-            _add_unique(st.hc_targets, tgt)
-        if pc.model:
-            _add_unique(st.hc_models, pc.model)
-        if pc.kind == "read":
-            st.hc_had_read = True
-            st.hc_last_kind = "read"
-        if pc.kind == "wait":
-            st.hc_had_wait = True
-            st.hc_last_kind = "wait"
-        if idx_p == 0:
-            if call.state == "running":
-                st.hc_running = True
-                if st.hc_live_started_at is None or call.started_at < st.hc_live_started_at:
-                    st.hc_live_started_at = call.started_at
-            else:
-                st.hc_dur_s += call_dur
-            if call.state == "failed":
-                st.hc_recovered += 1
-    return True
-
-
-def _emit_rollup_shell_group(
-    st: _MinimalRollupState,
-    calls: Sequence[SandboxChildCall],
-    *,
-    cell_dur_s: float | None,
-    show_duration: bool = True,
-) -> None:
-    _flush_rollup_explore(st)
-    _flush_rollup_edits(st)
-    _flush_rollup_hc(st)
-    running_n = sum(1 for c in calls if c.state == "running")
-    failed_n = sum(1 for c in calls if c.state == "failed")
-    cmds: list[str] = []
-    for c in calls:
-        raw_c = str(c.args.get("command") or c.args.get("cmd") or "").strip()
-        if not raw_c and c.subject and c.subject.casefold() != c.tool_name.casefold():
-            raw_c = c.subject
-        if raw_c:
-            short_c = _short_shell_cmd(
-                raw_c, max_len=max(48, st.cmd_max) if len(calls) == 1 else st.cmd_max
-            )
-            if short_c not in cmds:
-                cmds.append(short_c)
-
-    row = Text(" ")
-    if running_n > 0:
-        row.append(f"{st.active_glyph} ", style=st.run_s)
-        row.append("running ", style=st.muted)
-        if len(calls) == 1:
-            row.append(cmds[0] if cmds else calls[0].tool_name, style=st.text_s)
-        else:
-            done_n = len(calls) - running_n
-            if cmds:
-                row.append(
-                    f"{len(calls)} commands ({_format_file_list(cmds, max_shown=2)})",
-                    style=st.text_s,
-                )
-            else:
-                row.append(f"shell ×{len(calls)}", style=st.text_s)
-            row.append(f"{st.sep}{done_n}/{len(calls)}…", style=st.muted)
-        now_m = time.monotonic()
-        live_d = max((now_m - c.started_at for c in calls if c.state == "running"), default=0.0)
-        if live_d >= 1.0:
-            row.append(f"{st.sep}{_fmt_rollup_duration(live_d)}", style=st.muted)
-    else:
-        row.append(f"{st.glyphs.done} ", style=st.ok_s)
-        row.append("ran ", style=st.muted)
-        if len(calls) == 1:
-            row.append(cmds[0] if cmds else calls[0].tool_name, style=st.text_s)
-        elif cmds:
-            row.append(
-                f"{len(calls)} commands ({_format_file_list(cmds, max_shown=2)})",
-                style=st.text_s,
-            )
-        else:
-            row.append(f"{len(calls)} commands", style=st.text_s)
-        if failed_n:
-            row.append(f"{st.sep}{failed_n} recovered", style=st.muted)
-        if show_duration:
-            dur_total = sum((c.duration_s or 0.0) for c in calls) or (cell_dur_s or 0.0)
-            if dur_total >= 1.0:
-                row.append(f"{st.sep}{_fmt_rollup_duration(dur_total)}", style=st.muted)
-    st.rows.append(_fit_line(row, st.cols))
-
-
-def _append_result_preview_to_row(
-    row: Text,
-    preview: ToolResultSummary,
-    *,
-    cols: int,
-    sep: str,
-    muted: Style,
-    peer_s: Style,
-) -> None:
-    """Append ``ToolResultSummary`` status, labels (shedding first when narrow), and +N more."""
-    if preview.status:
-        row.append(f"{sep}{preview.status}", style=muted)
-    clean_labels = [lbl.strip() for lbl in preview.labels if lbl.strip()]
-    total_labels = len(clean_labels)
-    shown = 0
-    for idx, clean_lbl in enumerate(clean_labels):
-        rem_after = preview.remaining + (total_labels - (idx + 1))
-        tail_reserve = cell_len(f"{sep}+{rem_after} more") if rem_after > 0 else 0
-        need = cell_len(row.plain) + cell_len(sep) + cell_len(clean_lbl) + tail_reserve
-        if need <= cols:
-            row.append(sep, style=muted)
-            row.append(clean_lbl, style=peer_s)
-            shown += 1
-        else:
-            break
-    omitted = preview.remaining + (total_labels - shown)
-    if shown > 0 and omitted > 0:
-        rem_tail = f"{sep}+{omitted} more"
-        if cell_len(row.plain) + cell_len(rem_tail) <= cols:
-            row.append(rem_tail, style=muted)
-
-
-def _emit_rollup_external_call(
-    st: _MinimalRollupState,
-    label: str,
-    *,
-    running: bool,
-    dur_s: float | None,
-    recovered: bool = False,
-    result_preview: ToolResultSummary | None = None,
-) -> None:
-    _flush_rollup_explore(st)
-    _flush_rollup_edits(st)
-    _flush_rollup_hc(st)
-    row = Text(" ")
-    if running:
-        row.append(f"{st.active_glyph} ", style=st.run_s)
-        row.append(label, style=st.text_s)
-    else:
-        row.append(f"{st.glyphs.done} ", style=st.ok_s)
-        row.append(label, style=st.text_s)
-        if recovered:
-            row.append(f"{st.sep}recovered", style=st.muted)
-        if dur_s is not None and dur_s >= 1.0:
-            row.append(f"{st.sep}{_fmt_rollup_duration(dur_s)}", style=st.muted)
-        if result_preview is not None:
-            _append_result_preview_to_row(
-                row,
-                result_preview,
-                cols=st.cols,
-                sep=st.sep,
-                muted=st.muted,
-                peer_s=st.peer_s,
-            )
-    st.rows.append(_fit_line(row, st.cols))
-
-
-def _emit_rollup_failure(
-    st: _MinimalRollupState,
-    headline: str,
-    *,
-    dur_s: float | None,
-) -> None:
-    _flush_rollup_explore(st)
-    _flush_rollup_edits(st)
-    _flush_rollup_hc(st)
-    row = Text(" ")
-    row.append(f"{st.glyphs.fail} ", style=st.fail_s)
-    row.append(headline or "step failed", style=st.fail_s)
-    if dur_s is not None and dur_s >= 1.0:
-        row.append(f"{st.sep}{_fmt_rollup_duration(dur_s)}", style=st.muted)
-    st.rows.append(_fit_line(row, st.cols))
-
-
-def _process_rollup_non_shell_call(
-    st: _MinimalRollupState,
-    call: SandboxChildCall,
-    t_low: str,
-) -> bool:
-    """Handle a non-shell sandbox child call; returns True if it emitted/recorded a side effect."""
-    if call.verb in ("edit", "write") or t_low in _EDIT_TOOL_NAMES:
-        _flush_rollup_explore(st)
-        _flush_rollup_hc(st)
-        target_f = _short_rollup_file(
-            str(call.args.get("path") or call.args.get("file_path") or call.subject)
-        )
-        _add_unique(st.edit_files, target_f or call.tool_name)
-        st.edit_dur_s += call.duration_s or 0.0
-        if call.state == "failed":
-            st.edit_recovered += 1
-        if call.state == "running":
-            st.edit_running = True
-        return True
-    if call.verb == "read" or t_low in _READ_TOOL_NAMES:
-        _flush_rollup_edits(st)
-        _flush_rollup_hc(st)
-        target_f = _short_rollup_file(
-            str(call.args.get("path") or call.args.get("file_path") or call.subject)
-        )
-        if target_f and target_f.casefold() != t_low:
-            _add_unique(st.exp_files, target_f)
-        if call.state == "failed":
-            st.exp_recovered += 1
-        if call.state == "running":
-            st.exp_running = f"reading {target_f}…" if target_f else "reading…"
-        return False
-    if call.verb in ("search", "fetch") or t_low in _SEARCH_TOOL_NAMES:
-        _flush_rollup_edits(st)
-        _flush_rollup_hc(st)
-        st.exp_searches += 1
-        if call.state == "failed":
-            st.exp_recovered += 1
-        if call.state == "running":
-            st.exp_running = "searching…"
-        return False
-    lbl = _format_rollup_external_label(call.tool_name, call.server_name, call.verb, call.subject)
-    _emit_rollup_external_call(
-        st,
-        lbl,
-        running=(call.state == "running"),
-        dur_s=call.duration_s,
-        recovered=(call.state == "failed"),
-    )
-    return True
-
-
-def _code_writes_before_calls(code: str, calls: Sequence[SandboxChildCall]) -> bool:
-    if not code or not calls:
-        return False
-    write_m = _CODE_WRITE_RE.search(code)
-    if write_m is None:
-        return False
-    call_names = sorted(
-        {c.tool_name for c in calls if c.tool_name.lower() not in _INTERNAL_STATE_TOOLS}
-    )
-    if not call_names:
-        return False
-    call_re = re.compile(r"\b(?:" + "|".join(re.escape(n) for n in call_names) + r")\s*\(")
-    call_m = call_re.search(code)
-    return call_m is not None and write_m.start() < call_m.start()
-
-
-def _process_rollup_sandbox_cell(st: _MinimalRollupState, item: SandboxCellItem) -> None:
-    if item.state == "failed":
-        err_h = item.error_headline or "sandbox failed"
-        _emit_rollup_failure(
-            st,
-            f"failed{st.sep}{err_h}" if item.error_headline else err_h,
-            dur_s=item.duration_s,
-        )
-        return
-    if item.state == "cancelled":
-        _flush_rollup_explore(st)
-        _flush_rollup_edits(st)
-        _flush_rollup_hc(st)
-        row_c = Text(" ")
-        row_c.append(f"{st.glyphs.cancelled} cancelled", style=st.muted)
-        st.rows.append(_fit_line(row_c, st.cols))
-        return
-
-    code_reads, code_writes, code_searches = _extract_code_host_ops(item.code)
-    cell_running = item.state in ("streaming_code", "executing", "waiting_human")
-    had_side_effect = False
-
-    for rf in code_reads:
-        _add_unique(st.exp_files, rf)
-    st.exp_searches += code_searches
-
-    calls_dur = sum((c.duration_s or 0.0) for c in item.calls)
-    writes_emitted = False
-    if code_writes and _code_writes_before_calls(item.code, item.calls):
-        _flush_rollup_explore(st)
-        _flush_rollup_hc(st)
-        for wf in code_writes:
-            _add_unique(st.edit_files, wf)
-        if item.duration_s and st.edit_dur_s == 0.0:
-            residual = max(0.0, item.duration_s - calls_dur)
-            if residual > 0.0:
-                st.edit_dur_s += residual
-        had_side_effect = True
-        writes_emitted = True
-
-    pending_shells: list[SandboxChildCall] = []
-
-    def _flush_pending_shells() -> None:
-        nonlocal had_side_effect
-        if pending_shells:
-            cell_dur = item.duration_s if len(item.calls) == len(pending_shells) else None
-            _emit_rollup_shell_group(st, pending_shells, cell_dur_s=cell_dur)
-            pending_shells.clear()
-            had_side_effect = True
-
-    for call in item.calls:
-        t_low = call.tool_name.lower()
-        if t_low in _INTERNAL_STATE_TOOLS:
-            continue
-        if t_low in _SHELL_TOOL_NAMES:
-            hc_parsed = _extract_call_hc(call)
-            if hc_parsed is not None:
-                _flush_pending_shells()
-                fallback = item.duration_s if len(item.calls) == 1 else None
-                if _record_rollup_hc_call(st, call, hc_parsed, fallback_dur_s=fallback):
-                    had_side_effect = True
-                continue
-            raw_c = str(call.args.get("command") or call.args.get("cmd") or "").strip()
-            embedded_hc = extract_embedded_hc_commands(raw_c) if raw_c else []
-            if embedded_hc:
-                _flush_pending_shells()
-                _emit_rollup_shell_group(st, [call], cell_dur_s=None, show_duration=False)
-                fallback = item.duration_s if len(item.calls) == 1 else None
-                _record_rollup_hc_call(st, call, embedded_hc, fallback_dur_s=fallback)
-                had_side_effect = True
-                continue
-            pending_shells.append(call)
-            continue
-        _flush_pending_shells()
-
-        if _process_rollup_non_shell_call(st, call, t_low):
-            had_side_effect = True
-
-    _flush_pending_shells()
-
-    if code_writes and not writes_emitted:
-        _flush_rollup_explore(st)
-        _flush_rollup_hc(st)
-        for wf in code_writes:
-            _add_unique(st.edit_files, wf)
-        if cell_running:
-            st.edit_running = True
-        had_side_effect = True
-
-    if not had_side_effect:
-        _flush_rollup_edits(st)
-        _flush_rollup_hc(st)
-        st.exp_steps += 1
-        st.exp_dur_s += item.duration_s or 0.0
-        if item.return_preview and not st.exp_return:
-            st.exp_return = item.return_preview
-        if cell_running and st.exp_running is None:
-            st.exp_running = "writing script…" if item.state == "streaming_code" else "exploring…"
-    elif st.edit_files and item.duration_s and st.edit_dur_s == 0.0:
-        residual = max(0.0, item.duration_s - calls_dur)
-        if residual > 0.0:
-            st.edit_dur_s += residual
-
-
-def _flush_rollup_tool_shells(st: _MinimalRollupState) -> None:
-    if not st.pending_tool_shells:
-        return
-    calls = list(st.pending_tool_shells)
-    st.pending_tool_shells.clear()
-    _emit_rollup_shell_group(st, calls, cell_dur_s=None)
-
-
-def _format_process_lifecycle_label(item: ToolRowItem, *, running: bool) -> str:
-    subj = item.subject.strip()
-    if item.verb == "wait":
-        target = subj[5:].strip() if subj.lower().startswith("wait ") else subj
-        return f"waiting {target}".strip() if running else f"waited {target}".strip()
-    if item.verb == "stop":
-        target = subj[5:].strip() if subj.lower().startswith("stop ") else subj
-        return f"stopping {target}".strip() if running else f"stopped {target}".strip()
-    if subj == "list":
-        return "listing processes" if running else "listed processes"
-    if subj.lower().startswith("read_output"):
-        rest = subj[len("read_output") :].strip()
-        base = f"output {rest}".strip() if rest else "process output"
-        return f"reading {base}" if running else f"read {base}"
-    return f"checking {subj}".strip() if running else f"checked {subj}".strip()
-
-
-def _process_rollup_tool_row(st: _MinimalRollupState, item: ToolRowItem) -> None:
-    t_low = item.tool_name.lower()
-    is_run = item.state == "running"
-    if item.state == "failed":
-        _flush_rollup_tool_shells(st)
-        raw_err = item.error_text.splitlines()[0].strip() if item.error_text else ""
-        err_msg = _strip_error_prefix(raw_err)
-        if item.verb == "start":
-            raw_c = str(
-                item.args.get("command") or item.args.get("cmd") or item.subject or ""
-            ).strip()
-            short_c = (
-                _short_shell_cmd(raw_c, max_len=max(48, st.cmd_max)) if raw_c else item.tool_name
-            )
-            headline = (
-                f"start {short_c}{st.sep}{err_msg}" if err_msg else f"start {short_c}{st.sep}failed"
-            )
-        elif t_low in _SHELL_CMD_TOOL_NAMES:
-            raw_c = str(
-                item.args.get("command") or item.args.get("cmd") or item.subject or ""
-            ).strip()
-            short_c = (
-                _short_shell_cmd(raw_c, max_len=max(48, st.cmd_max)) if raw_c else item.tool_name
-            )
-            headline = (
-                f"ran {short_c}{st.sep}{err_msg}" if err_msg else f"ran {short_c}{st.sep}failed"
-            )
-        elif t_low in _PROCESS_LIFE_TOOL_NAMES:
-            lbl_p = _format_process_lifecycle_label(item, running=False)
-            headline = f"{lbl_p}{st.sep}{err_msg}" if err_msg else f"{lbl_p}{st.sep}failed"
-        elif item.verb == "read" or t_low in _READ_TOOL_NAMES:
-            sf = _short_rollup_file(item.subject) or item.tool_name
-            headline = f"read {sf}{st.sep}{err_msg}" if err_msg else f"read {sf}{st.sep}failed"
-        elif item.verb == "search" or t_low in _SEARCH_TOOL_NAMES:
-            subj = item.subject.strip() or item.tool_name
-            headline = (
-                f"search {subj}{st.sep}{err_msg}" if err_msg else f"search {subj}{st.sep}failed"
-            )
-        elif item.verb in ("edit", "write") or t_low in _EDIT_TOOL_NAMES:
-            sf = _short_rollup_file(item.subject) or item.tool_name
-            verb_w = "write" if item.verb == "write" else "edit"
-            headline = (
-                f"{verb_w} {sf}{st.sep}{err_msg}" if err_msg else f"{verb_w} {sf}{st.sep}failed"
-            )
-        else:
-            lbl_e = f"{item.server_name}.{item.tool_name}" if item.server_name else item.tool_name
-            headline = f"{lbl_e} failed{st.sep}{err_msg}" if err_msg else f"{lbl_e} failed"
-        _emit_rollup_failure(
-            st,
-            headline,
-            dur_s=item.duration_s,
-        )
-        return
-    if item.state == "cancelled":
-        _flush_rollup_tool_shells(st)
-        _flush_rollup_explore(st)
-        _flush_rollup_edits(st)
-        _flush_rollup_hc(st)
-        row_c = Text(" ")
-        row_c.append(f"{st.glyphs.cancelled} cancelled", style=st.muted)
-        st.rows.append(_fit_line(row_c, st.cols))
-        return
-    if item.verb == "start":
-        _flush_rollup_tool_shells(st)
-        _flush_rollup_explore(st)
-        _flush_rollup_edits(st)
-        _flush_rollup_hc(st)
-        raw_c = str(item.args.get("command") or item.args.get("cmd") or item.subject or "").strip()
-        short_c = _short_shell_cmd(raw_c, max_len=max(48, st.cmd_max)) if raw_c else item.tool_name
-        pid = str(item.args.get("_bg_process_id") or "").strip()
-        row_s = Text(" ")
-        if is_run:
-            row_s.append(f"{st.active_glyph} ", style=st.run_s)
-            row_s.append("starting ", style=st.muted)
-            row_s.append(short_c, style=st.text_s)
-        else:
-            row_s.append(f"{st.glyphs.done} ", style=st.ok_s)
-            row_s.append("started ", style=st.muted)
-            row_s.append(short_c, style=st.text_s)
-            if pid:
-                row_s.append(f"{st.sep}{pid}", style=st.muted)
-            if item.duration_s is not None and item.duration_s >= 1.0:
-                row_s.append(f"{st.sep}{_fmt_rollup_duration(item.duration_s)}", style=st.muted)
-        st.rows.append(_fit_line(row_s, st.cols))
-        return
-    if t_low in _SHELL_CMD_TOOL_NAMES:
-        fake_call = SandboxChildCall(
-            call_id=item.tool_use_id or item.item_id,
-            tool_name=item.tool_name,
-            server_name=item.server_name,
-            verb=item.verb,
-            subject=item.subject,
-            args=dict(item.args),
-            state=item.state,
-            started_at=item.started_at,
-            ended_at=item.ended_at,
-            duration_s=item.duration_s,
-        )
-        hc_standalone = _extract_call_hc(fake_call)
-        if hc_standalone is not None:
-            _flush_rollup_tool_shells(st)
-            if not _record_rollup_hc_call(
-                st, fake_call, hc_standalone, fallback_dur_s=item.duration_s
-            ):
-                st.exp_steps += 1
-                st.exp_dur_s += item.duration_s or 0.0
-        else:
-            raw_c = str(fake_call.args.get("command") or fake_call.args.get("cmd") or "").strip()
-            embedded_hc = extract_embedded_hc_commands(raw_c) if raw_c else []
-            if embedded_hc:
-                _flush_rollup_tool_shells(st)
-                _emit_rollup_shell_group(st, [fake_call], cell_dur_s=None, show_duration=False)
-                _record_rollup_hc_call(st, fake_call, embedded_hc, fallback_dur_s=item.duration_s)
-            else:
-                st.pending_tool_shells.append(fake_call)
-        return
-    _flush_rollup_tool_shells(st)
-    if t_low in _PROCESS_LIFE_TOOL_NAMES:
-        fake_proc = SandboxChildCall(
-            call_id=item.tool_use_id or item.item_id,
-            tool_name=item.tool_name,
-            server_name=item.server_name,
-            verb=item.verb,
-            subject=item.subject,
-            args=dict(item.args),
-            state=item.state,
-            started_at=item.started_at,
-            ended_at=item.ended_at,
-            duration_s=item.duration_s,
-        )
-        hc_proc = _extract_call_hc(fake_proc)
-        if hc_proc is not None:
-            if not _record_rollup_hc_call(st, fake_proc, hc_proc, fallback_dur_s=item.duration_s):
-                st.exp_steps += 1
-                st.exp_dur_s += item.duration_s or 0.0
-        else:
-            lbl_proc = _format_process_lifecycle_label(item, running=is_run)
-            _emit_rollup_external_call(st, lbl_proc, running=is_run, dur_s=item.duration_s)
-    elif item.verb in ("edit", "write") or t_low in _EDIT_TOOL_NAMES:
-        _flush_rollup_explore(st)
-        _flush_rollup_hc(st)
-        fe = item.file_edit
-        if fe is not None and fe.paths:
-            if len(fe.paths) == 1:
-                sf = _short_rollup_file(fe.paths[0]) or item.tool_name
-                _add_unique(st.edit_files, sf)
-                prev = st.edit_deltas.get(sf)
-                if prev is not None:
-                    st.edit_deltas[sf] = (
-                        fe.kind,
-                        prev[1] + fe.added_lines,
-                        prev[2] + fe.removed_lines,
-                    )
-                else:
-                    st.edit_deltas[sf] = (fe.kind, fe.added_lines, fe.removed_lines)
-            else:
-                for p in fe.paths:
-                    _add_unique(st.edit_files, _short_rollup_file(p) or item.tool_name)
-                st.edit_total_added += fe.added_lines
-                st.edit_total_removed += fe.removed_lines
-        else:
-            subjects = item.grouped_subjects or (
-                [item.subject] if item.subject else [item.tool_name]
-            )
-            for s in subjects:
-                sf = _short_rollup_file(s) or item.tool_name
-                _add_unique(st.edit_files, sf)
-                if fe is not None and len(subjects) == 1:
-                    st.edit_deltas[sf] = (fe.kind, fe.added_lines, fe.removed_lines)
-        st.edit_dur_s += item.duration_s or 0.0
-        if is_run:
-            st.edit_running = True
-    elif item.result_preview is not None:
-        lbl = _format_rollup_external_label(
-            item.tool_name, item.server_name, item.verb, item.subject
-        )
-        _emit_rollup_external_call(
-            st,
-            lbl,
-            running=is_run,
-            dur_s=item.duration_s,
-            result_preview=item.result_preview,
-        )
-    elif item.verb == "read" or t_low in _READ_TOOL_NAMES:
-        _flush_rollup_edits(st)
-        _flush_rollup_hc(st)
-        subjects = item.grouped_subjects or ([item.subject] if item.subject else [])
-        for s in subjects:
-            sf = _short_rollup_file(s)
-            if sf and sf.casefold() != t_low:
-                _add_unique(st.exp_files, sf)
-        st.exp_steps += 1
-        st.exp_dur_s += item.duration_s or 0.0
-        if is_run:
-            st.exp_running = "reading…"
-    elif item.verb in ("search", "fetch") or t_low in _SEARCH_TOOL_NAMES:
-        _flush_rollup_edits(st)
-        _flush_rollup_hc(st)
-        st.exp_searches += max(1, len(item.grouped_subjects))
-        st.exp_dur_s += item.duration_s or 0.0
-        if is_run:
-            st.exp_running = "searching…"
-    else:
-        lbl = _format_rollup_external_label(
-            item.tool_name, item.server_name, item.verb, item.subject
-        )
-        _emit_rollup_external_call(st, lbl, running=is_run, dur_s=item.duration_s)
-
-
-def _decorate_step_rows(
-    rows: list[Text],
-    *,
-    cols: int,
-    indent: int,
-    open_: bool,
-    has_body: bool,
-    active: bool,
-    focused: bool,
-    g: GlyphSet,
-    no_color: bool,
-) -> list[Text]:
-    """Prefix row 0 with ``›``/space + ``▸``/``▾``/space; align continuation rows under the glyph."""
-    chev_style = resolve_style("role.peer_strong" if active else "role.peer", no_color=no_color)
-    focus_style = resolve_style("focus", no_color=no_color)
-    pad_left = " " * indent
-    cont_pad = " " * (indent + 3)
-    decorated: list[Text] = []
-    for idx, r in enumerate(rows):
-        body = r[2:] if r.plain.startswith("  ") else (r[1:] if r.plain.startswith(" ") else r)
-        line = Text()
-        if idx == 0:
-            if indent:
-                line.append(pad_left)
-            if focused:
-                line.append(g.menu_cursor, style=focus_style)
-            else:
-                line.append(" ")
-            if has_body:
-                line.append(f"{g.expand_open if open_ else g.expand_closed} ", style=chev_style)
-            else:
-                line.append("  ")
-        else:
-            line.append(cont_pad)
-        line.append_text(body)
-        decorated.append(_fit_line(line, cols))
-    return decorated
-
-
-def _step_has_body(item: TranscriptItem) -> bool:
-    """Return True only when expanding ``item`` actually reveals a body."""
-    if isinstance(item, ReasoningItem):
-        return bool(item.text.strip())
-    if isinstance(item, SandboxCellItem):
-        return bool(
-            item.code.strip()
-            or item.calls
-            or item.batches
-            or item.stdout_text.strip()
-            or item.return_preview
-            or item.error_traceback
-            or item.error_headline
-        )
-    if isinstance(item, ToolRowItem):
-        return bool(
-            (item.file_edit is not None and bool(item.file_edit.diff_lines))
-            or tool_row_body_text(item)
-        )
-    if isinstance(item, SubagentGroupItem):
-        return bool(item.rows)
-    return False
-
-
-def _thought_step_row(
-    item: ReasoningItem,
-    *,
-    cols: int,
-    tick: int,
-    g: GlyphSet,
-    no_color: bool,
-    open_: bool = False,
-) -> Text:
-    ascii_mode = g is ASCII_GLYPHS
-    sep = " . " if ascii_mode else " · "
-    muted = resolve_style("muted", no_color=no_color)
-    muted_emph = resolve_style("muted_emph", no_color=no_color)
-    run_s = resolve_style("state.running", no_color=no_color)
-    clean_sum = item.summary_line.replace("**", "").strip() if item.summary_line else ""
-    row = Text(" ")
-    if item.streaming:
-        spin_frames = g.spinner_frames or (g.running,)
-        active_glyph = spin_frames[tick % len(spin_frames)]
-        row.append(f"{active_glyph} ", style=run_s)
-        row.append("thinking..." if ascii_mode else "thinking…", style=muted)
-        if clean_sum and not open_:
-            row.append(sep, style=muted)
-            row.append(clean_sum, style=muted_emph)
-    else:
-        row.append(f"{g.thought} ", style=muted)
-        dur = (
-            (
-                _fmt_rollup_duration(item.duration_s)
-                if item.duration_s >= 1.0
-                else _fmt_duration(item.duration_s, omit_tiny=True)
-            )
-            if item.duration_s is not None
-            else ""
-        )
-        row.append(f"thought {dur}" if dur else "thought", style=muted)
-        if clean_sum and not open_:
-            row.append(sep, style=muted)
-            row.append(clean_sum, style=muted_emph)
-        if item.token_count:
-            row.append(f"{sep}{_fmt_tokens(item.token_count)} tok", style=muted)
-    return _fit_line(row, cols)
-
-
-def render_step_rows(
-    item: ReasoningItem | SandboxCellItem | ToolRowItem,
-    *,
-    cols: int,
-    depth: int = 0,
-    open_: bool = False,
-    interactive: bool = True,
-    active: bool = False,
-    focused: bool = False,
-    tick: int = 0,
-    glyphs: GlyphSet | None = None,
-    no_color: bool | None = None,
-) -> list[Text]:
-    """Single unified sympathetic machinery header for Reasoning, Sandbox, and Tool steps."""
-    is_no_color = no_color_enabled() if no_color is None else no_color
-    g = glyphs or resolve_glyph_set()
-    indent = max(0, 2 * depth)
-    inner_cols = max(16, cols - indent - 3) if interactive else cols
-    if isinstance(item, ReasoningItem):
-        rows = [
-            _thought_step_row(
-                item,
-                cols=inner_cols,
-                tick=tick,
-                g=g,
-                no_color=is_no_color,
-                open_=open_,
-            )
-        ]
-        has_body = bool(item.text.strip())
-    else:
-        rows = render_minimal_machinery_rollup(
-            [item],
-            cols=inner_cols,
-            tick=tick,
-            glyphs=g,
-            no_color=is_no_color,
-            cmd_max=48,
-        )
-        if not rows:
-            fallback = Text(" ")
-            fallback.append(
-                f"{g.done} ", style=resolve_style("state.ok_tick", no_color=is_no_color)
-            )
-            fallback.append(
-                getattr(item, "tool_name", "step") or "step",
-                style=resolve_style("muted", no_color=is_no_color),
-            )
-            rows = [_fit_line(fallback, inner_cols)]
-        has_body = _step_has_body(item)
-    if not interactive:
-        return rows
-    return _decorate_step_rows(
-        rows,
-        cols=cols,
-        indent=indent,
-        open_=open_,
-        has_body=has_body,
-        active=active,
-        focused=focused,
-        g=g,
-        no_color=is_no_color,
-    )
-
-
-def render_minimal_machinery_rollup(
-    items: Sequence[TranscriptItem],
-    *,
-    cols: int,
-    tick: int = 0,
-    glyphs: GlyphSet | None = None,
-    no_color: bool | None = None,
-    interactive: bool = False,
-    active: bool = False,
-    focused: bool = False,
-    cmd_max: int = 28,
-) -> list[Text]:
-    """Coalesce consecutive thought/read/compute hops into 1 exploration line while keeping
-    mutations (`edit`/`write`), `shell` commands, external MCP/delegations, and errors explicit.
-
-    When ``interactive=True`` (used by the workbench ``MinimalRollupWidget``), prepends an
-    ANSI-16 disclosure chevron handle (``▸`` in unicode mode, ``>`` in ASCII mode) on the
-    first row and aligns continuation rows underneath it.
-    """
-    is_no_color = no_color_enabled() if no_color is None else no_color
-    g = glyphs or resolve_glyph_set()
-    ascii_mode = g is ASCII_GLYPHS
-    spin_frames = g.spinner_frames or (g.running,)
-    inner_cols = max(16, cols - 2) if interactive else cols
-    st = _MinimalRollupState(
-        cols=inner_cols,
-        glyphs=g,
-        ascii_mode=ascii_mode,
-        sep=" . " if ascii_mode else " · ",
-        active_glyph=spin_frames[tick % len(spin_frames)],
-        hc_glyph="*" if ascii_mode else "◈",
-        muted=resolve_style("muted", no_color=is_no_color),
-        text_s=resolve_style("text", no_color=is_no_color),
-        peer_s=resolve_style("role.peer", no_color=is_no_color),
-        ok_s=resolve_style("state.ok_tick", no_color=is_no_color),
-        run_s=resolve_style("state.running", no_color=is_no_color),
-        fail_s=resolve_style("state.fail", no_color=is_no_color),
-        no_color=is_no_color,
-        cmd_max=cmd_max,
-    )
-
-    thought_streaming_summary: str | None = None
-    for item in items:
-        if isinstance(item, ReasoningItem):
-            if item.streaming:
-                clean_sum = item.summary_line.replace("**", "").strip() if item.summary_line else ""
-                thought_streaming_summary = (
-                    f"thinking{st.sep}{clean_sum}" if clean_sum else "thinking…"
-                )
-            elif item.duration_s is not None and item.duration_s >= 0.5:
-                st.exp_dur_s += item.duration_s
-            continue
-
-        thought_streaming_summary = None
-        if isinstance(item, SandboxCellItem):
-            _flush_rollup_tool_shells(st)
-            _process_rollup_sandbox_cell(st, item)
-        elif isinstance(item, ToolRowItem):
-            _process_rollup_tool_row(st, item)
-        elif isinstance(item, SubagentGroupItem):
-            _flush_rollup_tool_shells(st)
-            _flush_rollup_explore(st)
-            _flush_rollup_edits(st)
-            _flush_rollup_hc(st)
-            st.rows.append(
-                render_subagent_minimal_row(
-                    item,
-                    cols=st.cols,
-                    tick=tick,
-                    glyphs=g,
-                    no_color=is_no_color,
-                )
-            )
-
-    _flush_rollup_tool_shells(st)
-    _flush_rollup_explore(st)
-    _flush_rollup_edits(st)
-    _flush_rollup_hc(st)
-
-    if not st.rows and thought_streaming_summary:
-        t_row = Text("  ")
-        t_row.append(f"{st.active_glyph} ", style=st.run_s)
-        t_row.append(thought_streaming_summary, style=st.muted)
-        st.rows.append(_fit_line(t_row, st.cols))
-
-    if not interactive or not st.rows:
-        return st.rows
-
-    return _decorate_step_rows(
-        st.rows,
-        cols=cols,
-        indent=0,
-        open_=False,
-        has_body=True,
-        active=active,
-        focused=focused,
-        g=g,
-        no_color=is_no_color,
-    )
-
-
-def render_minimal_rollup_expanded_header(
-    items: Sequence[TranscriptItem],
-    *,
-    cols: int,
-    glyphs: GlyphSet | None = None,
-    no_color: bool | None = None,
-    active: bool = False,
-    focused: bool = False,
-) -> Text:
-    """Render the clickable/focusable expanded group header above unrolled minimal-mode items."""
-    is_no_color = no_color_enabled() if no_color is None else no_color
-    g = glyphs or resolve_glyph_set()
-    ascii_mode = g is ASCII_GLYPHS
-    sep = " . " if ascii_mode else " · "
-
-    n_steps = len(items)
-    step_label = f"{n_steps} {'step' if n_steps == 1 else 'steps'}"
-    total_dur = sum(float(getattr(it, "duration_s", None) or 0.0) for it in items)
-    summary = (
-        f"{step_label}{sep}{_fmt_rollup_duration(total_dur)}" if total_dur >= 0.05 else step_label
-    )
-
-    chev_style = resolve_style("role.peer_strong" if active else "role.peer", no_color=is_no_color)
-    focus_style = resolve_style("focus", no_color=is_no_color)
-    rule_style = resolve_style("structure", no_color=is_no_color)
-    action_style = resolve_style("link" if active else "muted", no_color=is_no_color)
-
-    out = Text()
-    if focused:
-        out.append(g.menu_cursor, style=focus_style)
-    else:
-        out.append(" ")
-    out.append(f"{g.expand_open} ", style=chev_style)
-    out.append(summary, style=chev_style)
-    out.append(f" {g.turn_rule} ", style=rule_style)
-    out.append("collapse", style=action_style)
-    return _fit_line(out, cols)
-
-
-def render_minimal_peer_row(
-    item: PeerReportItem,
-    *,
-    cols: int,
-    expanded: bool = False,
-    active: bool = False,
-    focused: bool = False,
-    glyphs: GlyphSet | None = None,
-    no_color: bool | None = None,
-) -> Text:
-    """Render a minimal-mode inline chevron row/header for ``PeerCardWidget``."""
-    is_no_color = no_color_enabled() if no_color is None else no_color
-    g = glyphs or resolve_glyph_set()
-    ascii_mode = g is ASCII_GLYPHS
-    sep = " . " if ascii_mode else " · "
-    hc_glyph = getattr(g, "hc_peer", "*" if ascii_mode else "◈")
-
-    chev_style = resolve_style("role.peer_strong" if active else "role.peer", no_color=is_no_color)
-    peer_style = resolve_style("role.peer", no_color=is_no_color)
-    focus_style = resolve_style("focus", no_color=is_no_color)
-    muted_style = resolve_style("muted", no_color=is_no_color)
-    rule_style = resolve_style("structure", no_color=is_no_color)
-    action_style = resolve_style("link" if active else "muted", no_color=is_no_color)
-
-    raw_lines = item.body.strip().splitlines()
-    n_lines = len(raw_lines)
-    sender_label = f"hc{sep}{item.sender}"
-
-    out = Text()
-    if focused:
-        out.append(g.menu_cursor, style=focus_style)
-    else:
-        out.append(" ")
-
-    if expanded:
-        out.append(f"{g.expand_open} ", style=chev_style)
-        out.append(f"{hc_glyph} ", style=peer_style)
-        out.append(sender_label, style=chev_style)
-        if n_lines > 0:
-            line_word = "line" if n_lines == 1 else "lines"
-            out.append(f"{sep}{n_lines} {line_word}", style=muted_style)
-        out.append(f" {g.turn_rule} ", style=rule_style)
-        out.append("collapse", style=action_style)
-        return _fit_line(out, cols)
-
-    out.append(f"{g.expand_closed} ", style=chev_style)
-    out.append(f"{hc_glyph} ", style=peer_style)
-    out.append(sender_label, style=peer_style)
-
-    first_non_empty = next((ln.strip() for ln in raw_lines if ln.strip()), "")
-    preview = (item.summary_line or "").strip() or first_non_empty
-    suffix = ""
-    if n_lines > 1:
-        extra = n_lines - 1
-        suffix = f" (+{extra} {'line' if extra == 1 else 'lines'})"
-
-    safe_cols = max(1, cols)
-    if preview:
-        prefix_len = cell_len(out.plain) + 2
-        suffix_len = cell_len(suffix)
-        avail_for_preview = safe_cols - prefix_len - suffix_len
-        if avail_for_preview >= 6:
-            fitted_preview = truncate_text_cells(
-                Text(preview, style=muted_style), avail_for_preview
-            )
-            out.append("  ", style=muted_style)
-            out.append_text(fitted_preview)
-            if suffix:
-                out.append(suffix, style=muted_style)
-        else:
-            out.append(f"  {preview}", style=muted_style)
-            if suffix:
-                out.append(suffix, style=muted_style)
-    elif suffix:
-        out.append(suffix, style=muted_style)
-
-    return _fit_line(out, safe_cols)
-
-
-# ----------------------------------------------------------------------
-# ANSI-16 Exporter
-# ----------------------------------------------------------------------
-
 
 def export_ansi16_lines(
     texts: Sequence[Text],
@@ -4779,10 +2135,14 @@ def render_compaction_notice_lines(
     sep = " . " if ascii_mode else " · "
     arrow = "->" if ascii_mode else "→"
     dash = "-" if ascii_mode else "—"
-    muted = resolve_style("muted", no_color=is_no_color)
+    yellow_bold = resolve_style("state.attention", no_color=is_no_color)
+    yellow = resolve_style("role.system", no_color=is_no_color)
+    yellow_dim = resolve_style("state.warn_dim", no_color=is_no_color)
 
     if delta is None:
-        fallback = Text(f" {g.compacted} {item.message}", style=muted)
+        fallback = Text()
+        fallback.append(f"{g.compacted} ", style=yellow_bold)
+        fallback.append(item.message, style=yellow)
         return [_fit_line(fallback, cols)]
 
     before_pct: float | None = (
@@ -4794,43 +2154,35 @@ def render_compaction_notice_lines(
         else None
     )
 
-    line1 = Text(" ")
-    line1.append(f"{g.compacted} ", style=muted)
-    line1.append("compacted", style=muted)
+    line1 = Text()
+    line1.append(f"{g.compacted} ", style=yellow_bold)
+    line1.append("compacted", style=yellow_bold)
     if delta.native:
-        line1.append(f"{sep}provider checkpoint", style=muted)
+        line1.append(f"{sep}provider checkpoint", style=yellow)
         if before_pct is not None:
-            line1.append(f"{sep}ctx ", style=muted)
             line1.append(
-                f"{int(round(before_pct))}%",
-                style=_ctx_threshold_style(before_pct, no_color=is_no_color),
+                f"{sep}ctx {int(round(before_pct))}% {arrow} {dash}",
+                style=yellow,
             )
-            line1.append(f" {arrow} {dash}", style=muted)
         if delta.checkpoint_bytes is not None:
             kb = max(1, int(round(delta.checkpoint_bytes / 1024.0)))
-            line1.append(f"{sep}{kb} KB encrypted", style=muted)
+            line1.append(f"{sep}{kb} KB encrypted", style=yellow_dim)
     else:
         if before_pct is not None and after_pct is not None:
-            line1.append(f"{sep}ctx ", style=muted)
             line1.append(
-                f"{int(round(before_pct))}%",
-                style=_ctx_threshold_style(before_pct, no_color=is_no_color),
-            )
-            line1.append(f" {arrow} ", style=muted)
-            line1.append(
-                f"{int(round(after_pct))}%",
-                style=_ctx_threshold_style(after_pct, no_color=is_no_color),
+                f"{sep}ctx {int(round(before_pct))}% {arrow} {int(round(after_pct))}%",
+                style=yellow,
             )
         if delta.tokens_after is not None and delta.tokens_before > delta.tokens_after:
             saved = delta.tokens_before - delta.tokens_after
-            line1.append(f"{sep}saved {_fmt_tokens(saved)} tok", style=muted)
+            line1.append(f"{sep}saved {_fmt_tokens(saved)} tok", style=yellow_dim)
 
     if delta.messages_before or delta.messages_after:
         line1.append(
-            f"{sep}{delta.messages_before} {arrow} {delta.messages_after} msgs", style=muted
+            f"{sep}{delta.messages_before} {arrow} {delta.messages_after} msgs", style=yellow_dim
         )
     if delta.strategy and cols >= 90:
-        line1.append(f"{sep}via {delta.strategy}", style=muted)
+        line1.append(f"{sep}via {delta.strategy}", style=yellow_dim)
 
     out = [_fit_line(line1, cols)]
 
@@ -4847,7 +2199,7 @@ def render_compaction_notice_lines(
                 f" {int(round(before_pct))}%",
                 style=_ctx_threshold_style(before_pct, no_color=is_no_color),
             )
-        line2.append(f"  {arrow}  ", style=muted)
+        line2.append(f"  {arrow}  ", style=yellow_dim)
         line2.append_text(
             _render_compaction_bar(
                 after_pct, width=bar_w, ascii_mode=ascii_mode, no_color=is_no_color
@@ -4859,9 +2211,9 @@ def render_compaction_notice_lines(
                 style=_ctx_threshold_style(after_pct, no_color=is_no_color),
             )
         elif delta.native:
-            line2.append(f" {dash}", style=muted)
+            line2.append(f" {dash}", style=yellow_dim)
         if delta.archive_file:
-            line2.append(f"{sep}archived {delta.archive_file}", style=muted)
+            line2.append(f"{sep}archived {delta.archive_file}", style=yellow_dim)
         out.append(_fit_line(line2, cols))
 
     return out

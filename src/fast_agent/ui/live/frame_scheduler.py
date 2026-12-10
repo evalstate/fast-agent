@@ -15,6 +15,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
+_MAX_OVERRUN_INTERVAL_S = 0.1
+
+
 class FrameScheduler:
     """Coalesce rapid ``mark_dirty()`` calls into at most one render per ``interval_s``."""
 
@@ -26,15 +29,20 @@ class FrameScheduler:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._render_callback = render_callback
-        self._interval_s = max(0.0, float(interval_s))
+        self._min_interval_s = max(0.0, float(interval_s))
         self._clock = clock
         self._dirty: bool = False
         self._last_flush_at: float | None = None
+        self._last_render_duration: float = 0.0
         self._handle: asyncio.Handle | None = None
 
     @property
     def is_dirty(self) -> bool:
         return self._dirty
+
+    @property
+    def last_render_duration(self) -> float:
+        return self._last_render_duration
 
     def mark_dirty(self) -> None:
         """Mark the frame dirty and schedule an async flush if a loop is running.
@@ -54,20 +62,32 @@ class FrameScheduler:
             delay = 0.0
         else:
             now = self._clock()
-            delay = max(0.0, (self._last_flush_at + self._interval_s) - now)
+            pacing_interval = max(
+                self._min_interval_s,
+                min(_MAX_OVERRUN_INTERVAL_S, 2.0 * self._last_render_duration),
+            )
+            delay = max(0.0, (self._last_flush_at + pacing_interval) - now)
 
         if delay <= 0.0:
             self._handle = loop.call_soon(self._on_timer)
         else:
             self._handle = loop.call_later(delay, self._on_timer)
 
+    def _invoke_render(self) -> None:
+        started_at = self._clock()
+        try:
+            self._render_callback()
+        finally:
+            finished_at = self._clock()
+            self._last_flush_at = finished_at
+            self._last_render_duration = max(0.0, finished_at - started_at)
+
     def _on_timer(self) -> None:
         self._handle = None
         if not self._dirty:
             return
         self._dirty = False
-        self._last_flush_at = self._clock()
-        self._render_callback()
+        self._invoke_render()
 
     def flush_now(self) -> bool:
         """Cancel any pending timer, clear dirty state, and render immediately."""
@@ -75,9 +95,17 @@ class FrameScheduler:
             self._handle.cancel()
             self._handle = None
         self._dirty = False
-        self._last_flush_at = self._clock()
-        self._render_callback()
+        self._invoke_render()
         return True
+
+    def note_rendered(self, duration: float = 0.0) -> None:
+        """Record a synchronous external render so pending and subsequent flushes are paced."""
+        if self._handle is not None:
+            self._handle.cancel()
+            self._handle = None
+        self._dirty = False
+        self._last_flush_at = self._clock()
+        self._last_render_duration = max(0.0, float(duration))
 
     def flush_if_dirty(self) -> bool:
         """Render immediately only if dirty; otherwise cancel any stale handle."""

@@ -17,7 +17,12 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
 
-from fast_agent.ui.live.markdown import _FENCE_OPEN_RE
+from fast_agent.ui.live.markdown import (
+    _FENCE_OPEN_RE,
+    _REF_DEF_RE,
+    _find_explicit_ref_keys_in_line,
+    extract_markdown_link_refs,
+)
 from fast_agent.ui.live.model import (
     AssistantProseItem,
     ImageBlockItem,
@@ -34,6 +39,7 @@ from fast_agent.ui.live.model import (
     UserPromptItem,
 )
 from fast_agent.ui.live.renderers import (
+    IncrementalProseTailCache,
     current_spinner_tick,
     is_minimal_machinery_item,
     render_assistant_turn_header,
@@ -57,7 +63,9 @@ from fast_agent.ui.live.styles import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
+
+_INLINE_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 
 # Terminal control sequences (strictly primary screen, zero alt-screen, zero CSI 2J, zero mouse).
 BSU = "\x1b[?2026h"
@@ -97,24 +105,37 @@ def measure_physical_rows(line: str, cols: int, *, autowrap: bool = True) -> int
     return ((visible_cells - 1) // cols) + 1
 
 
+_ANSI16_CONSOLES: dict[bool, tuple[Console, io.StringIO]] = {}
+
+
 def render_text_ansi16(text: Text, *, no_color: bool = False) -> str:
     """Serialize a Rich ``Text`` strictly to ANSI-16 SGR with zero 24-bit RGB and zero padding."""
     if not text.plain:
         return ""
     if no_color and not text.spans and not text.style:
         return text.plain
-    buf = io.StringIO()
-    console = Console(
-        file=buf,
-        color_system=None if no_color else "standard",
-        force_terminal=not no_color,
-        no_color=no_color,
-        width=100_000,
-        legacy_windows=False,
-        soft_wrap=True,
-    )
-    console.print(text, end="", overflow="ignore", crop=False)
-    return buf.getvalue()
+    key = bool(no_color)
+    cached = _ANSI16_CONSOLES.get(key)
+    if cached is None:
+        buf = io.StringIO()
+        console = Console(
+            file=buf,
+            color_system=None if key else "standard",
+            force_terminal=not key,
+            no_color=key,
+            width=100_000,
+            legacy_windows=False,
+            soft_wrap=True,
+        )
+        _ANSI16_CONSOLES[key] = (console, buf)
+    else:
+        console, buf = cached
+    try:
+        console.print(text, end="", overflow="ignore", crop=False)
+        return buf.getvalue()
+    finally:
+        buf.seek(0)
+        buf.truncate(0)
 
 
 def _is_item_sealed(item: TranscriptItem) -> bool:
@@ -180,17 +201,27 @@ class PrimaryStreamRenderer:
         self._cursor_row_offset: int = 0
         self._cursor_hidden: bool = False
         self._last_tail_lines: list[TailLine] = []
+        self._last_rendered_rows: list[tuple[str, bool, int]] = []
+        self._last_frame_geometry: tuple[int, int] | None = None
         self._last_hide_cursor: bool = False
+        self._chrome_line_memo: dict[
+            int, tuple[Text, int, int, int, bool, object, TailLine]
+        ] = {}
 
         # Permanent scrollback commit tracking (O(active uncommitted) cursors)
         self._committed_item_ids: set[str] = set()
         self._partial_prose_chars: dict[str, int] = {}
+        self._committed_prose_prefixes: dict[str, str] = {}
+        self._prose_scan_state: dict[str, tuple[str, str, int, bool, int, int]] = {}
+        self._active_prose_tail_caches: dict[str, IncrementalProseTailCache] = {}
         self._committed_turn_headers: set[str] = set()
         self._last_header_model: str = ""
         self._has_committed_anything: bool = False
         self._last_commit_kind: Literal["none", "closed_step", "open_step", "other"] = "none"
         self._committed_pre_turn_count: int = 0
+        self._pruned_pre_turn_count: int = 0
         self._first_uncommitted_turn_idx: int = 0
+        self._pruned_turn_count: int = 0
         self._last_committed_turn_id: str | None = None
         self._cursor_store: SessionActivityStore | None = None
 
@@ -243,6 +274,35 @@ class PrimaryStreamRenderer:
         safe_cols = max(1, self._last_cols - 1) if self._last_cols > 1 else 1
         truncated = truncate_text_cells(safe, safe_cols)
         return (render_text_ansi16(truncated, no_color=self._no_color), True)
+
+    def _render_chrome_cached(self, text: Text) -> TailLine:
+        obj_id = id(text)
+        plain_len = len(text.plain)
+        span_len = len(text._spans)
+        cached = self._chrome_line_memo.get(obj_id)
+        if (
+            cached is not None
+            and cached[0] is text
+            and cached[1] == plain_len
+            and cached[2] == span_len
+            and cached[3] == self._last_cols
+            and cached[4] == self._no_color
+            and cached[5] is render_text_ansi16
+        ):
+            return cached[6]
+        rendered = self._render_chrome(text)
+        if len(self._chrome_line_memo) >= 256:
+            self._chrome_line_memo.pop(next(iter(self._chrome_line_memo)))
+        self._chrome_line_memo[obj_id] = (
+            text,
+            plain_len,
+            span_len,
+            self._last_cols,
+            self._no_color,
+            render_text_ansi16,
+            rendered,
+        )
+        return rendered
 
     def _render_image_scrollback_lines(self, item: ImageBlockItem) -> list[str]:
         """Render an inline terminal image (Kitty TGP, Sixel, or Halfcell) into primary scrollback."""
@@ -360,8 +420,28 @@ class PrimaryStreamRenderer:
 
         return lines
 
-    def _format_active_item_tail(self, item: TranscriptItem) -> list[TailLine]:
-        """Render an unsealed item into resize-safe single-row tail lines (under ``?7l``)."""
+    def _format_active_item_tail(
+        self,
+        item: TranscriptItem,
+        *,
+        extra_link_refs: Mapping[str, str] | None = None,
+    ) -> list[Text]:
+        """Collect an unsealed item's tail lines as Rich ``Text`` (serialized after capping)."""
+        if isinstance(item, AssistantProseItem):
+            cache = self._active_prose_tail_caches.get(item.item_id)
+            if cache is None:
+                cache = IncrementalProseTailCache()
+                self._active_prose_tail_caches[item.item_id] = cache
+            fast_lines = cache.render_tail_lines(
+                item,
+                cols=self._last_cols,
+                glyphs=self._glyphs,
+                no_color=self._no_color,
+                extra_link_refs=extra_link_refs,
+            )
+            if fast_lines is not None:
+                return fast_lines
+
         parts = render_item_parts(
             item,
             cols=self._last_cols,
@@ -371,15 +451,15 @@ class PrimaryStreamRenderer:
             tick=self._spinner_tick,
             no_color=self._no_color,
             show_chevron=False,
+            extra_link_refs=extra_link_refs,
         )
-        out: list[TailLine] = []
+        out: list[Text] = []
         for part in parts:
             safe = _sanitize_text_object(part.text)
             if part.kind == "chrome":
-                out.append(self._render_chrome(safe))
+                out.append(safe)
             else:
-                for subline in safe.split("\n"):
-                    out.append(self._render_chrome(subline))
+                out.extend(safe.split("\n"))
         return out
 
     def _is_closed_step_item(self, item: TranscriptItem) -> bool:
@@ -410,11 +490,9 @@ class PrimaryStreamRenderer:
 
     @staticmethod
     def _is_command_turn(turn_id: str | None, turn_obj: TurnRecord | None) -> bool:
-        return bool(
-            (turn_obj is not None and getattr(turn_obj, "is_command_turn", False))
-            or (turn_obj is not None and getattr(turn_obj, "kind", None) == "command")
-            or (turn_id and str(turn_id).startswith("cmdturn-"))
-        )
+        if turn_obj is not None:
+            return turn_obj.is_command_turn
+        return bool(turn_id and turn_id.startswith("cmdturn-"))
 
     @staticmethod
     def _turn_info_for_item(
@@ -434,6 +512,117 @@ class PrimaryStreamRenderer:
         )
         return turn_id, turn_obj, agent_name
 
+    def _evict_item_transient_caches(self, item_id: str) -> None:
+        self._prose_scan_state.pop(item_id, None)
+        self._active_prose_tail_caches.pop(item_id, None)
+
+    def _record_committed_prose_prefix(self, item_id: str, prefix: str) -> None:
+        self._committed_prose_prefixes[item_id] = prefix
+        self._partial_prose_chars[item_id] = len(prefix)
+
+    def _clear_committed_prose_prefix(self, item_id: str) -> None:
+        self._committed_prose_prefixes.pop(item_id, None)
+        self._partial_prose_chars.pop(item_id, None)
+
+    @staticmethod
+    def _match_rewritten_image_prefix(prefix: str, current_md: str) -> int | None:
+        if "![" not in prefix or not current_md:
+            return None
+        parts: list[str] = []
+        pos = 0
+        saw_img = False
+        for m in _INLINE_MD_IMAGE_RE.finditer(prefix):
+            saw_img = True
+            lit = prefix[pos : m.start()]
+            if pos == 0 and lit != lit.lstrip():
+                parts.append(r"\s*" + re.escape(lit.lstrip()))
+            else:
+                parts.append(re.escape(lit))
+            raw_alt = m.group(1)
+            clean_alt = raw_alt.strip()
+            if clean_alt:
+                alt_alts = (
+                    re.escape(clean_alt)
+                    if raw_alt == clean_alt
+                    else f"(?:{re.escape(raw_alt)}|{re.escape(clean_alt)})"
+                )
+                parts.append(rf"!?\[{alt_alts}\]\([^)\n]+\)")
+            else:
+                parts.append(r"!?\[[^\n\]]*\]\([^)\n]+\)")
+            pos = m.end()
+        if not saw_img:
+            return None
+        parts.append(re.escape(prefix[pos:]))
+        mm = re.match("".join(parts), current_md)
+        return mm.end() if mm is not None else None
+
+    def _resolve_committed_prose_offset(self, item_id: str, current_md: str) -> int:
+        prefix = self._committed_prose_prefixes.get(item_id)
+        if prefix is None:
+            raw_off = self._partial_prose_chars.get(item_id, 0)
+            return max(0, min(raw_off, len(current_md)))
+        if not prefix:
+            return 0
+        if current_md.startswith(prefix):
+            return len(prefix)
+        if not current_md:
+            self._clear_committed_prose_prefix(item_id)
+            self._evict_item_transient_caches(item_id)
+            return 0
+
+        img_end = self._match_rewritten_image_prefix(prefix, current_md)
+        if img_end is not None:
+            self._record_committed_prose_prefix(item_id, current_md[:img_end])
+            self._evict_item_transient_caches(item_id)
+            return img_end
+
+        stripped_prefix = prefix.lstrip()
+        if stripped_prefix:
+            cur_lead = len(current_md) - len(current_md.lstrip())
+            if current_md[cur_lead:].startswith(stripped_prefix):
+                new_off = cur_lead + len(stripped_prefix)
+                self._record_committed_prose_prefix(item_id, current_md[:new_off])
+                self._evict_item_transient_caches(item_id)
+                return new_off
+
+            last_para = prefix.rstrip("\n").rsplit("\n\n", 1)[-1].strip()
+            if last_para:
+                search_limit = min(len(current_md), len(prefix) * 2 + 128)
+                scan_pos = 0
+                while True:
+                    nn = current_md.find("\n\n", scan_pos, search_limit)
+                    if nn == -1:
+                        break
+                    cand_end = nn + 2
+                    cand_body = current_md[:nn]
+                    cand_last_para = cand_body.rsplit("\n\n", 1)[-1].strip()
+                    if cand_last_para == last_para:
+                        self._record_committed_prose_prefix(item_id, current_md[:cand_end])
+                        self._evict_item_transient_caches(item_id)
+                        return cand_end
+                    if len(last_para) >= 16 and cand_last_para.endswith(last_para[-16:]):
+                        cand_prefix = current_md[:cand_end]
+                        lcp = 0
+                        max_c = min(len(prefix), len(cand_prefix))
+                        while lcp < max_c and prefix[lcp] == cand_prefix[lcp]:
+                            lcp += 1
+                        lcs = 0
+                        while (
+                            lcs < (max_c - lcp)
+                            and prefix[len(prefix) - 1 - lcs]
+                            == cand_prefix[len(cand_prefix) - 1 - lcs]
+                        ):
+                            lcs += 1
+                        if (lcp + lcs) >= 0.6 * max(1, max_c):
+                            self._record_committed_prose_prefix(item_id, current_md[:cand_end])
+                            self._evict_item_transient_caches(item_id)
+                            return cand_end
+                    scan_pos = cand_end
+
+        self._clear_committed_prose_prefix(item_id)
+        self._evict_item_transient_caches(item_id)
+        return 0
+
     def _advance_commit_cursors(self, store: SessionActivityStore) -> None:
         pre_notices = store.pre_turn_notices
         while (
@@ -441,6 +630,14 @@ class PrimaryStreamRenderer:
             and pre_notices[self._committed_pre_turn_count].item_id in self._committed_item_ids
         ):
             self._committed_pre_turn_count += 1
+
+        # Keep the immediately preceding notice as boundary sentinel; prune older ones.
+        target_pre_prune = max(0, self._committed_pre_turn_count - 1)
+        while self._pruned_pre_turn_count < target_pre_prune:
+            old_nid = pre_notices[self._pruned_pre_turn_count].item_id
+            self._committed_item_ids.discard(old_nid)
+            self._evict_item_transient_caches(old_nid)
+            self._pruned_pre_turn_count += 1
 
         turns = store.turns
         while self._first_uncommitted_turn_idx < len(turns):
@@ -453,37 +650,71 @@ class PrimaryStreamRenderer:
             else:
                 break
 
+        # Keep the most recently committed turn as boundary sentinel; prune older turns.
+        target_turn_prune = max(0, self._first_uncommitted_turn_idx - 1)
+        while self._pruned_turn_count < target_turn_prune:
+            old_turn = turns[self._pruned_turn_count]
+            self._committed_turn_headers.discard(old_turn.turn_id)
+            for it in old_turn.items:
+                self._committed_item_ids.discard(it.item_id)
+                self._committed_turn_headers.discard(f"{old_turn.turn_id}:{it.item_id}")
+                self._clear_committed_prose_prefix(it.item_id)
+                self._evict_item_transient_caches(it.item_id)
+            self._pruned_turn_count += 1
+
     def _sync_commit_cursors(self, store: SessionActivityStore) -> None:
         if self._cursor_store is not store:
             self._committed_pre_turn_count = 0
+            self._pruned_pre_turn_count = 0
             self._first_uncommitted_turn_idx = 0
+            self._pruned_turn_count = 0
             self._last_committed_turn_id = None
             self._cursor_store = store
 
         pre_notices = store.pre_turn_notices
+        turns = store.turns
+        if not pre_notices and not turns:
+            self._committed_pre_turn_count = 0
+            self._pruned_pre_turn_count = 0
+            self._first_uncommitted_turn_idx = 0
+            self._pruned_turn_count = 0
+            self._last_committed_turn_id = None
+            self._committed_item_ids.clear()
+            self._committed_turn_headers.clear()
+            self._partial_prose_chars.clear()
+            self._committed_prose_prefixes.clear()
+            self._prose_scan_state.clear()
+            self._active_prose_tail_caches.clear()
+            return
+
         if len(pre_notices) < self._committed_pre_turn_count or (
             self._committed_pre_turn_count > 0
             and pre_notices[self._committed_pre_turn_count - 1].item_id
             not in self._committed_item_ids
         ):
             self._committed_pre_turn_count = 0
+            self._pruned_pre_turn_count = 0
 
-        turns = store.turns
         if len(turns) < self._first_uncommitted_turn_idx:
             self._first_uncommitted_turn_idx = 0
+            self._pruned_turn_count = 0
             self._last_committed_turn_id = None
         elif self._first_uncommitted_turn_idx > 0:
             prev_turn = turns[self._first_uncommitted_turn_idx - 1]
             if (
-                prev_turn.ended_at is None
-                or (
-                    self._last_committed_turn_id is not None
-                    and prev_turn.turn_id != self._last_committed_turn_id
-                )
-                or (prev_turn.items and prev_turn.items[0].item_id not in self._committed_item_ids)
-            ):
+                self._last_committed_turn_id is not None
+                and prev_turn.turn_id != self._last_committed_turn_id
+            ) or (prev_turn.items and prev_turn.items[0].item_id not in self._committed_item_ids):
                 self._first_uncommitted_turn_idx = 0
+                self._pruned_turn_count = 0
                 self._last_committed_turn_id = None
+            elif prev_turn.ended_at is None:
+                self._first_uncommitted_turn_idx -= 1
+                self._last_committed_turn_id = (
+                    turns[self._first_uncommitted_turn_idx - 1].turn_id
+                    if self._first_uncommitted_turn_idx > 0
+                    else None
+                )
 
         self._advance_commit_cursors(store)
 
@@ -646,13 +877,27 @@ class PrimaryStreamRenderer:
                         after_machinery=after_mach,
                     )
 
-                if (
-                    isinstance(item, AssistantProseItem)
+                prev_chars = (
+                    self._resolve_committed_prose_offset(item.item_id, item.markdown_text)
+                    if isinstance(item, AssistantProseItem)
                     and item.item_id in self._partial_prose_chars
-                ):
-                    prev_chars = self._partial_prose_chars.pop(item.item_id, 0)
+                    else 0
+                )
+                if isinstance(item, AssistantProseItem):
+                    self._clear_committed_prose_prefix(item.item_id)
+                if isinstance(item, AssistantProseItem) and prev_chars > 0:
+                    doc_refs = (
+                        extract_markdown_link_refs(item.markdown_text)
+                        if "]:" in item.markdown_text
+                        else None
+                    )
                     rem_text = item.markdown_text[prev_chars:].strip("\n")
-                    rem_lines = self._format_prose_slice_for_commit(item, rem_text)
+                    rem_lines = self._format_prose_slice_for_commit(
+                        item,
+                        rem_text,
+                        extra_link_refs=doc_refs,
+                        committed_prefix=item.markdown_text[:prev_chars],
+                    )
                     to_commit.extend(rem_lines)
                     if item.footer_chips:
                         chip_t = render_footer_chips_line(
@@ -679,16 +924,24 @@ class PrimaryStreamRenderer:
                     else:
                         self._last_commit_kind = "other"
                 self._committed_item_ids.add(item.item_id)
+                self._evict_item_transient_caches(item.item_id)
                 self._has_committed_anything = True
             else:
+                if isinstance(item, AssistantProseItem) and item.item_id in self._partial_prose_chars:
+                    prev_chars = self._resolve_committed_prose_offset(
+                        item.item_id, item.markdown_text
+                    )
+                else:
+                    prev_chars = 0
                 if (
                     allow_progressive_prose
                     and can_commit
                     and isinstance(item, AssistantProseItem)
                     and item.streaming
                 ):
-                    prev_chars = self._partial_prose_chars.get(item.item_id, 0)
-                    new_boundary = self._committable_prose_boundary(item.markdown_text, prev_chars)
+                    new_boundary = self._committable_prose_boundary_cached(
+                        item.item_id, item.markdown_text, prev_chars
+                    )
                     if new_boundary > prev_chars:
                         self._maybe_emit_assistant_header(
                             to_commit,
@@ -698,15 +951,31 @@ class PrimaryStreamRenderer:
                             model=store.world.model,
                             after_machinery=after_mach,
                         )
+                        doc_refs = (
+                            extract_markdown_link_refs(
+                                item.markdown_text, complete_lines_only=True
+                            )
+                            if "]:" in item.markdown_text
+                            else None
+                        )
                         chunk_md = item.markdown_text[prev_chars:new_boundary].strip("\n")
-                        chunk_lines = self._format_prose_slice_for_commit(item, chunk_md)
+                        chunk_lines = self._format_prose_slice_for_commit(
+                            item,
+                            chunk_md,
+                            extra_link_refs=doc_refs,
+                            committed_prefix=item.markdown_text[:prev_chars]
+                            if prev_chars > 0
+                            else "",
+                        )
                         if chunk_lines:
                             if prev_chars == 0 and self._has_committed_anything:
                                 to_commit.append("")
                             to_commit.extend(chunk_lines)
                             self._has_committed_anything = True
                             self._last_commit_kind = "other"
-                        self._partial_prose_chars[item.item_id] = new_boundary
+                        self._record_committed_prose_prefix(
+                            item.item_id, item.markdown_text[:new_boundary]
+                        )
                 can_commit = False
                 active_entries.append(item)
 
@@ -735,23 +1004,45 @@ class PrimaryStreamRenderer:
             return None
         return render_text_ansi16(hdr, no_color=self._no_color)
 
-    @staticmethod
-    def _committable_prose_boundary(markdown_text: str, start_idx: int) -> int:
-        """Find the furthest ``\n\n`` paragraph boundary >= start_idx outside unclosed fences."""
-        best = start_idx
-        if markdown_text.find("\n\n", start_idx) == -1:
-            return best
+    def _committable_prose_boundary_cached(
+        self,
+        item_id: str,
+        markdown_text: str,
+        start_idx: int,
+    ) -> int:
+        if "][" in markdown_text[start_idx:]:
+            return self._committable_prose_boundary(markdown_text, start_idx)
 
-        fence_ch = ""
-        fence_len = 0
-        pos = 0
-        has_non_ws = False
-        next_allowed_nn = start_idx
+        state = self._prose_scan_state.get(item_id)
+        if state is not None:
+            s_prefix, fence_ch, fence_len, has_non_ws, next_allowed_nn, best = state
+            if markdown_text.startswith(s_prefix):
+                if best < start_idx:
+                    best = start_idx
+                if next_allowed_nn < start_idx:
+                    next_allowed_nn = start_idx
+                pos = len(s_prefix)
+            else:
+                pos = 0
+                fence_ch = ""
+                fence_len = 0
+                has_non_ws = False
+                next_allowed_nn = start_idx
+                best = start_idx
+        else:
+            pos = 0
+            fence_ch = ""
+            fence_len = 0
+            has_non_ws = False
+            next_allowed_nn = start_idx
+            best = start_idx
 
-        for raw_line in markdown_text.splitlines(keepends=True):
+        total_len = len(markdown_text)
+        for raw_line in markdown_text[pos:].splitlines(keepends=True):
             line_end = pos + len(raw_line)
+            if not raw_line.endswith("\n") or line_end >= total_len:
+                break
             stripped_nl = raw_line.rstrip("\r\n")
-
             if fence_ch:
                 spaces = 0
                 while spaces < 3 and spaces < len(stripped_nl) and stripped_nl[spaces] == " ":
@@ -776,11 +1067,7 @@ class PrimaryStreamRenderer:
             if not has_non_ws and stripped_nl.strip():
                 has_non_ws = True
 
-            if (
-                raw_line.endswith("\n")
-                and line_end < len(markdown_text)
-                and markdown_text[line_end] == "\n"
-            ):
+            if markdown_text[line_end] == "\n":
                 nn = line_end - 1
                 if nn >= next_allowed_nn:
                     if not fence_ch and has_non_ws:
@@ -789,13 +1076,121 @@ class PrimaryStreamRenderer:
 
             pos = line_end
 
+        self._prose_scan_state[item_id] = (
+            markdown_text[:pos],
+            fence_ch,
+            fence_len,
+            has_non_ws,
+            next_allowed_nn,
+            best,
+        )
+        return best
+
+    @staticmethod
+    def _committable_prose_boundary(markdown_text: str, start_idx: int) -> int:
+        """Find the furthest ``\n\n`` paragraph boundary >= start_idx outside unclosed fences."""
+        best = start_idx
+        if markdown_text.find("\n\n", start_idx) == -1:
+            return best
+
+        check_refs = "][" in markdown_text[start_idx:]
+        defined_refs = (
+            extract_markdown_link_refs(markdown_text, complete_lines_only=True)
+            if check_refs
+            else None
+        )
+        has_unresolved_ref = False
+
+        fence_ch = ""
+        fence_len = 0
+        pos = 0
+        has_non_ws = False
+        next_allowed_nn = start_idx
+
+        for raw_line in markdown_text.splitlines(keepends=True):
+            line_end = pos + len(raw_line)
+            stripped_nl = raw_line.rstrip("\r\n")
+            opened_fence = False
+
+            if fence_ch:
+                spaces = 0
+                while spaces < 3 and spaces < len(stripped_nl) and stripped_nl[spaces] == " ":
+                    spaces += 1
+                rest = stripped_nl[spaces:]
+                cnt = 0
+                while cnt < len(rest) and rest[cnt] == fence_ch:
+                    cnt += 1
+                if cnt >= fence_len and not rest[cnt:].strip():
+                    fence_ch = ""
+                    fence_len = 0
+            else:
+                m = _FENCE_OPEN_RE.match(stripped_nl)
+                if m is not None:
+                    delim = m.group(1)
+                    ch = delim[0]
+                    info = m.group(2).strip()
+                    if not (ch == "`" and "`" in info):
+                        fence_ch = ch
+                        fence_len = len(delim)
+                        opened_fence = True
+
+            if (
+                check_refs
+                and not fence_ch
+                and not opened_fence
+                and not has_unresolved_ref
+                and line_end > start_idx
+                and "][" in stripped_nl
+            ):
+                for rk in _find_explicit_ref_keys_in_line(stripped_nl):
+                    if defined_refs is None or rk not in defined_refs:
+                        has_unresolved_ref = True
+                        break
+
+            if not has_non_ws and stripped_nl.strip():
+                has_non_ws = True
+
+            if (
+                raw_line.endswith("\n")
+                and line_end < len(markdown_text)
+                and markdown_text[line_end] == "\n"
+            ):
+                nn = line_end - 1
+                if nn >= next_allowed_nn:
+                    if not fence_ch and has_non_ws and not has_unresolved_ref:
+                        best = nn + 2
+                    next_allowed_nn = nn + 2
+
+            pos = line_end
+
         return best
 
     def _format_prose_slice_for_commit(
-        self, item: AssistantProseItem, slice_text: str
+        self,
+        item: AssistantProseItem,
+        slice_text: str,
+        *,
+        extra_link_refs: Mapping[str, str] | None = None,
+        committed_prefix: str = "",
     ) -> list[str]:
         if not slice_text.strip():
             return []
+        if committed_prefix and "]:" in slice_text and "[" in committed_prefix:
+            prior_refs = extract_markdown_link_refs(committed_prefix)
+            folded_prefix = committed_prefix.casefold()
+            rewritten_lines: list[str] = []
+            changed = False
+            for rl in slice_text.splitlines():
+                rm = _REF_DEF_RE.match(rl)
+                if rm is not None:
+                    rk = rm.group(1).strip().casefold()
+                    if rk and rk not in prior_refs and f"[{rk}]" in folded_prefix:
+                        b_idx = rl.find("[")
+                        rl = rl[:b_idx] + "\\[" + rl[b_idx + 1 :]
+                        changed = True
+                rewritten_lines.append(rl)
+            if changed:
+                slice_text = "\n".join(rewritten_lines)
         synthetic = AssistantProseItem(
             item_id=item.item_id,
             turn_id=item.turn_id,
@@ -813,6 +1208,7 @@ class PrimaryStreamRenderer:
             tick=self._spinner_tick,
             no_color=self._no_color,
             show_chevron=False,
+            extra_link_refs=extra_link_refs,
         )
         lines: list[str] = []
         for part in parts:
@@ -892,7 +1288,7 @@ class PrimaryStreamRenderer:
         self,
         store: SessionActivityStore,
         *,
-        tab: Literal["inference", "mcp", "tasks"] = "inference",
+        tab: Literal["inference", "mcp", "tasks", "agents"] = "inference",
     ) -> list[TailLine]:
         """Render the F4 Inspector as mutable tail lines (never sprayed into scrollback)."""
         texts = render_inspector_lines(
@@ -907,22 +1303,13 @@ class PrimaryStreamRenderer:
         out.append(self._render_chrome(hint))
         return out
 
-    def render_inspector(
-        self,
-        store: SessionActivityStore,
-        *,
-        tab: Literal["inference", "mcp", "tasks"] = "inference",
-    ) -> list[str]:
-        """Render the F4 Inspector as ANSI-16 strings (for callers/tests needing plain lines)."""
-        return [line for line, _ in self.render_inspector_tail(store, tab=tab)]
-
     # ------------------------------------------------------------------
     # Tail bounding & differential frame writer
     # ------------------------------------------------------------------
 
     def _cap_tail_lines(
         self,
-        body_tail: list[TailLine],
+        body_tail: Sequence[TailLine | Text],
         pinned_bottom: list[TailLine],
     ) -> list[TailLine]:
         max_rows = max(2, self._last_rows - 2)
@@ -941,7 +1328,11 @@ class PrimaryStreamRenderer:
             return pinned_bottom[-max_rows:]
         budget = max_rows - len(pinned_bottom)
         if len(body_tail) <= budget:
-            return body_tail + pinned_bottom
+            rendered = [
+                self._render_chrome_cached(entry) if isinstance(entry, Text) else entry
+                for entry in body_tail
+            ]
+            return rendered + pinned_bottom
         if budget <= 1:
             return pinned_bottom
         kept = body_tail[-(budget - 1) :]
@@ -952,7 +1343,18 @@ class PrimaryStreamRenderer:
                 style=resolve_style("muted", no_color=self._no_color),
             )
         )
-        return [elision, *kept, *pinned_bottom]
+        rendered_kept = [
+            self._render_chrome_cached(entry) if isinstance(entry, Text) else entry
+            for entry in kept
+        ]
+        return [elision, *rendered_kept, *pinned_bottom]
+
+    @staticmethod
+    def _append_vertical_move(parts: list[str], row_delta: int) -> None:
+        if row_delta < 0:
+            parts.append(f"\x1b[{-row_delta}A")
+        elif row_delta > 0:
+            parts.append(f"\x1b[{row_delta}B")
 
     def _write_frame(
         self,
@@ -962,70 +1364,140 @@ class PrimaryStreamRenderer:
         hide_cursor: bool = False,
         force: bool = False,
     ) -> bool:
+        geom = (self._last_cols, self._last_rows)
         if (
             not to_commit
             and list(tail_lines) == self._last_tail_lines
             and hide_cursor == self._last_hide_cursor
+            and self._last_frame_geometry == geom
             and not force
         ):
             return False
 
-        parts: list[str] = [BSU]
-
-        # Erase previous mutable tail in place (NEVER CSI 2J!).
-        if self._cursor_row_offset > 0:
-            parts.append(f"\x1b[{self._cursor_row_offset}A")
-        if self._tail_line_count > 0:
-            parts.append("\r" + ERASE_TO_END)
-
-        # Permanently commit sealed items with natural soft-wrapping.
-        for committed_line in to_commit:
-            parts.append(committed_line)
-            parts.append("\n")
-
-        # Draw bounded mutable tail below committed scrollback and locate CURSOR_MARKER if present.
+        cols = self._last_cols
+        new_specs: list[tuple[str, bool, int]] = []
         total_physical_rows = 0
         marker_target: tuple[int, int] | None = None
-        for idx, (raw_line, is_chrome) in enumerate(tail_lines):
-            if idx > 0:
-                parts.append("\n")
+        for raw_line, is_chrome in tail_lines:
             line_start_row = total_physical_rows
             line = raw_line
+            marker_prefix_cells: int | None = None
             if CURSOR_MARKER in line:
                 m_idx = line.index(CURSOR_MARKER)
-                prefix_cells = cell_len(strip_ansi(line[:m_idx]))
+                marker_prefix_cells = cell_len(strip_ansi(line[:m_idx]))
                 line = line.replace(CURSOR_MARKER, "")
-                if is_chrome or self._last_cols <= 0:
+            phys = 1 if is_chrome else measure_physical_rows(line, cols, autowrap=True)
+            if marker_prefix_cells is not None:
+                if is_chrome or cols <= 0:
                     marker_target = (
                         line_start_row,
-                        min(prefix_cells, max(0, self._last_cols - 1)),
+                        min(marker_prefix_cells, max(0, cols - 1)),
                     )
                 else:
-                    wrap_row = prefix_cells // self._last_cols
-                    wrap_col = prefix_cells % self._last_cols
+                    wrap_row = marker_prefix_cells // cols
+                    wrap_col = marker_prefix_cells % cols
+                    if wrap_row >= phys:
+                        wrap_row = phys - 1
+                        wrap_col = cols - 1
                     marker_target = (line_start_row + wrap_row, wrap_col)
+            new_specs.append((line, is_chrome, phys))
+            total_physical_rows += phys
 
-            if is_chrome:
-                parts.append(AUTOWRAP_OFF)
-                parts.append(line)
-                parts.append(AUTOWRAP_ON)
-                total_physical_rows += 1
+        old_specs = self._last_rendered_rows
+        can_diff = (
+            not force
+            and not to_commit
+            and self._last_frame_geometry == geom
+            and 0 < self._tail_line_count <= self._last_rows
+            and total_physical_rows <= self._last_rows
+            and bool(self._last_tail_lines)
+            and len(old_specs) == len(self._last_tail_lines)
+            and sum(p for _, _, p in old_specs) == self._tail_line_count
+        )
+        prefix_count = 0
+        prefix_phys_rows = 0
+        if can_diff:
+            max_prefix = min(len(old_specs), len(new_specs))
+            while prefix_count < max_prefix and old_specs[prefix_count] == new_specs[prefix_count]:
+                prefix_phys_rows += new_specs[prefix_count][2]
+                prefix_count += 1
+
+        parts: list[str] = [BSU]
+
+        if prefix_count > 0:
+            if prefix_count == len(new_specs) == len(old_specs):
+                # Visual rows are 100% identical; only cursor position or visibility changed.
+                cur_phys_row = self._cursor_row_offset
+            elif prefix_count == len(new_specs):
+                # New tail is a strict prefix of old tail; erase leftover trailing rows.
+                self._append_vertical_move(parts, prefix_phys_rows - self._cursor_row_offset)
+                parts.append("\r" + ERASE_TO_END)
+                cur_phys_row = prefix_phys_rows
+            elif prefix_count == len(old_specs):
+                # Old tail is unchanged and new rows are appended below it.
+                self._append_vertical_move(
+                    parts, (prefix_phys_rows - 1) - self._cursor_row_offset
+                )
+                parts.append("\r\n" + ERASE_TO_END)
+                for rel_idx, (line, is_chrome, _phys) in enumerate(new_specs[prefix_count:]):
+                    if rel_idx > 0:
+                        parts.append("\n")
+                    if is_chrome:
+                        parts.append(AUTOWRAP_OFF)
+                        parts.append(line)
+                        parts.append(AUTOWRAP_ON)
+                    else:
+                        parts.append(line)
+                cur_phys_row = max(0, total_physical_rows - 1)
             else:
-                parts.append(line)
-                total_physical_rows += measure_physical_rows(line, self._last_cols, autowrap=True)
+                # Skip unchanged leading rows and rewrite from first changed row onward.
+                self._append_vertical_move(parts, prefix_phys_rows - self._cursor_row_offset)
+                parts.append("\r" + ERASE_TO_END)
+                for rel_idx, (line, is_chrome, _phys) in enumerate(new_specs[prefix_count:]):
+                    if rel_idx > 0:
+                        parts.append("\n")
+                    if is_chrome:
+                        parts.append(AUTOWRAP_OFF)
+                        parts.append(line)
+                        parts.append(AUTOWRAP_ON)
+                    else:
+                        parts.append(line)
+                cur_phys_row = max(0, total_physical_rows - 1)
+        else:
+            # Erase previous mutable tail in place (NEVER CSI 2J!).
+            if self._cursor_row_offset > 0:
+                parts.append(f"\x1b[{self._cursor_row_offset}A")
+            if self._tail_line_count > 0:
+                parts.append("\r" + ERASE_TO_END)
+
+            # Permanently commit sealed items with natural soft-wrapping.
+            for committed_line in to_commit:
+                parts.append(committed_line)
+                parts.append("\n")
+
+            # Draw bounded mutable tail below committed scrollback.
+            for idx, (line, is_chrome, _phys) in enumerate(new_specs):
+                if idx > 0:
+                    parts.append("\n")
+                if is_chrome:
+                    parts.append(AUTOWRAP_OFF)
+                    parts.append(line)
+                    parts.append(AUTOWRAP_ON)
+                else:
+                    parts.append(line)
+            cur_phys_row = max(0, total_physical_rows - 1)
 
         bottom_row = max(0, total_physical_rows - 1)
         if marker_target is not None and total_physical_rows > 0:
             target_row, target_col = marker_target
             target_row = max(0, min(target_row, bottom_row))
-            up_rows = bottom_row - target_row
-            if up_rows > 0:
-                parts.append(f"\x1b[{up_rows}A")
+            self._append_vertical_move(parts, target_row - cur_phys_row)
             parts.append("\r")
             if target_col > 0:
                 parts.append(f"\x1b[{target_col}C")
             final_cursor_row = target_row
         else:
+            self._append_vertical_move(parts, bottom_row - cur_phys_row)
             final_cursor_row = bottom_row
 
         if hide_cursor and not self._cursor_hidden:
@@ -1043,6 +1515,8 @@ class PrimaryStreamRenderer:
         self._tail_line_count = total_physical_rows
         self._cursor_row_offset = final_cursor_row
         self._last_tail_lines = list(tail_lines)
+        self._last_rendered_rows = new_specs
+        self._last_frame_geometry = geom if total_physical_rows > 0 else None
         self._last_hide_cursor = hide_cursor
         return True
 
@@ -1072,7 +1546,7 @@ class PrimaryStreamRenderer:
             allow_progressive_prose=True,
         )
 
-        body_tail: list[TailLine] = []
+        body_tail: list[Text] = []
         shown_tail_headers: set[str] = set()
         for entry in active_entries:
             if isinstance(entry, list):
@@ -1085,9 +1559,8 @@ class PrimaryStreamRenderer:
                 )
                 if rollup_rows:
                     if body_tail or self._has_committed_anything:
-                        body_tail.append(self._render_chrome(Text("")))
-                    for r_txt in rollup_rows:
-                        body_tail.append(self._render_chrome(r_txt))
+                        body_tail.append(Text(""))
+                    body_tail.extend(rollup_rows)
                 continue
 
             item = entry
@@ -1121,10 +1594,16 @@ class PrimaryStreamRenderer:
                 )
                 if hdr_t.plain:
                     if body_tail or self._has_committed_anything:
-                        body_tail.append(self._render_chrome(Text("")))
-                    body_tail.append(self._render_chrome(hdr_t))
+                        body_tail.append(Text(""))
+                    body_tail.append(hdr_t)
                 shown_tail_headers.add(hdr_key)
 
+            prose_offset = (
+                self._resolve_committed_prose_offset(item.item_id, item.markdown_text)
+                if isinstance(item, AssistantProseItem)
+                and item.item_id in self._partial_prose_chars
+                else 0
+            )
             if (
                 (body_tail or self._has_committed_anything)
                 and isinstance(
@@ -1139,16 +1618,20 @@ class PrimaryStreamRenderer:
                         ImageBlockItem,
                     ),
                 )
-                and not (
-                    isinstance(item, AssistantProseItem)
-                    and item.item_id in self._partial_prose_chars
-                )
+                and not (isinstance(item, AssistantProseItem) and prose_offset > 0)
             ):
-                body_tail.append(self._render_chrome(Text("")))
+                body_tail.append(Text(""))
 
-            if isinstance(item, AssistantProseItem) and item.item_id in self._partial_prose_chars:
-                offset = self._partial_prose_chars[item.item_id]
-                rem_md = item.markdown_text[offset:].lstrip("\n")
+            if isinstance(item, AssistantProseItem) and prose_offset > 0:
+                doc_refs = (
+                    extract_markdown_link_refs(
+                        item.markdown_text,
+                        complete_lines_only=bool(item.streaming and not item.finalized),
+                    )
+                    if "]:" in item.markdown_text
+                    else None
+                )
+                rem_md = item.markdown_text[prose_offset:].lstrip("\n")
                 tail_item = AssistantProseItem(
                     item_id=item.item_id,
                     turn_id=item.turn_id,
@@ -1157,7 +1640,9 @@ class PrimaryStreamRenderer:
                     streaming=item.streaming,
                     finalized=item.finalized,
                 )
-                body_tail.extend(self._format_active_item_tail(tail_item))
+                body_tail.extend(
+                    self._format_active_item_tail(tail_item, extra_link_refs=doc_refs)
+                )
             else:
                 body_tail.extend(self._format_active_item_tail(item))
 
@@ -1189,13 +1674,6 @@ class PrimaryStreamRenderer:
 
         tail_lines = self._cap_tail_lines(body_tail, pinned_bottom)
         return self._write_frame(to_commit, tail_lines, hide_cursor=hide_cursor, force=force)
-
-    def commit_lines(self, lines: Sequence[str]) -> None:
-        """Commit arbitrary pre-rendered lines permanently to scrollback, preserving the tail."""
-        if not lines:
-            return
-        self._has_committed_anything = True
-        self._write_frame(lines, self._last_tail_lines, force=True)
 
     def clear_tail(self) -> None:
         """Erase the mutable tail cleanly inside a synchronized frame (leaving cursor at col 0)."""

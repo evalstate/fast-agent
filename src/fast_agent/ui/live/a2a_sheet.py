@@ -14,11 +14,25 @@ from fast_agent.ui.live.sheet_host import (
     KeyEvent,
     PasteEvent,
     SheetFrame,
+    SheetHint,
     SheetRow,
     SheetStep,
     TextEvent,
+    apply_single_line_edit_key,
+    step_list_cursor,
 )
 from fast_agent.ui.live.styles import resolve_glyph_set
+from fast_agent.ui.sheet_hints import (
+    PRIO_ACTION,
+    PRIO_CHROME,
+    action_hint,
+    enter_hint,
+    esc_hint,
+    esc_step_hint,
+    list_hints,
+    space_hint,
+    tab_fields_hint,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -303,13 +317,18 @@ class A2AAgentSheet:
                     )
                 )
 
-        if self._turn_active():
-            hints = "Enter switch (next turn) · t tasks · c card · x transport · Space fold · Esc"
-        else:
-            hints = (
-                "Enter switch · t tasks · c card · n connect · Space fold · "
-                "x transport · r reset · Esc"
+        turn_active = self._turn_active()
+        actions: list[SheetHint] = []
+        if self._summaries:
+            actions.extend(
+                [action_hint("t", "tasks"), action_hint("c", "card"), action_hint("x", "transport")]
             )
+            if not turn_active:
+                actions.append(action_hint("n", "connect", priority=PRIO_CHROME))
+                if self._reset_fn is not None:
+                    actions.append(action_hint("r", "reset"))
+        elif not turn_active:
+            actions.append(action_hint("n", "connect", priority=PRIO_ACTION))
         return SheetFrame(
             title="a2a",
             summary=summary_txt,
@@ -317,8 +336,16 @@ class A2AAgentSheet:
             cursor=self._cursor,
             status=self._status_msg,
             status_kind=self._status_kind,
-            hints=hints,
+            hints=list_hints(
+                move=bool(self._summaries),
+                enter=("switch (next turn)" if turn_active else "switch")
+                if self._summaries
+                else None,
+                fold=bool(self._summaries),
+                actions=actions,
+            ),
             empty_message="(no A2A remote agents registered — press n to connect)",
+            fill_height=True,
         )
 
     def _format_text_field(self, field_name: str, *, focused: bool, mask: bool = False) -> str:
@@ -388,11 +415,15 @@ class A2AAgentSheet:
                     )
                 )
 
-        hints = (
-            "Esc cancel connect"
-            if self._connecting
-            else "Tab/↑↓ move · Space/←→ transport · Enter connect · Esc back"
-        )
+        if self._connecting:
+            connect_hints: tuple[SheetHint, ...] = (esc_hint("cancel"),)
+        else:
+            in_subview = not (self._opened_in_connect and not self._summaries)
+            items: list[SheetHint] = [tab_fields_hint(), enter_hint("connect")]
+            if _FORM_FIELDS[self._form_focus] == "transport":
+                items.append(space_hint("transport"))
+            items.append(esc_step_hint(in_subview=in_subview, blocking=True))
+            connect_hints = tuple(items)
         return SheetFrame(
             title="a2a · connect",
             summary="connecting…" if self._connecting else "new remote agent",
@@ -400,7 +431,8 @@ class A2AAgentSheet:
             cursor=self._form_focus,
             status=self._status_msg,
             status_kind=self._status_kind,
-            hints=hints,
+            hints=connect_hints,
+            fill_height=True,
         )
 
     def frame(self) -> SheetFrame:
@@ -425,42 +457,13 @@ class A2AAgentSheet:
     def _handle_form_text_key(self, field_name: str, key: str) -> bool:
         val = self._form_values[field_name]
         caret = max(0, min(self._form_carets.get(field_name, len(val)), len(val)))
-        if key == "left":
-            self._form_carets[field_name] = max(0, caret - 1)
-            return True
-        if key == "right":
-            self._form_carets[field_name] = min(len(val), caret + 1)
-            return True
-        if key in ("home", "ctrl_a"):
-            self._form_carets[field_name] = 0
-            return True
-        if key in ("end", "ctrl_e"):
-            self._form_carets[field_name] = len(val)
-            return True
-        if key == "backspace":
-            if caret > 0:
-                self._form_values[field_name] = val[: caret - 1] + val[caret:]
-                self._form_carets[field_name] = caret - 1
-            return True
-        if key == "delete":
-            if caret < len(val):
-                self._form_values[field_name] = val[:caret] + val[caret + 1 :]
-            return True
-        if key == "ctrl_u":
-            self._form_values[field_name] = val[caret:]
-            self._form_carets[field_name] = 0
-            return True
-        if key == "ctrl_k":
-            self._form_values[field_name] = val[:caret]
-            return True
-        if key == "ctrl_w":
-            before = val[:caret].rstrip()
-            idx = before.rfind(" ")
-            new_before = before[: idx + 1] if idx != -1 else ""
-            self._form_values[field_name] = new_before + val[caret:]
-            self._form_carets[field_name] = len(new_before)
-            return True
-        return False
+        edited = apply_single_line_edit_key(val, caret, key)
+        if edited is None:
+            return False
+        new_val, new_caret, _ = edited
+        self._form_values[field_name] = new_val
+        self._form_carets[field_name] = new_caret
+        return True
 
     def _submit_connect_form(self) -> SheetStep[A2ASheetResult | None]:
         raw_url = self._form_values["url"].strip()
@@ -555,7 +558,11 @@ class A2AAgentSheet:
 
         if isinstance(event, KeyEvent):
             name = event.name
-            if name in ("ctrl_c", "ctrl_d"):
+            if name == "ctrl_c":
+                return SheetStep(done=True, result=None)
+            if name == "ctrl_d":
+                if current_field != "transport" and self._handle_form_text_key(current_field, name):
+                    return SheetStep()
                 return SheetStep(done=True, result=None)
             if name == "escape":
                 if self._opened_in_connect and not self._summaries:
@@ -566,7 +573,7 @@ class A2AAgentSheet:
             if name in ("tab", "down"):
                 self._form_focus = (self._form_focus + 1) % len(_FORM_FIELDS)
                 return SheetStep()
-            if name in ("shift_tab", "backtab", "up"):
+            if name in ("shift_tab", "up"):
                 self._form_focus = (self._form_focus - 1) % len(_FORM_FIELDS)
                 return SheetStep()
             if name == "enter":
@@ -693,23 +700,9 @@ class A2AAgentSheet:
                 if agent_name is not None:
                     self._collapse_agent(agent_name)
                 return SheetStep()
-            if name in ("up", "ctrl_p") and entries:
-                self._cursor = max(0, self._cursor - 1)
-                return SheetStep()
-            if name in ("down", "ctrl_n") and entries:
-                self._cursor = min(len(entries) - 1, self._cursor + 1)
-                return SheetStep()
-            if name in ("page_up", "pageup") and entries:
-                self._cursor = max(0, self._cursor - _PAGE_STEP)
-                return SheetStep()
-            if name in ("page_down", "pagedown") and entries:
-                self._cursor = min(len(entries) - 1, self._cursor + _PAGE_STEP)
-                return SheetStep()
-            if name == "home":
-                self._cursor = 0
-                return SheetStep()
-            if name == "end" and entries:
-                self._cursor = len(entries) - 1
+            new_cursor = step_list_cursor(self._cursor, len(entries), name, page_step=_PAGE_STEP)
+            if new_cursor is not None:
+                self._cursor = new_cursor
                 return SheetStep()
             return SheetStep()
 

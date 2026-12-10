@@ -6,6 +6,7 @@ import asyncio
 import os
 import sys
 from contextlib import ExitStack, suppress
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from rich.text import Text
@@ -38,11 +39,7 @@ from fast_agent.ui.live.controller import (
     supports_live_image_paste,
 )
 from fast_agent.ui.live.display_adapter import LiveDisplay, LiveProgressBusListener
-from fast_agent.ui.live.model import (
-    ElicitationResponsePayload,
-    ElicitationSheetRequest,
-    SessionActivityStore,
-)
+from fast_agent.ui.live.model import SessionActivityStore
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer
 from fast_agent.ui.progress_display import progress_display
@@ -54,7 +51,6 @@ from fast_agent.ui.terminal_streams import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
-    from pathlib import Path
 
     from fast_agent.agents.agent_types import AgentType
     from fast_agent.ui.live.stream_session import StreamSession
@@ -299,129 +295,18 @@ def _record_turn_usage_hops(
         )
 
 
-class _StreamFrontendView:
-    """`LiveFrontendView` adapter backed by `StreamSession` and `PrimaryStreamRenderer`."""
+@dataclass(slots=True)
+class HostHandoff:
+    """Typed state carried across Stream <-> Workbench mode switches and exit."""
 
-    def __init__(
-        self,
-        renderer: PrimaryStreamRenderer,
-        command_io: LiveCommandIO,
-    ) -> None:
-        self.renderer = renderer
-        self.command_io = command_io
-        self.session: StreamSession | None = None
-
-    def bind(self, session: StreamSession) -> None:
-        self.session = session
-
-    def set_buffer(self, text: str) -> None:
-        if self.session is not None:
-            self.session.set_buffer(text)
-            self.session._redraw(force=True)
-
-    def get_buffer(self) -> str:
-        return self.session.buffer if self.session is not None else ""
-
-    def get_caret(self) -> int:
-        return self.session.get_caret() if self.session is not None else 0
-
-    def set_buffer_with_caret(self, text: str, caret: int | None = None) -> None:
-        if self.session is not None:
-            self.session.set_buffer_with_caret(text, caret)
-
-    def push_undo(self) -> None:
-        if self.session is not None:
-            self.session._record_undo()
-
-    def set_agents(
-        self,
-        agents: Sequence[str],
-        *,
-        current_agent: str | None = None,
-        cwd: Path | None = None,
-    ) -> None:
-        if current_agent is not None:
-            self.command_io.agent_name = current_agent
-        if self.session is not None:
-            self.session._agent_completions = list(agents)
-            changed = self.session._completion_adapter.update_context(
-                agents=list(agents),
-                current_agent=current_agent,
-                cwd=cwd,
-            )
-            if changed:
-                self.session.invalidate_completions()
-
-    def set_image_paste_enabled(self, enabled: bool) -> None:
-        if self.session is not None:
-            self.session._enable_clipboard_image_paste = enabled
-
-    def set_disclosure(self, disclosure: DisclosureLevel) -> None:
-        self.renderer.disclosure = disclosure
-        if self.session is not None:
-            self.session._redraw(force=True)
-
-    def set_toast(self, message: str) -> None:
-        if self.session is not None:
-            self.session._flash_toast(message)
-            self.session._redraw(force=True)
-
-    def copy_latest_artifact(self) -> None:
-        if self.session is not None:
-            self.session._handle_copy_latest()
-
-    def toggle_inspector(self) -> None:
-        if self.session is not None:
-            self.session._handle_toggle_inspector()
-
-    def cancel_active_turn(self) -> bool:
-        if self.session is None:
-            return False
-        return bool(self.session.cancel_active_turn())
-
-    def request_exit(self) -> None:
-        if self.session is not None:
-            self.session._exit_reason = "command_exit"
-            self.session._should_exit = True
-
-    async def request_elicitation(
-        self, request: ElicitationSheetRequest
-    ) -> ElicitationResponsePayload:
-        if self.session is None:
-            return ElicitationResponsePayload(action="cancel", data=None)
-        return await self.session.request_elicitation(request)
-
-    async def run_sheet(
-        self,
-        sheet: Any,
-        *,
-        on_receipt: Callable[[str], None] | None = None,
-        kind: Literal["user", "blocking"] = "user",
-    ) -> Any:
-        if self.session is None:
-            return None
-        return await self.session.run_sheet(sheet, on_receipt=on_receipt, kind=kind)
-
-    def open_external_url(self, url: str) -> bool:
-        if self.session is None:
-            return False
-        return self.session.open_external_url(url)
-
-    def copy_text(self, text: str) -> bool:
-        if self.session is None:
-            return False
-        return self.session.copy_text(text)
-
-    async def edit_text_externally(
-        self, text: str, cursor: int | None = None
-    ) -> tuple[str, int] | None:
-        if self.session is None:
-            return None
-        return await self.session.edit_text_externally(text, cursor=cursor)
-
-    def set_plugin_keymap(self, keymap: Any) -> None:
-        if self.session is not None:
-            self.session.set_plugin_keymap(keymap)
+    reason: str | None = None
+    draft: str = ""
+    multiline: bool = False
+    history: list[str] = field(default_factory=list)
+    agent: str = ""
+    available_agents: list[str] = field(default_factory=list)
+    detail: DisclosureLevel = "calm"
+    handoff_turn_task: asyncio.Task[Any] | None = None
 
 
 async def run_live_interactive(
@@ -618,11 +503,7 @@ async def run_live_interactive(
             "stream" if live_mode == "stream" else "workbench"
         )
         pending_prompt = default_prompt
-        carry_draft = ""
-        carry_multiline = False
-        carry_history: list[str] = []
-        carry_detail: DisclosureLevel = tui_settings.detail
-        carry_turn_task: asyncio.Task[Any] | None = None
+        handoff = HostHandoff(detail=tui_settings.detail)
         shared_stream_renderer = PrimaryStreamRenderer(
             sys.stdout,
             glyph_mode=tui_settings.glyphs,
@@ -655,30 +536,25 @@ async def run_live_interactive(
                     cwd=controller.resolve_active_cwd(),
                 )
                 if active_mode == "stream":
-                    stream_res = await _run_stream_mode(
+                    stream_handoff = await _run_stream_mode(
                         controller=controller,
                         default_prompt=pending_prompt,
-                        initial_draft=carry_draft,
-                        initial_multiline=carry_multiline,
-                        initial_history=carry_history,
-                        adopted_turn_task=carry_turn_task,
+                        initial_draft=handoff.draft,
+                        initial_multiline=handoff.multiline,
+                        initial_history=handoff.history,
+                        adopted_turn_task=handoff.handoff_turn_task,
                         glyph_mode=tui_settings.glyphs,
-                        detail=carry_detail,
+                        detail=handoff.detail,
                         shared_renderer=shared_stream_renderer,
                         completion_adapter=shared_completion_adapter,
                     )
                     pending_prompt = ""
-                    carry_turn_task = None
-                    if stream_res.get("reason") == "switch_to_workbench":
-                        carry_draft = str(stream_res.get("draft", ""))
-                        carry_multiline = bool(stream_res.get("multiline", False))
-                        carry_history = list(stream_res.get("history", ()))
-                        carry_detail = stream_res.get("detail", carry_detail)
-                        carry_turn_task = stream_res.get("handoff_turn_task")
+                    handoff.handoff_turn_task = None
+                    if stream_handoff.reason == "switch_to_workbench":
+                        handoff = stream_handoff
                         active_mode = "workbench"
                         continue
-                    raw_reason = stream_res.get("reason")
-                    final_exit_reason = str(raw_reason) if raw_reason else None
+                    final_exit_reason = str(stream_handoff.reason) if stream_handoff.reason else None
                     break
                 else:
                     from fast_agent.ui.live.stream_session import _LiveStderrCapture
@@ -701,16 +577,16 @@ async def run_live_interactive(
                     app = WorkbenchApp(
                         controller=controller,
                         allow_mode_switch=True,
-                        initial_draft=carry_draft,
-                        initial_multiline=carry_multiline,
-                        initial_history=carry_history,
-                        adopted_turn_task=carry_turn_task,
+                        initial_draft=handoff.draft,
+                        initial_multiline=handoff.multiline,
+                        initial_history=handoff.history,
+                        adopted_turn_task=handoff.handoff_turn_task,
                         completion_adapter=shared_completion_adapter,
                         plugin_keymap=controller.plugin_keymap,
                         **wb_shortcuts,
                     )
-                    carry_turn_task = None
-                    app.disclosure = carry_detail
+                    handoff.handoff_turn_task = None
+                    app.disclosure = handoff.detail
 
                     wake_task = asyncio.create_task(
                         background_wake_pump(
@@ -756,13 +632,18 @@ async def run_live_interactive(
                         wake_task = None
 
                     if wb_res in ("switch_to_stream", "return_to_stream"):
-                        carry_draft = app.saved_draft
-                        carry_multiline = app.multiline_mode
-                        carry_history = list(app.saved_history)
                         controller.current_agent = app.current_agent
                         controller.available_agents = list(app.available_agents)
-                        carry_detail = app.disclosure
-                        carry_turn_task = app.handoff_turn_task
+                        handoff = HostHandoff(
+                            reason=str(wb_res),
+                            draft=app.saved_draft,
+                            multiline=app.multiline_mode,
+                            history=list(app.saved_history),
+                            agent=app.current_agent,
+                            available_agents=list(app.available_agents),
+                            detail=app.disclosure,
+                            handoff_turn_task=app.handoff_turn_task,
+                        )
                         active_mode = "stream"
                         continue
                     final_exit_reason = wb_res
@@ -819,7 +700,7 @@ async def _run_stream_mode(
     detail: DisclosureLevel,
     shared_renderer: PrimaryStreamRenderer | None = None,
     completion_adapter: Any | None = None,
-) -> dict[str, Any]:
+) -> HostHandoff:
     from fast_agent.ui.live.sheet_host import TextSheet, make_selection_sheet
     from fast_agent.ui.live.stream_session import StreamSession
 
@@ -833,15 +714,16 @@ async def _run_stream_mode(
         )
     )
     renderer.disclosure = detail
+    stream_session: StreamSession | None = None
 
     async def _stream_prompt_text(
         prompt: str,
         default: str | None,
         allow_empty: bool,
     ) -> str | None:
-        if stream_view.session is None:
+        if stream_session is None:
             return None
-        return await stream_view.session.run_sheet(
+        return await stream_session.run_sheet(
             TextSheet(prompt, default=default, allow_empty=allow_empty)
         )
 
@@ -852,9 +734,9 @@ async def _run_stream_mode(
         default: str | None,
     ) -> str | None:
         opts = [str(o) for o in options]
-        if stream_view.session is None or not opts:
+        if stream_session is None or not opts:
             return None
-        return await stream_view.session.run_sheet(
+        return await stream_session.run_sheet(
             make_selection_sheet(
                 prompt,
                 opts,
@@ -864,14 +746,14 @@ async def _run_stream_mode(
         )
 
     async def _stream_run_sheet(sheet: Any) -> Any:
-        if stream_view.session is None:
+        if stream_session is None:
             return None
-        return await stream_view.session.run_sheet(sheet)
+        return await stream_session.run_sheet(sheet)
 
     async def _stream_run_interactive_shell(payload: Any) -> Any:
-        if stream_view.session is None:
+        if stream_session is None:
             return None
-        return await stream_view.session.run_interactive_shell(payload)
+        return await stream_session.run_interactive_shell(payload)
 
     command_io = LiveCommandIO(
         store=controller.store,
@@ -882,17 +764,18 @@ async def _run_stream_mode(
         terminal_width_provider=lambda: max(40, renderer.cols),
         agent_name=controller.current_agent,
     )
-    stream_view = _StreamFrontendView(renderer=renderer, command_io=command_io)
 
     async def _handle_immediate_mid_turn_slash(raw_cmd: str) -> None:
+        sess = stream_session
+        assert sess is not None
         outcome = await controller.dispatch_mid_turn_slash(
             raw_cmd,
             mode="stream",
             command_io=command_io,
-            is_turn_active_fn=lambda: stream_session.is_turn_active,
+            is_turn_active_fn=lambda: sess.is_turn_active,
         )
         if outcome.requeue_text:
-            stream_session.submit_or_enqueue(outcome.requeue_text)
+            sess.submit_or_enqueue(outcome.requeue_text)
 
     async def _submit_stream_turn(raw_text: Any) -> int:
         return await controller.execute_turn(
@@ -924,14 +807,14 @@ async def _run_stream_mode(
         immediate_slash_handler=_handle_immediate_mid_turn_slash,
         enable_clipboard_image_paste=_llm_supports_image_paste(init_llm),
         plugin_keymap=controller.plugin_keymap,
+        on_agent_changed=lambda nxt: setattr(command_io, "agent_name", nxt),
         **shortcut_cbs,
     )
     if initial_draft:
         stream_session.set_buffer(initial_draft)
     if adopted_turn_task is not None:
         stream_session.adopt_turn_task(adopted_turn_task)
-    stream_view.bind(stream_session)
-    controller.attach_view(stream_view)
+    controller.attach_view(stream_session)
 
     wake_task = asyncio.create_task(
         background_wake_pump(
@@ -956,13 +839,13 @@ async def _run_stream_mode(
         with suppress(asyncio.CancelledError):
             await wake_task
 
-    return {
-        "reason": exit_reason,
-        "draft": stream_session.buffer,
-        "multiline": stream_session.multiline_mode,
-        "history": stream_session.history,
-        "agent": controller.current_agent,
-        "available_agents": list(controller.available_agents),
-        "detail": renderer.disclosure,
-        "handoff_turn_task": stream_session.handoff_turn_task,
-    }
+    return HostHandoff(
+        reason=exit_reason,
+        draft=stream_session.buffer,
+        multiline=stream_session.multiline_mode,
+        history=stream_session.history,
+        agent=controller.current_agent,
+        available_agents=list(controller.available_agents),
+        detail=renderer.disclosure,
+        handoff_turn_task=stream_session.handoff_turn_task,
+    )
