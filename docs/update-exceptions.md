@@ -116,6 +116,15 @@ When upgrading any dependency listed below:
     `tests/unit/fast_agent/ui/live/test_sheets_completions_and_views.py`,
     `tests/unit/fast_agent/ui/live/test_live_runner.py`.
 
+- **Crash cause after `App.run_async()` (`src/fast_agent/ui/live/runner.py`)**
+  - When the workbench returns `None` with a non-zero `app.return_code`, the runner
+    raises instead of reporting a user exit, chaining `getattr(app, "_exception", None)`
+    (private) so the original error is visible.
+  - Check on upgrade: whether Textual exposes the crash exception publicly, and that
+    `return_code` is still non-zero after an unhandled error.
+  - Tests: `tests/unit/fast_agent/ui/live/test_workbench_wake_context.py` covers the
+    wake-turn crash this guarded against.
+
 ---
 
 ## `textual-image`

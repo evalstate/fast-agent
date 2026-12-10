@@ -1926,6 +1926,16 @@ class WorkbenchApp(App[str | None]):
         self._request_exit("command_exit")
 
     def dispatch_wake_payload(self, payload: Any) -> None:
+        """Start a background-wake turn from outside the app (e.g. the wake pump task).
+
+        The turn mounts widgets, so it must start inside the app's own context: a task
+        created by a caller outside it has no active Textual app and would crash on compose.
+        """
+        if self._stopping or self.is_turn_active:
+            return
+        self.call_next(self._start_wake_turn, payload)
+
+    def _start_wake_turn(self, payload: Any) -> None:
         if self._stopping or self.is_turn_active:
             return
         self._request_bottom_scroll()

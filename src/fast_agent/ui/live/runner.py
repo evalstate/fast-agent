@@ -807,6 +807,11 @@ async def run_live_interactive(
                             await wake_task
                         wake_task = None
 
+                    if wb_res is None and app.return_code:
+                        # Textual swallowed an unhandled error; do not report it as a user exit.
+                        raise RuntimeError(
+                            "Live workbench exited after an internal error"
+                        ) from getattr(app, "_exception", None)
                     if wb_res in ("switch_to_stream", "return_to_stream"):
                         controller.current_agent = app.current_agent
                         controller.available_agents = list(app.available_agents)
