@@ -64,6 +64,54 @@ def _fmt_duration(seconds: float | None, *, omit_tiny: bool = False) -> str:
     return f"{mins}m{secs:02d}s"
 
 
+def format_tool_progress(
+    current: float | None,
+    total: float | None,
+    message: str | None,
+    *,
+    sep: str = " · ",
+    max_message_len: int = 60,
+) -> str | None:
+    """Format transient MCP tool progress for a running tool line.
+
+    Numeric rule:
+    - When ``total`` is positive and ``current`` is finite:
+      - ``total == 1.0`` with ``0 <= current <= 1`` -> percentage (``round(current * 100)%``)
+      - ``total == 100.0`` with ``0 <= current <= 100`` -> percentage (``round(current)%``)
+      - Both integral -> ``<current>/<total>`` (e.g. ``4/9``)
+      - Otherwise (fractional values) -> percentage (``round(current / total * 100)%``)
+    - When ``total`` is missing or non-positive:
+      - Show only the message if present; otherwise show the bare ``current`` value.
+    """
+    cur = current if current is not None and math.isfinite(current) else None
+    tot = total if total is not None and math.isfinite(total) and total > 0 else None
+
+    clean_msg = " ".join(message.split()) if message else ""
+    if clean_msg and len(clean_msg) > max_message_len:
+        clean_msg = clean_msg[: max(1, max_message_len - 1)].rstrip() + "…"
+
+    num_part = ""
+    if cur is not None and tot is not None:
+        if tot == 1.0 and 0.0 <= cur <= 1.0:
+            num_part = f"{int(round(cur * 100))}%"
+        elif tot == 100.0 and 0.0 <= cur <= 100.0:
+            num_part = f"{int(round(cur))}%"
+        elif float(cur).is_integer() and float(tot).is_integer():
+            num_part = f"{int(cur)}/{int(tot)}"
+        else:
+            num_part = f"{int(round((cur / tot) * 100))}%"
+    elif cur is not None and not clean_msg:
+        num_part = f"{int(cur)}" if float(cur).is_integer() else f"{cur:g}"
+
+    if num_part and clean_msg:
+        return f"{num_part}{sep}{clean_msg}"
+    if num_part:
+        return num_part
+    if clean_msg:
+        return clean_msg
+    return None
+
+
 def _fmt_live_seconds(seconds: float) -> str:
     """Constant-width 1 Hz live clock (``00:04``, ``01:05``) so broken horizontal rules never jitter."""
     whole = max(0, int(seconds))

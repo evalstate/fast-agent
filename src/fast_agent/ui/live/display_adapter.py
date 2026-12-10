@@ -1278,6 +1278,21 @@ class LiveProgressBusListener(EventListener):
                     self.reducer.set_phase("running", detail)
 
         action = progress_event.action
+        if action == ProgressAction.TOOL_PROGRESS and not pid:
+            call_id = (progress_event.correlation_id or "").strip()
+            if call_id:
+                raw_payload = event.data.get("data") if isinstance(event.data, dict) else None
+                raw_details = raw_payload.get("details") if isinstance(raw_payload, dict) else None
+                raw_message = raw_details if isinstance(raw_details, str) else None
+                self.reducer.update_tool_progress(
+                    call_id,
+                    progress=progress_event.progress,
+                    total=progress_event.total,
+                    message=raw_message,
+                    terminal=progress_event.tool_terminal,
+                )
+            return
+
         if action in _COMPACTING_ACTION_DETAILS:
             detail = _COMPACTING_ACTION_DETAILS[action]
             if self.store.world.phase != "compacting":

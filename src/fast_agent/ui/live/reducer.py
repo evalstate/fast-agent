@@ -2595,6 +2595,9 @@ class ActivityReducer:
             duration_ms / 1000.0 if duration_ms is not None else max(0.0, now - call.started_at)
         )
         call.state = "cancelled" if cancelled else ("failed" if is_error else "completed")
+        call.progress_current = None
+        call.progress_total = None
+        call.progress_message = None
         self._record_process_command_from_text(call.tool_name, call.args, clean_result)
         call.full_result = clean_result
         call.result_summary = _first_meaningful_line(clean_result, max_len=72)
@@ -2607,6 +2610,55 @@ class ActivityReducer:
         else:
             self.store.notify()
         return call
+
+    def update_tool_progress(
+        self,
+        call_id: str | None,
+        *,
+        progress: float | None = None,
+        total: float | None = None,
+        message: str | None = None,
+        terminal: bool = False,
+    ) -> bool:
+        """Update or clear transient MCP progress on a running tool or sandbox child call."""
+        if not call_id:
+            return False
+        target: SandboxChildCall | ToolRowItem | None = None
+        child_entry = self._child_calls_by_id.get(call_id)
+        if child_entry is not None:
+            target = child_entry[1]
+        else:
+            target = self._tool_rows_by_id.get(call_id)
+        if target is None or target.state not in ("running", "queued"):
+            return False
+
+        if terminal:
+            if (
+                target.progress_current is None
+                and target.progress_total is None
+                and target.progress_message is None
+            ):
+                return False
+            target.progress_current = None
+            target.progress_total = None
+            target.progress_message = None
+            self.store.notify()
+            return True
+
+        clean_msg = (
+            sanitize_display_text(message, preserve_newlines=False).strip() if message else ""
+        ) or None
+        if (
+            target.progress_current == progress
+            and target.progress_total == total
+            and target.progress_message == clean_msg
+        ):
+            return False
+        target.progress_current = progress
+        target.progress_total = total
+        target.progress_message = clean_msg
+        self.store.notify()
+        return True
 
     def _reconcile_ptc_calls(
         self,
@@ -3048,6 +3100,9 @@ class ActivityReducer:
             duration_ms / 1000.0 if duration_ms is not None else max(0.0, now - row.started_at)
         )
         row.state = "cancelled" if cancelled else ("failed" if is_error else "completed")
+        row.progress_current = None
+        row.progress_total = None
+        row.progress_message = None
         row.result_text = clean_result
         row.result_summary = _first_meaningful_line(clean_result, max_len=72)
         if result_preview is not None:

@@ -203,6 +203,9 @@ class ToolRowItem:
     file_edit: FileEditPreview | None = None
     anchor_line: int | None = None
     result_preview: ToolResultSummary | None = None
+    progress_current: float | None = None
+    progress_total: float | None = None
+    progress_message: str | None = None
     expanded: bool = False
 
 

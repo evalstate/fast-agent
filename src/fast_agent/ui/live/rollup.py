@@ -29,6 +29,7 @@ from fast_agent.ui.live.status_bar import (
     _fmt_duration,
     _fmt_tokens,
     append_streaming_cursor,
+    format_tool_progress,
 )
 from fast_agent.ui.live.styles import (
     ASCII_GLYPHS,
@@ -278,6 +279,7 @@ class _MinimalRollupState:
     exp_dur_s: float = 0.0
     exp_return: str | None = None
     exp_running: str | None = None
+    exp_progress: str | None = None
     exp_hc_manual: bool = False
     exp_hc_check: bool = False
     exp_hc_targets: list[str] = field(default_factory=list)
@@ -288,6 +290,7 @@ class _MinimalRollupState:
     edit_dur_s: float = 0.0
     edit_recovered: int = 0
     edit_running: bool = False
+    edit_progress: str | None = None
     hc_bucket: Literal["spawn", "send", "wait_read", "cleanup"] | None = None
     hc_targets: list[str] = field(default_factory=list)
     hc_models: list[str] = field(default_factory=list)
@@ -416,6 +419,8 @@ def _flush_rollup_explore(st: _MinimalRollupState) -> None:
     else:
         row.append(f"ran {st.exp_steps} python steps", style=st.muted)
 
+    if st.exp_running is not None and st.exp_progress:
+        row.append(f"{st.sep}{st.exp_progress}", style=st.muted)
     if st.exp_recovered:
         row.append(f"{st.sep}{st.exp_recovered} recovered", style=st.muted)
     if st.exp_dur_s >= 1.0:
@@ -429,6 +434,7 @@ def _flush_rollup_explore(st: _MinimalRollupState) -> None:
     st.exp_dur_s = 0.0
     st.exp_return = None
     st.exp_running = None
+    st.exp_progress = None
     st.exp_hc_manual = False
     st.exp_hc_check = False
     st.exp_hc_targets = []
@@ -504,6 +510,8 @@ def _flush_rollup_edits(st: _MinimalRollupState) -> None:
             row.append(f" +{tot_add}", style=add_s)
             row.append(f" {minus}{tot_rem}", style=del_s)
 
+    if st.edit_running and st.edit_progress:
+        row.append(f"{st.sep}{st.edit_progress}", style=st.muted)
     if st.edit_recovered:
         row.append(f"{st.sep}{st.edit_recovered} recovered", style=st.muted)
     if st.edit_dur_s >= 1.0:
@@ -517,6 +525,7 @@ def _flush_rollup_edits(st: _MinimalRollupState) -> None:
     st.edit_dur_s = 0.0
     st.edit_recovered = 0
     st.edit_running = False
+    st.edit_progress = None
 
 
 def _flush_rollup_hc(st: _MinimalRollupState) -> None:
@@ -803,6 +812,7 @@ def _emit_rollup_external_call(
     dur_s: float | None,
     recovered: bool = False,
     result_preview: ToolResultSummary | None = None,
+    progress_text: str | None = None,
 ) -> None:
     _flush_rollup_explore(st)
     _flush_rollup_edits(st)
@@ -811,6 +821,8 @@ def _emit_rollup_external_call(
     if running:
         row.append(f"{st.active_glyph} ", style=st.run_s)
         row.append(label, style=st.text_s)
+        if progress_text:
+            row.append(f"{st.sep}{progress_text}", style=st.muted)
     else:
         row.append(f"{st.glyphs.done} ", style=st.ok_s)
         row.append(label, style=st.text_s)
@@ -838,6 +850,7 @@ def _emit_rollup_skill(
     dur_s: float | None,
     recovered: bool = False,
     result_preview: ToolResultSummary | None = None,
+    progress_text: str | None = None,
 ) -> None:
     _flush_rollup_explore(st)
     _flush_rollup_edits(st)
@@ -854,7 +867,10 @@ def _emit_rollup_skill(
             break
     else:
         row.append(label, style=st.text_s)
-    if not running:
+    if running:
+        if progress_text:
+            row.append(f"{st.sep}{progress_text}", style=st.muted)
+    else:
         if recovered:
             row.append(f"{st.sep}recovered", style=st.muted)
         if dur_s is not None and dur_s >= 1.0:
@@ -894,6 +910,16 @@ def _process_rollup_non_shell_call(
     t_low: str,
 ) -> bool:
     """Handle a non-shell sandbox child call; returns True if it emitted/recorded a side effect."""
+    prog_text = (
+        format_tool_progress(
+            call.progress_current,
+            call.progress_total,
+            call.progress_message,
+            sep=st.sep,
+        )
+        if call.state == "running"
+        else None
+    )
     if call.verb == "skill":
         lbl = _format_skill_rollup_label(call.subject, call.tool_name)
         _emit_rollup_skill(
@@ -902,6 +928,7 @@ def _process_rollup_non_shell_call(
             running=(call.state == "running"),
             dur_s=call.duration_s,
             recovered=(call.state == "failed"),
+            progress_text=prog_text,
         )
         return True
     if call.verb in ("edit", "write") or t_low in _EDIT_TOOL_NAMES:
@@ -916,6 +943,8 @@ def _process_rollup_non_shell_call(
             st.edit_recovered += 1
         if call.state == "running":
             st.edit_running = True
+            if prog_text:
+                st.edit_progress = prog_text
         return True
     if call.verb == "read" or t_low in _READ_TOOL_NAMES:
         _flush_rollup_edits(st)
@@ -929,6 +958,8 @@ def _process_rollup_non_shell_call(
             st.exp_recovered += 1
         if call.state == "running":
             st.exp_running = f"reading {target_f}…" if target_f else "reading…"
+            if prog_text:
+                st.exp_progress = prog_text
         return False
     if call.verb in ("search", "fetch") or t_low in _SEARCH_TOOL_NAMES:
         _flush_rollup_edits(st)
@@ -938,6 +969,8 @@ def _process_rollup_non_shell_call(
             st.exp_recovered += 1
         if call.state == "running":
             st.exp_running = "searching…"
+            if prog_text:
+                st.exp_progress = prog_text
         return False
     lbl = _format_rollup_external_label(call.tool_name, call.server_name, call.verb, call.subject)
     _emit_rollup_external_call(
@@ -946,6 +979,7 @@ def _process_rollup_non_shell_call(
         running=(call.state == "running"),
         dur_s=call.duration_s,
         recovered=(call.state == "failed"),
+        progress_text=prog_text,
     )
     return True
 
@@ -1254,7 +1288,18 @@ def _process_rollup_tool_row(st: _MinimalRollupState, item: ToolRowItem) -> None
         else:
             lbl_proc = _format_process_lifecycle_label(item, running=is_run)
             _emit_rollup_external_call(st, lbl_proc, running=is_run, dur_s=item.duration_s)
-    elif item.verb == "skill":
+        return
+    item_prog = (
+        format_tool_progress(
+            item.progress_current,
+            item.progress_total,
+            item.progress_message,
+            sep=st.sep,
+        )
+        if is_run
+        else None
+    )
+    if item.verb == "skill":
         lbl_sk = _format_skill_rollup_label(item.subject, item.tool_name)
         _emit_rollup_skill(
             st,
@@ -1262,6 +1307,7 @@ def _process_rollup_tool_row(st: _MinimalRollupState, item: ToolRowItem) -> None
             running=is_run,
             dur_s=item.duration_s,
             result_preview=item.result_preview,
+            progress_text=item_prog,
         )
     elif item.verb in ("edit", "write") or t_low in _EDIT_TOOL_NAMES:
         _flush_rollup_explore(st)
@@ -1297,6 +1343,8 @@ def _process_rollup_tool_row(st: _MinimalRollupState, item: ToolRowItem) -> None
         st.edit_dur_s += item.duration_s or 0.0
         if is_run:
             st.edit_running = True
+            if item_prog:
+                st.edit_progress = item_prog
     elif item.result_preview is not None:
         lbl = _format_rollup_external_label(
             item.tool_name, item.server_name, item.verb, item.subject
@@ -1307,6 +1355,7 @@ def _process_rollup_tool_row(st: _MinimalRollupState, item: ToolRowItem) -> None
             running=is_run,
             dur_s=item.duration_s,
             result_preview=item.result_preview,
+            progress_text=item_prog,
         )
     elif item.verb == "read" or t_low in _READ_TOOL_NAMES:
         _flush_rollup_edits(st)
@@ -1320,6 +1369,8 @@ def _process_rollup_tool_row(st: _MinimalRollupState, item: ToolRowItem) -> None
         st.exp_dur_s += item.duration_s or 0.0
         if is_run:
             st.exp_running = "reading…"
+            if item_prog:
+                st.exp_progress = item_prog
     elif item.verb in ("search", "fetch") or t_low in _SEARCH_TOOL_NAMES:
         _flush_rollup_edits(st)
         _flush_rollup_hc(st)
@@ -1327,11 +1378,15 @@ def _process_rollup_tool_row(st: _MinimalRollupState, item: ToolRowItem) -> None
         st.exp_dur_s += item.duration_s or 0.0
         if is_run:
             st.exp_running = "searching…"
+            if item_prog:
+                st.exp_progress = item_prog
     else:
         lbl = _format_rollup_external_label(
             item.tool_name, item.server_name, item.verb, item.subject
         )
-        _emit_rollup_external_call(st, lbl, running=is_run, dur_s=item.duration_s)
+        _emit_rollup_external_call(
+            st, lbl, running=is_run, dur_s=item.duration_s, progress_text=item_prog
+        )
 
 
 def _decorate_step_rows(

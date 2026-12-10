@@ -318,6 +318,9 @@ from fast_agent.ui.live.status_bar import (
     build_expandable_pill as build_expandable_pill,
 )
 from fast_agent.ui.live.status_bar import (
+    format_tool_progress as format_tool_progress,
+)
+from fast_agent.ui.live.status_bar import (
     render_assistant_turn_header as render_assistant_turn_header,
 )
 from fast_agent.ui.live.status_bar import (
@@ -561,7 +564,15 @@ def _render_sandbox_batch_line(
             if dur:
                 line.append(f" · {dur}", style=muted)
         elif is_running:
-            line.append("…", style=muted)
+            prog_text = format_tool_progress(
+                call.progress_current,
+                call.progress_total,
+                call.progress_message,
+            )
+            if prog_text:
+                line.append(f" · {prog_text}", style=muted)
+            else:
+                line.append("…", style=muted)
         return _fit_line(line, cols)
 
     # Folded multi-call batch
@@ -571,6 +582,21 @@ def _render_sandbox_batch_line(
     line.append(f"{label} ×{len(batch.calls)}", style=muted if is_running else text_s)
     if batch.running_count > 0:
         line.append(f" · {batch.completed_count}/{len(batch.calls)}…", style=muted)
+        active_prog = next(
+            (
+                prog
+                for c in reversed(batch.calls)
+                if c.state in ("queued", "running")
+                and (
+                    prog := format_tool_progress(
+                        c.progress_current, c.progress_total, c.progress_message
+                    )
+                )
+            ),
+            None,
+        )
+        if active_prog:
+            line.append(f" · {active_prog}", style=muted)
     elif batch.failed_count > 0:
         ok_n = batch.completed_count
         if ok_n > 0:

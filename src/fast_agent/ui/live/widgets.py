@@ -60,6 +60,7 @@ from fast_agent.ui.live.renderers import (
     _render_sandbox_batch_line,
     append_streaming_cursor,
     build_expandable_pill,
+    format_tool_progress,
     is_minimal_machinery_item,
     render_assistant_turn_header,
     render_compaction_notice_lines,
@@ -843,7 +844,18 @@ class SandboxCellWidget(ExpandableCard):
             id(item.error_traceback) if item.error_traceback else 0,
             len(item.error_traceback) if item.error_traceback else 0,
             tuple(
-                (c.call_id, c.state, c.verb, c.tool_name, c.subject, c.result_summary, c.duration_s)
+                (
+                    c.call_id,
+                    c.state,
+                    c.verb,
+                    c.tool_name,
+                    c.subject,
+                    c.result_summary,
+                    c.duration_s,
+                    c.progress_current,
+                    c.progress_total,
+                    c.progress_message,
+                )
                 for c in item.calls
             ),
             tuple(
@@ -1190,6 +1202,14 @@ class SandboxCellWidget(ExpandableCard):
                 row.append(f" · {call.result_summary}", style=resolve_style("muted"))
             if call.duration_s is not None and call.duration_s >= 0.1:
                 row.append(f" · {_fmt_duration(call.duration_s)}", style=resolve_style("muted"))
+            elif call.state in ("queued", "running"):
+                prog_text = format_tool_progress(
+                    call.progress_current,
+                    call.progress_total,
+                    call.progress_message,
+                )
+                if prog_text:
+                    row.append(f" · {prog_text}", style=resolve_style("muted"))
             out.append_text(truncate_text_cells(row, max(20, cols - 1)))
         if len(self.item.calls) > max_rows:
             out.append(
@@ -1389,6 +1409,9 @@ class ToolRowWidget(ExpandableCard):
             item.file_edit,
             item.anchor_line,
             item.duration_s,
+            item.progress_current,
+            item.progress_total,
+            item.progress_message,
             item.expanded,
             self._fold_override,
             bool(item.error_text),
