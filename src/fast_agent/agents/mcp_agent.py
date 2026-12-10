@@ -2298,6 +2298,46 @@ class McpAgent(ABC, ToolAgent):
 
         return filtered_result
 
+    async def _with_turn_context_notices(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None,
+        *,
+        tools: list[Tool] | None,
+        allow_tool_results: bool = False,
+    ) -> list[PromptMessageExtended]:
+        ptc_runtime = self._ptc.runtime()
+        if (
+            ptc_runtime is not None
+            and tools is not None
+            and any(tool.name == ptc_runtime.tool_name for tool in tools)
+        ):
+            messages = self._ptc.with_tool_sources_notice(
+                ptc_runtime,
+                messages,
+                request_params,
+                history=self.message_history,
+                allow_tool_results=allow_tool_results,
+            )
+        if self._mcp_skills_enabled():
+            await self._aggregator.mcp_skills.ensure_fresh_registries()
+            registries = self._aggregator.mcp_skills.runtime_skill_registries()
+            server_display_names = {
+                registry.server_name: self._aggregator.server_display_name(registry.server_name)
+                for registry in registries
+            }
+            messages = with_mcp_skills_notice(
+                messages,
+                request_params,
+                history=self.message_history,
+                registries=registries,
+                server_display_names=server_display_names,
+                local_manifests=self.config.skill_manifests,
+                default_use_history=self.config.use_history,
+                allow_tool_results=allow_tool_results,
+            )
+        return messages
+
     async def _generate_tool_turn_impl(
         self,
         messages: list[PromptMessageExtended],
@@ -2310,36 +2350,17 @@ class McpAgent(ABC, ToolAgent):
         with self._codex_web_search.turn(request_params):
             ptc_runtime = self._ptc.runtime()
             refresh_tools = refresh_tools or tools is None
-            if ptc_runtime is not None:
-                if tools is None:
-                    # Refresh the catalogue so the source roster reflects this turn's tools,
-                    # and keep the matching prepared-tag sidecar from the same read.
-                    list_result, prepared_tool_tags = await self.list_tools_with_prepared_tags()
-                    tools = list_result.tools
-                # Only point the model at search when this request exposes the sandbox.
-                if any(tool.name == ptc_runtime.tool_name for tool in tools):
-                    messages = self._ptc.with_tool_sources_notice(
-                        ptc_runtime,
-                        messages,
-                        request_params,
-                        history=self.message_history,
-                    )
-            if self._mcp_skills_enabled():
-                await self._aggregator.mcp_skills.ensure_fresh_registries()
-                registries = self._aggregator.mcp_skills.runtime_skill_registries()
-                server_display_names = {
-                    registry.server_name: self._aggregator.server_display_name(registry.server_name)
-                    for registry in registries
-                }
-                messages = with_mcp_skills_notice(
-                    messages,
-                    request_params,
-                    history=self.message_history,
-                    registries=registries,
-                    server_display_names=server_display_names,
-                    local_manifests=self.config.skill_manifests,
-                    default_use_history=self.config.use_history,
-                )
+            if ptc_runtime is not None and tools is None:
+                # Refresh the catalogue so the source roster reflects this turn's tools,
+                # and keep the matching prepared-tag sidecar from the same read.
+                list_result, prepared_tool_tags = await self.list_tools_with_prepared_tags()
+                tools = list_result.tools
+            messages = await self._with_turn_context_notices(
+                messages,
+                request_params,
+                tools=tools,
+                allow_tool_results=False,
+            )
             return await super()._generate_tool_turn_impl(
                 messages,
                 request_params,
@@ -2347,6 +2368,24 @@ class McpAgent(ABC, ToolAgent):
                 refresh_tools=refresh_tools,
                 prepared_tool_tags=prepared_tool_tags,
             )
+
+    async def _tool_runner_llm_step(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
+    ) -> PromptMessageExtended:
+        messages = await self._with_turn_context_notices(
+            messages,
+            request_params,
+            tools=tools,
+            allow_tool_results=True,
+        )
+        return await super()._tool_runner_llm_step(
+            messages,
+            request_params=request_params,
+            tools=tools,
+        )
 
     def clear(self, *, clear_prompts: bool = False) -> None:
         super().clear(clear_prompts=clear_prompts)

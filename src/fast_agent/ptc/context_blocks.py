@@ -13,7 +13,9 @@ from fast_agent.constants import (
     MCP_SKILLS_FINGERPRINT_META,
     MCP_TASKS_BLOCK_META,
     OPENAI_COMPACTION_ITEMS,
+    OPENAI_COMPACTION_TRIGGER,
 )
+from fast_agent.history.turns import is_user_prompt
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.ptc.catalog import TOOL_SOURCES_FINGERPRINT_META
 from fast_agent.ptc.mentions import ORIGINAL_TEXT_META, TOOL_DEFINITIONS_META
@@ -31,6 +33,36 @@ _CHECKPOINT_CHANNELS: Final = frozenset(
     {FAST_AGENT_COMPACTION_CHANNEL, FAST_AGENT_PROVIDER_CHECKPOINT, OPENAI_COMPACTION_ITEMS}
 )
 _SIGNATURE_PREFIX = "async def "
+
+
+def notice_target_index(
+    messages: Sequence[PromptMessageExtended],
+    *,
+    allow_tool_results: bool = False,
+) -> int | None:
+    """Index in ``messages`` eligible for generated context notices, or ``None``.
+
+    Turn-start calls only annotate a trailing user prompt so synthetic continuations
+    (media, compaction, hook/finalizer messages) and compaction triggers stay untouched.
+    Mid-turn tool-loop calls also allow the latest tool-result message after the last
+    assistant reply so model-initiated connects reach the model before the next turn.
+    """
+    if not messages:
+        return None
+    if not allow_tool_results:
+        last = messages[-1]
+        if not is_user_prompt(last) or OPENAI_COMPACTION_TRIGGER in (last.channels or {}):
+            return None
+        return len(messages) - 1
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if message.role == "assistant":
+            return None
+        if OPENAI_COMPACTION_TRIGGER in (message.channels or {}):
+            continue
+        if is_user_prompt(message) or (message.role == "user" and bool(message.tool_results)):
+            return index
+    return None
 
 
 def recent_ptc_messages(

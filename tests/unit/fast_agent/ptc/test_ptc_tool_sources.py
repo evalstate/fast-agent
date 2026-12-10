@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import TYPE_CHECKING
@@ -18,10 +19,12 @@ from fast_agent.constants import (
     FAST_AGENT_COMPACTION_CHANNEL,
     FAST_AGENT_TOOL_MEDIA_MESSAGE,
     HUMAN_INPUT_TOOL_NAME,
+    MCP_SKILLS_FINGERPRINT_META,
 )
 from fast_agent.context import Context
 from fast_agent.core.harness_tools import SLASH_COMMAND_TOOL_NAME, set_harness_tools
 from fast_agent.core.instruction_refresh import format_server_instructions
+from fast_agent.history.turns import is_user_prompt, user_turn_starts
 from fast_agent.llm.internal.passthrough import PassthroughLLM
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.mcp.common import get_resource_name, get_server_name
@@ -31,9 +34,11 @@ from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp_server_registry import ServerRegistry
 from fast_agent.ptc.catalog import TOOL_SOURCES_FINGERPRINT_META
+from fast_agent.ptc.context_blocks import is_generated_ptc_context_block, user_authored_content
 from fast_agent.ptc.mentions import expand_tool_mentions
 from fast_agent.session import SessionHydrationPolicy, SessionHydrator
 from fast_agent.session.session_manager import SessionManager
+from fast_agent.skills.mcp_registry import McpRegistrySkill, McpSkillRegistry
 from fast_agent.tools.function_tool_loader import build_default_function_tool
 from fast_agent.types import RequestParams
 
@@ -220,6 +225,7 @@ async def test_connect_reports_search_when_the_server_tools_are_deferred(
     set_harness_tools(agent, True)
 
     async def attach_server(*, server_name, server_config, options) -> MCPAttachResult:
+        del server_config, options
         tools = _tools(server_name, tool_count)
         harness.tools = [*harness.tools, *tools]
         return MCPAttachResult(
@@ -236,17 +242,201 @@ async def test_connect_reports_search_when_the_server_tools_are_deferred(
 
     before = await agent.tool_surface()
     assert before.programmatic is not None and not before.programmatic.search_active
-    result = await agent.call_tool(
-        SLASH_COMMAND_TOOL_NAME, {"command": "/mcp connect --name hf https://example.com/mcp"}
+
+    llm = agent.llm
+    assert isinstance(llm, PassthroughLLM)
+    sent_messages: list[list[PromptMessageExtended]] = []
+    apply_prompt = llm._apply_prompt_provider_specific
+
+    async def recording(
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
+        is_template: bool = False,
+    ) -> PromptMessageExtended:
+        sent_messages.append(list(messages))
+        return await apply_prompt(messages, request_params, tools, is_template)
+
+    monkeypatch.setattr(llm, "_apply_prompt_provider_specific", recording)
+
+    await agent.generate(
+        f"***CALL_TOOL {SLASH_COMMAND_TOOL_NAME} "
+        + json.dumps({"command": "/mcp connect --name hf https://example.com/mcp"}),
+        RequestParams(max_iterations=2),
     )
-    assert not result.is_error
-    text = get_text(result.content[0]) or ""
-    assert "Connected MCP server 'hf'" in text
+
+    assert len(sent_messages) == 2
+    tool_msg = sent_messages[1][-1]
+    assert tool_msg.role == "user" and tool_msg.tool_results
+    tool_result_text = get_text(next(iter(tool_msg.tool_results.values())).content[0]) or ""
+    assert "Tools are available via search" not in tool_result_text
+    assert "await search_tools" not in tool_result_text
+
     if tool_count == 2 and search_enabled:
-        assert "Tools are available via search" in text
-        assert "await search_tools(server='hf')" in text
+        assert tool_result_text == "# mcp\n\nhf connected · 2 tools via search"
+        assert len(tool_msg.content) == 1
+        block = tool_msg.content[0]
+        assert isinstance(block, TextContent)
+        assert TOOL_SOURCES_FINGERPRINT_META in (block.meta or {})
+        assert "<fastagent:tool-sources>" in block.text
+        assert "- hf: 2 functions" in block.text
+        assert is_generated_ptc_context_block(block)
+        assert user_authored_content(tool_msg.content) == []
+        assert not is_user_prompt(tool_msg)
+        assert len(user_turn_starts(agent.message_history)) == 1
+
+        # Next real user prompt must not repeat the same roster.
+        await harness.send("follow up")
+        assert len(harness.notices()) == 1
     else:
-        assert "Tools are available via search" not in text
+        expected_noun = "tool" if tool_count == 1 else "tools"
+        assert tool_result_text == f"# mcp\n\nhf connected · {tool_count} {expected_noun}"
+        assert tool_msg.content == []
+        assert harness.notices() == []
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_connect_delivers_roster_skills_and_instructions_once(
+    harness: _Agent,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent = harness.agent
+    harness.tools = _tools("github", 2)
+    set_harness_tools(agent, True)
+
+    connected_instructions: dict[str, tuple[str | None, list[str]]] = {}
+
+    async def get_server_instructions() -> dict[str, tuple[str | None, list[str]]]:
+        return dict(connected_instructions)
+
+    monkeypatch.setattr(agent.aggregator, "get_server_instructions", get_server_instructions)
+
+    async def attach_server(*, server_name, server_config, options) -> MCPAttachResult:
+        del server_config, options
+        tools = _tools(server_name, 2)
+        harness.tools = [*harness.tools, *tools]
+        connected_instructions[server_name] = ("Use hf tools carefully.", [t.name for t in tools])
+        agent.aggregator._mcp_skill_registries[server_name] = McpSkillRegistry(
+            server_name=server_name,
+            server_version="1.0",
+            skills=[
+                McpRegistrySkill(
+                    server_name=server_name,
+                    name="datasets",
+                    description="Work with datasets",
+                    uri="skill://hf/datasets/SKILL.md",
+                    resources="static",
+                )
+            ],
+            fetched_at=1.0,
+        )
+        return MCPAttachResult(
+            server_name=server_name,
+            transport="http",
+            attached=True,
+            already_attached=False,
+            tools_added=[tool.name for tool in tools],
+            prompts_added=[],
+            skills_total=1,
+            warnings=[],
+        )
+
+    monkeypatch.setattr(agent.aggregator, "attach_server", attach_server)
+    monkeypatch.setattr(
+        agent.aggregator.mcp_skills,
+        "ensure_fresh_registries",
+        lambda: asyncio.sleep(0),
+    )
+    monkeypatch.setattr(
+        agent.aggregator.mcp_skills,
+        "runtime_skill_registries",
+        lambda: list(agent.aggregator._mcp_skill_registries.values()),
+    )
+
+    llm = agent.llm
+    assert isinstance(llm, PassthroughLLM)
+    seen_calls: list[tuple[str, list[PromptMessageExtended]]] = []
+    apply_prompt = llm._apply_prompt_provider_specific
+
+    async def recording(
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
+        is_template: bool = False,
+    ) -> PromptMessageExtended:
+        seen_calls.append((llm.instruction or "", list(messages)))
+        return await apply_prompt(messages, request_params, tools, is_template)
+
+    monkeypatch.setattr(llm, "_apply_prompt_provider_specific", recording)
+
+    await agent.generate(
+        f"***CALL_TOOL {SLASH_COMMAND_TOOL_NAME} "
+        + json.dumps({"command": "/mcp connect --name hf https://example.com/mcp"}),
+        RequestParams(max_iterations=2),
+    )
+
+    assert len(seen_calls) == 2
+    first_instruction, _ = seen_calls[0]
+    second_instruction, second_messages = seen_calls[1]
+
+    # Instructions are delivered via the rebuilt system prompt on the very next call, not duplicated.
+    assert "Use hf tools carefully." not in first_instruction
+    assert '<fastagent:mcp-server name="hf">' in second_instruction
+    assert "Use hf tools carefully." in second_instruction
+
+    tool_msg = second_messages[-1]
+    assert tool_msg.role == "user" and tool_msg.tool_results
+    tool_result_text = get_text(next(iter(tool_msg.tool_results.values())).content[0]) or ""
+    assert tool_result_text == "# mcp\n\nhf connected · 2 tools via search · 1 skill"
+
+    meta_keys = [set((block.meta or {}).keys()) for block in tool_msg.content]
+    assert {TOOL_SOURCES_FINGERPRINT_META} in meta_keys
+    assert {MCP_SKILLS_FINGERPRINT_META} in meta_keys
+    assert all("Use hf tools carefully." not in (get_text(b) or "") for b in tool_msg.content)
+
+    # Next real user prompt does not repeat either block.
+    await harness.send("after connect")
+    third_messages = seen_calls[2][1]
+    assert len(third_messages[-1].content) == 1
+    assert get_text(third_messages[-1].content[0]) == "after connect"
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_ordinary_tool_call_leaves_tool_result_untouched(
+    harness: _Agent,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent = harness.agent
+    harness.tools = _tools("github", 4)
+
+    def noop() -> str:
+        return "ok"
+
+    agent.add_tool(build_default_function_tool(noop))
+
+    llm = agent.llm
+    assert isinstance(llm, PassthroughLLM)
+    sent_messages: list[list[PromptMessageExtended]] = []
+    apply_prompt = llm._apply_prompt_provider_specific
+
+    async def recording(
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
+        is_template: bool = False,
+    ) -> PromptMessageExtended:
+        sent_messages.append(list(messages))
+        return await apply_prompt(messages, request_params, tools, is_template)
+
+    monkeypatch.setattr(llm, "_apply_prompt_provider_specific", recording)
+
+    await agent.generate(
+        '***CALL_TOOL exec_sandbox {"code": "await noop()"}',
+        RequestParams(max_iterations=2),
+    )
+    assert len(sent_messages) == 2
+    assert len(harness.notices()) == 1
+    assert sent_messages[1][-1].content == []
 
 
 @pytest.mark.asyncio

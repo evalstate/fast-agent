@@ -20,12 +20,10 @@ from fast_agent.constants import (
     BUILTIN_SUBAGENT_TOOL_NAME,
     DEFAULT_PTC_OUTPUT_BYTE_LIMIT,
     EVENTS_TOOL_NAME,
-    OPENAI_COMPACTION_TRIGGER,
 )
 from fast_agent.context import Context
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.logging.logger import Logger
-from fast_agent.history.turns import is_user_prompt
 from fast_agent.interfaces import FastAgentLLMProtocol
 from fast_agent.llm.model_database import ModelParameters
 from fast_agent.llm.resolved_model import ResolvedModelSpec
@@ -44,7 +42,11 @@ from fast_agent.ptc.catalog import (
     PtcNameLedger,
     ToolRoute,
 )
-from fast_agent.ptc.context_blocks import recent_ptc_messages, seen_tool_signatures
+from fast_agent.ptc.context_blocks import (
+    notice_target_index,
+    recent_ptc_messages,
+    seen_tool_signatures,
+)
 from fast_agent.ptc.search import SEARCH_FUNCTION_NAME, ToolSearchResult
 from fast_agent.ptc.store import SandboxStore
 from fast_agent.ptc.vocabulary import (
@@ -701,12 +703,11 @@ class McpPtcCoordinator:
         request_params: RequestParams | None,
         *,
         history: Sequence[PromptMessageExtended],
+        allow_tool_results: bool = False,
     ) -> list[PromptMessageExtended]:
-        """Append the searchable source roster to a user prompt when it changed."""
-        if not messages:
-            return messages
-        last = messages[-1]
-        if not is_user_prompt(last) or OPENAI_COMPACTION_TRIGGER in (last.channels or {}):
+        """Append the searchable source roster when it changed."""
+        target_index = notice_target_index(messages, allow_tool_results=allow_tool_results)
+        if target_index is None:
             return messages
         use_history = (
             request_params.use_history
@@ -727,7 +728,9 @@ class McpPtcCoordinator:
         notice = TextContent(
             type="text", text=text, meta={TOOL_SOURCES_FINGERPRINT_META: fingerprint}
         )
-        return [*messages[:-1], last.model_copy(update={"content": [*last.content, notice]})]
+        target = messages[target_index]
+        updated = target.model_copy(update={"content": [*target.content, notice]})
+        return [*messages[:target_index], updated, *messages[target_index + 1 :]]
 
     def _is_builtin_subagent_tool(self, tool_name: str) -> bool:
         tool = self._execution_tools.get(tool_name)

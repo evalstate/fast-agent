@@ -304,7 +304,7 @@ async def test_handle_mcp_attach_reports_transport_and_reconnect_recovery() -> N
 
 
 @pytest.mark.asyncio
-async def test_handle_mcp_attach_points_to_one_shot_skills_registry_browse() -> None:
+async def test_handle_mcp_attach_includes_skills_count_on_single_line() -> None:
     manager = _Manager(skills_total=25)
     ctx = _ctx()
 
@@ -315,8 +315,8 @@ async def test_handle_mcp_attach_points_to_one_shot_skills_registry_browse() -> 
         server_name="docs server",
     )
 
-    message_text = _outcome_text(outcome)
-    assert "/skills available --registry 'mcp://docs server'" in message_text
+    assert len(outcome.messages) == 1
+    assert _outcome_text(outcome) == "docs server attached · 1 tool · 1 prompt · 25 skills"
 
 
 @pytest.mark.asyncio
@@ -331,13 +331,13 @@ async def test_handle_mcp_connect_and_disconnect() -> None:
         request=_request("--name demo npx demo-server"),
     )
     connect_text = _outcome_text(connect_outcome)
-    assert "Connected MCP server" in connect_text
+    assert len(connect_outcome.messages) == 1
+    assert connect_text == "demo connected · 1 tool · 1 prompt"
     assert connect_outcome.messages[0].metadata["mcp_connect_status"] == "connected"
     assert (
         connect_outcome.messages[0].metadata["mcp_connect_details"]
-        == "Connected MCP server 'demo' (npx)."
+        == "demo connected · 1 tool · 1 prompt"
     )
-    assert "Added 1 tool and 1 prompt." in connect_text
     assert "demo.echo" not in connect_text
     assert "demo.prompt" not in connect_text
 
@@ -368,9 +368,9 @@ async def test_handle_mcp_reconnect_attached_server() -> None:
     )
 
     message_text = _outcome_text(outcome)
-    assert "Reconnected MCP server 'demo' via stdio." in message_text
+    assert len(outcome.messages) == 1
+    assert message_text == "demo reconnected · 2 tools · 4 prompts"
     assert outcome.messages[0].metadata["mcp_connect_status"] == "reconnected"
-    assert "Refreshed 2 tools and 4 prompts (0 new)." in message_text
     assert manager.last_options is not None
     assert manager.last_options.force_reconnect is True
     assert manager.last_config is None
@@ -437,7 +437,10 @@ async def test_handle_mcp_connect_scoped_package_uses_npx_command() -> None:
         request=_request("@modelcontextprotocol/server-everything"),
     )
 
-    assert any("Connected MCP server" in str(msg.text) for msg in outcome.messages)
+    assert any(
+        "server-everything connected · 1 tool · 1 prompt" in str(msg.text)
+        for msg in outcome.messages
+    )
     assert manager.last_config is not None
     assert manager.last_config.command == "npx"
     assert manager.last_config.args == ["@modelcontextprotocol/server-everything"]
@@ -469,11 +472,7 @@ async def test_connect_alias_attaches_matching_central_config() -> None:
         server_name="docs",
     )
 
-    assert any(
-        "Attached configured MCP server 'docs' via stdio: https://docs.example.com/mcp."
-        in str(msg.text)
-        for msg in attach_outcome.messages
-    )
+    assert _outcome_text(attach_outcome) == "docs attached · 1 tool · 1 prompt"
     assert manager.last_config is None
 
     connect_outcome = await mcp_runtime.handle_mcp_connect(
@@ -484,10 +483,7 @@ async def test_connect_alias_attaches_matching_central_config() -> None:
         resolve_configured_name=True,
     )
 
-    assert any(
-        "Connected configured MCP server 'docs' via stdio." in str(msg.text)
-        for msg in connect_outcome.messages
-    )
+    assert _outcome_text(connect_outcome) == "docs connected · 1 tool · 1 prompt"
     assert manager.last_config is None
     assert manager.last_options is not None
     assert manager.last_options.startup_timeout_seconds == 30.0
@@ -555,7 +551,7 @@ async def test_mcp_connect_keeps_matching_central_name_ad_hoc() -> None:
         request=_request("docs"),
     )
 
-    assert any("Connected MCP server 'docs' (stdio)." in str(msg.text) for msg in outcome.messages)
+    assert _outcome_text(outcome) == "docs connected · 1 tool · 1 prompt"
     assert manager.last_config is not None
     assert manager.last_config.command == "docs"
     assert manager.last_config.args == []
@@ -621,10 +617,7 @@ async def test_connect_alias_attaches_configured_name_that_looks_like_target_syn
         resolve_configured_name=True,
     )
 
-    assert any(
-        "Connected configured MCP server 'npx' via stdio." in str(msg.text)
-        for msg in outcome.messages
-    )
+    assert _outcome_text(outcome) == "npx connected · 1 tool · 1 prompt"
     assert manager.last_config is None
 
 
@@ -659,7 +652,7 @@ async def test_handle_mcp_connect_preserves_quoted_target_arguments() -> None:
         request=_request('--name demo demo-server --root "My Folder"'),
     )
 
-    assert any("Connected MCP server" in str(msg.text) for msg in outcome.messages)
+    assert _outcome_text(outcome) == "demo connected · 1 tool · 1 prompt"
     assert manager.last_config is not None
     assert manager.last_config.command == "demo-server"
     assert manager.last_config.args == ["--root", "My Folder"]
@@ -694,10 +687,10 @@ async def test_handle_mcp_connect_with_reconnect_reports_reconnected() -> None:
         request=_request("--reconnect @modelcontextprotocol/server-filesystem ."),
     )
 
-    message_text = "\n".join(str(msg.text) for msg in outcome.messages)
-    assert "reconnected mcp server" in message_text.lower()
+    message_text = _outcome_text(outcome)
+    assert len(outcome.messages) == 1
+    assert message_text == "server-filesystem reconnected · 2 tools · 4 prompts"
     assert outcome.messages[0].metadata["mcp_connect_status"] == "reconnected"
-    assert "refreshed 2 tools and 4 prompts (0 new)." in message_text.lower()
     assert "already attached" not in message_text.lower()
 
 
@@ -713,7 +706,7 @@ async def test_handle_mcp_connect_url_uses_cli_url_parsing_for_auth_headers() ->
         request=_request("https://example.com/api --auth token123"),
     )
 
-    assert any("Connected MCP server" in str(msg.text) for msg in outcome.messages)
+    assert any(" connected · 1 tool · 1 prompt" in str(msg.text) for msg in outcome.messages)
     assert manager.last_config is not None
     assert manager.last_config.transport == "http"
     assert manager.last_config.url == "https://example.com/api/mcp"
@@ -732,7 +725,7 @@ async def test_handle_mcp_connect_url_auto_appends_mcp_suffix() -> None:
         request=_request("https://example.com/api"),
     )
 
-    assert any("Connected MCP server" in str(msg.text) for msg in outcome.messages)
+    assert any(" connected · 1 tool · 1 prompt" in str(msg.text) for msg in outcome.messages)
     assert any(
         "Automatic '/mcp' suffixing is deprecated" in str(msg.text) for msg in outcome.messages
     )
@@ -769,7 +762,7 @@ async def test_handle_mcp_connect_hf_url_adds_hf_auth_from_env(monkeypatch) -> N
         request=_request("https://demo.hf.space"),
     )
 
-    assert any("Connected MCP server" in str(msg.text) for msg in outcome.messages)
+    assert any(" connected · 1 tool · 1 prompt" in str(msg.text) for msg in outcome.messages)
     assert manager.last_config is not None
     assert manager.last_config.headers is not None
     assert "Authorization" not in manager.last_config.headers
@@ -980,6 +973,6 @@ async def test_handle_mcp_connect_emits_events_hint_when_supported() -> None:
         request=_request("--name jobs https://example.com --no-oauth"),
     )
 
-    message_text = "\n".join(str(msg.text) for msg in outcome.messages)
-    assert "Events are available: inspect them with `/events list jobs`." in message_text
-    assert "Tasks are available: inspect background tasks with `/tasks`." in message_text
+    assert str(outcome.messages[0].text) == "jobs connected · 1 tool · 1 prompt · events · tasks"
+    assert not any("Events are available:" in str(msg.text) for msg in outcome.messages)
+    assert not any("Tasks are available:" in str(msg.text) for msg in outcome.messages)
