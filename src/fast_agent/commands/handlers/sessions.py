@@ -262,8 +262,12 @@ async def handle_pin_session(
         outcome.add_message(_PIN_USAGE, channel="warning", right_info="session")
         return outcome
 
-    session.set_title(title)
-    session.set_pinned(True)
+    try:
+        session.set_title(title)
+        session.set_pinned(True)
+    except SessionCheckpointBusyError as exc:
+        outcome.add_message(str(exc), channel="warning", right_info="session")
+        return outcome
     outcome.add_message(
         f"Pinned session: {title}",
         channel="info",
@@ -287,7 +291,11 @@ async def handle_unpin_session(ctx: CommandContext) -> CommandOutcome:
     if session is None:
         return outcome
 
-    session.set_pinned(False)
+    try:
+        session.set_pinned(False)
+    except SessionCheckpointBusyError as exc:
+        outcome.add_message(str(exc), channel="warning", right_info="session")
+        return outcome
     label = display_session_name(session.info.name)
     outcome.add_message(
         f"Unpinned session: {label}",
@@ -645,7 +653,11 @@ async def handle_title_session(
         return unavailable
     assert runtime is not None
 
-    session = runtime.title_session(title, session_id=session_id)
+    try:
+        session = runtime.title_session(title, session_id=session_id)
+    except SessionCheckpointBusyError as exc:
+        outcome.add_message(str(exc), channel="warning", right_info="session")
+        return outcome
     if session is None:
         outcome.add_message(
             "No session available to title.", channel="warning", right_info="session"

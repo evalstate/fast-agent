@@ -12,6 +12,7 @@ import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    import contextvars
     from collections.abc import Callable
 
 
@@ -27,14 +28,20 @@ class FrameScheduler:
         *,
         interval_s: float = 0.016,
         clock: Callable[[], float] = time.monotonic,
+        context: contextvars.Context | None = None,
     ) -> None:
         self._render_callback = render_callback
         self._min_interval_s = max(0.0, float(interval_s))
         self._clock = clock
+        self._context: contextvars.Context | None = context
         self._dirty: bool = False
         self._last_flush_at: float | None = None
         self._last_render_duration: float = 0.0
         self._handle: asyncio.Handle | None = None
+
+    def set_context(self, context: contextvars.Context | None) -> None:
+        """Bind scheduled timer callbacks to ``context`` (or ``None`` for caller context)."""
+        self._context = context
 
     @property
     def is_dirty(self) -> bool:
@@ -68,10 +75,11 @@ class FrameScheduler:
             )
             delay = max(0.0, (self._last_flush_at + pacing_interval) - now)
 
+        ctx = self._context.copy() if self._context is not None else None
         if delay <= 0.0:
-            self._handle = loop.call_soon(self._on_timer)
+            self._handle = loop.call_soon(self._on_timer, context=ctx)
         else:
-            self._handle = loop.call_later(delay, self._on_timer)
+            self._handle = loop.call_later(delay, self._on_timer, context=ctx)
 
     def _invoke_render(self) -> None:
         started_at = self._clock()

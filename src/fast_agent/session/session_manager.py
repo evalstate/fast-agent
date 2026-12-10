@@ -367,6 +367,9 @@ class Session:
         # History file writes leave the event loop; serialize them per session
         # so temp-file/rotation steps from overlapping saves cannot interleave.
         self._history_save_lock = asyncio.Lock()
+        self._pending_history_saves = 0
+        self._deleted = False
+        self._release_after_save = False
         # The store object and revision last written per agent, so unchanged stores are skipped
         # on the frequent mid-turn checkpoints.
         self._saved_ptc_stores: dict[str, tuple[SandboxStore, int]] = {}
@@ -392,8 +395,9 @@ class Session:
         compact JSON and previously captured git state is reused instead of
         re-queried. Turn-boundary saves keep the full-fidelity behaviour.
         """
-        async with self._history_save_lock:
-            with self._mutation_lock():
+        self._pending_history_saves += 1
+        try:
+            async with self._history_save_lock:
                 return await self._save_history_transaction(
                     agent,
                     filename,
@@ -402,11 +406,35 @@ class Session:
                     resolved_prompts=resolved_prompts,
                     checkpoint=checkpoint,
                 )
+        finally:
+            self._pending_history_saves -= 1
+            if self._pending_history_saves == 0 and self._release_after_save:
+                self._release_after_save = False
+                if self._manager is not None and (
+                    self._manager._current_session is None
+                    or self._manager._current_session.info.name != self.info.name
+                ):
+                    self._manager.release_session(self.info.name)
 
     async def wait_for_history_save(self) -> None:
-        """Wait for an in-flight history save, which holds the checkpoint lock across awaits."""
+        """Wait for an in-flight history save to finish preparing and committing."""
         async with self._history_save_lock:
             pass
+
+    def _staging_dir(self) -> pathlib.Path:
+        if self._manager is not None:
+            staging_root = self._manager.base_dir / ".staging"
+        else:
+            staging_root = self.directory.parent / ".staging"
+        staging_root.mkdir(parents=True, exist_ok=True)
+        return staging_root
+
+    @staticmethod
+    def _write_path_fsync(path: pathlib.Path, text: str) -> None:
+        with path.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
 
     async def _save_history_transaction(
         self,
@@ -418,142 +446,162 @@ class Session:
         resolved_prompts: Mapping[str, str] | None,
         checkpoint: bool,
     ) -> str:
-        """Write one complete committed checkpoint while exclusively locked."""
+        """Stage history and PTC files off-lock, then commit synchronously under checkpoint lock."""
         from fast_agent.history.history_exporter import HistoryExporter
 
-        self.info.last_activity = datetime.now()
+        prev_last_prompt = self.info.metadata.get("last_user_prompt")
+        first_preview = (
+            _first_user_preview(agent.message_history)
+            if "first_user_preview" not in self.info.metadata
+            else None
+        )
+        last_user_prompt = _last_user_prompt(agent.message_history)
 
         rotating = filename is None
         current_filename: str | None = None
         previous_filename: str | None = None
+        agent_name = getattr(agent, "name", None)
 
-        # Generate filename if not provided
         if filename is None:
-            agent_name = getattr(agent, "name", None)
             agent_label = _sanitize_component(agent_name or "agent")
             current_filename = f"history_{agent_label}.json"
             previous_filename = f"history_{agent_label}_previous.json"
-            result = await self._save_rotating_history(
-                agent,
-                current_filename=current_filename,
-                previous_filename=previous_filename,
-                compact=checkpoint,
-            )
-            filename = current_filename
+            target_filename = current_filename
         else:
-            filepath = self.directory / filename
-            result = await HistoryExporter.save(agent, str(filepath), compact=checkpoint)
+            target_filename = filename
 
-        # Update session info
-        if rotating and current_filename:
-            history_files = [
-                name
-                for name in self.info.history_files
-                if name not in {current_filename, previous_filename}
-            ]
-            if previous_filename:
-                previous_path = self.directory / previous_filename
-                if previous_path.exists():
-                    history_files.append(previous_filename)
-            history_files.append(current_filename)
-            self.info.history_files = history_files
-        elif filename not in self.info.history_files:
-            self.info.history_files.append(filename)
-
-        agent_name = getattr(agent, "name", None)
-        if agent_name:
-            history_map = self.info.metadata.get("last_history_by_agent")
-            if not isinstance(history_map, dict):
-                history_map = {}
-            history_map[agent_name] = filename
-            self.info.metadata["last_history_by_agent"] = history_map
-
-        await self._save_ptc_store(agent)
-
-        if "first_user_preview" not in self.info.metadata:
-            preview = _first_user_preview(agent.message_history)
-            if preview:
-                self.info.metadata["first_user_preview"] = preview
-        last_user_prompt = _last_user_prompt(agent.message_history)
-        if last_user_prompt:
-            self.info.metadata["last_user_prompt"] = last_user_prompt
-
-        snapshot = capture_session_snapshot(
-            session=self,
-            active_agent=agent,
-            agent_registry=agent_registry,
-            identity=identity or self._default_save_identity(),
-            resolved_prompts=resolved_prompts,
-            refresh_git=not checkpoint,
-        )
-        if (
-            not checkpoint
-            and snapshot.execution.child_link is not None
-            and snapshot.execution.child_link.tool_name == "hc"
-            and snapshot.execution.status == "running"
-        ):
-            snapshot.execution.status = "completed"
-            snapshot.execution.completed_at = self.info.last_activity
-        self._write_snapshot(snapshot)
-        return result
-
-    async def _save_rotating_history(
-        self,
-        agent: AgentProtocol,
-        *,
-        current_filename: str,
-        previous_filename: str,
-        compact: bool = False,
-    ) -> str:
-        """Save history using a current/previous rotation scheme."""
-        from fast_agent.history.history_exporter import HistoryExporter
-
-        current_path = self.directory / current_filename
-        previous_path = self.directory / previous_filename
-        temp_path: pathlib.Path | None = None
+        target_path = self.directory / target_filename
+        staging_dir = self._staging_dir()
+        history_tmp: pathlib.Path | None = None
+        ptc_tmp: pathlib.Path | None = None
+        ptc_unlink = False
+        ptc_record: tuple[str, SandboxStore, int] | None = None
 
         try:
-            suffix = current_path.suffix or ".json"
+            # --- Prepare phase (async, NO checkpoint FileLock held) ---
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
                 delete=False,
-                dir=self.directory,
-                prefix=f".{current_filename}.tmp.",
-                suffix=suffix,
+                dir=staging_dir,
+                prefix=f".{self.info.name}.{_sanitize_component(target_path.name)}.tmp.",
+                suffix=target_path.suffix or ".json",
             ) as handle:
-                temp_path = pathlib.Path(handle.name)
+                history_tmp = pathlib.Path(handle.name)
 
-            await HistoryExporter.save(agent, str(temp_path), compact=compact)
+            await HistoryExporter.save(agent, str(history_tmp), compact=checkpoint)
 
-            if current_path.exists():
-                current_path.replace(previous_path)
-            temp_path.replace(current_path)
+            if isinstance(agent, PtcStoreProvider) and (store := agent.ptc_store) is not None:
+                store_revision = store.revision
+                saved = self._saved_ptc_stores.get(agent.name)
+                if not (saved is not None and saved[0] is store and saved[1] == store_revision):
+                    ptc_record = (agent.name, store, store_revision)
+                    if len(store) == 0:
+                        ptc_unlink = True
+                    else:
+                        ptc_state = store.to_state()
+                        ptc_filename = ptc_store_filename(agent.name)
+                        with tempfile.NamedTemporaryFile(
+                            mode="w",
+                            encoding="utf-8",
+                            delete=False,
+                            dir=staging_dir,
+                            prefix=f".{self.info.name}.{ptc_filename}.tmp.",
+                            suffix=".json",
+                        ) as handle:
+                            ptc_tmp = pathlib.Path(handle.name)
+                        await asyncio.to_thread(self._write_path_fsync, ptc_tmp, ptc_state)
+
+            # --- Commit phase (100% synchronous, ZERO awaits inside lock) ---
+            if self._deleted or not self.directory.exists():
+                return str(target_path)
+
+            with self._mutation_lock():
+                if self._deleted or not self.directory.exists():
+                    return str(target_path)
+
+                self.info.last_activity = datetime.now()
+
+                if rotating and current_filename and previous_filename:
+                    current_path = self.directory / current_filename
+                    previous_path = self.directory / previous_filename
+                    if current_path.exists():
+                        current_path.replace(previous_path)
+                    history_tmp.replace(current_path)
+                else:
+                    if target_path.parent != self.directory:
+                        target_path.parent.mkdir(parents=True, exist_ok=True)
+                    history_tmp.replace(target_path)
+
+                if ptc_record is not None:
+                    ptc_agent_name, ptc_store, ptc_revision = ptc_record
+                    ptc_path = self.directory / ptc_store_filename(ptc_agent_name)
+                    if ptc_unlink:
+                        ptc_path.unlink(missing_ok=True)
+                    else:
+                        assert ptc_tmp is not None
+                        ptc_tmp.replace(ptc_path)
+                    self._saved_ptc_stores[ptc_agent_name] = (ptc_store, ptc_revision)
+
+                # Update session info
+                if rotating and current_filename:
+                    history_files = [
+                        name
+                        for name in self.info.history_files
+                        if name not in {current_filename, previous_filename}
+                    ]
+                    if previous_filename:
+                        previous_path = self.directory / previous_filename
+                        if previous_path.exists():
+                            history_files.append(previous_filename)
+                    history_files.append(current_filename)
+                    self.info.history_files = history_files
+                elif target_filename not in self.info.history_files:
+                    self.info.history_files.append(target_filename)
+
+                if agent_name:
+                    history_map = self.info.metadata.get("last_history_by_agent")
+                    if not isinstance(history_map, dict):
+                        history_map = {}
+                    history_map[agent_name] = target_filename
+                    self.info.metadata["last_history_by_agent"] = history_map
+
+                if "first_user_preview" not in self.info.metadata and first_preview:
+                    self.info.metadata["first_user_preview"] = first_preview
+                if (
+                    last_user_prompt
+                    and self.info.metadata.get("last_user_prompt") == prev_last_prompt
+                ):
+                    self.info.metadata["last_user_prompt"] = last_user_prompt
+
+                snapshot = capture_session_snapshot(
+                    session=self,
+                    active_agent=agent,
+                    agent_registry=agent_registry,
+                    identity=identity or self._default_save_identity(),
+                    resolved_prompts=resolved_prompts,
+                    refresh_git=not checkpoint,
+                )
+                if (
+                    not checkpoint
+                    and snapshot.execution.child_link is not None
+                    and snapshot.execution.child_link.tool_name == "hc"
+                    and snapshot.execution.status == "running"
+                ):
+                    snapshot.execution.status = "completed"
+                    snapshot.execution.completed_at = self.info.last_activity
+                self._write_snapshot(snapshot)
+                return str(target_path)
         finally:
-            if temp_path and temp_path.exists():
-                try:
-                    temp_path.unlink()
-                except Exception:
-                    logger.warning(
-                        "Failed to clean up history temp file",
-                        data={"path": str(temp_path)},
-                    )
-
-        return str(current_path)
-
-    async def _save_ptc_store(self, agent: AgentProtocol) -> None:
-        """Write the agent's PTC store beside its history when it changed since the last save."""
-        if not isinstance(agent, PtcStoreProvider) or (store := agent.ptc_store) is None:
-            return
-        saved = self._saved_ptc_stores.get(agent.name)
-        if saved is not None and saved[0] is store and saved[1] == store.revision:
-            return
-        path = self.directory / ptc_store_filename(agent.name)
-        if len(store) == 0:
-            path.unlink(missing_ok=True)
-        else:
-            await asyncio.to_thread(self._atomic_write_text, path, store.to_state())
-        self._saved_ptc_stores[agent.name] = (store, store.revision)
+            for temp_path in (history_tmp, ptc_tmp):
+                if temp_path and temp_path.exists():
+                    try:
+                        temp_path.unlink()
+                    except Exception:
+                        logger.warning(
+                            "Failed to clean up staged session file",
+                            data={"path": str(temp_path)},
+                        )
 
     def _save_metadata(self) -> None:
         """Save session metadata without replacing persisted runtime state."""
@@ -1298,14 +1346,19 @@ class SessionManager:
         """Delete a session owned by this manager as an explicit lifecycle action."""
         session_id = session.info.name
         if session_id not in self._owner_leases:
-            return self.delete_session(session_id)
+            deleted = self.delete_session(session_id)
+            if deleted:
+                session._deleted = True
+            return deleted
         try:
             with self._locks.checkpoint(session_id):
                 with self._locks.auxiliary(session_id, "subagents", timeout=2.0):
                     if self._has_owned_descendant(session.directory):
                         return False
+                    session._deleted = True
                     shutil.rmtree(session.directory)
         except FileNotFoundError:
+            session._deleted = True
             self.release_session(session_id)
             return False
         logger.info(f"Deleted session: {session_id}")
@@ -1806,7 +1859,11 @@ class SessionManager:
                         self._terminal_binding.model_copy(update={"active": False})
                     )
                 self._finalize_hc_child_if_active(current)
-            self.release_session(current.info.name)
+            if current._history_save_lock.locked():
+                current._release_after_save = True
+            else:
+                self.release_session(current.info.name)
+        session._release_after_save = False
         self._current_session = session
         if self._terminal_binding is not None and self.owns_session(session.info.name):
             session.set_terminal_attachment(self._terminal_binding)

@@ -570,6 +570,7 @@ class QueuedInputMessage:
     sender: str | None
     text: str
     timestamp: float = field(default_factory=time.time)
+    payload: Any = None
 
 
 @dataclass(slots=True)

@@ -1796,7 +1796,11 @@ class ActivityReducer:
         first = self.store.queued_inputs.pop(0)
         if first.source == "hc_notice":
             coalesced = [first.text]
-            while self.store.queued_inputs and self.store.queued_inputs[0].source == "hc_notice":
+            while (
+                self.store.queued_inputs
+                and self.store.queued_inputs[0].source == "hc_notice"
+                and self.store.queued_inputs[0].payload is None
+            ):
                 coalesced.append(self.store.queued_inputs.pop(0).text)
             text = "\n".join(coalesced)
         else:
@@ -1805,6 +1809,15 @@ class ActivityReducer:
         if notify:
             self.store.notify()
         return text
+
+    def pop_next_queued_input(self, *, notify: bool = True) -> Any:
+        if not self.store.queued_inputs:
+            report_queued_input(0)
+            return None
+        if self.store.queued_inputs[0].payload is not None:
+            removed = self.remove_queued_input(0, notify=notify)
+            return removed.payload if removed is not None else None
+        return self.pop_next_queued_text(notify=notify)
 
     def remove_queued_input(
         self,
@@ -1937,6 +1950,8 @@ class ActivityReducer:
         messages: list[str] = []
         consumed_count = 0
         for qmsg in self.store.queued_inputs:
+            if qmsg.payload is not None and not isinstance(qmsg.payload, str):
+                break
             text = qmsg.text
             stripped = text.lstrip()
             is_hc = qmsg.source in ("hc_peer", "hc_notice") or is_hc_message(text)

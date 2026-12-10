@@ -36,7 +36,10 @@ from fast_agent.cli.runtime.harness_startup import (
     should_use_harness_startup,
 )
 from fast_agent.cli.runtime.run_request import AgentRunRequest
-from fast_agent.cli.runtime.runner import _should_convert_keyboard_interrupt_to_task_cancel
+from fast_agent.cli.runtime.runner import (
+    CTRL_C_CANCEL_MESSAGE,
+    _should_convert_keyboard_interrupt_to_task_cancel,
+)
 from fast_agent.cli.runtime.session_resume import resume_session_id
 from fast_agent.config import Settings, ShellSettings
 from fast_agent.core.exceptions import AgentConfigError, EnvironmentStartupError, PromptExitError
@@ -1758,7 +1761,7 @@ async def test_resume_session_prefers_explicit_target_agent_for_fallback_history
             id="double-keyboard-interrupt-exits",
         ),
         pytest.param(
-            [asyncio.CancelledError(), None],
+            [asyncio.CancelledError(CTRL_C_CANCEL_MESSAGE), None],
             None,
             "Interrupted operation; returning to fast-agent prompt.",
             id="cancelled-error-retries-silently",

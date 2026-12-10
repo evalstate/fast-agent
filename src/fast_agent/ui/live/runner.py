@@ -770,9 +770,11 @@ async def run_live_interactive(
                             reducer=reducer,
                             get_agent_name=lambda: controller.current_agent,
                             is_idle=lambda: (
-                                not app.is_turn_active
+                                not app._stopping
+                                and not app.is_turn_active
                                 and not app.is_suspended_for_shell
                                 and store.active_elicitation is None
+                                and app._open_sheet() is None
                             ),
                             dispatch_wake_payload=app.dispatch_wake_payload,
                         )
@@ -1003,11 +1005,14 @@ async def _run_stream_mode(
             reducer=controller.reducer,
             get_agent_name=lambda: controller.current_agent,
             is_idle=lambda: (
-                not stream_session.is_turn_active
+                not stream_session._should_exit
+                and not stream_session._tty_hung_up
+                and not stream_session.is_turn_active
                 and not stream_session._suspended_for_overlay
                 and controller.store.active_elicitation is None
+                and stream_session._active_sheet is None
             ),
-            dispatch_wake_payload=lambda payload: stream_session._start_turn(payload),
+            dispatch_wake_payload=stream_session.dispatch_wake_payload,
         )
     )
     exit_reason: str | None = None

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import errno
 import glob
 import io
 import os
@@ -26,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal, TextIO
 
 from rich.text import Text
 
+from fast_agent.core.logging.logger import get_logger
 from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.integrations.herdr_lifecycle import report_queued_input
 from fast_agent.ui.live.command_io import (
@@ -111,6 +113,7 @@ from fast_agent.ui.live.styles import (
     resolve_style,
     truncate_text_cells,
 )
+from fast_agent.ui.live.turn_supervisor import supervise_turn_task
 from fast_agent.ui.prompt.completion_adapter import (
     CompletionAdapter,
     CompletionCandidate,
@@ -155,6 +158,10 @@ TERMINAL_CLEANUP_SEQ = (
 
 _PASTE_START = "\x1b[200~"
 _PASTE_END = "\x1b[201~"
+
+logger = get_logger(__name__)
+
+_TTY_HANGUP_ERRNOS = frozenset({errno.EPIPE, errno.EIO, errno.ENXIO, errno.EBADF, errno.ECONNRESET})
 
 # Slash command completions & descriptions come from AgentCompleter + LIVE_EXTRA_COMMANDS
 
@@ -753,8 +760,13 @@ class StreamSession:
         try:
             self._output_stream.write(seq)
             self._output_stream.flush()
-        except OSError:
-            self._on_tty_hangup()
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError as exc:
+            if exc.errno in _TTY_HANGUP_ERRNOS:
+                self._on_tty_hangup()
+                return
+            raise
 
     @property
     def is_turn_active(self) -> bool:
@@ -1513,22 +1525,31 @@ class StreamSession:
             sheet_frame = None
         inspector_lines = self._build_inspector_lines()
         completions = self._query_completions() if self._active_sheet is None else None
+        composer_lines = self._build_composer_lines(completions=completions)
+        elicitation_lines = self._build_overlay_lines(
+            sheet_frame=sheet_frame,
+            inspector_line_count=len(inspector_lines or ()),
+            completions=completions,
+        )
+        status_lines = self._build_status_and_menu_lines()
+        hide_cursor = self._should_hide_cursor(sheet_frame=sheet_frame)
         try:
             self.renderer.render(
                 self.store,
-                composer_lines=self._build_composer_lines(completions=completions),
-                elicitation_lines=self._build_overlay_lines(
-                    sheet_frame=sheet_frame,
-                    inspector_line_count=len(inspector_lines or ()),
-                    completions=completions,
-                ),
+                composer_lines=composer_lines,
+                elicitation_lines=elicitation_lines,
                 inspector_lines=inspector_lines,
-                status_lines=self._build_status_and_menu_lines(),
-                hide_cursor=self._should_hide_cursor(sheet_frame=sheet_frame),
+                status_lines=status_lines,
+                hide_cursor=hide_cursor,
                 force=force,
             )
-        except OSError:
-            self._on_tty_hangup()
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError as exc:
+            if exc.errno in _TTY_HANGUP_ERRNOS:
+                self._on_tty_hangup()
+                return
+            raise
         finally:
             if not from_scheduler:
                 self._frame_scheduler.note_rendered(time.monotonic() - started_at)
@@ -2054,12 +2075,14 @@ class StreamSession:
         *,
         source: Literal["user", "hc_peer", "hc_notice"],
         sender: str | None,
+        payload: Any = None,
     ) -> QueuedInputMessage:
         msg = QueuedInputMessage(
             queue_id=uuid.uuid4().hex[:10],
             source=source,
             sender=sender,
             text=text,
+            payload=payload,
         )
         if self.reducer is not None:
             self.reducer.enqueue_input(msg)
@@ -2070,15 +2093,35 @@ class StreamSession:
         self._redraw()
         return msg
 
-    def _pop_next_queued_text(self) -> str | None:
+    def _pop_next_queued_input(self) -> Any:
         if not self.store.queued_inputs:
             return None
         if self.reducer is not None:
-            return self.reducer.pop_next_queued_text()
+            return self.reducer.pop_next_queued_input()
         next_msg = self.store.queued_inputs.pop(0)
         report_queued_input(len(self.store.queued_inputs))
         self.store.notify()
-        return next_msg.text
+        return next_msg.payload if next_msg.payload is not None else next_msg.text
+
+    def dispatch_wake_payload(self, payload: Any) -> None:
+        """Start a background-wake turn, or enqueue the full payload if a turn is active."""
+        if self._should_exit or self._tty_hung_up:
+            return
+        if self.is_turn_active:
+            if isinstance(payload, str):
+                display_text = payload
+            elif hasattr(payload, "all_text"):
+                display_text = payload.all_text() or "[background wake]"
+            else:
+                display_text = str(payload)
+            self._enqueue_input(
+                display_text,
+                source="hc_notice",
+                sender=None,
+                payload=payload,
+            )
+            return
+        self._start_turn(payload)
 
     def _pop_last_user_queued_text(self) -> str | None:
         if not self.store.queued_inputs:
@@ -2290,7 +2333,12 @@ class StreamSession:
 
         task = asyncio.create_task(_runner())
         self._active_turn_task = task
-        task.add_done_callback(self._on_turn_done)
+        supervise_turn_task(
+            task,
+            reducer=self.reducer,
+            on_done=self._on_turn_done,
+            logger=logger,
+        )
         if not self._suspended_for_overlay:
             self._redraw(force=True)
 
@@ -2330,21 +2378,23 @@ class StreamSession:
 
         wrapper = asyncio.create_task(_adopted_runner())
         self._active_turn_task = wrapper
-        wrapper.add_done_callback(self._on_turn_done)
+        supervise_turn_task(
+            wrapper,
+            reducer=self.reducer,
+            on_done=self._on_turn_done,
+            logger=logger,
+        )
 
-    def _on_turn_done(self, task: asyncio.Task[int]) -> None:
-        if not task.cancelled():
-            with suppress(Exception):
-                _ = task.exception()
+    def _on_turn_done(self, task: asyncio.Task[Any]) -> None:
         if task is not self._active_turn_task:
             return
         self._active_turn_task = None
         self._completion_adapter.invalidate_paths()
         # Drain queued inputs FIFO before returning to idle prompt!
         if self._running and not self._should_exit and self.store.queued_inputs:
-            next_text = self._pop_next_queued_text()
-            if next_text is not None:
-                self._start_turn(next_text)
+            next_input = self._pop_next_queued_input()
+            if next_input is not None:
+                self._start_turn(next_input)
                 return
         if self._running and not self._should_exit and not self._suspended_for_overlay:
             self._render_idle_prompt()

@@ -19,6 +19,8 @@ from fast_agent.utils.async_utils import configure_uvloop, create_event_loop, en
 if TYPE_CHECKING:
     from .run_request import AgentRunRequest
 
+CTRL_C_CANCEL_MESSAGE = "fast-agent.ctrl_c"
+
 
 def _should_convert_keyboard_interrupt_to_task_cancel(request: "AgentRunRequest") -> bool:
     """Return True when runner-level Ctrl+C should cancel the interactive task.
@@ -96,7 +98,7 @@ def run_request(request: AgentRunRequest) -> None:
                     converted_to_cancel=convert_to_cancel,
                 )
                 if convert_to_cancel:
-                    main_task.cancel()
+                    main_task.cancel(CTRL_C_CANCEL_MESSAGE)
                     continue
                 raise
     except SystemExit as exc:

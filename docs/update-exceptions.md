@@ -125,6 +125,16 @@ When upgrading any dependency listed below:
   - Tests: `tests/unit/fast_agent/ui/live/test_workbench_wake_context.py` covers the
     wake-turn crash this guarded against.
 
+- **Active app context check (`src/fast_agent/ui/live/workbench_app.py`)**
+  - `WorkbenchApp._in_app_context()` reads `textual._context.active_app.get(None) is self`
+    so sync/async boundary helpers (`_run_in_app_context`, `_await_in_app_context`) can
+    marshal outside-app calls (wake pump, adopted stream turns, MCP/event-bus callbacks)
+    into the captured `contextvars.Context` from `on_mount()` without re-entering when
+    already inside Textual's app context.
+  - Check on upgrade: verify `textual._context.active_app` still exists and holds the
+    running `App` instance, or switch to a public Textual context-check API if added.
+  - Tests: `tests/unit/fast_agent/ui/live/test_workbench_context_boundary.py`.
+
 ---
 
 ## `textual-image`

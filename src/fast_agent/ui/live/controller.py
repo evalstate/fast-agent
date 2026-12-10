@@ -882,6 +882,9 @@ class LiveSessionController:
     def pop_next_queued_text(self, *, notify: bool = True) -> str | None:
         return self.reducer.pop_next_queued_text(notify=notify)
 
+    def pop_next_queued_input(self, *, notify: bool = True) -> Any:
+        return self.reducer.pop_next_queued_input(notify=notify)
+
     def build_shortcut_callbacks(
         self,
         *,

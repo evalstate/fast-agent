@@ -75,6 +75,7 @@ from .model_bootstrap import (
 )
 from .one_shot import run_one_shot_payload as _run_one_shot_payload
 from .request_builders import resolve_default_instruction
+from .runner import CTRL_C_CANCEL_MESSAGE
 from .session_resume import (
     find_last_assistant_text as _find_last_assistant_text,
 )
@@ -904,7 +905,9 @@ async def _run_interactive_with_interrupt_recovery(
             )
             write_interactive_trace("cli.interactive.return", agent=request.target_agent_name)
             return
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
+            if CTRL_C_CANCEL_MESSAGE not in exc.args:
+                raise
             write_interactive_trace(
                 "cli.interactive.cancelled_error",
                 agent=request.target_agent_name,

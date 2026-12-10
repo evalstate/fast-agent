@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import logging
 import os
 import re
 import selectors
@@ -14,10 +16,11 @@ import uuid
 from codecs import getincrementaldecoder
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
 from rich.text import Text
 from textual import events
+from textual._context import active_app as _textual_active_app
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, VerticalScroll
 from textual.css.query import NoMatches
@@ -107,6 +110,7 @@ from fast_agent.ui.live.sheet_host import (
 )
 from fast_agent.ui.live.sheets import WorkbenchSheetWidget
 from fast_agent.ui.live.styles import resolve_style
+from fast_agent.ui.live.turn_supervisor import supervise_turn_task
 from fast_agent.ui.live.widgets import (
     ChromeStatic,
     CopyArtifactRequested,
@@ -132,7 +136,7 @@ from fast_agent.ui.prompt.editor import (
 from fast_agent.ui.terminal_streams import use_tty_control_writer
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Coroutine, Sequence
 
     from textual.binding import Binding
     from textual.driver import Driver
@@ -140,6 +144,9 @@ if TYPE_CHECKING:
 
     from fast_agent.ui.live.styles import DisclosureLevel
 
+
+logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 _KITTY_APC_ACK_RE = re.compile(r"\x1b_G[^\x1b]*\x1b\\")
 _IN_BAND_RESIZE_RE = re.compile(r"\x1b\[48;[0-9;]*t")
@@ -752,6 +759,7 @@ class WorkbenchApp(App[str | None]):
         on_plugin_shortcut: Callable[[PluginKeyBinding], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__()
+        self._app_context: contextvars.Context | None = None
         self._on_cycle_service_tier = on_cycle_service_tier
         self._on_cycle_agent_mode = on_cycle_agent_mode
         self._on_cycle_reasoning = on_cycle_reasoning
@@ -974,33 +982,72 @@ class WorkbenchApp(App[str | None]):
             return
         report_prompt_mark(code)
 
+    def _in_app_context(self) -> bool:
+        return _textual_active_app.get(None) is self
+
+    def _run_in_app_context(self, fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+        if self._in_app_context() or self._app_context is None:
+            return fn(*args, **kwargs)
+        return self._app_context.copy().run(fn, *args, **kwargs)
+
+    async def _await_in_app_context(
+        self,
+        coro_factory: Callable[[], Coroutine[Any, Any, _T]],
+    ) -> _T:
+        if self._in_app_context() or self._app_context is None:
+            return await coro_factory()
+        task = asyncio.create_task(coro_factory(), context=self._app_context.copy())
+        try:
+            return await task
+        except asyncio.CancelledError:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            raise
+
     def adopt_turn_task(self, task: asyncio.Task[Any]) -> None:
         """Adopt an in-flight turn task handed off from StreamSession via Ctrl+O."""
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.adopt_turn_task, task)
+            return
         if task.done():
             return
 
         async def _await_adopted_and_drain() -> None:
             exit_code = 0
             try:
-                result = await task
-                exit_code = 0 if result is None else int(result)
-            except asyncio.CancelledError:
-                exit_code = 130
-            except Exception:
-                exit_code = 1
+                try:
+                    result = await task
+                    exit_code = 0 if result is None else int(result)
+                except asyncio.CancelledError:
+                    exit_code = 130
+                    raise
+                except Exception:
+                    exit_code = 1
+                    raise
+                finally:
+                    if not self._switching_mode:
+                        self._report_prompt_mark(f"D;{exit_code}")
+                while not self._stopping:
+                    nxt = self._pop_next_queued_input()
+                    if nxt is None:
+                        break
+                    await self._execute_single_turn(nxt)
             finally:
-                if not self._switching_mode:
-                    self._report_prompt_mark(f"D;{exit_code}")
-            while not self._stopping:
-                nxt = self._pop_next_queued_text()
-                if nxt is None:
-                    break
-                await self._execute_single_turn(nxt)
-            self._active_turn_task = None
-            if not self._stopping:
-                self.store.notify()
+                if self._active_turn_task is asyncio.current_task():
+                    self._active_turn_task = None
+                if not self._stopping:
+                    self.store.notify()
+                    self._sync_scheduler.flush_if_dirty()
 
-        self._active_turn_task = asyncio.create_task(_await_adopted_and_drain())
+        wrapped = asyncio.create_task(_await_adopted_and_drain())
+        self._active_turn_task = wrapped
+        supervise_turn_task(
+            wrapped,
+            reducer=self.reducer,
+            on_done=self._on_turn_done,
+            logger=logger,
+        )
 
     def _clear_and_repaint_alt_screen(self) -> None:
         """Erase alt-screen via Textual's single WriterThread and force full compositor repaint."""
@@ -1030,6 +1077,9 @@ class WorkbenchApp(App[str | None]):
         self._request_exit("terminal_hangup")
 
     def on_mount(self) -> None:
+        if self._in_app_context():
+            self._app_context = contextvars.copy_context()
+            self._sync_scheduler.set_context(self._app_context)
         self._ui_mounted = True
         self._enter_tty_control_writer()
         if not self.is_headless and hasattr(signal, "SIGHUP"):
@@ -1122,6 +1172,8 @@ class WorkbenchApp(App[str | None]):
         self._begin_shutdown()
         self._host_services.cancel_background_tasks()
         self._sync_scheduler.close()
+        self._sync_scheduler.set_context(None)
+        self._app_context = None
         self._ui_mounted = False
         self._w_keybar = None
         self._w_phase_ribbon = None
@@ -1258,6 +1310,9 @@ class WorkbenchApp(App[str | None]):
         self._sync_scheduler.mark_dirty()
 
     def _flush_store_sync(self) -> None:
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self._flush_store_sync)
+            return
         if self._ui_mounted and not self._suspended_for_shell and not self._stopping:
             self.sync_from_store()
 
@@ -1308,6 +1363,9 @@ class WorkbenchApp(App[str | None]):
         self.set_toast(f"compacted {before}{arrow}{after}%", duration_s=8.0)
 
     def set_toast(self, message: str, *, duration_s: float = 2.5) -> None:
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.set_toast, message, duration_s=duration_s)
+            return
         self._toast_text = message
         self._toast_expires_at = time.monotonic() + duration_s
         self._refresh_header_and_phase()
@@ -1852,6 +1910,9 @@ class WorkbenchApp(App[str | None]):
     # -- LiveFrontendView public hooks ---------------------------------------
 
     def set_buffer(self, text: str) -> None:
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.set_buffer, text)
+            return
         if not self._ui_mounted:
             return
         comp = self.query_one("#live-composer", LiveComposer)
@@ -1859,16 +1920,23 @@ class WorkbenchApp(App[str | None]):
         comp.focus_input()
 
     def get_buffer(self) -> str:
+        if not self._in_app_context() and self._app_context is not None:
+            return self._run_in_app_context(self.get_buffer)
         if not self._ui_mounted:
             return ""
         return self.query_one("#live-composer", LiveComposer).text
 
     def get_caret(self) -> int:
+        if not self._in_app_context() and self._app_context is not None:
+            return self._run_in_app_context(self.get_caret)
         if not self._ui_mounted:
             return 0
         return self.query_one("#live-composer", LiveComposer).get_caret()
 
     def set_buffer_with_caret(self, text: str, caret: int | None = None) -> None:
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.set_buffer_with_caret, text, caret)
+            return
         if not self._ui_mounted:
             return
         comp = self.query_one("#live-composer", LiveComposer)
@@ -1882,6 +1950,9 @@ class WorkbenchApp(App[str | None]):
         current_agent: str | None = None,
         cwd: Path | None = None,
     ) -> None:
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.set_agents, agents, current_agent=current_agent, cwd=cwd)
+            return
         self.available_agents = list(agents)
         if current_agent is not None:
             self.current_agent = current_agent
@@ -1899,44 +1970,78 @@ class WorkbenchApp(App[str | None]):
                 )
 
     def set_image_paste_enabled(self, enabled: bool) -> None:
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.set_image_paste_enabled, enabled)
+            return
         if not self._ui_mounted:
             return
         with suppress(Exception):
             self.query_one("#live-composer", LiveComposer).set_image_paste_enabled(enabled)
 
     def set_disclosure(self, disclosure: DisclosureLevel) -> None:
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.set_disclosure, disclosure)
+            return
         self.disclosure = disclosure
         self.set_toast(f"view: {self.disclosure}")
         self.sync_from_store()
 
     def copy_latest_artifact(self) -> None:
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.copy_latest_artifact)
+            return
         if len(self.store.copyable_artifacts()) > 1:
             self.action_open_copy_picker()
             return
         self.action_copy_latest()
 
     def toggle_inspector(self) -> None:
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.toggle_inspector)
+            return
         self._apply_inspector_layout()
         self.sync_from_store()
 
     def cancel_active_turn(self) -> bool:
+        if not self._in_app_context() and self._app_context is not None:
+            return self._run_in_app_context(self.cancel_active_turn)
         return self._cancel_active_turn()
 
     def request_exit(self) -> None:
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.request_exit)
+            return
         self._request_exit("command_exit")
 
     def dispatch_wake_payload(self, payload: Any) -> None:
-        """Start a background-wake turn from outside the app (e.g. the wake pump task).
-
-        The turn mounts widgets, so it must start inside the app's own context: a task
-        created by a caller outside it has no active Textual app and would crash on compose.
-        """
-        if self._stopping or self.is_turn_active:
+        """Start (or queue) a background-wake turn synchronously inside the app's context."""
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.dispatch_wake_payload, payload)
             return
-        self.call_next(self._start_wake_turn, payload)
+        self._start_wake_turn(payload)
 
     def _start_wake_turn(self, payload: Any) -> None:
-        if self._stopping or self.is_turn_active:
+        if self._stopping:
+            return
+        if self.is_turn_active:
+            if isinstance(payload, str):
+                text = payload
+                source, sender = _classify_queued_input(payload)
+                if source == "user":
+                    source = "hc_notice"
+            else:
+                first_text_fn = getattr(payload, "first_text", None)
+                extracted = first_text_fn() if callable(first_text_fn) else None
+                text = str(extracted) if extracted else "[background event]"
+                source, sender = ("hc_notice", None)
+            msg = QueuedInputMessage(
+                queue_id=f"q-{uuid.uuid4().hex[:8]}",
+                source=source,
+                sender=sender,
+                text=text,
+                payload=payload,
+            )
+            self.controller.enqueue_input(msg)
             return
         self._request_bottom_scroll()
         self._start_turn_task(payload)
@@ -1958,23 +2063,51 @@ class WorkbenchApp(App[str | None]):
         self._start_turn_task(raw_text)
 
     def _start_turn_task(self, raw_input: Any) -> None:
-        self._active_turn_task = asyncio.create_task(self._run_turn_loop(raw_input))
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self._start_turn_task, raw_input)
+            return
+        task = asyncio.create_task(self._run_turn_loop(raw_input))
+        self._active_turn_task = task
+        supervise_turn_task(
+            task,
+            reducer=self.reducer,
+            on_done=self._on_turn_done,
+            logger=logger,
+        )
+
+    def _on_turn_done(self, task: asyncio.Task[Any]) -> None:
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self._on_turn_done, task)
+            return
+        if self._active_turn_task is task:
+            self._active_turn_task = None
+        if self._stopping:
+            return
+        nxt = self._pop_next_queued_input()
+        if nxt is not None:
+            self._start_turn_task(nxt)
+            return
+        self.store.notify()
+        self._sync_scheduler.flush_if_dirty()
 
     async def _run_turn_loop(self, initial_input: Any) -> None:
         pending_input: Any = initial_input
-        while pending_input is not None and not self._stopping:
-            await self._execute_single_turn(pending_input)
-            self.completion_adapter.invalidate_paths()
-            if self._stopping:
-                break
-            pending_input = self._pop_next_queued_text()
-        self._active_turn_task = None
-        if not self._stopping:
-            self.store.notify()
-            self._sync_scheduler.flush_if_dirty()
+        try:
+            while pending_input is not None and not self._stopping:
+                await self._execute_single_turn(pending_input)
+                self.completion_adapter.invalidate_paths()
+                if self._stopping:
+                    break
+                pending_input = self._pop_next_queued_input()
+        finally:
+            if self._active_turn_task is asyncio.current_task():
+                self._active_turn_task = None
+            if not self._stopping:
+                self.store.notify()
+                self._sync_scheduler.flush_if_dirty()
 
-    def _pop_next_queued_text(self) -> str | None:
-        return self.controller.pop_next_queued_text()
+    def _pop_next_queued_input(self) -> Any:
+        return self.controller.pop_next_queued_input()
 
     def set_active_agent(self, agent_name: str) -> None:
         self.current_agent = agent_name
@@ -2036,14 +2169,21 @@ class WorkbenchApp(App[str | None]):
                 self._sync_scheduler.flush_if_dirty()
 
     def set_plugin_keymap(self, keymap: PluginKeymap) -> None:
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.set_plugin_keymap, keymap)
+            return
         self._plugin_keymap = keymap
         self._cancel_pending_chord()
         self._chord_matcher = ChordMatcher(keymap) if keymap.bindings else None
 
     def open_external_url(self, url: str) -> bool:
+        if not self._in_app_context() and self._app_context is not None:
+            return self._run_in_app_context(self.open_external_url, url)
         return self._host_services.open_external_url(url)
 
     def copy_text(self, text: str) -> bool:
+        if not self._in_app_context() and self._app_context is not None:
+            return self._run_in_app_context(self.copy_text, text)
         self.last_copied_text = text
         return self._host_services.copy_text(text)
 
@@ -2053,6 +2193,10 @@ class WorkbenchApp(App[str | None]):
         cursor: int | None = None,
     ) -> tuple[str, int] | None:
         """Suspend Textual and open ``$EDITOR`` on ``text`` for an open sheet."""
+        if not self._in_app_context() and self._app_context is not None:
+            return await self._await_in_app_context(
+                lambda: self.edit_text_externally(text, cursor=cursor)
+            )
         from fast_agent.ui.prompt.editor import (
             edit_in_external_editor_async,
             edit_text_in_editor,
@@ -2121,6 +2265,8 @@ class WorkbenchApp(App[str | None]):
         request: ElicitationSheetRequest,
     ) -> ElicitationResponsePayload:
         """Mount the unified ``ElicitationInteractiveSheet`` and await its resolved payload."""
+        if not self._in_app_context() and self._app_context is not None:
+            return await self._await_in_app_context(lambda: self.request_elicitation(request))
         prev_phase, prev_detail = self.reducer.begin_elicitation(request)
         try:
             sheet = ElicitationInteractiveSheet(
@@ -2149,6 +2295,10 @@ class WorkbenchApp(App[str | None]):
         ``kind="user"`` replaces any other user picker; ``kind="blocking"`` stacks on top
         of any open user picker so the picker resumes intact when the blocking sheet closes.
         """
+        if not self._in_app_context() and self._app_context is not None:
+            return await self._await_in_app_context(
+                lambda: self.run_sheet(sheet, on_receipt=on_receipt, kind=kind)
+            )
         self._cancel_pending_chord()
 
         arm_delay_s = (
