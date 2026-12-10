@@ -774,10 +774,13 @@ async def run_live_interactive(
                                 os.environ.pop("COLUMNS", None)
 
                     wb_shortcuts = controller.build_shortcut_callbacks()
+                    first_p = pending_prompt if pending_prompt.strip() else ""
+                    pending_prompt = ""
                     app = WorkbenchApp(
                         controller=controller,
                         allow_mode_switch=True,
                         initial_draft=handoff.draft,
+                        initial_prompt=first_p,
                         initial_multiline=handoff.multiline,
                         initial_history=handoff.history,
                         adopted_turn_task=handoff.handoff_turn_task,
@@ -794,7 +797,9 @@ async def run_live_interactive(
                             reducer=reducer,
                             get_agent_name=lambda: controller.current_agent,
                             is_idle=lambda: (
-                                not app._stopping
+                                app._ui_mounted
+                                and app._app_context is not None
+                                and not app._stopping
                                 and not app.is_turn_active
                                 and not app.is_suspended_for_shell
                                 and store.active_elicitation is None
@@ -803,10 +808,6 @@ async def run_live_interactive(
                             dispatch_wake_payload=app.dispatch_wake_payload,
                         )
                     )
-                    if pending_prompt.strip():
-                        first_p = pending_prompt
-                        pending_prompt = ""
-                        app.call_after_refresh(lambda p=first_p: app._enqueue_or_run(p))
 
                     saved_wb_stderr: Any = None
                     if hasattr(sys.stderr, "isatty") and not isinstance(
@@ -832,6 +833,10 @@ async def run_live_interactive(
                         with suppress(asyncio.CancelledError):
                             await wake_task
                         wake_task = None
+
+                    cur_task = asyncio.current_task()
+                    if cur_task is not None and cur_task.cancelling() > 0:
+                        raise asyncio.CancelledError
 
                     if wb_res is None and app.return_code:
                         # Textual swallowed an unhandled error; do not report it as a user exit.
@@ -1029,7 +1034,9 @@ async def _run_stream_mode(
             reducer=controller.reducer,
             get_agent_name=lambda: controller.current_agent,
             is_idle=lambda: (
-                not stream_session._should_exit
+                stream_session._running
+                and not stream_session._stopping
+                and not stream_session._should_exit
                 and not stream_session._tty_hung_up
                 and not stream_session.is_turn_active
                 and not stream_session._suspended_for_overlay

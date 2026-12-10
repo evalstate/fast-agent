@@ -110,7 +110,7 @@ from fast_agent.ui.live.sheet_host import (
 )
 from fast_agent.ui.live.sheets import WorkbenchSheetWidget
 from fast_agent.ui.live.styles import resolve_style
-from fast_agent.ui.live.turn_supervisor import supervise_turn_task
+from fast_agent.ui.live.turn_supervisor import TurnOwner
 from fast_agent.ui.live.widgets import (
     ChromeStatic,
     CopyArtifactRequested,
@@ -747,6 +747,7 @@ class WorkbenchApp(App[str | None]):
         session_manager: Any | None = None,
         allow_mode_switch: bool = False,
         initial_draft: str = "",
+        initial_prompt: str = "",
         initial_multiline: bool = False,
         initial_history: Sequence[str] = (),
         adopted_turn_task: asyncio.Task[Any] | None = None,
@@ -829,13 +830,24 @@ class WorkbenchApp(App[str | None]):
         self.saved_history: list[str] = list(initial_history)
         self.multiline_mode: bool = initial_multiline
         self._initial_adopted_turn_task: asyncio.Task[Any] | None = adopted_turn_task
+        self._initial_prompt: str | None = initial_prompt if initial_prompt.strip() else None
         self._external_cancel_turn = external_cancel_turn
         self._switching_mode: bool = False
         self.handoff_turn_task: asyncio.Task[Any] | None = None
 
         self.disclosure: DisclosureLevel = "minimal"
         self._ui_mounted: bool = False
-        self._active_turn_task: asyncio.Task[None] | None = None
+        self._turn_owner = TurnOwner(
+            reducer=self.reducer,
+            logger=logger,
+            can_start=self._can_start_turn,
+            pop_next_input=self._pop_next_queued_input,
+            create_turn_task=self._create_turn_task,
+            create_adopt_task=self._create_adopt_task,
+            on_turn_retired=self._on_turn_retired,
+            on_idle=self._on_turn_idle,
+            run_in_host_context=self._run_turn_owner_callback,
+        )
         self._unsubscribe_store: Callable[[], None] | None = None
         self._notice_widgets: dict[str, LifecycleWhisperWidget] = {}
         self._turn_containers: dict[str, TranscriptTurnContainer] = {}
@@ -1013,49 +1025,71 @@ class WorkbenchApp(App[str | None]):
                 await task
             raise
 
-    def adopt_turn_task(self, task: asyncio.Task[Any]) -> None:
-        """Adopt an in-flight turn task handed off from StreamSession via Ctrl+O."""
-        if not self._in_app_context() and self._app_context is not None:
-            self._run_in_app_context(self.adopt_turn_task, task)
-            return
-        if task.done():
-            return
+    @property
+    def _active_turn_task(self) -> asyncio.Task[Any] | None:
+        return self._turn_owner.active_task
 
-        async def _await_adopted_and_drain() -> None:
+    @_active_turn_task.setter
+    def _active_turn_task(self, task: asyncio.Task[Any] | None) -> None:
+        self._turn_owner.active_task = task
+
+    def _can_start_turn(self) -> bool:
+        return self._ui_mounted and self._app_context is not None and not self._stopping
+
+    def _run_turn_owner_callback(self, fn: Callable[[], None]) -> None:
+        if self._app_context is not None and not self._in_app_context():
+            self._app_context.copy().run(fn)
+            return
+        fn()
+
+    def _create_turn_task(self, raw_input: Any) -> asyncio.Task[Any]:
+        return asyncio.create_task(self._execute_single_turn(raw_input))
+
+    def _create_adopt_task(self, external_task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        async def _await_adopted() -> None:
             exit_code = 0
             try:
-                try:
-                    result = await task
-                    exit_code = 0 if result is None else int(result)
-                except asyncio.CancelledError:
-                    exit_code = 130
-                    raise
-                except Exception:
-                    exit_code = 1
-                    raise
-                finally:
-                    if not self._switching_mode:
-                        self._report_prompt_mark(f"D;{exit_code}")
-                while not self._stopping:
-                    nxt = self._pop_next_queued_input()
-                    if nxt is None:
-                        break
-                    await self._execute_single_turn(nxt)
+                result = await external_task
+                exit_code = 0 if result is None else int(result)
+            except asyncio.CancelledError:
+                exit_code = 130
+                raise
+            except Exception:
+                exit_code = 1
+                raise
             finally:
-                if self._active_turn_task is asyncio.current_task():
-                    self._active_turn_task = None
-                if not self._stopping:
-                    self.store.notify()
-                    self._sync_scheduler.flush_if_dirty()
+                if not self._switching_mode:
+                    self._report_prompt_mark(f"D;{exit_code}")
 
-        wrapped = asyncio.create_task(_await_adopted_and_drain())
-        self._active_turn_task = wrapped
-        supervise_turn_task(
-            wrapped,
-            reducer=self.reducer,
-            on_done=self._on_turn_done,
-            logger=logger,
-        )
+        return asyncio.create_task(_await_adopted())
+
+    def _on_turn_retired(self) -> None:
+        self.completion_adapter.invalidate_paths()
+
+    def _on_turn_idle(self) -> None:
+        if not self._stopping:
+            self.store.notify()
+            self._sync_scheduler.flush_if_dirty()
+
+    async def run_async(self, *args: Any, **kwargs: Any) -> Any:
+        result = await super().run_async(*args, **kwargs)
+        task = asyncio.current_task()
+        if task is not None and task.cancelling() > 0:
+            raise asyncio.CancelledError
+        return result
+
+    def adopt_turn_task(self, task: asyncio.Task[Any]) -> None:
+        """Adopt an in-flight (or already-finished) turn task handed off via Ctrl+O."""
+        if self._stopping:
+            return
+        if not self._can_start_turn():
+            self._initial_adopted_turn_task = task
+            return
+        if not self._in_app_context():
+            assert self._app_context is not None
+            self._app_context.copy().run(self.adopt_turn_task, task)
+            return
+        self._turn_owner.adopt(task)
 
     def _clear_and_repaint_alt_screen(self) -> None:
         """Erase alt-screen via Textual's single WriterThread and force full compositor repaint."""
@@ -1126,9 +1160,16 @@ class WorkbenchApp(App[str | None]):
         self._unsubscribe_store = self.store.subscribe(self._on_store_changed)
         self.set_interval(0.10, self._on_tick)
         if self._initial_adopted_turn_task is not None:
-            self.adopt_turn_task(self._initial_adopted_turn_task)
+            adopted = self._initial_adopted_turn_task
             self._initial_adopted_turn_task = None
-        if self._active_turn_task is not None and not self._active_turn_task.done():
+            self.adopt_turn_task(adopted)
+        if self._initial_prompt is not None:
+            first_prompt = self._initial_prompt
+            self._initial_prompt = None
+            self._enqueue_or_run(first_prompt)
+        else:
+            self._turn_owner.drain_if_idle()
+        if self._turn_owner.is_busy:
             self._report_prompt_mark("C")
         else:
             self._report_prompt_mark("A")
@@ -1149,11 +1190,11 @@ class WorkbenchApp(App[str | None]):
         self._stopping = True
         self._sync_scheduler.close()
         if self._switching_mode:
-            if self._active_turn_task is not None and not self._active_turn_task.done():
-                self.handoff_turn_task = self._active_turn_task
-                self._active_turn_task = None
-        elif self._active_turn_task is not None and not self._active_turn_task.done():
-            self._active_turn_task.cancel()
+            detached = self._turn_owner.detach_for_handoff()
+            if detached is not None:
+                self.handoff_turn_task = detached
+        else:
+            self._turn_owner.cancel_active()
         if self._ui_mounted:
             for sheet in list(self._active_sheets):
                 sheet.host.finish(None)
@@ -1834,8 +1875,11 @@ class WorkbenchApp(App[str | None]):
     @property
     def is_turn_active(self) -> bool:
         return (
-            self._active_turn_task is not None and not self._active_turn_task.done()
-        ) or self.store.active_turn is not None
+            self._turn_owner.is_busy
+            or self._initial_adopted_turn_task is not None
+            or self._initial_prompt is not None
+            or self.store.active_turn is not None
+        )
 
     def on_text_selected(self, _event: events.TextSelected) -> None:
         selected = self.screen.get_selected_text()
@@ -2086,100 +2130,89 @@ class WorkbenchApp(App[str | None]):
             return
         self._request_exit("command_exit")
 
+    def _make_wake_queued_message(self, payload: Any) -> QueuedInputMessage:
+        if isinstance(payload, str):
+            text = payload
+            source, sender = _classify_queued_input(payload)
+            if source == "user":
+                source = "hc_notice"
+        else:
+            first_text_fn = getattr(payload, "first_text", None)
+            extracted = first_text_fn() if callable(first_text_fn) else None
+            text = str(extracted) if extracted else "[background event]"
+            source, sender = ("hc_notice", None)
+        return QueuedInputMessage(
+            queue_id=f"q-{uuid.uuid4().hex[:8]}",
+            source=source,
+            sender=sender,
+            text=text,
+            payload=payload,
+        )
+
     def dispatch_wake_payload(self, payload: Any) -> None:
         """Start (or queue) a background-wake turn synchronously inside the app's context."""
-        if not self._in_app_context() and self._app_context is not None:
-            self._run_in_app_context(self.dispatch_wake_payload, payload)
+        if self._stopping:
+            return
+        if not self._can_start_turn():
+            self.controller.enqueue_input(self._make_wake_queued_message(payload), notify=False)
+            return
+        if not self._in_app_context():
+            assert self._app_context is not None
+            self._app_context.copy().run(self.dispatch_wake_payload, payload)
             return
         self._start_wake_turn(payload)
 
     def _start_wake_turn(self, payload: Any) -> None:
-        if self._stopping:
+        if not self._can_start_turn():
             return
         if self.is_turn_active:
-            if isinstance(payload, str):
-                text = payload
-                source, sender = _classify_queued_input(payload)
-                if source == "user":
-                    source = "hc_notice"
-            else:
-                first_text_fn = getattr(payload, "first_text", None)
-                extracted = first_text_fn() if callable(first_text_fn) else None
-                text = str(extracted) if extracted else "[background event]"
-                source, sender = ("hc_notice", None)
-            msg = QueuedInputMessage(
-                queue_id=f"q-{uuid.uuid4().hex[:8]}",
-                source=source,
-                sender=sender,
-                text=text,
-                payload=payload,
-            )
-            self.controller.enqueue_input(msg)
+            self.controller.enqueue_input(self._make_wake_queued_message(payload))
             return
         self._request_bottom_scroll()
-        self._start_turn_task(payload)
+        self._turn_owner.start(payload)
 
     def _enqueue_or_run(self, raw_text: str) -> None:
         if self._stopping:
             return
+        source, sender = _classify_queued_input(raw_text)
+        if not self._can_start_turn():
+            self.controller.enqueue_input(
+                QueuedInputMessage(
+                    queue_id=f"q-{uuid.uuid4().hex[:8]}",
+                    source=source,
+                    sender=sender,
+                    text=raw_text,
+                ),
+                notify=False,
+            )
+            return
+        if not self._in_app_context():
+            assert self._app_context is not None
+            self._app_context.copy().run(self._enqueue_or_run, raw_text)
+            return
         self.store.startup_dismissed = True
         self._sync_startup_screen()
-        source, sender = _classify_queued_input(raw_text)
         if self.is_turn_active:
-            msg = QueuedInputMessage(
-                queue_id=f"q-{uuid.uuid4().hex[:8]}",
-                source=source,
-                sender=sender,
-                text=raw_text,
+            self.controller.enqueue_input(
+                QueuedInputMessage(
+                    queue_id=f"q-{uuid.uuid4().hex[:8]}",
+                    source=source,
+                    sender=sender,
+                    text=raw_text,
+                )
             )
-            self.controller.enqueue_input(msg)
             return
         self._request_bottom_scroll()
-        self._start_turn_task(raw_text)
+        self._turn_owner.start(raw_text)
 
     def _start_turn_task(self, raw_input: Any) -> None:
-        if not self._in_app_context() and self._app_context is not None:
-            self._run_in_app_context(self._start_turn_task, raw_input)
+        if not self._can_start_turn():
             return
-        task = asyncio.create_task(self._run_turn_loop(raw_input))
-        self._active_turn_task = task
-        supervise_turn_task(
-            task,
-            reducer=self.reducer,
-            on_done=self._on_turn_done,
-            logger=logger,
-        )
-
-    def _on_turn_done(self, task: asyncio.Task[Any]) -> None:
-        if not self._in_app_context() and self._app_context is not None:
-            self._run_in_app_context(self._on_turn_done, task)
+        if not self._in_app_context():
+            assert self._app_context is not None
+            self._app_context.copy().run(self._start_turn_task, raw_input)
             return
-        if self._active_turn_task is task:
-            self._active_turn_task = None
-        if self._stopping:
-            return
-        nxt = self._pop_next_queued_input()
-        if nxt is not None:
-            self._start_turn_task(nxt)
-            return
-        self.store.notify()
-        self._sync_scheduler.flush_if_dirty()
-
-    async def _run_turn_loop(self, initial_input: Any) -> None:
-        pending_input: Any = initial_input
-        try:
-            while pending_input is not None and not self._stopping:
-                await self._execute_single_turn(pending_input)
-                self.completion_adapter.invalidate_paths()
-                if self._stopping:
-                    break
-                pending_input = self._pop_next_queued_input()
-        finally:
-            if self._active_turn_task is asyncio.current_task():
-                self._active_turn_task = None
-            if not self._stopping:
-                self.store.notify()
-                self._sync_scheduler.flush_if_dirty()
+        self._turn_owner.start(raw_input)
 
     def _pop_next_queued_input(self) -> Any:
         return self.controller.pop_next_queued_input()
@@ -3593,8 +3626,7 @@ class WorkbenchApp(App[str | None]):
         self._refresh_header_and_phase()
 
     def _cancel_active_turn(self) -> bool:
-        if self._active_turn_task is not None and not self._active_turn_task.done():
-            self._active_turn_task.cancel()
+        if self._turn_owner.cancel_active():
             return True
         if self._external_cancel_turn is not None and self._external_cancel_turn():
             return True

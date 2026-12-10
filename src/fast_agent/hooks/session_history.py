@@ -126,6 +126,18 @@ async def save_session_history(ctx: "HookContext") -> None:
             "Failed to save session history",
             data={"error": str(exc), "error_type": type(exc).__name__},
         )
+        if not checkpoint:
+            # A missed mid-turn checkpoint is covered by the next save; a missed
+            # turn-boundary save may be the last one, so tell the user.
+            from fast_agent.hooks.hook_messages import show_hook_message
+
+            show_hook_message(
+                ctx.agent,
+                f"session not saved: {exc}",
+                hook_name="save_session_history",
+                hook_kind="agent",
+                style="bright_red",
+            )
         return
 
     await _send_session_info_update(

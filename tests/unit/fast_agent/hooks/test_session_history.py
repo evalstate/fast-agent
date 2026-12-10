@@ -292,3 +292,41 @@ async def test_save_session_history_skips_request_use_history_false(
     await save_session_history(ctx)
 
     assert manager.saved_agents == []
+
+
+@pytest.mark.asyncio
+async def test_failed_turn_boundary_save_is_shown_but_failed_checkpoint_is_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shown: list[str] = []
+
+    class _FailingManager(_Manager):
+        def create_session(self, *, metadata: dict[str, object] | None = None) -> _Session:
+            self.current_session = _Session("s-1", metadata or {})
+            return self.current_session
+
+        async def save_current_session(self, *args: object, **kwargs: object) -> str:
+            raise RuntimeError("checkpoint is busy")
+
+    monkeypatch.setattr(
+        "fast_agent.hooks.session_history.get_current_context",
+        lambda: SimpleNamespace(config=SimpleNamespace(session_history=True)),
+    )
+    monkeypatch.setattr(
+        "fast_agent.hooks.hook_messages.show_hook_message",
+        lambda _target, message, **_kwargs: shown.append(str(message)),
+    )
+    history = [PromptMessageExtended(role="user", content=[TextContent(type="text", text="hi")])]
+    agent = _Agent(acp_context=None, history=history, session_manager=_FailingManager("app"))
+
+    for hook_type in ("after_tool_loop_iteration", "after_turn_complete"):
+        await save_session_history(
+            HookContext(
+                runner=SimpleNamespace(iteration=1, request_params=None),
+                agent=agent,
+                message=history[-1],
+                hook_type=hook_type,
+            )
+        )
+
+    assert shown == ["session not saved: checkpoint is busy"]

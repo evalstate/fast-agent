@@ -113,7 +113,7 @@ from fast_agent.ui.live.styles import (
     resolve_style,
     truncate_text_cells,
 )
-from fast_agent.ui.live.turn_supervisor import supervise_turn_task
+from fast_agent.ui.live.turn_supervisor import TurnOwner
 from fast_agent.ui.prompt.completion_adapter import (
     CompletionAdapter,
     CompletionCandidate,
@@ -643,7 +643,18 @@ class StreamSession:
         self.handoff_turn_task: asyncio.Task[Any] | None = None
         self._handed_off_to_workbench: bool = False
         self._suspended_for_overlay: bool = False
-        self._active_turn_task: asyncio.Task[int] | None = None
+        self._turn_owner = TurnOwner(
+            reducer=self.reducer,
+            logger=logger,
+            can_start=self._can_start_turn,
+            can_drain=self._can_drain_turns,
+            pop_next_input=self._pop_next_queued_input,
+            create_turn_task=self._create_turn_task,
+            create_adopt_task=self._create_adopt_task,
+            on_turn_started=self._on_turn_started,
+            on_turn_retired=self._on_turn_retired,
+            on_idle=self._on_turn_idle,
+        )
         self._last_ctrl_c_at: float = 0.0
         self._last_composer_input_at: float = 0.0
         self._suppress_trailing_enter_until: float = 0.0
@@ -841,8 +852,27 @@ class StreamSession:
         self._exit_reason = "command_exit"
         self._should_exit = True
 
+    @property
+    def _active_turn_task(self) -> asyncio.Task[Any] | None:
+        return self._turn_owner.active_task
+
+    @_active_turn_task.setter
+    def _active_turn_task(self, task: asyncio.Task[Any] | None) -> None:
+        self._turn_owner.active_task = task
+
+    def _can_start_turn(self) -> bool:
+        return (
+            not self._should_exit
+            and not self._stopping
+            and not self._tty_hung_up
+            and self._submit_turn is not None
+        )
+
+    def _can_drain_turns(self) -> bool:
+        return self._running and self._can_start_turn()
+
     def _is_turn_running(self) -> bool:
-        return self._active_turn_task is not None and not self._active_turn_task.done()
+        return self._turn_owner.is_busy
 
     def submit_or_enqueue(self, raw_text: str) -> None:
         """Run ``raw_text`` immediately if idle, or enqueue it behind the active turn."""
@@ -2138,10 +2168,10 @@ class StreamSession:
         return next_msg.payload if next_msg.payload is not None else next_msg.text
 
     def dispatch_wake_payload(self, payload: Any) -> None:
-        """Start a background-wake turn, or enqueue the full payload if a turn is active."""
-        if self._should_exit or self._tty_hung_up:
+        """Start a background-wake turn, or enqueue the full payload if busy or not ready."""
+        if self._should_exit or self._stopping or self._tty_hung_up:
             return
-        if self.is_turn_active:
+        if self.is_turn_active or not self._running:
             if isinstance(payload, str):
                 display_text = payload
             elif hasattr(payload, "all_text"):
@@ -2329,10 +2359,7 @@ class StreamSession:
 
         asyncio.create_task(_open_q())
 
-    def _start_turn(self, prompt_text: Any) -> None:
-        if self._submit_turn is None:
-            self._redraw()
-            return
+    def _create_turn_task(self, prompt_text: Any) -> asyncio.Task[int]:
         self.store.startup_dismissed = True
         self._set_world_phase("sending", "")
         # Clear idle prompt tail first so OSC 133;C lands cleanly at column 0.
@@ -2366,29 +2393,9 @@ class StreamSession:
                     self._emit_prompt_mark(f"D;{exit_code}")
             return exit_code
 
-        task = asyncio.create_task(_runner())
-        self._active_turn_task = task
-        supervise_turn_task(
-            task,
-            reducer=self.reducer,
-            on_done=self._on_turn_done,
-            logger=logger,
-        )
-        if not self._suspended_for_overlay:
-            self._redraw(force=True)
+        return asyncio.create_task(_runner())
 
-    def cancel_active_turn(self) -> bool:
-        """Cancel the active turn task if one is running."""
-        if self._active_turn_task is not None and not self._active_turn_task.done():
-            self._active_turn_task.cancel()
-            return True
-        return False
-
-    def adopt_turn_task(self, external_task: asyncio.Task[Any] | None) -> None:
-        """Adopt an in-flight turn task handed off from full-screen mode via Ctrl+O."""
-        if external_task is None or external_task.done():
-            return
-
+    def _create_adopt_task(self, external_task: asyncio.Task[Any]) -> asyncio.Task[int]:
         async def _adopted_runner() -> int:
             exit_code = 0
             try:
@@ -2411,28 +2418,34 @@ class StreamSession:
                     self._emit_prompt_mark(f"D;{exit_code}")
             return exit_code
 
-        wrapper = asyncio.create_task(_adopted_runner())
-        self._active_turn_task = wrapper
-        supervise_turn_task(
-            wrapper,
-            reducer=self.reducer,
-            on_done=self._on_turn_done,
-            logger=logger,
-        )
+        return asyncio.create_task(_adopted_runner())
 
-    def _on_turn_done(self, task: asyncio.Task[Any]) -> None:
-        if task is not self._active_turn_task:
-            return
-        self._active_turn_task = None
+    def _on_turn_started(self) -> None:
+        if not self._suspended_for_overlay:
+            self._redraw(force=True)
+
+    def _on_turn_retired(self) -> None:
         self._completion_adapter.invalidate_paths()
-        # Drain queued inputs FIFO before returning to idle prompt!
-        if self._running and not self._should_exit and self.store.queued_inputs:
-            next_input = self._pop_next_queued_input()
-            if next_input is not None:
-                self._start_turn(next_input)
-                return
+
+    def _on_turn_idle(self) -> None:
         if self._running and not self._should_exit and not self._suspended_for_overlay:
             self._render_idle_prompt()
+
+    def _start_turn(self, prompt_text: Any) -> None:
+        if self._submit_turn is None:
+            self._redraw()
+            return
+        self._turn_owner.start(prompt_text)
+
+    def cancel_active_turn(self) -> bool:
+        """Cancel the active turn task if one is running."""
+        return self._turn_owner.cancel_active()
+
+    def adopt_turn_task(self, external_task: asyncio.Task[Any] | None) -> None:
+        """Adopt an in-flight (or already-finished) turn task handed off via Ctrl+O."""
+        if self._should_exit or self._stopping or self._tty_hung_up:
+            return
+        self._turn_owner.adopt(external_task)
 
     # ------------------------------------------------------------------
     # Event dispatch
@@ -3047,9 +3060,9 @@ class StreamSession:
                 return True
             if self._allow_mode_switch:
                 self._handed_off_to_workbench = True
-                if self._active_turn_task is not None and not self._active_turn_task.done():
-                    self.handoff_turn_task = self._active_turn_task
-                    self._active_turn_task = None
+                detached = self._turn_owner.detach_for_handoff()
+                if detached is not None:
+                    self.handoff_turn_task = detached
                 self._exit_reason = "switch_to_workbench"
                 self._should_exit = True
                 return True
@@ -3393,6 +3406,7 @@ class StreamSession:
         try:
             self._enter_raw_mode(loop)
             self._render_idle_prompt()
+            self._turn_owner.drain_if_idle()
             while not self._should_exit:
                 try:
                     # 10 Hz tick cadence (0.10s), or 0.03s when flushing a pending bare ESC.

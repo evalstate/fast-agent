@@ -56,6 +56,16 @@ def _session_runtime(ctx: CommandContext):
     return ctx.session_runtime, None
 
 
+async def _drain_outgoing_saves(runtime: object) -> None:
+    from fast_agent.commands.session_runtime import SessionManagerCommandRuntime
+    from fast_agent.session.session_manager import SessionManager as ConcreteSessionManager
+
+    if isinstance(runtime, SessionManagerCommandRuntime):
+        manager = runtime.resolve_manager()
+        if isinstance(manager, ConcreteSessionManager):
+            await manager.drain_current_session_saves()
+
+
 def _append_session_metadata(line: Text, items: list[tuple[str, str]]) -> None:
     for value, style in items:
         line.append(" \u2022 ", style="dim")
@@ -182,6 +192,7 @@ async def handle_create_session(
     assert runtime is not None
 
     outcome = CommandOutcome()
+    await _drain_outgoing_saves(runtime)
     session_name = _strip_wrapping_quotes(session_name)
     metadata = {"title": session_name} if session_name else None
     session = runtime.create_session(
@@ -681,6 +692,7 @@ async def handle_fork_session(
         return unavailable
     assert runtime is not None
 
+    await _drain_outgoing_saves(runtime)
     title = _strip_wrapping_quotes(title)
     try:
         forked = runtime.fork_current_session(title=title)

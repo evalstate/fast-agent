@@ -666,11 +666,12 @@ async def background_wake_pump(
     )
     try:
         while True:
+            agent_name = get_agent_name()
             agent: Any = None
             with suppress(Exception):
                 getter = getattr(prompt_provider, "_agent", None)
                 if callable(getter):
-                    agent = getter(get_agent_name())
+                    agent = getter(agent_name)
             if not isinstance(agent, BackgroundWakeCapable) or not is_idle():
                 await asyncio.sleep(0.25)
                 continue
@@ -690,6 +691,22 @@ async def background_wake_pump(
                 continue
 
             if not is_idle():
+                await asyncio.sleep(0)
+                continue
+            current_agent_name = get_agent_name()
+            if current_agent_name != agent_name:
+                await asyncio.sleep(0)
+                continue
+            current_agent: Any = None
+            with suppress(Exception):
+                getter = getattr(prompt_provider, "_agent", None)
+                if callable(getter):
+                    current_agent = getter(current_agent_name)
+            if (
+                current_agent is not agent
+                and getattr(current_agent, "background_wake", None) is not agent.background_wake
+            ):
+                await asyncio.sleep(0)
                 continue
             messages = agent.background_wake.take_wake_messages()
             if not messages:

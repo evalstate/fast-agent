@@ -422,3 +422,215 @@ async def test_live_frontend_view_contract_from_empty_context() -> None:
             await pilot.pause(0.02)
 
         assert app.return_code in (None, 0)
+
+
+@pytest.mark.asyncio
+async def test_finding7_ready_wake_at_startup_waits_for_mount_and_adoption() -> None:
+    from contextlib import suppress
+    from types import SimpleNamespace
+
+    from mcp.types import TextContent
+
+    from fast_agent.ui.live.controller import background_wake_pump
+
+    class _Wake:
+        def __init__(self) -> None:
+            self.ready = asyncio.Event()
+            self.ready.set()
+            self.calls = 0
+
+        async def wait_for_wake(self) -> None:
+            await self.ready.wait()
+
+        def take_wake_messages(self) -> list[PromptMessageExtended]:
+            self.calls += 1
+            self.ready.clear()
+            return [
+                PromptMessageExtended(
+                    role="user", content=[TextContent(type="text", text="wake-msg")]
+                )
+            ]
+
+        def record_wake_turn(self) -> None:
+            pass
+
+    wake = _Wake()
+    provider = SimpleNamespace(_agent=lambda _: SimpleNamespace(background_wake=wake))
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    seen: list[tuple[bool, bool]] = []
+    wake_ran = asyncio.Event()
+    adopted_gate = asyncio.Event()
+    adopted = asyncio.create_task(adopted_gate.wait())
+
+    async def send(_payload: object, _agent: str) -> None:
+        seen.append((app._ui_mounted, app._in_app_context()))
+        wake_ran.set()
+
+    app = WorkbenchApp(
+        send_func=send,
+        store=store,
+        reducer=reducer,
+        adopted_turn_task=adopted,
+    )
+    pump = asyncio.create_task(
+        background_wake_pump(
+            prompt_provider=provider,
+            get_agent_name=lambda: "a",
+            is_idle=lambda: (
+                not app._stopping
+                and not app.is_turn_active
+                and not app.is_suspended_for_shell
+                and store.active_elicitation is None
+                and app._open_sheet() is None
+            ),
+            dispatch_wake_payload=app.dispatch_wake_payload,
+        )
+    )
+    # Even before run_async mounts, pump must see not-idle and never start wake early.
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert wake.calls == 0
+    assert seen == []
+
+    async def driver(pilot: Any) -> None:
+        try:
+            await pilot.pause(0.05)
+            # While adopted turn is still pending, wake has still not started.
+            assert wake.calls == 0
+            assert seen == []
+            adopted_gate.set()
+            await asyncio.wait_for(wake_ran.wait(), timeout=2.0)
+        finally:
+            app.exit()
+
+    try:
+        await app.run_async(headless=True, auto_pilot=driver)
+        assert seen == [(True, True)]
+        assert wake.calls == 1
+    finally:
+        adopted_gate.set()
+        pump.cancel()
+        with suppress(asyncio.CancelledError):
+            await pump
+
+
+@pytest.mark.asyncio
+async def test_finding7_pre_mount_wake_queues_for_mount_and_post_teardown_ignored() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    sent: list[object] = []
+    ran = asyncio.Event()
+
+    async def fake_send(payload: object, _agent: str) -> None:
+        sent.append(payload)
+        ran.set()
+
+    app = WorkbenchApp(send_func=fake_send, reducer=reducer, store=store, default_agent="dev")
+    # Dispatch before mount: must queue without starting a turn or touching mounted widgets.
+    app.dispatch_wake_payload("early-wake")
+    assert app._active_turn_task is None
+    assert len(store.queued_inputs) == 1
+    assert sent == []
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await asyncio.wait_for(ran.wait(), timeout=2.0)
+        await pilot.pause(0.02)
+        assert sent == ["early-wake"]
+        assert store.queued_inputs == []
+
+    # After teardown/unmount: wake dispatch is ignored.
+    app.dispatch_wake_payload("post-teardown-wake")
+    assert app._active_turn_task is None
+    assert store.queued_inputs == []
+
+
+@pytest.mark.asyncio
+async def test_finding8_completed_unretired_turn_queues_submits_no_parallel_turns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    gate = asyncio.Event()
+    new_user_started = asyncio.Event()
+    wake_started = asyncio.Event()
+    running: list[object] = []
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    loop = asyncio.get_running_loop()
+
+    def submit_between_finish_and_done_cb() -> None:
+        app._enqueue_or_run("new user")
+        app.dispatch_wake_payload("wake")
+
+    async def fake_exec(payload: object) -> None:
+        if payload == "old":
+            loop.call_soon(submit_between_finish_and_done_cb)
+            return
+        running.append(payload)
+        if payload == "new user":
+            new_user_started.set()
+            await gate.wait()
+        elif payload == "wake":
+            wake_started.set()
+
+    monkeypatch.setattr(app, "_execute_single_turn", fake_exec)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause(0.02)
+        app._start_turn_task("old")
+        await asyncio.wait_for(new_user_started.wait(), timeout=2.0)
+        for _ in range(4):
+            await asyncio.sleep(0)
+        # Only "new user" may be running; "wake" must remain queued (no parallel turn).
+        assert running == ["new user"]
+        assert len(store.queued_inputs) == 1
+
+        gate.set()
+        await asyncio.wait_for(wake_started.wait(), timeout=2.0)
+        await asyncio.sleep(0)
+        assert running == ["new user", "wake"]
+        assert store.queued_inputs == []
+        assert app._active_turn_task is None
+
+
+@pytest.mark.asyncio
+async def test_finding8_workbench_handoff_drains_queue_when_transferred_task_already_finished() -> (
+    None
+):
+    from fast_agent.ui.live.model import QueuedInputMessage
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    sent: list[object] = []
+    drained = asyncio.Event()
+
+    async def fake_send(payload: object, _agent: str) -> None:
+        sent.append(payload)
+        drained.set()
+
+    finished_task = asyncio.create_task(asyncio.sleep(0))
+    await finished_task
+    assert finished_task.done()
+
+    reducer.enqueue_input(
+        QueuedInputMessage(
+            queue_id="q-wb-1",
+            source="user",
+            sender=None,
+            text="queued-for-wb",
+        )
+    )
+
+    app = WorkbenchApp(
+        send_func=fake_send,
+        reducer=reducer,
+        store=store,
+        default_agent="dev",
+        adopted_turn_task=finished_task,
+    )
+    async with app.run_test(size=(100, 30)) as pilot:
+        await asyncio.wait_for(drained.wait(), timeout=2.0)
+        await pilot.pause(0.02)
+        assert sent == ["queued-for-wb"]
+        assert store.queued_inputs == []

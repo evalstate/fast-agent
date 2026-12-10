@@ -363,16 +363,18 @@ def test_stream_redraw_does_not_mask_oserror_from_line_builders(
 
 
 @pytest.mark.asyncio
-async def test_supervise_turn_task_deduplicates_handed_off_exception() -> None:
-    """Ctrl+O adopt_turn_task re-raising a supervised task must emit only one error notice."""
+async def test_supervise_turn_task_deduplicates_handed_off_exception(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Ctrl+O adopt_turn_task re-raising a supervised task emits one notice and one traceback."""
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
     buf = io.StringIO()
     renderer = PrimaryStreamRenderer(buf)
-    done_calls: list[str] = []
+    gate = asyncio.Event()
 
     async def boom_submit(_payload: Any) -> int:
-        await asyncio.sleep(0)
+        await gate.wait()
         raise RuntimeError("handoff boom")
 
     source = StreamSession(
@@ -382,30 +384,165 @@ async def test_supervise_turn_task_deduplicates_handed_off_exception() -> None:
         renderer=renderer,
         output_stream=buf,
     )
+    test_logger = logging.getLogger("test.turn_supervisor.handoff")
+    source._turn_owner._logger = test_logger
     source._running = True
     source._suspended_for_overlay = True
     source._start_turn("go")
-    inner_task = source._active_turn_task
+    inner_task = source._turn_owner.detach_for_handoff()
     assert inner_task is not None
 
-    async def adopting_wrapper() -> None:
-        await inner_task
-
-    wrapper = asyncio.create_task(adopting_wrapper())
-    supervise_turn_task(
-        wrapper,
+    target = StreamSession(
+        store,
         reducer=reducer,
-        on_done=lambda _t: done_calls.append("wrapper"),
-        logger=logging.getLogger(__name__),
+        submit_turn=None,
+        renderer=PrimaryStreamRenderer(io.StringIO()),
+        output_stream=io.StringIO(),
     )
-    await asyncio.gather(inner_task, wrapper, return_exceptions=True)
-    await asyncio.sleep(0)
+    target._turn_owner._logger = test_logger
+    target._running = True
+    target._suspended_for_overlay = True
+
+    with caplog.at_level(logging.ERROR, logger="test.turn_supervisor.handoff"):
+        target.adopt_turn_task(inner_task)
+        wrapper = target._active_turn_task
+        assert wrapper is not None
+        gate.set()
+        await asyncio.gather(inner_task, wrapper, return_exceptions=True)
+        await asyncio.sleep(0)
 
     error_notices = [
-        text for level, text in _notice_texts(store) if level == "error" and "handoff boom" in text
+        item
+        for item in store.pre_turn_notices
+        if isinstance(item, LifecycleNoticeItem)
+        and item.kind == "error"
+        and "handoff boom" in item.message
     ]
     assert len(error_notices) == 1
-    assert done_calls == ["wrapper"]
+    assert error_notices[0].count == 1
+    assert len(caplog.records) == 1
+    assert target._active_turn_task is None
+
+
+@pytest.mark.asyncio
+async def test_frozen_exception_is_reported_without_mutating_exception(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from fast_agent.patch.errors import InvalidPatchError
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    loop = asyncio.get_running_loop()
+    loop_errors: list[BaseException] = []
+    orig_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx["exception"]))
+    finished = asyncio.Event()
+    test_logger = logging.getLogger("test.turn_supervisor.frozen")
+
+    async def fail() -> None:
+        raise InvalidPatchError("original error")
+
+    try:
+        with caplog.at_level(logging.ERROR, logger="test.turn_supervisor.frozen"):
+            task = asyncio.create_task(fail())
+            supervise_turn_task(
+                task,
+                reducer=reducer,
+                logger=test_logger,
+                on_done=lambda _t: finished.set(),
+            )
+            await asyncio.wait_for(finished.wait(), timeout=2.0)
+    finally:
+        loop.set_exception_handler(orig_handler)
+
+    assert loop_errors == []
+    assert len(caplog.records) == 1
+    notices = _notice_texts(store)
+    assert any(
+        level == "error" and "Turn failed: original error" in text for level, text in notices
+    )
+
+
+@pytest.mark.asyncio
+async def test_reused_exception_instance_reports_once_per_independent_turn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    shared_exc = RuntimeError("reused error")
+    done_count = 0
+    both_done = asyncio.Event()
+    test_logger = logging.getLogger("test.turn_supervisor.reused")
+
+    def on_done(_t: asyncio.Task[Any]) -> None:
+        nonlocal done_count
+        done_count += 1
+        if done_count == 2:
+            both_done.set()
+
+    async def fail() -> None:
+        raise shared_exc
+
+    with caplog.at_level(logging.ERROR, logger="test.turn_supervisor.reused"):
+        t1 = asyncio.create_task(fail())
+        t2 = asyncio.create_task(fail())
+        supervise_turn_task(t1, reducer=reducer, on_done=on_done, logger=test_logger)
+        supervise_turn_task(t2, reducer=reducer, on_done=on_done, logger=test_logger)
+        await asyncio.wait_for(both_done.wait(), timeout=2.0)
+
+    assert len(caplog.records) == 2
+    matching = [
+        item
+        for item in store.pre_turn_notices
+        if isinstance(item, LifecycleNoticeItem)
+        and item.kind == "error"
+        and "reused error" in item.message
+    ]
+    assert sum(item.count for item in matching) == 2
+
+
+@pytest.mark.asyncio
+async def test_finding8_stream_handoff_drains_queue_when_transferred_task_already_finished() -> (
+    None
+):
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    received: list[Any] = []
+    drained = asyncio.Event()
+
+    async def submit(payload: Any) -> int:
+        received.append(payload)
+        drained.set()
+        return 0
+
+    finished_task = asyncio.create_task(asyncio.sleep(0))
+    await finished_task
+    assert finished_task.done()
+
+    reducer.enqueue_input(
+        QueuedInputMessage(
+            queue_id="q-1",
+            source="user",
+            sender=None,
+            text="queued-for-stream",
+        )
+    )
+
+    session = StreamSession(
+        store,
+        reducer=reducer,
+        submit_turn=submit,
+        renderer=PrimaryStreamRenderer(io.StringIO()),
+        output_stream=io.StringIO(),
+    )
+    session._running = True
+    session._suspended_for_overlay = True
+    session.adopt_turn_task(finished_task)
+
+    await asyncio.wait_for(drained.wait(), timeout=2.0)
+    await asyncio.sleep(0)
+    assert received == ["queued-for-stream"]
+    assert store.queued_inputs == []
 
 
 def test_mid_turn_injection_preserves_structured_wake_payload_and_queue_sheet_is_read_only() -> (

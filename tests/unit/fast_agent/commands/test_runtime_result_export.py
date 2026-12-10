@@ -37,7 +37,6 @@ from fast_agent.cli.runtime.harness_startup import (
 )
 from fast_agent.cli.runtime.run_request import AgentRunRequest
 from fast_agent.cli.runtime.runner import (
-    CTRL_C_CANCEL_MESSAGE,
     _should_convert_keyboard_interrupt_to_task_cancel,
 )
 from fast_agent.cli.runtime.session_resume import resume_session_id
@@ -1760,12 +1759,6 @@ async def test_resume_session_prefers_explicit_target_agent_for_fallback_history
             None,
             id="double-keyboard-interrupt-exits",
         ),
-        pytest.param(
-            [asyncio.CancelledError(CTRL_C_CANCEL_MESSAGE), None],
-            None,
-            "Interrupted operation; returning to fast-agent prompt.",
-            id="cancelled-error-retries-silently",
-        ),
     ],
 )
 async def test_run_cli_flow_interactive_interrupt_handling(
@@ -1786,6 +1779,40 @@ async def test_run_cli_flow_interactive_interrupt_handling(
         assert expected_stderr in captured.err
     if absent_stderr is not None:
         assert absent_stderr not in captured.err
+
+
+@pytest.mark.asyncio
+async def test_run_cli_flow_interactive_runner_ctrl_c_retries_silently(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fast_agent.cli.runtime.runner import request_runner_ctrl_c_cancel
+
+    entered = asyncio.Event()
+    calls = 0
+
+    class _CancelThenReturnApp(_DummyAgentApp):
+        async def interactive(self, **kwargs: Any) -> str:
+            nonlocal calls
+            calls += 1
+            self.interactive_calls = calls
+            if calls == 1:
+                entered.set()
+                await asyncio.Event().wait()
+            return ""
+
+    app = _CancelThenReturnApp(["agent"])
+    request = _make_request(result_file=None, message=None)
+
+    task = asyncio.create_task(_run_cli_flow(app, request))
+    await entered.wait()
+    request_runner_ctrl_c_cancel(task)
+
+    with pytest.raises(PromptExitError):
+        await task
+
+    captured = capsys.readouterr()
+    assert calls == 2
+    assert "Interrupted operation; returning to fast-agent prompt." not in captured.err
 
 
 def _make_shell_preflight_fast(policy: str, cwd: str) -> SimpleNamespace:
