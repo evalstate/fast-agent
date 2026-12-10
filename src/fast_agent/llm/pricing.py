@@ -133,11 +133,19 @@ class _PricingRule:
             int(not self.model.path_suffix),
         )
 
-    def matches(self, turn: TurnUsage, *, model: str, provider: str, tier: str) -> bool:
+    def matches(
+        self,
+        turn: TurnUsage,
+        *,
+        model: str,
+        provider: str,
+        tier: str,
+        ignore_provider: bool = False,
+    ) -> bool:
         prompt_total = turn.prompt.total
         if prompt_total is None or not self.model.matches(model):
             return False
-        if self.providers is not None and provider not in self.providers:
+        if not ignore_provider and self.providers is not None and provider not in self.providers:
             return False
         if self.upstream_providers is not None and (
             turn.upstream_provider is None
@@ -185,18 +193,32 @@ class PricingCatalog:
                 for prefix in _SUBSCRIPTION_MODEL_PREFIXES
                 if folded.startswith(prefix)
             )
-        for model in models:
-            matches = [
-                rule
-                for rule in self.rules
-                if rule.matches(turn, model=model, provider=provider, tier=tier)
-            ]
-            if not matches:
-                continue
-            best_specificity = max(rule.specificity for rule in matches)
-            best = [rule for rule in matches if rule.specificity == best_specificity]
-            # An ambiguous catalog must not guess a price.
-            return best[0].rates if len(best) == 1 else None
+        if provider in SUBSCRIPTION_PROVIDERS:
+            for base_m in list(models):
+                folded_m = base_m.casefold()
+                if folded_m.startswith("claude-") and "." in folded_m:
+                    dash_m = folded_m.replace(".", "-")
+                    if dash_m not in models:
+                        models.append(dash_m)
+        for ignore_provider in ((False, True) if provider in SUBSCRIPTION_PROVIDERS else (False,)):
+            for model in models:
+                matches = [
+                    rule
+                    for rule in self.rules
+                    if rule.matches(
+                        turn,
+                        model=model,
+                        provider=provider,
+                        tier=tier,
+                        ignore_provider=ignore_provider,
+                    )
+                ]
+                if not matches:
+                    continue
+                best_specificity = max(rule.specificity for rule in matches)
+                best = [rule for rule in matches if rule.specificity == best_specificity]
+                # An ambiguous catalog must not guess a price.
+                return best[0].rates if len(best) == 1 else None
         return None
 
 

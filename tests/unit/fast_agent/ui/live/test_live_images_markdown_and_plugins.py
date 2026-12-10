@@ -217,19 +217,32 @@ async def test_mermaid_links_and_post_turn_plugin_render_images_and_links(tmp_pa
     assert len(img_items) == 1
     assert img_items[0].caption == "Flowchart"
 
+    from fast_agent.ui.live.model import PluginPostTurnItem, TurnReceiptItem
+    from fast_agent.ui.live.renderers import render_plugin_post_turn_lines
+
     rich_items = [
         it for it in turn_items if isinstance(it, AssistantProseItem) and it.rich_text is not None
     ]
-    # 1) Built-in Mermaid playground link + 2) Post-turn plugin "Open in browser" link
-    assert len(rich_items) == 2
+    # 1) Built-in Mermaid playground link remains an AssistantProseItem
+    assert len(rich_items) == 1
+    assert rich_items[0].rich_text is not None
     playground_ansi = render_text_ansi16(rich_items[0].rich_text)
     assert "mermaidchart.com/play#pako:" in playground_ansi
     assert "1 - Pipeline" in rich_items[0].rich_text.plain
 
-    plugin_link_ansi = render_text_ansi16(rich_items[1].rich_text)
+    # 2) Post-turn plugin output is a non-prose PluginPostTurnItem rendered after TurnReceiptItem
+    plugin_items = [it for it in turn_items if isinstance(it, PluginPostTurnItem)]
+    receipt_items = [it for it in turn_items if isinstance(it, TurnReceiptItem)]
+    assert len(plugin_items) == 1
+    assert len(receipt_items) == 1
+    assert turn_items.index(plugin_items[0]) > turn_items.index(receipt_items[0])
+    rendered_plugin = render_plugin_post_turn_lines(plugin_items[0], cols=120, no_color=False)
+    assert rendered_plugin
+    plugin_link_ansi = "\n".join(render_text_ansi16(line) for line in rendered_plugin)
+    plugin_plain = "\n".join(line.plain for line in rendered_plugin)
     assert html_path.as_uri() in plugin_link_ansi
-    assert "[link=" not in rich_items[1].rich_text.plain
-    assert "Open in browser" in rich_items[1].rich_text.plain
+    assert "[link=" not in plugin_plain
+    assert "Open in browser" in plugin_plain
 
     wb = WorkbenchApp(store=store)
     async with wb.run_test(size=(100, 35)) as pilot:

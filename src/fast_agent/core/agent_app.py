@@ -1026,7 +1026,9 @@ class AgentApp:
         try:
             # The LLM layer will handle the 10s/20s/30s retries internally.
             turn_start_indices = self._capture_turn_start_indices(agent_name)
+            turn_started_mono = time.perf_counter()
             result = await self.send(message, agent_name, request_params)
+            turn_wall_s = max(0.001, time.perf_counter() - turn_started_mono)
             if show_usage:
                 self.complete_user_turn(agent_name, turn_start_indices)
             if show_usage and display_usage_enabled():
@@ -1037,7 +1039,12 @@ class AgentApp:
                     and session_manager.current_session is not None
                 ):
                     resolved_session_id = session_manager.current_session.info.name
-                self._show_turn_usage(agent_name, turn_start_indices)
+                self._show_turn_usage(
+                    agent_name,
+                    turn_start_indices,
+                    wall_time_s=turn_wall_s,
+                    session_manager=session_manager,
+                )
                 await self._show_plugin_post_user_turn(
                     agent_name, turn_start_indices, session_id=resolved_session_id
                 )
@@ -1062,7 +1069,12 @@ class AgentApp:
             return formatted
 
     def _show_turn_usage(
-        self, agent_name: str | None, turn_start_indices: dict[str, int] | None = None
+        self,
+        agent_name: str | None,
+        turn_start_indices: dict[str, int] | None = None,
+        *,
+        wall_time_s: float | None = None,
+        session_manager: "SessionManager | None" = None,
     ) -> None:
         """Show subtle usage information after each turn."""
         if agent_name is None:
@@ -1076,7 +1088,12 @@ class AgentApp:
         if _is_parallel_agent(agent):
             self._show_parallel_agent_usage(agent, turn_start_indices or {})
         else:
-            self._show_regular_agent_usage(agent, turn_start_indices or {})
+            self._show_regular_agent_usage(
+                agent,
+                turn_start_indices or {},
+                wall_time_s=wall_time_s,
+                session_manager=session_manager,
+            )
 
     async def _show_plugin_post_user_turn(
         self,
@@ -1145,6 +1162,7 @@ class AgentApp:
             display_images=plugin_images_cb,
             turn_messages=tuple(turns[-1]) if turns else (),
             session_id=session_id,
+            core_rendered=frozenset({"usage", "cost", "perf"}),
         )
 
     @staticmethod
@@ -1258,6 +1276,9 @@ class AgentApp:
         self,
         agent: AgentProtocol,
         turn_start_indices: dict[str, int],
+        *,
+        wall_time_s: float | None = None,
+        session_manager: "SessionManager | None" = None,
     ) -> None:
         """Show usage for a regular (non-parallel) agent."""
         from fast_agent.ui.turn_usage_display import (
@@ -1265,7 +1286,12 @@ class AgentApp:
             display_regular_turn_usage_with_subagents,
         )
 
-        usage = self._collect_agent_turn_usage(agent, turn_start_indices.get(agent.name))
+        usage = self._collect_agent_turn_usage(
+            agent,
+            turn_start_indices.get(agent.name),
+            wall_time_s=wall_time_s,
+            session_manager=session_manager,
+        )
         if usage is None:
             return
 
@@ -1327,7 +1353,12 @@ class AgentApp:
             display_parallel_turn_usage(children)
 
     def _collect_agent_turn_usage(
-        self, agent: AgentProtocol, turn_start_index: int | None
+        self,
+        agent: AgentProtocol,
+        turn_start_index: int | None,
+        *,
+        wall_time_s: float | None = None,
+        session_manager: "SessionManager | None" = None,
     ) -> TurnUsageDisplay | None:
         """Project canonical usage into the compact post-turn UI shape."""
         accumulator = agent.usage_accumulator
@@ -1338,6 +1369,8 @@ class AgentApp:
             turn_start_index,
             context_agent=agent,
             fallback_to_last=True,
+            wall_time_s=wall_time_s,
+            session_manager=session_manager,
         )
 
     def _collect_accumulator_turn_usage(
@@ -1347,6 +1380,8 @@ class AgentApp:
         *,
         context_agent: AgentProtocol | None,
         fallback_to_last: bool,
+        wall_time_s: float | None = None,
+        session_manager: "SessionManager | None" = None,
     ) -> TurnUsageDisplay | None:
         from fast_agent.ui.turn_usage_display import TurnUsageDisplay
 
@@ -1375,6 +1410,41 @@ class AgentApp:
             (turn.prompt.cache_read or 0) > 0 or (turn.prompt.cache_write or 0) > 0
             for turn in turn_slice
         )
+        cost_usd: float | None = None
+        cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
+        cost_is_approx = False
+        session_cost_usd: float | None = None
+        session_cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
+        session_cost_is_approx = False
+        try:
+            from fast_agent.llm.pricing import aggregate_priced_attempts
+            from fast_agent.session.subagent_runs import collect_hc_child_ledger_snapshots
+
+            turn_priced = aggregate_priced_attempts(turn_slice)
+            cost_usd = turn_priced.cost_usd
+            cost_status = turn_priced.status
+            cost_is_approx = turn_priced.is_approx
+
+            if context_agent is not None:
+                sub_turns: list[TurnUsage] = (
+                    list(context_agent.subagent_usage_accumulator.turns)
+                    if isinstance(context_agent, _SubagentUsageAgent)
+                    else []
+                )
+                hc_turns: list[TurnUsage] = []
+                if session_manager is not None:
+                    for child in collect_hc_child_ledger_snapshots(
+                        session_manager,
+                        parent_agent_name=context_agent.name,
+                    ):
+                        hc_turns.extend(child.attempts)
+                sess_priced = aggregate_priced_attempts([*turns, *sub_turns, *hc_turns])
+                session_cost_usd = sess_priced.cost_usd
+                session_cost_status = sess_priced.status
+                session_cost_is_approx = sess_priced.is_approx
+        except Exception:
+            logger.debug("Failed to price Classic turn usage", exc_info=True)
+
         return TurnUsageDisplay(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -1389,6 +1459,13 @@ class AgentApp:
                 if context_agent is not None
                 else None
             ),
+            wall_time_s=wall_time_s,
+            cost_usd=cost_usd,
+            cost_status=cost_status,
+            cost_is_approx=cost_is_approx,
+            session_cost_usd=session_cost_usd,
+            session_cost_status=session_cost_status,
+            session_cost_is_approx=session_cost_is_approx,
         )
 
     @staticmethod

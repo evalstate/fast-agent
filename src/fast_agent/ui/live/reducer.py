@@ -36,6 +36,7 @@ from fast_agent.ui.live.model import (
     LivePhase,
     MCPServerHealth,
     PeerReportItem,
+    PluginPostTurnItem,
     QueuedInputMessage,
     ReasoningItem,
     RequestInferenceMetrics,
@@ -1020,6 +1021,7 @@ class ActivityReducer:
         self._subagent_rows_by_id: dict[str, tuple[SubagentGroupItem, SubagentRow]] = {}
         self._process_commands: dict[str, str] = {}
         self._last_hop_by_agent_model: dict[tuple[str, str], RequestInferenceMetrics] = {}
+        self._pending_turn_summary: Any | None = None
         self._turn_image_digests: set[str] = set()
         self._file_touched_listeners: list[Callable[[str], None]] = []
         self._file_mutated_listeners: list[Callable[[str], None]] = []
@@ -1449,7 +1451,12 @@ class ActivityReducer:
         ]
         if stale_ids:
             stale_set = set(stale_ids)
-            target_list[:] = [it for it in target_list if it.item_id not in stale_set]
+            if turn is not None:
+                turn.items[:] = [it for it in turn.items if it.item_id not in stale_set]
+            else:
+                self.store.pre_turn_notices[:] = [
+                    it for it in self.store.pre_turn_notices if it.item_id not in stale_set
+                ]
             for sid in stale_ids:
                 self.store._items_by_id.pop(sid, None)
         notice = LifecycleNoticeItem(
@@ -1927,11 +1934,16 @@ class ActivityReducer:
         if notify:
             self.store.notify()
 
+    def set_pending_turn_summary(self, summary: Any | None) -> None:
+        """Stage a pre-computed ``TurnSummary`` for the upcoming ``end_turn()`` seal."""
+        self._pending_turn_summary = summary
+
     def rehydrate_from_agent(
         self,
         prompt_provider: Any,
         agent_name: str,
         *,
+        session_manager: Any | None = None,
         notify: bool = True,
     ) -> None:
         self.clear_transcript(notify=False)
@@ -1941,6 +1953,11 @@ class ActivityReducer:
             history = agent.message_history
         if isinstance(history, Sequence) and not isinstance(history, (str, bytes)) and history:
             self.hydrate_from_history(history, agent_name=agent_name)
+        self.sync_world_from_provider(
+            prompt_provider,
+            agent_name,
+            session_manager=session_manager,
+        )
         if notify:
             self.store.notify()
 
@@ -1998,10 +2015,40 @@ class ActivityReducer:
         )
         wall_s = max(0.0, now - turn.started_at, hop_duration_s + sandbox_duration_s)
 
-        if receipt is None:
+        pending_summary = self._pending_turn_summary
+        self._pending_turn_summary = None
+
+        tool_call_total = 0
+        for it in turn.items:
+            if isinstance(it, SandboxCellItem):
+                tool_call_total += max(1, it.call_count)
+            elif isinstance(it, ToolRowItem):
+                tool_call_total += max(1, len(it.grouped_subjects) or 1)
+            elif isinstance(it, SubagentGroupItem):
+                tool_call_total += len(it.rows)
+
+        if receipt is None and pending_summary is not None:
+            receipt = pending_summary.to_turn_receipt_item(
+                item_id=self._next_id("receipt"),
+                turn_id=turn.turn_id,
+            )
+            receipt.wall_time_s = max(wall_s, receipt.wall_time_s)
+            receipt.tool_calls = max(tool_call_total, receipt.tool_calls)
+            receipt.cancelled = cancelled
+            receipt.error_summary = error_summary
+            if receipt.context_used_pct is None:
+                receipt.context_used_pct = self.store.world.context_used_pct
+            if receipt.context_tokens_used is None and self.store.world.context_tokens_used > 0:
+                receipt.context_tokens_used = self.store.world.context_tokens_used
+            if receipt.context_window_max is None:
+                receipt.context_window_max = self.store.world.context_window_max
+            if receipt.compaction_trigger_tokens is None:
+                receipt.compaction_trigger_tokens = self.store.world.compaction_trigger_tokens
+        elif receipt is None:
             in_tok = sum(h.input_tokens for h in turn.hops)
             cached_tok = sum(h.cached_input_tokens for h in turn.hops)
             cache_write_tok = sum(h.cache_write_tokens for h in turn.hops)
+            uncached_tok = max(0, in_tok - cached_tok - cache_write_tok)
             out_tok = sum(h.output_tokens for h in turn.hops)
             reason_tok = sum(h.reasoning_tokens for h in turn.hops)
             cache_hit_pct = (cached_tok / in_tok * 100.0) if in_tok > 0 else None
@@ -2010,14 +2057,26 @@ class ActivityReducer:
             ttfts = [h.ttft_s for h in turn.hops if h.ttft_s is not None]
             tps_vals = [h.output_tok_per_s for h in turn.hops if h.output_tok_per_s is not None]
             costs = [h.cost_usd for h in turn.hops if h.cost_usd is not None]
-            tool_call_total = 0
-            for it in turn.items:
-                if isinstance(it, SandboxCellItem):
-                    tool_call_total += max(1, it.call_count)
-                elif isinstance(it, ToolRowItem):
-                    tool_call_total += max(1, len(it.grouped_subjects) or 1)
-                elif isinstance(it, SubagentGroupItem):
-                    tool_call_total += len(it.rows)
+            cost_usd = sum(costs) if costs else None
+            unpriced_hops = sum(1 for h in turn.hops if h.cost_usd is None)
+            if cost_usd is not None:
+                cost_status: Literal["priced", "partial", "unpriced", "free"] = (
+                    "partial" if unpriced_hops > 0 else ("free" if cost_usd == 0.0 else "priced")
+                )
+            else:
+                cost_status = "unpriced"
+            cost_is_approx = bool(turn.hops) and all(
+                h.provider.casefold() in ("copilot", "codexresponses")
+                for h in turn.hops
+                if h.provider
+            )
+            world = self.store.world
+            sess_usd = world.total_cost_usd if world.total_cost_status != "unpriced" or world.total_cost_usd > 0 else None
+            sess_status: Literal["priced", "partial", "unpriced", "free"] = (
+                world.total_cost_status
+                if world.total_cost_status != "unpriced"
+                else ("priced" if sess_usd is not None and sess_usd > 0 else "unpriced")
+            )
             receipt = TurnReceiptItem(
                 item_id=self._next_id("receipt"),
                 turn_id=turn.turn_id,
@@ -2026,6 +2085,7 @@ class ActivityReducer:
                 tool_calls=tool_call_total,
                 input_tokens=in_tok,
                 cached_input_tokens=cached_tok,
+                uncached_input_tokens=uncached_tok,
                 cache_write_tokens=cache_write_tok,
                 cache_hit_pct=cache_hit_pct,
                 cache_busted=cache_busted,
@@ -2033,9 +2093,21 @@ class ActivityReducer:
                 reasoning_tokens=reason_tok,
                 reasoning_pct=reason_pct,
                 ttft_s=ttfts[0] if ttfts else None,
+                ttft_min_s=min(ttfts) if ttfts else None,
+                ttft_max_s=max(ttfts) if ttfts else None,
                 output_tok_per_s=(sum(tps_vals) / len(tps_vals)) if tps_vals else None,
-                context_used_pct=self.store.world.context_used_pct,
-                cost_usd=sum(costs) if costs else None,
+                context_used_pct=world.context_used_pct,
+                context_tokens_used=world.context_tokens_used or None,
+                context_window_max=world.context_window_max,
+                compaction_trigger_tokens=world.compaction_trigger_tokens,
+                compaction_auto=world.compaction_auto,
+                cost_usd=cost_usd,
+                cost_status=cost_status,
+                cost_is_approx=cost_is_approx,
+                session_cost_usd=sess_usd,
+                session_cost_status=sess_status,
+                session_cost_is_approx=world.total_cost_is_approx or cost_is_approx,
+                unpriced_calls=unpriced_hops if cost_status == "partial" else 0,
                 cancelled=cancelled,
                 error_summary=error_summary,
             )
@@ -2044,7 +2116,16 @@ class ActivityReducer:
         turn.ended_at = now
         turn.exit_code = exit_code
         turn.phase = "error" if (error_summary or exit_code != 0) else "done"
+        trailing_plugins: list[PluginPostTurnItem] = []
+        while turn.items:
+            last_it = turn.items[-1]
+            if not isinstance(last_it, PluginPostTurnItem):
+                break
+            turn.items.pop()
+            trailing_plugins.append(last_it)
         self.store.register_item(turn, receipt)
+        if trailing_plugins:
+            turn.items.extend(reversed(trailing_plugins))
 
         self.store.world.phase = "idle"
         self.store.world.phase_detail = ""
@@ -3403,6 +3484,28 @@ class ActivityReducer:
         self.store.notify()
         return item
 
+    def add_plugin_post_turn(
+        self,
+        text: str,
+        *,
+        agent_name: str = "agent",
+        plugin_name: str = "",
+    ) -> PluginPostTurnItem | None:
+        """Append a post-turn plugin chrome block (rendered after the turn receipt, not as prose)."""
+        clean = text.strip("\n")
+        if not clean.strip():
+            return None
+        turn = self._ensure_active_turn(agent_name=agent_name)
+        item = PluginPostTurnItem(
+            item_id=self._next_id("plugin"),
+            turn_id=turn.turn_id,
+            text=clean,
+            plugin_name=plugin_name,
+        )
+        self.store.register_item(turn, item)
+        self.store.notify()
+        return item
+
     # ------------------------------------------------------------------
     # Telemetry & Cache-Bust Detection
     # ------------------------------------------------------------------
@@ -3494,6 +3597,7 @@ class ActivityReducer:
         *,
         session_id: str | None = None,
         session_title: str | None = None,
+        session_manager: Any | None = None,
     ) -> None:
         """Safely mirror active agent, LLM, usage, PTC, and MCP health into ``store.world``."""
         world = self.store.world
@@ -3686,7 +3790,7 @@ class ActivityReducer:
         except Exception:
             logger.debug("Failed to resolve history TDV alert flags", exc_info=True)
 
-        # Usage accumulator
+        # Usage accumulator & full session cost rollup
         usage = getattr(agent, "usage_accumulator", None)
         if usage is None and llm is not None:
             usage = getattr(llm, "usage_accumulator", None)
@@ -3701,17 +3805,95 @@ class ActivityReducer:
                 ctx_used = getattr(usage, "current_context_tokens", None)
                 if ctx_used is not None:
                     world.context_tokens_used = int(ctx_used)
-                in_tok = getattr(usage, "cumulative_input_tokens", None)
-                if in_tok is not None:
-                    world.total_input_tokens = int(in_tok)
-                out_tok = getattr(usage, "cumulative_output_tokens", None)
-                if out_tok is not None:
-                    world.total_output_tokens = int(out_tok)
-                cached_tok = getattr(usage, "cumulative_cache_read_tokens", None)
-                if cached_tok is not None:
-                    world.total_cached_tokens = int(cached_tok)
-            except (TypeError, ValueError):
+                usage_summary = getattr(usage, "summary", None)
+                if usage_summary is not None:
+                    prompt_sum = getattr(usage_summary, "prompt", None)
+                    comp_sum = getattr(usage_summary, "completion", None)
+                    if prompt_sum is not None:
+                        world.total_input_tokens = int(getattr(prompt_sum, "total", 0) or 0)
+                        world.total_cached_tokens = int(getattr(prompt_sum, "cache_read", 0) or 0)
+                    if comp_sum is not None:
+                        world.total_output_tokens = int(getattr(comp_sum, "total", 0) or 0)
+                from fast_agent.llm.pricing import aggregate_priced_attempts
+                from fast_agent.session.subagent_runs import collect_hc_child_ledger_snapshots
+
+                main_turns = list(getattr(usage, "turns", ()) or ())
+                sub_acc = getattr(agent, "subagent_usage_accumulator", None)
+                sub_turns = list(getattr(sub_acc, "turns", ()) or ()) if sub_acc is not None else []
+                hc_turns: list[Any] = []
+                if session_manager is not None:
+                    for child in collect_hc_child_ledger_snapshots(
+                        session_manager,
+                        parent_agent_name=current_agent_name,
+                    ):
+                        hc_turns.extend(child.attempts)
+                all_turns = [*main_turns, *sub_turns, *hc_turns]
+                if all_turns:
+                    priced_sess = aggregate_priced_attempts(all_turns)
+                    world.total_cost_status = priced_sess.status
+                    world.total_cost_is_approx = priced_sess.is_approx
+                    if priced_sess.cost_usd is not None:
+                        world.total_cost_usd = float(priced_sess.cost_usd)
+            except Exception:
                 logger.debug("Failed to coerce usage accumulator fields", exc_info=True)
+
+        # Fallback to persisted session snapshot context_state for instant first paint on --resume
+        snap_ctx_state: Any = None
+        if session_manager is not None and (
+            world.context_used_pct is None or world.compaction_trigger_tokens is None
+        ):
+            try:
+                cur_sess = getattr(session_manager, "current_session", None)
+                if cur_sess is not None and hasattr(cur_sess, "load_snapshot_unlocked"):
+                    snap = cur_sess.load_snapshot_unlocked()
+                    snap_ctx_state = snap.analysis.context_state.get(current_agent_name)
+                    if snap_ctx_state is not None and world.context_used_pct is None:
+                        if snap_ctx_state.context_window and snap_ctx_state.context_window > 0:
+                            world.context_window_max = int(snap_ctx_state.context_window)
+                        if (
+                            snap_ctx_state.context_tokens is not None
+                            and snap_ctx_state.context_tokens >= 0
+                        ):
+                            world.context_tokens_used = int(snap_ctx_state.context_tokens)
+                            if world.context_window_max and world.context_window_max > 0:
+                                world.context_used_pct = (
+                                    world.context_tokens_used / world.context_window_max * 100.0
+                                )
+            except Exception:
+                logger.debug("Failed to seed context state from session snapshot", exc_info=True)
+
+        # Compaction configuration & trigger tokens (resolved after context_window_max is populated)
+        try:
+            from fast_agent.config import get_settings
+            from fast_agent.llm.compaction_support import compaction_trigger_tokens
+
+            comp_settings = get_settings().compaction
+            world.compaction_auto = bool(comp_settings.auto)
+            if world.context_window_max is None and llm is not None:
+                mi = getattr(llm, "model_info", None)
+                mi_win = getattr(mi, "context_window", None) if mi is not None else None
+                if isinstance(mi_win, int) and mi_win > 0:
+                    world.context_window_max = mi_win
+            comp_llm = (
+                llm
+                if llm is not None
+                and hasattr(llm, "compact_at_override")
+                and hasattr(llm, "default_compact_at")
+                else None
+            )
+            trig_tok = compaction_trigger_tokens(comp_llm, comp_settings, world.context_window_max)
+            if trig_tok is not None and trig_tok > 0:
+                world.compaction_trigger_tokens = int(trig_tok)
+        except Exception:
+            logger.debug("Failed to resolve compaction trigger tokens", exc_info=True)
+
+        if (
+            world.compaction_trigger_tokens is None
+            and snap_ctx_state is not None
+            and snap_ctx_state.compaction_trigger_tokens
+            and snap_ctx_state.compaction_trigger_tokens > 0
+        ):
+            world.compaction_trigger_tokens = int(snap_ctx_state.compaction_trigger_tokens)
 
         # Prompt-cache warmth & keep-warm status (`CacheWarmer`)
         warmer = getattr(agent, "cache_warmer", None)
@@ -3889,6 +4071,7 @@ class ActivityReducer:
             in_tok = cached_tok = cache_write_tok = out_tok = reason_tok = 0
             provider = ""
             model = ""
+            hop_cost_usd: float | None = None
             for raw_txt in _extract_text_blocks(channels.get(FAST_AGENT_USAGE)):
                 try:
                     udata = json.loads(raw_txt)
@@ -3909,6 +4092,18 @@ class ActivityReducer:
                         if isinstance(comp_u, dict):
                             out_tok = int(comp_u.get("total") or 0)
                             reason_tok = int(comp_u.get("reasoning") or 0)
+                        raw_cost = att.get("cost_usd")
+                        if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
+                            hop_cost_usd = float(raw_cost)
+                        else:
+                            try:
+                                from fast_agent.llm.pricing import price_turn_usage
+                                from fast_agent.llm.usage_tracking import TurnUsage
+
+                                parsed_tu = TurnUsage.model_validate(att)
+                                hop_cost_usd = price_turn_usage(parsed_tu).cost_usd
+                            except Exception:
+                                hop_cost_usd = None
             if duration_s > 0 or in_tok > 0 or out_tok > 0:
                 tps: float | None = None
                 if out_tok > 0 and duration_s > 0:
@@ -3928,6 +4123,7 @@ class ActivityReducer:
                     cache_write_tokens=cache_write_tok,
                     output_tokens=out_tok,
                     reasoning_tokens=reason_tok,
+                    cost_usd=hop_cost_usd,
                     tool_calls_triggered=tool_names,
                 )
 

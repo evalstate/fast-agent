@@ -263,11 +263,15 @@ def build_live_shortcut_callbacks(
 
     def _sync() -> None:
         sid, stitle = _current_session_meta(session_manager, harness_session)
+        eff_sm = session_manager or (
+            getattr(harness_session, "session_manager", None) if harness_session is not None else None
+        )
         reducer.sync_world_from_provider(
             prompt_provider,
             get_agent_name(),
             session_id=sid,
             session_title=stitle,
+            session_manager=eff_sm,
         )
 
     def on_cycle_service_tier() -> str | None:
@@ -811,12 +815,18 @@ class LiveSessionController:
             return
         with suppress(Exception):
             sid, stitle = _current_session_meta(self.session_manager, self.harness_session)
+            eff_sm = self.session_manager or (
+                getattr(self.harness_session, "session_manager", None)
+                if self.harness_session is not None
+                else None
+            )
             self.store.world.exec_cwd = str(self.resolve_active_cwd())
             self.reducer.sync_world_from_provider(
                 self.prompt_provider,
                 self.current_agent,
                 session_id=sid,
                 session_title=stitle,
+                session_manager=eff_sm,
             )
 
     def resolve_active_cwd(self, agent_name: str | None = None) -> Path:

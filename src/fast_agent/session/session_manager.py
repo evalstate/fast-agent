@@ -569,6 +569,21 @@ class Session:
         with self._mutation_lock():
             self._write_snapshot(snapshot)
 
+    def persist_receipt_watermark(self, watermark: Mapping[str, int]) -> None:
+        """Attach and atomically persist the per-child ``hc`` receipt watermark when ``session.json`` exists."""
+        from fast_agent.session.snapshot import set_session_receipt_watermark
+
+        clean = {str(k): int(v) for k, v in watermark.items() if isinstance(v, int) and not isinstance(v, bool) and v >= 0}
+        set_session_receipt_watermark(self, clean)
+        metadata_file = self.directory / "session.json"
+        if not metadata_file.exists():
+            return
+        with self._mutation_lock():
+            snapshot = self._load_snapshot_or_compatibility()
+            if snapshot.analysis.receipt_watermark != clean:
+                snapshot.analysis.receipt_watermark = clean
+                self._write_snapshot(snapshot)
+
     def _write_snapshot(self, snapshot: SessionSnapshot) -> None:
         metadata_file = self.directory / "session.json"
         payload = snapshot.model_dump(mode="json")

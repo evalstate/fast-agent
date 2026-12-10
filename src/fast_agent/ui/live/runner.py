@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import time
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -12,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from rich.text import Text
 
 from fast_agent.config import get_settings
+from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.logging.transport import AsyncEventBus
 from fast_agent.human_input.elicitation_handler import use_live_elicitation_prompt
 from fast_agent.human_input.tool_review_prompt import use_tool_review_prompt
@@ -276,6 +278,13 @@ def _record_turn_usage_hops(
         provider = str(getattr(provider_raw, "value", provider_raw) or "")
         model = str(getattr(turn_usage, "model", "") or "")
         cost_usd = getattr(turn_usage, "cost_usd", None)
+        if not isinstance(cost_usd, (int, float)) or isinstance(cost_usd, bool):
+            try:
+                from fast_agent.llm.pricing import price_turn_usage
+
+                cost_usd = price_turn_usage(turn_usage).cost_usd
+            except Exception:
+                cost_usd = None
         service_tier = getattr(turn_usage, "service_tier", None)
 
         reducer.record_hop_metrics(
@@ -295,6 +304,109 @@ def _record_turn_usage_hops(
         )
 
 
+logger = get_logger(__name__)
+
+
+def _finalize_turn_telemetry(
+    *,
+    reducer: ActivityReducer,
+    store: SessionActivityStore,
+    agent_after: Any,
+    target_agent: str,
+    turns_before: int,
+    sub_turns_before: int,
+    turn_wall_s: float,
+    session_manager: Any | None,
+    harness_session: Any | None,
+    watermarks_by_session: dict[str, Any],
+) -> None:
+    """Compute conservation ``TurnSummary`` across main + subagents + ``hc`` children and persist watermark."""
+    from fast_agent.llm.turn_summary import ReceiptWatermark, build_turn_summary
+    from fast_agent.session.snapshot import session_receipt_watermark
+    from fast_agent.session.subagent_runs import collect_hc_child_ledger_snapshots
+    from fast_agent.types.conversation_summary import split_into_turns
+
+    eff_sm = session_manager or (
+        getattr(harness_session, "session_manager", None) if harness_session is not None else None
+    )
+    cur_session = eff_sm.current_session if eff_sm is not None else None
+    sess_id = cur_session.info.name if cur_session is not None else None
+
+    wm_key = sess_id or "__ephemeral__"
+    wm = watermarks_by_session.get(wm_key)
+    if wm is None:
+        persisted_wm = session_receipt_watermark(cur_session) if cur_session is not None else None
+        if (
+            persisted_wm is None
+            and cur_session is not None
+            and hasattr(cur_session, "load_snapshot_unlocked")
+        ):
+            with suppress(Exception):
+                persisted_wm = cur_session.load_snapshot_unlocked().analysis.receipt_watermark
+        wm = ReceiptWatermark.from_dict(persisted_wm)
+        watermarks_by_session[wm_key] = wm
+
+    usage_acc_after = getattr(agent_after, "usage_accumulator", None) if agent_after is not None else None
+    if usage_acc_after is None and agent_after is not None and getattr(agent_after, "llm", None) is not None:
+        usage_acc_after = getattr(agent_after.llm, "usage_accumulator", None)
+
+    all_main_attempts = list(getattr(usage_acc_after, "turns", ()) or ()) if usage_acc_after is not None else []
+    main_turn_attempts = (
+        all_main_attempts[turns_before:]
+        if turns_before < len(all_main_attempts)
+        else []
+    )
+
+    sub_acc_after = getattr(agent_after, "subagent_usage_accumulator", None) if agent_after is not None else None
+    all_sub_attempts = list(getattr(sub_acc_after, "turns", ()) or ()) if sub_acc_after is not None else []
+    sub_turn_attempts = (
+        all_sub_attempts[sub_turns_before:]
+        if sub_turns_before < len(all_sub_attempts)
+        else []
+    )
+
+    hc_children = (
+        collect_hc_child_ledger_snapshots(eff_sm, parent_agent_name=target_agent)
+        if eff_sm is not None
+        else ()
+    )
+
+    raw_history = getattr(agent_after, "message_history", None) if agent_after is not None else None
+    msg_turns = (
+        split_into_turns(list(raw_history))
+        if isinstance(raw_history, (list, tuple)) and raw_history
+        else []
+    )
+    turn_messages = tuple(msg_turns[-1]) if msg_turns else ()
+    active_turn = store.active_turn
+    cache_busted = bool(active_turn and any(h.cache_busted for h in active_turn.hops))
+
+    del turn_wall_s
+    if main_turn_attempts or sub_turn_attempts or hc_children:
+        summary = build_turn_summary(
+            main_turn_attempts=main_turn_attempts,
+            all_main_attempts=all_main_attempts,
+            subagent_turn_attempts=sub_turn_attempts,
+            all_subagent_attempts=all_sub_attempts,
+            hc_children=hc_children,
+            watermark=wm,
+            advance_watermark=True,
+            turn_messages=turn_messages,
+            context_tokens=store.world.context_tokens_used or None,
+            context_window=store.world.context_window_max,
+            compaction_trigger_tokens=store.world.compaction_trigger_tokens,
+            compaction_auto=store.world.compaction_auto,
+            cache_busted=cache_busted,
+        )
+        reducer.set_pending_turn_summary(summary)
+        if summary.session_cost.cost_usd is not None:
+            store.world.total_cost_usd = float(summary.session_cost.cost_usd)
+        store.world.total_cost_status = summary.session_cost.status
+        store.world.total_cost_is_approx = summary.session_cost.is_approx
+        if cur_session is not None and hasattr(cur_session, "persist_receipt_watermark"):
+            cur_session.persist_receipt_watermark(wm.to_dict())
+
+
 @dataclass(slots=True)
 class HostHandoff:
     """Typed state carried across Stream <-> Workbench mode switches and exit."""
@@ -305,7 +417,7 @@ class HostHandoff:
     history: list[str] = field(default_factory=list)
     agent: str = ""
     available_agents: list[str] = field(default_factory=list)
-    detail: DisclosureLevel = "calm"
+    detail: DisclosureLevel = "minimal"
     handoff_turn_task: asyncio.Task[Any] | None = None
 
 
@@ -341,12 +453,16 @@ async def run_live_interactive(
     )
     live_display = LiveDisplay(store, reducer, config=settings)
 
+    eff_sm = session_manager or (
+        getattr(harness_session, "session_manager", None) if harness_session is not None else None
+    )
     session_id, session_title = _current_session_meta(session_manager, harness_session)
     reducer.sync_world_from_provider(
         prompt_provider,
         default_agent,
         session_id=session_id,
         session_title=session_title,
+        session_manager=eff_sm,
     )
     _drain_queued_startup_notices(reducer)
 
@@ -360,15 +476,20 @@ async def run_live_interactive(
             return agent
         return _rebind_agent_display(prompt_provider, target_agent, live_display, saved_displays)
 
+    watermarks_by_session: dict[str, Any] = {}
+
     async def _wrapped_send(raw_message: Any, target_agent: str) -> str:
         agent = _resolve_bound_agent(target_agent)
         usage_acc = getattr(agent, "usage_accumulator", None) if agent is not None else None
         if usage_acc is None and agent is not None and getattr(agent, "llm", None) is not None:
             usage_acc = getattr(agent.llm, "usage_accumulator", None)
         turns_before = len(getattr(usage_acc, "turns", ()) or ())
+        sub_acc = getattr(agent, "subagent_usage_accumulator", None) if agent is not None else None
+        sub_turns_before = len(getattr(sub_acc, "turns", ()) or ())
         history_before = (
             len(getattr(agent, "message_history", ()) or ()) if agent is not None else 0
         )
+        turn_started_mono = time.perf_counter()
 
         sid, stitle = _current_session_meta(session_manager, harness_session)
         reducer.sync_world_from_provider(
@@ -376,6 +497,7 @@ async def run_live_interactive(
             target_agent,
             session_id=sid,
             session_title=stitle,
+            session_manager=eff_sm,
         )
         aggregator = getattr(agent, "aggregator", None) if agent is not None else None
         res = ""
@@ -383,6 +505,7 @@ async def run_live_interactive(
             with use_interactive_task_detach(aggregator):
                 res = await send_func(raw_message, target_agent)
         finally:
+            turn_wall_s = max(0.001, time.perf_counter() - turn_started_mono)
             agent_after = _resolve_bound_agent(target_agent)
             _record_turn_usage_hops(
                 reducer,
@@ -396,7 +519,23 @@ async def run_live_interactive(
                 target_agent,
                 session_id=sid2,
                 session_title=stitle2,
+                session_manager=eff_sm,
             )
+            try:
+                _finalize_turn_telemetry(
+                    reducer=reducer,
+                    store=store,
+                    agent_after=agent_after,
+                    target_agent=target_agent,
+                    turns_before=turns_before,
+                    sub_turns_before=sub_turns_before,
+                    turn_wall_s=turn_wall_s,
+                    session_manager=session_manager,
+                    harness_session=harness_session,
+                    watermarks_by_session=watermarks_by_session,
+                )
+            except Exception:
+                logger.debug("Failed to finalize turn telemetry; falling back to hop rollup", exc_info=True)
 
         stop_reason, stop_detail = _inspect_last_stop_reason(agent, history_before)
         if stop_reason == LlmStopReason.CANCELLED.value:
@@ -433,6 +572,14 @@ async def run_live_interactive(
             history = getattr(initial_agent, "message_history", None)
             if isinstance(history, (list, tuple)) and history:
                 reducer.hydrate_from_history(history, agent_name=default_agent)
+            init_sid, init_stitle = _current_session_meta(session_manager, harness_session)
+            reducer.sync_world_from_provider(
+                prompt_provider,
+                default_agent,
+                session_id=init_sid,
+                session_title=init_stitle,
+                session_manager=eff_sm,
+            )
 
         progress_display.stop()
         loop = asyncio.get_running_loop()
