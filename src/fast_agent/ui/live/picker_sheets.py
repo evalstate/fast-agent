@@ -91,7 +91,7 @@ def _events_status_kind(message: str) -> Literal["info", "warning", "error"]:
     low = message.lower()
     if low.startswith(("error:", "cannot poll ")) or "failed:" in low:
         return "error"
-    if "not subscribable" in low or "not found" in low:
+    if "not subscribable" in low or "not found" in low or "wait for active turn" in low:
         return "warning"
     return "info"
 
@@ -1030,6 +1030,7 @@ class EventsPickerSheet:
         *,
         manager: EventsPickerManager,
         descriptors_by_server: Mapping[str, Sequence[EventDescriptor]],
+        is_turn_active: Callable[[], bool] | None = None,
     ) -> None:
         self.controller = EventsPickerController(
             manager=manager,
@@ -1038,7 +1039,17 @@ class EventsPickerSheet:
         self.state = self.controller.state
         self._show_preview = False
         self._focus: Literal["filter", "list"] = "list"
+        self._is_turn_active = is_turn_active
         self._finish_callback: Callable[[EventsPickerResult | None], None] | None = None
+
+    def _turn_active(self) -> bool:
+        return bool(self._is_turn_active()) if self._is_turn_active is not None else False
+
+    def _guard_mutation(self) -> bool:
+        if self._turn_active():
+            self.state.status_message = "wait for active turn to finish"
+            return True
+        return False
 
     def set_finish_callback(self, cb: Callable[[EventsPickerResult | None], None]) -> None:
         self._finish_callback = cb
@@ -1048,24 +1059,32 @@ class EventsPickerSheet:
 
     def _build_hints(self) -> tuple[SheetHint, ...]:
         st, cur = self.state, self.state.current
+        turn_active = self._turn_active()
         enter_verb: str | None = None
         if cur is None or cur.is_subscribed:
             enter_verb = "close"
         elif cur.is_subscribable:
-            enter_verb = "prefill" if cur.required_args else "subscribe"
+            if cur.required_args:
+                enter_verb = "prefill"
+            elif not turn_active:
+                enter_verb = "subscribe"
 
         space_verb = (
-            "unsub"
-            if (cur is not None and cur.is_active and cur.subscription is not None)
+            None
+            if turn_active
             else (
-                "sub"
-                if (
-                    cur is not None
-                    and cur.kind == "available"
-                    and cur.is_subscribable
-                    and not cur.required_args
+                "unsub"
+                if (cur is not None and cur.is_active and cur.subscription is not None)
+                else (
+                    "sub"
+                    if (
+                        cur is not None
+                        and cur.kind == "available"
+                        and cur.is_subscribable
+                        and not cur.required_args
+                    )
+                    else None
                 )
-                else None
             )
         )
         space_item = (
@@ -1079,7 +1098,8 @@ class EventsPickerSheet:
         )
         actions: list[SheetHint] = []
         if (
-            not st.query
+            not turn_active
+            and not st.query
             and cur is not None
             and cur.is_subscribed
             and cur.subscription is not None
@@ -1182,6 +1202,8 @@ class EventsPickerSheet:
 
     def _space_step(self, item: EventsPickerItem) -> SheetStep[EventsPickerResult | None]:
         if item.is_active and item.subscription is not None:
+            if self._guard_mutation():
+                return SheetStep()
             sub_key = item.subscription.key
             return SheetStep(effect=lambda: self.controller.unsubscribe_item(sub_key))
         if item.kind == "available":
@@ -1190,6 +1212,8 @@ class EventsPickerSheet:
                 return SheetStep()
             if item.required_args:
                 self.state.status_message = "press enter to fill required arguments in prompt"
+                return SheetStep()
+            if self._guard_mutation():
                 return SheetStep()
 
             async def _sub() -> None:
@@ -1233,8 +1257,12 @@ class EventsPickerSheet:
                 ):
                     sub = st.current.subscription
                     if ch == "x":
+                        if self._guard_mutation():
+                            return SheetStep()
                         return SheetStep(effect=lambda: self.controller.unsubscribe_item(sub.key))
                     if st.current.is_active:
+                        if self._guard_mutation():
+                            return SheetStep()
                         if ch == "w":
                             return SheetStep(effect=lambda: self.controller.toggle_wake_item(sub))
                         self.controller.poll_item(sub)
@@ -1267,6 +1295,8 @@ class EventsPickerSheet:
             if action == "prefill" and payload is not None:
                 return SheetStep(done=True, result=EventsPickerResult(buffer_prefill=payload))
             if action == "subscribe" and st.current is not None:
+                if self._guard_mutation():
+                    return SheetStep()
                 target = st.current
 
                 async def _sub_and_finish() -> None:
@@ -1283,6 +1313,8 @@ class EventsPickerSheet:
             return self._handle_space()
         if name == "delete":
             if st.current and st.current.is_subscribed and st.current.subscription:
+                if self._guard_mutation():
+                    return SheetStep()
                 sub_key = st.current.subscription.key
                 return SheetStep(effect=lambda: self.controller.unsubscribe_item(sub_key))
             return SheetStep()
@@ -1329,18 +1361,30 @@ class McpServerSheet:
         reconnect_server: Callable[[str], Awaitable[str | None]] | None = None,
         template_expected: bool = False,
         copy_fn: Callable[[str, str], tuple[bool, str]] | None = None,
+        is_turn_active: Callable[[], bool] | None = None,
     ) -> None:
         self._statuses: dict[str, ServerStatus] = dict(statuses)
         self._refresh_status = refresh_status
         self._reconnect_server = reconnect_server
         self._template_expected = template_expected
         self._copy_fn = copy_fn
+        self._is_turn_active = is_turn_active
         self._cursor = 0
         self._view: Literal["list", "connection", "activity"] = "list"
         self._detail_scroll = 0
         self._last_cols = 120
         self._status_msg = ""
         self._status_kind: Literal["info", "warning", "error"] = "info"
+
+    def _turn_active(self) -> bool:
+        return bool(self._is_turn_active()) if self._is_turn_active is not None else False
+
+    def _guard_mutation(self) -> bool:
+        if self._turn_active():
+            self._status_msg = "wait for active turn to finish"
+            self._status_kind = "warning"
+            return True
+        return False
 
     def _server_names(self) -> list[str]:
         return list(self._statuses.keys())
@@ -1442,6 +1486,8 @@ class McpServerSheet:
         srv = self._current_server_name()
         if srv is None:
             return SheetStep()
+        if self._guard_mutation():
+            return SheetStep()
         if self._reconnect_server is None:
             return SheetStep(done=True, result=f"/mcp reconnect {srv}")
         target_srv: str = srv
@@ -1502,10 +1548,11 @@ class McpServerSheet:
                 f"server {names.index(cur_srv) + 1}/{len(names)} · " if len(names) > 1 else ""
             )
             can_scroll = len(view_lines) > 16 or clamped_scroll > 0
+            turn_active = self._turn_active()
             detail_hints = (
                 *((scroll_hint(full_pane=True, priority=PRIO_NAV),) if can_scroll else ()),
                 *((action_hint("[ ]", "server"),) if len(names) > 1 else ()),
-                action_hint("r", "reconnect"),
+                *((action_hint("r", "reconnect"),) if not turn_active else ()),
                 action_hint("ctrl+r", "refresh"),
                 action_hint("ctrl+y", "copy"),
                 esc_step_hint(in_subview=True),
@@ -1633,20 +1680,26 @@ class McpServerSheet:
                 list_status = f"{cur_srv}: {cur_err}"
                 list_status_kind = "error"
 
+        turn_active = self._turn_active()
         if cur_srv is None:
             frame_hints: tuple[SheetHint, ...] = (
-                action_hint("c", "connect", priority=PRIO_ACTION),
+                *((action_hint("c", "connect", priority=PRIO_ACTION),) if not turn_active else ()),
                 esc_hint("close"),
             )
         else:
+            list_actions: list[SheetHint] = [action_hint("a", "activity")]
+            if not turn_active:
+                list_actions.append(action_hint("r", "reconnect"))
+                list_actions.append(action_hint("c", "connect"))
             frame_hints = list_hints(
                 enter="open",
-                actions=(
-                    action_hint("a", "activity"),
-                    action_hint("r", "reconnect"),
-                    action_hint("c", "connect"),
-                ),
+                actions=list_actions,
             )
+        empty_msg = (
+            "no MCP servers attached"
+            if turn_active
+            else "no MCP servers attached — press c to /connect one"
+        )
         return SheetFrame(
             title="mcp servers",
             summary=summary,
@@ -1655,7 +1708,7 @@ class McpServerSheet:
             status=list_status,
             status_kind=list_status_kind,
             hints=frame_hints,
-            empty_message="no MCP servers attached — press c to /connect one",
+            empty_message=empty_msg,
             tall=True,
             fill_height=True,
         )
@@ -1664,6 +1717,8 @@ class McpServerSheet:
         if ch == "r":
             return self._reconnect_step()
         if ch == "c":
+            if self._guard_mutation():
+                return SheetStep()
             return SheetStep(done=True, result="/connect")
         if ch == "t":
             return SheetStep(done=True, result="/tools")
@@ -1671,9 +1726,17 @@ class McpServerSheet:
             return SheetStep(done=True, result="/events select")
         srv = self._current_server_name()
         if ch == "d":
-            return SheetStep(done=True, result=f"/mcp disconnect {srv}") if srv else SheetStep()
+            if not srv:
+                return SheetStep()
+            if self._guard_mutation():
+                return SheetStep()
+            return SheetStep(done=True, result=f"/mcp disconnect {srv}")
         if ch == "p":
-            return SheetStep(done=True, result=f"@print:{srv}") if srv else SheetStep()
+            if not srv:
+                return SheetStep()
+            if self._guard_mutation():
+                return SheetStep()
+            return SheetStep(done=True, result=f"@print:{srv}")
         if ch == "s":
             if srv and self._statuses.get(srv) and self._statuses[srv].mcp_skills_enabled:
                 return SheetStep(done=True, result=f"/skills available --registry {srv}")

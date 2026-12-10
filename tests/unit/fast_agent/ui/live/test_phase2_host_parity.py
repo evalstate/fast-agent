@@ -917,8 +917,8 @@ async def test_mid_turn_model_switch_commit_time_transition_runs_immediately(
 async def test_mid_turn_slash_policy_tightening_and_models_alias() -> None:
     from fast_agent.ui.live.slash_policy import classify_live_slash_input
 
-    assert classify_live_slash_input("/model", is_turn_active=True) == "IMMEDIATE"
-    assert classify_live_slash_input("/model status", is_turn_active=True) == "IMMEDIATE"
+    assert classify_live_slash_input("/model", is_turn_active=True) == "DEFER"
+    assert classify_live_slash_input("/model status", is_turn_active=True) == "DEFER"
     assert classify_live_slash_input("/model switch", is_turn_active=True) == "IMMEDIATE"
     assert classify_live_slash_input("/model switch gpt-5", is_turn_active=True) == "DEFER"
     assert classify_live_slash_input("/model reasoning high", is_turn_active=True) == "DEFER"

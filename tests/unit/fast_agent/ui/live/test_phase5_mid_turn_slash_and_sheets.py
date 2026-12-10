@@ -1,0 +1,552 @@
+"""Phase 5 behavior tests: mid-turn slash commands never print into the running stream."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from fast_agent.mcp.events_subscriptions import EventDescriptor, EventSubscription
+from fast_agent.mcp.mcp_aggregator import ServerStatus
+from fast_agent.ui.live.command_io import LiveCommandIO, dispatch_live_slash_command
+from fast_agent.ui.live.model import SessionActivityStore
+from fast_agent.ui.live.picker_sheets import EventsPickerSheet, McpServerSheet
+from fast_agent.ui.live.sheet_host import KeyEvent, TextEvent
+from fast_agent.ui.live.slash_policy import classify_live_slash_input
+from fast_agent.ui.sheet_hints import format_hints_plain
+
+
+class _FakeEventsManager:
+    def __init__(self, initial: list[EventSubscription] | None = None) -> None:
+        self._subs: dict[str, EventSubscription] = {s.key: s for s in (initial or [])}
+        self.subscribed: list[tuple[str, str]] = []
+        self.unsubscribed: list[str] = []
+        self.polled: list[str] = []
+        self.wake_toggles: list[tuple[str, bool]] = []
+
+    def subscriptions(self) -> list[EventSubscription]:
+        return list(self._subs.values())
+
+    def display_server_name(self, server_name: str) -> str:
+        return server_name
+
+    def can_push(self, _server_name: str) -> bool:
+        return True
+
+    async def subscribe(
+        self,
+        server_name: str,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        wake: bool = False,
+        once: bool = False,
+        min_poll_ms: int | None = None,
+        delivery: str | None = None,
+        origin: str = "user",
+    ) -> EventSubscription:
+        self.subscribed.append((server_name, name))
+        sub = EventSubscription(
+            server_name=server_name,
+            name=name,
+            arguments=arguments or {},
+            status="active",
+            delivered=0,
+            wake=wake,
+        )
+        self._subs[sub.key] = sub
+        return sub
+
+    async def unsubscribe(self, key: str) -> EventSubscription | None:
+        self.unsubscribed.append(key)
+        return self._subs.pop(key, None)
+
+    async def set_wake(self, key: str, wake: bool) -> EventSubscription | None:
+        self.wake_toggles.append((key, wake))
+        sub = self._subs.get(key)
+        if sub is not None:
+            sub.wake = wake
+        return sub
+
+    def poll_now(self, key: str) -> bool:
+        self.polled.append(key)
+        return key in self._subs
+
+    async def list_descriptors(
+        self, server_name: str, *, refresh: bool = False
+    ) -> list[EventDescriptor]:
+        return []
+
+    def persistable_subscriptions(self) -> list[EventSubscription]:
+        return []
+
+
+class _FakeEventsAggregator:
+    def __init__(
+        self,
+        manager: _FakeEventsManager,
+        descriptors: dict[str, list[EventDescriptor]],
+    ) -> None:
+        self.events = manager
+        self._descriptors = descriptors
+        self.server_names = list(descriptors.keys())
+
+    async def supports_events(self, name: str) -> bool:
+        return name in self._descriptors
+
+    async def list_descriptors(self, name: str, *, refresh: bool = False) -> list[EventDescriptor]:
+        return list(self._descriptors.get(name, ()))
+
+
+class _FakeAgent:
+    def __init__(
+        self,
+        *,
+        statuses: dict[str, ServerStatus] | None = None,
+        aggregator: Any = None,
+    ) -> None:
+        self._statuses = statuses or {}
+        self.aggregator = aggregator
+
+    async def get_server_status(self) -> dict[str, ServerStatus]:
+        return dict(self._statuses)
+
+
+class _FakeProvider:
+    def __init__(self, agents: dict[str, Any]) -> None:
+        self._agents = agents
+
+    def _agent(self, name: str) -> Any:
+        return self._agents[name]
+
+    def agent_names(self) -> list[str]:
+        return list(self._agents.keys())
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "/help",
+        "/status",
+        "/usage",
+        "/system",
+        "/markdown",
+        "/environment",
+        "/commands",
+        "/check",
+        "/warm",
+        "/warm status",
+        "/warm off",
+        "/history",
+        "/history show",
+        "/history overview",
+        "/history detail",
+        "/sessions",
+        "/sessions list",
+        "/session",
+        "/session list",
+        "/model",
+        "/model status",
+        "/model switch gpt-5",
+        "/models doctor",
+        "/events list",
+        "/events status",
+        "/tools list",
+        "/tools view foo",
+        "/tools ptc",
+        "/tools cache",
+        "/tools cache status",
+        "/skills help",
+        "/skills --help",
+        "/skills -h",
+        "/skills ?",
+        "/skills list --help",
+        "/skills available --help",
+        "/a2a list",
+        "/a2a status",
+        "/a2a tasks",
+        "/a2a card",
+        "/a2a transport",
+        "/a2a help",
+        "/process",
+        "/process list",
+        "/processes",
+        "/tasks",
+        "/subagents",
+    ],
+)
+def test_text_printing_commands_are_deferred_mid_turn(cmd: str) -> None:
+    assert classify_live_slash_input(cmd, is_turn_active=True) == "DEFER"
+    assert classify_live_slash_input(cmd, is_turn_active=False) == "IMMEDIATE"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "/stop",
+        "/minimal",
+        "/calm",
+        "/detail",
+        "/inspector",
+        "/copy",
+        "/queue",
+        "/mcp",
+        "/mcp status",
+        "/mcp list",
+        "/events",
+        "/events select",
+        "/tools",
+        "/tools select",
+        "/skills",
+        "/skills list",
+        "/skills available",
+        "/skills available --registry demo",
+        "/skills marketplace",
+        "/skills browse",
+        "/skills search docker",
+        "/skills find docker",
+        "/skills registry",
+        "/skills source",
+        "/model switch",
+        "/models",
+        "/a2a",
+    ],
+)
+def test_ui_and_sheet_commands_remain_immediate_mid_turn(cmd: str) -> None:
+    assert classify_live_slash_input(cmd, is_turn_active=True) == "IMMEDIATE"
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_sheet_guards_mutations_mid_turn_and_lifts_when_turn_ends() -> None:
+    turn_active = True
+    reconnect_calls: list[str] = []
+    refresh_calls = 0
+    copied: list[str] = []
+
+    statuses = {
+        "github": ServerStatus(
+            server_name="github",
+            transport="stdio",
+            is_connected=True,
+            mcp_skills_enabled=True,
+        ),
+    }
+
+    async def _reconnect(srv: str) -> str | None:
+        reconnect_calls.append(srv)
+        return f"reconnected {srv}"
+
+    async def _refresh() -> dict[str, ServerStatus]:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return statuses
+
+    sheet = McpServerSheet(
+        statuses,
+        refresh_status=_refresh,
+        reconnect_server=_reconnect,
+        copy_fn=lambda text, label: (copied.append(label) or True, f"copied {label}"),
+        is_turn_active=lambda: turn_active,
+    )
+
+    # Hints hide guarded actions while turn is active
+    list_hints_active = format_hints_plain(sheet.frame().hints)
+    assert "r reconnect" not in list_hints_active
+    assert "c connect" not in list_hints_active
+    assert "a activity" in list_hints_active
+
+    # Guarded keys stay open, set wait warning, and never call mutator
+    for key in ("r", "d", "c", "p"):
+        step = sheet.handle(TextEvent(key))
+        assert step is not None
+        assert step.done is False
+        assert step.effect is None
+        frame = sheet.frame()
+        assert "wait for active turn" in frame.status.lower()
+        assert frame.status_kind == "warning"
+    assert reconnect_calls == []
+
+    # Read-only actions still work mid-turn: open detail, switch tabs, refresh, copy
+    sheet.handle(KeyEvent("enter"))
+    detail_hints_active = format_hints_plain(sheet.frame().hints)
+    assert "r reconnect" not in detail_hints_active
+    assert "ctrl+r refresh" in detail_hints_active
+    assert "ctrl+y copy" in detail_hints_active
+
+    step_refresh = sheet.handle(KeyEvent("ctrl_r"))
+    assert step_refresh is not None and step_refresh.effect is not None
+    await step_refresh.effect()
+    assert refresh_calls == 1
+
+    sheet.handle(KeyEvent("ctrl_y"))
+    assert copied == ["github diagnostics"]
+
+    # Sheet-opening follow-up jumps stay allowed mid-turn
+    assert sheet.handle(TextEvent("t")) == McpServerSheet(statuses).handle(TextEvent("t"))
+    step_s = sheet.handle(TextEvent("s"))
+    assert step_s is not None and step_s.done is True
+    assert step_s.result == "/skills available --registry github"
+    step_e = sheet.handle(TextEvent("e"))
+    assert step_e is not None and step_e.done is True
+    assert step_e.result == "/events select"
+
+    # Turn ends while sheet is still open -> guard lifts & hints update
+    turn_active = False
+    detail_hints_idle = format_hints_plain(sheet.frame().hints)
+    assert "r reconnect" in detail_hints_idle
+
+    step_rec = sheet.handle(TextEvent("r"))
+    assert step_rec is not None and step_rec.effect is not None
+    await step_rec.effect()
+    assert reconnect_calls == ["github"]
+
+    step_disc = sheet.handle(TextEvent("d"))
+    assert step_disc is not None and step_disc.done is True
+    assert step_disc.result == "/mcp disconnect github"
+
+    step_conn = sheet.handle(TextEvent("c"))
+    assert step_conn is not None and step_conn.done is True
+    assert step_conn.result == "/connect"
+
+    step_print = sheet.handle(TextEvent("p"))
+    assert step_print is not None and step_print.done is True
+    assert step_print.result == "@print:github"
+
+
+@pytest.mark.asyncio
+async def test_events_picker_sheet_guards_mutations_mid_turn_and_lifts_when_turn_ends() -> None:
+    turn_active = True
+    descriptors = {
+        "jobs": [
+            EventDescriptor(
+                name="job.heartbeat",
+                description="Worker heartbeat",
+                delivery=["poll"],
+            ),
+            EventDescriptor(
+                name="job.status_changed",
+                description="Job stage transition",
+                delivery=["poll"],
+                input_schema={
+                    "type": "object",
+                    "properties": {"job_id": {"type": "string"}},
+                    "required": ["job_id"],
+                },
+            ),
+            EventDescriptor(
+                name="job.ping",
+                description="Simple ping",
+                delivery=["poll"],
+            ),
+        ]
+    }
+    initial_sub = EventSubscription(
+        server_name="jobs",
+        name="job.heartbeat",
+        arguments={},
+        status="active",
+        delivered=1,
+        wake=True,
+    )
+    mgr = _FakeEventsManager([initial_sub])
+    sheet = EventsPickerSheet(
+        manager=mgr,
+        descriptors_by_server=descriptors,
+        is_turn_active=lambda: turn_active,
+    )
+
+    # On subscribed tab while turn active: hints hide space unsub, w wake, p poll
+    sub_hints_active = format_hints_plain(sheet.frame().hints)
+    assert "w wake" not in sub_hints_active
+    assert "p poll" not in sub_hints_active
+    assert "unsub" not in sub_hints_active
+
+    # Guarded keys on subscribed row: space, ctrl+space, x, delete, w, p
+    for ev in (
+        KeyEvent("space"),
+        KeyEvent("ctrl_space"),
+        TextEvent("x"),
+        KeyEvent("delete"),
+        TextEvent("w"),
+        TextEvent("p"),
+    ):
+        step = sheet.handle(ev)
+        assert step is not None
+        assert step.done is False
+        assert step.effect is None
+        frame = sheet.frame()
+        assert "wait for active turn" in frame.status.lower()
+        assert frame.status_kind == "warning"
+
+    assert mgr.unsubscribed == []
+    assert mgr.wake_toggles == []
+    assert mgr.polled == []
+
+    # Switch to server tab ("jobs") — navigation works mid-turn
+    sheet.handle(KeyEvent("tab"))
+    # Move to job.status_changed (required_args) -> enter prefill IS allowed mid-turn
+    sheet.handle(KeyEvent("down"))
+    prefill_hints = format_hints_plain(sheet.frame().hints)
+    assert "enter prefill" in prefill_hints
+    step_prefill = sheet.handle(KeyEvent("enter"))
+    assert step_prefill is not None and step_prefill.done is True
+    assert step_prefill.result is not None
+    assert step_prefill.result.buffer_prefill is not None
+
+    # Move to job.ping (no required args) -> subscribe via enter/space is guarded
+    sheet.handle(KeyEvent("down"))
+    avail_hints_active = format_hints_plain(sheet.frame().hints)
+    assert "enter subscribe" not in avail_hints_active
+    assert "space sub" not in avail_hints_active
+
+    for ev in (KeyEvent("enter"), KeyEvent("space")):
+        step = sheet.handle(ev)
+        assert step is not None and step.done is False and step.effect is None
+        assert "wait for active turn" in sheet.frame().status.lower()
+    assert mgr.subscribed == []
+
+    # Turn ends while sheet stays open -> hints update and mutations work
+    turn_active = False
+    avail_hints_idle = format_hints_plain(sheet.frame().hints)
+    assert "enter subscribe" in avail_hints_idle
+    assert "space sub" in avail_hints_idle
+
+    step_sub = sheet.handle(KeyEvent("space"))
+    assert step_sub is not None and step_sub.effect is not None
+    await step_sub.effect()
+    assert ("jobs", "job.ping") in mgr.subscribed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cmd", ["/mcp", "/mcp status", "/mcp list"])
+async def test_mcp_command_opens_sheet_mid_turn_instead_of_printing(cmd: str) -> None:
+    store = SessionActivityStore()
+    opened: list[Any] = []
+
+    async def _run_sheet(sheet: Any) -> Any:
+        opened.append(sheet)
+        return None
+
+    agent = _FakeAgent(
+        statuses={
+            "github": ServerStatus(server_name="github", transport="stdio", is_connected=True)
+        }
+    )
+    provider = _FakeProvider({"dev": agent})
+    io_obj = LiveCommandIO(store=store, agent_name="dev", run_sheet_callback=_run_sheet)
+
+    res = await dispatch_live_slash_command(
+        cmd,
+        prompt_provider=provider,
+        current_agent="dev",
+        available_agents=["dev"],
+        io=io_obj,
+        store=store,
+        is_turn_active=True,
+        is_turn_active_fn=lambda: True,
+    )
+    assert res.handled is True
+    assert len(opened) == 1
+    assert isinstance(opened[0], McpServerSheet)
+    assert opened[0]._turn_active() is True
+    assert io_obj.emitted_messages == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cmd", ["/events", "/events select"])
+async def test_events_command_opens_sheet_mid_turn_instead_of_printing(cmd: str) -> None:
+    store = SessionActivityStore()
+    opened: list[Any] = []
+
+    async def _run_sheet(sheet: Any) -> Any:
+        opened.append(sheet)
+        return None
+
+    descriptors = {
+        "jobs": [EventDescriptor(name="job.ping", description="Ping", delivery=["poll"])]
+    }
+    mgr = _FakeEventsManager()
+    agg = _FakeEventsAggregator(mgr, descriptors)
+    # Give events manager list_descriptors matching agg
+    mgr.list_descriptors = agg.list_descriptors  # type: ignore[method-assign]
+    agent = _FakeAgent(aggregator=agg)
+    provider = _FakeProvider({"dev": agent})
+    io_obj = LiveCommandIO(store=store, agent_name="dev", run_sheet_callback=_run_sheet)
+
+    res = await dispatch_live_slash_command(
+        cmd,
+        prompt_provider=provider,
+        current_agent="dev",
+        available_agents=["dev"],
+        io=io_obj,
+        store=store,
+        is_turn_active=True,
+        is_turn_active_fn=lambda: True,
+    )
+    assert res.handled is True
+    assert len(opened) == 1
+    assert isinstance(opened[0], EventsPickerSheet)
+    assert opened[0]._turn_active() is True
+    assert io_obj.emitted_messages == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "/mcp",
+        "/events",
+        "/tools",
+        "/skills",
+        "/a2a",
+        "/queue",
+        "/model switch",
+        "/skills available --json",
+        "/skills available --limit 5",
+        "/skills search foo --json",
+    ],
+)
+async def test_no_sheet_host_or_text_fallback_flags_defer_mid_turn(cmd: str) -> None:
+    store = SessionActivityStore()
+    agent = _FakeAgent(
+        statuses={
+            "github": ServerStatus(server_name="github", transport="stdio", is_connected=True)
+        }
+    )
+    provider = _FakeProvider({"dev": agent})
+
+    # Even with a sheet host, /skills flag combos that fall back to text must defer;
+    # without a sheet host, sheet commands themselves must defer rather than print.
+    has_host = cmd.startswith("/skills ")
+    io_obj = LiveCommandIO(
+        store=store,
+        agent_name="dev",
+        run_sheet_callback=(lambda _s: None) if has_host else None,  # type: ignore[arg-type]
+    )
+
+    res = await dispatch_live_slash_command(
+        cmd,
+        prompt_provider=provider,
+        current_agent="dev",
+        available_agents=["dev"],
+        io=io_obj,
+        store=store,
+        is_turn_active=True,
+        is_turn_active_fn=lambda: True,
+    )
+    assert res.handled is True
+    assert len(io_obj.emitted_messages) == 1
+    msg = io_obj.emitted_messages[0]
+    assert msg.channel == "warning"
+    assert "Wait for the active turn" in msg.plain_text()
+
+
+def test_skills_output_flags_are_queued_mid_turn_while_registry_flag_opens_sheet() -> None:
+    from fast_agent.ui.live.slash_policy import classify_live_slash_input
+
+    def classify(text: str) -> str:
+        return classify_live_slash_input(text, is_turn_active=True)
+
+    assert classify("/skills available --json") == "DEFER"
+    assert classify("/skills search pdf --limit 5") == "DEFER"
+    assert classify("/skills available --registry mcp:hf") == "IMMEDIATE"

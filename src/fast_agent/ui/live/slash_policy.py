@@ -6,38 +6,30 @@ from typing import Literal
 
 SlashMidTurnAction = Literal["IMMEDIATE", "DEFER"]
 
+# Pure UI/view commands that never print into the transcript mid-turn.
 _ALWAYS_IMMEDIATE_HEADS: frozenset[str] = frozenset(
     {
-        "/help",
+        "/stop",
         "/minimal",
         "/calm",
         "/detail",
         "/inspector",
         "/copy",
-        "/stop",
-        "/status",
-        "/usage",
-        "/system",
-        "/markdown",
-        "/environment",
-        "/commands",
-        "/check",
-        "/warm",
         "/queue",
     }
 )
 
+# Commands whose listed subcommands open an interactive sheet mid-turn.
+# Forms that fall back to text (e.g. pagination/output flags on /skills) are
+# deferred by their handler so nothing prints into the running stream.
 _IMMEDIATE_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "/mcp": frozenset({"", "status", "list"}),
-    "/tools": frozenset({"", "select", "add", "list", "view", "ptc", "cache"}),
+    "/events": frozenset({"", "select"}),
+    "/tools": frozenset({"", "select"}),
     "/skills": frozenset(
         {
             "",
             "list",
-            "help",
-            "--help",
-            "-h",
-            "?",
             "available",
             "marketplace",
             "browse",
@@ -47,18 +39,13 @@ _IMMEDIATE_SUBCOMMANDS: dict[str, frozenset[str]] = {
             "source",
         }
     ),
-    "/sessions": frozenset({"", "list"}),
-    "/session": frozenset({"", "list"}),
-    "/history": frozenset({"", "overview", "show", "detail", "review"}),
-    "/model": frozenset({"", "status", "switch"}),
+    "/model": frozenset({"switch"}),
     "/models": frozenset({""}),
-    "/a2a": frozenset({"", "list", "status", "tasks", "card", "transport", "help"}),
-    "/process": frozenset({"", "list", "status"}),
-    "/processes": frozenset({"", "list", "status"}),
-    "/events": frozenset({"", "list", "status"}),
-    "/tasks": frozenset({"", "list", "status"}),
-    "/subagents": frozenset({"", "list", "status"}),
+    "/a2a": frozenset({""}),
 }
+
+_SKILLS_BARE_ONLY_SUBS: frozenset[str] = frozenset({"", "list", "registry", "source"})
+_SKILLS_HELP_TOKENS: frozenset[str] = frozenset({"help", "--help", "-h", "?"})
 
 
 def normalize_live_command_input(raw_text: str) -> str:
@@ -81,10 +68,11 @@ def classify_live_slash_input(
     """Classify whether ``raw_text`` should run immediately or defer while a turn is active.
 
     When ``is_turn_active`` is False, all inputs return ``"IMMEDIATE"``.
-    When ``is_turn_active`` is True, only read-only/UI slash commands and safe
-    read-only subcommands return ``"IMMEDIATE"``; mutating commands, shell
-    escapes (``!``), agent switches/mentions (``@``/``#``), unknown/plugin
-    commands, and plain user messages return ``"DEFER"``.
+    When ``is_turn_active`` is True, a slash command returns ``"IMMEDIATE"`` only
+    if it opens an interactive sheet or performs a pure UI/view action that
+    prints nothing into the transcript. Text-printing commands, mutating
+    commands, shell escapes (``!``), agent switches/mentions (``@``/``#``),
+    unknown/plugin commands, and plain user messages return ``"DEFER"``.
     """
     if not is_turn_active:
         return "IMMEDIATE"
@@ -106,24 +94,18 @@ def classify_live_slash_input(
     if sub not in allowed_subs:
         return "DEFER"
 
-    if head == "/tools" and sub == "cache":
-        sub2 = parts[2].lower() if len(parts) > 2 else ""
-        return "IMMEDIATE" if sub2 in ("", "status") else "DEFER"
+    if head == "/skills":
+        if sub in _SKILLS_BARE_ONLY_SUBS:
+            return "IMMEDIATE" if len(parts) <= 2 else "DEFER"
+        for tok in parts[2:]:
+            low = tok.lower()
+            is_registry_flag = low in ("--registry", "-r") or low.startswith("--registry=")
+            # Help and output/pagination flags print text instead of opening the sheet.
+            if low in _SKILLS_HELP_TOKENS or (low.startswith("-") and not is_registry_flag):
+                return "DEFER"
+        return "IMMEDIATE"
 
-    if head == "/skills" and sub in ("registry", "source"):
-        return "IMMEDIATE" if len(parts) == 2 else "DEFER"
-
-    if head == "/model":
-        if len(parts) == 1:
-            return "IMMEDIATE"
-        if len(parts) == 2 and sub in ("status", "switch"):
-            return "IMMEDIATE"
-        return "DEFER"
-
-    if head == "/models":
-        return "IMMEDIATE" if len(parts) == 1 else "DEFER"
-
-    return "IMMEDIATE"
+    return "IMMEDIATE" if len(parts) <= 2 else "DEFER"
 
 
 __all__ = [

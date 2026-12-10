@@ -41,6 +41,7 @@ from fast_agent.ui.command_payloads import (
     ListSkillsCommand,
     ListToolsCommand,
     McpConnectCommand,
+    McpListCommand,
     ModelSwitchCommand,
     ResumeSessionCommand,
     ShellCommand,
@@ -200,6 +201,7 @@ class LiveCommandIO:
         self._recent_models: list[str] = []
         self._last_selected_model: str | None = None
         self._session_manager: Any | None = None
+        self._is_turn_active_fn: Callable[[], bool] | None = None
 
     @property
     def prompt_text_callback(
@@ -243,13 +245,19 @@ class LiveCommandIO:
         *,
         manager: Any,
         descriptors_by_server: Any,
+        is_turn_active: Callable[[], bool] | None = None,
     ) -> events_handlers.EventsPickerResult | None:
         if self._run_sheet_callback is None:
             return None
         from fast_agent.ui.live.picker_sheets import EventsPickerSheet
 
+        turn_active_fn = is_turn_active if is_turn_active is not None else self._is_turn_active_fn
         return await self._run_sheet_callback(
-            EventsPickerSheet(manager=manager, descriptors_by_server=descriptors_by_server)
+            EventsPickerSheet(
+                manager=manager,
+                descriptors_by_server=descriptors_by_server,
+                is_turn_active=turn_active_fn,
+            )
         )
 
     async def emit(self, message: CommandMessage) -> None:
@@ -1081,14 +1089,28 @@ async def _emit_outcome(
     return LiveSlashOutcome(**kwargs)
 
 
+_DEFER_ACTIVE_TURN_WARNING = (
+    "Wait for the active turn to finish (or press Esc) before running this command."
+)
+
+
+def _defer_active_turn_outcome() -> CommandOutcome:
+    outcome = CommandOutcome()
+    outcome.add_message(_DEFER_ACTIVE_TURN_WARNING, channel="warning")
+    return outcome
+
+
 async def _handle_live_mcp_status(
     context: CommandContext,
     *,
     prompt_provider: Any,
     agent_name: str,
-    is_turn_active: bool = False,
+    is_turn_active: Callable[[], bool] | bool = False,
     extra_meta: dict[str, Any] | None = None,
 ) -> CommandOutcome:
+    turn_active_fn: Callable[[], bool] = (
+        is_turn_active if callable(is_turn_active) else (lambda: bool(is_turn_active))
+    )
     outcome = CommandOutcome()
     agent_obj: Any = None
     with suppress(Exception):
@@ -1098,7 +1120,6 @@ async def _handle_live_mcp_status(
         agent_obj is not None
         and isinstance(context.io, LiveCommandIO)
         and context.io.has_sheet_host
-        and not is_turn_active
         and callable(getattr(agent_obj, "get_server_status", None))
     ):
         with suppress(Exception):
@@ -1131,9 +1152,12 @@ async def _handle_live_mcp_status(
                         refresh_status=agent_obj.get_server_status,
                         reconnect_server=_reconnect,
                         template_expected=tmpl_expected,
+                        is_turn_active=turn_active_fn,
                     )
                 )
                 if isinstance(followup, str) and followup.startswith("@print:"):
+                    if turn_active_fn():
+                        return _defer_active_turn_outcome()
                     target_srv = followup[len("@print:") :].strip()
                     latest_statuses = await agent_obj.get_server_status()
                     report = render_mcp_report_text(
@@ -1150,6 +1174,9 @@ async def _handle_live_mcp_status(
                 if isinstance(followup, str) and followup.strip() and extra_meta is not None:
                     extra_meta["followup_command"] = followup.strip()
                 return outcome
+
+    if turn_active_fn():
+        return _defer_active_turn_outcome()
 
     if agent_obj is not None and callable(getattr(agent_obj, "get_server_status", None)):
         with suppress(Exception):
@@ -1687,6 +1714,9 @@ async def dispatch_live_slash_command(
 
     if head_lower == "/queue":
         if store is None:
+            if entry_turn_active:
+                await io.emit(CommandMessage(text=_DEFER_ACTIVE_TURN_WARNING, channel="warning"))
+                return LiveSlashOutcome(handled=True)
             await io.emit(CommandMessage(text="Queue unavailable.", channel="info"))
             return LiveSlashOutcome(handled=True)
         if io.has_sheet_host:
@@ -1696,6 +1726,9 @@ async def dispatch_live_slash_command(
             res = await io.run_sheet(sheet)
             if isinstance(res, QueueActionResult) and res.action == "edit":
                 return LiveSlashOutcome(handled=True, buffer_prefill=res.text)
+            return LiveSlashOutcome(handled=True)
+        if entry_turn_active:
+            await io.emit(CommandMessage(text=_DEFER_ACTIVE_TURN_WARNING, channel="warning"))
             return LiveSlashOutcome(handled=True)
         if not store.queued_inputs:
             await io.emit(CommandMessage(text="Queue is empty.", channel="info"))
@@ -2032,13 +2065,13 @@ async def _live_shell_command(payload: ShellCommand, args: _LiveDispatchArgs) ->
 
 
 async def _live_show_mcp_status(
-    _payload: ShowMcpStatusCommand, args: _LiveDispatchArgs
+    _payload: ShowMcpStatusCommand | McpListCommand, args: _LiveDispatchArgs
 ) -> CommandOutcome:
     return await _handle_live_mcp_status(
         args.context,
         prompt_provider=args.prompt_provider,
         agent_name=args.current_agent,
-        is_turn_active=args.is_turn_active,
+        is_turn_active=args.is_turn_active_fn,
         extra_meta=args.meta,
     )
 
@@ -2056,16 +2089,29 @@ async def _live_mcp_connect(payload: McpConnectCommand, args: _LiveDispatchArgs)
 
 
 async def _live_events(payload: EventsCommand, args: _LiveDispatchArgs) -> CommandOutcome:
-    ev_arg = payload.argument
-    if (
-        not (ev_arg or "").strip()
-        and isinstance(args.context.io, LiveCommandIO)
-        and args.context.io.has_sheet_host
-        and not args.is_turn_active
-    ):
-        ev_arg = "select"
+    ev_arg = (payload.argument or "").strip()
+    live_io = args.context.io if isinstance(args.context.io, LiveCommandIO) else None
+    has_sheet = live_io is not None and live_io.has_sheet_host
+    if ev_arg.lower() in ("", "select"):
+        if has_sheet:
+            assert live_io is not None
+            prev_turn_fn = live_io._is_turn_active_fn
+            live_io._is_turn_active_fn = args.is_turn_active_fn
+            try:
+                out = await events_handlers.handle_events(
+                    args.context, agent_name=args.current_agent, argument="select"
+                )
+            finally:
+                live_io._is_turn_active_fn = prev_turn_fn
+            if args.is_turn_active_fn() and any(m.render_markdown for m in out.messages):
+                return _defer_active_turn_outcome()
+            return out
+        if args.is_turn_active_fn():
+            return _defer_active_turn_outcome()
+    elif args.is_turn_active_fn():
+        return _defer_active_turn_outcome()
     return await events_handlers.handle_events(
-        args.context, agent_name=args.current_agent, argument=ev_arg
+        args.context, agent_name=args.current_agent, argument=payload.argument
     )
 
 
@@ -2413,6 +2459,8 @@ async def _live_list_tools(payload: ListToolsCommand, args: _LiveDispatchArgs) -
                 if toast:
                     outcome.add_message(toast, channel="info", right_info="tools")
             return outcome
+    if args.is_turn_active_fn():
+        return _defer_active_turn_outcome()
     out = await tools_handlers.handle_list_tools(
         args.context, agent_name=args.current_agent, argument=payload.argument
     )
@@ -2697,6 +2745,7 @@ async def build_live_skill_capability_sheet(
     turn_active_fn: Callable[[], bool] = (
         is_turn_active if callable(is_turn_active) else (lambda: bool(is_turn_active))
     )
+
     async def _fetch_mcp_skill(entry: Any) -> tuple[bool, str | None, str]:
         server_name = getattr(entry, "mcp_server", None)
         remote_uri = getattr(entry, "remote_uri", None)
@@ -2836,6 +2885,9 @@ async def _live_skills_command(
             rm_opts = parse_add_argument(raw_arg, allow_registry=False, allow_force=False)
             if rm_opts.error is None and rm_opts.selector is None and rm_opts.skills_dir is None:
                 return await _run_live_skill_sheet(args, initial_tab="installed")
+
+    if args.is_turn_active_fn():
+        return _defer_active_turn_outcome()
 
     out = await dispatch_standard_command_payload(
         payload,
@@ -3108,6 +3160,9 @@ async def _live_a2a(payload: A2ACommand, args: _LiveDispatchArgs) -> CommandOutc
                     )
         return outcome
 
+    if args.is_turn_active_fn():
+        return _defer_active_turn_outcome()
+
     action_name = payload.action or "list"
     visible_agents_map = (
         _extract_visible_agents_map(provider, args.available_agents)
@@ -3141,6 +3196,8 @@ async def _live_model_switch(
     live_io = args.context.io if isinstance(args.context.io, LiveCommandIO) else None
 
     if not (payload.value or "").strip() and (args.is_turn_active or args.is_turn_active_fn()):
+        if live_io is None or not live_io.has_sheet_host:
+            return _defer_active_turn_outcome()
         initial_provider: str | None = None
         default_model: str | None = None
         if args.prompt_provider is not None:
@@ -3297,6 +3354,7 @@ _LIVE_PAYLOAD_OVERRIDES: dict[type[CommandPayload], _LivePayloadHandler] = {
     HashAgentCommand: _live_hash_agent,
     ShellCommand: _live_shell_command,
     ShowMcpStatusCommand: _live_show_mcp_status,
+    McpListCommand: _live_show_mcp_status,
     McpConnectCommand: _live_mcp_connect,
     EventsCommand: _live_events,
     ListSkillsCommand: _live_list_skills,
