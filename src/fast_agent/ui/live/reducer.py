@@ -10,7 +10,7 @@ import os
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
@@ -1411,7 +1411,15 @@ class ActivityReducer:
         """Append a lifecycle notice, coalescing identical consecutive notices."""
         clean_msg = sanitize_display_text(message, preserve_newlines=False)
         turn = self.store.active_turn
-        target_list = turn.items if turn is not None else self.store.pre_turn_notices
+        target_turn = turn
+        if target_turn is None and kind == "compaction" and self.store.turns:
+            last_t = self.store.turns[-1]
+            target_turn = (
+                last_t
+                if last_t.turn_id.startswith("cmdturn-")
+                else self.create_command_turn(notify=False)
+            )
+        target_list = target_turn.items if target_turn is not None else self.store.pre_turn_notices
         if target_list:
             tail = target_list[-1]
             if (
@@ -1426,13 +1434,13 @@ class ActivityReducer:
 
         notice = LifecycleNoticeItem(
             item_id=self._next_id("notice"),
-            turn_id=turn.turn_id if turn is not None else None,
+            turn_id=target_turn.turn_id if target_turn is not None else None,
             kind=kind,
             message=clean_msg,
             count=1,
         )
-        if turn is not None:
-            self.store.register_item(turn, notice)
+        if target_turn is not None:
+            self.store.register_item(target_turn, notice)
         else:
             self.store.append_pre_turn_notice(notice)
         self.store.notify()
@@ -1443,59 +1451,106 @@ class ActivityReducer:
         delta: CompactionDelta,
         *,
         message: str = "",
+        from_history: bool = False,
     ) -> LifecycleNoticeItem:
         """Emit a structured compaction before->after whisper and update world context telemetry."""
+        delta = replace(
+            delta,
+            summary_text=(
+                sanitize_display_text(delta.summary_text, preserve_newlines=True).strip()
+                if delta.summary_text
+                else ""
+            ),
+            archive_file=(
+                sanitize_display_text(delta.archive_file, preserve_newlines=False).strip() or None
+                if delta.archive_file
+                else None
+            ),
+            strategy=(
+                sanitize_display_text(delta.strategy, preserve_newlines=False).strip()
+                if delta.strategy
+                else ""
+            ),
+        )
         if not message:
-            message = f"compacted {delta.messages_before}->{delta.messages_after} msgs"
+            if delta.messages_after:
+                message = f"compacted {delta.messages_before}->{delta.messages_after} msgs"
+            elif delta.messages_before:
+                message = f"compacted {delta.messages_before} msgs"
+            else:
+                message = "compacted"
         clean_msg = sanitize_display_text(message, preserve_newlines=False)
         turn = self.store.active_turn
-        target_list = turn.items if turn is not None else self.store.pre_turn_notices
-        stale_ids = [
-            it.item_id
-            for it in target_list
-            if isinstance(it, LifecycleNoticeItem)
-            and it.kind == "compaction"
-            and it.compaction is None
-            and "compacting history" in it.message.lower()
-        ]
-        if stale_ids:
-            stale_set = set(stale_ids)
-            if turn is not None:
+
+        def _is_pending_compaction(it: Any) -> bool:
+            return (
+                isinstance(it, LifecycleNoticeItem)
+                and it.kind == "compaction"
+                and it.compaction is None
+                and "compacting history" in it.message.lower()
+            )
+
+        stale_ids: list[str] = []
+        if turn is not None:
+            stale_ids.extend(it.item_id for it in turn.items if _is_pending_compaction(it))
+            if stale_ids:
+                stale_set = set(stale_ids)
                 turn.items[:] = [it for it in turn.items if it.item_id not in stale_set]
+        if self.store.turns:
+            last_turn = self.store.turns[-1]
+            last_stale = [it.item_id for it in last_turn.items if _is_pending_compaction(it)]
+            if last_stale:
+                stale_ids.extend(last_stale)
+                last_set = set(last_stale)
+                last_turn.items[:] = [it for it in last_turn.items if it.item_id not in last_set]
+        pre_stale = [
+            it.item_id for it in self.store.pre_turn_notices if _is_pending_compaction(it)
+        ]
+        if pre_stale:
+            stale_ids.extend(pre_stale)
+            pre_set = set(pre_stale)
+            self.store.pre_turn_notices[:] = [
+                it for it in self.store.pre_turn_notices if it.item_id not in pre_set
+            ]
+        for sid in stale_ids:
+            self.store._items_by_id.pop(sid, None)
+
+        target_turn = turn
+        if target_turn is None and self.store.turns:
+            last_turn = self.store.turns[-1]
+            if last_turn.turn_id.startswith("cmdturn-") and not last_turn.items:
+                target_turn = last_turn
             else:
-                self.store.pre_turn_notices[:] = [
-                    it for it in self.store.pre_turn_notices if it.item_id not in stale_set
-                ]
-            for sid in stale_ids:
-                self.store._items_by_id.pop(sid, None)
+                target_turn = self.create_command_turn(notify=False)
         notice = LifecycleNoticeItem(
             item_id=self._next_id("notice"),
-            turn_id=turn.turn_id if turn is not None else None,
+            turn_id=target_turn.turn_id if target_turn is not None else None,
             kind="compaction",
             message=clean_msg,
             count=1,
             compaction=delta,
         )
-        if turn is not None:
-            self.store.register_item(turn, notice)
+        if target_turn is not None:
+            self.store.register_item(target_turn, notice)
         else:
             self.store.append_pre_turn_notice(notice)
 
-        world = self.store.world
-        if delta.window is not None and delta.window > 0:
-            world.context_window_max = delta.window
-            if delta.tokens_after is not None:
-                after_pct_f = (delta.tokens_after / delta.window) * 100.0
-                world.context_used_pct = after_pct_f
-                world.context_tokens_used = delta.tokens_after
-                if delta.tokens_before > 0:
-                    before_pct = int(round((delta.tokens_before / delta.window) * 100.0))
-                    after_pct = int(round(after_pct_f))
-                    world.last_compaction_pct = (before_pct, after_pct)
-        if world.phase == "compacting":
-            world.phase = "sending" if turn is not None else "idle"
-            world.phase_detail = ""
-        self.store.notify()
+        if not from_history:
+            world = self.store.world
+            if delta.window is not None and delta.window > 0:
+                world.context_window_max = delta.window
+                if delta.tokens_after is not None:
+                    after_pct_f = (delta.tokens_after / delta.window) * 100.0
+                    world.context_used_pct = after_pct_f
+                    world.context_tokens_used = delta.tokens_after
+                    if delta.tokens_before > 0:
+                        before_pct = int(round((delta.tokens_before / delta.window) * 100.0))
+                        after_pct = int(round(after_pct_f))
+                        world.last_compaction_pct = (before_pct, after_pct)
+            if world.phase == "compacting":
+                world.phase = "sending" if turn is not None else "idle"
+                world.phase_detail = ""
+            self.store.notify()
         return notice
 
     # ------------------------------------------------------------------
@@ -4034,6 +4089,7 @@ class ActivityReducer:
         self._turn_image_digests.clear()
 
         from fast_agent.constants import (
+            FAST_AGENT_COMPACTION_CHANNEL,
             FAST_AGENT_PTC_CALLS,
             FAST_AGENT_TIMING,
             FAST_AGENT_TOOL_TIMING,
@@ -4191,7 +4247,7 @@ class ActivityReducer:
                     tool_calls_triggered=tool_names,
                 )
 
-        for msg in messages:
+        for msg_idx, msg in enumerate(messages):
             role = getattr(msg, "role", None)
             text, attachments = _extract_clean_text(msg)
             channels = getattr(msg, "channels", None)
@@ -4236,6 +4292,79 @@ class ActivityReducer:
                                 res, "content", None
                             )
                             _record_blocks_images(preview_blocks)
+                elif isinstance(channels, dict) and FAST_AGENT_COMPACTION_CHANNEL in channels:
+                    mid_turn_continuation = False
+                    if self.store.active_turn is not None:
+                        for nxt in messages[msg_idx + 1 :]:
+                            nxt_ch = getattr(nxt, "channels", None)
+                            if (
+                                isinstance(nxt_ch, dict)
+                                and FAST_AGENT_COMPACTION_CHANNEL in nxt_ch
+                            ):
+                                continue
+                            nxt_role = getattr(nxt, "role", None)
+                            nxt_tool_res = getattr(nxt, "tool_results", None)
+                            if nxt_role == "assistant" or (
+                                nxt_role == "user"
+                                and isinstance(nxt_tool_res, dict)
+                                and bool(nxt_tool_res)
+                            ):
+                                mid_turn_continuation = True
+                            break
+                    if self.store.active_turn is not None and not mid_turn_continuation:
+                        self.end_turn()
+                    comp_meta: dict[str, Any] = {}
+                    for raw_c in _extract_text_blocks(channels.get(FAST_AGENT_COMPACTION_CHANNEL)):
+                        try:
+                            parsed_c = json.loads(raw_c)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(parsed_c, dict):
+                            comp_meta = parsed_c
+                            break
+                    strategy_val = str(comp_meta.get("strategy") or "")
+                    is_nat = bool(strategy_val and strategy_val != "summary")
+                    summary_body = text.strip()
+                    if summary_body.startswith("[COMPACTED HISTORY]"):
+                        summary_body = summary_body[len("[COMPACTED HISTORY]") :].lstrip()
+                    try:
+                        from fast_agent.history.compaction import (
+                            LEGACY_SUMMARY_NOTICE,
+                            SUMMARY_NOTICE,
+                        )
+
+                        for boilerplate in (SUMMARY_NOTICE, LEGACY_SUMMARY_NOTICE):
+                            if summary_body.startswith(boilerplate):
+                                summary_body = summary_body[len(boilerplate) :].lstrip()
+                                break
+                    except Exception:
+                        pass
+                    tok_before = comp_meta.get("tokens_before")
+                    win_val = comp_meta.get("context_window")
+                    msgs_comp = comp_meta.get("messages_compacted")
+                    chk_bytes = comp_meta.get("checkpoint_bytes")
+                    arch_val = comp_meta.get("archive_file")
+                    self.add_compaction_notice(
+                        CompactionDelta(
+                            tokens_before=int(tok_before)
+                            if isinstance(tok_before, (int, float))
+                            else 0,
+                            tokens_after=None,
+                            window=int(win_val) if isinstance(win_val, (int, float)) else None,
+                            messages_before=int(msgs_comp)
+                            if isinstance(msgs_comp, (int, float))
+                            else 0,
+                            messages_after=0,
+                            archive_file=str(arch_val) if arch_val else None,
+                            strategy=strategy_val,
+                            native=is_nat,
+                            checkpoint_bytes=int(chk_bytes)
+                            if isinstance(chk_bytes, (int, float))
+                            else None,
+                            summary_text=summary_body,
+                        ),
+                        from_history=True,
+                    )
                 else:
                     if self.store.active_turn is not None:
                         self.end_turn()

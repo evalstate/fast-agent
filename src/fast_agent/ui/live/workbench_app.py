@@ -529,6 +529,7 @@ _EXPANDABLE_WIDGET_TYPES = (
     SandboxCellWidget,
     ToolRowWidget,
     ReasoningWidget,
+    LifecycleWhisperWidget,
     PeerCardWidget,
     SubagentGroupWidget,
 )
@@ -1452,14 +1453,18 @@ class WorkbenchApp(App[str | None]):
         for notice in visible_notices:
             existing_notice = self._notice_widgets.get(notice.item_id)
             if existing_notice is None:
-                widget = LifecycleWhisperWidget(notice, id=f"notice-{notice.item_id}")
+                widget = LifecycleWhisperWidget(
+                    notice,
+                    disclosure=self.disclosure,
+                    id=f"notice-{notice.item_id}",
+                )
                 self._notice_widgets[notice.item_id] = widget
                 if first_existing_turn is not None:
                     scroll.mount(widget, before=first_existing_turn)
                 else:
                     scroll.mount(widget)
             else:
-                existing_notice.refresh_from_item(notice)
+                existing_notice.refresh_from_item(notice, disclosure=self.disclosure)
 
         older_mounts: list[tuple[TurnRecord, TranscriptTurnContainer, str | None]] = []
         newer_mounts: list[tuple[TurnRecord, TranscriptTurnContainer, str | None]] = []

@@ -2554,14 +2554,21 @@ def render_compaction_notice_lines(
                 f"{sep}ctx {int(round(before_pct))}% {arrow} {int(round(after_pct))}%",
                 style=yellow,
             )
+        elif before_pct is not None:
+            line1.append(
+                f"{sep}ctx {int(round(before_pct))}%",
+                style=yellow,
+            )
         if delta.tokens_after is not None and delta.tokens_before > delta.tokens_after:
             saved = delta.tokens_before - delta.tokens_after
             line1.append(f"{sep}saved {_fmt_tokens(saved)} tok", style=yellow_dim)
 
-    if delta.messages_before or delta.messages_after:
+    if delta.messages_before and delta.messages_after:
         line1.append(
             f"{sep}{delta.messages_before} {arrow} {delta.messages_after} msgs", style=yellow_dim
         )
+    elif delta.messages_before:
+        line1.append(f"{sep}{delta.messages_before} msgs", style=yellow_dim)
     if delta.strategy and cols >= 90:
         line1.append(f"{sep}via {delta.strategy}", style=yellow_dim)
 

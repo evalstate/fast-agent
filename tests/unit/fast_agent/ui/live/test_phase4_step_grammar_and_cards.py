@@ -1229,3 +1229,270 @@ def test_streaming_reasoning_summary_grows_single_line_and_shows_flashing_cursor
         item, cols=60, open_=True, interactive=False, glyphs=UNICODE_GLYPHS, no_color=True
     )[0].plain
     assert not step_open.endswith(UNICODE_GLYPHS.stream_cursor)
+
+
+@pytest.mark.asyncio
+async def test_compaction_row_aligns_with_machinery_has_no_gap_and_expands_summary() -> None:
+    """Compaction row aligns `⇣` at col 1 with `✓`, leaves zero blank line before continuing
+    machinery in minimal mode, expands to show the checkpoint summary, and hydrates cleanly."""
+    from fast_agent.history.compaction import CompactionStrategy, build_summary_message
+    from fast_agent.mcp.prompt import Prompt
+    from fast_agent.ui.live.reducer import ActivityReducer
+    from fast_agent.ui.live.widgets import LifecycleWhisperWidget, MinimalRollupWidget
+
+    store = SessionActivityStore()
+    store.world.agent_name = "agent"
+    store.world.model = "claude-sonnet-4-5"
+
+    sbx1 = SandboxCellItem(
+        item_id="sbx-pre",
+        turn_id="t1",
+        cell_number=1,
+        code='await shell(command="git status -sb")\n',
+        state="completed",
+        duration_s=0.4,
+        calls=[
+            SandboxChildCall(
+                call_id="c1",
+                tool_name="shell",
+                verb="run",
+                subject="git status -sb",
+                state="completed",
+                duration_s=0.4,
+            )
+        ],
+    )
+    comp = LifecycleNoticeItem(
+        item_id="cmp-mid",
+        turn_id="t1",
+        kind="compaction",
+        message="compacted 229->9 msgs",
+        compaction=CompactionDelta(
+            tokens_before=285_000,
+            tokens_after=11_600,
+            window=950_000,
+            messages_before=229,
+            messages_after=9,
+            archive_file="compacted_0001.json",
+            strategy="summary",
+            summary_text="# Context Checkpoint\n\nAll status bar and receipt work pushed.",
+        ),
+    )
+    sbx2 = SandboxCellItem(
+        item_id="sbx-post",
+        turn_id="t1",
+        cell_number=2,
+        code='await shell(command="git diff")\n',
+        state="completed",
+        duration_s=0.2,
+        calls=[
+            SandboxChildCall(
+                call_id="c2",
+                tool_name="shell",
+                verb="run",
+                subject="git diff",
+                state="completed",
+                duration_s=0.2,
+            )
+        ],
+    )
+    store.turns = [
+        TurnRecord(
+            turn_id="t1",
+            turn_number=1,
+            agent_name="agent",
+            ended_at=1.0,
+            items=[
+                UserPromptItem(item_id="u1", turn_id="t1", text="commit and push"),
+                sbx1,
+                comp,
+                sbx2,
+                AssistantProseItem(
+                    item_id="a1",
+                    turn_id="t1",
+                    markdown_text="All committed and pushed.",
+                    finalized=True,
+                    streaming=False,
+                ),
+            ],
+        )
+    ]
+
+    artifacts = store.copyable_artifacts()
+    assert any(a.label == "compaction summary" and "Context Checkpoint" in a.content for a in artifacts)
+
+    app = WorkbenchApp(store=store, default_agent="agent", available_agents=["agent"])
+    app.disclosure = "minimal"
+    async with app.run_test(size=(110, 34)) as pilot:
+        await pilot.pause()
+        rollups = list(app.query(MinimalRollupWidget))
+        assert len(rollups) == 2
+        comp_w = app.query_one(LifecycleWhisperWidget)
+        comp_hdr = comp_w.query_one("#whisper-header", ChromeStatic)
+        comp_body = comp_w.query_one("#whisper-body", PayloadStatic)
+
+        r1_plain = str(rollups[0].query_one("#rollup-lines", ChromeStatic).render())
+        comp_plain = str(comp_hdr.render())
+        r2_plain = str(rollups[1].query_one("#rollup-lines", ChromeStatic).render())
+
+        # `✓` and `⇣` both sit at column 1 with `▸` chevron at column 0
+        assert r1_plain.startswith("▸✓")
+        assert comp_plain.startswith("▸⇣ compacted")
+        assert r2_plain.startswith("▸✓")
+
+        # Zero spurious blank line between `compacted` and the second rollup when collapsed
+        assert rollups[1].has_class("-continues-machinery")
+        assert rollups[1].styles.margin.top == 0
+        assert rollups[1].region.y == comp_w.region.bottom
+        assert comp_body.display is False
+
+        # Clicking or pressing Enter expands the checkpoint summary response
+        await pilot.click("#whisper-header")
+        await pilot.pause()
+        assert comp_w.has_class("-open")
+        assert str(comp_hdr.render()).startswith("▾⇣ compacted")
+        assert comp_body.display is True
+        body_rendered = str(comp_body.render())
+        assert "All status bar and receipt work pushed." in body_rendered
+        assert "archived: compacted_0001.json" in body_rendered
+
+    # Hydrating a compacted session turns [COMPACTED HISTORY] into an expandable compaction notice
+    store_resumed = SessionActivityStore()
+    reducer = ActivityReducer(store_resumed)
+    checkpoint_msg = build_summary_message(
+        "## Resumed Handoff\n\nEverything preserved.",
+        strategy=CompactionStrategy.SUMMARY,
+        prompt_text="summarize",
+        instructions=None,
+        messages_compacted=180,
+        tokens_before=300_000,
+        context_window=1_000_000,
+        model="claude-sonnet-4-5",
+        archive_metadata={"archive_file": "compacted_resume.json"},
+    )
+    reducer.hydrate_from_history(
+        [checkpoint_msg, Prompt.user("what next?"), Prompt.assistant("ready to continue.")],
+        agent_name="agent",
+    )
+    assert len(store_resumed.pre_turn_notices) == 1
+    hydrated_notice = store_resumed.pre_turn_notices[0]
+    assert hydrated_notice.kind == "compaction"
+    assert hydrated_notice.compaction is not None
+    assert hydrated_notice.compaction.messages_before == 180
+    assert hydrated_notice.compaction.summary_text == "## Resumed Handoff\n\nEverything preserved."
+    assert len(store_resumed.turns) == 1
+    assert isinstance(store_resumed.turns[0].items[0], UserPromptItem)
+    assert store_resumed.turns[0].items[0].text == "what next?"
+
+
+@pytest.mark.asyncio
+async def test_compaction_and_whisper_edge_cases_sanitization_wrap_focus_and_midturn_hydration() -> None:
+    """Regression coverage for terminal sanitization, error wrapping, non-expandable click focus,
+    between-turn placeholder cleanup, and mid-turn checkpoint hydration."""
+    from fast_agent.history.compaction import CompactionStrategy, build_summary_message
+    from fast_agent.mcp.prompt import Prompt
+    from fast_agent.ui.live.reducer import ActivityReducer
+    from fast_agent.ui.live.widgets import LifecycleWhisperWidget
+
+    # 1. Terminal escape sanitization + between-turn pending placeholder cleanup
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("first turn")
+    reducer.finalize_prose("done")
+    reducer.end_turn()
+
+    reducer.add_notice("compaction", "auto-compact · compacting history")
+    done = reducer.add_compaction_notice(
+        CompactionDelta(
+            tokens_before=200_000,
+            tokens_after=10_000,
+            window=1_000_000,
+            messages_before=90,
+            messages_after=5,
+            archive_file="bad\x1b]52;c;Y3Bp\x07name.json",
+            strategy="sum\x1b[31mmary",
+            summary_text="Clean \x1b[2J\x1b]0;pwn\x07summary text",
+        )
+    )
+    assert done.compaction is not None
+    assert "\x1b" not in done.compaction.summary_text
+    assert "\x07" not in done.compaction.summary_text
+    assert done.compaction.summary_text == "Clean summary text"
+    assert done.compaction.archive_file is not None
+    assert "\x1b" not in done.compaction.archive_file
+    assert "\x1b" not in done.compaction.strategy
+    compaction_items = [
+        it
+        for it in store.all_items()
+        if isinstance(it, LifecycleNoticeItem) and it.kind == "compaction"
+    ]
+    assert compaction_items == [done]
+
+    # 2. Long error notice wraps without losing reason; clicking it never steals composer focus
+    store_ui = SessionActivityStore()
+    store_ui.world.agent_name = "agent"
+    long_reason = (
+        "Connection to upstream model gateway timed out after 60s while streaming "
+        "final tail_sentinel_token_xyz"
+    )
+    err_notice = LifecycleNoticeItem(
+        item_id="err-1",
+        turn_id="t1",
+        kind="error",
+        message=long_reason,
+    )
+    store_ui.turns = [
+        TurnRecord(
+            turn_id="t1",
+            turn_number=1,
+            agent_name="agent",
+            ended_at=1.0,
+            items=[
+                UserPromptItem(item_id="u1", turn_id="t1", text="run"),
+                err_notice,
+            ],
+        )
+    ]
+    app = WorkbenchApp(store=store_ui, default_agent="agent", available_agents=["agent"])
+    async with app.run_test(size=(44, 24)) as pilot:
+        await pilot.pause()
+        err_w = app.query_one(LifecycleWhisperWidget)
+        assert err_w.can_focus is False
+        rendered_err = str(err_w.query_one("#whisper-header", ChromeStatic).render())
+        assert "tail_sentinel_token_xyz" in rendered_err
+        assert "…" not in rendered_err
+        await pilot.click("#whisper-header")
+        await pilot.pause()
+        assert app.focused is not err_w
+        assert not any(w.has_class("nav-dimmed") for w in app.query("*"))
+
+    # 3. Mid-turn checkpoint during hydrate_from_history keeps the single turn intact
+    store_mid = SessionActivityStore()
+    reducer_mid = ActivityReducer(store_mid)
+    mid_ckpt = build_summary_message(
+        "Mid-turn handoff summary.",
+        strategy=CompactionStrategy.SUMMARY,
+        prompt_text="summarize",
+        instructions=None,
+        messages_compacted=40,
+        tokens_before=150_000,
+        context_window=1_000_000,
+        model="claude-sonnet-4-5",
+    )
+    reducer_mid.hydrate_from_history(
+        [
+            Prompt.user("do multi-step task"),
+            mid_ckpt,
+            Prompt.assistant("completed after mid-turn compaction."),
+        ],
+        agent_name="agent",
+    )
+    assert store_mid.pre_turn_notices == []
+    assert len(store_mid.turns) == 1
+    turn_items = store_mid.turns[0].items
+    assert isinstance(turn_items[0], UserPromptItem)
+    assert isinstance(turn_items[1], LifecycleNoticeItem)
+    assert turn_items[1].compaction is not None
+    assert turn_items[1].compaction.summary_text == "Mid-turn handoff summary."
+    assert isinstance(turn_items[2], AssistantProseItem)
+

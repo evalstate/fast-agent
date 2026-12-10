@@ -1001,6 +1001,7 @@ class LiveDisplay(ConsoleDisplay):
             str(strategy_raw.value) if hasattr(strategy_raw, "value") else str(strategy_raw or "")
         )
         checkpoint_raw = getattr(result, "checkpoint_bytes", None)
+        summary_raw = str(getattr(result, "summary_text", "") or "").strip()
         delta = CompactionDelta(
             tokens_before=tokens_before,
             tokens_after=tokens_after,
@@ -1011,6 +1012,7 @@ class LiveDisplay(ConsoleDisplay):
             strategy=strategy,
             native=is_native,
             checkpoint_bytes=int(checkpoint_raw) if checkpoint_raw is not None else None,
+            summary_text=summary_raw,
         )
         self.reducer.add_compaction_notice(delta)
 

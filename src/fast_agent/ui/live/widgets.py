@@ -31,7 +31,11 @@ from fast_agent.ui.live.command_io import (
     scan_draft_tokens,
 )
 from fast_agent.ui.live.host_services import text_cache_key as _text_cache_key
-from fast_agent.ui.live.markdown import _append_inline_md, extract_markdown_link_refs
+from fast_agent.ui.live.markdown import (
+    _append_inline_md,
+    _wrap_cell_text,
+    extract_markdown_link_refs,
+)
 from fast_agent.ui.live.model import (
     AssistantProseItem,
     CopyArtifact,
@@ -77,6 +81,7 @@ from fast_agent.ui.live.renderers import (
     split_markdown_fences,
     tool_row_body_text,
 )
+from fast_agent.ui.live.rollup import _decorate_step_rows
 from fast_agent.ui.live.sheet_host import layout_frame, should_keep_completion_dir_drill
 from fast_agent.ui.live.styles import (
     DisclosureLevel,
@@ -88,6 +93,7 @@ from fast_agent.ui.live.styles import (
     render_context_gauge,
     resolve_glyph_set,
     resolve_style,
+    sanitize_display_text,
     sanitize_rich_text_ansi16,
     truncate_text_cells,
     width_tier,
@@ -452,6 +458,9 @@ class ExpandableCard(Widget):
         self._sync_focus_chrome(False)
 
     def on_click(self, event: events.Click) -> None:
+        has_body_fn = getattr(self, "has_expandable_body", None)
+        if callable(has_body_fn) and not has_body_fn():
+            return
         if self._click_toggle_ids is None or (
             event.widget is self or getattr(event.widget, "id", None) in self._click_toggle_ids
         ):
@@ -2297,8 +2306,42 @@ class PeerCardWidget(ExpandableCard):
             event.stop()
 
 
-class LifecycleWhisperWidget(ChromeStatic):
-    """Compact wrapping lifecycle/notice whisper (never clips horizontally)."""
+class LifecycleWhisperWidget(ExpandableCard):
+    """Step-aligned lifecycle/compaction whisper; expandable when compaction carries a summary."""
+
+    _header_selector = "#whisper-header"
+    _click_toggle_ids = ("whisper-header",)
+
+    DEFAULT_CSS = """
+    LifecycleWhisperWidget {
+        width: 100%;
+        height: auto;
+        margin: 0;
+        padding: 0;
+        background: ansi_default;
+    }
+    LifecycleWhisperWidget:focus {
+        border-left: none;
+    }
+    LifecycleWhisperWidget.-open {
+        margin: 0 0 1 0;
+    }
+    LifecycleWhisperWidget.-after-block {
+        margin: 1 0 0 0;
+    }
+    LifecycleWhisperWidget.-after-block.-open {
+        margin: 1 0 1 0;
+    }
+    LifecycleWhisperWidget.-expandable > .whisper-header {
+        pointer: pointer;
+    }
+    LifecycleWhisperWidget .step-body {
+        padding: 0 0 0 1;
+    }
+    LifecycleWhisperWidget.-step-nested .step-body {
+        padding: 0 0 0 2;
+    }
+    """
 
     def __init__(
         self,
@@ -2307,41 +2350,121 @@ class LifecycleWhisperWidget(ChromeStatic):
         disclosure: DisclosureLevel = "calm",
         id: str | None = None,
     ) -> None:
+        super().__init__(id=id)
         self.item = item
         self.disclosure: DisclosureLevel = disclosure
-        super().__init__(
-            self._format(item, disclosure=disclosure, cols=80),
-            id=id,
-            classes="multiline-chrome",
+        self._hovered = False
+        self._last_state_key: tuple[Any, ...] | None = None
+        self.can_focus = self.has_expandable_body()
+
+    @property
+    def _depth(self) -> int:
+        return 1 if self.has_class("-step-nested") else 0
+
+    def _summary_text(self) -> str:
+        delta = self.item.compaction
+        if delta is None or not delta.summary_text:
+            return ""
+        return sanitize_display_text(delta.summary_text, preserve_newlines=True).strip()
+
+    def _archive_text(self) -> str:
+        delta = self.item.compaction
+        if delta is None or not delta.archive_file:
+            return ""
+        return sanitize_display_text(delta.archive_file, preserve_newlines=False).strip()
+
+    def has_expandable_body(self) -> bool:
+        return bool(self._summary_text() or self._archive_text())
+
+    def _show_body(self) -> bool:
+        return bool(self.item.expanded and self.has_expandable_body())
+
+    def _is_card_open(self) -> bool:
+        return self._show_body()
+
+    def _collapse_group_item_id(self) -> str | None:
+        return self.item.item_id
+
+    def _state_key(self, *, focused: bool | None = None) -> tuple[Any, ...]:
+        cols = max(24, self.content_region.width or self.size.width or 80)
+        is_focused = self.has_focus if focused is None else focused
+        delta = self.item.compaction
+        return (
+            self.disclosure,
+            self._depth,
+            cols,
+            self.item.kind,
+            self.item.message,
+            self.item.count,
+            self.item.expanded,
+            delta,
+            self._show_body(),
+            self._hovered,
+            is_focused,
+            no_color_enabled(),
+            id(resolve_glyph_set()),
         )
+
+    def compose(self) -> ComposeResult:
+        self.set_class(self.has_expandable_body(), "-expandable")
+        yield ChromeStatic(
+            self._render_header(),
+            id="whisper-header",
+            classes="whisper-header multiline-chrome",
+        )
+        body_text = self._render_body() if self._show_body() else Text()
+        self._last_state_key = self._state_key()
+        yield PayloadStatic(body_text, id="whisper-body", classes="whisper-body step-body")
+
+    def on_mount(self) -> None:
+        self._sync_visibility()
+
+    def _sync_visibility(self) -> None:
+        expandable = self.has_expandable_body()
+        self.can_focus = expandable
+        if not expandable and self.has_focus:
+            self.blur()
+        self.set_class(expandable, "-expandable")
+        want_body = self._show_body()
+        self.set_class(want_body, "-open")
+        if _widget_ready(self, "#whisper-body"):
+            _set_display(self.query_one("#whisper-body", PayloadStatic), want_body)
 
     def refresh_from_item(
         self,
         item: LifecycleNoticeItem,
         *,
         disclosure: DisclosureLevel | None = None,
+        force: bool = False,
     ) -> None:
         self.item = item
         if disclosure is not None:
             self.disclosure = disclosure
-        cols = max(24, self.size.width or 80)
-        self.update(self._format(item, disclosure=self.disclosure, cols=cols))
+        if not _widget_ready(self, "#whisper-header"):
+            return
+        state_key = self._state_key()
+        if not force and state_key == self._last_state_key:
+            return
+        self._last_state_key = state_key
+        self.query_one("#whisper-header", ChromeStatic).update(self._render_header())
+        if self._show_body():
+            self.query_one("#whisper-body", PayloadStatic).update(self._render_body())
+        self._sync_visibility()
 
     @staticmethod
-    def _format(
+    def _format_lines(
         item: LifecycleNoticeItem,
         *,
         disclosure: DisclosureLevel = "calm",
         cols: int = 80,
-    ) -> Text:
+    ) -> list[Text]:
         if item.compaction is not None:
-            lines = render_compaction_notice_lines(
+            return render_compaction_notice_lines(
                 item,
                 cols=cols,
                 detail=disclosure,
                 no_color=False,
             )
-            return Text("\n").join(lines)
         g = resolve_glyph_set()
         glyph, slot = {
             "hc_notice": (g.wake, "role.peer"),
@@ -2364,7 +2487,112 @@ class LifecycleWhisperWidget(ChromeStatic):
         )
         if item.count > 1:
             out.append(f" ×{item.count}", style=resolve_style("muted"))
+        return [out]
+
+    @staticmethod
+    def _format(
+        item: LifecycleNoticeItem,
+        *,
+        disclosure: DisclosureLevel = "calm",
+        cols: int = 80,
+    ) -> Text:
+        return Text("\n").join(
+            LifecycleWhisperWidget._format_lines(item, disclosure=disclosure, cols=cols)
+        )
+
+    def _render_header(self, *, focused: bool | None = None) -> Text:
+        cols = max(24, self.content_region.width or self.size.width or 80)
+        is_focused = self.has_focus if focused is None else focused
+        has_body = self.has_expandable_body()
+        depth = self._depth
+        if self.item.compaction is None:
+            g = resolve_glyph_set()
+            glyph, slot = {
+                "hc_notice": (g.wake, "role.peer"),
+                "compaction": (g.compacted, "state.attention"),
+                "mcp_notice": (g.done_dot, "role.tool"),
+                "web": (g.attach, "role.peer"),
+                "info": (g.done_dot, "muted"),
+                "warning": (g.needs_you, "state.attention"),
+                "error": (g.fail, "state.fail"),
+            }.get(self.item.kind, (g.done_dot, "muted"))
+            msg_text = Text(
+                self.item.message,
+                style=resolve_style(
+                    "role.system"
+                    if self.item.kind == "compaction"
+                    else (slot if self.item.kind in ("warning", "error", "web") else "muted")
+                ),
+            )
+            if self.item.count > 1:
+                msg_text.append(f" ×{self.item.count}", style=resolve_style("muted"))
+            gutter_pad = " " * (depth + 1)
+            hang_w = depth + 3
+            wrapped = _wrap_cell_text(msg_text, max(8, cols - hang_w)) or [Text()]
+            out = Text()
+            for idx_ln, ln in enumerate(wrapped):
+                if idx_ln == 0:
+                    out.append(gutter_pad)
+                    out.append(f"{glyph} ", style=resolve_style(slot))
+                else:
+                    out.append("\n" + (" " * hang_w))
+                out.append_text(ln)
+            return out
+
+        inner_cols = max(16, cols - depth - 1)
+        raw_lines = self._format_lines(self.item, disclosure=self.disclosure, cols=inner_cols)
+        decorated = _decorate_step_rows(
+            raw_lines,
+            cols=cols,
+            indent=depth,
+            open_=self._show_body(),
+            has_body=has_body,
+            active=bool(has_body and (self._hovered or is_focused)),
+            focused=bool(has_body and is_focused),
+            g=resolve_glyph_set(),
+            no_color=no_color_enabled(),
+        )
+        return Text("\n").join(decorated)
+
+    def _render_body(self) -> Text:
+        cols = max(24, self.content_region.width or self.size.width or 80)
+        if self.item.compaction is None:
+            return Text()
+        summary = self._summary_text()
+        archive = self._archive_text()
+        out = Text()
+        if summary:
+            body = _render_markdown_prose_text(summary, cols=cols, no_color=False)
+            body.stylize(resolve_style("muted"))
+            out.append_text(body)
+        if archive and archive not in summary:
+            if out.plain:
+                out.append("\n")
+            out.append(f"archived: {archive}", style=resolve_style("muted"))
         return out
+
+    def toggle_expanded(self) -> None:
+        if not self.has_expandable_body():
+            return
+        self.item.expanded = not self.item.expanded
+        self.refresh_from_item(self.item, force=True)
+
+    def _handle_card_extra_key(self, event: events.Key) -> None:
+        if event.key == "c":
+            summary = self._summary_text()
+            if summary:
+                self.post_message(
+                    CopyArtifactRequested(
+                        CopyArtifact(
+                            item_id=self.item.item_id,
+                            kind="prose",
+                            label="compaction summary",
+                            content=summary,
+                            language="markdown",
+                        )
+                    )
+                )
+            event.stop()
 
 
 class TurnReceiptWidget(ChromeStatic):
@@ -2752,6 +2980,9 @@ class MinimalRollupWidget(ExpandableCard):
         background: ansi_default;
         pointer: pointer;
     }
+    MinimalRollupWidget.-continues-machinery {
+        margin: 0;
+    }
     MinimalRollupWidget:focus {
         border-left: none;
     }
@@ -2926,7 +3157,7 @@ class TranscriptTurnContainer(Vertical):
         has_any_machinery_before: dict[str, bool] = {}
         seen_machinery = False
         for i, it in enumerate(turn.items):
-            if isinstance(it, (ReasoningItem, SandboxCellItem, ToolRowItem)):
+            if isinstance(it, (ReasoningItem, SandboxCellItem, ToolRowItem, LifecycleNoticeItem)):
                 seen_machinery = True
             if isinstance(it, (SandboxCellItem, ToolRowItem)):
                 last_tool_idx = i
@@ -3094,7 +3325,9 @@ class TranscriptTurnContainer(Vertical):
         nested: bool,
         disclosure: DisclosureLevel,
     ) -> None:
-        if isinstance(widget, (SandboxCellWidget, ToolRowWidget, ReasoningWidget)):
+        if isinstance(
+            widget, (SandboxCellWidget, ToolRowWidget, ReasoningWidget, LifecycleWhisperWidget)
+        ):
             if widget.has_class("-step-nested") != nested:
                 widget.set_class(nested, "-step-nested")
                 cast("Any", widget).refresh_from_item(item, disclosure=disclosure)
@@ -3122,6 +3355,8 @@ class TranscriptTurnContainer(Vertical):
                 if w is None:
                     continue
                 self._set_step_nested(w, item, nested=False, disclosure=self.disclosure)
+                if isinstance(w, LifecycleWhisperWidget):
+                    w.set_class(False, "-after-block")
                 if isinstance(w, (SandboxCellWidget, ToolRowWidget)):
                     w.display = True
                 elif isinstance(w, ReasoningWidget) and isinstance(item, ReasoningItem):
@@ -3141,6 +3376,7 @@ class TranscriptTurnContainer(Vertical):
         idx = 0
         n_items = len(self.turn.items)
         while idx < n_items:
+            start_idx = idx
             cur = self.turn.items[idx]
             in_expanded = cur.item_id in self._expanded_minimal_groups
             if _is_group_member(cur, in_expanded_group=in_expanded):
@@ -3174,6 +3410,17 @@ class TranscriptTurnContainer(Vertical):
                         self.mount(rw, before=anchor_w)
                     else:
                         self.mount(rw)
+                continues_machinery = start_idx > 0 and isinstance(
+                    self.turn.items[start_idx - 1],
+                    (
+                        LifecycleNoticeItem,
+                        ReasoningItem,
+                        SandboxCellItem,
+                        ToolRowItem,
+                        SubagentGroupItem,
+                    ),
+                )
+                rw.set_class(continues_machinery, "-continues-machinery")
                 has_rows = rw.update_items(grp, expanded=is_expanded)
                 rw.display = has_rows or is_expanded
             else:
@@ -3182,7 +3429,7 @@ class TranscriptTurnContainer(Vertical):
         for stale_key in [k for k in self._rollup_widgets if k not in active_group_keys]:
             self._rollup_widgets.pop(stale_key).remove()
 
-        for item in self.turn.items:
+        for item_idx, item in enumerate(self.turn.items):
             w = self._widgets_by_id.get(item.item_id)
             if w is None:
                 continue
@@ -3192,6 +3439,12 @@ class TranscriptTurnContainer(Vertical):
                 nested=item.item_id in nested_item_ids,
                 disclosure=self.disclosure,
             )
+            if isinstance(w, LifecycleWhisperWidget):
+                after_block = item_idx > 0 and isinstance(
+                    self.turn.items[item_idx - 1],
+                    (UserPromptItem, AssistantProseItem, ImageBlockItem),
+                )
+                w.set_class(after_block, "-after-block")
             if item.item_id in hidden_item_ids:
                 w.display = False
             elif isinstance(w, (SandboxCellWidget, ToolRowWidget)):

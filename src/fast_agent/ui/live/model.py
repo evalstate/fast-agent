@@ -361,6 +361,7 @@ class CompactionDelta:
     strategy: str = ""
     native: bool = False
     checkpoint_bytes: int | None = None
+    summary_text: str = ""
 
 
 @dataclass(slots=True)
@@ -374,6 +375,7 @@ class LifecycleNoticeItem:
     count: int = 1
     timestamp: float = field(default_factory=time.time)
     compaction: CompactionDelta | None = None
+    expanded: bool = False
 
 
 @dataclass(slots=True)
@@ -859,4 +861,24 @@ class SessionActivityStore:
                         content=item.body,
                     )
                 )
+            elif (
+                isinstance(item, LifecycleNoticeItem)
+                and item.compaction is not None
+                and item.compaction.summary_text.strip()
+            ):
+                from fast_agent.ui.live.styles import sanitize_display_text
+
+                clean_summary = sanitize_display_text(
+                    item.compaction.summary_text, preserve_newlines=True
+                ).strip()
+                if clean_summary:
+                    artifacts.append(
+                        CopyArtifact(
+                            item_id=item.item_id,
+                            kind="prose",
+                            label="compaction summary",
+                            content=clean_summary,
+                            language="markdown",
+                        )
+                    )
         return artifacts
