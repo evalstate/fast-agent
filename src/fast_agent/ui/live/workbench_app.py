@@ -841,6 +841,7 @@ class WorkbenchApp(App[str | None]):
         self._bindings.key_to_bindings.pop("ctrl+q", None)
         self._toast_text: str = ""
         self._toast_expires_at: float = 0.0
+        self._seen_compaction_pct: tuple[int, int] | None = self.store.world.last_compaction_pct
         self._last_ctrl_c_at: float = 0.0
         self._last_ctrl_d_at: float = 0.0
         self._ctrl_x_pending: bool = False
@@ -1272,6 +1273,7 @@ class WorkbenchApp(App[str | None]):
                     self._on_terminal_hangup()
                     return
         self._tick = current_spinner_tick()
+        self._sync_compaction_toast()
         if self._toast_text and time.monotonic() >= self._toast_expires_at:
             self._toast_text = ""
             self._refresh_header_and_phase()
@@ -1289,6 +1291,20 @@ class WorkbenchApp(App[str | None]):
                 self._refresh_header_and_phase()
         else:
             self._last_wake_refresh_sec = -1
+
+    def _sync_compaction_toast(self) -> None:
+        """Announce a finished compaction once as a transient toast instead of a standing chip."""
+        compaction_pct = self.store.world.last_compaction_pct
+        if compaction_pct == self._seen_compaction_pct:
+            return
+        self._seen_compaction_pct = compaction_pct
+        if compaction_pct is None:
+            return
+        from fast_agent.ui.live.styles import ASCII_GLYPHS, resolve_glyph_set
+
+        before, after = compaction_pct
+        arrow = "->" if resolve_glyph_set() is ASCII_GLYPHS else "→"
+        self.set_toast(f"compacted {before}{arrow}{after}%", duration_s=8.0)
 
     def set_toast(self, message: str, *, duration_s: float = 2.5) -> None:
         self._toast_text = message
@@ -1671,6 +1687,7 @@ class WorkbenchApp(App[str | None]):
             toast=self._toast_text or None,
             show_startup_hints=show_startup,
             view_mode="workbench",
+            scrolled_up=not self._sticky_bottom,
         )
 
     @property

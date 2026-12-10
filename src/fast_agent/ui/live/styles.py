@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import io
+import math
 import os
 import re
 import tokenize
@@ -15,8 +16,15 @@ from rich.errors import MarkupError
 from rich.style import Style
 from rich.text import Span, Text
 
+from fast_agent.ui.context_usage_display import (
+    resolve_compaction_trigger_fraction,
+    resolve_context_severity,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Collection
+
+    from fast_agent.ui.live.model import WorldStateSnapshot
 
 type WidthTier = Literal["xs", "s", "m", "l"]
 type GlyphMode = Literal["auto", "unicode", "ascii"]
@@ -319,6 +327,81 @@ def render_context_gauge(
         cell_units = max(0, min(8, filled_units - i * 8))
         out.append(braille_steps[cell_units])
     return "".join(out)
+
+
+def resolve_world_context_pct(world: WorldStateSnapshot) -> float | None:
+    """Return context usage percent, deriving it from tokens when only the window is known."""
+    if world.context_used_pct is not None:
+        return world.context_used_pct
+    window = world.context_window_max
+    if window is not None and window > 0 and world.context_tokens_used >= 0:
+        return world.context_tokens_used / window * 100.0
+    return None
+
+
+def render_conduit_context_gauge(
+    world: WorldStateSnapshot,
+    *,
+    cells: int,
+    ascii_mode: bool = False,
+    no_color: bool | None = None,
+) -> Text:
+    """Render the idle conduit gauge: mid-row context fill plus a full-height compaction post."""
+    pct = resolve_world_context_pct(world)
+    if pct is None and world.context_window_max is None:
+        return Text(" " * cells)
+
+    safe_pct = max(0.0, min(100.0, pct or 0.0))
+    trigger_frac = resolve_compaction_trigger_fraction(
+        context_window=world.context_window_max,
+        compaction_trigger_tokens=world.compaction_trigger_tokens,
+        compaction_auto=world.compaction_auto,
+    )
+    severity = resolve_context_severity(
+        context_used_pct=pct,
+        context_tokens=world.context_tokens_used,
+        context_window=world.context_window_max,
+        compaction_trigger_tokens=world.compaction_trigger_tokens,
+        compaction_auto=world.compaction_auto,
+    )
+    if severity == "critical":
+        fill_s = post_s = resolve_style("state.fail_dim", no_color=no_color)
+    elif severity == "warn":
+        fill_s = post_s = resolve_style("state.warn_dim", no_color=no_color)
+    else:
+        fill_s = resolve_style("muted", no_color=no_color)
+        post_s = resolve_style("code.edge", no_color=no_color)
+
+    width = cells if ascii_mode else cells * 2
+    fill = 0 if safe_pct <= 0.0 else max(1, min(width, int(round(safe_pct * width / 100.0))))
+    post = min(width - 1, int(math.floor(trigger_frac * width))) if trigger_frac is not None else None
+
+    out = Text()
+    if ascii_mode:
+        for i in range(cells):
+            if i < fill:
+                out.append("=", style=fill_s)
+            elif i == post:
+                out.append("|", style=post_s)
+            else:
+                out.append(" ", style=fill_s)
+        return out
+
+    for cell in range(cells):
+        x0 = cell * 2
+        x1 = x0 + 1
+        mask = 0
+        if x0 < fill:
+            mask |= 0x06
+        if x1 < fill:
+            mask |= 0x30
+        has_fill = mask != 0
+        if x0 == post:
+            mask |= 0x47
+        elif x1 == post:
+            mask |= 0xB8
+        out.append(chr(0x2800 + mask), style=post_s if (mask and not has_fill) else fill_s)
+    return out
 
 
 def truncate_text_cells(text: Text, max_cells: int, *, ellipsis: str = "…") -> Text:

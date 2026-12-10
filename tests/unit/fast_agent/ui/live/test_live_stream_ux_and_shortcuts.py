@@ -158,9 +158,10 @@ async def test_model_shortcuts_shift_tab_f6_f7_f8_f9_ctrl_t_and_f10() -> None:
         bar0 = render_status_bar(store.world, cols=110, no_color=True).plain
         assert "TVD" not in bar0
         assert "NRM" not in bar0
-        assert "»" in bar0
-        assert "⊕" in bar0
-        assert "⇣" in bar0
+        # Off / default modes stay off the bar; glyphs appear only once enabled
+        assert "»" not in bar0
+        assert "⊕" not in bar0
+        assert "⇣" not in bar0
         # Startup dim shortcuts appear on fresh session before any turns
         startup_bar = "\n".join(vt.non_empty_lines())
         assert "? shortcuts" in startup_bar

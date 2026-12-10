@@ -590,6 +590,7 @@ class StreamSession:
         self._force_path_menu: bool = False
         self._help_open: bool = False
         self._toast_expires_at: float = 0.0
+        self._seen_compaction_pct: tuple[int, int] | None = self.store.world.last_compaction_pct
         self._history: list[str] = list(initial_history)
         self._history_idx: int | None = None
         self._history_draft: str = ""
@@ -1017,7 +1018,20 @@ class StreamSession:
         self.renderer.set_status_toast(message)
         self._toast_expires_at = (time.monotonic() + duration) if message else 0.0
 
+    def _sync_compaction_toast(self) -> None:
+        """Announce a finished compaction once as a transient toast instead of a standing chip."""
+        compaction_pct = self.store.world.last_compaction_pct
+        if compaction_pct == self._seen_compaction_pct:
+            return
+        self._seen_compaction_pct = compaction_pct
+        if compaction_pct is None:
+            return
+        before, after = compaction_pct
+        arrow = "->" if self._glyphs is ASCII_GLYPHS else "→"
+        self._flash_toast(f"compacted {before}{arrow}{after}%", duration=8.0)
+
     def _active_toast(self) -> str | None:
+        self._sync_compaction_toast()
         toast = self.renderer._status_toast
         if not toast:
             return None

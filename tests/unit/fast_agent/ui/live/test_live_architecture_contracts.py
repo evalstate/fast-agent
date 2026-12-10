@@ -302,20 +302,21 @@ def test_permanent_bottom_conduit_slot_zero_jitter() -> None:
     assert b_active.endswith("esc to interrupt")
     assert render_composer_rule(store.world, None, cols=110, tick=3, no_color=True).plain == ""
 
-    # 3. Idle with 14% context -> `▏  14%  ▕` in conduit (not duplicated on right), model column unchanged
+    # 3. Idle with 14% context -> braille gauge in conduit (no percent anywhere), model column unchanged
     store.world.phase = "idle"
     store.world.context_used_pct = 14.0
     b_ctx = render_status_bar(store.world, cols=110, glyphs=UNICODE_GLYPHS, no_color=True).plain
-    assert b_ctx.startswith("▏  14%  ▕ gemini-4-carbon")
-    assert b_ctx.count("14%") == 1
+    assert b_ctx.startswith("▏⠶⠀⠀⠀⠀⢸⠀▕ gemini-4-carbon")
+    assert "14%" not in b_ctx
     assert b_ctx.index("gemini-4-carbon") == col_fresh
 
-    # 4. Idle while awaiting hc children -> `⧗ hc` in conduit + `ctx 14%` preserved on right, model column unchanged
+    # 4. Idle while awaiting hc children -> conduit keeps the gauge, `⧗` chip sits on the right
     store.world.external_wake_active = True
     store.world.external_wake_summary = "awaiting 2 hc children"
     b_wake = render_status_bar(store.world, cols=110, glyphs=UNICODE_GLYPHS, no_color=True).plain
-    assert b_wake.startswith("▏ ⧗ hc  ▕ gemini-4-carbon")
-    assert "ctx 14%" in b_wake
+    assert b_wake.startswith("▏⠶⠀⠀⠀⠀⢸⠀▕ gemini-4-carbon")
+    assert "⧗ awaiting 2 hc children" in b_wake
+    assert "ctx 14%" not in b_wake
     assert b_wake.index("gemini-4-carbon") == col_fresh
 
 
@@ -476,7 +477,7 @@ async def test_compacting_animation_and_progress_bus_listener() -> None:
     assert frames_seen[2].startswith("▏⣤⣤⣤⣤⣤⣤⣤▕ gemini-4-carbon")
     assert frames_seen[3].startswith("▏⣀⣀⣀⣀⣀⣀⣀▕ gemini-4-carbon")
     assert frames_seen[4].startswith("▏       ▕ gemini-4-carbon")
-    assert "· compacting · in-request · 00:" in frames_seen[0]
+    assert "· compacting in-request · 00:" in frames_seen[0]
 
     ascii_bar = render_status_bar(
         store.world, cols=110, tick=0, glyphs=ASCII_GLYPHS, no_color=True

@@ -12,9 +12,13 @@ from typing import TYPE_CHECKING, Literal
 from rich.cells import cell_len
 from rich.text import Text
 
+from fast_agent.ui.context_usage_display import resolve_context_severity
 from fast_agent.ui.live.animation import current_spinner_tick, render_diffuse_cloud_frame
 from fast_agent.ui.live.model import (
+    AssistantProseItem,
+    ReasoningItem,
     SandboxCellItem,
+    SubagentGroupItem,
     ToolRowItem,
 )
 from fast_agent.ui.live.styles import (
@@ -23,9 +27,11 @@ from fast_agent.ui.live.styles import (
     GlyphSet,
     agent_identity_color,
     no_color_enabled,
+    render_conduit_context_gauge,
     render_context_gauge,
     resolve_glyph_set,
     resolve_style,
+    resolve_world_context_pct,
     truncate_text_cells,
     width_tier,
 )
@@ -322,7 +328,7 @@ def _format_bar_cache_warm(
     if rem_s is None:
         return None
     if rem_s <= 0:
-        return ("cache cold", expired_s)
+        return None
     rem_i = max(1, int(rem_s))
     if rem_i >= 3600:
         hrs = rem_i // 3600
@@ -442,10 +448,7 @@ class _StatusBarContext:
     narrow: bool
     inner_w: int
     model_label: str
-    pct_val: float | None
-    pct_clamped: int
-    ctx_str: str
-    ctx_style: Style
+    ctx_alert: tuple[str, Style] | None
     warm_token: tuple[str, Style] | None
     gauge_tokens: list[tuple[str, Style]]
     cap_mode: str
@@ -453,7 +456,6 @@ class _StatusBarContext:
     alert: tuple[str, Style] | None
     toast_token: tuple[str, Style] | None
     tdv_alert_str: str
-    disclosure: DisclosureLevel
 
 
 def _collect_gauge_tokens(
@@ -463,42 +465,35 @@ def _collect_gauge_tokens(
     no_color: bool,
     peer_s: Style,
 ) -> list[tuple[str, Style]]:
+    """Collect model gauges; mode glyphs appear only when set to a non-default / enabled state."""
     gauge_tokens: list[tuple[str, Style]] = []
     if not ascii_mode:
         r_glyph = _REASONING_GAUGE_MAP.get((world.reasoning_effort or "").casefold(), "")
-        v_glyph = _VERBOSITY_GAUGE_MAP.get((world.text_verbosity or "").casefold(), "")
+        verbosity = (world.text_verbosity or "").casefold()
+        v_glyph = (
+            _VERBOSITY_GAUGE_MAP.get(verbosity, "")
+            if verbosity not in ("", "medium", "default")
+            else ""
+        )
         if r_glyph:
             gauge_tokens.append((r_glyph, peer_s))
         if v_glyph:
             gauge_tokens.append((v_glyph, peer_s))
-    if world.service_tier_supported or world.service_tier:
-        st_val = (world.service_tier or "").casefold()
+    st_val = (world.service_tier or "").casefold()
+    if st_val in ("ultrafast", "fast", "flex"):
         st_glyph = ">>" if ascii_mode else "»"
         if st_val == "ultrafast":
             st_style = resolve_style("needs_you", no_color=no_color)
         elif st_val == "fast":
             st_style = resolve_style("state.fail", no_color=no_color)
-        elif st_val == "flex":
-            st_style = peer_s
         else:
-            st_style = resolve_style("structure", no_color=no_color)
+            st_style = peer_s
         gauge_tokens.append((st_glyph, st_style))
-    if world.web_search_supported:
-        ws_glyph = "+" if ascii_mode else "⊕"
-        ws_style = (
-            resolve_style("role.assistant", no_color=no_color)
-            if world.web_search_enabled
-            else resolve_style("structure", no_color=no_color)
-        )
-        gauge_tokens.append((ws_glyph, ws_style))
-    if world.web_fetch_supported:
-        wf_glyph = "v" if ascii_mode else "⇣"
-        wf_style = (
-            resolve_style("role.assistant", no_color=no_color)
-            if world.web_fetch_enabled
-            else resolve_style("structure", no_color=no_color)
-        )
-        gauge_tokens.append((wf_glyph, wf_style))
+    on_s = resolve_style("role.assistant", no_color=no_color)
+    if world.web_search_supported and world.web_search_enabled:
+        gauge_tokens.append(("+" if ascii_mode else "⊕", on_s))
+    if world.web_fetch_supported and world.web_fetch_enabled:
+        gauge_tokens.append(("v" if ascii_mode else "⇣", on_s))
     return gauge_tokens
 
 
@@ -532,7 +527,6 @@ def _build_status_bar_context(
     world: WorldStateSnapshot,
     *,
     cols: int,
-    disclosure: DisclosureLevel,
     toast: str | None,
     glyphs: GlyphSet | None,
     no_color: bool | None,
@@ -564,15 +558,21 @@ def _build_status_bar_context(
     }.get(world.model_source, "")
     model_label = f"{source_prefix}{raw_model_label}"
 
+    # Context lives in the idle conduit gauge and the `?` card; the bar only spells out a percent
+    # when nothing will compact automatically and the window is nearly exhausted.
     pct_val = world.context_used_pct
-    if pct_val is not None:
-        pct_clamped = max(0, min(999, int(round(pct_val))))
-        ctx_str = f"ctx {pct_clamped}%"
-        ctx_style = fail_dim_s if pct_val > 90.0 else (warn_dim_s if pct_val > 70.0 else ok_dim_s)
-    else:
-        pct_clamped = 0
-        ctx_str = ""
-        ctx_style = muted
+    ctx_alert: tuple[str, Style] | None = None
+    if pct_val is not None and not world.compaction_auto:
+        severity = resolve_context_severity(
+            context_used_pct=pct_val,
+            context_tokens=world.context_tokens_used,
+            context_window=world.context_window_max,
+            compaction_trigger_tokens=world.compaction_trigger_tokens,
+            compaction_auto=world.compaction_auto,
+        )
+        if severity == "critical":
+            pct_clamped = max(0, min(999, int(round(pct_val))))
+            ctx_alert = (f"ctx {pct_clamped}%", fail_dim_s)
 
     warm_token = _format_bar_cache_warm(world, ascii_mode=ascii_mode, no_color=is_no_color)
     gauge_tokens = _collect_gauge_tokens(
@@ -618,10 +618,7 @@ def _build_status_bar_context(
         narrow=narrow,
         inner_w=inner_w,
         model_label=model_label,
-        pct_val=pct_val,
-        pct_clamped=pct_clamped,
-        ctx_str=ctx_str,
-        ctx_style=ctx_style,
+        ctx_alert=ctx_alert,
         warm_token=warm_token,
         gauge_tokens=gauge_tokens,
         cap_mode=cap_mode,
@@ -629,7 +626,6 @@ def _build_status_bar_context(
         alert=alert,
         toast_token=toast_token,
         tdv_alert_str=_collect_tdv_alert_str(world),
-        disclosure=disclosure,
     )
 
 
@@ -654,7 +650,6 @@ def _build_steady_model(
     inc_cap: bool,
     inc_agent: bool,
     inc_gauges: bool,
-    inc_view: bool,
     inc_tdv: bool = True,
 ) -> Text:
     left = Text()
@@ -672,9 +667,6 @@ def _build_steady_model(
     if inc_tdv and ctx.tdv_alert_str:
         left.append(" ")
         left.append(ctx.tdv_alert_str, style=ctx.fail_dim_s)
-    if inc_view and ctx.disclosure != "minimal":
-        left.append(ctx.sep, style=ctx.muted)
-        left.append(ctx.disclosure, style=ctx.peer_s)
     return left
 
 
@@ -695,41 +687,57 @@ def _join_right_segments(
     return right
 
 
+def _build_state_conduit(
+    ctx: _StatusBarContext,
+    world: WorldStateSnapshot,
+    turn: TurnRecord | None,
+    *,
+    tick: int | None,
+) -> Text:
+    """Build the protected conduit: activity pulse while working, context gauge whenever idle."""
+    if world.phase != "idle":
+        pulse = _render_active_pulse(world, turn, cols=ctx.cols, tick=tick, glyphs=ctx.glyphs)
+        return _build_conduit(
+            ctx, pulse, ctx.peer_s if world.phase == "compacting" else ctx.pulse_s
+        )
+    return _build_conduit(
+        ctx,
+        render_conduit_context_gauge(
+            world, cells=ctx.inner_w, ascii_mode=ctx.ascii_mode, no_color=ctx.is_no_color
+        ),
+    )
+
+
 def _render_elicitation_status_bar(
     ctx: _StatusBarContext,
+    world: WorldStateSnapshot,
+    turn: TurnRecord | None,
     active_elicitation: ElicitationSheetRequest,
+    *,
+    tick: int | None,
 ) -> Text:
-    conduit = _build_conduit(ctx, _center_cell_str(ctx.glyphs.needs_you, ctx.inner_w), ctx.warn_s)
-
-    def _build_elicit_left(
-        *, inc_cap: bool, inc_agent: bool, inc_gauges: bool, inc_view: bool
-    ) -> Text:
-        left = conduit.copy()
-        left.append(" ")
-        left.append_text(
-            _build_steady_model(
-                ctx,
-                inc_cap=inc_cap,
-                inc_agent=inc_agent,
-                inc_gauges=inc_gauges,
-                inc_view=inc_view,
-            )
-        )
-        left.append(ctx.sep, style=ctx.muted)
-        left.append(active_elicitation.server_name, style=ctx.strong)
-        left.append(" needs input", style=ctx.muted)
-        return left
+    conduit = _build_state_conduit(ctx, world, turn, tick=tick)
+    needs_s = resolve_style("needs_you", no_color=ctx.is_no_color)
 
     compact_elicit = conduit.copy()
     compact_elicit.append(" ")
-    compact_elicit.append(active_elicitation.server_name, style=ctx.strong)
-    compact_elicit.append(" needs input", style=ctx.muted)
+    compact_elicit.append(
+        f"{ctx.glyphs.needs_you} {active_elicitation.server_name} needs input", style=needs_s
+    )
+
+    def _build_elicit_left(*, inc_cap: bool, inc_agent: bool, inc_gauges: bool) -> Text:
+        left = compact_elicit.copy()
+        left.append(ctx.sep, style=ctx.muted)
+        left.append_text(
+            _build_steady_model(ctx, inc_cap=inc_cap, inc_agent=inc_agent, inc_gauges=inc_gauges)
+        )
+        return left
 
     elicit_left_opts = [
-        _build_elicit_left(inc_cap=True, inc_agent=True, inc_gauges=True, inc_view=True),
-        _build_elicit_left(inc_cap=True, inc_agent=False, inc_gauges=True, inc_view=True),
-        _build_elicit_left(inc_cap=False, inc_agent=False, inc_gauges=True, inc_view=True),
-        _build_elicit_left(inc_cap=False, inc_agent=False, inc_gauges=False, inc_view=False),
+        _build_elicit_left(inc_cap=True, inc_agent=True, inc_gauges=True),
+        _build_elicit_left(inc_cap=True, inc_agent=False, inc_gauges=True),
+        _build_elicit_left(inc_cap=False, inc_agent=False, inc_gauges=True),
+        _build_elicit_left(inc_cap=False, inc_agent=False, inc_gauges=False),
         compact_elicit,
     ]
     elicit_right_opts: list[Text] = []
@@ -746,8 +754,8 @@ def _render_elicitation_status_bar(
             segs.append(ctx.alert)
         if inc_t and ctx.toast_token is not None:
             segs.append(ctx.toast_token)
-        if inc_c and ctx.ctx_str:
-            segs.append((ctx.ctx_str, ctx.ctx_style))
+        if inc_c and ctx.ctx_alert is not None:
+            segs.append(ctx.ctx_alert)
         elicit_right_opts.append(_join_right_segments(segs, sep=ctx.sep, muted=ctx.muted))
 
     for left_cand in elicit_left_opts:
@@ -760,24 +768,69 @@ def _render_elicitation_status_bar(
     return _fit_line(compact_elicit, ctx.cols)
 
 
+_LIVE_ROW_ITEM_TYPES = (
+    SandboxCellItem,
+    ToolRowItem,
+    SubagentGroupItem,
+    ReasoningItem,
+    AssistantProseItem,
+)
+
+
+def _has_visible_live_row(turn: TurnRecord | None, *, scrolled_up: bool) -> bool:
+    """True when the transcript tail already shows the running step right above the bar."""
+    if scrolled_up or turn is None:
+        return False
+    return any(isinstance(item, _LIVE_ROW_ITEM_TYPES) for item in turn.items)
+
+
+def _compact_step_detail(raw_detail: str, phase_word: str) -> str:
+    """Dedupe the phase detail and strip a redundant leading/trailing phase word."""
+    detail = _clean_phase_detail(raw_detail) if raw_detail else ""
+    word = phase_word.casefold()
+    changed = True
+    while changed and detail:
+        changed = False
+        folded = detail.casefold()
+        if folded == word:
+            return ""
+        if folded.startswith(f"{word} "):
+            detail = detail[len(word) :].lstrip(" ·")
+            changed = True
+        elif folded.endswith(f" {word}"):
+            detail = detail[: -len(word)].rstrip(" ·")
+            changed = True
+    return detail
+
+
 def _render_active_status_bar(
     ctx: _StatusBarContext,
     world: WorldStateSnapshot,
     turn: TurnRecord | None,
     *,
     tick: int | None,
+    scrolled_up: bool = False,
 ) -> Text:
-    pulse = _render_active_pulse(world, turn, cols=ctx.cols, tick=tick, glyphs=ctx.glyphs)
-    active_pulse_s = ctx.peer_s if world.phase == "compacting" else ctx.pulse_s
-    conduit = _build_conduit(ctx, pulse, active_pulse_s)
+    conduit = _build_state_conduit(ctx, world, turn, tick=tick)
     phase_map = {
         "responding": "writing",
         "scripting": "writing",
     }
     phase_word = phase_map.get(world.phase, world.phase)
+    now = time.monotonic()
     started = turn.started_at if turn is not None else world.phase_started_at
-    elapsed_str = _fmt_live_seconds(max(0.0, time.monotonic() - started))
-    clean_detail = _clean_phase_detail(world.phase_detail) if world.phase_detail else ""
+    turn_elapsed = max(0.0, now - started)
+    elapsed_str = _fmt_live_seconds(turn_elapsed)
+
+    # The transcript's own live row already narrates the step; only repeat it on the bar when
+    # that row does not exist yet or has scrolled out of view.
+    clean_detail = ""
+    step_str = ""
+    if not _has_visible_live_row(turn, scrolled_up=scrolled_up):
+        clean_detail = _compact_step_detail(world.phase_detail, phase_word)
+        step_elapsed = max(0.0, now - world.phase_started_at)
+        if step_elapsed >= 1.0 and abs(turn_elapsed - step_elapsed) >= 1.0:
+            step_str = _fmt_duration(step_elapsed, omit_tiny=True)
 
     def _build_active_left(
         *,
@@ -785,7 +838,6 @@ def _render_active_status_bar(
         inc_cap: bool,
         inc_agent: bool,
         inc_gauges: bool,
-        inc_view: bool,
         detail_text: str = "",
     ) -> Text:
         left = conduit.copy()
@@ -793,18 +845,15 @@ def _render_active_status_bar(
         if inc_model:
             left.append_text(
                 _build_steady_model(
-                    ctx,
-                    inc_cap=inc_cap,
-                    inc_agent=inc_agent,
-                    inc_gauges=inc_gauges,
-                    inc_view=inc_view,
+                    ctx, inc_cap=inc_cap, inc_agent=inc_agent, inc_gauges=inc_gauges
                 )
             )
             left.append(ctx.sep, style=ctx.muted)
         left.append(phase_word, style=ctx.strong)
         if detail_text:
-            left.append(ctx.sep, style=ctx.muted)
-            left.append(detail_text, style=ctx.muted)
+            left.append(f" {detail_text}", style=ctx.muted)
+        if step_str:
+            left.append(f" {step_str}", style=ctx.muted)
         left.append(f"{ctx.sep}{elapsed_str}", style=ctx.muted)
         return left
 
@@ -825,8 +874,8 @@ def _render_active_status_bar(
             and not (inc_toast and ctx.toast_token)
         ):
             segs.append((esc_hint, ctx.muted))
-        if inc_ctx and ctx.ctx_str:
-            segs.append((ctx.ctx_str, ctx.ctx_style))
+        if inc_ctx and ctx.ctx_alert is not None:
+            segs.append(ctx.ctx_alert)
         return _join_right_segments(segs, sep=ctx.sep, muted=ctx.muted)
 
     active_right_opts = [
@@ -840,20 +889,15 @@ def _render_active_status_bar(
         Text(),
     ]
     active_left_specs = (
-        (True, True, True, True, True),
-        (True, True, False, True, True),
-        (True, False, False, True, True),
-        (True, False, False, False, True),
-        (True, False, False, False, False),
-        (False, False, False, False, False),
+        (True, True, True, True),
+        (True, True, False, True),
+        (True, False, False, True),
+        (True, False, False, False),
+        (False, False, False, False),
     )
-    for inc_m, inc_c, inc_a, inc_g, inc_v in active_left_specs:
+    for inc_m, inc_c, inc_a, inc_g in active_left_specs:
         base_left = _build_active_left(
-            inc_model=inc_m,
-            inc_cap=inc_c,
-            inc_agent=inc_a,
-            inc_gauges=inc_g,
-            inc_view=inc_v,
+            inc_model=inc_m, inc_cap=inc_c, inc_agent=inc_a, inc_gauges=inc_g
         )
         for right_cand in active_right_opts:
             need = cell_len(base_left.plain) + (
@@ -861,7 +905,7 @@ def _render_active_status_bar(
             )
             if need <= ctx.cols:
                 if clean_detail:
-                    detail_budget = ctx.cols - need - cell_len(ctx.sep)
+                    detail_budget = ctx.cols - need - 1
                     if detail_budget >= 6:
                         trimmed_detail = truncate_text_cells(
                             Text(clean_detail), detail_budget
@@ -871,7 +915,6 @@ def _render_active_status_bar(
                             inc_cap=inc_c,
                             inc_agent=inc_a,
                             inc_gauges=inc_g,
-                            inc_view=inc_v,
                             detail_text=trimmed_detail,
                         )
                 return _join_left_right(base_left, right_cand, cols=ctx.cols)
@@ -879,72 +922,38 @@ def _render_active_status_bar(
     if ctx.toast_token is not None:
         return _fit_line(Text(ctx.toast_token[0], style=ctx.toast_token[1]), ctx.cols)
     return _fit_line(
-        _build_active_left(
-            inc_model=False, inc_cap=False, inc_agent=False, inc_gauges=False, inc_view=False
-        ),
+        _build_active_left(inc_model=False, inc_cap=False, inc_agent=False, inc_gauges=False),
         ctx.cols,
     )
 
 
-def _build_idle_conduit_and_wake(
+def _build_idle_wake_tokens(
     ctx: _StatusBarContext,
     world: WorldStateSnapshot,
-) -> tuple[Text, bool, tuple[str, Style] | None]:
+) -> tuple[tuple[str, Style] | None, tuple[str, Style] | None, tuple[str, Style] | None]:
+    """Return right-zone ``(wake_full, wake_compact, background_chip)`` tokens for the idle bar.
+
+    These badges never enter the conduit: it is reserved for the context gauge while idle.
+    """
     g = ctx.glyphs
     running_bg = sum(1 for t in world.background_tasks.values() if t.state == "running")
-    wake_token: tuple[str, Style] | None = None
-    if world.external_wake_active or running_bg > 0:
-        if world.external_wake_active:
-            summary_raw = (world.external_wake_summary or "").strip()
-            wait_count = world.external_wake_count if world.external_wake_count > 0 else running_bg
-            if wait_count > 0 and not ctx.narrow:
-                candidate_inner = f"{g.queued} {wait_count}"
-                raw_inner = (
-                    candidate_inner if cell_len(candidate_inner) <= ctx.inner_w else g.queued
-                )
-            elif (
-                "hc" in summary_raw.casefold()
-                and not ctx.narrow
-                and cell_len(f"{g.queued} hc") <= ctx.inner_w
-            ):
-                raw_inner = f"{g.queued} hc"
-            else:
-                raw_inner = g.queued
-            elapsed_wait = (
-                _format_wait_elapsed(max(0.0, time.monotonic() - world.external_wake_since))
-                if world.external_wake_since is not None
-                else ""
-            )
-            if summary_raw and elapsed_wait:
-                wake_label = f"{summary_raw}{ctx.sep}{elapsed_wait}"
-            elif summary_raw:
-                wake_label = summary_raw
-            elif elapsed_wait and wait_count > 0:
-                wake_label = f"{g.queued} {wait_count}{ctx.sep}{elapsed_wait}"
-            elif elapsed_wait:
-                wake_label = f"{g.queued} {elapsed_wait}"
-            else:
-                wake_label = ""
-            if wake_label:
-                wake_token = (wake_label, ctx.peer_s)
-        else:
-            raw_inner = f"{g.background} {running_bg}"
-        centered_inner = _center_cell_str(raw_inner, ctx.inner_w)
-        if world.external_wake_active and raw_inner.startswith(g.queued):
-            idx_q = centered_inner.find(g.queued)
-            conduit_inner = Text()
-            conduit_inner.append(centered_inner[:idx_q])
-            conduit_inner.append(g.queued, style=ctx.muted)
-            conduit_inner.append(centered_inner[idx_q + len(g.queued) :], style=ctx.peer_s)
-            return _build_conduit(ctx, conduit_inner), False, wake_token
-        return _build_conduit(ctx, centered_inner, ctx.peer_s), False, wake_token
-    if ctx.pct_val is not None:
-        pct_str = f"{ctx.pct_clamped}%"
-        idle_inner = (
-            _center_cell_str(pct_str, ctx.inner_w) if cell_len(pct_str) <= ctx.inner_w else pct_str
-        )
-        return _build_conduit(ctx, idle_inner, ctx.ctx_style), True, None
-    return _build_conduit(ctx, " " * ctx.inner_w, ctx.muted), True, None
+    if not world.external_wake_active:
+        bg_chip = (f"{g.background} {running_bg}", ctx.peer_s) if running_bg > 0 else None
+        return None, None, bg_chip
+
+    wait_count = world.external_wake_count if world.external_wake_count > 0 else running_bg
+    summary = (world.external_wake_summary or "").strip().removeprefix(g.queued).strip()
+    elapsed_wait = (
+        _format_wait_elapsed(max(0.0, time.monotonic() - world.external_wake_since))
+        if world.external_wake_since is not None
+        else ""
+    )
+    compact_label = f"{g.queued} {wait_count}" if wait_count > 0 else g.queued
+    parts = [summary or (str(wait_count) if wait_count > 0 else ""), elapsed_wait]
+    body = ctx.sep.join(part for part in parts if part)
+    wake_label = f"{g.queued} {body}" if body else compact_label
+    wake_compact = (compact_label, ctx.peer_s) if compact_label != wake_label else None
+    return (wake_label, ctx.peer_s), wake_compact, None
 
 
 def _render_idle_status_bar(
@@ -952,10 +961,10 @@ def _render_idle_status_bar(
     world: WorldStateSnapshot,
     *,
     show_startup_hints: bool,
-    show_nav_hint: bool | None,
     view_mode: Literal["stream", "workbench"],
 ) -> Text:
-    idle_conduit, ctx_in_conduit, wake_token = _build_idle_conduit_and_wake(ctx, world)
+    idle_conduit = _build_state_conduit(ctx, world, None, tick=None)
+    wake_token, wake_compact, bg_chip = _build_idle_wake_tokens(ctx, world)
 
     ctrl_o_label = "ctrl+o stream" if view_mode == "workbench" else "ctrl+o screen"
     startup_tiers = (
@@ -967,20 +976,6 @@ def _render_idle_status_bar(
         if show_startup_hints and not ctx.toast_token and not ctx.alert
         else []
     )
-    want_nav_hint = (
-        (view_mode == "workbench" and not show_startup_hints)
-        if show_nav_hint is None
-        else show_nav_hint
-    )
-    nav_hint_label = "tab up transcript" if ctx.ascii_mode else "tab ↑ transcript"
-    nav_hint_text = (
-        nav_hint_label
-        if want_nav_hint and not show_startup_hints and not ctx.toast_token and not ctx.alert
-        else ""
-    )
-    nav_hint_s = resolve_style("structure", no_color=ctx.is_no_color) + ctx.muted
-
-    show_right_ctx = not ctx_in_conduit
 
     attach_base: tuple[str, Style] | None = None
     attach_full: tuple[str, Style] | None = None
@@ -998,21 +993,11 @@ def _render_idle_status_bar(
             (f"{att_lbl} !mime", att_sty) if world.draft_attachment_questionable else attach_base
         )
 
-    compact_chip: Text | None = None
-    if world.last_compaction_pct is not None and world.phase == "idle":
-        b_pct, a_pct = world.last_compaction_pct
-        c_arrow = "->" if ctx.ascii_mode else "→"
-        a_sty = ctx.fail_dim_s if a_pct > 90 else (ctx.warn_dim_s if a_pct > 70 else ctx.ok_dim_s)
-        compact_chip = Text()
-        compact_chip.append(f"compacted {b_pct}{c_arrow}", style=ctx.muted)
-        compact_chip.append(f"{a_pct}%", style=a_sty)
-
     def _build_left(
         *,
         inc_cap: bool,
         inc_agent: bool,
         inc_gauges: bool,
-        inc_view: bool,
         inc_tdv: bool = True,
     ) -> Text:
         left = idle_conduit.copy()
@@ -1023,7 +1008,6 @@ def _render_idle_status_bar(
                 inc_cap=inc_cap,
                 inc_agent=inc_agent,
                 inc_gauges=inc_gauges,
-                inc_view=inc_view,
                 inc_tdv=inc_tdv,
             )
         )
@@ -1034,13 +1018,11 @@ def _render_idle_status_bar(
         inc_alert: bool,
         inc_toast: bool,
         startup_hint: str,
-        inc_nav: bool = False,
         inc_attach: bool = True,
         inc_attach_mime: bool = True,
         inc_wake: bool,
+        compact_wake: bool = False,
         inc_warm: bool,
-        inc_compact: bool = True,
-        inc_ctx: bool,
         inc_qmark: bool,
     ) -> Text:
         segments: list[Text | tuple[str, Style]] = []
@@ -1054,202 +1036,108 @@ def _render_idle_status_bar(
             )
         if startup_hint:
             segments.append((startup_hint, ctx.muted))
-        if inc_nav and nav_hint_text and not startup_hint:
-            segments.append((nav_hint_text, nav_hint_s))
         if inc_wake and wake_token is not None:
-            segments.append(wake_token)
+            segments.append(wake_compact if (compact_wake and wake_compact) else wake_token)
+        # The background-shell chip is ambient: it leaves with cache warmth under width pressure.
+        if inc_warm and bg_chip is not None:
+            segments.append(bg_chip)
         if inc_warm and ctx.warm_token is not None:
             segments.append(ctx.warm_token)
-        if inc_compact and compact_chip is not None:
-            segments.append(compact_chip)
-        if inc_ctx and show_right_ctx and ctx.ctx_str:
-            segments.append((ctx.ctx_str, ctx.ctx_style))
+        if ctx.ctx_alert is not None:
+            segments.append(ctx.ctx_alert)
         if inc_qmark and not startup_hint:
             segments.append(("?", ctx.muted))
         return _join_right_segments(segments, sep=ctx.sep, muted=ctx.muted)
 
     right_options: list[Text] = []
-    if startup_tiers:
-        for hint_str in startup_tiers:
-            right_options.extend(
-                [
-                    _build_right(
-                        inc_alert=False,
-                        inc_toast=False,
-                        startup_hint=hint_str,
-                        inc_wake=True,
-                        inc_warm=True,
-                        inc_ctx=True,
-                        inc_qmark=False,
-                    ),
-                    _build_right(
-                        inc_alert=False,
-                        inc_toast=False,
-                        startup_hint=hint_str,
-                        inc_wake=True,
-                        inc_warm=False,
-                        inc_compact=False,
-                        inc_ctx=True,
-                        inc_qmark=False,
-                    ),
-                    _build_right(
-                        inc_alert=False,
-                        inc_toast=False,
-                        startup_hint=hint_str,
-                        inc_attach_mime=False,
-                        inc_wake=False,
-                        inc_warm=False,
-                        inc_compact=False,
-                        inc_ctx=True,
-                        inc_qmark=False,
-                    ),
-                ]
-            )
-    if nav_hint_text:
-        right_options.append(
-            _build_right(
-                inc_alert=True,
-                inc_toast=True,
-                startup_hint="",
-                inc_nav=True,
-                inc_wake=True,
-                inc_warm=True,
-                inc_ctx=True,
-                inc_qmark=True,
-            )
+
+    def _add_right(
+        *,
+        inc_alert: bool,
+        inc_toast: bool,
+        startup_hint: str,
+        inc_attach: bool = True,
+        inc_attach_mime: bool = True,
+        inc_wake: bool,
+        inc_warm: bool,
+        inc_qmark: bool,
+    ) -> None:
+        """Queue a right-zone candidate, then its compact-wake fallback once warmth is dropped."""
+        compact_modes = (
+            (False, True) if inc_wake and not inc_warm and wake_compact is not None else (False,)
         )
-    right_options.extend(
-        [
-            _build_right(
-                inc_alert=True,
-                inc_toast=True,
-                startup_hint="",
-                inc_wake=True,
-                inc_warm=True,
-                inc_ctx=True,
-                inc_qmark=True,
-            ),
-            _build_right(
-                inc_alert=True,
-                inc_toast=True,
-                startup_hint="",
-                inc_wake=True,
-                inc_warm=True,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=True,
-            ),
-            _build_right(
-                inc_alert=True,
-                inc_toast=True,
-                startup_hint="",
-                inc_wake=True,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=True,
-            ),
-            _build_right(
-                inc_alert=True,
-                inc_toast=True,
-                startup_hint="",
-                inc_attach_mime=False,
-                inc_wake=False,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=True,
-            ),
-            _build_right(
-                inc_alert=True,
-                inc_toast=bool(not ctx.alert),
-                startup_hint="",
-                inc_attach_mime=False,
-                inc_wake=True,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=False,
-            ),
-            _build_right(
-                inc_alert=True,
-                inc_toast=bool(not ctx.alert),
-                startup_hint="",
-                inc_attach_mime=False,
-                inc_wake=False,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=False,
-            ),
-            _build_right(
-                inc_alert=False,
-                inc_toast=True,
-                startup_hint="",
-                inc_attach=False,
-                inc_wake=False,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=False,
-            ),
-            _build_right(
-                inc_alert=False,
-                inc_toast=False,
-                startup_hint="",
-                inc_attach=False,
-                inc_wake=True,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=False,
-            ),
-            _build_right(
-                inc_alert=False,
-                inc_toast=False,
-                startup_hint="",
-                inc_attach=True,
-                inc_attach_mime=False,
-                inc_wake=False,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=True,
-            ),
-            _build_right(
-                inc_alert=False,
-                inc_toast=False,
-                startup_hint="",
-                inc_attach=False,
-                inc_wake=False,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=True,
-            ),
-            _build_right(
-                inc_alert=False,
-                inc_toast=False,
-                startup_hint="",
-                inc_attach=False,
-                inc_wake=False,
-                inc_warm=False,
-                inc_compact=False,
-                inc_ctx=True,
-                inc_qmark=False,
-            ),
-        ]
-    )
+        for compact_wake in compact_modes:
+            right_options.append(
+                _build_right(
+                    inc_alert=inc_alert,
+                    inc_toast=inc_toast,
+                    startup_hint=startup_hint,
+                    inc_attach=inc_attach,
+                    inc_attach_mime=inc_attach_mime,
+                    inc_wake=inc_wake,
+                    compact_wake=compact_wake,
+                    inc_warm=inc_warm,
+                    inc_qmark=inc_qmark,
+                )
+            )
+
+    for hint_str in startup_tiers:
+        _add_right(
+            inc_alert=False,
+            inc_toast=False,
+            startup_hint=hint_str,
+            inc_wake=True,
+            inc_warm=True,
+            inc_qmark=False,
+        )
+        _add_right(
+            inc_alert=False,
+            inc_toast=False,
+            startup_hint=hint_str,
+            inc_wake=True,
+            inc_warm=False,
+            inc_qmark=False,
+        )
+        _add_right(
+            inc_alert=False,
+            inc_toast=False,
+            startup_hint=hint_str,
+            inc_attach_mime=False,
+            inc_wake=False,
+            inc_warm=False,
+            inc_qmark=False,
+        )
+
+    # (alert, toast, attach, attach_mime, wake, warm, qmark), most to least informative.
+    for inc_al, inc_to, inc_at, inc_mime, inc_wk, inc_wm, inc_q in (
+        (True, True, True, True, True, True, True),
+        (True, True, True, True, True, False, True),
+        (True, True, True, False, False, False, True),
+        (True, bool(not ctx.alert), True, False, True, False, False),
+        (True, bool(not ctx.alert), True, False, False, False, False),
+        (False, True, False, True, False, False, False),
+        (False, False, False, True, True, False, False),
+        (False, False, True, False, False, False, True),
+        (False, False, False, True, False, False, True),
+        (False, False, False, True, False, False, False),
+    ):
+        _add_right(
+            inc_alert=inc_al,
+            inc_toast=inc_to,
+            startup_hint="",
+            inc_attach=inc_at,
+            inc_attach_mime=inc_mime,
+            inc_wake=inc_wk,
+            inc_warm=inc_wm,
+            inc_qmark=inc_q,
+        )
 
     left_options = [
-        _build_left(inc_cap=True, inc_agent=True, inc_gauges=True, inc_view=True, inc_tdv=True),
-        _build_left(inc_cap=True, inc_agent=False, inc_gauges=True, inc_view=True, inc_tdv=True),
-        _build_left(inc_cap=False, inc_agent=False, inc_gauges=True, inc_view=True, inc_tdv=True),
-        _build_left(inc_cap=False, inc_agent=False, inc_gauges=False, inc_view=True, inc_tdv=True),
-        _build_left(inc_cap=False, inc_agent=False, inc_gauges=False, inc_view=False, inc_tdv=True),
-        _build_left(
-            inc_cap=False, inc_agent=False, inc_gauges=False, inc_view=False, inc_tdv=False
-        ),
+        _build_left(inc_cap=True, inc_agent=True, inc_gauges=True),
+        _build_left(inc_cap=True, inc_agent=False, inc_gauges=True),
+        _build_left(inc_cap=False, inc_agent=False, inc_gauges=True),
+        _build_left(inc_cap=False, inc_agent=False, inc_gauges=False),
+        _build_left(inc_cap=False, inc_agent=False, inc_gauges=False, inc_tdv=False),
     ]
 
     for left_cand in left_options:
@@ -1278,28 +1166,27 @@ def render_status_bar(
     show_startup_hints: bool = False,
     show_nav_hint: bool | None = None,
     view_mode: Literal["stream", "workbench"] = "stream",
+    scrolled_up: bool = False,
     glyphs: GlyphSet | None = None,
     no_color: bool | None = None,
 ) -> Text:
     """Render fast-agent's ultra-quiet signal-only 1-line ANSI-16 bottom status bar."""
-    _ = multiline
+    _ = (multiline, disclosure, show_nav_hint)
     ctx = _build_status_bar_context(
         world,
         cols=cols,
-        disclosure=disclosure,
         toast=toast,
         glyphs=glyphs,
         no_color=no_color,
     )
     if active_elicitation is not None:
-        return _render_elicitation_status_bar(ctx, active_elicitation)
+        return _render_elicitation_status_bar(ctx, world, turn, active_elicitation, tick=tick)
     if world.phase != "idle":
-        return _render_active_status_bar(ctx, world, turn, tick=tick)
+        return _render_active_status_bar(ctx, world, turn, tick=tick, scrolled_up=scrolled_up)
     return _render_idle_status_bar(
         ctx,
         world,
         show_startup_hints=show_startup_hints,
-        show_nav_hint=show_nav_hint,
         view_mode=view_mode,
     )
 
@@ -1402,6 +1289,18 @@ def render_shortcuts_card(
             )
             env_row.append(names, style=st)
             env_row.append(" -> /mcp" if ascii_mode else " → /mcp", style=muted)
+
+    ctx_pct = resolve_world_context_pct(world)
+    if ctx_pct is not None:
+        _env_sep()
+        ctx_txt = f"ctx: {ctx_pct:.0f}%"
+        window = world.context_window_max or 0
+        if world.context_tokens_used > 0 and window > 0:
+            detail = f"{_fmt_tokens(world.context_tokens_used)}/{_fmt_tokens(window)}"
+            if world.compaction_trigger_tokens:
+                detail += f", compacts at {_fmt_tokens(world.compaction_trigger_tokens)}"
+            ctx_txt += f" ({detail})"
+        env_row.append(ctx_txt, style=muted)
 
     if world.capabilities.strip():
         _env_sep()

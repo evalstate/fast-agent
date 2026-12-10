@@ -746,11 +746,11 @@ async def test_shift_tab_and_scroll_focus_never_hang_composer_typing() -> None:
         await pilot.pause()
         assert tiers == ["fast"]
 
-        # Scoped toast on single #keybar preserves model anchor on left AND ctx 1% on right!
+        # Scoped toast on single #keybar preserves the model anchor on the left
         bar_rendered = str(app.query_one("#keybar", ChromeStatic).render())
         assert "gpt-6.2-sol" in bar_rendered
         assert "service tier: fast" in bar_rendered
-        assert "1%" in bar_rendered
+        assert "1%" not in bar_rendered
 
         # Even if #transcript-scroll gets focused again, typing printable chars goes straight to composer!
         app.query_one("#transcript-scroll", VerticalScroll).focus()
@@ -772,7 +772,7 @@ async def test_shift_tab_and_scroll_focus_never_hang_composer_typing() -> None:
         await pilot.pause(0.05)
         wide_bar = str(app.query_one("#keybar", ChromeStatic).render())
         assert len(wide_bar) > len(narrow_bar)
-        assert "1%" in wide_bar
+        assert "1%" not in wide_bar
 
 
 @pytest.mark.asyncio
@@ -1595,8 +1595,8 @@ async def test_single_bar_startup_dim_shortcuts_mcp_alerts_and_live_keymap_card(
     )
 
     running_t = render_status_bar(store.world, cols=110, show_startup_hints=False, no_color=True)
-    assert "20%" in running_t.plain
-    assert "020%" not in running_t.plain
+    assert running_t.plain.startswith("▏⠶⠆⠀⠀⠀⢸⠀▕ ")
+    assert "20%" not in running_t.plain
     assert running_t.plain.endswith("?")
 
     # Unhealthy MCP server surfaces by name on the single bar!
@@ -1918,7 +1918,7 @@ async def test_wrapped_user_prompt_rail_hc_subagent_rollup_and_cache_warmth() ->
     w_reducer.sync_world_from_provider(fake_provider, "agent")
     bar_warm = render_status_bar(w_store.world, cols=100, no_color=False)
     assert "cache 4:1" in bar_warm.plain
-    assert "12%" in bar_warm.plain
+    assert "12%" not in bar_warm.plain
     c_idx = bar_warm.plain.index("cache ")
     assert any(
         sp.start <= c_idx < sp.end and bool(getattr(sp.style, "dim", False))
@@ -1936,12 +1936,8 @@ async def test_wrapped_user_prompt_rail_hc_subagent_rollup_and_cache_warmth() ->
     )
     w_reducer.sync_world_from_provider(fake_provider, "agent")
     bar_cold = render_status_bar(w_store.world, cols=100, no_color=False)
-    assert "cache cold" in bar_cold.plain
-    cold_idx = bar_cold.plain.index("cache cold")
-    assert any(
-        sp.start <= cold_idx < sp.end and bool(getattr(sp.style, "dim", False))
-        for sp in bar_cold.spans
-    )
+    # A lapsed cache is simply absent: only warmth is worth a chip
+    assert "cache" not in bar_cold.plain
 
     fake_status_box[0] = WarmStatus(
         state="active",

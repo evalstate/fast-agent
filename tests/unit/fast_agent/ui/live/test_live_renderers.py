@@ -416,7 +416,7 @@ def test_markdown_gfm_tables_alignment_and_narrow_reflow() -> None:
 
 
 def test_status_bar_cache_warmth_and_context_use_dim_semantic_colors() -> None:
-    """Cache warmth indicator and context usage use dim green/yellow/red semantics."""
+    """Cache warmth uses dim green/yellow; context shows as the conduit gauge, never `ctx N%`."""
     import time
 
     from fast_agent.ui.live.model import WorldStateSnapshot
@@ -431,7 +431,7 @@ def test_status_bar_cache_warmth_and_context_use_dim_semantic_colors() -> None:
 
     now = time.time()
 
-    # 1. Warm cache + low context -> both dim green
+    # 1. Warm cache -> dim green; low context -> muted conduit gauge, no percent on the bar
     w_warm = WorldStateSnapshot(
         model="claude-sonnet-4-6",
         context_used_pct=25.0,
@@ -440,17 +440,15 @@ def test_status_bar_cache_warmth_and_context_use_dim_semantic_colors() -> None:
     )
     bar_warm = render_status_bar(w_warm, cols=100, no_color=False)
     warm_sty = _span_style_at(bar_warm, "cache ")
-    ctx_low_sty = _span_style_at(bar_warm, "25%")
+    assert "25%" not in bar_warm.plain
+    ctx_low_sty = _span_style_at(bar_warm, "⠶")
     assert (
         getattr(warm_sty, "dim", False)
         and getattr(getattr(warm_sty, "color", None), "name", None) == "green"
     )
-    assert (
-        getattr(ctx_low_sty, "dim", False)
-        and getattr(getattr(ctx_low_sty, "color", None), "name", None) == "green"
-    )
+    assert getattr(ctx_low_sty, "dim", False) and getattr(ctx_low_sty, "color", None) is None
 
-    # 2. Missed cache + warning context (>70%) -> both dim yellow
+    # 2. Missed cache + context near the compaction trigger -> both dim yellow
     w_miss = WorldStateSnapshot(
         model="claude-sonnet-4-6",
         context_used_pct=78.0,
@@ -459,7 +457,8 @@ def test_status_bar_cache_warmth_and_context_use_dim_semantic_colors() -> None:
     )
     bar_miss = render_status_bar(w_miss, cols=100, no_color=False)
     miss_sty = _span_style_at(bar_miss, "warm miss")
-    ctx_mid_sty = _span_style_at(bar_miss, "78%")
+    assert "78%" not in bar_miss.plain
+    ctx_mid_sty = _span_style_at(bar_miss, "⠶")
     assert (
         getattr(miss_sty, "dim", False)
         and getattr(getattr(miss_sty, "color", None), "name", None) == "yellow"
@@ -469,7 +468,7 @@ def test_status_bar_cache_warmth_and_context_use_dim_semantic_colors() -> None:
         and getattr(getattr(ctx_mid_sty, "color", None), "name", None) == "yellow"
     )
 
-    # 3. Expired cache ("cache cold") + critical context (>90%) -> both dim red
+    # 3. Expired cache says nothing at all; context past the trigger -> dim red gauge
     w_cold = WorldStateSnapshot(
         model="claude-sonnet-4-6",
         context_used_pct=94.0,
@@ -477,25 +476,23 @@ def test_status_bar_cache_warmth_and_context_use_dim_semantic_colors() -> None:
         cache_warm_lapses_at=now - 10.0,
     )
     bar_cold = render_status_bar(w_cold, cols=100, no_color=False)
-    cold_sty = _span_style_at(bar_cold, "cache cold")
-    ctx_high_sty = _span_style_at(bar_cold, "94%")
-    assert (
-        getattr(cold_sty, "dim", False)
-        and getattr(getattr(cold_sty, "color", None), "name", None) == "red"
-    )
+    assert "cache" not in bar_cold.plain
+    assert "94%" not in bar_cold.plain
+    ctx_high_sty = _span_style_at(bar_cold, "⠶")
     assert (
         getattr(ctx_high_sty, "dim", False)
         and getattr(getattr(ctx_high_sty, "color", None), "name", None) == "red"
     )
 
-    # 4. During active streaming on tighter widths, ctx% stays visible by dropping `esc to interrupt` first
+    # 4. Active streaming never spends bar width on a healthy `ctx N%`
     w_stream = WorldStateSnapshot(
         model="google/gemini-3-flash",
         phase="responding",
         context_used_pct=42.0,
     )
     bar_stream = render_status_bar(w_stream, cols=68, no_color=True)
-    assert "ctx 42%" in bar_stream.plain
+    assert "ctx" not in bar_stream.plain
+    assert "esc stop" in bar_stream.plain
 
 
 def test_minimal_rollup_chevron_handles_unicode_ascii_and_ansi16_bounds() -> None:
@@ -740,7 +737,7 @@ def test_minimal_peer_row_unicode_ascii_and_ansi16_bounds() -> None:
 
 
 def test_status_bar_waiting_count_elapsed_and_revert() -> None:
-    """Idle waiting conduit shows `⧗ <count>` + elapsed duration and reverts cleanly when done."""
+    """Idle waiting shows a right-zone `⧗ <summary> · <elapsed>` chip and reverts cleanly when done."""
     import time
 
     from fast_agent.ui.live.controller import _project_external_wake
@@ -761,9 +758,9 @@ def test_status_bar_waiting_count_elapsed_and_revert() -> None:
         external_wake_since=now_mono - 45.2,
     )
     bar_sec = render_status_bar(w_sec, cols=100, glyphs=UNICODE_GLYPHS, no_color=False)
-    assert "⧗ 2" in bar_sec.plain
-    assert "w1, w2 · 45s" in bar_sec.plain
-    assert "ctx 25%" in bar_sec.plain
+    assert bar_sec.plain.startswith("▏⠶⠶⠀⠀⠀⢸⠀▕ ")
+    assert "⧗ w1, w2 · 45s" in bar_sec.plain
+    assert "ctx 25%" not in bar_sec.plain
 
     # 2. Active external wake with count=1 and 1m12s elapsed (72s)
     w_min = WorldStateSnapshot(
@@ -775,10 +772,9 @@ def test_status_bar_waiting_count_elapsed_and_revert() -> None:
         external_wake_since=now_mono - 72.2,
     )
     bar_min = render_status_bar(w_min, cols=100, glyphs=UNICODE_GLYPHS, no_color=False)
-    assert "⧗ 1" in bar_min.plain
-    assert "2 hc · 1m12s" in bar_min.plain
+    assert "⧗ 2 hc · 1m12s" in bar_min.plain
 
-    # 3. Count == 0 or narrow width falls back to bare `⧗` in conduit
+    # 3. Count == 0 omits the count; narrow width falls back to the compact `⧗ <count>` chip
     w_zero = WorldStateSnapshot(
         model="claude-sonnet-4-6",
         external_wake_active=True,
@@ -789,14 +785,14 @@ def test_status_bar_waiting_count_elapsed_and_revert() -> None:
     bar_zero = render_status_bar(w_zero, cols=80, glyphs=UNICODE_GLYPHS, no_color=True)
     assert "⧗" in bar_zero.plain
     assert "⧗ 0" not in bar_zero.plain
-    assert "12s" in bar_zero.plain
+    assert "⧗ 12s" in bar_zero.plain
 
-    bar_narrow = render_status_bar(w_sec, cols=40, glyphs=UNICODE_GLYPHS, no_color=True)
-    assert "⧗" in bar_narrow.plain
-    assert "⧗ 2" not in bar_narrow.plain
-    assert cell_len(bar_narrow.plain) <= 40
+    bar_narrow = render_status_bar(w_sec, cols=34, glyphs=UNICODE_GLYPHS, no_color=True)
+    assert "⧗ 2" in bar_narrow.plain
+    assert "w1, w2" not in bar_narrow.plain
+    assert cell_len(bar_narrow.plain) <= 34
 
-    # 4. Reverts cleanly to context % conduit when external_wake_active=False
+    # 4. Reverts cleanly (conduit gauge unchanged) when external_wake_active=False
     w_done = WorldStateSnapshot(
         model="claude-sonnet-4-6",
         context_used_pct=25.0,
@@ -807,7 +803,7 @@ def test_status_bar_waiting_count_elapsed_and_revert() -> None:
     )
     bar_done = render_status_bar(w_done, cols=100, glyphs=UNICODE_GLYPHS, no_color=True)
     assert "⧗" not in bar_done.plain
-    assert "25%" in bar_done.plain
+    assert bar_done.plain.startswith("▏⠶⠶⠀⠀⠀⢸⠀▕ ")
 
     # 5. Controller projection tracks count, monotonic since, and store notifications
     store = SessionActivityStore()
@@ -850,8 +846,8 @@ def test_status_bar_waiting_count_elapsed_and_revert() -> None:
             assert cell_len(_strip_ansi(ansi_lines[0])) <= cols
 
 
-def test_status_bar_idle_dim_tab_navigation_hint_and_narrow_omission() -> None:
-    """Workbench idle status bar shows a very dim `[Tab] to navigate` hint when space permits."""
+def test_status_bar_idle_omits_tab_navigation_hint() -> None:
+    """The idle bar never carries the `tab ↑ transcript` hint: it lives in startup hints and `?`."""
     import time
 
     from fast_agent.ui.live.model import WorldStateSnapshot
@@ -864,7 +860,7 @@ def test_status_bar_idle_dim_tab_navigation_hint_and_narrow_omission() -> None:
         cache_warm_lapses_at=time.time() + 180.0,
     )
 
-    # 1. Workbench idle (not startup-empty) renders very dim `[Tab] to navigate`
+    # 1. Workbench idle (not startup-empty) keeps cache warmth and `?` without a nav hint
     bar_wb = render_status_bar(
         world,
         cols=100,
@@ -873,14 +869,9 @@ def test_status_bar_idle_dim_tab_navigation_hint_and_narrow_omission() -> None:
         glyphs=UNICODE_GLYPHS,
         no_color=False,
     )
-    assert "tab ↑ transcript" in bar_wb.plain
+    assert "tab ↑ transcript" not in bar_wb.plain
     assert "cache " in bar_wb.plain
     assert bar_wb.plain.endswith("?")
-    hint_idx = bar_wb.plain.index("tab ↑ transcript")
-    assert any(
-        sp.start <= hint_idx < sp.end and bool(getattr(sp.style, "dim", False))
-        for sp in bar_wb.spans
-    )
 
     # 2. Startup-empty workbench keeps startup hints instead of nav hint
     bar_startup = render_status_bar(
@@ -903,7 +894,7 @@ def test_status_bar_idle_dim_tab_navigation_hint_and_narrow_omission() -> None:
     )
     assert "tab ↑ transcript" not in bar_stream.plain
 
-    # 4. Narrow widths omit `[Tab] to navigate` first while preserving cache warm & `?`
+    # 4. Narrow widths still preserve cache warmth
     bar_tight = render_status_bar(
         world,
         cols=50,
