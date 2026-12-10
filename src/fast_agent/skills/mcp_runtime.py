@@ -462,6 +462,7 @@ class McpSkillRuntimeManager:
             OrderedDict()
         )
         self._verified_bytes_total = 0
+        self._cached_skill_md: dict[tuple[str, str], str] = {}
         self._stale_servers: set[str] = set()
         self._retry_after: dict[str, float] = {}
 
@@ -542,6 +543,8 @@ class McpSkillRuntimeManager:
             self._entries_by_uri.pop(key, None)
         for key in [k for k in self._active_skills if k[0] == server_key]:
             self._active_skills.pop(key, None)
+        for key in [k for k in self._cached_skill_md if k[0] == server_key]:
+            self._cached_skill_md.pop(key, None)
         for cache_key in [k for k in self._verified_bytes if k[0] == server_key]:
             removed = self._verified_bytes.pop(cache_key)
             self._verified_bytes_total -= len(removed.raw_bytes)
@@ -560,10 +563,49 @@ class McpSkillRuntimeManager:
         self._active_skills.clear()
         self._verified_bytes.clear()
         self._verified_bytes_total = 0
+        self._cached_skill_md.clear()
 
     def active_mcp_skills(self) -> tuple[ActiveMcpSkill, ...]:
         """Return currently pinned Acting Window skills."""
         return tuple(self._active_skills.values())
+
+    def is_skill_active(self, server_name: str, skill_uri: str) -> bool:
+        """Return True when ``skill_uri`` on ``server_name`` has been activated in this session."""
+        server_key = self._aggregator._resolve_server_key(server_name)
+        return (server_key, skill_uri) in self._active_skills
+
+    def cached_skill_markdown(self, server_name: str, skill_uri: str) -> str | None:
+        """Return already-verified ``SKILL.md`` text without issuing any RPC."""
+        server_key = self._aggregator._resolve_server_key(server_name)
+        return self._cached_skill_md.get((server_key, skill_uri))
+
+    async def preview_skill_markdown(self, server_name: str, skill_uri: str) -> str:
+        """Fetch and verify ``SKILL.md`` on explicit user request without activating the skill for the LLM."""
+        server_key = await self._resolve_skills_server(server_name)
+        display_name = self._aggregator.server_display_name(server_key)
+        cached = self._cached_skill_md.get((server_key, skill_uri))
+        if cached is not None:
+            return cached
+        skill = await self._resolve_skill_entry(
+            server_key,
+            skill_uri,
+            use_acting_pin=False,
+        )
+        self._enforce_dynamic_policy(server_key, display_name=display_name, skill=skill)
+        target_uri, _, expected_resource = resolve_mcp_skill_target(skill, None)
+        if target_uri is None:
+            raise McpSkillError(f"Skill '{skill.uri}' is not available on server '{display_name}'.")
+        verified, verified_text = await self._fetch_and_verify_resource(
+            server_key,
+            display_name=display_name,
+            skill=skill,
+            target_uri=target_uri,
+            expected_resource=expected_resource,
+            is_skill_md=True,
+        )
+        text = verified_text if verified_text is not None else verified.raw_bytes.decode("utf-8", errors="replace")
+        self._cached_skill_md[(server_key, skill.uri)] = text
+        return text
 
     async def ensure_fresh_registries(self, server_name: str | None = None) -> None:
         """Refresh any stale or TTL-expired skill registries via ``skills/list`` (0 resource reads)."""
@@ -777,6 +819,8 @@ class McpSkillRuntimeManager:
                 activated_at=time.monotonic(),
                 approved_revision=skill.revision,
             )
+            if verified_text is not None:
+                self._cached_skill_md[(server_key, skill.uri)] = verified_text
 
         manifest_kind: Literal["static", "dynamic"] = (
             "dynamic" if skill.resources == "dynamic" else "static"
