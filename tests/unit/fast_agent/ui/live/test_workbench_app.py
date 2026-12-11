@@ -1502,9 +1502,9 @@ async def test_minimal_disclosure_mode_collapses_sandbox_code_in_workbench_and_s
         assert len(app.query(SandboxCellWidget)) == 3
 
         comp_w = app.query_one("#live-composer", LiveComposer)
-        assert comp_w.styles.margin.top == 1
         assert comp_w.query_one("#composer-rule", ChromeStatic).display is False
         ta_w = comp_w.query_one("#composer-input")
+        assert ta_w.region.y == app.query_one("#main-body").region.bottom + 1
         ph_style = ta_w.get_component_rich_style("text-area--placeholder")
         assert ph_style.dim is True
 
@@ -3278,6 +3278,34 @@ async def test_composer_prompt_dimmed_and_nav_hint_shown_when_tabbed_outside_pro
         assert composer.text == "x"
         assert "blue" in str(composer._render_prompt().style)
         assert inp.placeholder == ""
+
+
+@pytest.mark.asyncio
+async def test_bottom_status_rows_return_focus_without_changing_draft() -> None:
+    from fast_agent.ui.live.model import QueuedInputMessage
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("Check status", agent_name="dev")
+    reducer.start_tool_call("status", {}, tool_use_id="c-1", agent_name="dev")
+    store.queued_inputs.append(QueuedInputMessage("q", "user", None, "next task"))
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.set_buffer_with_caret("keep this draft", 3)
+        inp = app.query_one("#composer-input", TextArea)
+        for row in (
+            "#keybar",
+            "#queued-bar",
+            "#composer-rule",
+            "#live-composer",
+            "#composer-prompt",
+        ):
+            await pilot.press("shift+up")
+            assert app.focused is not inp
+            await pilot.click(row, offset=(0 if row == "#composer-prompt" else 95, 0))
+            assert app.focused is inp
+            assert app.get_buffer() == "keep this draft"
+            assert app.get_caret() == 3
 
 
 @pytest.mark.asyncio

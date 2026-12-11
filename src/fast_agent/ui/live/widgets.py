@@ -4326,9 +4326,8 @@ class LiveComposer(Widget):
     LiveComposer {
         width: 100%;
         height: auto;
-        margin: 1 0 0 0;
         background: ansi_default;
-        padding: 0;
+        padding: 1 0 0 0;
     }
     LiveComposer .composer-rule {
         width: 100%;

@@ -2648,6 +2648,18 @@ class WorkbenchApp(App[str | None]):
     def on_descendant_blur(self, _event: events.DescendantBlur) -> None:
         self._sync_composer_nav_visuals()
 
+    def on_click(self, event: events.Click) -> None:
+        if event.button != 1 or self.shortcuts_open or self._open_sheet() is not None:
+            return
+        target = event.widget
+        if target is None or target.id == "composer-input":
+            return  # Let the editor position the caret and handle selection normally.
+        if target.id in ("keybar", "queued-bar", "phase-ribbon") or any(
+            isinstance(widget, LiveComposer) for widget in target.ancestors_with_self
+        ):
+            self._return_from_nav_to_composer()
+            event.stop()
+
     def _refocus_composer(self) -> None:
         if self._ui_mounted and not self._stopping:
             with suppress(NoMatches):
