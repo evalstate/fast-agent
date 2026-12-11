@@ -20,6 +20,7 @@ from .logging import LoggerSettings, OpenTelemetrySettings, TUISettings
 from .mcp import MCPSettings, _migrate_legacy_mcp_settings_values
 from .providers import (
     AnthropicSettings,
+    AtlasCloudSettings,
     AzureSettings,
     BedrockSettings,
     CodexResponsesSettings,
@@ -310,6 +311,9 @@ class Settings(BaseSettings):
 
     openrouter: OpenRouterSettings | None = None
     """Settings for using OpenRouter models in the fast-agent application"""
+
+    atlascloud: AtlasCloudSettings | None = None
+    """Settings for using Atlas Cloud models in the fast-agent application"""
 
     generic: GenericSettings | None = None
     """Settings for using Generic models in the fast-agent application"""

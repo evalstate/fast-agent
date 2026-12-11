@@ -601,6 +601,19 @@ class OpenRouterSettings(_APIProviderSettingsBase):
     )
 
 
+class AtlasCloudSettings(_APIProviderSettingsBase):
+    """Settings for Atlas Cloud's OpenAI-compatible API."""
+
+    base_url: str | None = Field(
+        default=None,
+        description="Override API endpoint (default: https://api.atlascloud.ai/v1)",
+    )
+    default_model: str | None = Field(
+        default=None,
+        description="Default model when Atlas Cloud is selected without an explicit model",
+    )
+
+
 class AzureSettings(_APIProviderSettingsBase):
     """Settings for using Azure OpenAI Service in the fast-agent application."""
 
