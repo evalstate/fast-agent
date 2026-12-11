@@ -115,10 +115,12 @@ When upgrading any dependency listed below:
     `VerticalScroll._anchored` / `_anchor_released` behavior or migrate to public
     Textual APIs if added.
   - `suspend_application_mode()` / `resume_application_mode()` track `_suspended` so
-    `App.suspend()` (used for `!` interactive subshells and fullscreen TTY commands)
+    `App.suspend()` (used for `!` subshells, fullscreen TTY commands and plugin pickers)
     suppresses hangup false-positives while `_writer_thread` is stopped and re-syncs
-    PTY dimensions upon resume.
-  - Tests: `tests/unit/fast_agent/ui/live/test_workbench_app.py`,
+    PTY dimensions upon resume. The picker handoff closes the suspension normally
+    even when the picker raises: Textual 8.2.8 resumes the driver *after* the
+    context manager's `yield`, not in a `finally`. Recheck this on upgrade.
+  - Tests: `tests/integration/ui/test_live_plugin_terminal_interaction.py`, `tests/unit/fast_agent/ui/live/test_workbench_app.py`,
     `tests/unit/fast_agent/ui/live/test_sheets_completions_and_views.py`,
     `tests/unit/fast_agent/ui/live/test_live_runner.py`.
 

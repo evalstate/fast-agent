@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -1291,6 +1292,7 @@ def _plugin_command_context(
             context=context,
         ),
         is_tui=True,
+        terminal_interaction=nullcontext,  # The classic prompt has already yielded the terminal.
         user_turn_usage=with_hc_child_user_turn_usage(
             prompt_provider.user_turn_usage,
             _optional_session_manager(context),

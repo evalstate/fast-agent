@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from rich.text import Text
 
+from fast_agent.command_actions.models import TerminalInteractionUnavailable
 from fast_agent.config import get_settings
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.logging.transport import AsyncEventBus
@@ -54,6 +55,7 @@ from fast_agent.ui.terminal_streams import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from contextlib import AbstractContextManager
 
     from fast_agent.agents.agent_types import AgentType
     from fast_agent.ui.live.stream_session import StreamSession
@@ -983,12 +985,20 @@ async def _run_stream_mode(
             return None
         return await stream_session.run_interactive_shell(payload)
 
+    def _stream_terminal_interaction() -> AbstractContextManager[None]:
+        if stream_session is None:
+            raise TerminalInteractionUnavailable(
+                "Scrollback terminal interaction requires an active session"
+            )
+        return stream_session.terminal_interaction()
+
     command_io = LiveCommandIO(
         store=controller.store,
         prompt_text_callback=_stream_prompt_text,
         prompt_selection_callback=_stream_prompt_selection,
         run_sheet_callback=_stream_run_sheet,
         interactive_shell_callback=_stream_run_interactive_shell,
+        terminal_interaction_callback=_stream_terminal_interaction,
         terminal_width_provider=lambda: max(40, renderer.cols),
         agent_name=controller.current_agent,
     )

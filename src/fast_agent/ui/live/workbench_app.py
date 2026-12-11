@@ -15,19 +15,20 @@ import tempfile
 import time
 import uuid
 from codecs import getincrementaldecoder
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
 from rich.text import Text
 from textual import events
 from textual._context import active_app as _textual_active_app
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.containers import Horizontal, Middle, VerticalScroll
 from textual.css.query import NoMatches
 from textual.errors import NoWidget
 from textual.widgets import Static, TextArea
 
+from fast_agent.command_actions.models import TerminalInteractionUnavailable
 from fast_agent.config import get_settings
 from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.integrations.herdr_lifecycle import report_prompt_mark
@@ -111,6 +112,7 @@ from fast_agent.ui.live.sheet_host import (
 )
 from fast_agent.ui.live.sheets import WorkbenchSheetWidget
 from fast_agent.ui.live.styles import resolve_style
+from fast_agent.ui.live.terminal_interaction import terminal_app_session
 from fast_agent.ui.live.turn_supervisor import TurnOwner
 from fast_agent.ui.live.widgets import (
     ChromeStatic,
@@ -137,7 +139,7 @@ from fast_agent.ui.prompt.editor import (
 from fast_agent.ui.terminal_streams import use_tty_control_writer
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Sequence
+    from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
 
     from textual.binding import Binding
     from textual.driver import Driver
@@ -967,6 +969,7 @@ class WorkbenchApp(App[str | None]):
             prompt_selection_callback=self._prompt_selection_sheet,
             run_sheet_callback=self.run_sheet,
             interactive_shell_callback=self._run_interactive_shell,
+            terminal_interaction_callback=self.terminal_interaction,
             terminal_width_provider=lambda: max(40, self.size.width or 80),
             agent_name=self.current_agent,
         )
@@ -1412,8 +1415,50 @@ class WorkbenchApp(App[str | None]):
     def is_suspended_for_shell(self) -> bool:
         return self._suspended_for_shell
 
+    @contextmanager
+    def terminal_interaction(self) -> Generator[None]:
+        """Hand the terminal to a picker until its application has exited."""
+        if self._suspended_for_shell:
+            raise TerminalInteractionUnavailable(
+                "Workbench terminal interaction is already suspended"
+            )
+        if not self._ui_mounted or not self.is_running or self.is_headless or self._stopping:
+            raise TerminalInteractionUnavailable(
+                "Workbench terminal interaction requires an active TTY"
+            )
+        with terminal_app_session(sys.__stdin__, sys.__stderr__, self._suspend_terminal()):
+            yield
+
+    @contextmanager
+    def _suspend_terminal(self) -> Generator[None]:
+        suspension = ExitStack()
+        self._suspended_for_shell = True
+        try:
+            self._exit_tty_control_writer()
+            try:
+                suspension.enter_context(self.suspend())
+            except SuspendNotSupported as exc:
+                raise TerminalInteractionUnavailable(
+                    "Workbench terminal interaction is not supported"
+                ) from exc
+            yield
+        finally:
+            try:
+                # Textual resumes after a normal exit from App.suspend(). Let it finish
+                # even if the caller was cancelled or raised while it owned the TTY.
+                suspension.close()
+            finally:
+                self._suspended_for_shell = False
+                if not self._stopping and self.is_running:
+                    self._enter_tty_control_writer()
+                    self.sync_from_store()
+                    self._clear_and_repaint_alt_screen()
+                    if self._open_sheet() is None:
+                        with suppress(NoMatches, Exception):
+                            self.query_one("#live-composer", LiveComposer).focus_input()
+
     async def _run_interactive_shell(self, payload: Any) -> Any:
-        if self.is_headless or self._stopping:
+        if self.is_headless or self._stopping or self._suspended_for_shell:
             return None
         driver = getattr(self, "_driver", None)
         if driver is None or not getattr(driver, "can_suspend", False):
@@ -1435,33 +1480,21 @@ class WorkbenchApp(App[str | None]):
         from fast_agent.ui.interactive_shell import run_interactive_shell_with_meta
         from fast_agent.ui.prompt_marks import emit_prompt_mark
 
-        self._suspended_for_shell = True
         outcome: Any = None
-        self._exit_tty_control_writer()
-        try:
-            with self.suspend():
-                emit_prompt_mark("C")
-                try:
-                    outcome = await asyncio.to_thread(
-                        run_interactive_shell_with_meta,
-                        payload.command,
-                        echo_command=True,
-                        restore_scroll_region=True,
-                        tty_in_fd=tty_in_fd,
-                        tty_out_fd=tty_out_fd,
-                    )
-                finally:
-                    exit_code = int(outcome.result.exit_code or 0) if outcome is not None else 1
-                    emit_prompt_mark(f"D;{exit_code}")
-        finally:
-            self._suspended_for_shell = False
-            if not self._stopping and self.is_running:
-                self._enter_tty_control_writer()
-                self.sync_from_store()
-                self._clear_and_repaint_alt_screen()
-                if self._open_sheet() is None:
-                    with suppress(NoMatches, Exception):
-                        self.query_one("#live-composer", LiveComposer).focus_input()
+        with self._suspend_terminal():
+            emit_prompt_mark("C")
+            try:
+                outcome = await asyncio.to_thread(
+                    run_interactive_shell_with_meta,
+                    payload.command,
+                    echo_command=True,
+                    restore_scroll_region=True,
+                    tty_in_fd=tty_in_fd,
+                    tty_out_fd=tty_out_fd,
+                )
+            finally:
+                exit_code = int(outcome.result.exit_code or 0) if outcome is not None else 1
+                emit_prompt_mark(f"D;{exit_code}")
         return outcome
 
     def _on_store_changed(self, _version: int) -> None:

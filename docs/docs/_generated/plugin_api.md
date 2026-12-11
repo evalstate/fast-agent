@@ -50,6 +50,7 @@ Return `None` for no visible output.
 | `is_tui` | `bool` | True when the command is running in the TUI surface. |
 | `is_acp` | `bool` | True when the command is running in the ACP surface. |
 | `user_turn_usage` | `tuple[UserTurnUsage, ...]` | Immutable live-session usage snapshots grouped by top-level user turn. |
+| `terminal_interaction` | `Callable[[], AbstractContextManager[None]]` | Use `with ctx.terminal_interaction():` to run a picker; catch `TerminalInteractionUnavailable` to return text instead. |
 
 ### Context Helpers
 

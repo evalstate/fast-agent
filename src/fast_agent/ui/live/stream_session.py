@@ -21,12 +21,13 @@ import sys
 import time
 import uuid
 from collections import deque
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TextIO
 
 from rich.text import Text
 
+from fast_agent.command_actions.models import TerminalInteractionUnavailable
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.integrations.herdr_lifecycle import report_queued_input
@@ -113,6 +114,7 @@ from fast_agent.ui.live.styles import (
     resolve_style,
     truncate_text_cells,
 )
+from fast_agent.ui.live.terminal_interaction import terminal_app_session
 from fast_agent.ui.live.turn_supervisor import TurnOwner
 from fast_agent.ui.prompt.completion_adapter import (
     CompletionAdapter,
@@ -131,7 +133,7 @@ except ImportError:  # pragma: no cover - non-POSIX
     tty = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Generator, Sequence
 
     type _CycleCallback = Callable[[], str | None]
 
@@ -980,7 +982,7 @@ class StreamSession:
                     self._on_sigwinch,
                 )
 
-            if hasattr(signal, "SIGHUP"):
+            if hasattr(signal, "SIGHUP") and self._restore_sighup is None:
                 self._restore_sighup = _install_loop_safe_signal(
                     signal.SIGHUP,
                     self._on_tty_hangup,
@@ -1004,7 +1006,9 @@ class StreamSession:
             self._leave_raw_mode(loop)
             raise
 
-    def _leave_raw_mode(self, loop: asyncio.AbstractEventLoop | None) -> None:
+    def _leave_raw_mode(
+        self, loop: asyncio.AbstractEventLoop | None, *, keep_hangup_handler: bool = False
+    ) -> None:
         if loop is not None:
             if self._reader_registered and self._active_tty_fd is not None:
                 with suppress(Exception):
@@ -1017,7 +1021,7 @@ class StreamSession:
             if self._restore_sigwinch is not None:
                 self._restore_sigwinch()
                 self._restore_sigwinch = None
-            if self._restore_sighup is not None:
+            if self._restore_sighup is not None and not keep_hangup_handler:
                 self._restore_sighup()
                 self._restore_sighup = None
 
@@ -2015,9 +2019,51 @@ class StreamSession:
             self._apply_terminal_size(size.columns, size.lines)
             self._redraw(force=True)
 
+    @contextmanager
+    def terminal_interaction(self) -> Generator[None]:
+        """Hand the terminal to a picker until its application has exited."""
+        if self._suspended_for_overlay:
+            raise TerminalInteractionUnavailable(
+                "Scrollback terminal interaction is already suspended"
+            )
+        loop = self._loop
+        if (
+            loop is None
+            or not self._running
+            or self._stopping
+            or self._should_exit
+            or self._tty_hung_up
+            or not self._reader_registered
+        ):
+            raise TerminalInteractionUnavailable(
+                "Scrollback terminal interaction requires an active TTY"
+            )
+        with terminal_app_session(
+            self._active_tty_fd, self._output_stream, self._suspend_terminal(loop)
+        ):
+            yield
+
+    @contextmanager
+    def _suspend_terminal(self, loop: asyncio.AbstractEventLoop) -> Generator[None]:
+        self._suspended_for_overlay = True
+        try:
+            self._frame_scheduler.close()
+            with suppress(Exception):
+                self.renderer.clear_tail()
+            # Keep hangup handling while prompt_toolkit owns the input reader.
+            self._leave_raw_mode(loop, keep_hangup_handler=True)
+            if self._tty_hung_up:
+                raise TerminalInteractionUnavailable("TTY hung up before terminal interaction")
+            yield
+        finally:
+            self._suspended_for_overlay = False
+            if self._running and not (self._stopping or self._should_exit or self._tty_hung_up):
+                self._enter_raw_mode(loop)
+                self._reconcile_terminal_size(force_redraw=True)
+
     async def run_interactive_shell(self, payload: Any) -> Any:
         """Suspend raw mode and run an interactive `!` subshell or TTY command."""
-        if self._tty_hung_up or self._should_exit:
+        if self._tty_hung_up or self._should_exit or self._suspended_for_overlay:
             return None
         tty_in_fd = self._resolve_tty_fd()
         if tty_in_fd is None or not os.isatty(tty_in_fd):
@@ -3410,6 +3456,8 @@ class StreamSession:
                     wait_timeout = 0.03 if has_pending_esc else 0.10
                     chunk = await asyncio.wait_for(self._input_queue.get(), timeout=wait_timeout)
                 except TimeoutError:
+                    if self._suspended_for_overlay:
+                        continue
                     # Flush any pending bare ESC and re-render spinner / expire toast.
                     await self._dispatch_input_events(self._parser.flush_pending_escape())
                     await self._flush_expired_chord()
@@ -3444,7 +3492,8 @@ class StreamSession:
                         self._exit_reason = "ctrl_d"
                     break
 
-                await self._dispatch_input_chunk(chunk)
+                if not self._suspended_for_overlay:
+                    await self._dispatch_input_chunk(chunk)
         finally:
             self._stopping = True
             self._running = False

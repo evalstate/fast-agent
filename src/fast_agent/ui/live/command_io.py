@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from rich.text import Text
 
+from fast_agent.command_actions.models import TerminalInteractionUnavailable
 from fast_agent.commands.context import AgentProvider, CommandContext, StaticAgentProvider
 from fast_agent.commands.handlers import events as events_handlers
 from fast_agent.commands.handlers import mcp_runtime as mcp_runtime_handlers
@@ -129,6 +130,7 @@ from fast_agent.ui.live.styles import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from contextlib import AbstractContextManager
 
     from fast_agent.llm.usage_tracking import UsageAccumulator
     from fast_agent.skills.models import SkillUpdateInfo
@@ -185,6 +187,7 @@ class LiveCommandIO:
         ) = None,
         run_sheet_callback: Callable[[Any], Awaitable[Any]] | None = None,
         interactive_shell_callback: Callable[[ShellCommand], Awaitable[Any]] | None = None,
+        terminal_interaction_callback: Callable[[], AbstractContextManager[None]] | None = None,
         terminal_width_provider: Callable[[], int] | None = None,
         agent_name: str = "fast-agent",
     ) -> None:
@@ -199,6 +202,7 @@ class LiveCommandIO:
         self._prompt_selection_callback = prompt_selection_callback
         self._run_sheet_callback = run_sheet_callback
         self._interactive_shell_callback = interactive_shell_callback
+        self._terminal_interaction_callback = terminal_interaction_callback
         self._terminal_width_provider = terminal_width_provider
         self.agent_name = agent_name
         self.emitted_messages: list[CommandMessage] = []
@@ -229,6 +233,11 @@ class LiveCommandIO:
         if self._run_sheet_callback is None:
             return None
         return await self._run_sheet_callback(sheet)
+
+    def terminal_interaction(self) -> AbstractContextManager[None]:
+        if self._terminal_interaction_callback is None:
+            raise TerminalInteractionUnavailable("This live session cannot hand off the terminal.")
+        return self._terminal_interaction_callback()
 
     async def run_interactive_shell(self, payload: ShellCommand) -> Any:
         if self._interactive_shell_callback is None:
@@ -1506,6 +1515,7 @@ async def _try_execute_plugin_command(
         session_cwd=Path.cwd(),
         runtime=runtime,
         is_tui=True,
+        terminal_interaction=cast("LiveCommandIO", context.io).terminal_interaction,
         user_turn_usage=with_hc_child_user_turn_usage(
             getattr(prompt_provider, "user_turn_usage", ()),
             _optional_session_manager(context),
