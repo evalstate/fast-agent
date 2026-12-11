@@ -915,8 +915,13 @@ class ModelPickerController:
         if not target:
             self._cursor = 0
             return
-        rows = self.visible_rows()
-        idx = self._find_model_index(rows, target)
+        idx = self._find_model_index(self.visible_rows(), target)
+        if idx is None and self._source == "curated":
+            # A last-used model may have moved out of the curated catalog.
+            self._source = "all"
+            idx = self._find_model_index(self.visible_rows(), target)
+            if idx is None:
+                self._source = "curated"
         if idx is not None:
             self._cursor = idx
 

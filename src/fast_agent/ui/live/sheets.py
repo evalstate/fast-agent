@@ -173,7 +173,9 @@ class WorkbenchSheetWidget(Widget):
         self.host.set_viewport_cols(cols)
         frame = self.host.frame()
         cap = 26 if frame.tall else 18
-        max_rows = min(cap, max(5, app_h - 6))
+        # Standalone sheets have no transcript or status bar to leave visible.
+        reserved = 6 if self.styles.is_docked else 2
+        max_rows = min(cap, max(5, app_h - reserved))
         lines = layout_frame(frame, cols, max_rows)
         self.host.note_rendered_rows(len(lines), cols=cols, max_rows=max_rows)
         out = Text()

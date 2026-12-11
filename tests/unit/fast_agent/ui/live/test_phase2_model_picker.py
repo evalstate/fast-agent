@@ -7,6 +7,7 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+import pytest
 from rich.cells import cell_len
 
 from fast_agent.llm.model_selection import CatalogModelEntry
@@ -25,6 +26,7 @@ from fast_agent.ui.live.sheet_host import (
     TextEvent,
     layout_frame,
 )
+from fast_agent.ui.live.startup_model_picker import StartupModelPickerApp
 from fast_agent.ui.live.styles import UNICODE_GLYPHS
 from fast_agent.ui.model_picker_common import (
     GENERIC_CUSTOM_MODEL_SENTINEL,
@@ -809,3 +811,87 @@ def test_open_model_picker_shortcut_dispatches_slash_models() -> None:
     stub: Any = _StubApp()
     WorkbenchApp.action_open_model_picker(stub)
     assert dispatched == ["/models"]
+
+
+@pytest.mark.asyncio
+async def test_startup_picker_restores_legacy_model_and_selects_filtered_overlay() -> None:
+    controller = ModelPickerController(
+        _make_snapshot(copilot_active=True, include_overlays=True),
+        initial_provider="anthropic",
+        initial_model_spec="anthropic.claude-3-5-sonnet-latest",
+    )
+    app = StartupModelPickerApp(controller)
+    async with app.run_test(size=(96, 21)) as pilot:
+        frame = app.sheet.frame()
+        assert "last used" in frame.summary
+        assert frame.echo == "--model anthropic.claude-3-5-sonnet-latest"
+        await pilot.press("shift+tab", "q", "w")
+        assert controller.active_tab.key == "overlays"
+        assert controller.query == "qw"
+        assert app.sheet.frame().echo == "--model local-qwen"
+        await pilot.press("enter")
+
+    assert app.return_value is not None
+    assert app.return_value.resolved_model == "local-qwen"
+
+
+@pytest.mark.asyncio
+async def test_startup_picker_stays_at_bottom_on_resize() -> None:
+    app = StartupModelPickerApp(ModelPickerController(_make_snapshot(copilot_active=True)))
+    async with app.run_test(size=(160, 48)) as pilot:
+        assert app.picker.region.bottom == 48
+        await pilot.resize_terminal(80, 24)
+        await pilot.pause()
+        assert app.picker.region.bottom == 24
+
+
+@pytest.mark.asyncio
+async def test_startup_picker_narrow_escape_and_custom_entry() -> None:
+    controller = ModelPickerController(_make_snapshot(copilot_active=True))
+    app = StartupModelPickerApp(controller)
+    async with app.run_test(size=(48, 12)) as pilot:
+        await pilot.press("q", "escape")
+        assert controller.query == ""
+        await pilot.press("ctrl+g", "l", "l", "a", "m", "a", "3")
+        assert app.sheet.frame().echo == "--model generic.llama3"
+        await pilot.press("enter")
+
+    assert app.return_value is not None
+    assert app.return_value.resolved_model == "generic.llama3"
+
+
+@pytest.mark.asyncio
+async def test_startup_picker_cancels_pending_auth_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def probe(payload: dict[str, object]) -> bool:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+        return False
+
+    monkeypatch.setattr("fast_agent.ui.live.startup_model_picker._preflight_copilot_auth", probe)
+    app = StartupModelPickerApp(ModelPickerController(_make_snapshot()))
+    async with app.run_test() as pilot:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await pilot.press("escape")
+        assert app.host.closed
+
+    assert app.return_value is None
+    assert stopped.is_set()
+
+
+@pytest.mark.parametrize("provider", ["generic", LLAMACPP_PROVIDER_KEY])
+def test_startup_local_rows_defer_to_cli_followup(provider: str) -> None:
+    controller = ModelPickerController(_make_snapshot(), initial_provider=provider)
+    sheet = ModelPickerSheet(controller, startup=True)
+    controller.set_cursor(
+        next(i for i, row in enumerate(controller.visible_rows()) if row.provider_key == provider)
+    )
+    step = sheet.handle(KeyEvent("enter"))
+    assert step is not None and step.done and step.result is not None
+    assert step.result.provider == provider
+    assert step.result.resolved_model is None

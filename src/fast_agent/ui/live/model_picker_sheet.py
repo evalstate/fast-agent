@@ -273,8 +273,10 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         llamacpp_overlay_fn: Callable[[LocalLlamaCppModel], Awaitable[str]] | None = None,
         is_turn_active: Callable[[], bool] | bool = False,
         show_detail: bool = True,
+        startup: bool = False,
     ) -> None:
         self.controller = controller
+        self._startup = startup
         self._agent_name = agent_name
         self._mode: _SheetMode = "browse"
         self._show_detail = show_detail
@@ -387,7 +389,8 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         if self._agent_name:
             summary_parts.append(f"agent {self._agent_name}")
         if self.controller.current_model_spec:
-            summary_parts.append(f"current {self.controller.current_model_spec}")
+            label = "last used" if self._startup else "current"
+            summary_parts.append(f"{label} {self.controller.current_model_spec}")
         summary_parts.append(self.controller.source)
         if self.controller.widened_all_providers:
             summary_parts.append("all providers")
@@ -406,7 +409,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             status_kind = "info"
 
         actions: list[SheetHint] = []
-        if self.controller.active_tab.key == LOCAL_TAB_KEY:
+        if not self._startup and self.controller.active_tab.key == LOCAL_TAB_KEY:
             actions.append(action_hint("ctrl+r", "probe"))
         if not turn_active:
             actions.append(action_hint("ctrl+g", "custom"))
@@ -418,7 +421,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             rows=tuple(sheet_rows),
             cursor=self.controller.cursor if sheet_rows else -1,
             query=self.controller.query,
-            query_placeholder="type to filter models…",
+            query_placeholder="type to filter models…  ·  ←→ providers",
             status=status,
             status_kind=status_kind,
             hints=list_hints(
@@ -427,6 +430,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                 detail=True,
                 show_scroll=self._show_detail,
                 has_query=bool(self.controller.query),
+                blocking=self._startup,
             ),
             empty_message="(no matching models — press ctrl+g to enter a custom spec)",
             tabs=tabs,
@@ -442,7 +446,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         badge = ""
         badge_slot = "muted"
         if row.is_current:
-            badge = "current"
+            badge = "last used" if self._startup else "current"
             badge_slot = "state.ok_tick"
         elif row.is_default:
             badge = "default"
@@ -634,6 +638,8 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             return f"Refer to docs ({row.provider_label})"
         if self._turn_active():
             return f"Queue {row.selected_value} for next turn"
+        if self._startup:
+            return f"Start with {row.selected_value}"
         return f"Switch to {row.selected_value}"
 
     def _echo_for_row(self, row: ModelPickerRow) -> str:
@@ -645,7 +651,12 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             return "Browse/import llama.cpp model…"
         if row.refer_to_docs:
             return f"Refer to docs for {row.provider_label}"
-        base = f"/model switch {row.selected_value}"
+        return self._model_echo(row.selected_value)
+
+    def _model_echo(self, spec: str) -> str:
+        if self._startup:
+            return f"--model {spec}"
+        base = f"/model switch {spec}"
         if self._turn_active():
             return f"{base} · ⧗ queued for next turn"
         return base
@@ -730,7 +741,11 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                 self.controller.delete_query_word()
                 self._detail_scroll = 0
                 return SheetStep()
-            if name == "ctrl_r" and self.controller.active_tab.key == LOCAL_TAB_KEY:
+            if (
+                not self._startup
+                and name == "ctrl_r"
+                and self.controller.active_tab.key == LOCAL_TAB_KEY
+            ):
                 return self._trigger_llamacpp_probe(url=None)
             if name == "enter":
                 return self._confirm_browse_selection()
@@ -747,6 +762,16 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             self._status = "No model selected."
             self._status_kind = "warning"
             return SheetStep()
+
+        # Startup owns the prefilled local prompt and home-aware overlay importer.
+        if self._startup and (
+            is_generic_custom_model(row.provider_key, row.option)
+            or is_llamacpp_import_model(row.provider_key, row.option)
+        ):
+            return SheetStep(
+                done=True,
+                result=ModelPickerOutcome(resolved_model=None, provider=row.provider_key),
+            )
 
         if is_generic_custom_model(row.provider_key, row.option):
             self._enter_custom_spec_mode(initial_text="")
@@ -833,11 +858,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
 
         has_suggestion = False
         if normalized:
-            echo = (
-                f"/model switch {normalized} · ⧗ queued for next turn"
-                if turn_active
-                else f"/model switch {normalized}"
-            )
+            echo = self._model_echo(normalized)
             validation = self._validate_custom_input(raw, normalized)
             has_suggestion = bool(validation.suggested_provider)
             if not status:
