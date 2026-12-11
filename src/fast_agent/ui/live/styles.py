@@ -890,6 +890,12 @@ def highlight_python_ansi16(
     return text
 
 
+# Match literal Mermaid edges, with longer operators before their prefixes.
+_MERMAID_EDGE_RE = re.compile(
+    "|".join(map(re.escape, ("-->>", "<-->", "-.->", "-->", "==>", "->>", "--x", "--o", "---")))
+)
+
+
 @functools.lru_cache(maxsize=64)
 def _highlight_code_ansi16_cached(
     code: str,
@@ -937,7 +943,7 @@ def _highlight_code_ansi16_cached(
             text.stylize(kw_s, m.start(), m.end())
         for m in re.finditer(r"\b(?:TD|TB|BT|RL|LR)\b", code):
             text.stylize(type_s, m.start(), m.end())
-        for m in re.finditer(r"(?:-->|==>|-.->|-->>|->>|--x|--o|<-->|---)", code):
+        for m in _MERMAID_EDGE_RE.finditer(code):
             text.stylize(arrow_s, m.start(), m.end())
         for m in re.finditer(r"""("[^"\n]*")""", code):
             text.stylize(str_s, m.start(), m.end())

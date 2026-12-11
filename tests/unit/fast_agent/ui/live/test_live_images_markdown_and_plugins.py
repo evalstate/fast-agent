@@ -24,6 +24,7 @@ from fast_agent.ui.live.model import (
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.renderers import _render_markdown_prose_text, split_markdown_fences
 from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer, render_text_ansi16
+from fast_agent.ui.live.styles import highlight_code_ansi16, resolve_style
 from fast_agent.ui.live.workbench_app import WorkbenchApp
 
 if TYPE_CHECKING:
@@ -151,6 +152,17 @@ def test_split_markdown_fences_handles_mermaid_titles_and_tildes() -> None:
     ][:1] + [
         ("fence", "mermaid", "Request Flow"),
         ("fence", "python", ""),
+    ]
+
+
+def test_mermaid_highlights_complete_literal_edges() -> None:
+    code = "A -->> B -.-> C -z-> D"
+    text = highlight_code_ansi16(code, "mermaid", no_color=False)
+    edge_style = resolve_style("role.peer", no_color=False)
+
+    assert [code[span.start : span.end] for span in text.spans if span.style == edge_style] == [
+        "-->>",
+        "-.->",
     ]
 
 
