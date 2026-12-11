@@ -244,7 +244,7 @@ async def test_mcp_skills_delivery_lifecycle_cache_refresh_retract_and_compactio
         # Disconnect last skills server -> emits one retraction block, then stays silent
         agent.aggregator.server_names = []
         agent.aggregator._attached_server_names = []
-        agent.aggregator._server_capabilities = {}
+        agent.aggregator._capabilities_cache = {}
         agent.aggregator._mcp_skill_registries = {}
         agent.aggregator.mcp_skills.clear_server("hf")
 
@@ -537,7 +537,8 @@ def test_format_mcp_skills_block_order_independent_fingerprint() -> None:
 
     res_ab = format_mcp_skills_block([reg_ab])
     res_ba = format_mcp_skills_block([reg_ba])
-    assert res_ab is not None and res_ba is not None
+    assert res_ab is not None
+    assert res_ba is not None
     fp_ab, xml_ab = res_ab
     fp_ba, xml_ba = res_ba
     assert fp_ab == fp_ba

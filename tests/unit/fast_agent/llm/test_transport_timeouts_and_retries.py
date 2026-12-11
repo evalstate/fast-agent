@@ -267,3 +267,65 @@ async def test_generic_transient_retry_records_atif_attempt_counts(failure_kind:
     assert agent_step.extra is not None
     assert agent_step.extra["retry"]["provider_attempts"] == 2
     assert agent_step.llm_call_count == 2
+
+
+def test_extended_stream_timeouts_apply_to_custom_openai_hf_dedicated_and_openresponses() -> None:
+    from fast_agent.config import HuggingFaceSettings, OpenAISettings, Settings
+    from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
+    from fast_agent.llm.provider.openai.openresponses import OpenResponsesLLM
+    from fast_agent.llm.provider.openai.responses import ResponsesLLM
+
+    # 1) Custom-base_url OpenAILLM & ResponsesLLM get 300s idle / 600s start; official keeps 150s
+    custom_oa_ctx = Context(
+        config=Settings(openai=OpenAISettings(base_url="http://localhost:8000/v1", api_key="local"))
+    )
+    custom_oa = OpenAILLM(context=custom_oa_ctx, model="Qwen/Qwen4-35B-A3B-FP8")
+    oa_params = custom_oa.get_request_params()
+    assert oa_params.streaming_timeout == DEFAULT_GENERIC_STREAMING_TIMEOUT
+    assert "streaming_timeout" not in oa_params.model_fields_set
+    assert custom_oa._stream_start_timeout(oa_params) == DEFAULT_GENERIC_STREAM_START_TIMEOUT
+    oa_override = custom_oa.get_request_params(RequestParams(streaming_timeout=45.0))
+    assert oa_override.streaming_timeout == 45.0
+    assert custom_oa._stream_start_timeout(oa_override) == 45.0
+
+    official_oa = OpenAILLM(context=Context(config=Settings()), model="gpt-4.1-mini", api_key="k")
+    official_params = official_oa.get_request_params()
+    assert official_params.streaming_timeout == 150.0
+    assert official_oa._stream_start_timeout(official_params) == 150.0
+
+    custom_resp = ResponsesLLM(context=custom_oa_ctx, model="gpt-5-mini")
+    resp_params = custom_resp.get_request_params()
+    assert resp_params.streaming_timeout == DEFAULT_GENERIC_STREAMING_TIMEOUT
+    assert custom_resp._stream_start_timeout(resp_params) == DEFAULT_GENERIC_STREAM_START_TIMEOUT
+
+    # 2) Dedicated HuggingFace endpoint gets 300s/600s; router.huggingface.co keeps standard 150s
+    dedicated_hf = HuggingFaceLLM(
+        context=Context(
+            config=Settings(
+                hf=HuggingFaceSettings(
+                    base_url="https://qwen4.us-east-1.aws.endpoints.huggingface.cloud/v1"
+                )
+            )
+        ),
+        model="Qwen/Qwen4-35B-A3B-FP8",
+    )
+    hf_params = dedicated_hf.get_request_params()
+    assert hf_params.streaming_timeout == DEFAULT_GENERIC_STREAMING_TIMEOUT
+    assert dedicated_hf._stream_start_timeout(hf_params) == DEFAULT_GENERIC_STREAM_START_TIMEOUT
+
+    router_hf = HuggingFaceLLM(
+        context=Context(config=Settings()), model="moonshotai/Kimi-K2-Instruct"
+    )
+    router_params = router_hf.get_request_params()
+    assert router_params.streaming_timeout == 150.0
+    assert router_hf._stream_start_timeout(router_params) == 150.0
+
+    # 3) OpenResponsesLLM (--local / llamacpp) gets 300s idle / 600s TTFT start floor
+    open_resp = OpenResponsesLLM(context=Context(config=Settings()), model="llamacpp-local")
+    or_params = open_resp.get_request_params()
+    assert or_params.streaming_timeout == DEFAULT_GENERIC_STREAMING_TIMEOUT
+    assert "streaming_timeout" not in or_params.model_fields_set
+    assert open_resp._stream_start_timeout(or_params) == DEFAULT_GENERIC_STREAM_START_TIMEOUT
+    or_override = open_resp.get_request_params(RequestParams(streaming_timeout=45.0))
+    assert or_override.streaming_timeout == 45.0
+    assert open_resp._stream_start_timeout(or_override) == 45.0

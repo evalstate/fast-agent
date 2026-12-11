@@ -504,6 +504,8 @@ async def test_commands_still_running_at_the_end_are_reported(fails: bool) -> No
     assert "1 command returned while still running" in text
     assert "- process-1: `apt-get install -y r-base-core`" in text
     assert 'await process(action="wait", process_id="process-1")' in text
+    assert "Foreground commands still running when the session ends are terminated" in text
+    assert "background=True" in text
     assert "process-2" not in text
 
 
@@ -2042,3 +2044,64 @@ async def test_monty_1_7_error_hints_for_unsupported_imports_and_syntax(
             assert 'await shell(command="python3 script.py")' in sub_cls_text
     finally:
         await rt.close()
+
+
+@pytest.mark.asyncio
+async def test_ptc_background_true_processes_are_not_flagged_as_incomplete_foreground_work() -> (
+    None
+):
+    from fast_agent.constants import FAST_AGENT_PTC_VALUE, FAST_AGENT_SHELL_PROCESS_METADATA
+
+    class _BgDispatcher:
+        async def __call__(
+            self, name: str, arguments: dict[str, Any], call_id: str | None = None
+        ) -> CallToolResult:
+            del name, call_id
+            is_bg = bool(arguments.get("background"))
+            return CallToolResult(
+                content=[TextContent(type="text", text="started")],
+                meta={
+                    FAST_AGENT_PTC_VALUE: {
+                        "stdout": "",
+                        "stderr": "",
+                        "exit_code": None,
+                        "status": "running",
+                        "process_id": "process-bg" if is_bg else "process-fg",
+                        "truncated": False,
+                    },
+                    FAST_AGENT_SHELL_PROCESS_METADATA: {
+                        "process_id": "process-bg" if is_bg else "process-fg",
+                        "lifecycle": "persistent" if is_bg else "session",
+                        "process_status": "running",
+                    },
+                },
+            )
+
+    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(enabled=True))
+    runtime.model_tools(
+        [
+            Tool(
+                name="shell",
+                description="Run shell",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "background": {"type": "boolean"},
+                    },
+                },
+            )
+        ]
+    )
+    try:
+        bg_only = await runtime.execute(
+            {
+                "code": "r = await shell(command='qemu-system-x86_64 -daemonize', background=True)\nprint(r['status'])"
+            },
+            _BgDispatcher(),
+        )
+        bg_text = _text(bg_only)
+        assert not bg_only.is_error
+        assert "returned while still running" not in bg_text
+    finally:
+        await runtime.close()

@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import time
 from hashlib import sha256
-from typing import Any, Literal
+from typing import Any
 
 import pytest
 from mcp_types import (
@@ -152,10 +152,7 @@ def _wire_fake_skill_servers(
     }
 
     async def fake_get_skill(
-        uri: str,
-        server_name: str,
-        *,
-        cache_mode: Literal["use", "refresh", "bypass"] = "use",
+        uri: str, server_name: str, *, cache_mode: str = "use"
     ) -> GetSkillResult:
         del cache_mode
         cfg = servers[server_name]

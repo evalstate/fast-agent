@@ -537,3 +537,115 @@ class TestMaxTokensHygiene:
         assert reparsed.model_config.replay_reasoning is False
         assert reparsed.model_config.reasoning_effort == resolved.model_config.reasoning_effort
         assert reparsed.model_config.streaming_timeout == 900.0
+
+    def test_vllm_lora_parent_and_unanimous_root_window_fallback(self) -> None:
+        from fast_agent.llm.provider.openai.runtime_context_window import (
+            parse_model_context_window_from_payload,
+        )
+
+        lora_payload = {
+            "object": "list",
+            "data": [
+                {
+                    "id": "Qwen/Qwen4-35B-A3B-FP8",
+                    "object": "model",
+                    "max_model_len": 262_144,
+                    "parent": None,
+                },
+                {
+                    "id": "qwen4-openenv-lora",
+                    "object": "model",
+                    "parent": "Qwen/Qwen4-35B-A3B-FP8",
+                    "root": "/models/lora",
+                },
+            ],
+        }
+        window, is_llamacpp, count = parse_model_context_window_from_payload(
+            lora_payload, "qwen4-openenv-lora"
+        )
+        assert window == 262_144
+        assert is_llamacpp is False
+        assert count == 2
+
+        # Proxy model-alias rewrite against a single-base vLLM server inherits unanimous root window
+        alias_window, _, _ = parse_model_context_window_from_payload(
+            lora_payload, "custom-proxy-alias"
+        )
+        assert alias_window == 262_144
+
+        # Multi-model router where another root omits max_model_len must NOT false-guess
+        heterogeneous_router = {
+            "data": [
+                {"id": "small-model", "max_model_len": 8_192},
+                {"id": "other-model"},
+            ]
+        }
+        router_window, _, _ = parse_model_context_window_from_payload(
+            heterogeneous_router, "other-model"
+        )
+        assert router_window is None
+
+        # Cyclic parent references terminate cleanly without infinite recursion
+        cyclic_payload = {
+            "data": [
+                {"id": "lora-a", "parent": "lora-b"},
+                {"id": "lora-b", "parent": "lora-a"},
+            ]
+        }
+        cyclic_window, _, _ = parse_model_context_window_from_payload(cyclic_payload, "lora-a")
+        assert cyclic_window is None
+
+    @pytest.mark.asyncio
+    async def test_transient_cold_start_probe_recovers_after_ttl(self) -> None:
+        from fast_agent.llm.provider.openai.runtime_context_window import (
+            TRANSIENT_PROBE_FAILURE_TTL_SECONDS,
+            clear_runtime_context_window_cache,
+            has_definitive_runtime_context_window,
+        )
+
+        clear_runtime_context_window_cache()
+        now = 100.0
+        probes = 0
+        ready = False
+
+        def clock() -> float:
+            return now
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal probes
+            probes += 1
+            if not ready:
+                return httpx.Response(503, json={"error": "Model weights still loading"})
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "Qwen/Qwen4-35B-A3B-FP8", "max_model_len": 262_144}]},
+            )
+
+        transport = httpx.MockTransport(handler)
+        url = "http://localhost:8009/v1"
+        model = "Qwen/Qwen4-35B-A3B-FP8"
+
+        # 1) Cold-start 503 returns None and is NOT permanently cached.
+        first = await discover_runtime_context_window(
+            base_url=url, wire_model_name=model, transport=transport, monotonic=clock
+        )
+        assert first is None
+        assert probes == 1
+        assert has_definitive_runtime_context_window(url, model) is False
+
+        # 2) Immediate burst within TTL does not hammer the booting server.
+        ready = True
+        within_ttl = await discover_runtime_context_window(
+            base_url=url, wire_model_name=model, transport=transport, monotonic=clock
+        )
+        assert within_ttl is None
+        assert probes == 1
+
+        # 3) Once TTL elapses, next turn re-probes and permanently caches 262_144.
+        now += TRANSIENT_PROBE_FAILURE_TTL_SECONDS + 0.1
+        recovered = await discover_runtime_context_window(
+            base_url=url, wire_model_name=model, transport=transport, monotonic=clock
+        )
+        assert recovered == 262_144
+        assert probes == 2
+        assert has_definitive_runtime_context_window(url, model) is True

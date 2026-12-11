@@ -283,10 +283,10 @@ _CONTEXT_OVERFLOW_PHRASES = (
     "model_context_window_exceeded",
 )
 _CONTEXT_LIMIT_PATTERNS = (
-    re.compile(r"maximum context length is (\d+)\s+tokens?", re.IGNORECASE),
-    re.compile(r"exceeds the available context size\s*\((\d+)\s+tokens?\)", re.IGNORECASE),
-    re.compile(r"max_model_len\s*(?:=|is|\()\s*(\d+)", re.IGNORECASE),
-    re.compile(r"context (?:length|window|size) (?:is|of) (\d+)", re.IGNORECASE),
+    re.compile(r"maximum context length is (\d[\d,]*)\s+tokens?", re.IGNORECASE),
+    re.compile(r"exceeds the available context size\s*\((\d[\d,]*)\s+tokens?\)", re.IGNORECASE),
+    re.compile(r"max_model_len\s*(?:=|is|\()\s*(\d[\d,]*)", re.IGNORECASE),
+    re.compile(r"context (?:length|window|size) (?:is|of) (\d[\d,]*)", re.IGNORECASE),
 )
 
 
@@ -318,12 +318,15 @@ def _error_identifiers(error: Exception) -> set[str]:
 
 
 def is_context_length_overflow_error(error: Exception) -> bool:
-    """True when ``error`` is an HTTP 400 indicating prompt/context-window overflow.
+    """True when ``error`` is an HTTP status error indicating prompt/context-window overflow.
 
-    Explicitly excludes unrelated HTTP 400 errors (invalid schema, bad tool args,
-    invalid reasoning_effort) and ``max_completion_tokens > max_model_len`` errors.
+    Accepts HTTP 400, 413, 422, and proxy-wrapped 5xx errors only when paired with an
+    explicit context-length overflow code or message. Excludes unrelated client/server
+    errors (generic 413 payload limits, invalid schema/args, generic 500s) and
+    ``max_completion_tokens > max_model_len`` output-cap errors.
     """
-    if _error_status_code(error) != 400:
+    status = _error_status_code(error)
+    if status not in {400, 413, 422} and not (status is not None and 500 <= status < 600):
         return False
 
     message = str(error).lower()
@@ -361,7 +364,7 @@ def extract_context_limit_from_error(error: Exception) -> int | None:
         match = pattern.search(message)
         if match:
             try:
-                value = int(match.group(1))
+                value = int(match.group(1).replace(",", ""))
             except ValueError:
                 continue
             if value >= COMPACT_AT_MIN_TOKENS:

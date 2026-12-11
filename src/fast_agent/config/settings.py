@@ -149,7 +149,7 @@ class ImageGenSettings(BaseModel):
     """Settings for the built-in image generation and editing tools."""
 
     model: str | None = None
-    """Default image generation model spec (e.g. codexresponses.gpt-image-2.6-flare, xai.grok-imagine-image-2.0, google.gemini-nano-banana-2.1)."""
+    """Default image generation model spec (e.g. codexresponses.gpt-image-2.6-flare, xai.grok-imagine-image-2.0, google.gemini-nano-banana-3)."""
 
     output_dir: str | None = None
     """Directory where auto-saved images are written (defaults to <environment_dir>/images)."""
@@ -157,8 +157,8 @@ class ImageGenSettings(BaseModel):
     complexity: Literal["low", "medium", "high"] | None = None
     """Default image complexity for OpenAI GPT-Image-2.6 models."""
 
-    resolution: Literal["1k", "2k", "4k"] | None = None
-    """Default image resolution for xAI Imagine (1k/2k) and Google Nano Banana (1k/2k/4k) models."""
+    resolution: Literal["1k", "2k", "4k", "8k"] | None = None
+    """Default image resolution for xAI Imagine (1k/2k) and Google Nano Banana (1k/2k/4k, plus 8k on gemini-nano-banana-3) models."""
 
 
 class Settings(BaseSettings):

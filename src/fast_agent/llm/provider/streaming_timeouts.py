@@ -7,8 +7,15 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Self, TypeVar
 
+from fast_agent.constants import (
+    DEFAULT_GENERIC_STREAM_START_TIMEOUT,
+    DEFAULT_GENERIC_STREAMING_TIMEOUT,
+)
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable, Awaitable, Callable
+
+    from fast_agent.llm.request_params import RequestParams
 
 T = TypeVar("T")
 
@@ -212,3 +219,28 @@ async def enter_stream_with_timeout(
             raise
     else:
         await stream_context.__aexit__(None, None, None)
+
+
+def apply_extended_stream_idle_timeout(params: "RequestParams") -> "RequestParams":
+    """Apply the 300s mid-stream idle floor when ``streaming_timeout`` is unconfigured."""
+    if (
+        "streaming_timeout" not in params.model_fields_set
+        and params.streaming_timeout is not None
+        and params.streaming_timeout < DEFAULT_GENERIC_STREAMING_TIMEOUT
+    ):
+        updated = params.model_copy(update={"streaming_timeout": DEFAULT_GENERIC_STREAMING_TIMEOUT})
+        updated.model_fields_set.discard("streaming_timeout")
+        return updated
+    return params
+
+
+def resolve_extended_stream_start_timeout(params: "RequestParams") -> float | None:
+    """Apply the 600s TTFT/stream-start floor when ``streaming_timeout`` is unconfigured."""
+    timeout = params.streaming_timeout
+    if (
+        "streaming_timeout" not in params.model_fields_set
+        and timeout is not None
+        and timeout < DEFAULT_GENERIC_STREAM_START_TIMEOUT
+    ):
+        return DEFAULT_GENERIC_STREAM_START_TIMEOUT
+    return timeout

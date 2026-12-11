@@ -1115,7 +1115,7 @@ image_gen:
   output_dir: .fast-agent/images
   # Optional OpenAI GPT-Image-2.6 complexity default: low | medium | high
   complexity: medium
-  # Optional resolution default: 1k | 2k (xAI Imagine) or 1k | 2k | 4k (Google Nano Banana)
+  # Optional resolution default: 1k | 2k (xAI Imagine) or 1k | 2k | 4k | 8k (Google Nano Banana; 8k requires gemini-nano-banana-3)
   resolution: 2k
 ```
 

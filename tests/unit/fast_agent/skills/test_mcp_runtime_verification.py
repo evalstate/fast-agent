@@ -90,9 +90,9 @@ class _FakeServer:
     ) -> None:
         self.display_name = display_name
         self.directory_read = directory_read
-        self.list_pages: dict[str | None, ListSkillsResult | BaseException] = list_pages or {
-            None: ListSkillsResult(skills=[])
-        }
+        self.list_pages: dict[str | None, ListSkillsResult | BaseException] = (
+            list_pages if list_pages is not None else {None: ListSkillsResult(skills=[])}
+        )
         self.skills_by_uri = skills_by_uri or {}
         self.resources = resources or {}
         self.stale_resources = stale_resources or {}
