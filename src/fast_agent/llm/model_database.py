@@ -7,7 +7,7 @@ context windows, max output tokens, and supported tokenization types.
 
 from dataclasses import replace
 from functools import partial
-from typing import ClassVar, Final, Literal
+from typing import TYPE_CHECKING, ClassVar, Final, Literal
 
 from pydantic import BaseModel, Field
 
@@ -36,6 +36,11 @@ from fast_agent.llm.text_verbosity import TextVerbositySpec
 from fast_agent.mcp.mime_utils import DOCUMENT_MIME_TYPES
 from fast_agent.tools.shell_profiles import ResolvedShellToolProfile
 from fast_agent.utils.text import strip_casefold, strip_to_none
+
+if TYPE_CHECKING:
+    from openai.types.shared import ChatModel
+
+GPT_63_ASTRA_MODEL: Final["ChatModel"] = "gpt-6.3-astra"
 
 # GPT-5.6 and later keep a prompt cache for at least 30 minutes, so a managed-process
 # wait need not return to the model every few minutes to stay cached. The wait is
@@ -1537,7 +1542,7 @@ class ModelDatabase:
         "gpt-5.6-sol": OPENAI_GPT_56,
         "gpt-5.6-terra": _with_fast(OPENAI_GPT_56),
         "gpt-5.6-luna": _with_fast(OPENAI_GPT_56_LUNA),
-        "gpt-6.3-astra": OPENAI_GPT_63_ASTRA,
+        GPT_63_ASTRA_MODEL: OPENAI_GPT_63_ASTRA,
         "gpt-6.2-astra": OPENAI_GPT_62_ASTRA,
         "gpt-6.2-sol": OPENAI_GPT_62_SOL,
         "gpt-6-astra": OPENAI_GPT_6_ASTRA,
@@ -1709,7 +1714,7 @@ class ModelDatabase:
         )
     }
     # Chat Completions rejects function tools together with Astra reasoning effort.
-    _PROVIDER_MODEL_OVERRIDES[Provider.OPENAI, "gpt-6.3-astra"] = _model_variant(
+    _PROVIDER_MODEL_OVERRIDES[Provider.OPENAI, GPT_63_ASTRA_MODEL] = _model_variant(
         OPENAI_GPT_63_ASTRA, ptc_enabled=False
     )
     # GPT-6 extended windows are opt-in and route-specific.
@@ -1717,7 +1722,7 @@ class ModelDatabase:
         {
             (provider, model): _with_long_context(params, window)
             for model, params in (
-                ("gpt-6.3-astra", OPENAI_GPT_63_ASTRA_RESPONSES),
+                (GPT_63_ASTRA_MODEL, OPENAI_GPT_63_ASTRA_RESPONSES),
                 ("gpt-6.2-astra", OPENAI_GPT_62_ASTRA),
                 ("gpt-6.2-sol", OPENAI_GPT_62_SOL),
                 ("gpt-6-astra", OPENAI_GPT_6_ASTRA),
@@ -1735,7 +1740,7 @@ class ModelDatabase:
     # Keep the intentional high-effort defaults on the Codex subscription route.
     # GPT-6.1/6.2 Sol have a 500k base window; their opt-in long window is unchanged.
     for _model, _window in (
-        ("gpt-6.3-astra", None),
+        (GPT_63_ASTRA_MODEL, None),
         ("gpt-6.2-astra", None),
         ("gpt-6.2-sol", 500_000),
         ("gpt-6-astra", None),

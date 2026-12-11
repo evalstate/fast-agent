@@ -47,6 +47,8 @@ from fast_agent.types.assistant_message_phase import coerce_assistant_message_ph
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
+    from openai.types.responses import ResponseInputAudioURLParam
+
     from fast_agent.core.logging.logger import Logger
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
     from fast_agent.types.assistant_message_phase import AssistantMessagePhase
@@ -58,7 +60,7 @@ class _ToolCallProvenance(TypedDict):
     id: NotRequired[str]
 
 
-def _inline_audio_part(content: ContentBlock, mime_type: str) -> dict[str, Any]:
+def _inline_audio_part(content: ContentBlock, mime_type: str) -> ResponseInputAudioURLParam:
     if mime_type not in RESPONSES_AUDIO_MIME_TYPES:
         raise ModelConfigError(f"Unsupported Responses audio format: {mime_type}")
     if isinstance(content, AudioContent):
@@ -540,8 +542,8 @@ class ResponsesContentMixin:
 
     def _convert_content_parts(
         self, content: list[ContentBlock], role: str, *, native_audio: bool = False
-    ) -> list[dict[str, Any]]:
-        parts: list[dict[str, Any]] = []
+    ) -> list[Mapping[str, Any]]:
+        parts: list[Mapping[str, Any]] = []
         text_type = "output_text" if role == "assistant" else "input_text"
 
         for item in content:

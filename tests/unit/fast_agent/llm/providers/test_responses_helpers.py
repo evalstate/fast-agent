@@ -1165,8 +1165,11 @@ async def test_gpt_63_astra_codex_client_meets_minimum_version() -> None:
     async with llm._responses_client() as client:
         for headers in (client.default_headers, llm._build_websocket_headers()):
             protocol_version = headers["version"]
+            user_agent = headers["User-Agent"]
+            assert isinstance(protocol_version, str)
+            assert isinstance(user_agent, str)
             assert Version(protocol_version) >= Version("0.177.1")
-            assert headers["User-Agent"].startswith(f"codex_cli_rs/{protocol_version} ")
+            assert user_agent.startswith(f"codex_cli_rs/{protocol_version} ")
 
 
 def test_codexresponses_lite_adds_per_request_websocket_metadata() -> None:
