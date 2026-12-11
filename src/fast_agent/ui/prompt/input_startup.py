@@ -287,10 +287,12 @@ async def show_shell_startup(
                     for session_id in session_ids:
                         if session_id is None:
                             continue
-                        session = session_manager.get_session(session_id)
+                        session = session_manager.get_owned_session(
+                            session_id
+                        ) or session_manager.read_session(session_id)
                         if session is None:
                             continue
-                        reference = format_session_reference(session.info)
+                        reference = format_session_reference(session)
                         if reference in process_references:
                             continue
                         process_references.add(reference)
@@ -465,6 +467,14 @@ def show_image_gen_startup(
         )
 
 
+def show_live_tui_hint() -> None:
+    rich_print(
+        "[yellow]Experimental:[/yellow] "
+        "[dim]Try the new live view with[/dim] "
+        "[cyan]fast-agent -x --live[/cyan]"
+    )
+
+
 def show_a2a_prompt_status(
     *,
     agent_name: str,
@@ -493,6 +503,7 @@ __all__ = [
     "show_fast_agent_home_summary",
     "show_image_gen_startup",
     "show_input_help_banner",
+    "show_live_tui_hint",
     "show_model_shortcut_hints",
     "show_shell_startup",
     "show_stop_hint_message",

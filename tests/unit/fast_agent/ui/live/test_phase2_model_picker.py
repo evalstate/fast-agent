@@ -1,0 +1,897 @@
+"""Contract and layout tests for Phase 2B: ModelPickerController & ModelPickerSheet."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+from pathlib import Path
+from typing import Any
+
+import pytest
+from rich.cells import cell_len
+
+from fast_agent.llm.model_selection import CatalogModelEntry
+from fast_agent.llm.provider_types import Provider
+from fast_agent.ui.live.model_picker_sheet import (
+    LlamaCppProbeResult,
+    ModelPickerOutcome,
+    ModelPickerSheet,
+    run_live_model_selection,
+)
+from fast_agent.ui.live.sheet_host import (
+    CARET_SENTINEL,
+    KeyEvent,
+    PasteEvent,
+    SheetStep,
+    TextEvent,
+    layout_frame,
+)
+from fast_agent.ui.live.startup_model_picker import StartupModelPickerApp
+from fast_agent.ui.live.styles import UNICODE_GLYPHS
+from fast_agent.ui.model_picker_common import (
+    GENERIC_CUSTOM_MODEL_SENTINEL,
+    LLAMACPP_IMPORT_SENTINEL,
+    LLAMACPP_PROVIDER_KEY,
+    ModelPickerSnapshot,
+    ProviderActivation,
+    ProviderOption,
+)
+from fast_agent.ui.model_picker_state import (
+    LOCAL_TAB_KEY,
+    OVERLAYS_TAB_KEY,
+    RECENT_TAB_KEY,
+    LocalLlamaCppModel,
+    ModelPickerController,
+)
+
+
+def _make_snapshot(
+    *,
+    copilot_active: bool = False,
+    include_overlays: bool = False,
+) -> ModelPickerSnapshot:
+    providers: list[ProviderOption] = []
+    if include_overlays:
+        providers.append(
+            ProviderOption(
+                provider=None,
+                active=True,
+                curated_entries=(
+                    CatalogModelEntry(
+                        alias="local-qwen",
+                        model="llamacpp.qwen3-coder-30b",
+                        current=True,
+                        local=True,
+                        description="Local Qwen3 coder overlay",
+                    ),
+                ),
+                key="overlays",
+                display_name="Overlays",
+                overlay_group=True,
+            )
+        )
+    else:
+        providers.append(
+            ProviderOption(
+                provider=None,
+                active=False,
+                curated_entries=(),
+                key="overlays",
+                display_name="Overlays",
+                overlay_group=True,
+            )
+        )
+
+    providers.extend(
+        [
+            ProviderOption(
+                provider=Provider.ANTHROPIC,
+                active=True,
+                credential_label="env",
+                curated_entries=(
+                    CatalogModelEntry(
+                        alias="opus",
+                        model="anthropic.claude-opus-4-6",
+                        current=True,
+                        description="Flagship reasoning model",
+                    ),
+                    CatalogModelEntry(
+                        alias="sonnet",
+                        model="anthropic.claude-sonnet-4-5",
+                        current=True,
+                        description="Balanced coding model",
+                    ),
+                    CatalogModelEntry(
+                        alias="haiku",
+                        model="anthropic.claude-haiku-4-5",
+                        current=True,
+                        fast=True,
+                        description="Fast lightweight model",
+                    ),
+                    CatalogModelEntry(
+                        alias="sonnet-legacy",
+                        model="anthropic.claude-3-5-sonnet-latest",
+                        current=False,
+                        description="Legacy Sonnet release",
+                    ),
+                ),
+            ),
+            ProviderOption(
+                provider=Provider.RESPONSES,
+                active=True,
+                credential_label="api key",
+                curated_entries=(
+                    CatalogModelEntry(
+                        alias="gpt5",
+                        model="responses.gpt-5",
+                        current=True,
+                        description="OpenAI flagship model",
+                    ),
+                    CatalogModelEntry(
+                        alias="codex",
+                        model="responses.gpt-5-codex",
+                        current=True,
+                        description="Coding specialist",
+                    ),
+                ),
+            ),
+            ProviderOption(
+                provider=Provider.COPILOT,
+                active=copilot_active,
+                credential_label="OAuth" if copilot_active else None,
+                curated_entries=(
+                    CatalogModelEntry(
+                        alias="copilot-sonnet",
+                        model="copilot.claude-sonnet-4-5",
+                        current=True,
+                        description="Copilot Claude Sonnet",
+                    ),
+                ),
+            ),
+            ProviderOption(
+                provider=Provider.GOOGLE,
+                active=False,
+                disabled_reason="GEMINI_API_KEY not set",
+                curated_entries=(
+                    CatalogModelEntry(
+                        alias="gemini",
+                        model="google.gemini-2.5-pro",
+                        current=True,
+                        description="Google Gemini Pro",
+                    ),
+                ),
+            ),
+            ProviderOption(
+                provider=None,
+                active=False,
+                curated_entries=(),
+                key=LLAMACPP_PROVIDER_KEY,
+                display_name="llama.cpp",
+            ),
+            ProviderOption(
+                provider=Provider.GENERIC,
+                active=True,
+                credential_label="local",
+                curated_entries=(),
+                display_name="Generic (ollama)",
+            ),
+        ]
+    )
+    return ModelPickerSnapshot(providers=tuple(providers), config_payload={})
+
+
+def _plain_lines(rendered: list[tuple[Any, bool]]) -> list[str]:
+    return [line.plain.replace(CARET_SENTINEL, "") for line, _ in rendered]
+
+
+def test_model_picker_state_is_toolkit_neutral() -> None:
+    """model_picker_state.py must have zero Textual, prompt_toolkit, or ui.live imports."""
+    path = Path("src/fast_agent/ui/model_picker_state.py")
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    forbidden_prefixes = ("textual", "prompt_toolkit", "fast_agent.ui.live")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith(forbidden_prefixes), (
+                    f"Forbidden import in model_picker_state.py: {alias.name}"
+                )
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith(forbidden_prefixes), (
+                f"Forbidden from-import in model_picker_state.py: {node.module}"
+            )
+
+
+def test_controller_tabs_recent_overlays_local_and_glyphs() -> None:
+    snapshot = _make_snapshot(copilot_active=False, include_overlays=True)
+    controller = ModelPickerController(
+        snapshot,
+        recent_models=("anthropic.claude-sonnet-4-5", "responses.gpt-5"),
+        default_model="anthropic.claude-sonnet-4-5",
+    )
+
+    tab_keys = [t.key for t in controller.tabs]
+    assert tab_keys[0] == RECENT_TAB_KEY
+    assert OVERLAYS_TAB_KEY in tab_keys
+    assert LOCAL_TAB_KEY in tab_keys
+    # llamacpp and generic are grouped into the local tab
+    assert LLAMACPP_PROVIDER_KEY not in tab_keys
+    assert Provider.GENERIC.config_name not in tab_keys
+
+    by_key = {t.key: t for t in controller.tabs}
+    assert by_key["anthropic"].glyph == "●"
+    assert by_key["copilot"].glyph == "○"
+    assert by_key["google"].glyph == "✗"
+
+    # Switching to local tab exposes both llama.cpp import and generic custom sentinels.
+    assert controller.select_tab(LOCAL_TAB_KEY)
+    local_specs = {r.option.spec for r in controller.visible_rows()}
+    assert LLAMACPP_IMPORT_SENTINEL in local_specs
+    assert GENERIC_CUSTOM_MODEL_SENTINEL in local_specs
+
+    # Recent tab exposes recent models.
+    assert controller.select_tab(RECENT_TAB_KEY)
+    recent_specs = [r.option.spec for r in controller.visible_rows()]
+    assert recent_specs == ["anthropic.claude-sonnet-4-5", "responses.gpt-5"]
+
+
+def test_controller_typing_claude_filters_without_toggling_catalog_and_auto_widens() -> None:
+    snapshot = _make_snapshot()
+    controller = ModelPickerController(snapshot, initial_provider="responses")
+    sheet = ModelPickerSheet(controller)
+
+    assert controller.active_tab.key == "responses"
+    assert controller.source == "curated"
+
+    # Typing "claude" (starting with 'c') MUST filter, NOT toggle catalog source.
+    step = sheet.handle(TextEvent("claude"))
+    assert isinstance(step, SheetStep)
+    assert not step.done
+    assert controller.source == "curated"
+    assert controller.query == "claude"
+    # Active tab is 'responses' (0 claude matches), so smart auto-widen engages!
+    rows = controller.visible_rows()
+    assert controller.widened_all_providers is True
+    assert any("claude-opus-4-6" in r.option.spec for r in rows)
+
+    # First Esc clears the filter without closing the sheet.
+    esc1 = sheet.handle(KeyEvent("escape"))
+    assert isinstance(esc1, SheetStep)
+    assert not esc1.done
+    assert controller.query == ""
+    assert controller.widened_all_providers is False
+
+    # Second Esc closes the sheet with result=None.
+    esc2 = sheet.handle(KeyEvent("escape"))
+    assert isinstance(esc2, SheetStep)
+    assert esc2.done is True
+    assert esc2.result is None
+
+
+def test_ctrl_l_and_alt_a_toggle_curated_vs_all() -> None:
+    snapshot = _make_snapshot()
+    controller = ModelPickerController(snapshot, initial_provider="anthropic")
+    sheet = ModelPickerSheet(controller)
+
+    curated_count = len(controller.visible_rows())
+    assert controller.source == "curated"
+
+    step1 = sheet.handle(KeyEvent("ctrl_l"))
+    assert isinstance(step1, SheetStep)
+    assert controller.source == "all"
+    all_count = len(controller.visible_rows())
+    assert all_count > curated_count
+
+    step2 = sheet.handle(KeyEvent("alt_a"))
+    assert isinstance(step2, SheetStep)
+    assert controller.source == "curated"
+    assert len(controller.visible_rows()) == curated_count
+
+
+def test_apply_copilot_status_updates_without_blocking() -> None:
+    snapshot = _make_snapshot(copilot_active=False)
+    controller = ModelPickerController(snapshot, initial_provider="copilot")
+    assert controller.active_tab.key == "copilot"
+    assert controller.active_tab.glyph == "○"
+    res_before = controller.selected_result()
+    assert res_before is not None
+    assert res_before.activation_action == ProviderActivation(Provider.COPILOT)
+
+    changed = controller.apply_copilot_status(True, credential_label="OAuth")
+    assert changed is True
+    assert controller.active_tab.key == "copilot"
+    assert controller.active_tab.glyph == "●"
+    res_after = controller.selected_result()
+    assert res_after is not None
+    assert res_after.activation_action is None
+    assert res_after.resolved_model == "copilot.claude-sonnet-4-5"
+
+
+def test_inline_custom_model_sub_mode() -> None:
+    snapshot = _make_snapshot()
+    controller = ModelPickerController(snapshot, initial_provider="generic")
+    sheet = ModelPickerSheet(controller)
+
+    # Locate the generic custom model row on the local tab and press Enter.
+    rows = controller.visible_rows()
+    generic_idx = next(
+        i for i, r in enumerate(rows) if r.option.spec == GENERIC_CUSTOM_MODEL_SENTINEL
+    )
+    controller.set_cursor(generic_idx)
+
+    step = sheet.handle(KeyEvent("enter"))
+    assert isinstance(step, SheetStep)
+    assert not step.done
+    assert sheet.mode == "custom_spec"
+
+    # Esc returns to browse mode without closing.
+    back = sheet.handle(KeyEvent("escape"))
+    assert isinstance(back, SheetStep)
+    assert not back.done
+    assert sheet.mode == "browse"
+
+    # Ctrl+G also enters custom spec mode directly.
+    step_g = sheet.handle(KeyEvent("ctrl_g"))
+    assert isinstance(step_g, SheetStep)
+    assert sheet.mode == "custom_spec"
+
+    step_type = sheet.handle(TextEvent("llama3.2"))
+    assert isinstance(step_type, SheetStep)
+    done_step = sheet.handle(KeyEvent("enter"))
+    assert isinstance(done_step, SheetStep)
+    assert done_step.done is True
+    assert isinstance(done_step.result, ModelPickerOutcome)
+    assert done_step.result.resolved_model == "generic.llama3.2"
+
+
+def test_inline_llamacpp_discovery_sub_mode_resolves_real_overlay(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    from fast_agent.llm.model_factory import ModelFactory
+
+    monkeypatch.chdir(tmp_path)
+
+    async def _fake_probe(url: str | None) -> LlamaCppProbeResult:
+        return LlamaCppProbeResult(
+            models=(
+                LocalLlamaCppModel(
+                    model_id="qwen3-coder-30b-a3b-q4",
+                    spec="openresponses.qwen3-coder-30b-a3b-q4",
+                    status="loaded",
+                    runtime_context_window=32768,
+                    training_context_window=262144,
+                    server_url=url or "http://127.0.0.1:8080",
+                    router_mode=True,
+                ),
+                LocalLlamaCppModel(
+                    model_id="gemma-3-27b-it-q5",
+                    spec="openresponses.gemma-3-27b-it-q5",
+                    status="idle",
+                    server_url=url or "http://127.0.0.1:8080",
+                ),
+            ),
+            server_url=url or "http://127.0.0.1:8080",
+            router_mode=True,
+        )
+
+    snapshot = _make_snapshot()
+    controller = ModelPickerController(
+        snapshot,
+        start_path=tmp_path,
+        initial_provider="llamacpp",
+    )
+    sheet = ModelPickerSheet(controller, llamacpp_probe_fn=_fake_probe)
+    finished: list[ModelPickerOutcome | None] = []
+    sheet.set_finish_callback(finished.append)
+
+    rows = controller.visible_rows()
+    llama_idx = next(i for i, r in enumerate(rows) if r.option.spec == LLAMACPP_IMPORT_SENTINEL)
+    controller.set_cursor(llama_idx)
+
+    # Selecting LLAMACPP_IMPORT_SENTINEL enters llamacpp sub-mode with an async effect.
+    step = sheet.handle(KeyEvent("enter"))
+    assert isinstance(step, SheetStep)
+    assert not step.done
+    assert sheet.mode == "llamacpp"
+    assert step.effect is not None
+
+    probe_effect = step.effect
+
+    async def _run_probe() -> None:
+        await probe_effect()
+
+    asyncio.run(_run_probe())
+
+    frame = sheet.frame()
+    assert frame.tall is True
+    assert len(frame.rows) == 2
+    assert all(r.folded is None for r in frame.rows)
+    assert frame.rows[0].label == "qwen3-coder-30b-a3b-q4"
+
+    # Pressing Enter persists a real runnable overlay via an async effect and finishes.
+    confirm = sheet.handle(KeyEvent("enter"))
+    assert isinstance(confirm, SheetStep)
+    assert confirm.effect is not None
+    persist_effect = confirm.effect
+
+    async def _run_persist() -> None:
+        await persist_effect()
+
+    asyncio.run(_run_persist())
+
+    assert len(finished) == 1
+    outcome = finished[0]
+    assert isinstance(outcome, ModelPickerOutcome)
+    assert outcome.resolved_model is not None
+    assert not outcome.resolved_model.startswith("llamacpp.")
+
+    # Verify the returned overlay alias resolves via real ModelFactory without ModelConfigError!
+    resolved = ModelFactory.resolve_model_spec(outcome.resolved_model)
+    assert resolved.model_config.provider == Provider.OPENRESPONSES
+    assert resolved.model_config.model_name == "qwen3-coder-30b-a3b-q4"
+
+    # Manual model ID (no server_url) also resolves via ModelFactory without ModelConfigError!
+    sheet._llamacpp_models = ()
+    sheet._llamacpp_query = "my-instruct-model"
+    manual_confirm = sheet.handle(KeyEvent("enter"))
+    assert isinstance(manual_confirm, SheetStep)
+    assert manual_confirm.done is True
+    assert isinstance(manual_confirm.result, ModelPickerOutcome)
+    assert manual_confirm.result.resolved_model == "openresponses.my-instruct-model"
+    manual_resolved = ModelFactory.resolve_model_spec(manual_confirm.result.resolved_model)
+    assert manual_resolved.model_config.provider == Provider.OPENRESPONSES
+
+
+def test_run_live_model_selection_activation_loop() -> None:
+    activated_providers: list[Provider] = []
+    copilot_active = False
+    opens = 0
+
+    def _build_snap(**_kwargs: Any) -> ModelPickerSnapshot:
+        return _make_snapshot(copilot_active=copilot_active)
+
+    async def _activate(action: ProviderActivation) -> bool:
+        nonlocal copilot_active
+        activated_providers.append(action.provider)
+        copilot_active = True
+        return True
+
+    async def _run_sheet(sheet: Any) -> ModelPickerOutcome | None:
+        nonlocal opens
+        opens += 1
+        assert isinstance(sheet, ModelPickerSheet)
+        if opens == 1:
+            # First pass: select Copilot while unauthenticated -> triggers activation_action.
+            assert sheet.controller.select_tab("copilot")
+            step = sheet.handle(KeyEvent("enter"))
+            assert step is not None and step.done
+            return step.result
+        # Second pass: re-opened on copilot tab, now authenticated -> resolves concrete model!
+        assert sheet.controller.active_tab.key == "copilot"
+        assert sheet.controller.active_tab.glyph == "●"
+        step = sheet.handle(KeyEvent("enter"))
+        assert step is not None and step.done
+        return step.result
+
+    resolved = asyncio.run(
+        run_live_model_selection(
+            _run_sheet,
+            initial_provider="anthropic",
+            activate_provider_fn=_activate,
+            snapshot_builder=_build_snap,
+        )
+    )
+    assert activated_providers == [Provider.COPILOT]
+    assert opens == 2
+    assert resolved == "copilot.claude-sonnet-4-5"
+
+
+def test_layout_frame_responsive_widths_and_invariants() -> None:
+    snapshot = _make_snapshot(include_overlays=True)
+    controller = ModelPickerController(
+        snapshot,
+        initial_provider="anthropic",
+        initial_model_spec="anthropic.claude-sonnet-4-5",
+        default_model="anthropic.claude-sonnet-4-5",
+    )
+    sheet = ModelPickerSheet(controller, agent_name="dev")
+
+    frame = sheet.frame()
+    assert frame.tall is True
+    assert frame.detail is not None
+    assert all(row.folded is None for row in frame.rows)
+
+    for cols in (120, 72, 40):
+        rendered = layout_frame(frame, cols=cols, max_rows=20, glyphs=UNICODE_GLYPHS)
+        plain = _plain_lines(rendered)
+        assert plain, f"Empty layout at {cols} cols"
+        for line in plain:
+            assert cell_len(line) <= cols, f"Line overflow at {cols} cols: {line!r}"
+            # Zero fold triangles on leaf model rows.
+            assert "▸" not in line and "▾" not in line
+
+        if cols == 120:
+            # Split detail pane renders vertical gutter.
+            assert any(" │ " in line for line in plain)
+        if cols == 72:
+            # Narrow drawer shows detail section without split gutter.
+            assert not any(" │ " in line for line in plain)
+            assert any("spec" in line for line in plain)
+
+    # '?' toggles detail pane off and back on; alt_up/alt_down scroll detail.
+    s_toggle = sheet.handle(TextEvent("?"))
+    assert isinstance(s_toggle, SheetStep)
+    assert sheet.frame().detail is None
+
+    s_toggle2 = sheet.handle(TextEvent("?"))
+    assert isinstance(s_toggle2, SheetStep)
+    assert sheet.frame().detail is not None
+
+    s_down = sheet.handle(KeyEvent("alt_down"))
+    assert isinstance(s_down, SheetStep)
+    detail_after_down = sheet.frame().detail
+    assert detail_after_down is not None and detail_after_down.scroll == 3
+
+    s_up = sheet.handle(KeyEvent("alt_up"))
+    assert isinstance(s_up, SheetStep)
+    detail_after_up = sheet.frame().detail
+    assert detail_after_up is not None and detail_after_up.scroll == 0
+
+    # Every mutating navigation / edit key returns SheetStep (never None).
+    for ev in (
+        KeyEvent("down"),
+        KeyEvent("up"),
+        KeyEvent("ctrl_n"),
+        KeyEvent("ctrl_p"),
+        KeyEvent("pagedown"),
+        KeyEvent("pageup"),
+        KeyEvent("page_down"),
+        KeyEvent("page_up"),
+        KeyEvent("end"),
+        KeyEvent("home"),
+        KeyEvent("right"),
+        KeyEvent("left"),
+        KeyEvent("tab"),
+        KeyEvent("shift_tab"),
+        PasteEvent("opus"),
+        KeyEvent("backspace"),
+        KeyEvent("ctrl_w"),
+        TextEvent("sonnet"),
+        KeyEvent("ctrl_u"),
+    ):
+        res = sheet.handle(ev)
+        assert isinstance(res, SheetStep), f"Event {ev!r} returned {res!r} instead of SheetStep"
+
+
+def test_real_snapshot_frame_performance_under_50ms() -> None:
+    import time
+
+    from fast_agent.ui.model_picker_common import build_snapshot
+
+    snapshot = build_snapshot()
+    controller = ModelPickerController(
+        snapshot,
+        initial_model_spec="responses.gpt-5",
+        default_model="responses.gpt-5",
+    )
+    sheet = ModelPickerSheet(controller)
+
+    t0 = time.perf_counter()
+    f1 = sheet.frame()
+    t1 = time.perf_counter()
+    assert f1.rows
+    assert (t1 - t0) * 1000 < 50.0, f"Initial frame too slow: {(t1 - t0) * 1000:.2f}ms"
+
+    # Repeated frames and typing in curated mode must stay well under 50ms.
+    controller.set_query("zzznomatch")
+    t2 = time.perf_counter()
+    _ = sheet.frame()
+    _ = sheet.frame()
+    t3 = time.perf_counter()
+    assert (t3 - t2) * 1000 < 50.0, f"No-match frames too slow: {(t3 - t2) * 1000:.2f}ms"
+
+
+def test_copilot_preflight_carry_over_and_query_preservation() -> None:
+    preflight_calls = 0
+    opens = 0
+
+    def _build_snap(**_kwargs: Any) -> ModelPickerSnapshot:
+        return _make_snapshot(copilot_active=False)
+
+    async def _preflight(_payload: dict[str, object]) -> bool:
+        nonlocal preflight_calls
+        preflight_calls += 1
+        return True
+
+    async def _run_sheet(sheet: Any) -> ModelPickerOutcome | None:
+        nonlocal opens
+        opens += 1
+        assert isinstance(sheet, ModelPickerSheet)
+        # Yield to let the background preflight task complete.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert sheet.controller.select_tab("copilot")
+        # Preflight updated Copilot to active so Enter resolves directly without activation loop!
+        assert sheet.controller.active_tab.glyph == "●"
+        step = sheet.handle(KeyEvent("enter"))
+        assert step is not None and step.done
+        return step.result
+
+    resolved = asyncio.run(
+        run_live_model_selection(
+            _run_sheet,
+            initial_provider="anthropic",
+            snapshot_builder=_build_snap,
+            copilot_preflight_fn=_preflight,
+        )
+    )
+    assert preflight_calls == 1
+    assert opens == 1
+    assert resolved == "copilot.claude-sonnet-4-5"
+
+
+def test_llamacpp_probe_generation_ignores_stale_probe() -> None:
+    gate = asyncio.Event()
+    calls = 0
+
+    async def _probe(url: str | None) -> LlamaCppProbeResult:
+        nonlocal calls
+        calls += 1
+        call_num = calls
+        if call_num == 1:
+            await gate.wait()
+            return LlamaCppProbeResult(
+                models=(
+                    LocalLlamaCppModel(
+                        model_id="stale-model",
+                        spec="openresponses.stale-model",
+                        server_url="http://127.0.0.1:8080",
+                    ),
+                ),
+                server_url="http://127.0.0.1:8080",
+            )
+        return LlamaCppProbeResult(
+            models=(
+                LocalLlamaCppModel(
+                    model_id="fresh-model",
+                    spec="openresponses.fresh-model",
+                    server_url="http://127.0.0.1:9090",
+                ),
+            ),
+            server_url="http://127.0.0.1:9090",
+        )
+
+    async def _run() -> None:
+        sheet = ModelPickerSheet(
+            ModelPickerController(_make_snapshot(), initial_provider="llamacpp"),
+            llamacpp_probe_fn=_probe,
+        )
+        sheet._mode = "llamacpp"
+        s1 = sheet._trigger_llamacpp_probe(url="http://127.0.0.1:8080")
+        s2 = sheet._trigger_llamacpp_probe(url="http://127.0.0.1:9090")
+        assert s1.effect is not None and s2.effect is not None
+        eff1 = s1.effect
+
+        async def _run_first() -> None:
+            await eff1()
+
+        t1 = asyncio.create_task(_run_first())
+        await asyncio.sleep(0)
+        await s2.effect()
+        gate.set()
+        await t1
+        assert [m.model_id for m in sheet._llamacpp_models] == ["fresh-model"]
+
+    asyncio.run(_run())
+
+
+def test_model_picker_ux_polish_mid_turn_auth_hints_confirmations_and_recent() -> None:
+    # Recent tab is preferred when recent_models is non-empty and no current/provider override.
+    snap = _make_snapshot(include_overlays=True)
+    ctrl_recent = ModelPickerController(
+        snap,
+        recent_models=("anthropic.claude-sonnet-4-5",),
+    )
+    assert ctrl_recent.active_tab.key == RECENT_TAB_KEY
+
+    # Mid-turn active shows queue hint & summary/echo; detail auth does not repeat "ready · ready".
+    ctrl = ModelPickerController(snap, initial_provider="anthropic")
+    sheet = ModelPickerSheet(ctrl, is_turn_active=lambda: True)
+    frame = sheet.frame()
+    from fast_agent.ui.sheet_hints import format_hints_plain
+
+    assert "⧗ queued for next turn" in frame.summary
+    assert "enter queue for next turn" in format_hints_plain(frame.hints)
+    assert frame.echo is not None and "⧗ queued for next turn" in frame.echo
+    assert frame.detail is not None
+    # Detail title uses alias/label instead of repeating spec.
+    assert frame.detail.title == "opus"
+
+    # Footer never includes a tab-switch hint; wide tab strip carries the ⇥ tab cue.
+    rendered_72 = layout_frame(frame, cols=72, max_rows=20, glyphs=UNICODE_GLYPHS)
+    plain_72 = _plain_lines(rendered_72)
+    assert all("provider" not in line for line in plain_72[-1:])
+    rendered_120 = layout_frame(frame, cols=120, max_rows=20, glyphs=UNICODE_GLYPHS)
+    assert any("⇥ tab" in line for line in _plain_lines(rendered_120))
+
+    # Inactive provider (Google) requires 2nd Enter confirmation.
+    assert ctrl.select_tab("google")
+    first_enter = sheet.handle(KeyEvent("enter"))
+    assert first_enter is not None and not first_enter.done
+    assert "press enter again" in sheet.frame().status
+    second_enter = sheet.handle(KeyEvent("enter"))
+    assert second_enter is not None and second_enter.done
+    assert second_enter.result is not None
+    assert second_enter.result.resolved_model == "google.gemini-2.5-pro"
+
+    # Custom spec with unknown provider requires 2nd Enter confirmation.
+    sheet._enter_custom_spec_mode(initial_text="anthrpic.claude-sonnet-4-5")
+    c1 = sheet.handle(KeyEvent("enter"))
+    assert c1 is not None and not c1.done
+    assert "unknown provider" in sheet.frame().status
+    c2 = sheet.handle(KeyEvent("enter"))
+    assert c2 is not None and c2.done
+
+
+def test_model_picker_shared_chrome_hints_custom_tab_fix_and_llamacpp_plural() -> None:
+    from fast_agent.ui.sheet_hints import format_hints_plain
+    from fast_agent.ui.sheet_primitives import SheetHint
+
+    snap = _make_snapshot()
+    ctrl = ModelPickerController(snap, initial_provider="anthropic")
+    sheet = ModelPickerSheet(ctrl)
+
+    # Browse: structured hints, no ctrl+c, no tab-switch hint, esc close -> esc clear
+    f0 = sheet.frame()
+    assert isinstance(f0.hints, tuple) and all(isinstance(h, SheetHint) for h in f0.hints)
+    plain0 = format_hints_plain(f0.hints)
+    assert "ctrl+c" not in plain0
+    assert "tab" not in plain0
+    assert plain0.endswith("esc close")
+
+    sheet.handle(TextEvent("claude"))
+    assert format_hints_plain(sheet.frame().hints).endswith("esc clear")
+    # ←/→ still switch tabs with a non-empty filter query
+    first_tab = ctrl.active_tab.key
+    sheet.handle(KeyEvent("right"))
+    assert ctrl.active_tab.key != first_tab
+    sheet.handle(KeyEvent("left"))
+    assert ctrl.active_tab.key == first_tab
+
+    # Custom-spec mode: tab fix is hinted only when a typo suggestion exists
+    sheet._enter_custom_spec_mode(initial_text="anthropic.claude-sonnet-4-5")
+    assert "tab fix" not in format_hints_plain(sheet.frame().hints)
+    assert format_hints_plain(sheet.frame().hints).endswith("esc back")
+
+    sheet._enter_custom_spec_mode(initial_text="anthrpic.claude-sonnet-4-5")
+    assert "tab fix" in format_hints_plain(sheet.frame().hints)
+    sheet.handle(KeyEvent("tab"))
+    assert sheet.frame().input_value == (
+        "anthropic.claude-sonnet-4-5",
+        len("anthropic.claude-sonnet-4-5"),
+    )
+    assert "tab fix" not in format_hints_plain(sheet.frame().hints)
+
+    # llama.cpp sub-mode: singular "1 model" vs plural "2 models", truthful esc clear vs back
+    sheet._mode = "llamacpp"
+    sheet._llamacpp_models = (
+        LocalLlamaCppModel(model_id="qwen3", spec="openresponses.qwen3", status="loaded"),
+    )
+    f_one = sheet.frame()
+    assert f_one.summary.startswith("1 model ·")
+    assert format_hints_plain(f_one.hints).endswith("esc back")
+    sheet.handle(TextEvent("q"))
+    assert format_hints_plain(sheet.frame().hints).endswith("esc clear")
+    sheet._llamacpp_models = (
+        LocalLlamaCppModel(model_id="qwen3", spec="openresponses.qwen3", status="loaded"),
+        LocalLlamaCppModel(model_id="llama3", spec="openresponses.llama3", status="loaded"),
+    )
+    assert sheet.frame().summary.startswith("2 models ·")
+
+
+def test_open_model_picker_shortcut_dispatches_slash_models() -> None:
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    dispatched: list[str] = []
+
+    class _StubApp:
+        _suspended_for_shell = False
+
+        def _open_sheet(self) -> None:
+            return None
+
+        async def _handle_slash_command(self, cmd: str) -> None:
+            dispatched.append(cmd)
+
+        def run_worker(self, coro: Any, *, exclusive: bool = False) -> None:
+            coro.send(None) if False else None
+            asyncio.run(coro)
+
+    stub: Any = _StubApp()
+    WorkbenchApp.action_open_model_picker(stub)
+    assert dispatched == ["/models"]
+
+
+@pytest.mark.asyncio
+async def test_startup_picker_restores_legacy_model_and_selects_filtered_overlay() -> None:
+    controller = ModelPickerController(
+        _make_snapshot(copilot_active=True, include_overlays=True),
+        initial_provider="anthropic",
+        initial_model_spec="anthropic.claude-3-5-sonnet-latest",
+    )
+    app = StartupModelPickerApp(controller)
+    async with app.run_test(size=(96, 21)) as pilot:
+        frame = app.sheet.frame()
+        assert "last used" in frame.summary
+        assert frame.echo == "--model anthropic.claude-3-5-sonnet-latest"
+        await pilot.press("shift+tab", "q", "w")
+        assert controller.active_tab.key == "overlays"
+        assert controller.query == "qw"
+        assert app.sheet.frame().echo == "--model local-qwen"
+        await pilot.press("enter")
+
+    assert app.return_value is not None
+    assert app.return_value.resolved_model == "local-qwen"
+
+
+@pytest.mark.asyncio
+async def test_startup_picker_stays_at_bottom_on_resize() -> None:
+    app = StartupModelPickerApp(ModelPickerController(_make_snapshot(copilot_active=True)))
+    async with app.run_test(size=(160, 48)) as pilot:
+        assert app.picker.region.bottom == 48
+        await pilot.resize_terminal(80, 24)
+        await pilot.pause()
+        assert app.picker.region.bottom == 24
+
+
+@pytest.mark.asyncio
+async def test_startup_picker_narrow_escape_and_custom_entry() -> None:
+    controller = ModelPickerController(_make_snapshot(copilot_active=True))
+    app = StartupModelPickerApp(controller)
+    async with app.run_test(size=(48, 12)) as pilot:
+        await pilot.press("q", "escape")
+        assert controller.query == ""
+        await pilot.press("ctrl+g", "l", "l", "a", "m", "a", "3")
+        assert app.sheet.frame().echo == "--model generic.llama3"
+        await pilot.press("enter")
+
+    assert app.return_value is not None
+    assert app.return_value.resolved_model == "generic.llama3"
+
+
+@pytest.mark.asyncio
+async def test_startup_picker_cancels_pending_auth_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def probe(payload: dict[str, object]) -> bool:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+        return False
+
+    monkeypatch.setattr("fast_agent.ui.live.startup_model_picker._preflight_copilot_auth", probe)
+    app = StartupModelPickerApp(ModelPickerController(_make_snapshot()))
+    async with app.run_test() as pilot:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await pilot.press("escape")
+        assert app.host.closed
+
+    assert app.return_value is None
+    assert stopped.is_set()
+
+
+@pytest.mark.parametrize("provider", ["generic", LLAMACPP_PROVIDER_KEY])
+def test_startup_local_rows_defer_to_cli_followup(provider: str) -> None:
+    controller = ModelPickerController(_make_snapshot(), initial_provider=provider)
+    sheet = ModelPickerSheet(controller, startup=True)
+    controller.set_cursor(
+        next(i for i, row in enumerate(controller.visible_rows()) if row.provider_key == provider)
+    )
+    step = sheet.handle(KeyEvent("enter"))
+    assert step is not None and step.done and step.result is not None
+    assert step.result.provider == provider
+    assert step.result.resolved_model is None

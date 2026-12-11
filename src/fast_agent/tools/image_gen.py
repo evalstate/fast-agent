@@ -13,13 +13,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 from mcp_types import CallToolResult, ContentBlock, ImageContent, TextContent, Tool
 from PIL import Image, UnidentifiedImageError
 
+from fast_agent.constants import IMAGE_DISPLAY_META
 from fast_agent.core.exceptions import ProviderKeyError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.logging.progress_payloads import build_progress_payload
@@ -545,6 +546,103 @@ def _resolve_backend_endpoint(
         else os.getenv("XAI_BASE_URL", DEFAULT_XAI_BASE_URL)
     )
     return base_url.rstrip("/"), {"Authorization": f"Bearer {token}"}
+
+
+IMAGE_GEN_AUTO_SPEC: Final = "auto"
+KNOWN_IMAGE_GEN_MODELS: Final[tuple[str, ...]] = (
+    f"codexresponses.{DEFAULT_OPENAI_IMAGE_MODEL}",
+    f"openai.{DEFAULT_OPENAI_IMAGE_MODEL}",
+    "openai.gpt-image-2.6-sunburst",
+    f"xai.{DEFAULT_XAI_IMAGE_MODEL}",
+    f"google.{DEFAULT_GOOGLE_IMAGE_MODEL}",
+)
+"""Image models offered for selection; any other valid spec can still be typed."""
+
+
+@dataclass(frozen=True, slots=True)
+class ImageGenModelOption:
+    """A selectable image generation model and whether it can be used now."""
+
+    spec: str
+    """``auto`` or a ``backend.model`` spec accepted by ``resolve_image_gen_model``."""
+    resolved: ResolvedImageGenModel | None
+    """The model the spec resolves to; ``None`` when it cannot be resolved (e.g. auto without credentials)."""
+    credential: str | None
+    """Where the credentials come from, when available."""
+    error: str | None
+    """Why the model is unavailable."""
+    hint: str | None
+    """How to make it available (e.g. a login command)."""
+
+    @property
+    def available(self) -> bool:
+        return self.error is None
+
+    @property
+    def is_auto(self) -> bool:
+        return self.spec == IMAGE_GEN_AUTO_SPEC
+
+
+def _credential_source(resolved: ResolvedImageGenModel, settings: Settings | None) -> str:
+    config_dict = settings.model_dump() if settings is not None else {}
+
+    def _has_key(provider: Provider) -> bool:
+        """A configured or environment key, not the stored OAuth token fallback."""
+        return bool(
+            ProviderKeyManager.get_config_file_key(provider.config_name, config_dict)
+            or ProviderKeyManager.get_env_var(provider.config_name)
+        )
+
+    match resolved.backend:
+        case "codexresponses":
+            return "Codex API key" if _has_key(Provider.CODEX_RESPONSES) else "Codex OAuth"
+        case "openai":
+            return "OpenAI API key"
+        case "google":
+            return "Google API key"
+        case "xai":
+            return "xAI API key" if _has_key(Provider.XAI) else "xAI OAuth"
+
+
+def image_gen_model_option(
+    spec: str | None,
+    *,
+    settings: Settings | None = None,
+    main_provider: Provider | None = None,
+) -> ImageGenModelOption:
+    """Resolve ``spec`` (``None``/``auto`` for automatic selection) and check its credentials.
+
+    May refresh stored OAuth tokens, so UI callers should run it off the event loop.
+    """
+    effective = None if spec is None or spec.strip() == IMAGE_GEN_AUTO_SPEC else spec
+    label = IMAGE_GEN_AUTO_SPEC if effective is None else effective.strip()
+    try:
+        resolved = resolve_image_gen_model(
+            effective, settings=settings, main_provider=main_provider, validate_credentials=False
+        )
+    except ProviderKeyError as exc:
+        return ImageGenModelOption(label, None, None, exc.message, exc.details or None)
+    except ValueError as exc:
+        return ImageGenModelOption(label, None, None, str(exc), None)
+    try:
+        _resolve_backend_endpoint(resolved, settings)
+    except ProviderKeyError as exc:
+        return ImageGenModelOption(label, resolved, None, exc.message, exc.details or None)
+    except Exception as exc:  # OAuth token refresh can fail on the network.
+        return ImageGenModelOption(label, resolved, None, f"Credential check failed: {exc}", None)
+    return ImageGenModelOption(label, resolved, _credential_source(resolved, settings), None, None)
+
+
+def image_gen_model_options(
+    *,
+    settings: Settings | None = None,
+    main_provider: Provider | None = None,
+) -> list[ImageGenModelOption]:
+    """``auto`` followed by the known image models, each with its availability."""
+    return [
+        image_gen_model_option(spec, settings=settings, main_provider=main_provider)
+        for spec in (IMAGE_GEN_AUTO_SPEC, *KNOWN_IMAGE_GEN_MODELS)
+    ]
 
 
 def build_image_gen_tools(resolved: ResolvedImageGenModel) -> list[Tool]:
@@ -1521,6 +1619,13 @@ class ImageGenRuntime:
             else:
                 preview = _build_preview_block(item.data, item.mime_type)
                 if preview is not None:
+                    preview.meta = {
+                        **(preview.meta or {}),
+                        IMAGE_DISPLAY_META: {
+                            "label": f"{display_path} ({dims}{fmt_label})",
+                            "uri": dest.resolve().as_uri(),
+                        },
+                    }
                     image_blocks.append(preview)
 
         if summary_lines:
@@ -1554,7 +1659,10 @@ class ImageGenRuntime:
             is_error=False,
         )
         if image_blocks and not vision_ok:
-            set_tool_result_media_preview(result, image_blocks)
+            # Keep the summary with the display-only previews, as the model-facing result has it.
+            set_tool_result_media_preview(
+                result, [*image_blocks, TextContent(type="text", text=summary_text)]
+            )
         return result
 
     def _emit_progress(

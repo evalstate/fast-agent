@@ -14,9 +14,7 @@ import sys
 from dataclasses import dataclass
 from typing import Literal
 
-from rich.file_proxy import FileProxy
-
-from fast_agent.ui.terminal_streams import TtyCapableStream, is_tty_stream
+from fast_agent.ui.terminal_streams import TtyCapableStream, emit_tty_control, unwrap_tty_stream
 from fast_agent.utils.env import is_truthy_env_value
 
 type ProgramState = Literal["idle", "working", "blocked", "done", "error"]
@@ -35,12 +33,7 @@ def _status_stream() -> TtyCapableStream | None:
         or os.environ.get("TERM", "").lower() == "dumb"
     ):
         return None
-    stream: object = sys.stdout
-    # Streaming wraps stdout to render ordinary prints through Rich. Control
-    # sequences must bypass that formatter, without bypassing redirection.
-    while isinstance(stream, FileProxy):
-        stream = stream.rich_proxied_file
-    return stream if is_tty_stream(stream) else None
+    return unwrap_tty_stream(sys.stdout, allow_control_fallback=True)
 
 
 def _clean_text(text: str, limit: int) -> str:
@@ -201,10 +194,4 @@ class ProgramStatusReporter:
         stream = _status_stream()
         if stream is None:
             return False
-        try:
-            stream.write(sequence)
-            stream.flush()
-        except (OSError, ValueError):
-            # Optional presentation must never interrupt an agent turn.
-            return False
-        return True
+        return emit_tty_control(sequence, stream=stream, allow_control_fallback=True)

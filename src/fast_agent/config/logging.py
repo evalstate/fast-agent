@@ -113,6 +113,13 @@ class ToolDisplaySettings(BaseModel):
     """Aggregate safe parallel calls to the same generic tool."""
 
 
+type LiveUIMode = Literal["fullscreen", "scrollback"]
+type LiveDetailLevel = Literal["minimal", "calm", "detail"]
+type LiveReasoningDisplay = Literal["collapse", "show", "hide"]
+type LiveToolsExpandPolicy = Literal["failures", "never", "always"]
+type LiveGlyphMode = Literal["auto", "unicode", "ascii"]
+
+
 class TUISettings(BaseModel):
     """Interactive TUI settings."""
 
@@ -120,6 +127,43 @@ class TUISettings(BaseModel):
         default=6,
         ge=0,
         description="Prompt-toolkit lines reserved below the input for completion menus.",
+    )
+    live: bool = Field(
+        default=False,
+        description="Use the live interactive TUI renderer by default for interactive sessions.",
+    )
+    live_mode: LiveUIMode = Field(
+        default="fullscreen",
+        description="Live renderer mode: 'fullscreen' (default alt-screen view; aliases: 'workbench', 'screen') or 'scrollback' (primary-screen scrollback; alias: 'stream'). Ctrl+O toggles.",
+    )
+
+    @field_validator("live_mode", mode="before")
+    @classmethod
+    def _normalize_live_mode(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            token = value.strip().casefold()
+            if token in ("workbench", "screen", "reflow"):
+                return "fullscreen"
+            if token == "stream":
+                return "scrollback"
+            return token
+        return value
+
+    detail: LiveDetailLevel = Field(
+        default="minimal",
+        description="Default progressive disclosure level in live mode ('minimal', 'calm', or 'detail').",
+    )
+    reasoning: LiveReasoningDisplay = Field(
+        default="collapse",
+        description="Reasoning block presentation in live mode ('collapse', 'show', or 'hide').",
+    )
+    tools_expand: LiveToolsExpandPolicy = Field(
+        default="failures",
+        description="Auto-expand policy for tool and PTC outputs in live mode.",
+    )
+    glyphs: LiveGlyphMode = Field(
+        default="auto",
+        description="Glyph set for live mode ('auto', 'unicode', or 'ascii').",
     )
 
     model_config = ConfigDict(extra="ignore")

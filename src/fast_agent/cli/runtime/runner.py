@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import sys
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
 from fast_agent.cli.asyncio_utils import set_asyncio_exception_handler
 from fast_agent.integrations.herdr_lifecycle import release_agent
@@ -18,6 +19,38 @@ from fast_agent.utils.async_utils import configure_uvloop, create_event_loop, en
 
 if TYPE_CHECKING:
     from .run_request import AgentRunRequest
+
+CTRL_C_CANCEL_MESSAGE = "fast-agent.ctrl_c"
+
+# Runner-owned count of pending Ctrl+C cancellation requests per task.
+# Recovery consumes at most one runner-owned request and never clears
+# unrelated (external/shutdown) cancellations.
+_RUNNER_CTRL_C_PENDING: WeakKeyDictionary[asyncio.Task[Any], int] = WeakKeyDictionary()
+
+
+def request_runner_ctrl_c_cancel(task: asyncio.Task[Any]) -> None:
+    """Record a runner-owned Ctrl+C interrupt request and cancel ``task`` once."""
+    _RUNNER_CTRL_C_PENDING[task] = _RUNNER_CTRL_C_PENDING.get(task, 0) + 1
+    task.cancel(CTRL_C_CANCEL_MESSAGE)
+
+
+def consume_runner_ctrl_c_cancel(task: asyncio.Task[Any] | None) -> bool:
+    """Consume one runner-owned Ctrl+C request on ``task``.
+
+    Returns True only when the runner owned a pending Ctrl+C request and
+    uncancelling that single request leaves no other cancellation pending.
+    """
+    if task is None:
+        return False
+    pending = _RUNNER_CTRL_C_PENDING.get(task, 0)
+    if pending <= 0:
+        return False
+    if pending == 1:
+        _RUNNER_CTRL_C_PENDING.pop(task, None)
+    else:
+        _RUNNER_CTRL_C_PENDING[task] = pending - 1
+    remaining = task.uncancel()
+    return remaining == 0
 
 
 def _should_convert_keyboard_interrupt_to_task_cancel(request: "AgentRunRequest") -> bool:
@@ -96,13 +129,14 @@ def run_request(request: AgentRunRequest) -> None:
                     converted_to_cancel=convert_to_cancel,
                 )
                 if convert_to_cancel:
-                    main_task.cancel()
+                    request_runner_ctrl_c_cancel(main_task)
                     continue
                 raise
     except SystemExit as exc:
         write_interactive_trace("cli.runner.system_exit", code=exc.code)
         exit_code = exc.code if isinstance(exc.code, int) else None
     finally:
+        _RUNNER_CTRL_C_PENDING.pop(main_task, None)
         with suppress(BaseException):
             if not main_task.done():
                 loop.run_until_complete(asyncio.gather(main_task, return_exceptions=True))

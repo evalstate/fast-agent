@@ -759,10 +759,12 @@ def generate_ptc_model_defaults_snippet() -> str:
     """Generate the bundled catalog's PTC defaults, not runtime overlay models."""
     from fast_agent.llm.model_database import ModelDatabase
 
-    # Base entries suffice while provider overrides share their base's PTC default
-    # (provider-only IDs are off). test_ptc_model_defaults_match_catalog_policy checks
-    # every override too, so a future divergence must be documented here explicitly.
-    models = sorted(name for name, params in ModelDatabase.MODELS.items() if params.ptc_enabled)
+    models = {name for name, params in ModelDatabase.MODELS.items() if params.ptc_enabled}
+    exceptions = sorted(
+        (f"{provider.value}.{name}", params.ptc_enabled)
+        for (provider, name), params in ModelDatabase._PROVIDER_MODEL_OVERRIDES.items()
+        if params.ptc_enabled != (name in models)
+    )
     lines = [
         "<!-- GENERATED FILE — DO NOT EDIT. Source: ModelParameters.ptc_enabled -->\n\n",
         (
@@ -770,7 +772,11 @@ def generate_ptc_model_defaults_snippet() -> str:
             "to them:\n\n"
         ),
     ]
-    lines.extend(f"- `{name}`\n" for name in models)
+    lines.extend(f"- `{name}`\n" for name in sorted(models))
+    if exceptions:
+        lines.append("\nProvider-specific defaults override the list above:\n\n")
+        for route, enabled in exceptions:
+            lines.append(f"- `{route}`: **{'on' if enabled else 'off'}**\n")
     lines.append(
         "\nOther models default to **off**. Model defaults apply only in supported local POSIX "
         "environments; unsupported environments fall back to direct tools.\n"

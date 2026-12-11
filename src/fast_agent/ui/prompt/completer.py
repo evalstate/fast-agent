@@ -256,6 +256,8 @@ class AgentCompleter(Completer):
         cwd: Path | None = None,
         session_manager: "SessionManager | None" = None,
         owner_loop: asyncio.AbstractEventLoop | None = None,
+        live_extra_commands: "Mapping[str, str] | None" = None,
+        live_mode: bool | None = None,
     ) -> None:
         self.agents = agents
         self.current_agent = current_agent
@@ -263,9 +265,14 @@ class AgentCompleter(Completer):
         self.no_home_mode = no_home_mode
         self.cwd = cwd
         self.session_manager = session_manager
+        self.live_mode = bool(live_extra_commands) if live_mode is None else bool(live_mode)
         # Map commands to their descriptions for better completion hints
         self.commands = {
-            "mcp": "Manage MCP runtime servers (/mcp list|connect|disconnect|reconnect)",
+            "mcp": (
+                "Manage MCP runtime servers (/mcp connect|attach|disconnect|reconnect)"
+                if self.live_mode
+                else "Manage MCP runtime servers (/mcp list|connect|disconnect|reconnect)"
+            ),
             "connect": "Alias for /mcp connect with target auto-detection",
             "history": (
                 "Show conversation history overview "
@@ -305,6 +312,19 @@ class AgentCompleter(Completer):
             self.commands.pop("tools", None)  # Remove tools command in human input mode
             self.commands.pop("usage", None)  # Remove usage command in human input mode
         self._add_plugin_commands()
+        if live_extra_commands:
+            if "exit" in live_extra_commands:
+                self.commands.pop("EXIT", None)
+                self.commands.pop("STOP", None)
+            rebuilt: dict[str, str] = {}
+            for k, v in self.commands.items():
+                rebuilt[k] = live_extra_commands.get(k, v)
+                if k == "mcp" and "copy" in live_extra_commands and "copy" not in rebuilt:
+                    rebuilt["copy"] = live_extra_commands["copy"]
+            for k, v in live_extra_commands.items():
+                if k not in rebuilt:
+                    rebuilt[k] = v
+            self.commands = rebuilt
         self.agent_types = agent_types or {}
         self._mention_cache: dict[tuple[Any, ...], AgentCompleter._CacheEntry] = {}
         self._mention_cache_ttl_seconds = 3.0
@@ -702,10 +722,10 @@ class AgentCompleter(Completer):
 
         manager = self.session_manager or get_session_manager()
         current_session = manager.current_session
-        current_session_id = current_session.info.name if current_session is not None else None
+        current_session_id = current_session.session_id if current_session is not None else None
         sessions = apply_session_window(manager.list_sessions(include_empty=False))
-        for session_info in sessions:
-            session_id = session_info.name
+        for stored in sessions:
+            session_id = stored.session_id
             if not include_current and session_id == current_session_id:
                 continue
             display_name = display_session_name(session_id)
@@ -714,11 +734,13 @@ class AgentCompleter(Completer):
                 or starts_with_casefold(display_name, partial)
             ):
                 continue
-            display_time = session_info.last_activity.strftime("%Y-%m-%d %H:%M")
-            summary = extract_session_title(session_info.metadata)
+            display_time = stored.snapshot.last_activity.astimezone().strftime("%Y-%m-%d %H:%M")
+            summary = extract_session_title(stored)
             if summary:
-                summary = summary[:30]
-                display_meta = f"{display_time} • {summary}"
+                normalized_summary = " ".join(summary.split())
+                if len(normalized_summary) > 240:
+                    normalized_summary = normalized_summary[:239] + "…"
+                display_meta = f"{display_time} • {normalized_summary}"
             else:
                 display_meta = display_time
             yield Completion(
@@ -2562,7 +2584,12 @@ class AgentCompleter(Completer):
 
         if not completed:
             parts = [partial] if partial else []
-            return list(self._complete_subcommands(parts, remainder, _EVENTS_SUBCOMMANDS))
+            subcommands = (
+                {k: v for k, v in _EVENTS_SUBCOMMANDS.items() if k != "select"}
+                if self.live_mode
+                else _EVENTS_SUBCOMMANDS
+            )
+            return list(self._complete_subcommands(parts, remainder, subcommands))
 
         aggregator = self._current_events_aggregator()
         if aggregator is None:

@@ -18,6 +18,7 @@ from fast_agent.constants import (
 from fast_agent.core.exceptions import PromptExitError
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.mcp.prompt_serialization import save_json
 from fast_agent.session.session_manager import SessionManager
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.ui import interactive_prompt
@@ -521,35 +522,42 @@ async def test_prompt_loop_recovers_from_keyboard_interrupt_in_input(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("signal_inputs", "raises_exit", "expected_notice", "with_session"),
+    ("signal_inputs", "raises_exit", "expected_notice", "session_state"),
     [
         pytest.param(
             [KeyboardInterrupt(), KeyboardInterrupt()],
             True,
             "Second Ctrl+C received; exiting fast-agent session.",
-            False,
+            "none",
             id="second-ctrl-c-no-session",
         ),
         pytest.param(
             [KeyboardInterrupt(), KeyboardInterrupt()],
             True,
             "Second Ctrl+C received; exiting fast-agent session.",
-            True,
+            "saved",
             id="second-ctrl-c-with-session",
         ),
         pytest.param(
             [EOFCommand()],
             False,
             "Ctrl+D received; exiting fast-agent session.",
-            False,
+            "none",
             id="ctrl-d-no-session",
         ),
         pytest.param(
             [EOFCommand()],
             False,
             "Ctrl+D received; exiting fast-agent session.",
-            True,
+            "saved",
             id="ctrl-d-with-session",
+        ),
+        pytest.param(
+            [EOFCommand()],
+            False,
+            "Ctrl+D received; exiting fast-agent session.",
+            "empty",
+            id="ctrl-d-empty-session",
         ),
     ],
 )
@@ -560,18 +568,23 @@ async def test_prompt_loop_exit_signal_reports_session(
     signal_inputs: list[Any],
     raises_exit: bool,
     expected_notice: str,
-    with_session: bool,
+    session_state: str,
 ) -> None:
     patch_prompt_inputs(monkeypatch, signal_inputs)
 
     session_manager = None
-    if with_session:
+    if session_state != "none":
         session_manager = SessionManager(
             cwd=tmp_path,
             home_override=tmp_path / ".fast-agent",
             respect_env_override=False,
         )
-        session_manager.create_session_with_id("session-123")
+        session = session_manager.create_session_with_id("session-123")
+        if session_state == "saved":
+            save_json(
+                [Prompt.user("hello"), Prompt.assistant("hi")],
+                str(session.directory / "history_vertex-rag.json"),
+            )
 
     coro = run_prompt_loop(
         _command_app(["vertex-rag"]),
@@ -586,8 +599,8 @@ async def test_prompt_loop_exit_signal_reports_session(
 
     output = capsys.readouterr().out
     assert expected_notice in output
-    if with_session:
-        assert "Resume with: fast-agent --resume session-123" in output
+    if session_state == "saved":
+        assert "Resume with:\nfast-agent --resume session-123" in output
     else:
         assert "Resume with:" not in output
 

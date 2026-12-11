@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -8,6 +8,7 @@ from fast_agent.agents.agent_types import AgentType
 from fast_agent.core.agent_app import AgentApp, _format_interactive_final_error
 
 if TYPE_CHECKING:
+    from fast_agent.core.harness import HarnessSession
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.session import SessionManager
     from fast_agent.types import RequestParams
@@ -29,7 +30,9 @@ class _PromptAgentApp(AgentApp):
         pretty_print_parallel: bool = False,
         request_params: "RequestParams | None" = None,
         session_manager: "SessionManager | None" = None,
-        harness_session=None,
+        harness_session: "HarnessSession | None" = None,
+        live: bool | None = None,
+        live_mode: Literal["fullscreen", "scrollback"] | None = None,
     ) -> "PromptLoopResult":
         del (
             agent_name,
@@ -38,6 +41,8 @@ class _PromptAgentApp(AgentApp):
             request_params,
             session_manager,
             harness_session,
+            live,
+            live_mode,
         )
         return cast("PromptLoopResult", "done")
 
@@ -140,7 +145,7 @@ async def test_prompt_records_and_reports_user_text_before_sending(monkeypatch) 
     agent = cast("AgentProtocol", _Agent("main", default=True))
     app = AgentApp(agents={"main": agent})
     session = SimpleNamespace(
-        info=SimpleNamespace(name="session-id"),
+        session_id="session-id",
         set_last_user_prompt=lambda prompt: (
             events.append(("prompt", prompt)),
             "latest prompt",

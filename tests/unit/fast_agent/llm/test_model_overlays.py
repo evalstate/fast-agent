@@ -1317,7 +1317,7 @@ metadata:
         assert resolved.model_params is not None
         assert "application/pdf" in resolved.model_params.tokenizes
 
-        for alias in ("astra", "gpt-6-astra"):
+        for alias in ("astra6", "gpt-6-astra"):
             builtin = ModelFactory.resolve_model_spec(alias)
             assert builtin.context_window == 272_000
             assert builtin.model_params is not None

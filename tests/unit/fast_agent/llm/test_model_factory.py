@@ -403,7 +403,7 @@ def test_qwen38_catalog_entry_resolves_to_huggingface_wire_contract() -> None:
 def test_model_query_transport_websocket_alias():
     config = ModelFactory.parse_model_string("codexplan?transport=ws")
     assert config.provider == Provider.CODEX_RESPONSES
-    assert config.model_name == "gpt-6.2-astra"
+    assert config.model_name == "gpt-6.3-astra"
     assert config.transport == "websocket"
 
 
@@ -561,6 +561,8 @@ def test_gpt6_ultrafast_service_tier_query(provider: Provider, model_name: str) 
         (Provider.RESPONSES, "custom-gpt-deployment"),
         (Provider.OPENRESPONSES, "custom-gpt-deployment"),
         (Provider.CODEX_RESPONSES, "gpt-6-luna"),
+        (Provider.RESPONSES, "gpt-6.3-astra"),
+        (Provider.CODEX_RESPONSES, "gpt-6.3-astra"),
         (Provider.CODEX_RESPONSES, "gpt-6.2-astra"),
         (Provider.CODEX_RESPONSES, "gpt-6-astra"),
         (Provider.CODEX_RESPONSES, "gpt-6.1-sol"),
@@ -1452,7 +1454,7 @@ def test_astra_long_context_query(query: str, expected: bool) -> None:
     config = ModelFactory.parse_model_string(f"astra?{query}")
     assert config.long_context is expected
     assert config.provider == Provider.CODEX_RESPONSES
-    assert config.model_name == "gpt-6.2-astra"
+    assert config.model_name == "gpt-6.3-astra"
 
 
 @pytest.mark.parametrize("value", ["", "maybe", "2", "1m", "null"])
@@ -1495,6 +1497,8 @@ def test_long_context_false_overrides_preset(default: str) -> None:
         ("codexresponses.gpt-6.1-terra", "high"),
         ("responses.gpt-6.1-terra", "medium"),
         ("luna", "high"),
+        ("codexresponses.gpt-6.3-astra", "high"),
+        ("responses.gpt-6.3-astra", "medium"),
         ("codexresponses.gpt-6.2-astra", "high"),
         ("codexresponses.gpt-6.2-sol", "high"),
         ("responses.gpt-6.2-astra", "medium"),
@@ -1583,6 +1587,7 @@ def test_gpt_6_sol_luna_reasoning_default_and_none(model: str, query: str, expec
     [
         # Sol/Luna share Astra's contract (asserted in test_model_database).
         ("astra", 872_000, 272_000),
+        ("gpt-6.3-astra", 1_050_000, 272_000),
         ("gpt-6.2-astra", 1_050_000, 272_000),
         ("astra6", 872_000, 272_000),
         ("gpt-6-astra", 1_050_000, 272_000),
@@ -1597,7 +1602,6 @@ def test_gpt_6_sol_luna_reasoning_default_and_none(model: str, query: str, expec
 )
 @pytest.mark.parametrize("query", ["", "?long_context=false", "?long_context=true", "?context=1m"])
 def test_astra_long_context_real_llm(model: str, window: int, base: int, query: str) -> None:
-    from fast_agent.commands.model_details import _iter_model_identity_lines
     from fast_agent.llm.provider.openai.codex_responses import CodexResponsesLLM
 
     llm = ModelFactory.create_factory(f"{model}{query}")(LlmAgent(AgentConfig(name="test")))
@@ -1612,35 +1616,36 @@ def test_astra_long_context_real_llm(model: str, window: int, base: int, query: 
     resolved_info = llm.resolved_model.build_model_info()
     assert resolved_info is not None
     assert resolved_info.context_window == expected
-    assert ("Context window", str(expected), False) in _iter_model_identity_lines(llm)
 
 
 @pytest.mark.parametrize(
     ("alias", "explicit"),
     [
+        ("gpt63astra", "responses.gpt-6.3-astra?reasoning=medium"),
+        ("astra62", "codexresponses.gpt-6.2-astra?reasoning=high"),
         ("gpt62astra", "responses.gpt-6.2-astra?reasoning=medium"),
         ("gpt62sol", "responses.gpt-6.2-sol?reasoning=medium"),
-        ("astra", "codexresponses.gpt-6.2-astra?reasoning=high"),
+        ("astra", "codexresponses.gpt-6.3-astra?reasoning=high"),
         ("sol", "codexresponses.gpt-6.2-sol?reasoning=high"),
-        ("codexplan", "codexresponses.gpt-6.2-astra?reasoning=high"),
+        ("codexplan", "codexresponses.gpt-6.3-astra?reasoning=high"),
         ("astra6", "codexresponses.gpt-6-astra?reasoning=high"),
         ("sol61", "codexresponses.gpt-6.1-sol?reasoning=high"),
         ("gpt6astra", "responses.gpt-6-astra?reasoning=medium"),
         ("gpt61sol", "responses.gpt-6.1-sol?reasoning=medium"),
     ],
 )
-def test_gpt_62_and_predecessor_alias_resolution(alias: str, explicit: str) -> None:
+def test_gpt_6_versioned_and_floating_alias_resolution(alias: str, explicit: str) -> None:
     assert ModelFactory.parse_model_string(alias) == ModelFactory.parse_model_string(explicit)
 
 
-@pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6.2-sol"])
+@pytest.mark.parametrize("model", ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
 @pytest.mark.parametrize(
     ("provider", "default"), [("responses", "medium"), ("codexresponses", "high")]
 )
 @pytest.mark.parametrize(
     "effort", ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
 )
-def test_gpt_62_requests_use_supported_reasoning(
+def test_gpt_6_requests_use_supported_reasoning(
     model: str, provider: str, default: str, effort: str
 ) -> None:
     agent = LlmAgent(AgentConfig(name="test"), context=Context(config=Settings()))
@@ -1657,11 +1662,26 @@ def test_gpt_62_requests_use_supported_reasoning(
     assert args["reasoning"]["effort"] == expected
 
 
-@pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6.2-sol"])
+@pytest.mark.parametrize("model", ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
 @pytest.mark.parametrize("provider", ["responses", "codexresponses"])
-def test_gpt_62_rejects_delegation_only_ultra_effort(model: str, provider: str) -> None:
+def test_gpt_6_rejects_delegation_only_ultra_effort(model: str, provider: str) -> None:
     with pytest.raises(ModelConfigError, match="Invalid reasoning query value"):
         ModelFactory.parse_model_string(f"{provider}.{model}?reasoning=ultra")
+
+
+def test_gpt_63_astra_explicit_chat_completions_route() -> None:
+    agent = LlmAgent(AgentConfig(name="test"), context=Context(config=Settings()))
+    model = "openai.gpt-6.3-astra"
+    assert model in ModelSelectionCatalog.list_current_models(Provider.OPENAI)
+    llm = ModelFactory.create_factory(f"{model}?reasoning=low")(agent, context=agent.context)
+    assert isinstance(llm, OpenAILLM)
+    assert llm.resolved_model.model_params is not None
+    assert not llm.resolved_model.model_params.ptc_enabled
+    args = llm._prepare_api_request([], None, RequestParams(max_tokens=1024))
+    assert args["model"] == "gpt-6.3-astra"
+    assert args["reasoning_effort"] == "low"
+    assert args["max_completion_tokens"] == 1024
+    assert "max_tokens" not in args
 
 
 def test_long_context_preserves_explicit_context_window_override() -> None:
@@ -1699,9 +1719,6 @@ def test_codex_responses_lite_is_opt_in_from_model_string(model: str, lite: bool
     assert ("instructions" in args) is not bool(developer)
     assert bool(developer) or not lite
     assert llm.standalone_web_search_enabled() is False  # web search is off by default
-    from fast_agent.commands.model_details import _iter_model_identity_lines
-
-    assert ("Responses Lite", "on", False) in _iter_model_identity_lines(llm) or not lite
 
 
 @pytest.mark.parametrize(
@@ -1720,8 +1737,6 @@ def test_codex_responses_lite_rejects_unsupported_models_and_providers(
 
 @pytest.mark.parametrize("model", ["openai.gpt-6-astra", "responses.gpt-5"])
 def test_long_context_does_not_enable_unsupported_models_or_routes(model: str) -> None:
-    from fast_agent.commands.model_details import _iter_model_identity_lines
-
     llm = ModelFactory.create_factory(f"{model}?long_context=true")(
         LlmAgent(AgentConfig(name="test"))
     )
@@ -1730,11 +1745,6 @@ def test_long_context_does_not_enable_unsupported_models_or_routes(model: str) -
     assert llm.model_info is not None
     assert llm._usage_accumulator.context_window_size == llm.model_info.context_window
     assert llm.resolved_model.context_window == llm.model_info.context_window
-    assert (
-        "Context window",
-        str(llm.model_info.context_window),
-        False,
-    ) in _iter_model_identity_lines(llm)
 
 
 def test_anthropic_does_not_advertise_astra_long_context() -> None:

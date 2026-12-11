@@ -24,6 +24,11 @@ when no model resolves from an AgentCard, `--model`, `default_model`, or
 `FAST_AGENT_MODEL`. The picker is not used for `--resume`; the saved session
 model is restored.
 
+Use `fast-agent go --model` to open the picker explicitly. It uses the same
+sheet as `Ctrl+X m` in live mode. Switch providers with `←`/`→` or `Tab`,
+type to filter models, and press `Enter` to select. `?` toggles details,
+`Ctrl+G` opens custom model entry, and `Esc` clears the filter or cancels.
+
 <div
   class="fa-terminal-demo"
   data-fa-asciinema-cast="../../assets/models/model-picker.cast"

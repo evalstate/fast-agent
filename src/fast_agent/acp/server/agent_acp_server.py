@@ -1053,9 +1053,23 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
                     name="acp_context_cleanup_error",
                 )
 
-        if state.persisted_session is not None and state.session_manager is not None:
-            state.session_manager.release_session(state.persisted_session.info.name)
-            state.persisted_session = None
+        if state.session_manager is not None:
+            release_ids: list[str] = []
+            if state.persisted_session is not None:
+                release_ids.append(state.persisted_session.session_id)
+                state.persisted_session = None
+            if session_id not in release_ids and state.session_manager.owns_session(session_id):
+                release_ids.append(session_id)
+            for release_id in release_ids:
+                try:
+                    await state.session_manager.wait_for_session_saves(release_id)
+                except Exception as e:
+                    logger.error(
+                        f"Error draining saves for session {release_id}: {e}",
+                        name="acp_session_cleanup_error",
+                    )
+                if state.session_manager.owns_session(release_id):
+                    state.session_manager.release_session(release_id)
 
     async def _rollback_session_initialization(self, session_id: str) -> None:
         """Dispose state published by a failed session initialization."""

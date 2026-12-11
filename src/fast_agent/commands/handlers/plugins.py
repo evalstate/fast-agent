@@ -35,6 +35,7 @@ from fast_agent.commands.handlers._text_formatting import (
     indexed_row,
 )
 from fast_agent.commands.handlers.shared import (
+    SelectionOption,
     add_info_messages,
     prompt_selection_after_message,
     unique_selection_options,
@@ -562,6 +563,16 @@ async def _select_plugin_install_target(
         options=[scope for scope in ("global", "project") if scope in targets],
         allow_cancel=True,
         default=default_scope,
+        sheet_title="install plugin scope",
+        sheet_options=[
+            SelectionOption(
+                value=scope,
+                label=scope,
+                meta=str(targets[scope].plugins_dir),
+            )
+            for scope in ("global", "project")
+            if scope in targets
+        ],
     )
     if selected_scope not in ("global", "project"):
         return None
@@ -864,6 +875,15 @@ async def _select_plugin_for_add(
         prompt="Install plugin by number or name (empty to cancel): ",
         options=_plugin_selection_options(plugins),
         allow_cancel=True,
+        sheet_title="install plugin",
+        sheet_options=[
+            SelectionOption(
+                value=entry.name,
+                label=entry.name,
+                meta=entry.description or "",
+            )
+            for entry in plugins
+        ],
     )
 
 
@@ -1026,6 +1046,19 @@ async def handle_remove_plugin(
             prompt="Remove plugin by number or name (empty to cancel): ",
             options=_local_plugin_selection_options(plugins),
             allow_cancel=True,
+            sheet_title="remove plugin",
+            sheet_options=[
+                SelectionOption(
+                    value=entry.name,
+                    label=entry.name,
+                    meta=(
+                        entry.manifest.description
+                        if entry.manifest and entry.manifest.description
+                        else entry.plugin_dir.name
+                    ),
+                )
+                for entry in plugins
+            ],
         )
         if selection is None:
             return outcome

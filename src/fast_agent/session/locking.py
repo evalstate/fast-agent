@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import socket
-import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -15,18 +16,19 @@ from typing import TYPE_CHECKING, cast
 
 from filelock import FileLock, Timeout
 
+from fast_agent.session.atomic_io import atomic_write_json
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+
 if TYPE_CHECKING:
     from collections.abc import Generator
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _lock_key(session_id: str) -> str:
-    readable = "".join(char if char.isalnum() or char in "-_" else "_" for char in session_id)
-    digest = hashlib.sha256(session_id.encode()).hexdigest()[:12]
-    return f"{readable[:48] or 'session'}-{digest}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +99,19 @@ class SessionCheckpointBusyError(RuntimeError):
         )
 
 
+class SessionClosedError(RuntimeError):
+    """Raised when an operation is attempted on an aborted or closed session handle."""
+
+    def __init__(self, session_id: str | None = None, message: str | None = None) -> None:
+        self.session_id = session_id
+        if message is not None:
+            super().__init__(message)
+        elif session_id is not None:
+            super().__init__(f"Session '{session_id}' handle is closed.")
+        else:
+            super().__init__("Session handle is closed.")
+
+
 @dataclass(slots=True)
 class SessionOwnerLease:
     session_id: str
@@ -121,48 +136,128 @@ class SessionOwnerLease:
 
 
 class SessionLockStore:
-    """Own lock paths outside persisted session directories."""
+    """Own directory-keyed lock paths outside persisted session directories."""
 
     def __init__(self, sessions_dir: Path) -> None:
-        self.directory = sessions_dir / ".locks"
+        self.sessions_dir = sessions_dir.resolve()
+        self.directory = self.sessions_dir / ".locks"
         self.directory.mkdir(parents=True, exist_ok=True)
+        self._namespace_lock_path = self.directory / "_namespace.lock"
+
+    @contextmanager
+    def _namespace_guard(self, *, timeout: float = 2.0) -> Generator[None]:
+        """Serialize lock-file creation/probing against ``.locks/`` GC without sleeping inside."""
+        self.directory.mkdir(parents=True, exist_ok=True)
+        guard = FileLock(
+            self._namespace_lock_path,
+            timeout=timeout,
+            poll_interval=0.002,
+            thread_local=False,
+        )
+        guard.acquire()
+        try:
+            yield
+        finally:
+            guard.release()
+
+    def resolve_target_dir(self, target: Path | str | object) -> Path:
+        """Resolve a ``Path``, ``.directory`` holder, or root ``session_id`` string."""
+        if isinstance(target, Path):
+            return target.resolve()
+        if isinstance(target, str):
+            return (self.sessions_dir / target).resolve()
+        directory = getattr(target, "directory", None)
+        if isinstance(directory, Path):
+            return directory.resolve()
+        raise TypeError(f"Unsupported session lock target: {target!r}")
+
+    def lock_key_for(self, target: Path | str | object) -> str:
+        """Return a stable, collision-free lock key derived from canonical directory identity."""
+        resolved_dir = self.resolve_target_dir(target)
+        try:
+            rel = resolved_dir.relative_to(self.sessions_dir).as_posix()
+        except ValueError:
+            rel = resolved_dir.as_posix()
+        digest = hashlib.sha256(rel.encode("utf-8")).hexdigest()[:12]
+        readable = "".join(char if char.isalnum() or char in "-_" else "_" for char in rel)
+        return f"{readable[-48:] or 'session'}-{digest}"
 
     def acquire_owner(
         self,
-        session_id: str,
+        target: Path | str | object,
         *,
         started_at: str,
         surface: str | None,
         token: str,
+        timeout: float = 0.25,
+        session_id: str | None = None,
     ) -> SessionOwnerLease:
-        key = _lock_key(session_id)
-        lock = FileLock(self.directory / f"{key}.owner.lock", timeout=0, thread_local=False)
+        resolved_dir = self.resolve_target_dir(target)
+        key = self.lock_key_for(resolved_dir)
+        display_id = session_id or resolved_dir.name
+        lock_path = self.directory / f"{key}.owner.lock"
         metadata_path = self.directory / f"{key}.owner.json"
-        try:
-            lock.acquire()
-        except Timeout as exc:
-            raise SessionBusyError(session_id, _read_owner(metadata_path)) from exc
+        deadline = time.monotonic() + max(timeout, 0.0)
 
-        owner = SessionOwner(
-            host=socket.gethostname(),
-            pid=os.getpid(),
-            started_at=started_at,
-            acquired_at=_utc_now(),
-            surface=surface,
-            token=token,
-        )
-        try:
-            _atomic_write_json(metadata_path, asdict(owner))
-        except BaseException:
-            lock.release()
-            raise
-        return SessionOwnerLease(session_id, owner, lock, metadata_path)
+        while True:
+            last_owner: SessionOwner | None = None
+            with self._namespace_guard():
+                lock = FileLock(
+                    lock_path,
+                    timeout=0,
+                    thread_local=False,
+                )
+                try:
+                    lock.acquire()
+                except Timeout:
+                    last_owner = _read_owner(metadata_path)
+                else:
+                    owner = SessionOwner(
+                        host=socket.gethostname(),
+                        pid=os.getpid(),
+                        started_at=started_at,
+                        acquired_at=_utc_now(),
+                        surface=surface,
+                        token=token,
+                    )
+                    try:
+                        atomic_write_json(metadata_path, asdict(owner))
+                    except BaseException:
+                        lock.release()
+                        raise
+                    return SessionOwnerLease(display_id, owner, lock, metadata_path)
 
-    def is_owned(self, session_id: str) -> bool:
-        """Return whether any lease (including this process's) currently owns the session."""
-        lock = FileLock(
-            self.directory / f"{_lock_key(session_id)}.owner.lock", timeout=0, thread_local=False
-        )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SessionBusyError(display_id, last_owner)
+            time.sleep(min(0.005, remaining))
+
+    def _is_owned_unlocked(self, key: str) -> bool:
+        lock_path = self.directory / f"{key}.owner.lock"
+        if not lock_path.exists():
+            return False
+
+        if fcntl is not None:
+            flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+            try:
+                fd = os.open(lock_path, flags)
+            except FileNotFoundError:
+                return False
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                except OSError as exc:
+                    if exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}:
+                        return True
+                    raise
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return False
+            finally:
+                os.close(fd)
+
+        lock = FileLock(lock_path, timeout=0, thread_local=False)
         try:
             lock.acquire()
         except Timeout:
@@ -170,26 +265,83 @@ class SessionLockStore:
         lock.release()
         return False
 
-    def auxiliary(self, session_id: str, role: str, *, timeout: float = 0) -> FileLock:
+    def is_owned(self, target: Path | str | object) -> bool:
+        """Passively probe whether any lease currently owns ``target`` without creating files."""
+        if not self.directory.is_dir() or not self._namespace_lock_path.exists():
+            return False
+        key = self.lock_key_for(target)
+        with self._namespace_guard():
+            return self._is_owned_unlocked(key)
+
+    def auxiliary(
+        self,
+        target: Path | str | object,
+        role: str,
+        *,
+        timeout: float = 1.0,
+    ) -> FileLock:
         """Return a transient lock kept outside the session directory."""
-        key = _lock_key(session_id)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        key = self.lock_key_for(target)
         return FileLock(
             self.directory / f"{key}.{role}.lock",
             timeout=timeout,
+            poll_interval=0.005,
             thread_local=False,
         )
 
     @contextmanager
-    def checkpoint(self, session_id: str, *, timeout: float = 0) -> Generator[None]:
-        lock = self.auxiliary(session_id, "checkpoint", timeout=timeout)
+    def checkpoint(
+        self,
+        target: Path | str | object,
+        *,
+        timeout: float = 1.0,
+        session_id: str | None = None,
+    ) -> Generator[None]:
+        resolved_dir = self.resolve_target_dir(target)
+        display_id = session_id or resolved_dir.name
+        lock = self.auxiliary(resolved_dir, "checkpoint", timeout=timeout)
         try:
             lock.acquire()
         except Timeout as exc:
-            raise SessionCheckpointBusyError(session_id) from exc
+            raise SessionCheckpointBusyError(display_id) from exc
         try:
             yield
         finally:
             lock.release()
+
+    def _unlink_key_files_unlocked(self, key: str) -> None:
+        for path in self.directory.glob(f"{key}.*"):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def release_and_cleanup_if_deleted(
+        self,
+        lease: SessionOwnerLease,
+        target: Path | str | object,
+    ) -> None:
+        """Atomically unlink ``.locks/<key>.*`` while holding ``lease`` and ``_namespace_guard``."""
+        resolved_dir = self.resolve_target_dir(target)
+        key = self.lock_key_for(resolved_dir)
+        with self._namespace_guard():
+            try:
+                if not resolved_dir.exists():
+                    self._unlink_key_files_unlocked(key)
+            finally:
+                lease.release()
+
+    def cleanup_lock_files(self, target: Path | str | object) -> None:
+        """Remove all ``.locks/<key>.*`` files for an unowned, deleted session."""
+        if not self.directory.is_dir():
+            return
+        resolved_dir = self.resolve_target_dir(target)
+        key = self.lock_key_for(resolved_dir)
+        with self._namespace_guard():
+            if resolved_dir.exists() or self._is_owned_unlocked(key):
+                return
+            self._unlink_key_files_unlocked(key)
 
 
 def _read_owner(path: Path) -> SessionOwner | None:
@@ -199,30 +351,10 @@ def _read_owner(path: Path) -> SessionOwner | None:
         return None
 
 
-def _atomic_write_json(path: Path, payload: dict[str, object]) -> None:
-    temp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            delete=False,
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-        ) as handle:
-            json.dump(payload, handle, indent=2)
-            handle.flush()
-            os.fsync(handle.fileno())
-            temp_path = Path(handle.name)
-        temp_path.replace(path)
-    finally:
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
-
-
 __all__ = [
     "SessionBusyError",
     "SessionCheckpointBusyError",
+    "SessionClosedError",
     "SessionLockStore",
     "SessionOwner",
     "SessionOwnerLease",

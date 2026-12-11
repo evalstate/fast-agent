@@ -53,6 +53,9 @@ FIELD_DESCRIPTIONS = {
     "PluginCommandActionContext.session_cwd": "Working directory for the interactive session, when available.",
     "PluginCommandActionContext.runtime": "Optional live-runtime capabilities.",
     "PluginCommandActionContext.is_tui": "True when the command is running in the TUI surface.",
+    "PluginCommandActionContext.terminal_interaction": (
+        "Use `with ctx.terminal_interaction():` to run a picker; catch `TerminalInteractionUnavailable` to return text instead."
+    ),
     "PluginCommandActionContext.is_acp": "True when the command is running in the ACP surface.",
     "PluginCommandActionContext.user_turn_usage": (
         "Immutable live-session usage snapshots grouped by top-level user turn."

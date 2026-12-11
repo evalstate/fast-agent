@@ -134,6 +134,12 @@ async def _auto_compact_history(ctx: "HookContext", *, mid_turn: bool) -> None:
         logger.exception("Auto-compaction failed; history unchanged")
         return
 
+    display = getattr(agent, "display", None)
+    show_compaction = getattr(display, "show_compaction_result", None)
+    if getattr(display, "manages_terminal_viewport", False) and callable(show_compaction):
+        show_compaction(result, agent_name=getattr(agent, "name", None))
+        return
+
     from rich.text import Text
 
     from fast_agent.ui.compaction_display import compaction_summary_lines

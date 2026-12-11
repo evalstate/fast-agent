@@ -4,6 +4,7 @@ import base64
 import mimetypes
 import os
 import shutil
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import import_module
@@ -17,6 +18,7 @@ from mcp_types import BlobResourceContents, EmbeddedResource, ImageContent, Text
 from rich.console import Group, RenderableType
 from rich.text import Text
 
+from fast_agent.constants import IMAGE_DISPLAY_META
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.ui.terminal_images.probe import prepare_terminal_image_probe
 
@@ -187,15 +189,29 @@ def _active_terminal_image_settings(
     return terminal_images
 
 
+def _display_meta(block: ImageContent) -> tuple[str | None, str | None]:
+    """The producer's display label and URI (see ``IMAGE_DISPLAY_META``), when given."""
+    value = (block.meta or {}).get(IMAGE_DISPLAY_META)
+    if not isinstance(value, dict):
+        return None, None
+    label, uri = value.get("label"), value.get("uri")
+    return (
+        label if isinstance(label, str) and label else None,
+        uri if isinstance(uri, str) and uri else None,
+    )
+
+
 def _artifact_from_content(item: object, index: int) -> ImageArtifact | None:
     if isinstance(item, ImageContent):
         data = _decode_base64(item.data)
         if data is None:
             return None
+        label, uri = _display_meta(item)
         return ImageArtifact(
             data=data,
             mime_type=item.mime_type,
-            label=_label(index, item.mime_type, len(data), None),
+            label=label or _label(index, item.mime_type, len(data), uri),
+            uri=uri,
         )
 
     if isinstance(item, EmbeddedResource) and isinstance(item.resource, BlobResourceContents):
@@ -214,6 +230,53 @@ def _artifact_from_content(item: object, index: int) -> ImageArtifact | None:
         )
 
     return None
+
+
+def read_markdown_image_source(
+    source: str,
+    *,
+    config: Settings | None = None,
+    base_dir: Path | None = None,
+    allow_non_tty_remote: bool = False,
+) -> ImageArtifact | None:
+    """Load a local or remote Markdown ``![alt](source)`` image when assistant images are enabled."""
+    clean = source.strip()
+    if not clean:
+        return None
+    if clean.startswith("sandbox:"):
+        clean = clean[len("sandbox:") :]
+
+    parsed = urlparse(clean)
+    is_remote = parsed.scheme in ("http", "https")
+    if is_remote:
+        settings = _assistant_settings(config)
+        if settings is None:
+            return None
+        is_live_tty = (
+            any(
+                hasattr(stream, "isatty") and stream.isatty()
+                for stream in (sys.stdout, getattr(sys, "__stdout__", None))
+                if stream is not None
+            )
+            and "PYTEST_CURRENT_TEST" not in os.environ
+        )
+        if not allow_non_tty_remote and settings.backend == "auto" and not is_live_tty:
+            return None
+
+    data, mime_type = _read_image_source(clean, base_dir=base_dir, mime_type=None)
+    if data is None or mime_type is None:
+        return None
+    if _read_image_pixel_size(data) is None:
+        return None
+
+    name = Path(unquote(parsed.path)).name if parsed.path else clean
+    label_name = name or "image"
+    return ImageArtifact(
+        data=data,
+        mime_type=mime_type,
+        label=f"[IMAGE: {label_name}, {mime_type}, {len(data)} bytes]",
+        uri=clean if is_remote else None,
+    )
 
 
 def _artifact_from_plugin_image(
@@ -369,6 +432,7 @@ def _terminal_viewport_geometry() -> tuple[int, int, float, float]:
         pass
 
     try:
+        prepare_terminal_image_probe()
         from textual_image._terminal import get_cell_size
 
         cell_size = get_cell_size()
@@ -379,6 +443,12 @@ def _terminal_viewport_geometry() -> tuple[int, int, float, float]:
         pass
 
     return cols, rows, cell_w, cell_h
+
+
+def _terminal_cell_pixel_size() -> tuple[float, float]:
+    """Return ``(cell_width_px, cell_height_px)`` for the active terminal pane."""
+    _, _, cell_w, cell_h = _terminal_viewport_geometry()
+    return cell_w, cell_h
 
 
 def _resolve_size_bound(
@@ -400,6 +470,76 @@ def _resolve_size_bound(
     return max(1, round(limit * auto_fraction))
 
 
+def resolve_render_dimensions_for_viewport(
+    artifact: ImageArtifact,
+    settings: TerminalImageSettings,
+    *,
+    cols: int,
+    rows: int,
+    cell_width_px: float = _FALLBACK_CELL_WIDTH_PX,
+    cell_height_px: float = _FALLBACK_CELL_HEIGHT_PX,
+    pixel_size: tuple[int, int] | None = None,
+) -> tuple[int | str | None, int | str | None]:
+    """Compute aspect-ratio-aware cell dimensions for an explicit ``(cols, rows)`` viewport.
+
+    Respects ``TerminalImageSettings.width/height`` (cells, ``%``, ``auto``), explicit
+    ``artifact.width/height`` hints, and never upscales past 1:1 source pixels.
+    """
+    avail_cols = max(1, cols)
+    avail_rows = max(1, rows)
+    width_spec = artifact.width if artifact.width is not None else settings.width
+    height_spec = artifact.height if artifact.height is not None else settings.height
+
+    resolved_pixels = (
+        pixel_size if pixel_size is not None else _read_image_pixel_size(artifact.data)
+    )
+    if resolved_pixels is None:
+        clamped_w = (
+            max(1, min(width_spec, avail_cols)) if isinstance(width_spec, int) else width_spec
+        )
+        clamped_h = (
+            max(1, min(height_spec, avail_rows)) if isinstance(height_spec, int) else height_spec
+        )
+        return clamped_w, clamped_h
+
+    img_w, img_h = resolved_pixels
+    if img_w <= 0 or img_h <= 0:
+        return width_spec, height_spec
+
+    eff_cell_w = cell_width_px if cell_width_px > 0 else _FALLBACK_CELL_WIDTH_PX
+    eff_cell_h = cell_height_px if cell_height_px > 0 else _FALLBACK_CELL_HEIGHT_PX
+
+    max_cols = _resolve_size_bound(
+        settings.width, avail_cols, auto_fraction=_DEFAULT_AUTO_WIDTH_FRACTION
+    )
+    if artifact.width is not None:
+        max_cols = min(
+            max_cols,
+            _resolve_size_bound(
+                artifact.width, avail_cols, auto_fraction=_DEFAULT_AUTO_WIDTH_FRACTION
+            ),
+        )
+
+    max_rows = _resolve_size_bound(
+        settings.height, avail_rows, auto_fraction=_DEFAULT_AUTO_HEIGHT_FRACTION
+    )
+    if artifact.height is not None:
+        max_rows = min(
+            max_rows,
+            _resolve_size_bound(
+                artifact.height, avail_rows, auto_fraction=_DEFAULT_AUTO_HEIGHT_FRACTION
+            ),
+        )
+
+    max_px_w = max_cols * eff_cell_w
+    max_px_h = max_rows * eff_cell_h
+    scale = min(1.0, max_px_w / img_w, max_px_h / img_h)
+
+    target_cols = max(1, min(max_cols, round((img_w * scale) / eff_cell_w)))
+    target_rows = max(1, min(max_rows, round((img_h * scale) / eff_cell_h)))
+    return target_cols, target_rows
+
+
 def _resolve_render_dimensions(
     artifact: ImageArtifact,
     settings: TerminalImageSettings,
@@ -415,37 +555,16 @@ def _resolve_render_dimensions(
     if pixel_size is None:
         return width_spec, height_spec
 
-    img_w, img_h = pixel_size
     cols, rows, cell_w, cell_h = _terminal_viewport_geometry()
-
-    settings_max_cols = _resolve_size_bound(
-        settings.width, cols, auto_fraction=_DEFAULT_AUTO_WIDTH_FRACTION
+    return resolve_render_dimensions_for_viewport(
+        artifact,
+        settings,
+        cols=cols,
+        rows=rows,
+        cell_width_px=cell_w,
+        cell_height_px=cell_h,
+        pixel_size=pixel_size,
     )
-    settings_max_rows = _resolve_size_bound(
-        settings.height, rows, auto_fraction=_DEFAULT_AUTO_HEIGHT_FRACTION
-    )
-
-    max_cols = settings_max_cols
-    if artifact.width is not None:
-        max_cols = min(
-            max_cols,
-            _resolve_size_bound(artifact.width, cols, auto_fraction=_DEFAULT_AUTO_WIDTH_FRACTION),
-        )
-
-    max_rows = settings_max_rows
-    if artifact.height is not None:
-        max_rows = min(
-            max_rows,
-            _resolve_size_bound(artifact.height, rows, auto_fraction=_DEFAULT_AUTO_HEIGHT_FRACTION),
-        )
-
-    max_px_w = max_cols * cell_w
-    max_px_h = max_rows * cell_h
-    scale = min(1.0, max_px_w / img_w, max_px_h / img_h)
-
-    target_cols = max(1, min(max_cols, round((img_w * scale) / cell_w)))
-    target_rows = max(1, min(max_rows, round((img_h * scale) / cell_h)))
-    return target_cols, target_rows
 
 
 def _render_artifact(

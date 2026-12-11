@@ -47,8 +47,8 @@ CODEX_SESSION_HEADERS = ("session-id", "thread-id", "x-client-request-id")
 # Sticky-routing token from the first response of a turn, replayed for the rest of that
 # turn (tool continuations and retries) and never into the next turn.
 CODEX_TURN_STATE_HEADER = "x-codex-turn-state"
-# GPT-6.2 catalog entries require client >= 0.166.0; matches normalized Codex 0.171.0-alpha.12.
-CODEX_PROTOCOL_VERSION = "0.171.0"
+# The live ChatGPT backend rejects 6.3 Astra with the bundled catalog minimum (0.177.0).
+CODEX_PROTOCOL_VERSION = "0.177.1"
 _CODEX_IMAGE_MAX_DIMENSION: Final = 2048
 _CODEX_IMAGE_REENCODE_MIN_BYTES: Final = 200_000
 _CODEX_MAX_IMAGE_BYTES: Final = 20 * 1024 * 1024
@@ -240,16 +240,18 @@ class CodexResponsesLLM(ResponsesLLM):
                 "The Codex access token did not contain a chatgpt_account_id. "
                 "Run `fast-agent auth provider login codex` to refresh your token.",
             )
-        default_headers = dict(self._default_headers() or {})
-        default_headers["chatgpt-account-id"] = account_id
-        default_headers.setdefault("originator", "codex_cli_rs")
         try:
             app_version = version("fast-agent-mcp")
         except Exception:
             app_version = "unknown"
-        default_headers.setdefault(
-            "User-Agent",
-            f"codex_cli_rs/{CODEX_PROTOCOL_VERSION} fast-agent/{app_version}",
+        default_headers = merge_headers_case_insensitive(
+            {
+                "version": CODEX_PROTOCOL_VERSION,
+                "User-Agent": f"codex_cli_rs/{CODEX_PROTOCOL_VERSION} fast-agent/{app_version}",
+                "originator": "codex_cli_rs",
+            },
+            self._default_headers(),
+            {"chatgpt-account-id": account_id},
         )
         return token, default_headers
 

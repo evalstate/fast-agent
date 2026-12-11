@@ -188,6 +188,19 @@ def test_gpt_61_sol_uses_sol_layout_without_none_effort() -> None:
 
 
 @pytest.mark.parametrize("provider", [Provider.RESPONSES, Provider.CODEX_RESPONSES])
+def test_gpt_63_astra_audio_requires_inline_content(provider: Provider) -> None:
+    model = "gpt-6.3-astra"
+    assert ModelDatabase.supports_mime(
+        model, "audio/wav", provider=provider, resource_source="embedded"
+    )
+    assert not ModelDatabase.supports_mime(
+        model, "audio/wav", provider=provider, resource_source="link"
+    )
+    assert not ModelDatabase.supports_mime(model, "video/mp4", provider=provider)
+    assert not ModelDatabase.supports_mime(model, "audio/wav", provider=Provider.OPENAI)
+
+
+@pytest.mark.parametrize("provider", [Provider.RESPONSES, Provider.CODEX_RESPONSES])
 @pytest.mark.parametrize("mime_type", [*DOCUMENT_MIME_TYPES, "image/png", "text/plain"])
 def test_astra_supports_documents_and_existing_modalities(
     provider: Provider, mime_type: str

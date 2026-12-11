@@ -136,6 +136,12 @@ def render_tool_detail_markdown(surface_tool: "SurfaceTool", surface: "ToolSurfa
                 f"attachable with {markdown_code_span(tool_mention_token(python_name))}, "
                 f"{format_token_estimate(surface_tool.stub_tokens)})."
             )
+        elif surface_tool.late:
+            note = (
+                f"{callable_as}; added after the initial {markdown_code_span(ptc.tool_name)} "
+                f"description was sent (announced in conversation context, "
+                f"{format_token_estimate(surface_tool.stub_tokens)})."
+            )
         else:
             note = (
                 f"{callable_as}; its definition is not sent to the model as a tool. The stub "
@@ -166,6 +172,8 @@ def _format_args(args: list[str] | None) -> str | None:
 def _format_context(summary: "ToolSummary") -> str:
     if summary.deferred:
         return f" · {format_token_estimate(summary.stub_tokens)} on demand"
+    if summary.late:
+        return f" · {format_token_estimate(summary.stub_tokens)} late"
     if summary.context_tokens is None:
         return ""
     context = f" · {format_token_estimate(summary.context_tokens)}"

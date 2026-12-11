@@ -45,7 +45,7 @@ def test_cache_keys_are_instance_scoped_not_explicit_breakpoints() -> None:
         {"previous_response_id": "resp_external"},
     ],
 )
-@pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
+@pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"])
 def test_incompatible_astra_overrides_are_validated(metadata, model: str) -> None:
     llm = ResponsesLLM(model=model)
     with pytest.raises(ModelConfigError):
@@ -58,7 +58,7 @@ def test_incompatible_astra_overrides_are_validated(metadata, model: str) -> Non
         )
 
 
-@pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
+@pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"])
 @pytest.mark.parametrize("error_text", [False, True])
 @pytest.mark.parametrize("pending_media", [False, True])
 def test_tool_continuation_defers_effort_change_until_next_user(
@@ -150,14 +150,15 @@ def test_empty_replacement_history_establishes_new_baseline() -> None:
 _SCHEMA_FORMAT = {"type": "json_schema", "name": "count", "schema": {"type": "object"}}
 
 
-def test_mid_turn_format_change_is_appended_after_tool_results() -> None:
+@pytest.mark.parametrize("model", ["gpt-6.2-sol", "gpt-6.3-astra"])
+def test_mid_turn_format_change_is_appended_after_tool_results(model: str) -> None:
     """Deferred structured output switches format after tools without editing the prefix."""
-    llm = ResponsesLLM(model="gpt-6.2-sol")
+    llm = ResponsesLLM(model=model)
 
     def prepare(history: list[PromptMessageExtended], text_format: dict | None):
         return prepare_cached_request(
             history,
-            RequestParams(model="gpt-6.2-sol", response_format=text_format),
+            RequestParams(model=model, response_format=text_format),
             key="key",
             default_effort="low",
             convert=llm._convert_message_to_items,

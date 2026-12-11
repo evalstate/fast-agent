@@ -80,6 +80,69 @@ def test_input_help_banner_has_balanced_markup(
     )
 
 
+def test_show_live_tui_hint_has_balanced_markup_and_signposts_live_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rendered: list[Text] = []
+    monkeypatch.setattr(
+        input_startup,
+        "rich_print",
+        lambda markup: rendered.append(render(markup)),
+    )
+
+    input_startup.show_live_tui_hint()
+
+    assert len(rendered) == 1
+    plain = rendered[0].plain
+    assert plain.startswith("Experimental: ")
+    assert "fast-agent -x --live" in plain
+    assert "default" not in plain
+
+
+@pytest.mark.asyncio
+async def test_input_startup_shows_live_tui_hint_only_for_interactive_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    printed: list[str] = []
+
+    def capture_print(*args: object, **kwargs: object) -> None:
+        del kwargs
+        for arg in args:
+            printed.append(render(str(arg)).plain if isinstance(arg, str) else str(arg))
+
+    monkeypatch.setattr(prompt_input, "rich_print", capture_print)
+    monkeypatch.setattr(input_startup, "rich_print", capture_print)
+    monkeypatch.setattr(prompt_input, "_show_model_shortcut_hints", lambda **kwargs: None)
+    monkeypatch.setattr(prompt_input, "_show_fast_agent_home_summary", lambda *args: None)
+
+    monkeypatch.setattr(prompt_input, "help_message_shown", False)
+    await prompt_input._show_input_startup(
+        agent_name="agent",
+        default="",
+        show_stop_hint=False,
+        is_human_input=True,
+        shell_context=prompt_input.ShellInputContext(enabled=False),
+        shell_agent=None,
+        agent_provider=None,
+        supports_clipboard_image_paste=False,
+    )
+    assert not any("fast-agent -x --live" in line for line in printed)
+
+    printed.clear()
+    monkeypatch.setattr(prompt_input, "help_message_shown", False)
+    await prompt_input._show_input_startup(
+        agent_name="agent",
+        default="",
+        show_stop_hint=False,
+        is_human_input=False,
+        shell_context=prompt_input.ShellInputContext(enabled=False),
+        shell_agent=None,
+        agent_provider=None,
+        supports_clipboard_image_paste=False,
+    )
+    assert any("fast-agent -x --live" in line for line in printed)
+
+
 @pytest.mark.asyncio
 async def test_input_startup_shows_home_summary_without_shell(
     monkeypatch: pytest.MonkeyPatch,
@@ -159,8 +222,8 @@ async def test_shell_startup_shows_available_process_session_reference(
         (
             _ProcessSnapshot(
                 _ProcessStatus("running"),
-                _ProcessSpec("process-running", session.info.name),
-                (session.info.name, linked_session.info.name),
+                _ProcessSpec("process-running", session.session_id),
+                (session.session_id, linked_session.session_id),
             ),
         ),
         tmp_path,
@@ -191,9 +254,9 @@ async def test_shell_startup_shows_available_process_session_reference(
 
     output = "\n".join(item.plain for item in printed)
     assert "Resume an associated session to inherit its processes" in output
-    assert display_session_name(session.info.name) in output
+    assert display_session_name(session.session_id) in output
     assert "Process work" in output
-    assert display_session_name(linked_session.info.name) in output
+    assert display_session_name(linked_session.session_id) in output
     assert "Linked work" in output
 
 

@@ -46,7 +46,7 @@ async def test_subagents_list_renders_persisted_aliases(tmp_path) -> None:
     manager.create_child_session(
         parent,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="main",
         ),
         alias_slug="investigate_item",
@@ -133,11 +133,11 @@ async def test_subagents_list_includes_legacy_child_sessions(tmp_path) -> None:
     child = manager.create_child_session(
         parent,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="main",
         ),
     )
 
     outcome = await handle_subagents_command(context, agent_name="main", action="list")
 
-    assert f"legacy_{child.info.name}" in outcome.messages[0].plain_text()
+    assert f"legacy_{child.session_id}" in outcome.messages[0].plain_text()

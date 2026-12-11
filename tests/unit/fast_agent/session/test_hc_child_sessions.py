@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from mcp.types import TextContent
@@ -135,13 +135,13 @@ async def test_hc_child_session_lifecycle_deletion_protection_and_lock_free_insp
     # Pointer is published automatically by bind_terminal
     pointer = read_terminal_pointer("core-1", "t1")
     assert pointer is not None
-    assert pointer.session_id == parent.info.name
+    assert pointer.session_id == parent.session_id
     assert pointer.home_dir == home_dir.resolve()
 
     # Child process opens a separate SessionManager against the parent's home_dir
     child_mgr = SessionManager(cwd=tmp_path, home_override=home_dir, respect_env_override=False)
     child_link = SessionChildLinkSnapshot(
-        parent_session_id=parent.info.name,
+        parent_session_id=parent.session_id,
         parent_agent_name="main",
         tool_name="hc",
         hc_terminal_id="t2",
@@ -149,7 +149,7 @@ async def test_hc_child_session_lifecycle_deletion_protection_and_lock_free_insp
     )
     child = child_mgr.create_hc_child_session(
         parent.directory,
-        parent.info.name,
+        parent.session_id,
         child_link,
         alias_slug="code_reviewer",
         label="code-reviewer",
@@ -158,8 +158,8 @@ async def test_hc_child_session_lifecycle_deletion_protection_and_lock_free_insp
     assert child_mgr.current_session is child
 
     # Child does NOT clutter top-level sessions
-    top_level_ids = [info.name for info in parent_mgr.list_sessions()]
-    assert top_level_ids == [parent.info.name]
+    top_level_ids = [entry.session_id for entry in parent_mgr.list_sessions()]
+    assert top_level_ids == [parent.session_id]
     assert child.directory.parent == parent.directory / "children"
 
     # Save a turn in the child
@@ -169,7 +169,7 @@ async def test_hc_child_session_lifecycle_deletion_protection_and_lock_free_insp
     await child.save_history(cast("AgentProtocol", worker_agent))
 
     # Lock-free parent-side inspection succeeds even while child holds its checkpoint lock
-    with child._checkpoint_lock():
+    with child_mgr._locks.checkpoint(child.directory, session_id=child.session_id):
         listed = parent_mgr.list_child_sessions(parent)
         assert len(listed) == 1
         run = subagent_run_from_session(parent, listed[0])
@@ -182,10 +182,10 @@ async def test_hc_child_session_lifecycle_deletion_protection_and_lock_free_insp
 
     # Parent switches to a new session (releasing its own owner lease on parent)
     other = parent_mgr.create_session()
-    assert other.info.name != parent.info.name
+    assert other.session_id != parent.session_id
 
     # Deleting the old parent MUST be refused as busy while the hc child is still owned!
-    delete_busy = parent_mgr.delete_session_result(parent.info.name)
+    delete_busy = parent_mgr.delete_session_result(parent.session_id)
     assert delete_busy.status == "busy"
     assert child.directory.is_dir()
 
@@ -197,7 +197,7 @@ async def test_hc_child_session_lifecycle_deletion_protection_and_lock_free_insp
     assert run_after_clean is not None
     assert run_after_clean.status == "completed"
 
-    delete_ok = parent_mgr.delete_session_result(parent.info.name)
+    delete_ok = parent_mgr.delete_session_result(parent.session_id)
     assert delete_ok.deleted is True
     parent_mgr.close()
 
@@ -211,9 +211,9 @@ async def test_hc_child_crash_shows_interrupted_status(tmp_path: Path) -> None:
     child_mgr = SessionManager(cwd=tmp_path, home_override=home_dir, respect_env_override=False)
     child = child_mgr.create_hc_child_session(
         parent.directory,
-        parent.info.name,
+        parent.session_id,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="main",
             tool_name="hc",
             hc_terminal_id="t9",
@@ -233,9 +233,9 @@ async def test_hc_child_crash_shows_interrupted_status(tmp_path: Path) -> None:
     child2_mgr = SessionManager(cwd=tmp_path, home_override=home_dir, respect_env_override=False)
     child2 = child2_mgr.create_hc_child_session(
         parent.directory,
-        parent.info.name,
+        parent.session_id,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="main",
             tool_name="hc",
             hc_terminal_id="t10",
@@ -311,7 +311,7 @@ def test_resolve_hc_parent_session_validation(
 
     target = resolve_hc_parent_session(request)
     assert target is not None
-    assert target.parent_session_id == parent.info.name
+    assert target.parent_session_id == parent.session_id
     assert target.hc_terminal_id == "t2"
     assert target.hc_name == "worker"
 
@@ -343,7 +343,7 @@ async def test_hc_usage_and_cost_rollup_excludes_in_process_subagents_and_sums_m
     in_proc = parent_mgr.create_child_session(
         parent,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="main",
             tool_name="subagent",
         ),
@@ -357,9 +357,9 @@ async def test_hc_usage_and_cost_rollup_excludes_in_process_subagents_and_sums_m
     child_mgr = SessionManager(cwd=tmp_path, home_override=home_dir, respect_env_override=False)
     hc_child = child_mgr.create_hc_child_session(
         parent.directory,
-        parent.info.name,
+        parent.session_id,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="main",
             tool_name="hc",
             hc_terminal_id="t2",
@@ -451,12 +451,12 @@ async def test_hc_child_creation_does_not_contend_with_parent_checkpoint_and_rec
 
     child_mgr = SessionManager(cwd=tmp_path, home_override=home_dir, respect_env_override=False)
     # Must succeed even while parent is mid-checkpoint (no parent checkpoint lock taken!)
-    with parent._checkpoint_lock():
+    with parent_mgr._locks.checkpoint(parent.directory, session_id=parent.session_id):
         child = child_mgr.create_hc_child_session(
             parent.directory,
-            parent.info.name,
+            parent.session_id,
             SessionChildLinkSnapshot(
-                parent_session_id=parent.info.name,
+                parent_session_id=parent.session_id,
                 parent_agent_name="main",
                 tool_name="hc",
                 hc_terminal_id="t2",
@@ -475,9 +475,9 @@ async def test_hc_child_creation_does_not_contend_with_parent_checkpoint_and_rec
     with pytest.raises(ValueError, match="no longer"):
         late_mgr.create_hc_child_session(
             parent.directory,
-            parent.info.name,
+            parent.session_id,
             SessionChildLinkSnapshot(
-                parent_session_id=parent.info.name,
+                parent_session_id=parent.session_id,
                 parent_agent_name="main",
                 tool_name="hc",
                 hc_terminal_id="t3",
@@ -500,9 +500,9 @@ async def test_hc_child_fork_is_resumable_and_displaced_child_is_finalized(tmp_p
     child_mgr = SessionManager(cwd=tmp_path, home_override=home_dir, respect_env_override=False)
     child = child_mgr.create_hc_child_session(
         parent.directory,
-        parent.info.name,
+        parent.session_id,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="main",
             tool_name="hc",
             hc_terminal_id="t2",
@@ -537,9 +537,9 @@ async def test_hc_usage_rollup_marks_partial_sibling_dimensions_incomplete(tmp_p
     c1_mgr = SessionManager(cwd=tmp_path, home_override=home_dir, respect_env_override=False)
     c1 = c1_mgr.create_hc_child_session(
         parent.directory,
-        parent.info.name,
+        parent.session_id,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="main",
             tool_name="hc",
             hc_terminal_id="t2",
@@ -559,9 +559,9 @@ async def test_hc_usage_rollup_marks_partial_sibling_dimensions_incomplete(tmp_p
     c2_mgr = SessionManager(cwd=tmp_path, home_override=home_dir, respect_env_override=False)
     c2 = c2_mgr.create_hc_child_session(
         parent.directory,
-        parent.info.name,
+        parent.session_id,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="main",
             tool_name="hc",
             hc_terminal_id="t3",
@@ -637,7 +637,7 @@ async def test_collect_hc_child_user_turn_usage_reads_persisted_attempts_and_sur
     sub_child = parent_mgr.create_child_session(
         parent,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="main",
             tool_name="subagent",
         ),
@@ -666,9 +666,9 @@ async def test_collect_hc_child_user_turn_usage_reads_persisted_attempts_and_sur
     c1_mgr = SessionManager(cwd=tmp_path)
     c1 = c1_mgr.create_hc_child_session(
         parent.directory,
-        parent.info.name,
+        parent.session_id,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="main",
             tool_name="hc",
             hc_terminal_id="t2",
@@ -723,9 +723,9 @@ async def test_collect_hc_child_user_turn_usage_reads_persisted_attempts_and_sur
     c2_mgr = SessionManager(cwd=tmp_path)
     c2 = c2_mgr.create_hc_child_session(
         parent.directory,
-        parent.info.name,
+        parent.session_id,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="main",
             tool_name="hc",
             hc_terminal_id="t3",
@@ -754,7 +754,7 @@ async def test_collect_hc_child_user_turn_usage_reads_persisted_attempts_and_sur
 
     # Simulate resuming the parent session in a brand-new SessionManager.
     resumed_mgr = SessionManager(cwd=tmp_path)
-    resumed_parent = resumed_mgr.get_session(parent.info.name)
+    resumed_parent = resumed_mgr.read_session(parent.session_id)
     assert resumed_parent is not None
 
     hc_turn = collect_hc_child_user_turn_usage(resumed_mgr, parent=resumed_parent)
@@ -771,3 +771,49 @@ async def test_collect_hc_child_user_turn_usage_reads_persisted_attempts_and_sur
     assert combined[0] is parent_turn
     assert combined[1] == hc_turn
     resumed_mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_binding_close_waits_for_in_flight_history_save(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    manager = SessionManager(
+        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+    )
+    session = manager.create_session()
+    manager.bind_terminal("t1", core_id="core-1")
+
+    import threading
+
+    from fast_agent.history import history_exporter as exporter_mod
+
+    release_save = threading.Event()
+    save_started = threading.Event()
+    real_write = exporter_mod.atomic_write_bytes
+
+    def slow_write(*args: Any, **kwargs: Any) -> None:
+        save_started.set()
+        assert release_save.wait(timeout=5.0)
+        real_write(*args, **kwargs)
+
+    monkeypatch.setattr(exporter_mod, "atomic_write_bytes", slow_write)
+    save = asyncio.create_task(session.save_history(cast("AgentProtocol", _StubAgent("main"))))
+    assert await asyncio.to_thread(save_started.wait, 5.0)
+
+    close = asyncio.create_task(manager.close_terminal_binding_after_saves())
+    await asyncio.sleep(0)
+    assert not close.done()  # exit waits instead of failing with a busy checkpoint
+
+    release_save.set()
+    await save
+    await close
+    import json
+
+    payload = json.loads((session.directory / "session.json").read_text(encoding="utf-8"))
+    attachment = load_session_snapshot(payload).execution.terminal_attachment
+    assert attachment is not None and attachment.active is False
+    manager.close()

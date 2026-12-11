@@ -241,8 +241,8 @@ async def test_harness_tools_manage_mcp_servers() -> None:
     connected_text = get_text(connected.content[0])
     assert not connected.is_error
     assert connected_text is not None
-    assert "Connected MCP server 'demo'" in connected_text
-    assert "(npx)" in connected_text
+    assert "demo connected" in connected_text
+    assert "1 tool" in connected_text
     assert agent.attached_servers == ["demo"]
     assert agent.last_server_config is not None
     assert agent.last_options is not None
@@ -280,8 +280,7 @@ async def test_harness_tools_manage_mcp_servers() -> None:
     reconnected_text = get_text(reconnected.content[0])
     assert not reconnected.is_error
     assert reconnected_text is not None
-    assert "Reconnected MCP server 'demo'" in reconnected_text
-    assert "via stdio" in reconnected_text
+    assert "demo reconnected · 0 tools" in reconnected_text
 
     disconnected = await agent.call_tool(
         SLASH_COMMAND_TOOL_NAME,

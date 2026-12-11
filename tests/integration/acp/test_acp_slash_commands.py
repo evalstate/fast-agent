@@ -166,13 +166,14 @@ def _handler(
     agent_name: str = "test-agent",
     *,
     agent: object | None = None,
+    session_id: str = "test-session",
     **kwargs,
 ) -> SlashCommandHandler:
     """Build a handler; pass ``agent`` to register a single agent as ``agent_name``."""
     if instance is None:
         instance = StubAgentInstance(agents={agent_name: agent} if agent is not None else {})
     return SlashCommandHandler(
-        "test-session",
+        session_id,
         cast("AgentInstance", instance),
         agent_name,
         **kwargs,
@@ -517,7 +518,7 @@ async def test_slash_command_session_resume_switches_current_mode(tmp_path: Path
         )
         response = await handler.execute_command(
             "session",
-            f"resume {session.info.name}",
+            f"resume {session.session_id}",
         )
 
         assert "Switched to agent: alpha" in response
@@ -1084,7 +1085,7 @@ async def test_slash_command_session_pin_sets_metadata(tmp_path: Path) -> None:
         session = manager.create_session()
         agent = StubAgent(message_history=[])
         agent.context = SimpleNamespace(session_manager=manager)
-        handler = _handler(agent=agent)
+        handler = _handler(agent=agent, session_id=session.session_id)
         response = await handler.execute_command(
             "session",
             "pin Research notes",
@@ -1093,7 +1094,7 @@ async def test_slash_command_session_pin_sets_metadata(tmp_path: Path) -> None:
         assert "Pinned session" in response
         assert "Research notes" in response
 
-        metadata = json.loads((manager.base_dir / session.info.name / "session.json").read_text())
+        metadata = json.loads((manager.base_dir / session.session_id / "session.json").read_text())
         assert metadata["metadata"].get("pinned") is True
         assert metadata["metadata"].get("title") == "Research notes"
 
@@ -1103,7 +1104,7 @@ async def test_slash_command_session_pin_sets_metadata(tmp_path: Path) -> None:
 
         response = await handler.execute_command("session", "unpin")
         assert "Unpinned session" in response
-        metadata = json.loads((manager.base_dir / session.info.name / "session.json").read_text())
+        metadata = json.loads((manager.base_dir / session.session_id / "session.json").read_text())
         assert metadata["metadata"].get("pinned") is not True
     finally:
         update_global_settings(old_settings)

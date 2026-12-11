@@ -187,8 +187,8 @@ def _write_session_snapshot(
 ) -> None:
     snapshot = SessionSnapshot(
         session_id=session_id,
-        created_at=datetime(2026, 4, 20, 13, 3, 0),
-        last_activity=datetime(2026, 4, 20, 13, 8, 0),
+        created_at=datetime(2026, 4, 20, 13, 3, 0, tzinfo=timezone.utc),
+        last_activity=datetime(2026, 4, 20, 13, 8, 0, tzinfo=timezone.utc),
         continuation=SessionContinuationSnapshot(
             active_agent=active_agent,
             cwd=cwd,
@@ -988,8 +988,8 @@ def test_session_trace_exporter_includes_git_metadata(tmp_path: Path) -> None:
 
     snapshot = SessionSnapshot(
         session_id=session_dir.name,
-        created_at=datetime(2026, 4, 20, 13, 3, 0),
-        last_activity=datetime(2026, 4, 20, 13, 8, 0),
+        created_at=datetime(2026, 4, 20, 13, 3, 0, tzinfo=timezone.utc),
+        last_activity=datetime(2026, 4, 20, 13, 8, 0, tzinfo=timezone.utc),
         continuation=SessionContinuationSnapshot(
             active_agent="dev",
             cwd=str(tmp_path),

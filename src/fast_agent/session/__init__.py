@@ -24,12 +24,17 @@ if TYPE_CHECKING:
         SessionHydrator,
     )
     from .identity import SessionSaveContext, SessionSaveIdentity, resolve_session_for_save
-    from .locking import SessionBusyError, SessionCheckpointBusyError, SessionOwner
+    from .locking import (
+        SessionBusyError,
+        SessionCheckpointBusyError,
+        SessionClosedError,
+        SessionOwner,
+    )
     from .session_manager import (
+        HandleState,
         ResumeSessionAgentsResult,
         Session,
         SessionDeleteResult,
-        SessionInfo,
         SessionManager,
         SessionPruneResult,
         apply_session_window,
@@ -64,11 +69,10 @@ if TYPE_CHECKING:
         SessionSnapshot,
         SessionTimingSummarySnapshot,
         SessionUsageSummarySnapshot,
+        StoredSession,
         capture_session_snapshot,
         clone_session_snapshot_for_fork,
         load_session_snapshot,
-        session_info_from_snapshot,
-        snapshot_from_session_info,
     )
     from .subagent_runs import (
         SubagentRun,
@@ -119,11 +123,12 @@ _LAZY_EXPORTS: dict[str, str] = {
     "resolve_session_for_save": ".identity",
     "SessionBusyError": ".locking",
     "SessionCheckpointBusyError": ".locking",
+    "SessionClosedError": ".locking",
     "SessionOwner": ".locking",
+    "HandleState": ".session_manager",
     "ResumeSessionAgentsResult": ".session_manager",
     "Session": ".session_manager",
     "SessionDeleteResult": ".session_manager",
-    "SessionInfo": ".session_manager",
     "SessionManager": ".session_manager",
     "SessionPruneResult": ".session_manager",
     "apply_session_window": ".session_manager",
@@ -156,11 +161,10 @@ _LAZY_EXPORTS: dict[str, str] = {
     "SessionSnapshot": ".snapshot",
     "SessionTimingSummarySnapshot": ".snapshot",
     "SessionUsageSummarySnapshot": ".snapshot",
+    "StoredSession": ".snapshot",
     "capture_session_snapshot": ".snapshot",
     "clone_session_snapshot_for_fork": ".snapshot",
     "load_session_snapshot": ".snapshot",
-    "session_info_from_snapshot": ".snapshot",
-    "snapshot_from_session_info": ".snapshot",
     "SubagentRun": ".subagent_runs",
     "format_subagent_alias": ".subagent_runs",
     "subagent_alias_slug": ".subagent_runs",
@@ -185,46 +189,52 @@ _LAZY_EXPORTS: dict[str, str] = {
 
 
 def __getattr__(name: str) -> object:
-    try:
-        module_name = _LAZY_EXPORTS[name]
-    except KeyError as exc:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
-    value: object = import_module(module_name, __name__).__dict__[name]
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = import_module(module_name, __name__)
+    value = getattr(module, name)
     globals()[name] = value
     return value
 
 
+def __dir__() -> list[str]:
+    return sorted([*globals(), *_LAZY_EXPORTS])
+
+
 __all__ = [
-    "SESSION_SNAPSHOT_SCHEMA_VERSION",
+    "DurableProcessResumeResult",
     "ExportFormat",
     "ExportRequest",
     "ExportResult",
-    "DurableProcessResumeResult",
+    "HandleState",
     "InvalidSessionExportTargetError",
     "NonResumableSessionError",
     "ResolvedSessionExport",
     "ResumeSessionAgentsResult",
+    "SESSION_SNAPSHOT_SCHEMA_VERSION",
     "Session",
-    "SessionBusyError",
-    "SessionCheckpointBusyError",
-    "SessionDeleteResult",
     "SessionAgentSnapshot",
     "SessionAnalysisSnapshot",
     "SessionAttachmentRef",
+    "SessionBusyError",
     "SessionCardProvenanceRef",
+    "SessionCheckpointBusyError",
     "SessionChildLinkSnapshot",
+    "SessionClosedError",
     "SessionContinuationSnapshot",
+    "SessionDeleteResult",
     "SessionDiagnosticSnapshot",
+    "SessionEntrySummary",
+    "SessionEventSubscriptionSnapshot",
     "SessionExecutionSnapshot",
     "SessionExecutionStatus",
-    "SessionEntrySummary",
     "SessionExportAgentNotFoundError",
     "SessionExportAmbiguousAgentError",
     "SessionExportNoAgentsError",
     "SessionExportNotFoundError",
     "SessionExportPrivacyFilterError",
     "SessionExportReadError",
-    "SessionEventSubscriptionSnapshot",
     "SessionExportWriteError",
     "SessionGitSnapshot",
     "SessionGitStateSnapshot",
@@ -233,7 +243,6 @@ __all__ = [
     "SessionHydrationResult",
     "SessionHydrationWarning",
     "SessionHydrator",
-    "SessionInfo",
     "SessionLineageSnapshot",
     "SessionListMode",
     "SessionManager",
@@ -248,6 +257,7 @@ __all__ = [
     "SessionTimingSummarySnapshot",
     "SessionTraceExporter",
     "SessionUsageSummarySnapshot",
+    "StoredSession",
     "SubagentRun",
     "TraceExportError",
     "UnsupportedTraceExportFormatError",
@@ -262,17 +272,15 @@ __all__ = [
     "format_session_entries",
     "format_session_reference",
     "format_subagent_alias",
-    "get_session_history_window",
     "get_active_session_manager",
+    "get_session_history_window",
     "get_session_manager",
     "is_session_pinned",
     "load_session_snapshot",
     "reset_session_manager",
+    "resolve_session_for_save",
     "resume_durable_processes",
     "set_session_manager",
-    "resolve_session_for_save",
-    "session_info_from_snapshot",
-    "snapshot_from_session_info",
     "subagent_alias_slug",
     "subagent_run_from_session",
     "subagent_task_preview",

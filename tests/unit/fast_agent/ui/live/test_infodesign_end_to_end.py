@@ -1,0 +1,628 @@
+"""End-to-end integration tests for the information-design tidy-up.
+
+Covers:
+1. Live turn R2 Words receipt, Copilot `≈$` pricing, `hc` child conservation watermarks (`+` while running),
+   `F3` disclosure tiers (`minimal` -> `calm` -> `detail`), and `usage-tracker` `core_rendered` deduplication.
+2. `--resume` immediate rehydration across Anthropic and Copilot sessions into `store.world` and the
+   protected bottom-left Option A Braille context + compaction trigger gauge, plus cache-warmth bar rules.
+3. Classic `--no-live` `TurnUsageDisplay` parity with rolled-up session cost and wall-clock duration.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+from mcp_types import TextContent
+from rich.text import Text
+
+from fast_agent.constants import FAST_AGENT_TIMING, FAST_AGENT_USAGE
+from fast_agent.core.agent_app import AgentApp
+from fast_agent.llm.provider_types import Provider
+from fast_agent.llm.usage_tracking import (
+    CompletionTokenUsage,
+    InferenceTiming,
+    PromptTokenUsage,
+    TurnUsage,
+    UsageAccumulator,
+    UsageSchema,
+)
+from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.mcp.prompt_serialization import save_messages
+from fast_agent.mcp.prompts.prompt_load import load_prompt, rehydrate_usage_from_history
+from fast_agent.plugins.models import PluginPostUserTurnSpec
+from fast_agent.session import (
+    SessionAgentSnapshot,
+    SessionChildLinkSnapshot,
+    SessionUsageSummarySnapshot,
+)
+from fast_agent.session.session_manager import Session, SessionManager
+from fast_agent.session.snapshot import SessionAgentContextSnapshot
+from fast_agent.ui.live.display_adapter import LiveDisplay
+from fast_agent.ui.live.model import PluginPostTurnItem, SessionActivityStore
+from fast_agent.ui.live.reducer import ActivityReducer
+from fast_agent.ui.live.renderers import render_turn_receipt_lines
+from fast_agent.ui.live.runner import _finalize_turn_telemetry, _record_turn_usage_hops
+from fast_agent.ui.live.status_bar import render_status_bar
+from fast_agent.ui.live.styles import render_conduit_context_gauge
+from fast_agent.ui.turn_usage_display import format_turn_usage
+
+
+def _make_turn_usage(
+    *,
+    provider: Provider = Provider.COPILOT,
+    model: str = "claude-sonnet-4-5",
+    prompt_total: int = 100_000,
+    cache_read: int = 80_000,
+    cache_write: int = 5_000,
+    completion_total: int = 500,
+    tool_calls: int = 2,
+    duration_ms: float = 2_400.0,
+    ttft_ms: float = 600.0,
+    current_context_tokens: int | None = None,
+) -> TurnUsage:
+    schema = (
+        UsageSchema.ANTHROPIC if provider is Provider.ANTHROPIC else UsageSchema.OPENAI_RESPONSES
+    )
+    ctx_tok = current_context_tokens if current_context_tokens is not None else prompt_total
+    return TurnUsage(
+        provider=provider,
+        usage_schema=schema,
+        model=model,
+        prompt=PromptTokenUsage(
+            total=prompt_total,
+            cache_read=cache_read,
+            cache_write=cache_write,
+        ),
+        completion=CompletionTokenUsage(total=completion_total),
+        tool_calls=tool_calls,
+        context_tokens=ctx_tok,
+        timing=InferenceTiming(duration_ms=duration_ms, ttft_ms=ttft_ms),
+    )
+
+
+def _assistant_msg_with_usage(
+    text: str,
+    attempts: list[TurnUsage],
+    *,
+    start_s: float = 100.0,
+    end_s: float = 102.4,
+    ttft_ms: float = 600.0,
+) -> PromptMessageExtended:
+    usage_payload = {
+        "schema": "fast-agent.usage/v2",
+        "provider_attempts": [att.model_dump(mode="json") for att in attempts],
+    }
+    timing_payload = {
+        "start_time": start_s,
+        "end_time": end_s,
+        "duration_ms": (end_s - start_s) * 1000.0,
+        "ttft_ms": ttft_ms,
+    }
+    return PromptMessageExtended(
+        role="assistant",
+        content=[TextContent(type="text", text=text)],
+        channels={
+            FAST_AGENT_USAGE: [TextContent(type="text", text=json.dumps(usage_payload))],
+            FAST_AGENT_TIMING: [TextContent(type="text", text=json.dumps(timing_payload))],
+        },
+    )
+
+
+def _write_hc_child_state(
+    child: Session,
+    attempts: list[TurnUsage],
+    *,
+    status: str = "running",
+) -> None:
+    history_path = child.directory / "history_worker.json"
+    msgs = [_assistant_msg_with_usage(f"step {idx}", [att]) for idx, att in enumerate(attempts, 1)]
+    save_messages(msgs, str(history_path))
+
+    snapshot = child.load_snapshot_unlocked()
+    snapshot.continuation.agents["worker"] = SessionAgentSnapshot(history_file=history_path.name)
+    snapshot.execution.status = cast("Any", status)
+    snapshot.analysis.usage_summary = SessionUsageSummarySnapshot(
+        prompt_tokens=sum(a.prompt.total or 0 for a in attempts),
+        completion_tokens=sum(a.completion.total or 0 for a in attempts),
+        provider_attempts=len(attempts),
+        model=attempts[-1].model if attempts else "claude-sonnet-4-5",
+    )
+    (child.directory / "session.json").write_text(
+        json.dumps(snapshot.model_dump(mode="json")),
+        encoding="utf-8",
+    )
+
+
+class _FakeAgent:
+    def __init__(
+        self,
+        name: str = "lead",
+        *,
+        context_window: int = 200_000,
+        display: Any = None,
+    ) -> None:
+        self.name = name
+        self.config = SimpleNamespace(model="copilot.claude-sonnet-4-5")
+        self.display = display
+        self.usage_accumulator = UsageAccumulator()
+        self.usage_accumulator.set_context_window_size(context_window)
+        self.subagent_usage_accumulator = UsageAccumulator()
+        self.llm = SimpleNamespace(
+            model_name="claude-sonnet-4-5",
+            provider=Provider.COPILOT,
+            model_info=SimpleNamespace(context_window=context_window, supports_vision=True),
+            usage_accumulator=self.usage_accumulator,
+            compact_at_override=None,
+            resolved_model=None,
+        )
+        self.message_history: list[PromptMessageExtended] = []
+
+
+class _FakeProvider:
+    def __init__(self, agent: _FakeAgent) -> None:
+        self._agents = {agent.name: agent}
+
+    def _agent(self, name: str) -> _FakeAgent:
+        return self._agents[name]
+
+    def registered_agents(self) -> dict[str, _FakeAgent]:
+        return dict(self._agents)
+
+
+@pytest.mark.asyncio
+async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_tracker_dedup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+    )
+    parent = manager.create_session()
+    init_snap = parent.load_snapshot_unlocked()
+    (parent.directory / "session.json").write_text(
+        json.dumps(init_snap.model_dump(mode="json")),
+        encoding="utf-8",
+    )
+
+    child = manager.create_child_session(
+        parent,
+        SessionChildLinkSnapshot(
+            parent_session_id=parent.session_id,
+            parent_agent_name="lead",
+            tool_name="hc",
+            hc_terminal_id="t9",
+            hc_name="reviewer",
+        ),
+    )
+    child_owned = True
+    monkeypatch.setattr(
+        manager,
+        "is_session_owned",
+        lambda target: child_owned and target in (child.session_id, child.directory),
+    )
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    live_disp = LiveDisplay(store=store, reducer=reducer)
+    agent = _FakeAgent("lead", context_window=200_000, display=live_disp)
+    provider = _FakeProvider(agent)
+
+    usage_tracker_path = Path(
+        "/home/ssmith/source/card-packs/plugins/usage-tracker/usage_tracker.py"
+    )
+    plugin_specs: tuple[PluginPostUserTurnSpec, ...] = ()
+    usage_data_dir = tmp_path / "usage-db"
+    plugin_cfg: dict[str, Any] = {}
+    if usage_tracker_path.exists():
+        plugin_specs = (
+            PluginPostUserTurnSpec(
+                plugin_name="usage-tracker",
+                handler=f"{usage_tracker_path}:on_post_user_turn",
+            ),
+        )
+        plugin_cfg = {
+            "usage-tracker": {
+                "data_dir": str(usage_data_dir),
+                "pricing_auto_update": False,
+                "show_cost": True,
+                "show_perf": True,
+            }
+        }
+
+    app = AgentApp(
+        cast("Any", {"lead": agent}),
+        plugin_post_user_turn=plugin_specs,
+        plugin_config=plugin_cfg,
+    )
+
+    watermarks_by_session: dict[str, Any] = {}
+
+    # ---- Turn 1: Copilot main + 1 subagent + running `hc` child `reviewer` ----
+    t1_main = _make_turn_usage(
+        provider=Provider.COPILOT,
+        model="claude-sonnet-4-5",
+        prompt_total=120_000,
+        cache_read=100_000,
+        cache_write=10_000,
+        completion_total=400,
+        tool_calls=3,
+        current_context_tokens=120_000,
+    )
+    t1_sub = _make_turn_usage(
+        provider=Provider.COPILOT,
+        model="claude-sonnet-4-5",
+        prompt_total=40_000,
+        cache_read=30_000,
+        cache_write=0,
+        completion_total=150,
+        tool_calls=1,
+    )
+    t1_hc_1 = _make_turn_usage(
+        provider=Provider.COPILOT,
+        model="claude-sonnet-4-5",
+        prompt_total=80_000,
+        cache_read=60_000,
+        cache_write=0,
+        completion_total=300,
+        tool_calls=2,
+    )
+    _write_hc_child_state(child, [t1_hc_1], status="running")
+
+    start_indices = app.capture_user_turn_start("lead")
+    reducer.begin_turn("audit the repo", agent_name="lead")
+    agent.usage_accumulator.add_turn(t1_main)
+    agent.subagent_usage_accumulator.add_turn(t1_sub)
+    agent.message_history.extend(
+        [
+            PromptMessageExtended(
+                role="user",
+                content=[TextContent(type="text", text="audit the repo")],
+            ),
+            _assistant_msg_with_usage("Dispatched reviewer.", [t1_main]),
+        ]
+    )
+    await app._show_plugin_post_user_turn("lead", start_indices, session_id=parent.session_id)
+    _record_turn_usage_hops(reducer, agent, agent_name="lead", start_offset=0)
+    reducer.sync_world_from_provider(
+        provider,
+        "lead",
+        session_id=parent.session_id,
+        session_manager=manager,
+    )
+    _finalize_turn_telemetry(
+        reducer=reducer,
+        store=store,
+        agent_after=agent,
+        target_agent="lead",
+        turns_before=0,
+        sub_turns_before=0,
+        turn_wall_s=3.2,
+        session_manager=manager,
+        harness_session=None,
+        watermarks_by_session=watermarks_by_session,
+    )
+    r1 = reducer.end_turn(exit_code=0)
+    assert r1 is not None
+
+    # Verify `usage-tracker` honored `core_rendered` (zero duplicate Cost:/Perf lines, SQLite still recorded!)
+    t1_plugins = [it for it in store.turns[0].items if isinstance(it, PluginPostTurnItem)]
+    assert t1_plugins == []
+    if plugin_specs:
+        assert (usage_data_dir / "usage.sqlite3").exists()
+
+    # Verify R2 Words receipt across disclosure tiers (`minimal` -> `calm` -> `detail`)
+    assert r1.cost_is_approx is True
+    assert r1.cost_accruing is True
+    assert r1.cost_usd is not None and r1.cost_usd > 0
+
+    # Tools/in/out remain main-model only (3 tools, 120.0k in, 400 out), while cost uses Option B 1-line sum!
+    assert r1.tool_calls == 3
+    assert r1.input_tokens == 120_000
+    assert r1.output_tokens == 400
+    min_lines = [ln.plain for ln in render_turn_receipt_lines(r1, cols=140, disclosure="minimal")]
+    assert len(min_lines) == 1
+    assert "3 tools · 120.0k in, 83% cached · 400 out · ctx 60%" in min_lines[0]
+    assert "+ 2 workers ≈$" in min_lines[0]
+    assert min_lines[0].rstrip().endswith("+)") or min_lines[0].rstrip().endswith("+")
+    assert "⑂" not in min_lines[0]
+
+    calm_lines = [ln.plain for ln in render_turn_receipt_lines(r1, cols=120, disclosure="calm")]
+    assert any("stream" in ln or "ttft" in ln for ln in calm_lines)
+
+    detail_lines = [ln.plain for ln in render_turn_receipt_lines(r1, cols=120, disclosure="detail")]
+    assert any("cache " in ln and "hit" in ln and "miss" in ln for ln in detail_lines)
+
+    # Verify watermark persisted to parent session.json
+    persisted_after_t1 = parent.load_snapshot_unlocked()
+    assert persisted_after_t1.analysis.receipt_watermark == {child.session_id: 1}
+    manager.close()
+
+    # ---- Turn 2: `reviewer` finished with a 2nd attempt; simulate fresh watermark load ----
+    child_owned = False
+    t2_hc_2 = _make_turn_usage(
+        provider=Provider.COPILOT,
+        model="claude-sonnet-4-5",
+        prompt_total=90_000,
+        cache_read=75_000,
+        cache_write=0,
+        completion_total=450,
+        tool_calls=1,
+    )
+    _write_hc_child_state(child, [t1_hc_1, t2_hc_2], status="completed")
+
+    t2_main = _make_turn_usage(
+        provider=Provider.COPILOT,
+        model="claude-sonnet-4-5",
+        prompt_total=140_000,
+        cache_read=125_000,
+        cache_write=0,
+        completion_total=350,
+        tool_calls=0,
+        current_context_tokens=140_000,
+    )
+    fresh_manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+    )
+    monkeypatch.setattr(fresh_manager, "is_session_owned", lambda _sid: False)
+    resumed_parent = fresh_manager.load_session(parent.session_id)
+    assert resumed_parent is not None
+    fresh_watermarks: dict[str, Any] = {}
+
+    reducer.begin_turn("summarize findings", agent_name="lead")
+    agent.usage_accumulator.add_turn(t2_main)
+    agent.message_history.extend(
+        [
+            PromptMessageExtended(
+                role="user",
+                content=[TextContent(type="text", text="summarize findings")],
+            ),
+            _assistant_msg_with_usage("All clear.", [t2_main], start_s=200.0, end_s=201.8),
+        ]
+    )
+    _record_turn_usage_hops(reducer, agent, agent_name="lead", start_offset=1)
+    reducer.sync_world_from_provider(
+        provider,
+        "lead",
+        session_id=resumed_parent.session_id,
+        session_manager=fresh_manager,
+    )
+    _finalize_turn_telemetry(
+        reducer=reducer,
+        store=store,
+        agent_after=agent,
+        target_agent="lead",
+        turns_before=1,
+        sub_turns_before=1,
+        turn_wall_s=1.8,
+        session_manager=fresh_manager,
+        harness_session=None,
+        watermarks_by_session=fresh_watermarks,
+    )
+    r2 = reducer.end_turn(exit_code=0)
+    assert r2 is not None
+    assert r2.cost_accruing is False
+    assert r1.cost_usd is not None and r2.cost_usd is not None and r2.session_cost_usd is not None
+    # Conservation law: Turn 1 delta + Turn 2 delta == cumulative Session total!
+    assert (r1.cost_usd + r2.cost_usd) == pytest.approx(r2.session_cost_usd)
+    r2_min_lines = [
+        ln.plain for ln in render_turn_receipt_lines(r2, cols=120, disclosure="minimal")
+    ]
+    assert "of ≈$" in r2_min_lines[0]
+    assert not r2_min_lines[0].rstrip().endswith("+")
+
+
+@pytest.mark.parametrize(
+    ("provider_enum", "expect_approx"),
+    [
+        (Provider.ANTHROPIC, False),
+        (Provider.COPILOT, True),
+    ],
+)
+def test_end_to_end_resume_rehydrates_conduit_braille_gauge_and_warmth_rules(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    provider_enum: Provider,
+    expect_approx: bool,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    # 1. Persist a completed 1-turn session history + session.json context_state
+    manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+    )
+    sess = manager.create_session()
+    att = _make_turn_usage(
+        provider=provider_enum,
+        model="claude-sonnet-4-5",
+        prompt_total=90_000,
+        cache_read=70_000,
+        cache_write=10_000,
+        completion_total=600,
+        current_context_tokens=90_000,
+    )
+    saved_msgs = [
+        PromptMessageExtended(role="user", content=[TextContent(type="text", text="hello")]),
+        _assistant_msg_with_usage("hi there", [att]),
+    ]
+    hist_path = sess.directory / "history_lead.json"
+    save_messages(saved_msgs, str(hist_path))
+
+    snap = sess.load_snapshot_unlocked()
+    snap.continuation.agents["lead"] = SessionAgentSnapshot(history_file=hist_path.name)
+    snap.analysis.context_state["lead"] = SessionAgentContextSnapshot(
+        context_tokens=90_000,
+        context_window=200_000,
+        compaction_trigger_tokens=160_000,
+    )
+    (sess.directory / "session.json").write_text(
+        json.dumps(snap.model_dump(mode="json")),
+        encoding="utf-8",
+    )
+    manager.close()
+
+    # 2. Simulate `--resume` into a fresh agent + UsageAccumulator + ActivityReducer BEFORE Turn 1
+    resumed_manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+    )
+    resumed_sess = resumed_manager.load_session(sess.session_id)
+    assert resumed_sess is not None
+
+    rehydrated_msgs = load_prompt(hist_path)
+    resumed_agent = _FakeAgent("lead", context_window=200_000)
+    resumed_agent.llm.provider = provider_enum
+    rehydrate_usage_from_history(cast("Any", resumed_agent), rehydrated_msgs)
+    assert len(resumed_agent.usage_accumulator.turns) == 1
+    assert resumed_agent.usage_accumulator.current_context_tokens == 90_000
+    resumed_agent.message_history = rehydrated_msgs
+    resumed_provider = _FakeProvider(resumed_agent)
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.hydrate_from_history(rehydrated_msgs, agent_name="lead")
+    reducer.sync_world_from_provider(
+        resumed_provider,
+        "lead",
+        session_id=resumed_sess.session_id,
+        session_manager=resumed_manager,
+    )
+
+    # 3. Verify immediate idle world rehydration + Option A Braille gauge + warmth rules
+    world = store.world
+    assert world.context_tokens_used == 90_000
+    assert world.context_window_max == 200_000
+    assert world.context_used_pct == pytest.approx(45.0)
+    assert world.compaction_trigger_tokens is not None and world.compaction_trigger_tokens > 0
+    assert world.total_cost_usd > 0
+    assert world.total_cost_is_approx is expect_approx
+
+    # Cold/expired cache (`cache_warm_remaining_s <= 0`) must NOT show "cache cold"
+    world.phase = "idle"
+    world.cache_warm_remaining_s = -10.0
+    world.cache_warm_state = "off"
+    idle_bar_cold = render_status_bar(world, cols=120, no_color=False)
+    expected_gauge = render_conduit_context_gauge(world, cells=7, no_color=False)
+    assert expected_gauge.plain in idle_bar_cold.plain
+    assert "cache cold" not in idle_bar_cold.plain
+    assert "ctx " not in idle_bar_cold.plain
+
+    # Active warmth (`cache 4:32`) MUST be retained on the bar
+    world.cache_warm_remaining_s = 272.0
+    idle_bar_warm = render_status_bar(world, cols=120, no_color=False)
+    assert "cache 4:32" in idle_bar_warm.plain
+    assert expected_gauge.plain in idle_bar_warm.plain
+
+
+def test_end_to_end_classic_mode_turn_usage_includes_rolled_up_cost_and_wall_time(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+    )
+    parent = manager.create_session()
+    child = manager.create_child_session(
+        parent,
+        SessionChildLinkSnapshot(
+            parent_session_id=parent.session_id,
+            parent_agent_name="lead",
+            tool_name="hc",
+            hc_terminal_id="t5",
+            hc_name="worker-1",
+        ),
+    )
+    _write_hc_child_state(
+        child,
+        [_make_turn_usage(provider=Provider.COPILOT, prompt_total=50_000, cache_read=40_000)],
+        status="completed",
+    )
+
+    agent = _FakeAgent("lead", context_window=200_000)
+    agent.usage_accumulator.add_turn(
+        _make_turn_usage(
+            provider=Provider.COPILOT,
+            prompt_total=100_000,
+            cache_read=90_000,
+            current_context_tokens=100_000,
+        )
+    )
+    app = AgentApp(cast("Any", {"lead": agent}))
+    usage_disp = app._collect_agent_turn_usage(
+        cast("Any", agent),
+        0,
+        wall_time_s=4.2,
+        session_manager=manager,
+    )
+    assert usage_disp is not None
+    assert usage_disp.wall_time_s == pytest.approx(4.2)
+    assert usage_disp.cost_is_approx is True
+    assert usage_disp.session_cost_usd is not None
+    assert usage_disp.cost_usd is not None
+    assert usage_disp.session_cost_usd > usage_disp.cost_usd
+
+    classic_line = Text.from_markup(format_turn_usage(usage_disp)).plain
+    assert "4.2s" in classic_line
+    assert "of ≈$" in classic_line
+    assert "ctx 50%" in classic_line
+
+
+@pytest.mark.asyncio
+async def test_legacy_usage_tracker_output_is_suppressed_while_preserving_herdr_session_usage(
+    tmp_path: Path,
+) -> None:
+    """Even an un-updated `usage-tracker <= 0.2.10` that ignores `ctx.core_rendered` must not double-print."""
+    from fast_agent.plugins.post_user_turn import (
+        load_plugin_post_user_turn_handlers,
+        run_plugin_post_user_turn,
+    )
+
+    legacy_mod = tmp_path / "legacy_usage_tracker.py"
+    legacy_mod.write_text(
+        "from fast_agent.plugins import PluginPostUserTurnOutput\n"
+        "async def on_post_user_turn(ctx):\n"
+        "    return PluginPostUserTurnOutput(\n"
+        "        display='[dim]Cost:[/dim] [cyan]$0.05[/cyan] last · $0.94 session\\n'"
+        "'[dim]Perf [/dim]▰▰▱ wait 1.2s · stream 0.8s\\n'"
+        "'[dim]TTFT [/dim]▁▃▆ p50 400ms',\n"
+        "        session_usage='$0.94',\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+    handlers = load_plugin_post_user_turn_handlers(
+        (
+            PluginPostUserTurnSpec(
+                plugin_name="usage-tracker", handler=f"{legacy_mod}:on_post_user_turn"
+            ),
+        )
+    )
+    displayed: list[str] = []
+    reported_usage: list[str] = []
+    await run_plugin_post_user_turn(
+        handlers,
+        agent_name="lead",
+        turn_usage=(),
+        session_usage=(),
+        config={},
+        display=displayed.append,
+        report_session_usage=reported_usage.append,
+        core_rendered=frozenset({"usage", "cost", "perf"}),
+    )
+    assert displayed == []
+    assert reported_usage == ["$0.94"]

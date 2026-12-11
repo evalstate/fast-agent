@@ -11,14 +11,19 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import ValidationError
 
 from fast_agent.constants import FAST_AGENT_SYNTHETIC_FINAL_CHANNEL, FAST_AGENT_USAGE
+from fast_agent.llm.pricing import aggregate_priced_attempts
 from fast_agent.llm.usage_tracking import TurnUsage, UsageLedger, UsageReport, UserTurnUsage
+from fast_agent.session.locking import SessionLockStore
+from fast_agent.session.snapshot import StoredSession
 
 if TYPE_CHECKING:
     from datetime import datetime
     from pathlib import Path
 
     from fast_agent.session.session_manager import Session, SessionManager
-    from fast_agent.session.snapshot import SessionExecutionStatus
+    from fast_agent.session.snapshot import SessionExecutionStatus, SessionSnapshot
+
+type SessionLike = Session | StoredSession
 
 SUBAGENT_ALIAS_KEY = "subagent_alias"
 SUBAGENT_ORDINAL_KEY = "subagent_ordinal"
@@ -61,6 +66,16 @@ class HcChildUsageRollup:
     cost_usd: float | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class HcChildLedgerSnapshot:
+    """One ``hc`` descendant's persisted provider attempts, for turn receipts."""
+
+    child_session_id: str
+    display_name: str
+    running: bool
+    attempts: tuple[TurnUsage, ...]
+
+
 def subagent_alias_slug(*, label: str | None, task: str) -> str:
     """Return a bounded, path-safe alias slug."""
     source = label or task
@@ -83,24 +98,47 @@ def subagent_task_preview(task: str) -> str:
     return " ".join(task.split())[:SUBAGENT_TASK_PREVIEW_MAX_LENGTH]
 
 
-def subagent_run_from_session(parent: "Session", child: "Session") -> SubagentRun | None:
-    snapshot = child.load_snapshot_unlocked()
+def _snapshot_of(session: SessionLike) -> "SessionSnapshot":
+    if isinstance(session, StoredSession):
+        return session.snapshot
+    return session.load_snapshot_unlocked()
+
+
+def _sessions_dir_for_child(child_dir: "Path") -> "Path":
+    cur = child_dir.resolve()
+    while cur.parent.name == "children":
+        cur = cur.parent.parent
+    return cur.parent
+
+
+def _is_hc_child_owned(parent: SessionLike, child: SessionLike) -> bool:
+    parent_manager = getattr(parent, "manager", None)
+    if parent_manager is not None:
+        return bool(parent_manager.is_session_owned(child.directory))
+    child_manager = getattr(child, "manager", None)
+    if child_manager is not None:
+        return bool(child_manager.is_session_owned(child.directory))
+    return SessionLockStore(_sessions_dir_for_child(child.directory)).is_owned(child.directory)
+
+
+def subagent_run_from_session(parent: SessionLike, child: SessionLike) -> SubagentRun | None:
+    snapshot = _snapshot_of(child)
     link = snapshot.execution.child_link
-    if link is None or link.parent_session_id != parent.info.name:
+    if link is None or link.parent_session_id != parent.session_id:
         return None
 
     metadata = snapshot.metadata.extras
     alias = metadata.get(SUBAGENT_ALIAS_KEY)
     ordinal = metadata.get(SUBAGENT_ORDINAL_KEY)
     if not isinstance(alias, str) or not isinstance(ordinal, int):
-        alias = f"legacy_{child.info.name}"
+        alias = f"legacy_{child.session_id}"
         ordinal = 0
 
     label = metadata.get(SUBAGENT_LABEL_KEY)
     task_preview = metadata.get(SUBAGENT_TASK_PREVIEW_KEY)
     status: SessionExecutionStatus | Literal["interrupted"] = snapshot.execution.status
-    if link.tool_name == "hc" and child.manager is not None:
-        owned = child.manager.is_session_owned(child.info.name)
+    if link.tool_name == "hc":
+        owned = _is_hc_child_owned(parent, child)
         if owned and status == "completed":
             status = "running"
         elif not owned and status == "running":
@@ -109,7 +147,7 @@ def subagent_run_from_session(parent: "Session", child: "Session") -> SubagentRu
     return SubagentRun(
         alias=alias,
         ordinal=ordinal,
-        child_session_id=child.info.name,
+        child_session_id=child.session_id,
         parent_agent_name=link.parent_agent_name,
         label=label if isinstance(label, str) else None,
         task_preview=task_preview if isinstance(task_preview, str) else None,
@@ -124,16 +162,16 @@ def subagent_run_from_session(parent: "Session", child: "Session") -> SubagentRu
 
 def _iter_hc_descendant_snapshots(
     manager: "SessionManager",
-    parent: "Session",
+    parent: SessionLike,
     *,
     root_parent_agent_name: str | None = None,
-) -> list[tuple[str, "Session"]]:
+) -> list[tuple[str, StoredSession]]:
     """Collect ``(root_parent_agent_name, child)`` pairs for ``hc`` descendants only."""
-    collected: list[tuple[str, Session]] = []
+    collected: list[tuple[str, StoredSession]] = []
     for child in manager.list_child_sessions(parent):
-        snapshot = child.load_snapshot_unlocked()
+        snapshot = child.snapshot
         link = snapshot.execution.child_link
-        if link is None or link.tool_name != "hc" or link.parent_session_id != parent.info.name:
+        if link is None or link.tool_name != "hc" or link.parent_session_id != parent.session_id:
             continue
         owner_agent = root_parent_agent_name or link.parent_agent_name
         collected.append((owner_agent, child))
@@ -150,7 +188,7 @@ def _iter_hc_descendant_snapshots(
 def collect_hc_child_usage_rollups(
     manager: "SessionManager | None",
     *,
-    parent: "Session | None" = None,
+    parent: "SessionLike | None" = None,
 ) -> tuple[HcChildUsageRollup, ...]:
     """Aggregate persisted usage across ``hc`` child sessions without locking children.
 
@@ -159,11 +197,11 @@ def collect_hc_child_usage_rollups(
     """
     if manager is None:
         return ()
-    target_parent = parent or manager.current_session
+    target_parent: SessionLike | None = parent or manager.current_session
     if target_parent is None:
         return ()
 
-    grouped: dict[str, list[Session]] = {}
+    grouped: dict[str, list[StoredSession]] = {}
     for owner_agent, child in _iter_hc_descendant_snapshots(manager, target_parent):
         grouped.setdefault(owner_agent, []).append(child)
 
@@ -183,7 +221,7 @@ def collect_hc_child_usage_rollups(
         models: set[str] = set()
 
         for child in children:
-            usage = child.load_snapshot_unlocked().analysis.usage_summary
+            usage = child.snapshot.analysis.usage_summary
             if usage is None:
                 continue
             attempts = usage.provider_attempts if usage.provider_attempts is not None else 1
@@ -204,10 +242,14 @@ def collect_hc_child_usage_rollups(
                 cache_read_complete = False
             else:
                 cache_read_tokens += usage.cache_read_tokens
-            if usage.cost_usd is None:
+            child_cost = usage.cost_usd
+            if child_cost is None:
+                # Providers that do not report cost are priced from the catalog.
+                child_cost = aggregate_priced_attempts(_hc_child_attempts(child)).cost_usd
+            if child_cost is None:
                 cost_complete = False
             else:
-                cost_usd += usage.cost_usd
+                cost_usd += child_cost
             if usage.model:
                 models.add(usage.model)
 
@@ -241,7 +283,34 @@ def collect_hc_child_usage_rollups(
 _USAGE_SCHEMA_V2 = "fast-agent.usage/v2"
 
 
+_HISTORY_USAGE_CACHE_MAX = 512
+_history_usage_cache: dict[str, tuple[tuple[int, int], tuple[TurnUsage, ...]]] = {}
+
+
 def _load_history_usage_attempts(history_path: "Path") -> tuple[TurnUsage, ...]:
+    """Provider attempts from one persisted history file, cached by ``(mtime_ns, size)``.
+
+    Sealing a turn re-reads every ``hc`` child; only files that changed are re-parsed.
+    The returned attempts are shared with the cache and must not be mutated.
+    """
+    try:
+        stat = history_path.stat()
+    except OSError:
+        return ()
+    key = str(history_path)
+    identity = (stat.st_mtime_ns, stat.st_size)
+    cached = _history_usage_cache.get(key)
+    if cached is not None and cached[0] == identity:
+        return cached[1]
+    attempts = _parse_history_usage_attempts(history_path)
+    _history_usage_cache.pop(key, None)
+    while len(_history_usage_cache) >= _HISTORY_USAGE_CACHE_MAX:
+        del _history_usage_cache[next(iter(_history_usage_cache))]
+    _history_usage_cache[key] = (identity, attempts)
+    return attempts
+
+
+def _parse_history_usage_attempts(history_path: "Path") -> tuple[TurnUsage, ...]:
     """Extract validated ``TurnUsage`` provider attempts from one persisted history file."""
     try:
         raw = json.loads(history_path.read_text(encoding="utf-8"))
@@ -285,13 +354,16 @@ def _load_history_usage_attempts(history_path: "Path") -> tuple[TurnUsage, ...]:
     return tuple(attempts)
 
 
-def _hc_child_usage_ledger(child: "Session") -> UsageLedger | None:
-    snapshot = child.load_snapshot_unlocked()
-    link = snapshot.execution.child_link
+def _hc_child_attempts(
+    child: SessionLike, snapshot: "SessionSnapshot | None" = None
+) -> tuple[TurnUsage, ...]:
+    """Provider attempts across every agent history file of one ``hc`` child."""
+    if snapshot is None:
+        snapshot = _snapshot_of(child)
     try:
         child_root = child.directory.resolve()
     except OSError:
-        return None
+        return ()
 
     attempts: list[TurnUsage] = []
     seen_files: set[str] = set()
@@ -307,7 +379,13 @@ def _hc_child_usage_ledger(child: "Session") -> UsageLedger | None:
         if not candidate.is_relative_to(child_root) or not candidate.is_file():
             continue
         attempts.extend(_load_history_usage_attempts(candidate))
+    return tuple(attempts)
 
+
+def _hc_child_usage_ledger(child: SessionLike) -> UsageLedger | None:
+    snapshot = _snapshot_of(child)
+    link = snapshot.execution.child_link
+    attempts = _hc_child_attempts(child, snapshot)
     if not attempts:
         return None
 
@@ -316,26 +394,82 @@ def _hc_child_usage_ledger(child: "Session") -> UsageLedger | None:
         (link.hc_name if link is not None else None)
         or (alias if isinstance(alias, str) and alias else None)
         or (link.hc_terminal_id if link is not None else None)
-        or child.info.name
+        or child.session_id
     )
-    return UsageLedger(label=f"hc:{name}", attempts=tuple(attempts))
+    return UsageLedger(label=f"hc:{name}", attempts=attempts)
+
+
+def collect_hc_child_ledger_snapshots(
+    manager: "SessionManager | None",
+    *,
+    parent: "SessionLike | None" = None,
+    parent_agent_name: str | None = None,
+) -> tuple[HcChildLedgerSnapshot, ...]:
+    """Per-child persisted attempts for ``hc`` descendants, oldest child first.
+
+    ``parent_agent_name`` keeps only descendants launched (directly or
+    transitively) by that agent. Children without usage are still returned so a
+    running worker can be shown as accruing.
+    """
+    if manager is None:
+        return ()
+    target_parent: SessionLike | None = parent or manager.current_session
+    if target_parent is None:
+        return ()
+
+    children = sorted(
+        (
+            child
+            for owner_agent, child in _iter_hc_descendant_snapshots(manager, target_parent)
+            if parent_agent_name is None or owner_agent == parent_agent_name
+        ),
+        key=lambda child: (child.snapshot.created_at, child.session_id),
+    )
+    ledgers: list[HcChildLedgerSnapshot] = []
+    for child in children:
+        snapshot = child.snapshot
+        link = snapshot.execution.child_link
+        extras = snapshot.metadata.extras
+        label = extras.get(SUBAGENT_LABEL_KEY)
+        alias = extras.get(SUBAGENT_ALIAS_KEY)
+        display_name = (
+            (link.hc_name if link is not None else None)
+            or (label if isinstance(label, str) and label else None)
+            or (alias if isinstance(alias, str) and alias else None)
+            or (link.hc_terminal_id if link is not None else None)
+            or child.session_id
+        )
+        # A live owner means the worker can take more turns even if its last
+        # execution completed; an unowned "running" child was interrupted.
+        running = snapshot.execution.status in ("running", "completed") and (
+            manager.is_session_owned(child.directory)
+        )
+        ledgers.append(
+            HcChildLedgerSnapshot(
+                child_session_id=child.session_id,
+                display_name=display_name,
+                running=running,
+                attempts=_hc_child_attempts(child, snapshot),
+            )
+        )
+    return tuple(ledgers)
 
 
 def collect_hc_child_user_turn_usage(
     manager: "SessionManager | None",
     *,
-    parent: "Session | None" = None,
+    parent: "SessionLike | None" = None,
 ) -> UserTurnUsage | None:
     """Collect persisted provider attempts across ``hc`` children as one ``UserTurnUsage``."""
     if manager is None:
         return None
-    target_parent = parent or manager.current_session
+    target_parent: SessionLike | None = parent or manager.current_session
     if target_parent is None:
         return None
 
     ordered_children = sorted(
         (child for _owner_agent, child in _iter_hc_descendant_snapshots(manager, target_parent)),
-        key=lambda child: (child.info.created_at, child.info.name),
+        key=lambda child: (child.snapshot.created_at, child.session_id),
     )
     ledgers: list[UsageLedger] = []
     all_attempts: list[TurnUsage] = []
@@ -360,7 +494,7 @@ def with_hc_child_user_turn_usage(
     user_turn_usage: tuple[UserTurnUsage, ...],
     manager: "SessionManager | None",
     *,
-    parent: "Session | None" = None,
+    parent: "SessionLike | None" = None,
 ) -> tuple[UserTurnUsage, ...]:
     """Append persisted ``hc`` child usage to plugin ``user_turn_usage`` when present."""
     hc_turn = collect_hc_child_user_turn_usage(manager, parent=parent)

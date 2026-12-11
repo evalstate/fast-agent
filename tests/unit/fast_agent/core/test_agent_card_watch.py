@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import time
-from datetime import datetime
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock
 
@@ -14,9 +13,7 @@ from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.fastagent import AgentRefreshResult
 from fast_agent.session import (
-    SessionContinuationSnapshot,
     SessionHydrationResult,
-    SessionSnapshot,
     get_session_manager,
     reset_session_manager,
 )
@@ -502,7 +499,7 @@ async def test_refresh_result_rehydrates_only_updated_agents_on_partial_refresh(
             self.name = name
             self.config = AgentConfig(name=name)
 
-    from fast_agent.session.session_manager import Session, SessionInfo
+    from fast_agent.session.session_manager import SessionManager
 
     async def fake_hydrate_current_session_for_refresh(
         agents: dict[str, AgentProtocol],
@@ -511,18 +508,11 @@ async def test_refresh_result_rehydrates_only_updated_agents_on_partial_refresh(
     ) -> SessionHydrationResult:
         del fallback_agent_name
         rehydrated_agent_sets.append(set(agents))
-        now = datetime.now()
+        manager = SessionManager(home_override=tmp_path, respect_env_override=False)
+        session = manager.create_session_with_id("s-1")
         return SessionHydrationResult(
-            session=Session(
-                SessionInfo(name="s-1", created_at=now, last_activity=now),
-                tmp_path,
-            ),
-            snapshot=SessionSnapshot(
-                session_id="s-1",
-                created_at=now,
-                last_activity=now,
-                continuation=SessionContinuationSnapshot(),
-            ),
+            session=session,
+            snapshot=session.snapshot,
             loaded_agents={},
             restored_prompts={},
             skipped_agents=[],

@@ -383,7 +383,7 @@ async def test_acp_session_resume_emits_current_mode_update(
         session_response = await connection.new_session(mcp_servers=[], cwd=str(tmp_path))
         await connection.prompt(
             session_id=session_response.session_id,
-            prompt=[TextContentBlock(text=f"/session resume {session.info.name}")],
+            prompt=[TextContentBlock(text=f"/session resume {session.session_id}")],
         )
 
     mode_updates = [
@@ -415,7 +415,7 @@ async def test_acp_session_list_returns_saved_sessions(
 
     assert response.sessions
     assert session is not None
-    matching = [info for info in response.sessions if info.session_id == session.info.name]
+    matching = [info for info in response.sessions if info.session_id == session.session_id]
     assert matching
     assert matching[0].title == "ACP list test"
     assert Path(matching[0].cwd) == tmp_path.resolve()
@@ -440,7 +440,7 @@ async def test_acp_session_list_reads_workspace_scoped_sessions_when_server_runs
 
     assert response.sessions
     assert session is not None
-    matching = [info for info in response.sessions if info.session_id == session.info.name]
+    matching = [info for info in response.sessions if info.session_id == session.session_id]
     assert matching
     assert matching[0].title == "Workspace scoped list"
     assert Path(matching[0].cwd) == session_cwd.resolve()
@@ -475,13 +475,13 @@ async def test_acp_load_session_streams_history(
         client,
     ):
         await connection.load_session(
-            session_id=session.info.name,
+            session_id=session.session_id,
             cwd=str(tmp_path),
             mcp_servers=[],
         )
 
     updates = [
-        note["update"] for note in client.notifications if note["session_id"] == session.info.name
+        note["update"] for note in client.notifications if note["session_id"] == session.session_id
     ]
     update_types = [_get_session_update_type(update) for update in updates]
     assert "user_message_chunk" in update_types
@@ -530,14 +530,14 @@ async def test_acp_load_session_reads_workspace_scoped_session_when_server_runs_
 
     async with _connected_agent(cmd, cwd=server_cwd) as (connection, client):
         await connection.load_session(
-            session_id=session.info.name,
+            session_id=session.session_id,
             cwd=str(session_cwd),
             mcp_servers=[],
         )
-        await _wait_for_session_updates(client, session.info.name)
+        await _wait_for_session_updates(client, session.session_id)
 
     updates = [
-        note["update"] for note in client.notifications if note["session_id"] == session.info.name
+        note["update"] for note in client.notifications if note["session_id"] == session.session_id
     ]
     user_texts = [
         _get_update_text(update)

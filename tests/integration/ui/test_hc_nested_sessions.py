@@ -187,10 +187,10 @@ def test_hc_child_worker_nests_under_parent_session_and_standalone_stays_top_lev
     def _parent_session_saved() -> list[Any]:
         mgr = SessionManager(cwd=ROOT, home_override=isolated_hc.home, respect_env_override=False)
         sessions = mgr.list_sessions()
-        return sessions if len(sessions) == 1 and sessions[0].history_files else []
+        return sessions if len(sessions) == 1 and sessions[0].snapshot.history_files else []
 
     parent_sessions = _wait_until("parent session persisted", _parent_session_saved)
-    parent_session_id = parent_sessions[0].name
+    parent_session_id = parent_sessions[0].session_id
 
     # 2. Spawn a child fast-agent from the parent terminal (so herdr-core sets parent=parent_addr)
     child_run = isolated_hc.hc(
@@ -215,14 +215,14 @@ def test_hc_child_worker_nests_under_parent_session_and_standalone_stays_top_lev
     # 3. Verify child session landed under <parent>/children/<child_id>/ and NOT top-level!
     def _nested_child_saved() -> tuple[Any, Any] | None:
         mgr = SessionManager(cwd=ROOT, home_override=isolated_hc.home, respect_env_override=False)
-        parent = mgr.get_session(parent_session_id)
+        parent = mgr.read_session(parent_session_id)
         if parent is None:
             return None
         children = mgr.list_child_sessions(parent)
         if len(children) != 1:
             return None
         child = children[0]
-        snap = child.load_snapshot_unlocked()
+        snap = child.snapshot
         if not snap.continuation.agents:
             return None
         return (parent, child)
@@ -231,7 +231,7 @@ def test_hc_child_worker_nests_under_parent_session_and_standalone_stays_top_lev
     inspect_mgr = SessionManager(
         cwd=ROOT, home_override=isolated_hc.home, respect_env_override=False
     )
-    assert [s.name for s in inspect_mgr.list_sessions()] == [parent_session_id]
+    assert [s.session_id for s in inspect_mgr.list_sessions()] == [parent_session_id]
 
     run = subagent_run_from_session(parent_sess, child_sess)
     assert run is not None
@@ -249,7 +249,7 @@ def test_hc_child_worker_nests_under_parent_session_and_standalone_stays_top_lev
 
     def _child_completed() -> bool:
         mgr = SessionManager(cwd=ROOT, home_override=isolated_hc.home, respect_env_override=False)
-        p = mgr.get_session(parent_session_id)
+        p = mgr.read_session(parent_session_id)
         if p is None:
             return False
         children = mgr.list_child_sessions(p)

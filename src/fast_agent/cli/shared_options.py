@@ -305,6 +305,26 @@ class CommonAgentOptions:
     def watch():
         return typer.Option(False, "--watch", help="Watch AgentCard paths and reload automatically")
 
+    @staticmethod
+    def live():
+        return typer.Option(
+            None,
+            "--live/--no-live",
+            help=(
+                "Launch the terminal-native live TUI with ANSI-16 styling, first-class PTC cells, "
+                "reflow on resize, and Herdr integration."
+            ),
+        )
+
+    @staticmethod
+    def live_mode():
+        return typer.Option(
+            None,
+            "--live-mode",
+            metavar="<fullscreen|scrollback>",
+            help="Live renderer mode: 'fullscreen' (default alt-screen view; aliases: 'workbench', 'screen') or 'scrollback' (primary-screen scrollback; alias: 'stream'). Ctrl+O toggles live.",
+        )
+
 
 def validate_model_profile_option(
     model_profile: str | None,

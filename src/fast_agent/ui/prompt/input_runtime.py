@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import signal
 import sys
 import time
 from pathlib import Path
@@ -222,7 +223,23 @@ def _install_resilient_resize_handler(
 
         pending_handle = loop.call_later(debounce_seconds, _finish_resize)
 
+    def _flush_resize_before_key(_sender: object) -> None:
+        nonlocal pending_handle
+        renderer = app.renderer
+        size_changed = False
+        if renderer._last_size is not None:
+            with contextlib.suppress(OSError, ValueError):
+                size_changed = renderer.output.get_size() != renderer._last_size
+        if pending_handle is not None or size_changed:
+            if pending_handle is not None:
+                pending_handle.cancel()
+                pending_handle = None
+            _finish_resize()
+
     app._on_resize = _resilient_on_resize
+    key_processor = getattr(app, "key_processor", None)
+    if key_processor is not None:
+        key_processor.before_key_press += _flush_resize_before_key
 
 
 def create_prompt_session(
@@ -305,6 +322,41 @@ async def _exit_prompt_on_wake(
         session.app.exit(exception=PromptEventWake())
 
 
+def _install_sighup_handler(
+    loop: asyncio.AbstractEventLoop,
+    callback: "Callable[[], None]",
+) -> "Callable[[], None] | None":
+    """Temporarily handle SIGHUP on *loop* without disturbing loop signal handlers.
+
+    Installing a Python-level OS signal handler via ``signal.signal`` rather
+    than ``loop.add_signal_handler`` avoids overwriting or deleting any
+    existing asyncio/uvloop ``add_signal_handler(SIGHUP, ...)`` registration.
+    """
+    if not hasattr(signal, "SIGHUP"):
+        return None
+    sighup = signal.SIGHUP
+    try:
+        prev_handler = signal.getsignal(sighup)
+
+        def _on_sighup(_signum: int, _frame: object) -> None:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(callback)
+
+        signal.signal(sighup, _on_sighup)
+        signal.siginterrupt(sighup, False)
+    except (NotImplementedError, RuntimeError, ValueError, OSError):
+        return None
+
+    def _restore() -> None:
+        with contextlib.suppress(Exception):
+            if prev_handler is not None and signal.getsignal(sighup) is _on_sighup:
+                signal.signal(sighup, prev_handler)
+                if callable(prev_handler):
+                    signal.siginterrupt(sighup, False)
+
+    return _restore
+
+
 async def _prompt_async_result(
     *,
     session: PromptSession,
@@ -314,11 +366,22 @@ async def _prompt_async_result(
     wait_for_wake: "Callable[[], Awaitable[None]] | None" = None,
 ) -> tuple[str | CommandPayload, float | None]:
     wake_tasks: list[asyncio.Task[None]] = []
+    restore_sighup: Callable[[], None] | None = None
+
+    def _on_prompt_sighup() -> None:
+        if session.app.is_running and not session.app.is_done:
+            session.app.exit(exception=EOFError())
 
     def _watch_for_wake() -> None:
+        nonlocal restore_sighup
         # Started from pre_run so the prompt is running before it can be ended.
         if wait_for_wake is not None:
             wake_tasks.append(asyncio.create_task(_exit_prompt_on_wake(session, wait_for_wake)))
+        with contextlib.suppress(RuntimeError):
+            restore_sighup = _install_sighup_handler(
+                asyncio.get_running_loop(),
+                _on_prompt_sighup,
+            )
 
     try:
         if isinstance(session, PromptSession):
@@ -346,9 +409,12 @@ async def _prompt_async_result(
         return EventWakeCommand(buffer_text=session.default_buffer.text), None
     except Exception as exc:
         _emit_prompt_end_mark_if_needed(emitted=prompt_end_state["emitted"])
-        print(f"\nInput error: {type(exc).__name__}: {exc}")
+        with contextlib.suppress(OSError):
+            print(f"\nInput error: {type(exc).__name__}: {exc}")
         return "STOP", None
     finally:
+        if restore_sighup is not None:
+            restore_sighup()
         for task in wake_tasks:
             task.cancel()
 

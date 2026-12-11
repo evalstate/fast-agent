@@ -610,9 +610,7 @@ async def test_durable_process_provenance_uses_each_agent_acp_session(
     """ACP agents must not use another session's shared-manager current pointer."""
     # Provenance is persisted at launch; startup grace is covered by the shell tests.
     monkeypatch.setattr("fast_agent.tools.shell_runtime.BACKGROUND_LAUNCH_SETTLE_SECONDS", 0)
-    shared_manager = SimpleNamespace(
-        current_session=SimpleNamespace(info=SimpleNamespace(name="second-session"))
-    )
+    shared_manager = SimpleNamespace(current_session=SimpleNamespace(session_id="second-session"))
     first_context = Context(
         config=Settings(home=str(tmp_path / "home")),
         session_manager=shared_manager,

@@ -88,6 +88,8 @@ class AgentRunRequest:
     ptc_search: bool | None = None
     force_model_picker: bool = False
     ptc_search_forced: bool = False
+    live: bool | None = None
+    live_mode: Literal["fullscreen", "scrollback"] | None = None
 
     def __post_init__(self) -> None:
         self._validate_environment_options()
@@ -95,6 +97,7 @@ class AgentRunRequest:
         self._validate_model_base_url()
         self._resolve_execution_mode()
         self._validate_force_model_picker()
+        self._validate_live_options()
         self._validate_structured_options()
 
     def _validate_environment_options(self) -> None:
@@ -139,6 +142,30 @@ class AgentRunRequest:
             raise ValueError(
                 f"execution_mode {self.execution_mode!r} does not match request inputs"
             )
+
+    def _validate_live_options(self) -> None:
+        if self.live_mode is not None:
+            normalized_mode = self.live_mode.strip().casefold()
+            if normalized_mode in ("workbench", "screen", "reflow"):
+                normalized_mode = "fullscreen"
+            elif normalized_mode == "stream":
+                normalized_mode = "scrollback"
+            if normalized_mode not in ("fullscreen", "scrollback"):
+                raise ValueError(
+                    "--live-mode must be 'fullscreen', 'scrollback', 'workbench', 'screen', or 'stream'"
+                )
+            self.live_mode = normalized_mode  # type: ignore[assignment]
+            if self.live is False:
+                raise ValueError("--live-mode cannot be combined with --no-live")
+            if self.live is None:
+                self.live = True
+        if self.live is True:
+            if self.mode != "interactive" or not self.is_repl:
+                raise ValueError(
+                    "--live requires interactive mode (cannot combine with --message, --prompt-file, or serve)"
+                )
+            if self.quiet:
+                raise ValueError("--live cannot be combined with --quiet")
 
     def _validate_force_model_picker(self) -> None:
         if not self.force_model_picker:
@@ -245,4 +272,6 @@ class AgentRunRequest:
             "ptc_search": self.ptc_search,
             "force_model_picker": self.force_model_picker,
             "ptc_search_forced": self.ptc_search_forced,
+            "live": self.live,
+            "live_mode": self.live_mode,
         }

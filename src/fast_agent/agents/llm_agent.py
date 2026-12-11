@@ -152,6 +152,9 @@ class LlmAgent(LlmDecorator):
     @display.setter
     def display(self, value: ConsoleDisplay) -> None:
         self._display = value
+        aggregator = getattr(self, "_aggregator", None)
+        if aggregator is not None and hasattr(aggregator, "display"):
+            aggregator.display = value
 
     @property
     def has_external_hooks(self) -> bool:
@@ -378,6 +381,8 @@ class LlmAgent(LlmDecorator):
         if stop_reason in (None, LlmStopReason.END_TURN, LlmStopReason.CONTINUE):
             return segments
         if stop_reason == LlmStopReason.TOOL_USE:
+            if getattr(self.display, "manages_terminal_viewport", False):
+                return segments
             tool_use_message = build_tool_use_additional_message(
                 message,
                 shell_access=shell_only_tool_use,
@@ -458,9 +463,14 @@ class LlmAgent(LlmDecorator):
             additional_segments.append(sources_text)
 
         if badge_items:
-            additional_segments.append(
-                Text(f"\n\nWeb activity: {', '.join(badge_items)}", style="bright_cyan")
-            )
+            if getattr(self.display, "manages_terminal_viewport", False):
+                attach_chips = getattr(self.display, "attach_assistant_footer_chips", None)
+                if callable(attach_chips):
+                    attach_chips(badge_items, agent_name=self._name)
+            else:
+                additional_segments.append(
+                    Text(f"\n\nWeb activity: {', '.join(badge_items)}", style="bright_cyan")
+                )
             merged_bottom = list(bottom_items or [])
             for badge in badge_items:
                 if badge not in merged_bottom:
@@ -719,33 +729,27 @@ class LlmAgent(LlmDecorator):
                 )
 
         if issues:
-            if elicitations:
-                console.console.print(
-                    "[yellow]"
-                    f"MCP server {server_name} returned non-compliant URL elicitation payload:"
-                    "[/yellow]"
-                )
-            else:
-                console.console.print(
-                    "[yellow]"
-                    f"MCP server {server_name} returned malformed URL elicitation error.data:"
-                    "[/yellow]"
-                )
-
-            for issue in issues[:3]:
-                console.console.print(f"[dim yellow]  - {issue}[/dim yellow]")
-
+            header_text = (
+                f"MCP server {server_name} returned non-compliant URL elicitation payload:"
+                if elicitations
+                else f"MCP server {server_name} returned malformed URL elicitation error.data:"
+            )
+            detail_lines = [f"  - {issue}" for issue in issues[:3]]
             hidden_issue_count = len(issues) - 3
             if hidden_issue_count > 0:
                 hidden_label = format_count(hidden_issue_count, "more issue")
-                console.console.print(f"[dim yellow]  - ... and {hidden_label}[/dim yellow]")
-
+                detail_lines.append(f"  - ... and {hidden_label}")
             if not elicitations:
-                console.console.print(
-                    "[dim yellow]"
-                    "No valid URL elicitations could be extracted from error.data."
-                    "[/dim yellow]"
-                )
+                detail_lines.append("No valid URL elicitations could be extracted from error.data.")
+
+            if getattr(self.display, "manages_terminal_viewport", False):
+                self.display.show_status_message(Text(header_text, style="yellow"))
+                for detail_line in detail_lines:
+                    self.display.show_status_message(Text(detail_line, style="dim yellow"))
+            else:
+                console.console.print(f"[yellow]{header_text}[/yellow]")
+                for detail_line in detail_lines:
+                    console.console.print(f"[dim yellow]{detail_line}[/dim yellow]")
 
     @staticmethod
     def _url_elicitation_payload_from_json(
@@ -963,7 +967,9 @@ class LlmAgent(LlmDecorator):
                     stream_handle.update_model(completed_display_model)
                     self._maybe_close_streaming_for_tool_calls(result)
                     stream_scrolled = stream_handle.has_scrolled()
-                    preserve_streamed_frame = (
+                    preserve_streamed_frame = getattr(
+                        self.display, "consumes_streamed_assistant_message", False
+                    ) or (
                         self._can_preserve_streamed_final_frame(
                             message=result,
                             summary_text=summary_text,

@@ -37,6 +37,7 @@ from fast_agent.llm.compaction_support import (
     provider_checkpoint_marker,
 )
 from fast_agent.llm.fastagent_llm import FastAgentLLM
+from fast_agent.llm.model_mime_support import RESPONSES_AUDIO_MIME_TYPES
 from fast_agent.llm.prompt_cache import (
     CODEX_OBSERVED_CACHE_TTL_SECONDS,
     OPENAI_MINIMUM_CACHE_TTL_SECONDS,
@@ -1023,13 +1024,16 @@ class ResponsesLLM(
             return last_message
 
         cache_state = None
-        if self._manages_responses_cache(requested_model(req_params)):
+        model = requested_model(req_params)
+        if self._manages_responses_cache(model):
             input_items, cache_state, req_params = prepare_cached_request(
                 multipart_messages,
                 req_params,
                 key=self._responses_prompt_cache_key,
                 default_effort=self._resolve_reasoning_effort(),
-                convert=self._convert_message_to_items,
+                convert=partial(
+                    self._convert_message_to_items, native_audio=self._supports_native_audio(model)
+                ),
                 text_format=self._normalize_text_format(req_params.response_format)
                 if req_params.response_format
                 else None,
@@ -1072,6 +1076,18 @@ class ResponsesLLM(
             CompactionSupport.ON_DEMAND
             if self._native_compaction_enabled()
             else CompactionSupport.CLIENT
+        )
+
+    def _supports_native_audio(self, model: object = None) -> bool:
+        if self.provider not in {Provider.RESPONSES, Provider.CODEX_RESPONSES}:
+            return False
+        params = (
+            self._get_model_params(model)
+            if isinstance(model, str) and model != self.model_name
+            else self.resolved_model.model_params
+        )
+        return params is not None and any(
+            mime in params.tokenizes for mime in RESPONSES_AUDIO_MIME_TYPES
         )
 
     def _replays_native_compaction(self) -> bool:

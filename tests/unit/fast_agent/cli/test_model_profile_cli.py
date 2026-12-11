@@ -16,7 +16,11 @@ from fast_agent.cli.commands import batch as batch_command
 from fast_agent.cli.commands import check_config as check_command
 from fast_agent.cli.commands import go as go_command
 from fast_agent.cli.commands import serve as serve_command
-from fast_agent.cli.constants import GO_SPECIFIC_OPTIONS, MODEL_PICKER_SENTINEL
+from fast_agent.cli.constants import (
+    GO_SPECIFIC_OPTIONS,
+    LONG_OPTIONS_WITH_VALUES,
+    MODEL_PICKER_SENTINEL,
+)
 from fast_agent.cli.runtime.program_resume import _replay_args
 from fast_agent.core.fastagent import FastAgent
 from fast_agent.llm.llamacpp_discovery import (
@@ -48,7 +52,7 @@ def _mock_httpx_transport(routes: dict[str, tuple[int, Any]]) -> httpx.MockTrans
 
 def test_root_cli_routes_model_profile_to_go(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "--model-profile" in GO_SPECIFIC_OPTIONS
-    assert "--model-profile" in cli_main._LONG_OPTIONS_WITH_VALUES
+    assert "--model-profile" in LONG_OPTIONS_WITH_VALUES
 
     captured_argv: list[str] = []
 

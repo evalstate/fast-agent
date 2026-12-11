@@ -406,6 +406,28 @@ fast-agent plugins --registry ./marketplace.json add my-plugin
 For publication, add the plugin directory under the card-packs repository's
 `plugins/` directory and add a `command_plugins` entry to its `marketplace.json`.
 
+## Interactive pickers
+
+In a TUI command, use `with ctx.terminal_interaction():` around both the
+**construction** and the **run** of each terminal picker. The live display owns
+stdin and screen updates outside this block. Keep searches, network calls, and
+result formatting outside it so the host stays responsive.
+
+```python
+from fast_agent.command_actions import PluginCommandActionResult, TerminalInteractionUnavailable
+
+try:
+    with ctx.terminal_interaction():
+        choice = await MyPicker(items).run_async()
+except TerminalInteractionUnavailable:
+    return PluginCommandActionResult(markdown=summary)
+```
+
+The classic TUI already yields the terminal. Live handoff requires an interactive
+POSIX TTY: a Windows or headless live session can have `ctx.is_tui` set without
+being able to open a picker. The same fallback works on ACP. Catch the specific
+exception so errors in the picker itself are not mistaken for a missing terminal.
+
 ## Handler API
 
 --8<-- "_generated/plugin_api.md"

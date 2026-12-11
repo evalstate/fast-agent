@@ -24,6 +24,7 @@ from typing import (
 
 from mcp_types import GetPromptResult, Tool
 from pydantic_core import from_json
+from rich.text import Text
 
 from fast_agent.constants import (
     CONTROL_MESSAGE_SAVE_HISTORY,
@@ -1063,11 +1064,20 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             wait_time = self._retry_wait_seconds(attempt)
         self._log_retry_webdebug(error, attempt=attempt, retries=retries)
 
-        with self._paused_progress_display():
-            error_console.print(f"\n[yellow]▲ Provider Error: {str(error)[:300]}...[/yellow]")
-            error_console.print(
-                f"[dim]⟳ Retrying in {wait_time:g}s... (Attempt {attempt + 1}/{retries + 1})[/dim]"
+        if getattr(self.display, "manages_terminal_viewport", False):
+            err_preview = " ".join(str(error).split())[:240]
+            self.display.show_status_message(
+                Text(
+                    f"▲ Provider error: {err_preview} — retrying in {wait_time:g}s (attempt {attempt + 1}/{retries + 1})",
+                    style="yellow",
+                )
             )
+        else:
+            with self._paused_progress_display():
+                error_console.print(f"\n[yellow]▲ Provider Error: {str(error)[:300]}...[/yellow]")
+                error_console.print(
+                    f"[dim]⟳ Retrying in {wait_time:g}s... (Attempt {attempt + 1}/{retries + 1})[/dim]"
+                )
 
         await asyncio.sleep(wait_time)
 

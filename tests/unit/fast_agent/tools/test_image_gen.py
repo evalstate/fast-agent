@@ -233,7 +233,7 @@ async def test_codex_generate_edit_and_text_only_preview(
     assert len(res_text.content) == 1
     assert isinstance(res_text.content[0], TextContent)
     preview = get_tool_result_media_preview(res_text)
-    assert preview is not None and len(preview) == 1
+    assert preview is not None and isinstance(preview[0], ImageContent)
 
 
 @pytest.mark.asyncio

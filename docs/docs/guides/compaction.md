@@ -123,9 +123,8 @@ turns off server-side threshold compaction in favour of fast-agent's summary.
 - A native checkpoint takes no prompt. A custom `compaction.prompt` or
   `/compact <instructions>` asks for a written summary, so either uses
   fast-agent's summary instead; `/compact preview` shows which applies.
-- For `gpt-6-astra`, fast-agent re-sends the desired reasoning effort as a
-  `configuration_update` before the next user message, as OpenAI requires after
-  compaction.
+- For Astra models, including `gpt-6.3-astra`, fast-agent re-sends the desired
+  reasoning effort as a `configuration_update` before the next user message.
 - Only OpenAI can read the checkpoint. Switching this conversation to another
   provider leaves it with the placeholder text (xAI, which has its own checkpoints,
   stops with an explanation instead); restore the archive if needed.

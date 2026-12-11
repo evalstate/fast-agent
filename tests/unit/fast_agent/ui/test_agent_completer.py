@@ -908,7 +908,7 @@ def test_get_completions_for_session_export(tmp_path: Path, settings_override: A
     names = [c.text for c in completions]
 
     assert "latest" in names
-    assert session.info.name in names
+    assert session.session_id in names
 
 
 def test_get_completions_for_session_export_options() -> None:
@@ -969,7 +969,7 @@ def test_session_completion_uses_shared_title_extraction(
     completer = AgentCompleter(agents=["agent1"], session_manager=manager)
     completions = list(completer._complete_session_ids(""))
 
-    completion = next(item for item in completions if item.text == session.info.name)
+    completion = next(item for item in completions if item.text == session.session_id)
     assert "Actual prompt" in completion.display_meta_text
     assert "structured" not in completion.display_meta_text
     assert "not displayable" not in completion.display_meta_text
@@ -999,9 +999,28 @@ def test_session_resume_completion_excludes_current_session(
 
     export_names = _complete_names("/session export ", completer)
 
-    assert previous.info.name in resume_names
-    assert current.info.name not in resume_names
-    assert current.info.name in export_names
+    assert previous.session_id in resume_names
+    assert current.session_id not in resume_names
+    assert current.session_id in export_names
+
+
+def test_session_resume_completion_preserves_long_title_for_wide_terminals(
+    tmp_path: Path, settings_override: Any
+) -> None:
+    home = tmp_path / "env"
+    settings_override({"home": str(home)}, reset_session_mgr=True)
+    manager = SessionManager(home_override=home)
+    long_title = (
+        "our goal is two-fold. first some context: 1) this is moon-landing, "
+        "the hugging face application repository"
+    )
+    target = manager.create_session(metadata={"title": long_title})
+    manager.create_session(metadata={"title": "current"})
+
+    completer = AgentCompleter(agents=["agent1"], session_manager=manager)
+    completions = list(completer._complete_session_ids("", include_current=False))
+    item = next(c for c in completions if c.text == target.session_id)
+    assert long_title in item.display_meta_text
 
 
 def _write_skill(skill_root: Path, name: str) -> None:

@@ -26,7 +26,6 @@ from fast_agent.core.keyring_utils import maybe_print_keyring_access_notice
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.model_picker_common import (
     GENERIC_CUSTOM_MODEL_SENTINEL,
-    LLAMACPP_IMPORT_SENTINEL,
     LLAMACPP_PROVIDER_KEY,
     REFER_TO_DOCS_PROVIDERS,
     ModelAvailability,
@@ -42,27 +41,15 @@ from fast_agent.ui.model_picker_common import (
     provider_activation_action,
     provider_option_count_label,
 )
+from fast_agent.ui.model_picker_state import (
+    ModelPickerResult,
+    ProviderAvailability,
+    is_generic_custom_model,
+    is_llamacpp_import_model,
+)
 from fast_agent.ui.picker_theme import build_picker_style
 from fast_agent.ui.single_list_picker_layout import picker_terminal_size, truncate_picker_text
 from fast_agent.utils.text import strip_to_none
-
-
-@dataclass(frozen=True)
-class ModelPickerResult:
-    provider: str
-    provider_available: bool
-    selected_model: str | None
-    resolved_model: str | None
-    source: ModelSource
-    refer_to_docs: bool
-    activation_action: ProviderActivation | None = None
-
-
-@dataclass(frozen=True)
-class ProviderAvailability:
-    label: str
-    style: ModelAvailability
-    available: bool
 
 
 @dataclass(frozen=True)
@@ -210,6 +197,7 @@ class _SplitListPicker:
             style=build_picker_style(),
             full_screen=False,
             mouse_support=False,
+            erase_when_done=True,
         )
 
         self._apply_initial_model_selection()
@@ -720,20 +708,14 @@ class _SplitListPicker:
         provider: ProviderOption,
         selected_model: ModelOption,
     ) -> bool:
-        return (
-            provider.option_key == Provider.GENERIC.config_name
-            and selected_model.spec == GENERIC_CUSTOM_MODEL_SENTINEL
-        )
+        return is_generic_custom_model(provider, selected_model)
 
     @staticmethod
     def _is_llamacpp_import_model(
         provider: ProviderOption,
         selected_model: ModelOption,
     ) -> bool:
-        return (
-            provider.option_key == LLAMACPP_PROVIDER_KEY
-            and selected_model.spec == LLAMACPP_IMPORT_SENTINEL
-        )
+        return is_llamacpp_import_model(provider, selected_model)
 
     def run(self) -> ModelPickerResult | None:
         result = self.app.run()

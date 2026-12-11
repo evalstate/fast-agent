@@ -479,7 +479,7 @@ async def _select_model_from_picker(
 ) -> str:
     from fast_agent.llm.model_reference_config import resolve_model_reference_start_path
     from fast_agent.llm.provider_types import Provider
-    from fast_agent.ui.model_picker import run_model_picker_async
+    from fast_agent.ui.live.startup_model_picker import run_startup_model_picker
     from fast_agent.ui.model_picker_common import LLAMACPP_PROVIDER_KEY
 
     config_path = Path(request.config_path) if request.config_path else None
@@ -489,7 +489,7 @@ async def _select_model_from_picker(
         else resolve_model_reference_start_path(settings=load_request_settings(request))
     )
     while True:
-        picker_result = await run_model_picker_async(
+        picker_result = await run_startup_model_picker(
             config_path=config_path,
             config_payload=config_payload,
             start_path=picker_start_path,
@@ -521,7 +521,7 @@ async def _select_model_from_picker(
                     return picker_result.selected_model
             continue
 
-        if picker_result.provider == LLAMACPP_PROVIDER_KEY:
+        if picker_result.provider == LLAMACPP_PROVIDER_KEY and not picker_result.resolved_model:
             imported_overlay = await import_llamacpp_overlay_from_picker(
                 request=request,
                 start_path=picker_start_path,
@@ -539,17 +539,15 @@ async def _select_model_from_picker(
                 default_model=generic_model_prompt_default(initial_model_spec),
             )
 
-        if picker_result.refer_to_docs or not picker_result.resolved_model:
+        if not picker_result.resolved_model:
             typer.echo(
                 "Selected provider requires manual model IDs/options. "
-                "Please choose a concrete model (or press q to cancel).",
+                "Please choose a concrete model (or press Esc to cancel).",
                 err=True,
             )
             continue
 
-        selected_model = picker_result.resolved_model or picker_result.selected_model
-        assert selected_model is not None
-        return selected_model
+        return picker_result.resolved_model
 
 
 __all__ = [

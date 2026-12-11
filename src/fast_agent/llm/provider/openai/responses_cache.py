@@ -13,14 +13,16 @@ from pydantic import BaseModel
 
 from fast_agent.constants import FAST_AGENT_TOOL_MEDIA_MESSAGE
 from fast_agent.core.exceptions import ModelConfigError
+from fast_agent.llm.model_database import GPT_63_ASTRA_MODEL
 from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
 CACHE_STATE_CHANNEL = "fast-agent-responses-cache-state"
 # Copilot checkpoint replay remains limited to the previously verified Astra route.
 ASTRA_MODEL = "gpt-6-astra"
-# Verified Responses/Codex models supporting prefix-preserving configuration updates.
-EFFORT_UPDATE_MODELS = (ASTRA_MODEL, "gpt-6.2-astra", "gpt-6.2-sol")
+# Responses/Codex models supporting prefix-preserving configuration updates.
+# 6.3 Astra: verified on the Responses API; advertised by the Codex model catalog.
+EFFORT_UPDATE_MODELS = (ASTRA_MODEL, "gpt-6.2-astra", "gpt-6.2-sol", GPT_63_ASTRA_MODEL)
 # Copilot forwards (and validates) configuration updates for GPT-6.2, verified 2026-11-18.
 COPILOT_UPDATE_MODELS = ("gpt-6.2-astra", "gpt-6.2-sol")
 TEXT_FORMAT: dict[str, Any] = {"type": "text"}

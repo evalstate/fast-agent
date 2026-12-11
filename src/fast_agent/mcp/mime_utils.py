@@ -127,6 +127,7 @@ def is_document_mime_type(mime_type: str) -> bool:
 
 # Common reference mapping and normalization helpers
 _MIME_ALIASES = {
+    "audio/x-wav": "audio/wav",
     # Friendly or non-standard labels
     "document/pdf": "application/pdf",
     "image/jpg": "image/jpeg",

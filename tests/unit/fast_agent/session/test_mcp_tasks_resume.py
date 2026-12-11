@@ -554,7 +554,7 @@ async def test_handle_fork_session_clears_live_mcp_tasks_and_preserves_handle_hi
 
         forked = manager.current_session
         assert forked is not None
-        assert forked.info.name != source.info.name
+        assert forked.session_id != source.session_id
         assert any(
             "Left 1 active MCP task with source session." in str(msg.text)
             for msg in outcome.messages

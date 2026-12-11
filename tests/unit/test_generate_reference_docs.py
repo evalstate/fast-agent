@@ -178,10 +178,13 @@ def test_ptc_model_defaults_match_catalog_policy() -> None:
         params = ModelDatabase.get_model_params(name)
         assert params is not None
         assert (name in documented) is params.ptc_enabled, name
+    overrides = {
+        route: value == "on"
+        for route, value in re.findall(r"^- `([^`]+)`: \*\*(on|off)\*\*$", snippet, re.MULTILINE)
+    }
     for provider, name in ModelDatabase._PROVIDER_MODEL_OVERRIDES:
         params = ModelDatabase.get_model_params(name, provider=provider)
         assert params is not None
-        assert (name in documented) is params.ptc_enabled, (
-            f"{provider.value}.{name} differs from the documented base default; "
-            "generate provider-specific PTC defaults"
-        )
+        route = f"{provider.value}.{name}"
+        assert overrides.pop(route, name in documented) is params.ptc_enabled, route
+    assert not overrides, f"Unknown provider defaults: {overrides}"

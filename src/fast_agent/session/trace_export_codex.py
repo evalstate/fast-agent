@@ -40,6 +40,7 @@ from fast_agent.mcp.helpers.content_helpers import (
 from fast_agent.mcp.mime_utils import is_image_mime_type, is_text_mime_type
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.privacy.sanitizer import RedactionSummary, TraceSanitizer
+from fast_agent.session.atomic_io import atomic_write_bytes
 from fast_agent.session.snapshot import SessionAgentSnapshot
 from fast_agent.session.trace_export_common import (
     TextSanitizer,
@@ -1167,11 +1168,8 @@ class CodexTraceWriter:
         redaction = sanitization.summary() if sanitization is not None else None
         if redaction is not None:
             _add_privacy_filter_metadata(records, redaction)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with output_path.open("w", encoding="utf-8") as handle:
-            for record in records:
-                handle.write(json.dumps(record, ensure_ascii=False))
-                handle.write("\n")
+        payload = "".join(f"{json.dumps(record, ensure_ascii=False)}\n" for record in records)
+        atomic_write_bytes(output_path, payload.encode("utf-8"))
         return ExportResult(
             session_id=resolved.session_id,
             agent_name=resolved.agent_name,

@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from rich.text import Text
 
-from fast_agent.a2a.config import A2AAgentConfig
-from fast_agent.a2a.connect import parse_a2a_connect_arguments
-from fast_agent.agents.agent_types import AgentConfig, AgentType
+from fast_agent.agents.agent_types import AgentType
 from fast_agent.command_actions import (
     PluginCommandActionContext,
     PluginCommandActionRegistry,
@@ -20,25 +19,24 @@ from fast_agent.command_actions import (
     PluginRuntimeFacade,
 )
 from fast_agent.command_actions.config import normalize_plugin_command_name
-from fast_agent.commands.context import CommandContext
+from fast_agent.commands.handlers import a2a as a2a_handlers
 from fast_agent.commands.handlers import agent_cards as agent_card_handlers
-from fast_agent.commands.handlers import cards_manager as cards_handlers
 from fast_agent.commands.handlers import compact as compact_handlers
-from fast_agent.commands.handlers import display as display_handlers
-from fast_agent.commands.handlers import events as events_handlers
 from fast_agent.commands.handlers import history as history_handlers
-from fast_agent.commands.handlers import mcp_runtime as mcp_runtime_handlers
-from fast_agent.commands.handlers import model as model_handlers
-from fast_agent.commands.handlers import models_manager as models_manager_handlers
-from fast_agent.commands.handlers import plugins as plugins_handlers
 from fast_agent.commands.handlers import prompts as prompt_handlers
 from fast_agent.commands.handlers import session_export as session_export_handlers
 from fast_agent.commands.handlers import sessions as sessions_handlers
-from fast_agent.commands.handlers import skills as skills_handlers
 from fast_agent.commands.handlers import subagents as subagents_handlers
-from fast_agent.commands.handlers import tasks as tasks_handlers
-from fast_agent.commands.handlers import tools as tools_handlers
 from fast_agent.commands.handlers import warm as warm_handlers
+from fast_agent.commands.payload_routes import (
+    OUTCOME_ROUTES,
+    OUTCOME_ROUTES_BY_PAYLOAD_TYPE,
+    CommandOutcomeHandler,
+    CommandOutcomeRoute,
+    CommandRouteGroup,
+    build_route_handler,
+    lookup_outcome_route,
+)
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.commands.session_export_help import render_session_export_help_markdown
 from fast_agent.commands.shared_command_intents import should_default_export_agent
@@ -50,16 +48,12 @@ from fast_agent.ui.command_payloads import (
     AgentCommand,
     AttachCommand,
     CardCommand,
-    CheckCommand,
     ClearCommand,
     ClearSessionsCommand,
     CommandError,
     CommandPayload,
-    CommandsCommand,
     CompactCommand,
     CreateSessionCommand,
-    EnvironmentCommand,
-    EventsCommand,
     ExportSessionCommand,
     ForkSessionCommand,
     HashAgentCommand,
@@ -68,11 +62,10 @@ from fast_agent.ui.command_payloads import (
     HistoryRewindCommand,
     HistoryViewCommand,
     HistoryWebClearCommand,
+    ImageGenCommand,
     InterruptCommand,
     ListPromptsCommand,
     ListSessionsCommand,
-    ListSkillsCommand,
-    ListToolsCommand,
     LoadHistoryCommand,
     LoadPromptCommand,
     McpAttachCommand,
@@ -80,33 +73,14 @@ from fast_agent.ui.command_payloads import (
     McpDisconnectCommand,
     McpListCommand,
     McpReconnectCommand,
-    ModelFastCommand,
-    ModelManagerCommand,
-    ModelReasoningCommand,
-    ModelStatusCommand,
-    ModelSwitchCommand,
-    ModelTaskBudgetCommand,
-    ModelVerbosityCommand,
-    ModelWebFetchCommand,
-    ModelWebSearchCommand,
-    ModelXSearchCommand,
-    PacksCommand,
     PinSessionCommand,
-    PluginsCommand,
-    ProcessCommand,
     ReloadAgentsCommand,
     ResumeSessionCommand,
     SaveHistoryCommand,
     SelectPromptCommand,
     ShellCommand,
-    ShowMarkdownCommand,
-    ShowMcpStatusCommand,
-    ShowSystemCommand,
-    ShowUsageCommand,
-    SkillsCommand,
     SubagentsCommand,
     SwitchAgentCommand,
-    TasksCommand,
     TitleSessionCommand,
     UnknownCommand,
     UnpinSessionCommand,
@@ -133,6 +107,7 @@ if TYPE_CHECKING:
 
     from fast_agent.a2a.remote_agent import A2ARemoteAgent
     from fast_agent.command_actions.models import PluginCommandAgentProtocol
+    from fast_agent.commands.context import CommandContext
     from fast_agent.core.agent_app import AgentApp
     from fast_agent.session.session_manager import SessionManager
     from fast_agent.ui.interactive_prompt import InteractivePrompt
@@ -206,117 +181,10 @@ class _DispatchRequest:
 _PayloadDispatcher = Callable[[CommandPayload, _DispatchRequest], Awaitable[DispatchResult | None]]
 
 
-CommandOutcomeHandler = Callable[[CommandContext], Awaitable[CommandOutcome]]
-CommandHandlerFunction = Callable[..., Awaitable[CommandOutcome]]
-CatalogActionCommand = SkillsCommand | PacksCommand | PluginsCommand | ModelManagerCommand
-_CommandRouteGroup = Literal["catalog", "display", "mcp", "model"]
-_CommandRouteKind = Literal[
-    "agent_name",
-    "argument",
-    "catalog_action",
-    "mcp_list",
-    "mcp_server",
-    "process_view",
-    "value",
-]
-
-
-@dataclass(frozen=True)
-class _CommandOutcomeRoute:
-    payload_type: type[CommandPayload]
-    group: _CommandRouteGroup
-    kind: _CommandRouteKind
-    handler: CommandHandlerFunction
-
-
-_COMMAND_OUTCOME_ROUTES: tuple[_CommandOutcomeRoute, ...] = (
-    _CommandOutcomeRoute(ListToolsCommand, "catalog", "argument", tools_handlers.handle_list_tools),
-    _CommandOutcomeRoute(
-        ListSkillsCommand, "catalog", "agent_name", skills_handlers.handle_list_skills
-    ),
-    _CommandOutcomeRoute(
-        SkillsCommand, "catalog", "catalog_action", skills_handlers.handle_skills_command
-    ),
-    _CommandOutcomeRoute(
-        PacksCommand, "catalog", "catalog_action", cards_handlers.handle_cards_command
-    ),
-    _CommandOutcomeRoute(
-        PluginsCommand, "catalog", "catalog_action", plugins_handlers.handle_plugins_command
-    ),
-    _CommandOutcomeRoute(
-        ModelManagerCommand,
-        "catalog",
-        "catalog_action",
-        models_manager_handlers.handle_models_command,
-    ),
-    _CommandOutcomeRoute(
-        ShowUsageCommand, "display", "agent_name", display_handlers.handle_show_usage
-    ),
-    _CommandOutcomeRoute(
-        ShowSystemCommand, "display", "agent_name", display_handlers.handle_show_system
-    ),
-    _CommandOutcomeRoute(
-        ShowMarkdownCommand, "display", "agent_name", display_handlers.handle_show_markdown
-    ),
-    _CommandOutcomeRoute(
-        ShowMcpStatusCommand, "display", "agent_name", display_handlers.handle_show_mcp_status
-    ),
-    _CommandOutcomeRoute(
-        EnvironmentCommand, "display", "agent_name", display_handlers.handle_environment
-    ),
-    _CommandOutcomeRoute(
-        ProcessCommand, "display", "process_view", display_handlers.handle_processes
-    ),
-    _CommandOutcomeRoute(EventsCommand, "display", "argument", events_handlers.handle_events),
-    _CommandOutcomeRoute(CheckCommand, "display", "argument", display_handlers.handle_check),
-    _CommandOutcomeRoute(CommandsCommand, "display", "argument", display_handlers.handle_commands),
-    _CommandOutcomeRoute(McpListCommand, "mcp", "mcp_list", mcp_runtime_handlers.handle_mcp_list),
-    _CommandOutcomeRoute(
-        McpAttachCommand, "mcp", "mcp_server", mcp_runtime_handlers.handle_mcp_attach
-    ),
-    _CommandOutcomeRoute(
-        McpDisconnectCommand, "mcp", "mcp_server", mcp_runtime_handlers.handle_mcp_disconnect
-    ),
-    _CommandOutcomeRoute(
-        McpReconnectCommand, "mcp", "mcp_server", mcp_runtime_handlers.handle_mcp_reconnect
-    ),
-    _CommandOutcomeRoute(
-        TasksCommand,
-        "display",
-        "argument",
-        tasks_handlers.handle_tasks,
-    ),
-    _CommandOutcomeRoute(
-        CheckCommand,
-        "display",
-        "argument",
-        display_handlers.handle_check,
-    ),
-    _CommandOutcomeRoute(ModelStatusCommand, "model", "value", model_handlers.handle_model_status),
-    _CommandOutcomeRoute(
-        ModelReasoningCommand, "model", "value", model_handlers.handle_model_reasoning
-    ),
-    _CommandOutcomeRoute(
-        ModelTaskBudgetCommand, "model", "value", model_handlers.handle_model_task_budget
-    ),
-    _CommandOutcomeRoute(
-        ModelVerbosityCommand, "model", "value", model_handlers.handle_model_verbosity
-    ),
-    _CommandOutcomeRoute(ModelFastCommand, "model", "value", model_handlers.handle_model_fast),
-    _CommandOutcomeRoute(
-        ModelWebSearchCommand, "model", "value", model_handlers.handle_model_web_search
-    ),
-    _CommandOutcomeRoute(
-        ModelXSearchCommand, "model", "value", model_handlers.handle_model_x_search
-    ),
-    _CommandOutcomeRoute(
-        ModelWebFetchCommand, "model", "value", model_handlers.handle_model_web_fetch
-    ),
-    _CommandOutcomeRoute(ModelSwitchCommand, "model", "value", model_handlers.handle_model_switch),
-)
-_COMMAND_OUTCOME_ROUTE_BY_PAYLOAD_TYPE: dict[type[CommandPayload], _CommandOutcomeRoute] = {
-    route.payload_type: route for route in _COMMAND_OUTCOME_ROUTES
-}
+_CommandOutcomeRoute = CommandOutcomeRoute
+_CommandRouteGroup = CommandRouteGroup
+_COMMAND_OUTCOME_ROUTES = OUTCOME_ROUTES
+_COMMAND_OUTCOME_ROUTE_BY_PAYLOAD_TYPE = OUTCOME_ROUTES_BY_PAYLOAD_TYPE
 
 
 def _without_context(
@@ -328,19 +196,12 @@ def _without_context(
     return run
 
 
-def _is_catalog_action_command(payload: CommandPayload) -> TypeGuard[CatalogActionCommand]:
-    return isinstance(payload, (SkillsCommand, PacksCommand, PluginsCommand, ModelManagerCommand))
-
-
 def _command_route(
     payload: CommandPayload,
     *,
     group: _CommandRouteGroup,
 ) -> _CommandOutcomeRoute | None:
-    route = _COMMAND_OUTCOME_ROUTE_BY_PAYLOAD_TYPE.get(type(payload))
-    if route is None or route.group != group:
-        return None
-    return route
+    return lookup_outcome_route(payload, group=group)
 
 
 def _command_route_handler(
@@ -350,58 +211,13 @@ def _command_route_handler(
     prompt_provider: "AgentApp",
     agent: str,
 ) -> CommandOutcomeHandler | None:
-    if route.kind == "agent_name":
-        return partial(route.handler, agent_name=agent)
-
-    if route.kind == "argument":
-        argument_payload = cast("Any", payload)
-        return partial(
-            route.handler,
-            agent_name=agent,
-            argument=argument_payload.argument,
-        )
-
-    if route.kind == "catalog_action":
-        if not _is_catalog_action_command(payload):
-            return None
-        return partial(
-            route.handler,
-            agent_name=agent,
-            action=payload.action,
-            argument=payload.argument,
-        )
-
-    if route.kind == "mcp_list":
-        return partial(
-            route.handler,
-            manager=prompt_provider,
-            agent_name=agent,
-        )
-
-    if route.kind == "mcp_server":
-        server_payload = cast("Any", payload)
-        if message := _mcp_server_command_error(server_payload.server_name, server_payload.error):
-            _print_styled(message, "red")
-            return None
-        return partial(
-            route.handler,
-            manager=prompt_provider,
-            agent_name=agent,
-            server_name=cast("str", server_payload.server_name),
-        )
-
-    if route.kind == "process_view":
-        process_payload = cast("ProcessCommand", payload)
-        return partial(
-            route.handler,
-            agent_name=agent,
-            show_history=process_payload.show_history,
-            attach_process_id=process_payload.attach_process_id,
-            terminate_process_id=process_payload.terminate_process_id,
-        )
-
-    value_payload = cast("Any", payload)
-    return partial(route.handler, agent_name=agent, value=value_payload.value)
+    return build_route_handler(
+        payload,
+        route=route,
+        prompt_provider=prompt_provider,
+        agent=agent,
+        on_mcp_error=lambda message: _print_styled(message, "red"),
+    )
 
 
 def _group_route_handler(
@@ -658,29 +474,19 @@ async def _dispatch_catalog_payload(
     return result
 
 
-def _default_a2a_agent_name(existing: set[str]) -> str:
-    base = "a2a_remote"
-    if base not in existing:
-        return base
-    index = 2
-    while f"{base}_{index}" in existing:
-        index += 1
-    return f"{base}_{index}"
-
-
-def _print_a2a_help() -> None:
-    rich_print("[bold]A2A commands[/bold]")
-    for line in [
-        "/a2a list",
-        "/a2a status [agent]",
-        "/a2a tasks [agent]",
-        "/a2a card [agent]",
-        "/a2a transport [agent]",
-        "/a2a reset [agent]",
-        "/a2a connect <url> [--transport JSONRPC|HTTP+JSON] [--name NAME] [--card-path PATH] [--oauth|--no-oauth]",
-        "/a2a help",
-    ]:
-        rich_print(f"  {line}")
+def _print_a2a_outcome(outcome: CommandOutcome) -> None:
+    for message in outcome.messages:
+        if message.title:
+            rich_print(f"[bold]{message.title}[/bold]")
+        for line in message.plain_text().splitlines():
+            if message.channel == "error":
+                rich_print(f"[red]{line}[/red]")
+            elif message.channel == "warning":
+                rich_print(f"[yellow]{line}[/yellow]")
+            elif message.channel == "info" and not line.startswith(" "):
+                rich_print(f"[green]{line}[/green]")
+            else:
+                rich_print(line)
 
 
 async def _dispatch_a2a_payload(
@@ -690,158 +496,44 @@ async def _dispatch_a2a_payload(
     if not isinstance(payload, A2ACommand):
         return None
 
-    result = DispatchResult(handled=True)
-    if payload.error:
-        rich_print(f"[red]{payload.error}[/red]")
-        return result
-
-    if payload.action in {"help", "?", "-h", "--help", "commands"}:
-        _print_a2a_help()
-        return result
-
-    if payload.action == "list":
-        names = sorted(
-            name
-            for name in req.available_agents_set
-            if req.owner.agent_types.get(name) == AgentType.A2A
-        )
-        if not names:
-            rich_print("[yellow]No A2A agents are currently registered.[/yellow]")
-            return result
-        rich_print("[bold]A2A agents[/bold]")
-        for name in names:
-            rich_print(f"  • {name}")
-        return result
-
-    if payload.action == "connect":
-        return await _dispatch_a2a_connect_payload(payload, req)
-
-    if payload.action in {"status", "tasks", "card", "reset", "transport"}:
-        from fast_agent.a2a.remote_agent import A2ARemoteAgent
-
-        target = payload.argument or req.agent
-        remote_agent = req.owner._get_agent_or_warn(req.prompt_provider, target)
-        if remote_agent is None:
-            return result
-        if not isinstance(remote_agent, A2ARemoteAgent):
-            rich_print(f"[red]Agent '{target}' is not an A2A agent.[/red]")
-            return result
-        return _dispatch_a2a_existing_agent_action(
-            remote_agent,
-            action=payload.action,
-            target=target,
-        )
-
-    rich_print(f"[red]Unknown /a2a action: {payload.action}[/red]")
-    return result
-
-
-async def _dispatch_a2a_connect_payload(
-    payload: A2ACommand,
-    req: _DispatchRequest,
-) -> DispatchResult:
-    result = DispatchResult(handled=True)
-    request, error = parse_a2a_connect_arguments(payload.argument)
-    if error or request is None:
-        rich_print(f"[red]{error}[/red]")
-        return result
-
-    name = request.name or _default_a2a_agent_name(req.available_agents_set)
-    if name in req.available_agents_set:
-        rich_print(f"[red]Agent '{name}' already exists. Choose --name NAME.[/red]")
-        return result
-
-    from fast_agent.a2a.remote_agent import A2ARemoteAgent
-
-    remote_agent = A2ARemoteAgent(
-        config=AgentConfig(name=name, agent_type=AgentType.A2A, use_history=True),
-        a2a_config=A2AAgentConfig(
-            url=request.url,
-            transport=request.transport,
-            auth=request.auth,
-            relative_card_path=request.relative_card_path,
-        ),
-    )
-    try:
-        await remote_agent.initialize()
-    except Exception as exc:
-        await remote_agent.shutdown()
-        rich_print(f"[red]Unable to connect to A2A agent: {exc}[/red]")
-        return result
-
     agents = cast("dict[str, Any]", req.prompt_provider.registered_agents())
-    agents[name] = remote_agent
-    req.prompt_provider._apply_agent_registry()
-    req.owner.agent_types[name] = AgentType.A2A
-    result.next_agent = name
-    result.available_agents = req.prompt_provider.visible_agent_names(force_include=name)
-    result.available_agents_set = set(result.available_agents)
-    rich_print(f"[green]Connected A2A agent '{name}'.[/green]")
-    rich_print(f"  URL: {request.url}")
-    rich_print(f"  Transport: {request.transport or 'auto'}")
-    if remote_agent.remote_card is not None:
-        rich_print(f"  Remote: {remote_agent.remote_card.name}")
-    return result
 
+    def _register(name: str, remote_agent: A2ARemoteAgent) -> None:
+        current_agents = cast("dict[str, Any]", req.prompt_provider.registered_agents())
+        current_agents[name] = remote_agent
+        req.prompt_provider._apply_agent_registry()
+        req.owner.agent_types[name] = AgentType.A2A
 
-def _dispatch_a2a_existing_agent_action(
-    remote_agent: A2ARemoteAgent,
-    *,
-    action: str,
-    target: str,
-) -> DispatchResult:
+    outcome = await a2a_handlers.handle_a2a(
+        action=payload.action,
+        argument=payload.argument,
+        error=payload.error,
+        current_agent=req.agent,
+        agents_map=agents,
+        available_names=req.available_agents_set,
+        all_existing_names=set(agents.keys()) | set(req.available_agents_set),
+        register_agent=_register,
+    )
+    _print_a2a_outcome(outcome)
+
     result = DispatchResult(handled=True)
-    if action == "transport":
-        diagnostics = remote_agent.diagnostics()
-        rich_print(f"[bold]A2A transport: {target}[/bold]")
-        rich_print(f"  Requested: {diagnostics.transport or 'auto'}")
-        rich_print(f"  Selected client: {diagnostics.selected_transport_class or 'uninitialized'}")
-        card = remote_agent.remote_card
-        if card is not None:
-            rich_print("  Advertised interfaces:")
-            for interface in card.supported_interfaces:
-                rich_print(
-                    f"    • {interface.protocol_binding} "
-                    f"{interface.protocol_version}: {interface.url}"
-                )
-        return result
-
-    if action == "reset":
-        remote_agent.reset_a2a_state()
-        rich_print(f"[green]Reset A2A state for {target}.[/green]")
-        return result
-
-    if action in {"status", "tasks"}:
-        diagnostics = remote_agent.diagnostics()
-        summary = remote_agent.task_status_summary()
-        title = "A2A tasks" if action == "tasks" else "A2A status"
-        rich_print(f"[bold]{title}: {target}[/bold]")
-        rich_print(f"  URL: {diagnostics.url}")
-        rich_print(f"  Transport: {diagnostics.transport or 'auto'}")
-        rich_print(f"  Remote: {diagnostics.remote_name or 'unresolved'}")
-        rich_print(f"  Context: {diagnostics.context_id or '-'}")
-        rich_print(f"  Task: {diagnostics.current_task_id or '-'}")
-        rich_print(f"  Last state: {diagnostics.last_task_state or '-'}")
-        rich_print(f"  Last event: {diagnostics.last_event_kind or '-'}")
-        rich_print(f"  Tasks: {summary.finished} finished, {summary.pending} pending")
-        if summary.pending_task_ids:
-            rich_print(f"  Pending tasks: {', '.join(summary.pending_task_ids)}")
-        rich_print(f"  Client transport: {diagnostics.selected_transport_class or '-'}")
-        return result
-
-    card = remote_agent.remote_card
-    if card is None:
-        rich_print(f"[yellow]Agent '{target}' has not resolved a remote card yet.[/yellow]")
-        return result
-    rich_print(f"[bold]A2A card: {card.name}[/bold]")
-    rich_print(f"  Description: {card.description}")
-    rich_print(f"  Version: {card.version}")
-    rich_print("  Interfaces:")
-    for interface in card.supported_interfaces:
-        rich_print(
-            f"    • {interface.protocol_binding} {interface.protocol_version}: {interface.url}"
+    if outcome.switch_agent:
+        result.next_agent = outcome.switch_agent
+        result.available_agents = req.prompt_provider.visible_agent_names(
+            force_include=outcome.switch_agent
         )
+        result.available_agents_set = set(result.available_agents)
     return result
+
+
+async def _dispatch_image_gen_payload(
+    payload: CommandPayload,
+    _req: _DispatchRequest,
+) -> DispatchResult | None:
+    if not isinstance(payload, ImageGenCommand):
+        return None
+    rich_print("`/image-gen` is available in the live TUI (`--live`).")
+    return DispatchResult(handled=True)
 
 
 async def _dispatch_display_payload(
@@ -981,14 +673,6 @@ async def _dispatch_mcp_connect_command(
     if outcome is not None:
         await emit_command_outcome(context, outcome)
     return result
-
-
-def _mcp_server_command_error(server_name: str | None, error: str | None) -> str | None:
-    if error:
-        return error
-    if not server_name:
-        return "Server name is required"
-    return None
 
 
 async def _dispatch_warm_payload(
@@ -1608,11 +1292,19 @@ def _plugin_command_context(
             context=context,
         ),
         is_tui=True,
+        terminal_interaction=nullcontext,  # The classic prompt has already yielded the terminal.
         user_turn_usage=with_hc_child_user_turn_usage(
             prompt_provider.user_turn_usage,
-            context.resolve_session_manager(),
+            _optional_session_manager(context),
         ),
     )
+
+
+def _optional_session_manager(context: CommandContext) -> Any:
+    try:
+        return context.resolve_session_manager()
+    except RuntimeError:
+        return None
 
 
 async def _execute_plugin_command_action(
@@ -1747,6 +1439,7 @@ _PAYLOAD_DISPATCHERS: tuple[_PayloadDispatcher, ...] = (
     _dispatch_prompt_payload,
     _dispatch_catalog_payload,
     _dispatch_a2a_payload,
+    _dispatch_image_gen_payload,
     _dispatch_display_payload,
     _dispatch_compact_request,
     _dispatch_warm_payload,

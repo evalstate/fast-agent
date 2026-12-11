@@ -805,12 +805,15 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         if settings is None or not settings._plugin_tool_call_review or not calls:
             return {}
 
+        from fast_agent.human_input.tool_review_prompt import resolve_tool_review_prompter
+        from fast_agent.mcp.common import SEP
         from fast_agent.plugins.tool_call_review import (
             PluginToolCall,
             load_plugin_tool_call_reviewers,
             review_plugin_tool_calls,
         )
 
+        prompter = resolve_tool_review_prompter(self)
         history = tuple(self.message_history)
         if history and history[-1] == request:
             history = history[:-1]
@@ -823,9 +826,16 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
             history=history,
             request=request,
             tool_calls=[
-                PluginToolCall(call.correlation_id, call.name, call.arguments) for call in calls
+                PluginToolCall(
+                    call.correlation_id,
+                    call.name,
+                    call.arguments,
+                    server_name=call.name.split(SEP, 1)[0] or None if SEP in call.name else None,
+                )
+                for call in calls
             ],
             config=settings.plugins.config,
+            prompter=prompter,
         )
 
     def _unavailable_tool_hint(self, name: str) -> str | None:
@@ -843,7 +853,9 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         if metadata:
             tool_metadata[planned_call.correlation_id] = metadata
 
-        if self._is_builtin_subagent_tool(metadata):
+        if self._is_builtin_subagent_tool(metadata) and not getattr(
+            self.display, "manages_terminal_viewport", False
+        ):
             self._show_subagent_message(planned_call.arguments)
             return None
 
@@ -912,7 +924,9 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         tool_call_id: str | None,
     ) -> ToolResultDisplayRequest | None:
         metadata = self._tool_display_metadata(planned_call.name)
-        if self._is_builtin_subagent_tool(metadata):
+        if self._is_builtin_subagent_tool(metadata) and not getattr(
+            self.display, "manages_terminal_viewport", False
+        ):
             await self._show_subagent_result(result)
             return None
         return ToolResultDisplayRequest(

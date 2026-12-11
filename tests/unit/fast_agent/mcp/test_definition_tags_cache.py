@@ -899,8 +899,9 @@ async def test_ptc_first_turn_propagates_prepared_tags_across_midturn_refresh() 
         request_params: Any,
         *,
         history: Any,
+        allow_tool_results: bool = False,
     ) -> list[PromptMessageExtended]:
-        del runtime, request_params, history
+        del runtime, request_params, history, allow_tool_results
         return messages
 
     async def _ptc_call_tool(

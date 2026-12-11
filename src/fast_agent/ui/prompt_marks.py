@@ -7,7 +7,7 @@ from typing import TextIO
 
 from fast_agent.config import Settings, get_settings
 from fast_agent.integrations.herdr_lifecycle import report_prompt_mark
-from fast_agent.ui.terminal_streams import is_tty_stream
+from fast_agent.ui.terminal_streams import emit_tty_control, unwrap_tty_stream
 
 _OSC = "\x1b]"
 _ST = "\x07"
@@ -20,11 +20,14 @@ def emit_prompt_mark(
     stream: TextIO | None = None,
 ) -> None:
     """Emit an OSC 133 prompt mark if enabled and stdout is a TTY."""
+    target = sys.stdout if stream is None else stream
     sequence = prompt_mark_sequence(code, settings=settings, stream=stream)
     if sequence:
-        target_stream = stream or sys.stdout
-        target_stream.write(sequence)
-        target_stream.flush()
+        emit_tty_control(
+            sequence,
+            stream=target,
+            allow_control_fallback=stream is None,
+        )
 
     # OSC 133 A may clear status records. Publish the current status afterwards,
     # even when prompt marks themselves are disabled.
@@ -41,8 +44,12 @@ def prompt_mark_sequence(
     if not code:
         return ""
 
-    target_stream = stream or sys.stdout
-    if not is_tty_stream(target_stream):
+    if (
+        unwrap_tty_stream(
+            sys.stdout if stream is None else stream, allow_control_fallback=stream is None
+        )
+        is None
+    ):
         return ""
 
     resolved_settings = settings or get_settings()

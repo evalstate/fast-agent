@@ -217,7 +217,7 @@ async def test_transcript_loader_restores_search_identity(
             history = [
                 PromptMessageExtended(role="user", channels={FAST_AGENT_COMPACTION_CHANNEL: []})
             ]
-        persisted = manager.get_session(session.info.name)
+        persisted = manager.load_session(session.session_id)
         assert persisted is not None
         manager.set_current_session(persisted)
         resumed = agent_for(url)
@@ -258,7 +258,7 @@ async def test_same_name_detached_clones_keep_invocation_identity(tmp_path) -> N
         from fast_agent.mcp_server_registry import ServerRegistry
 
         parent.context.server_registry = ServerRegistry()
-        metadata = dict(session.info.metadata)
+        extras = dict(session.snapshot.metadata.extras)
         first = await parent.spawn_detached_instance(name="child[tool]")
         second = await parent.spawn_detached_instance(name="child[tool]")
         try:
@@ -272,7 +272,7 @@ async def test_same_name_detached_clones_keep_invocation_identity(tmp_path) -> N
             assert first_id != second_id
             await first.call_tool("web_run", {"open": [{"ref_id": "turn0"}]})
             assert requests[-1]["id"] == first_id
-            assert session.info.metadata == metadata
+            assert session.snapshot.metadata.extras == extras
             first.clear()
             await first.call_tool("web_run", {"search_query": [{"q": "fresh"}]})
             assert requests[-1]["id"] not in (first_id, second_id)

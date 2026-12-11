@@ -24,7 +24,9 @@ When upgrading any dependency listed below:
     one blank line below the prompt (`Dimension(min=2)`) and expand to
     `reserve_space_for_menu` only when `complete_state.completions` is non-empty.
   - `_install_resilient_resize_handler()` wraps `session.app._on_resize` with a
-    50 ms debounce, skips redundant resize notifications when
+    50 ms debounce, flushes any pending/unprocessed PTY resize synchronously on
+    `session.app.key_processor.before_key_press` (so viewer-switch resizes apply
+    before echoing the first keystroke), skips redundant resize notifications when
     `renderer.output.get_size() == renderer._last_size`, drains
     `renderer._waiting_for_cpr_futures`, zeros `renderer._min_available_height`,
     and wraps `erase()` + redraw in a single DEC Mode 2026 synchronized frame.
@@ -63,12 +65,96 @@ When upgrading any dependency listed below:
 
 ---
 
+## `textual`
+
+- **Live workbench alt-screen resize, sticky scroll & PTY-hangup driver (`src/fast_agent/ui/live/workbench_app.py`)**
+  - `_HangupSafeLinuxDriver` subclasses `textual.drivers.linux_driver.LinuxDriver`
+    (using `XTermParser`, `ParseError`, `parser._timeout_time`, `self.fileno`,
+    `self.exit_event`, `self._writer_thread`, and `self._app._post_message`) so:
+    1. stdin EOF (`b""` on `/dev/null` or revoked PTY) and `OSError` (`EIO` on closed
+       PTY master) exit the input thread immediately and shut down `WorkbenchApp`
+       instead of spinning `LinuxDriver.run_input_thread` at 100% CPU or blocking on
+       a dead `WriterThread` queue, while using a dynamic `selector.select()` timeout
+       from `parser._timeout_time` and a carry-over buffer to drop split `\x1b_G`
+       Kitty APC acks;
+    2. `_query_in_band_window_resize()` / `_enable_in_band_window_resize()` are no-ops
+       (DEC Mode 2048 disabled) and `_get_terminal_size()` reads
+       `os.get_terminal_size(self.fileno)` (`TIOCGWINSZ`) directly before falling back
+       to `shutil.get_terminal_size()`, with `SIGWINCH` / `on_app_focus` reconciling
+       PTY dimensions and any residual `\x1b[48;...t` sequences filtered so
+       multi-screen multiplexer viewers (`herdr`, `tmux`) do not ping-pong sizes; and
+    3. `_enable_mouse_support()` emits `?1000h`, `?1002h`, `?1006h` alongside
+       `?1003l`, `?1015l`, `?1016l` (cell-coordinate SGR click/wheel/drag without
+       free-motion or pixel mouse traffic), and `start_application_mode()` /
+       `resume_application_mode()` emit `?1004l` when `HC_TERMINAL_ID` is set so
+       `herdr-core` does not forward per-viewer `\x1b[O` blurs while another viewer
+       remains focused.
+  - On hangup, `close()` avoids `WriterThread.stop()` (which can block enqueueing
+    its sentinel to a dead writer) and polls the driver's `_file` and standard
+    output/error descriptors for `POLLHUP` / `POLLERR`. Only disconnected outputs
+    are redirected to `/dev/null`: an empty buffer can flush successfully before a
+    late write makes CPython's final flush fail with exit 120. On Textual upgrades,
+    recheck writer shutdown and when `App` restores its captured streams.
+  - `WorkbenchApp` triggers `self._check_resize()` inside a short post-mount timer
+    so real PTY dimensions override any stale `$LINES`/`$COLUMNS` captured on frame 0,
+    and routes fallback wheel events (including out-of-bounds pre-resize remote/mobile
+    SGR coordinates in `on_event()` and non-passthrough chrome widgets in
+    `on_mouse_scroll_up()`/`on_mouse_scroll_down()`) to `#transcript-scroll` without
+    double-scrolling `#transcript-scroll` or hijacking `#inspector-panel` / scrollable
+    multiline `#composer-input`.
+  - `_clear_and_repaint_alt_screen()` writes `\x1b[2J` through `self._driver.write(...)`
+    before `refresh(repaint=True, layout=True)` when exiting an external overlay so
+    residual terminal glyphs do not bleed behind `ansi_default` regions.
+  - `sync_from_store()` / scroll actions inspect `VerticalScroll._anchored` together
+    with `not getattr(scroll, "_anchor_released", False)` (in Textual 8.2.8,
+    `ScrollView.release_anchor()` sets `_anchor_released = True` while leaving
+    `_anchored = True`) and clear both via `release_anchor()` / `_anchored = False`
+    alongside `scroll_end(animate=False)` so manual upward wheel/page scrolls do not
+    snap back to the bottom on subsequent ticks.
+  - Check on upgrade: verify `App._check_resize`, `App._driver.write`, and
+    `VerticalScroll._anchored` / `_anchor_released` behavior or migrate to public
+    Textual APIs if added.
+  - `suspend_application_mode()` / `resume_application_mode()` track `_suspended` so
+    `App.suspend()` (used for `!` subshells, fullscreen TTY commands and plugin pickers)
+    suppresses hangup false-positives while `_writer_thread` is stopped and re-syncs
+    PTY dimensions upon resume. The picker handoff closes the suspension normally
+    even when the picker raises: Textual 8.2.8 resumes the driver *after* the
+    context manager's `yield`, not in a `finally`. Recheck this on upgrade.
+  - Tests: `tests/integration/ui/test_live_plugin_terminal_interaction.py`, `tests/unit/fast_agent/ui/live/test_workbench_app.py`,
+    `tests/unit/fast_agent/ui/live/test_sheets_completions_and_views.py`,
+    `tests/unit/fast_agent/ui/live/test_live_runner.py`.
+
+- **Crash cause after `App.run_async()` (`src/fast_agent/ui/live/runner.py`)**
+  - When the workbench returns `None` with a non-zero `app.return_code`, the runner
+    raises instead of reporting a user exit, chaining `getattr(app, "_exception", None)`
+    (private) so the original error is visible.
+  - Check on upgrade: whether Textual exposes the crash exception publicly, and that
+    `return_code` is still non-zero after an unhandled error.
+  - Tests: `tests/unit/fast_agent/ui/live/test_workbench_wake_context.py` covers the
+    wake-turn crash this guarded against.
+
+- **Active app context check (`src/fast_agent/ui/live/workbench_app.py`)**
+  - `WorkbenchApp._in_app_context()` reads `textual._context.active_app.get(None) is self`
+    so sync/async boundary helpers (`_run_in_app_context`, `_await_in_app_context`) can
+    marshal outside-app calls (wake pump, adopted stream turns, MCP/event-bus callbacks)
+    into the captured `contextvars.Context` from `on_mount()` without re-entering when
+    already inside Textual's app context.
+  - Check on upgrade: verify `textual._context.active_app` still exists and holds the
+    running `App` instance, or switch to a public Textual context-check API if added.
+  - Tests: `tests/unit/fast_agent/ui/live/test_workbench_context_boundary.py`.
+
+---
+
 ## `textual-image`
 
 - **Private `_terminal` probe & cell-size helpers (`src/fast_agent/ui/terminal_images/probe.py`, `renderer.py`, `sixel.py`, `halfcell.py`, `src/fast_agent/cli/checks/terminal.py`)**
   - Imports private module `textual_image._terminal` (`probe_terminal`,
-    `get_cell_size`, `CellSize`, `TerminalError`) and temporarily scopes a
-    compatibility wrapper around its batched terminal probe in `probe.py`.
+    `get_cell_size`, `CellSize`, `TerminalCapabilities`, `TerminalError`) and
+    temporarily scopes a compatibility wrapper around its batched terminal probe
+    in `probe.py`; if a live Textual `active_app` (`textual._context.active_app`)
+    or `StreamSession` already owns raw `stdin`, `probe.py` populates
+    `probe_terminal._result` passively from `get_tiocgwinsz()` and terminal env
+    variables instead of racing `fd 0` for escape replies.
   - Why: `textual-image 0.14.2` treats primary DA as an end marker during its
     batched probe and does not absorb duplicate Kitty graphics replies (which
     multiplexers such as `herdr-core` can emit), causing false negatives or
@@ -257,3 +343,15 @@ When upgrading any dependency listed below:
     changes its error wording.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`,
     `tests/unit/fast_agent/ptc/test_ptc_runtime.py`.
+
+---
+
+## Scheduled removals
+
+- **Legacy history shorthand aliases `/save`, `/save_history`, `/load`, `/load_history` — remove in `0.11.0`**
+  - **What**: Deprecated top-level aliases duplicating `/history save` and `/history load` (superseded by sessions). Dropped from completion and help/discovery listings; kept working through `0.10.x` with a one-line warning.
+  - **Where in code**:
+    - `src/fast_agent/ui/prompt/parser.py`: `_SLASH_ALIAS_PARSERS` entries (`"save"`, `"save_history"`, `"load"`, `"load_history"`), `_parse_save_history_alias()`, `_parse_load_history_alias()`, `_DEPRECATED_HISTORY_ALIAS_REPLACEMENTS`, and `deprecated_history_alias_notice()`.
+    - `src/fast_agent/ui/live/command_io.py`: deprecation notice emission in `dispatch_live_slash_command()`.
+  - **Notice**: `"/<alias> is deprecated and will be removed in 0.11.0 — use /history save|load or sessions"`.
+  - **Removal plan**: Delete the four alias entries, their parser helpers, and the deprecation notice plumbing for good in `0.11.0` (keep `/resume`, `/rename`, and `/fast`).

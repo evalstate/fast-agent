@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
     from mcp_types import Tool
 
+    from fast_agent.human_input.tool_review_prompt import ToolReviewPrompter
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
     from fast_agent.plugins.models import PluginToolCallReviewSpec
 
@@ -98,6 +99,7 @@ async def review_plugin_tool_calls(
     request: PromptMessageExtended,
     tool_calls: Sequence[PluginToolCall],
     config: Mapping[str, Mapping[str, object]],
+    prompter: ToolReviewPrompter | None = None,
 ) -> dict[str, str]:
     """Run reviewers in order; return denied call ids mapped to their error text."""
     denials: dict[str, str] = {}
@@ -125,6 +127,7 @@ async def review_plugin_tool_calls(
             request=request,
             tool_calls=pending,
             config=config.get(name, {}),
+            prompter=prompter,
         )
         try:
             result = reviewer.handler(ctx)

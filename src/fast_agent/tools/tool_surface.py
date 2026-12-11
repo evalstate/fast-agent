@@ -62,19 +62,23 @@ class SurfaceTool:
     deferred: bool = False
     """A programmatic function whose stub is not in the code tool's description; sandbox code
     can still call it, and ``search_tools`` or a ``^tool:`` mention reveals its definition."""
+    late: bool = False
+    """A programmatic function added after the code tool's description was first sent; callable
+    from sandbox code and announced once in conversation context rather than in the description."""
     stub_tokens: int = 0
     """Estimated tokens of the function's stub, whether upfront or loaded on demand."""
     source: str | None = None
     """Source group of a programmatic function: an MCP server name, ``card``, ``agents``,
     ``local`` or ``builtin``."""
     seen: bool = False
-    """Whether this deferred function's signature is in the retained conversation."""
+    """Whether this deferred or late function's signature is in the retained conversation."""
 
     @property
     def large(self) -> bool:
         return (
             self.exposure is ToolExposure.PROGRAMMATIC
             and not self.deferred
+            and not self.late
             and self.context_tokens >= LARGE_STUB_TOKENS
         )
 

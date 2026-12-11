@@ -204,7 +204,7 @@ class SessionTraceExporter:
         sessions = self._session_manager.list_sessions()
         if not sessions:
             raise SessionExportNotFoundError("No sessions found.")
-        return self._resolve_named_session_dir(sessions[0].name)
+        return self._resolve_named_session_dir(sessions[0].session_id)
 
     def _resolve_named_session_dir(self, target: str) -> Path:
         session_name = self._session_manager.resolve_session_name(target)
@@ -249,12 +249,22 @@ class SessionTraceExporter:
         session_dir: Path,
         requested_agent: str | None,
     ) -> _ResolvedExportAgent:
+        resolved_session_dir = session_dir.resolve()
         exportable: dict[str, Path] = {}
         for agent_name, agent_snapshot in snapshot.continuation.agents.items():
             history_file = agent_snapshot.history_file
             if history_file is None:
                 continue
-            history_path = session_dir / history_file
+            history_rel = Path(history_file)
+            if history_rel.is_absolute():
+                raise InvalidSessionExportTargetError(
+                    f"History path for agent '{agent_name}' must be relative to session directory: {history_file}"
+                )
+            history_path = (resolved_session_dir / history_rel).resolve()
+            if not history_path.is_relative_to(resolved_session_dir):
+                raise InvalidSessionExportTargetError(
+                    f"History path for agent '{agent_name}' escapes session directory: {history_file}"
+                )
             if history_path.exists():
                 exportable[agent_name] = history_path
 

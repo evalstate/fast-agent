@@ -248,9 +248,9 @@ async def test_hydrate_restores_missing_http_and_sse_servers_and_prefers_registr
     )
     session = manager.create_session()
     snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             active_agent="worker",
             agents={
@@ -286,7 +286,7 @@ async def test_hydrate_restores_missing_http_and_sse_servers_and_prefers_registr
     )
     _write_snapshot(session.directory, snapshot)
 
-    persisted_session = manager.load_session(session.info.name)
+    persisted_session = manager.load_session(session.session_id)
     assert persisted_session is not None
 
     runtime_agent = _FakeMcpAgent(
@@ -344,9 +344,9 @@ async def test_hydrate_revalidates_tampered_persisted_http_mcp_server_urls(
     )
     session = manager.create_session()
     snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             active_agent="worker",
             agents={
@@ -373,7 +373,7 @@ async def test_hydrate_revalidates_tampered_persisted_http_mcp_server_urls(
     )
     _write_snapshot(session.directory, snapshot)
 
-    persisted_session = manager.load_session(session.info.name)
+    persisted_session = manager.load_session(session.session_id)
     assert persisted_session is not None
 
     runtime_agent = _FakeMcpAgent()

@@ -1,0 +1,4450 @@
+{
+  "schema": "fast-agent.pricing/v1",
+  "catalog_version": "2026-12-11.1",
+  "currency": "USD",
+  "unit": "usd_per_million_tokens",
+  "rules": [
+    {
+      "id": "gemini-4-neon-standard",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-4-neon"
+          ]
+        },
+        "providers": [
+          "google",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "rates": {
+        "input": "3.00",
+        "cache_read": "0.15",
+        "output": "15.00"
+      }
+    },
+    {
+      "id": "gemini-4-neon-batch",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-4-neon"
+          ]
+        },
+        "providers": [
+          "google"
+        ],
+        "service_tiers": [
+          "batch",
+          "flex"
+        ]
+      },
+      "rates": {
+        "input": "1.50",
+        "cache_read": "0.075",
+        "output": "7.50"
+      }
+    },
+    {
+      "id": "gemini-4-neon-priority",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-4-neon"
+          ]
+        },
+        "providers": [
+          "google"
+        ],
+        "service_tiers": [
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "5.40",
+        "cache_read": "0.27",
+        "output": "27.00"
+      }
+    },
+    {
+      "id": "gemini-4-argon-carbon-standard-intro",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-4-argon",
+            "gemini-4-carbon"
+          ]
+        },
+        "providers": [
+          "google",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "effective": {
+        "until": "2026-12-01T00:00:00Z"
+      },
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.10",
+        "output": "10.00"
+      }
+    },
+    {
+      "id": "gemini-4-argon-carbon-flex-intro",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-4-argon",
+            "gemini-4-carbon"
+          ]
+        },
+        "providers": [
+          "google"
+        ],
+        "service_tiers": [
+          "flex",
+          "batch"
+        ]
+      },
+      "effective": {
+        "until": "2026-12-01T00:00:00Z"
+      },
+      "rates": {
+        "input": "1.00",
+        "cache_read": "0.05",
+        "output": "5.00"
+      }
+    },
+    {
+      "id": "gemini-4-argon-carbon-priority-intro",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-4-argon",
+            "gemini-4-carbon"
+          ]
+        },
+        "providers": [
+          "google"
+        ],
+        "service_tiers": [
+          "priority"
+        ]
+      },
+      "effective": {
+        "until": "2026-12-01T00:00:00Z"
+      },
+      "rates": {
+        "input": "3.60",
+        "cache_read": "0.18",
+        "output": "18.00"
+      }
+    },
+    {
+      "id": "gemini-4-argon-carbon-standard-list",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-4-argon",
+            "gemini-4-carbon"
+          ]
+        },
+        "providers": [
+          "google"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "effective": {
+        "from": "2026-12-01T00:00:00Z"
+      },
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.20",
+        "output": "20.00"
+      }
+    },
+    {
+      "id": "gemini-4-argon-carbon-flex-list",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-4-argon",
+            "gemini-4-carbon"
+          ]
+        },
+        "providers": [
+          "google"
+        ],
+        "service_tiers": [
+          "flex",
+          "batch"
+        ]
+      },
+      "effective": {
+        "from": "2026-12-01T00:00:00Z"
+      },
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.10",
+        "output": "10.00"
+      }
+    },
+    {
+      "id": "gemini-4-argon-carbon-priority-list",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-4-argon",
+            "gemini-4-carbon"
+          ]
+        },
+        "providers": [
+          "google"
+        ],
+        "service_tiers": [
+          "priority"
+        ]
+      },
+      "effective": {
+        "from": "2026-12-01T00:00:00Z"
+      },
+      "rates": {
+        "input": "7.20",
+        "cache_read": "0.36",
+        "output": "36.00"
+      }
+    },
+    {
+      "id": "copilot-gemini-4-carbon-standard-list",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-4-carbon"
+          ]
+        },
+        "providers": [
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "effective": {
+        "from": "2026-12-01T00:00:00Z"
+      },
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.20",
+        "output": "20.00"
+      }
+    },
+    {
+      "id": "gemini-4-hydrogen-standard",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-4-hydrogen"
+          ]
+        },
+        "providers": [
+          "google",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "rates": {
+        "input": "1.50",
+        "cache_read": "0.075",
+        "output": "7.50"
+      }
+    },
+    {
+      "id": "gemini-4-hydrogen-batch",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-4-hydrogen"
+          ]
+        },
+        "providers": [
+          "google"
+        ],
+        "service_tiers": [
+          "batch",
+          "flex",
+          "contributor"
+        ]
+      },
+      "rates": {
+        "input": "0.75",
+        "cache_read": "0.0375",
+        "output": "3.75"
+      }
+    },
+    {
+      "id": "gemini-4-hydrogen-priority",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-4-hydrogen"
+          ]
+        },
+        "providers": [
+          "google"
+        ],
+        "service_tiers": [
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "2.70",
+        "cache_read": "0.135",
+        "output": "13.50"
+      }
+    },
+    {
+      "id": "gemini-4-argon-contributor",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-4-argon"
+          ]
+        },
+        "providers": [
+          "google"
+        ],
+        "service_tiers": [
+          "contributor"
+        ]
+      },
+      "rates": {
+        "input": "1.00",
+        "cache_read": "0.05",
+        "output": "5.00"
+      }
+    },
+    {
+      "id": "gpt-6.3-astra-standard-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.3-astra"
+          ]
+        },
+        "providers": [
+          "openai",
+          "responses",
+          "codexresponses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "8.00",
+        "cache_read": "0.40",
+        "cache_write": "10.00",
+        "cache_write_12h": "20.00",
+        "output": "40.00"
+      }
+    },
+    {
+      "id": "gpt-6.3-astra-standard-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.3-astra"
+          ]
+        },
+        "providers": [
+          "openai",
+          "responses",
+          "codexresponses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "16.00",
+        "cache_read": "0.80",
+        "cache_write": "20.00",
+        "cache_write_12h": "40.00",
+        "output": "60.00"
+      }
+    },
+    {
+      "id": "gpt-6.3-astra-batch-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.3-astra"
+          ]
+        },
+        "providers": [
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.20",
+        "cache_write": "5.00",
+        "cache_write_12h": "10.00",
+        "output": "20.00"
+      }
+    },
+    {
+      "id": "gpt-6.3-astra-batch-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.3-astra"
+          ]
+        },
+        "providers": [
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "8.00",
+        "cache_read": "0.40",
+        "cache_write": "10.00",
+        "cache_write_12h": "20.00",
+        "output": "30.00"
+      }
+    },
+    {
+      "id": "gpt-6.3-astra-fast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.3-astra"
+          ]
+        },
+        "providers": [
+          "openai",
+          "responses",
+          "codexresponses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "16.00",
+        "cache_read": "0.80",
+        "cache_write": "20.00",
+        "cache_write_12h": "40.00",
+        "output": "80.00"
+      }
+    },
+    {
+      "id": "gpt-6.3-astra-fast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.3-astra"
+          ]
+        },
+        "providers": [
+          "openai",
+          "responses",
+          "codexresponses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "32.00",
+        "cache_read": "1.60",
+        "cache_write": "40.00",
+        "cache_write_12h": "80.00",
+        "output": "120.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-astra-standard-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "8.00",
+        "cache_read": "0.40",
+        "cache_write": "10.00",
+        "cache_write_12h": "20.00",
+        "output": "40.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-astra-standard-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "16.00",
+        "cache_read": "0.80",
+        "cache_write": "20.00",
+        "cache_write_12h": "40.00",
+        "output": "60.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-astra-batch-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.20",
+        "cache_write": "5.00",
+        "cache_write_12h": "10.00",
+        "output": "20.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-astra-batch-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "8.00",
+        "cache_read": "0.40",
+        "cache_write": "10.00",
+        "cache_write_12h": "20.00",
+        "output": "30.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-astra-fast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "16.00",
+        "cache_read": "0.80",
+        "cache_write": "20.00",
+        "cache_write_12h": "40.00",
+        "output": "80.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-astra-fast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "32.00",
+        "cache_read": "1.60",
+        "cache_write": "40.00",
+        "cache_write_12h": "80.00",
+        "output": "120.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-astra-ultrafast-promo-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "ultrafast"
+        ]
+      },
+      "effective": {
+        "until": "2027-03-01T08:00:00Z"
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "24.00",
+        "cache_read": "1.20",
+        "cache_write": "30.00",
+        "cache_write_12h": "60.00",
+        "output": "120.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-astra-ultrafast-promo-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "ultrafast"
+        ]
+      },
+      "effective": {
+        "until": "2027-03-01T08:00:00Z"
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "48.00",
+        "cache_read": "2.40",
+        "cache_write": "60.00",
+        "cache_write_12h": "120.00",
+        "output": "180.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-astra-ultrafast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "ultrafast"
+        ]
+      },
+      "effective": {
+        "from": "2027-03-01T08:00:00Z"
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "48.00",
+        "cache_read": "2.40",
+        "cache_write": "60.00",
+        "cache_write_12h": "120.00",
+        "output": "240.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-astra-ultrafast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "ultrafast"
+        ]
+      },
+      "effective": {
+        "from": "2027-03-01T08:00:00Z"
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "96.00",
+        "cache_read": "4.80",
+        "cache_write": "120.00",
+        "cache_write_12h": "240.00",
+        "output": "360.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-sol-standard-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.10",
+        "cache_write": "2.50",
+        "cache_write_12h": "5.00",
+        "output": "10.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-sol-standard-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.20",
+        "cache_write": "5.00",
+        "cache_write_12h": "10.00",
+        "output": "15.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-sol-batch-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "1.00",
+        "cache_read": "0.05",
+        "cache_write": "1.25",
+        "cache_write_12h": "2.50",
+        "output": "5.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-sol-batch-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.10",
+        "cache_write": "2.50",
+        "cache_write_12h": "5.00",
+        "output": "7.50"
+      }
+    },
+    {
+      "id": "gpt-6.2-sol-fast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.20",
+        "cache_write": "5.00",
+        "cache_write_12h": "10.00",
+        "output": "20.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-sol-fast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "8.00",
+        "cache_read": "0.40",
+        "cache_write": "10.00",
+        "cache_write_12h": "20.00",
+        "output": "30.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-sol-ultrafast-promo-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "ultrafast"
+        ]
+      },
+      "effective": {
+        "until": "2027-03-01T08:00:00Z"
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "6.00",
+        "cache_read": "0.30",
+        "cache_write": "7.50",
+        "cache_write_12h": "15.00",
+        "output": "30.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-sol-ultrafast-promo-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "ultrafast"
+        ]
+      },
+      "effective": {
+        "until": "2027-03-01T08:00:00Z"
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "12.00",
+        "cache_read": "0.60",
+        "cache_write": "15.00",
+        "cache_write_12h": "30.00",
+        "output": "45.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-sol-ultrafast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "ultrafast"
+        ]
+      },
+      "effective": {
+        "from": "2027-03-01T08:00:00Z"
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "12.00",
+        "cache_read": "0.60",
+        "cache_write": "15.00",
+        "cache_write_12h": "30.00",
+        "output": "60.00"
+      }
+    },
+    {
+      "id": "gpt-6.2-sol-ultrafast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.2-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "ultrafast"
+        ]
+      },
+      "effective": {
+        "from": "2027-03-01T08:00:00Z"
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "24.00",
+        "cache_read": "1.20",
+        "cache_write": "30.00",
+        "cache_write_12h": "60.00",
+        "output": "90.00"
+      }
+    },
+    {
+      "id": "gpt-6-astra-standard-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "10.00",
+        "cache_read": "1.00",
+        "cache_write": "12.50",
+        "cache_write_12h": "25.00",
+        "output": "50.00"
+      }
+    },
+    {
+      "id": "gpt-6-astra-standard-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "20.00",
+        "cache_read": "2.00",
+        "cache_write": "25.00",
+        "cache_write_12h": "50.00",
+        "output": "75.00"
+      }
+    },
+    {
+      "id": "gpt-6-astra-flex-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex",
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "5.00",
+        "cache_read": "0.50",
+        "cache_write": "6.25",
+        "cache_write_12h": "12.50",
+        "output": "25.00"
+      }
+    },
+    {
+      "id": "gpt-6-astra-flex-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex",
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "10.00",
+        "cache_read": "1.00",
+        "cache_write": "12.50",
+        "cache_write_12h": "25.00",
+        "output": "37.50"
+      }
+    },
+    {
+      "id": "gpt-6-astra-fast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "20.00",
+        "cache_read": "2.00",
+        "cache_write": "25.00",
+        "cache_write_12h": "50.00",
+        "output": "100.00"
+      }
+    },
+    {
+      "id": "gpt-6-astra-fast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "40.00",
+        "cache_read": "4.00",
+        "cache_write": "50.00",
+        "cache_write_12h": "100.00",
+        "output": "150.00"
+      }
+    },
+    {
+      "id": "gpt-6-astra-ultrafast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "ultrafast"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "60.00",
+        "cache_read": "6.00",
+        "cache_write": "75.00",
+        "cache_write_12h": "150.00",
+        "output": "300.00"
+      }
+    },
+    {
+      "id": "gpt-6-astra-ultrafast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-astra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "ultrafast"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "120.00",
+        "cache_read": "12.00",
+        "cache_write": "150.00",
+        "cache_write_12h": "300.00",
+        "output": "450.00"
+      }
+    },
+    {
+      "id": "gpt-6.1-sol-standard-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.1-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.10",
+        "cache_write": "2.50",
+        "cache_write_12h": "5.00",
+        "output": "10.00"
+      }
+    },
+    {
+      "id": "gpt-6.1-sol-standard-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.1-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.20",
+        "cache_write": "5.00",
+        "cache_write_12h": "10.00",
+        "output": "15.00"
+      }
+    },
+    {
+      "id": "gpt-6.1-sol-flex-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.1-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex",
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "1.00",
+        "cache_read": "0.05",
+        "cache_write": "1.25",
+        "cache_write_12h": "2.50",
+        "output": "5.00"
+      }
+    },
+    {
+      "id": "gpt-6.1-sol-flex-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.1-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex",
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.10",
+        "cache_write": "2.50",
+        "cache_write_12h": "5.00",
+        "output": "7.50"
+      }
+    },
+    {
+      "id": "gpt-6.1-sol-fast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.1-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.20",
+        "cache_write": "5.00",
+        "cache_write_12h": "10.00",
+        "output": "20.00"
+      }
+    },
+    {
+      "id": "gpt-6.1-sol-fast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.1-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "8.00",
+        "cache_read": "0.40",
+        "cache_write": "10.00",
+        "cache_write_12h": "20.00",
+        "output": "30.00"
+      }
+    },
+    {
+      "id": "gpt-6.1-sol-ultrafast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.1-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "ultrafast"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "12.00",
+        "cache_read": "0.60",
+        "cache_write": "15.00",
+        "cache_write_12h": "30.00",
+        "output": "60.00"
+      }
+    },
+    {
+      "id": "gpt-6.1-sol-ultrafast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.1-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "ultrafast"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "24.00",
+        "cache_read": "1.20",
+        "cache_write": "30.00",
+        "cache_write_12h": "60.00",
+        "output": "90.00"
+      }
+    },
+    {
+      "id": "gpt-6.1-terra-standard-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.1-terra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "1.00",
+        "cache_read": "0.05",
+        "cache_write": "1.25",
+        "cache_write_12h": "2.50",
+        "output": "5.00"
+      }
+    },
+    {
+      "id": "gpt-6.1-terra-standard-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.1-terra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.10",
+        "cache_write": "2.50",
+        "cache_write_12h": "5.00",
+        "output": "7.50"
+      }
+    },
+    {
+      "id": "gpt-6.1-terra-flex-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.1-terra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex",
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "0.50",
+        "cache_read": "0.025",
+        "cache_write": "0.625",
+        "cache_write_12h": "1.25",
+        "output": "2.50"
+      }
+    },
+    {
+      "id": "gpt-6.1-terra-flex-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.1-terra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex",
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "1.00",
+        "cache_read": "0.05",
+        "cache_write": "1.25",
+        "cache_write_12h": "2.50",
+        "output": "3.75"
+      }
+    },
+    {
+      "id": "gpt-6.1-terra-fast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.1-terra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.10",
+        "cache_write": "2.50",
+        "cache_write_12h": "5.00",
+        "output": "10.00"
+      }
+    },
+    {
+      "id": "gpt-6.1-terra-fast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.1-terra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.20",
+        "cache_write": "5.00",
+        "cache_write_12h": "10.00",
+        "output": "15.00"
+      }
+    },
+    {
+      "id": "gpt-6-sol-standard-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.20",
+        "cache_write": "2.50",
+        "cache_write_12h": "5.00",
+        "output": "10.00"
+      }
+    },
+    {
+      "id": "gpt-6-sol-standard-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.40",
+        "cache_write": "5.00",
+        "cache_write_12h": "10.00",
+        "output": "15.00"
+      }
+    },
+    {
+      "id": "gpt-6-sol-flex-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex",
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "1.00",
+        "cache_read": "0.10",
+        "cache_write": "1.25",
+        "cache_write_12h": "2.50",
+        "output": "5.00"
+      }
+    },
+    {
+      "id": "gpt-6-sol-flex-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex",
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.20",
+        "cache_write": "2.50",
+        "cache_write_12h": "5.00",
+        "output": "7.50"
+      }
+    },
+    {
+      "id": "gpt-6-sol-fast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.40",
+        "cache_write": "5.00",
+        "cache_write_12h": "10.00",
+        "output": "20.00"
+      }
+    },
+    {
+      "id": "gpt-6-sol-fast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "8.00",
+        "cache_read": "0.80",
+        "cache_write": "10.00",
+        "cache_write_12h": "20.00",
+        "output": "30.00"
+      }
+    },
+    {
+      "id": "gpt-6-luna-standard-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-luna"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "0.10",
+        "cache_read": "0.01",
+        "cache_write": "0.125",
+        "cache_write_12h": "0.25",
+        "output": "0.50"
+      }
+    },
+    {
+      "id": "gpt-6-luna-standard-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-luna"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "0.20",
+        "cache_read": "0.02",
+        "cache_write": "0.25",
+        "cache_write_12h": "0.50",
+        "output": "0.75"
+      }
+    },
+    {
+      "id": "gpt-6-luna-flex-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-luna"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex",
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "0.05",
+        "cache_read": "0.005",
+        "cache_write": "0.0625",
+        "cache_write_12h": "0.125",
+        "output": "0.25"
+      }
+    },
+    {
+      "id": "gpt-6-luna-flex-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-luna"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex",
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "0.10",
+        "cache_read": "0.01",
+        "cache_write": "0.125",
+        "cache_write_12h": "0.25",
+        "output": "0.375"
+      }
+    },
+    {
+      "id": "gpt-6-luna-fast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-luna"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "0.20",
+        "cache_read": "0.02",
+        "cache_write": "0.25",
+        "cache_write_12h": "0.50",
+        "output": "1.00"
+      }
+    },
+    {
+      "id": "gpt-6-luna-fast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6-luna"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "0.40",
+        "cache_read": "0.04",
+        "cache_write": "0.50",
+        "cache_write_12h": "1.00",
+        "output": "1.50"
+      }
+    },
+    {
+      "id": "gpt-5.6-sol-standard-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6",
+            "gpt-5.6-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "5.00",
+        "cache_read": "0.50",
+        "cache_write": "6.25",
+        "output": "30.00"
+      }
+    },
+    {
+      "id": "gpt-5.6-sol-standard-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6",
+            "gpt-5.6-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "10.00",
+        "cache_read": "1.00",
+        "cache_write": "12.50",
+        "output": "45.00"
+      }
+    },
+    {
+      "id": "gpt-5.6-sol-flex-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6",
+            "gpt-5.6-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "2.50",
+        "cache_read": "0.25",
+        "cache_write": "3.125",
+        "output": "15.00"
+      }
+    },
+    {
+      "id": "gpt-5.6-sol-flex-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6",
+            "gpt-5.6-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "5.00",
+        "cache_read": "0.50",
+        "cache_write": "6.25",
+        "output": "22.50"
+      }
+    },
+    {
+      "id": "gpt-5.6-sol-fast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6",
+            "gpt-5.6-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "10.00",
+        "cache_read": "1.00",
+        "cache_write": "12.50",
+        "output": "60.00"
+      }
+    },
+    {
+      "id": "gpt-5.6-sol-fast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6",
+            "gpt-5.6-sol"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "20.00",
+        "cache_read": "2.00",
+        "cache_write": "25.00",
+        "output": "90.00"
+      }
+    },
+    {
+      "id": "gpt-5.6-terra-standard-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6-terra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.20",
+        "cache_write": "2.50",
+        "output": "12.00"
+      }
+    },
+    {
+      "id": "gpt-5.6-terra-standard-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6-terra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.40",
+        "cache_write": "5.00",
+        "output": "18.00"
+      }
+    },
+    {
+      "id": "gpt-5.6-terra-flex-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6-terra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "1.00",
+        "cache_read": "0.10",
+        "cache_write": "1.25",
+        "output": "6.00"
+      }
+    },
+    {
+      "id": "gpt-5.6-terra-flex-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6-terra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.20",
+        "cache_write": "2.50",
+        "output": "9.00"
+      }
+    },
+    {
+      "id": "gpt-5.6-terra-fast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6-terra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.40",
+        "cache_write": "5.00",
+        "output": "24.00"
+      }
+    },
+    {
+      "id": "gpt-5.6-terra-fast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6-terra"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "8.00",
+        "cache_read": "0.80",
+        "cache_write": "10.00",
+        "output": "36.00"
+      }
+    },
+    {
+      "id": "gpt-5.6-luna-standard-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6-luna"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "0.20",
+        "cache_read": "0.02",
+        "cache_write": "0.25",
+        "output": "1.20"
+      }
+    },
+    {
+      "id": "gpt-5.6-luna-standard-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6-luna"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "copilot",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "0.40",
+        "cache_read": "0.04",
+        "cache_write": "0.50",
+        "output": "1.80"
+      }
+    },
+    {
+      "id": "gpt-5.6-luna-flex-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6-luna"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "0.10",
+        "cache_read": "0.01",
+        "cache_write": "0.125",
+        "output": "0.60"
+      }
+    },
+    {
+      "id": "gpt-5.6-luna-flex-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6-luna"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "flex"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "0.20",
+        "cache_read": "0.02",
+        "cache_write": "0.25",
+        "output": "0.90"
+      }
+    },
+    {
+      "id": "gpt-5.6-luna-fast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6-luna"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "0.40",
+        "cache_read": "0.04",
+        "cache_write": "0.50",
+        "output": "2.40"
+      }
+    },
+    {
+      "id": "gpt-5.6-luna-fast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-5.6-luna"
+          ]
+        },
+        "providers": [
+          "codexresponses",
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "0.80",
+        "cache_read": "0.08",
+        "cache_write": "1.00",
+        "output": "3.60"
+      }
+    },
+    {
+      "id": "claude-fable-5-2-standard",
+      "match": {
+        "model": {
+          "values": [
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+            "claude-fable-5.2"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "rates": {
+        "input": "8.00",
+        "cache_read": "0.20",
+        "cache_write": "10.00",
+        "cache_write_1h": "16.00",
+        "output": "40.00"
+      }
+    },
+    {
+      "id": "claude-fable-5-2-batch",
+      "match": {
+        "model": {
+          "values": [
+            "claude-fable-5-2",
+            "claude-mythos-5-2"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.20",
+        "cache_write": "10.00",
+        "cache_write_1h": "16.00",
+        "output": "20.00"
+      }
+    },
+    {
+      "id": "claude-fable-5-2-fast",
+      "match": {
+        "model": {
+          "values": [
+            "claude-fable-5-2",
+            "claude-mythos-5-2"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "rates": {
+        "input": "16.00",
+        "cache_read": "0.40",
+        "cache_write": "20.00",
+        "cache_write_1h": "32.00",
+        "output": "80.00"
+      }
+    },
+    {
+      "id": "claude-fable-5-1-standard",
+      "match": {
+        "model": {
+          "values": [
+            "claude-fable-5-1",
+            "claude-mythos-5-1",
+            "claude-fable-5.1"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard",
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "10.00",
+        "cache_read": "0.25",
+        "cache_write": "12.50",
+        "cache_write_1h": "20.00",
+        "output": "50.00"
+      }
+    },
+    {
+      "id": "claude-fable-standard",
+      "match": {
+        "model": {
+          "values": [
+            "claude-fable-5",
+            "claude-mythos-5"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard",
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "10.00",
+        "cache_read": "1.00",
+        "cache_write": "12.50",
+        "cache_write_1h": "20.00",
+        "output": "50.00"
+      }
+    },
+    {
+      "id": "claude-opus-5-5-standard",
+      "match": {
+        "model": {
+          "values": [
+            "claude-opus-5-5",
+            "claude-opus-5.5"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard",
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.20",
+        "cache_write": "5.00",
+        "cache_write_1h": "8.00",
+        "output": "20.00"
+      }
+    },
+    {
+      "id": "claude-opus-5-5-batch",
+      "match": {
+        "model": {
+          "values": [
+            "claude-opus-5-5"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.20",
+        "cache_write": "5.00",
+        "cache_write_1h": "8.00",
+        "output": "10.00"
+      }
+    },
+    {
+      "id": "claude-opus-standard",
+      "match": {
+        "model": {
+          "values": [
+            "claude-opus-5",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-opus-4-5",
+            "claude-opus-4-5-20251101"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard",
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "5.00",
+        "cache_read": "0.50",
+        "cache_write": "6.25",
+        "cache_write_1h": "10.00",
+        "output": "25.00"
+      }
+    },
+    {
+      "id": "claude-opus-fast",
+      "match": {
+        "model": {
+          "values": [
+            "claude-opus-5",
+            "claude-opus-4-8"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "rates": {
+        "input": "10.00",
+        "cache_read": "1.00",
+        "cache_write": "12.50",
+        "cache_write_1h": "20.00",
+        "output": "50.00"
+      }
+    },
+    {
+      "id": "claude-sonnet-5-5-standard",
+      "match": {
+        "model": {
+          "values": [
+            "claude-sonnet-5-5",
+            "claude-sonnet-5.5"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard",
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.10",
+        "cache_write": "2.50",
+        "cache_write_1h": "4.00",
+        "output": "10.00"
+      }
+    },
+    {
+      "id": "claude-sonnet-5-5-batch",
+      "match": {
+        "model": {
+          "values": [
+            "claude-sonnet-5-5"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "rates": {
+        "input": "1.00",
+        "cache_read": "0.20",
+        "cache_write": "2.50",
+        "cache_write_1h": "4.00",
+        "output": "5.00"
+      }
+    },
+    {
+      "id": "claude-sonnet-5-standard",
+      "match": {
+        "model": {
+          "values": [
+            "claude-sonnet-5"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard",
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.20",
+        "cache_write": "2.50",
+        "cache_write_1h": "4.00",
+        "output": "10.00"
+      }
+    },
+    {
+      "id": "claude-sonnet-4-standard",
+      "match": {
+        "model": {
+          "values": [
+            "claude-sonnet-4-6",
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-5-20250929"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic"
+        ],
+        "service_tiers": [
+          "standard",
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "3.00",
+        "cache_read": "0.30",
+        "cache_write": "3.75",
+        "cache_write_1h": "6.00",
+        "output": "15.00"
+      }
+    },
+    {
+      "id": "claude-haiku-5-5-standard-short",
+      "match": {
+        "model": {
+          "values": [
+            "claude-haiku-5-5",
+            "claude-haiku-5.5"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 100000
+      },
+      "context": "short",
+      "rates": {
+        "input": "0.10",
+        "cache_read": "0.01",
+        "cache_write": "0.125",
+        "cache_write_1h": "0.20",
+        "output": "0.50"
+      }
+    },
+    {
+      "id": "claude-haiku-5-5-standard-long",
+      "match": {
+        "model": {
+          "values": [
+            "claude-haiku-5-5",
+            "claude-haiku-5.5"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 100001
+      },
+      "context": "long",
+      "rates": {
+        "input": "0.50",
+        "cache_read": "0.05",
+        "cache_write": "0.625",
+        "cache_write_1h": "1.00",
+        "output": "2.50"
+      }
+    },
+    {
+      "id": "claude-haiku-5-5-batch-short",
+      "match": {
+        "model": {
+          "values": [
+            "claude-haiku-5-5",
+            "claude-haiku-5.5"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 100000
+      },
+      "context": "short",
+      "rates": {
+        "input": "0.05",
+        "cache_read": "0.01",
+        "cache_write": "0.125",
+        "cache_write_1h": "0.20",
+        "output": "0.25"
+      }
+    },
+    {
+      "id": "claude-haiku-5-5-batch-long",
+      "match": {
+        "model": {
+          "values": [
+            "claude-haiku-5-5",
+            "claude-haiku-5.5"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 100001
+      },
+      "context": "long",
+      "rates": {
+        "input": "0.25",
+        "cache_read": "0.05",
+        "cache_write": "0.625",
+        "cache_write_1h": "1.00",
+        "output": "1.25"
+      }
+    },
+    {
+      "id": "claude-haiku-standard",
+      "match": {
+        "model": {
+          "values": [
+            "claude-haiku-4-5",
+            "claude-haiku-4-5-20251001",
+            "claude-haiku-4.5"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard",
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "1.00",
+        "cache_read": "0.10",
+        "cache_write": "1.25",
+        "cache_write_1h": "2.00",
+        "output": "5.00"
+      }
+    },
+    {
+      "id": "zai-glm-53-flash-promotion",
+      "match": {
+        "model": {
+          "values": [
+            "glm-5.3-flash"
+          ],
+          "strip_prefixes": [
+            "zai."
+          ]
+        },
+        "providers": [
+          "zai"
+        ]
+      },
+      "effective": {
+        "until": "2026-09-09T16:00:00Z"
+      },
+      "rates": {
+        "input": "0.075",
+        "cache_read": "0.015",
+        "output": "0.25"
+      }
+    },
+    {
+      "id": "zai-glm-53-flash-list",
+      "match": {
+        "model": {
+          "values": [
+            "glm-5.3-flash"
+          ],
+          "strip_prefixes": [
+            "zai."
+          ]
+        },
+        "providers": [
+          "zai"
+        ]
+      },
+      "effective": {
+        "from": "2026-09-09T16:00:00Z"
+      },
+      "rates": {
+        "input": "0.15",
+        "cache_read": "0.03",
+        "output": "0.50"
+      }
+    },
+    {
+      "id": "zai-glm-53",
+      "match": {
+        "model": {
+          "values": [
+            "glm-5.3"
+          ],
+          "strip_prefixes": [
+            "zai."
+          ]
+        },
+        "providers": [
+          "zai"
+        ]
+      },
+      "rates": {
+        "input": "1.4",
+        "cache_read": "0.26",
+        "output": "4.4"
+      }
+    },
+    {
+      "id": "zai-glm-52",
+      "match": {
+        "model": {
+          "values": [
+            "glm-5.2"
+          ],
+          "strip_prefixes": [
+            "zai."
+          ]
+        },
+        "providers": [
+          "zai"
+        ]
+      },
+      "rates": {
+        "input": "1.4",
+        "cache_read": "0.26",
+        "output": "4.4"
+      }
+    },
+    {
+      "id": "glm-53-hf",
+      "match": {
+        "model": {
+          "values": [
+            "zai-org/glm-5.3"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "zai-org",
+          "together",
+          "novita"
+        ]
+      },
+      "rates": {
+        "input": "1.4",
+        "cache_read": "0.26",
+        "output": "4.4"
+      }
+    },
+    {
+      "id": "glm-53-flash-hf",
+      "match": {
+        "model": {
+          "values": [
+            "zai-org/glm-5.3-flash"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "zai-org",
+          "together",
+          "novita"
+        ]
+      },
+      "rates": {
+        "input": "0.15",
+        "cache_read": "0.03",
+        "output": "0.50"
+      }
+    },
+    {
+      "id": "glm-52-hf",
+      "match": {
+        "model": {
+          "values": [
+            "zai-org/glm-5.2"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "zai-org",
+          "novita"
+        ]
+      },
+      "rates": {
+        "input": "1.4",
+        "cache_read": "0.26",
+        "output": "4.4"
+      }
+    },
+    {
+      "id": "glm-52-hf-deepinfra",
+      "match": {
+        "model": {
+          "values": [
+            "zai-org/glm-5.2"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "deepinfra"
+        ]
+      },
+      "rates": {
+        "input": "0.75",
+        "cache_read": "0.14",
+        "output": "2.40"
+      }
+    },
+    {
+      "id": "kimi-k3",
+      "match": {
+        "model": {
+          "values": [
+            "kimi-k3"
+          ],
+          "path_suffix": true,
+          "strip_after": ":"
+        },
+        "providers": [
+          "moonshot"
+        ]
+      },
+      "rates": {
+        "input": "3.00",
+        "cache_read": "0.30",
+        "output": "15.00"
+      }
+    },
+    {
+      "id": "kimi-k3.1-pro",
+      "match": {
+        "model": {
+          "values": [
+            "kimi-k3.1-pro"
+          ],
+          "path_suffix": true,
+          "strip_after": ":"
+        },
+        "providers": [
+          "moonshot"
+        ]
+      },
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.20",
+        "cache_write": "2.00",
+        "cache_write_1h": "4.00",
+        "output": "10.00"
+      }
+    },
+    {
+      "id": "kimi-k3.1-pro-hf-together",
+      "match": {
+        "model": {
+          "values": [
+            "moonshotai/kimi-k3.1-pro"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "together"
+        ]
+      },
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.20",
+        "output": "10.00"
+      }
+    },
+    {
+      "id": "kimi-k3-hf",
+      "match": {
+        "model": {
+          "values": [
+            "moonshotai/kimi-k3"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "together",
+          "baseten"
+        ]
+      },
+      "rates": {
+        "input": "3.00",
+        "cache_read": "0.30",
+        "output": "15.00"
+      }
+    },
+    {
+      "id": "kimi-k3-hf-deepinfra",
+      "match": {
+        "model": {
+          "values": [
+            "moonshotai/kimi-k3"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "deepinfra"
+        ]
+      },
+      "rates": {
+        "input": "2.85",
+        "cache_read": "0.285",
+        "output": "14.25"
+      }
+    },
+    {
+      "id": "muse-glimmer-together",
+      "match": {
+        "model": {
+          "values": [
+            "meta-models/muse-glimmer-30b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "together"
+        ]
+      },
+      "rates": {
+        "input": "0.35",
+        "cache_read": "0.04",
+        "output": "1.50"
+      }
+    },
+    {
+      "id": "beam-1.0-hf-nebius",
+      "match": {
+        "model": {
+          "values": [
+            "reflection/beam-1.0-501b-a23b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "nebius"
+        ]
+      },
+      "rates": {
+        "input": "0.25",
+        "cache_read": "0.05",
+        "output": "1.00"
+      }
+    },
+    {
+      "id": "beam-1.0-hf-together",
+      "match": {
+        "model": {
+          "values": [
+            "reflection/beam-1.0-501b-a23b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "together"
+        ]
+      },
+      "rates": {
+        "input": "0.40",
+        "cache_read": "0.04",
+        "output": "1.20"
+      }
+    },
+    {
+      "id": "inkling-2-small-together",
+      "match": {
+        "model": {
+          "values": [
+            "thinkingmachines/inkling-2-small"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "together"
+        ]
+      },
+      "rates": {
+        "input": "0.30",
+        "cache_read": "0.03",
+        "output": "1.00"
+      }
+    },
+    {
+      "id": "inkling-2-small-deepinfra",
+      "match": {
+        "model": {
+          "values": [
+            "thinkingmachines/inkling-2-small"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "deepinfra"
+        ]
+      },
+      "rates": {
+        "input": "0.285",
+        "cache_read": "0.028",
+        "output": "0.95"
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash-hf-novita",
+      "match": {
+        "model": {
+          "values": [
+            "deepseek-ai/deepseek-v4.1-flash"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "novita"
+        ]
+      },
+      "rates": {
+        "input": "0.195",
+        "cache_read": "0.0039",
+        "output": "0.78"
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash-1017-hf-novita",
+      "match": {
+        "model": {
+          "values": [
+            "deepseek-ai/deepseek-v4.1-flash-1017"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "novita"
+        ]
+      },
+      "rates": {
+        "input": "0.165",
+        "cache_read": "0.0033",
+        "output": "0.66"
+      }
+    },
+    {
+      "id": "deepseek-flash-off-peak",
+      "match": {
+        "model": {
+          "values": [
+            "deepseek-flash",
+            "deepseek-v4-flash",
+            "deepseek-v4-flash-vision-exp"
+          ],
+          "path_suffix": true
+        },
+        "providers": [
+          "deepseek"
+        ]
+      },
+      "rates": {
+        "input": "0.15",
+        "cache_read": "0.003",
+        "output": "0.60"
+      }
+    },
+    {
+      "id": "deepseek-flash-peak",
+      "match": {
+        "model": {
+          "values": [
+            "deepseek-flash",
+            "deepseek-v4-flash",
+            "deepseek-v4-flash-vision-exp"
+          ],
+          "path_suffix": true
+        },
+        "providers": [
+          "deepseek"
+        ],
+        "utc_weekdays": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri"
+        ],
+        "utc_time_ranges": [
+          {
+            "from": "01:00",
+            "until": "04:00"
+          },
+          {
+            "from": "06:00",
+            "until": "10:00"
+          }
+        ]
+      },
+      "rates": {
+        "input": "0.30",
+        "cache_read": "0.006",
+        "output": "1.20"
+      }
+    },
+    {
+      "id": "deepseek-v4-pro-off-peak",
+      "match": {
+        "model": {
+          "values": [
+            "deepseek-v4-pro"
+          ],
+          "path_suffix": true
+        },
+        "providers": [
+          "deepseek"
+        ]
+      },
+      "rates": {
+        "input": "0.66",
+        "cache_read": "0.022",
+        "output": "1.98"
+      }
+    },
+    {
+      "id": "deepseek-v4-pro-peak",
+      "match": {
+        "model": {
+          "values": [
+            "deepseek-v4-pro"
+          ],
+          "path_suffix": true
+        },
+        "providers": [
+          "deepseek"
+        ],
+        "utc_time_ranges": [
+          {
+            "from": "01:00",
+            "until": "04:00"
+          },
+          {
+            "from": "06:00",
+            "until": "10:00"
+          }
+        ]
+      },
+      "rates": {
+        "input": "1.32",
+        "cache_read": "0.044",
+        "output": "3.96"
+      }
+    },
+    {
+      "id": "muse-spark-standard",
+      "match": {
+        "model": {
+          "values": [
+            "muse-spark-1.1",
+            "muse-spark-1.2",
+            "muse-spark-1.3"
+          ],
+          "strip_prefixes": [
+            "metaai."
+          ]
+        },
+        "providers": [
+          "metaai"
+        ]
+      },
+      "rates": {
+        "input": "1.25",
+        "cache_read": "0.15",
+        "output": "4.25"
+      }
+    },
+    {
+      "id": "muse-spark-contributor",
+      "match": {
+        "model": {
+          "values": [
+            "muse-spark-1.2-contributor",
+            "muse-spark-1.3-contributor"
+          ],
+          "strip_prefixes": [
+            "metaai."
+          ]
+        },
+        "providers": [
+          "metaai"
+        ]
+      },
+      "rates": {
+        "input": "0.10",
+        "cache_read": "0.002",
+        "output": "0.20"
+      }
+    },
+    {
+      "id": "grok-43-and-420-standard",
+      "match": {
+        "model": {
+          "values": [
+            "grok-4.3",
+            "grok-4.3-latest",
+            "grok-4.20",
+            "grok-4.20-0309",
+            "grok-4.20-0309-reasoning",
+            "grok-4.20-reasoning",
+            "grok-4.20-reasoning-latest",
+            "grok-4.20-reasoning-gv2",
+            "grok-4.20-beta",
+            "grok-4.20-beta-0309",
+            "grok-4.20-beta-0309-reasoning",
+            "grok-4.20-beta-latest",
+            "grok-4.20-beta-latest-reasoning",
+            "grok-4.20-beta-reasoning",
+            "grok-4.20-experimental-beta-0304",
+            "grok-4.20-experimental-beta-0304-reasoning",
+            "grok-4.20-experimental-beta-latest",
+            "grok-4.20-experimental-beta-reasoning-latest",
+            "grok-4.20-0309-non-reasoning",
+            "grok-4.20-non-reasoning",
+            "grok-4.20-non-reasoning-latest",
+            "grok-4.20-non-reasoning-gv2",
+            "grok-4.20-beta-0309-non-reasoning",
+            "grok-4.20-beta-latest-non-reasoning",
+            "grok-4.20-beta-non-reasoning",
+            "grok-4.20-experimental-beta-0304-non-reasoning",
+            "grok-4.20-experimental-beta-non-reasoning-latest",
+            "grok-4.20-multi-agent-0309",
+            "grok-4.20-multi-agent",
+            "grok-4.20-multi-agent-latest",
+            "grok-4.20-multi-agent-beta-0309",
+            "grok-4.20-multi-agent-beta-latest",
+            "grok-4.20-multi-agent-experimental-beta-0304",
+            "grok-4.20-multi-agent-experimental-beta-latest"
+          ],
+          "strip_prefixes": [
+            "xai."
+          ]
+        },
+        "providers": [
+          "xai"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 199999
+      },
+      "context": "short",
+      "rates": {
+        "input": "1.25",
+        "cache_read": "0.20",
+        "output": "2.50"
+      }
+    },
+    {
+      "id": "grok-43-and-420-long-context",
+      "match": {
+        "model": {
+          "values": [
+            "grok-4.3",
+            "grok-4.3-latest",
+            "grok-4.20",
+            "grok-4.20-0309",
+            "grok-4.20-0309-reasoning",
+            "grok-4.20-reasoning",
+            "grok-4.20-reasoning-latest",
+            "grok-4.20-reasoning-gv2",
+            "grok-4.20-beta",
+            "grok-4.20-beta-0309",
+            "grok-4.20-beta-0309-reasoning",
+            "grok-4.20-beta-latest",
+            "grok-4.20-beta-latest-reasoning",
+            "grok-4.20-beta-reasoning",
+            "grok-4.20-experimental-beta-0304",
+            "grok-4.20-experimental-beta-0304-reasoning",
+            "grok-4.20-experimental-beta-latest",
+            "grok-4.20-experimental-beta-reasoning-latest",
+            "grok-4.20-0309-non-reasoning",
+            "grok-4.20-non-reasoning",
+            "grok-4.20-non-reasoning-latest",
+            "grok-4.20-non-reasoning-gv2",
+            "grok-4.20-beta-0309-non-reasoning",
+            "grok-4.20-beta-latest-non-reasoning",
+            "grok-4.20-beta-non-reasoning",
+            "grok-4.20-experimental-beta-0304-non-reasoning",
+            "grok-4.20-experimental-beta-non-reasoning-latest",
+            "grok-4.20-multi-agent-0309",
+            "grok-4.20-multi-agent",
+            "grok-4.20-multi-agent-latest",
+            "grok-4.20-multi-agent-beta-0309",
+            "grok-4.20-multi-agent-beta-latest",
+            "grok-4.20-multi-agent-experimental-beta-0304",
+            "grok-4.20-multi-agent-experimental-beta-latest"
+          ],
+          "strip_prefixes": [
+            "xai."
+          ]
+        },
+        "providers": [
+          "xai"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 200000
+      },
+      "context": "long",
+      "rates": {
+        "input": "2.50",
+        "cache_read": "0.40",
+        "output": "5.00"
+      }
+    },
+    {
+      "id": "grok-45-standard",
+      "match": {
+        "model": {
+          "values": [
+            "grok-4.5",
+            "grok-4.5-latest",
+            "grok-build-latest"
+          ],
+          "strip_prefixes": [
+            "xai."
+          ]
+        },
+        "providers": [
+          "xai"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 199999
+      },
+      "context": "short",
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.30",
+        "output": "6.00"
+      }
+    },
+    {
+      "id": "grok-45-long-context",
+      "match": {
+        "model": {
+          "values": [
+            "grok-4.5",
+            "grok-4.5-latest",
+            "grok-build-latest"
+          ],
+          "strip_prefixes": [
+            "xai."
+          ]
+        },
+        "providers": [
+          "xai"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 200000
+      },
+      "context": "long",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.60",
+        "output": "12.00"
+      }
+    },
+    {
+      "id": "grok-46-standard",
+      "match": {
+        "model": {
+          "values": [
+            "grok-4.6"
+          ],
+          "strip_prefixes": [
+            "xai."
+          ]
+        },
+        "providers": [
+          "xai"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 199999
+      },
+      "context": "short",
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.50",
+        "output": "6.00"
+      }
+    },
+    {
+      "id": "grok-46-long-context",
+      "match": {
+        "model": {
+          "values": [
+            "grok-4.6"
+          ],
+          "strip_prefixes": [
+            "xai."
+          ]
+        },
+        "providers": [
+          "xai"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 200000
+      },
+      "context": "long",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "1.00",
+        "output": "12.00"
+      }
+    },
+    {
+      "id": "grok-4.7-short",
+      "match": {
+        "model": {
+          "values": [
+            "grok-4.7"
+          ],
+          "strip_prefixes": [
+            "xai."
+          ]
+        },
+        "providers": [
+          "xai"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 200000
+      },
+      "context": "short",
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.50",
+        "output": "6.00"
+      }
+    },
+    {
+      "id": "grok-4.7-long",
+      "match": {
+        "model": {
+          "values": [
+            "grok-4.7"
+          ],
+          "strip_prefixes": [
+            "xai."
+          ]
+        },
+        "providers": [
+          "xai"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 200001
+      },
+      "context": "long",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "1.00",
+        "output": "12.00"
+      }
+    },
+    {
+      "id": "grok-4.7-build-fast-short",
+      "match": {
+        "model": {
+          "values": [
+            "grok-4.7-build-fast"
+          ],
+          "strip_prefixes": [
+            "xai."
+          ]
+        },
+        "providers": [
+          "xai"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 200000
+      },
+      "context": "short",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "1.00",
+        "output": "12.00"
+      }
+    },
+    {
+      "id": "grok-4.7-build-fast-long",
+      "match": {
+        "model": {
+          "values": [
+            "grok-4.7-build-fast"
+          ],
+          "strip_prefixes": [
+            "xai."
+          ]
+        },
+        "providers": [
+          "xai"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 200001
+      },
+      "context": "long",
+      "rates": {
+        "input": "6.00",
+        "cache_read": "1.50",
+        "output": "18.00"
+      }
+    },
+    {
+      "id": "grok-build-standard",
+      "match": {
+        "model": {
+          "values": [
+            "grok-build-0.1",
+            "grok-code-fast-1",
+            "grok-code-fast",
+            "grok-code-fast-1-0825"
+          ],
+          "strip_prefixes": [
+            "xai."
+          ]
+        },
+        "providers": [
+          "xai"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 199999
+      },
+      "context": "short",
+      "rates": {
+        "input": "1.00",
+        "cache_read": "0.20",
+        "output": "2.00"
+      }
+    },
+    {
+      "id": "grok-build-long-context",
+      "match": {
+        "model": {
+          "values": [
+            "grok-build-0.1",
+            "grok-code-fast-1",
+            "grok-code-fast",
+            "grok-code-fast-1-0825"
+          ],
+          "strip_prefixes": [
+            "xai."
+          ]
+        },
+        "providers": [
+          "xai"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 200000
+      },
+      "context": "long",
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.40",
+        "output": "4.00"
+      }
+    },
+    {
+      "id": "tencent-hy4-flash",
+      "match": {
+        "model": {
+          "values": [
+            "hy4-flash-dev",
+            "hy4-flash",
+            "hy4-flash-20261116"
+          ],
+          "strip_prefixes": [
+            "tencent-eval.",
+            "tencent/"
+          ]
+        },
+        "providers": [
+          "tencent-eval",
+          "openrouter"
+        ]
+      },
+      "rates": {
+        "input": "0.035",
+        "cache_read": "0.0015",
+        "output": "0.1405"
+      }
+    },
+    {
+      "id": "tencent-hy4-flash-hf-tencent",
+      "match": {
+        "model": {
+          "values": [
+            "tencent/hy4-flash"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "tencent"
+        ]
+      },
+      "rates": {
+        "input": "0.035",
+        "cache_read": "0.0015",
+        "output": "0.1405"
+      }
+    },
+    {
+      "id": "tencent-hy4",
+      "match": {
+        "model": {
+          "values": [
+            "hy4",
+            "hy4-20261104"
+          ],
+          "strip_prefixes": [
+            "tencent/"
+          ]
+        },
+        "providers": [
+          "openrouter"
+        ]
+      },
+      "rates": {
+        "input": "0.417",
+        "cache_read": "0.021",
+        "output": "1.2505"
+      }
+    },
+    {
+      "id": "tencent-hy4-hf-tencent",
+      "match": {
+        "model": {
+          "values": [
+            "tencent/hy4"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "tencent"
+        ]
+      },
+      "rates": {
+        "input": "0.417",
+        "cache_read": "0.021",
+        "output": "1.2505"
+      }
+    },
+    {
+      "id": "tencent-hy4-hf-together",
+      "match": {
+        "model": {
+          "values": [
+            "tencent/hy4"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "together"
+        ]
+      },
+      "rates": {
+        "input": "0.834",
+        "cache_read": "0.042",
+        "output": "2.501"
+      }
+    },
+    {
+      "id": "tencent-hy4-flash-hf-deepinfra",
+      "match": {
+        "model": {
+          "values": [
+            "tencent/hy4-flash"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "deepinfra",
+          "fireworks-ai"
+        ]
+      },
+      "rates": {
+        "input": "0.07",
+        "output": "0.281",
+        "cache_read": "0.07"
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash-1017-hf-fireworks-ai",
+      "match": {
+        "model": {
+          "values": [
+            "deepseek-ai/deepseek-v4.1-flash-1017"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "fireworks-ai"
+        ]
+      },
+      "rates": {
+        "input": "0.15",
+        "output": "0.60",
+        "cache_read": "0.15"
+      }
+    },
+    {
+      "id": "kimi-k2.6-hf-deepinfra",
+      "match": {
+        "model": {
+          "values": [
+            "moonshotai/kimi-k2.6"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "deepinfra"
+        ]
+      },
+      "rates": {
+        "input": "0.75",
+        "output": "3.50",
+        "cache_read": "0.75"
+      }
+    },
+    {
+      "id": "qwen-3.8-2.4t-hf-fireworks-ai",
+      "match": {
+        "model": {
+          "values": [
+            "qwen/qwen3.8-2.4t-a95b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "fireworks-ai"
+        ]
+      },
+      "rates": {
+        "input": "2.00",
+        "output": "6.00",
+        "cache_read": "2.00"
+      }
+    },
+    {
+      "id": "qwen-3.8-27b-hf-deepinfra",
+      "match": {
+        "model": {
+          "values": [
+            "qwen/qwen3.8-27b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "deepinfra"
+        ]
+      },
+      "rates": {
+        "input": "0.15",
+        "output": "1.875",
+        "cache_read": "0.15"
+      }
+    },
+    {
+      "id": "qwen-3.5-397b-hf-deepinfra",
+      "match": {
+        "model": {
+          "values": [
+            "qwen/qwen3.5-397b-a17b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "deepinfra"
+        ]
+      },
+      "rates": {
+        "input": "0.45",
+        "output": "3.00",
+        "cache_read": "0.45"
+      }
+    },
+    {
+      "id": "qwen-3.6-35b-hf-deepinfra",
+      "match": {
+        "model": {
+          "values": [
+            "qwen/qwen3.6-35b-a3b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "deepinfra"
+        ]
+      },
+      "rates": {
+        "input": "0.10",
+        "output": "0.95",
+        "cache_read": "0.10"
+      }
+    },
+    {
+      "id": "gpt-oss-120b-hf-cerebras",
+      "match": {
+        "model": {
+          "values": [
+            "openai/gpt-oss-120b"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "cerebras"
+        ]
+      },
+      "rates": {
+        "input": "0.35",
+        "output": "0.75",
+        "cache_read": "0.35"
+      }
+    },
+    {
+      "id": "amazon-ergo-hf-amazon-bedrock",
+      "match": {
+        "model": {
+          "values": [
+            "amazon-fmr/ergo"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "amazon-bedrock"
+        ]
+      },
+      "rates": {
+        "input": "1.00",
+        "cache_read": "0.03",
+        "output": "3.00"
+      }
+    }
+  ]
+}

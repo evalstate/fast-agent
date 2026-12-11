@@ -21,40 +21,89 @@ if TYPE_CHECKING:
 
 
 class _Session:
-    def __init__(self, session_id: str, metadata: dict[str, object]) -> None:
-        self.info = SimpleNamespace(
-            name=session_id,
-            metadata=metadata,
-            last_activity=SimpleNamespace(isoformat=lambda: "2024-01-01T00:00:00"),
+    def __init__(
+        self,
+        session_id: str,
+        metadata: dict[str, object],
+        *,
+        manager: _Manager | None = None,
+    ) -> None:
+        from datetime import datetime, timezone
+
+        from fast_agent.session.session_manager import HandleState
+        from fast_agent.session.snapshot import (
+            SessionContinuationSnapshot,
+            SessionMetadataSnapshot,
+            SessionSnapshot,
         )
 
-    def _save_metadata(self) -> None:
-        return None
+        now = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        meta = dict(metadata)
+        cwd = meta.pop("cwd", None)
+        title = meta.pop("title", None)
+        self.manager = manager
+        self.state = HandleState.OPEN
+        self.snapshot = SessionSnapshot(
+            session_id=session_id,
+            created_at=now,
+            last_activity=now,
+            continuation=SessionContinuationSnapshot(cwd=cwd if isinstance(cwd, str) else None),
+            metadata=SessionMetadataSnapshot(
+                title=title if isinstance(title, str) else None,
+                extras=cast("Any", meta),
+            ),
+        )
+
+    @property
+    def session_id(self) -> str:
+        return self.snapshot.session_id
+
+    def patch_snapshot(self, fn: Any) -> Any:
+        fn(self.snapshot)
+        return self.snapshot
 
 
 class _Manager:
     def __init__(self, label: str) -> None:
         self.label = label
         self.workspace_dir = Path.cwd().resolve()
+        self.retain_multiple = False
         self.current_session: _Session | None = None
         self.saved_agents: list[object] = []
         self.saved_identities: list[SessionSaveIdentity | None] = []
         self.saved_resolved_prompts: list[dict[str, str] | None] = []
         self.saved_checkpoints: list[bool] = []
 
-    def get_session(self, name: str) -> object | None:
-        del name
-        return None
-
     def set_current_session(self, session: _Session) -> None:
         self.current_session = session
+
+    def create_session(
+        self,
+        *,
+        metadata: dict[str, object] | None = None,
+    ) -> _Session:
+        self.current_session = _Session("session-auto", metadata or {}, manager=self)
+        return self.current_session
 
     def create_session_with_id(
         self,
         session_id: str,
         metadata: dict[str, object] | None = None,
-    ) -> None:
-        self.current_session = _Session(session_id, metadata or {})
+    ) -> _Session:
+        self.current_session = _Session(session_id, metadata or {}, manager=self)
+        return self.current_session
+
+    def acquire_session_for_id(
+        self,
+        session_id: str,
+        *,
+        metadata: dict[str, object] | None = None,
+        activate: bool = True,
+    ) -> tuple[_Session, bool]:
+        session = _Session(session_id, metadata or {}, manager=self)
+        if activate:
+            self.current_session = session
+        return session, True
 
     async def save_current_session(
         self,
@@ -65,7 +114,7 @@ class _Manager:
         identity: SessionSaveIdentity | None = None,
         resolved_prompts: dict[str, str] | None = None,
         checkpoint: bool = False,
-    ) -> str:
+    ) -> str | None:
         del filename, agent_registry
         self.saved_agents.append(agent)
         self.saved_identities.append(identity)
@@ -201,7 +250,7 @@ async def test_save_session_history_uses_app_store_for_app_scoped_acp_session(
     assert workspace_manager.current_session is None
     current_session = app_manager.current_session
     assert current_session is not None
-    assert current_session.info.metadata["cwd"] == str(workspace.resolve())
+    assert current_session.snapshot.continuation.cwd == str(workspace.resolve())
     assert len(app_manager.saved_identities) == 1
     identity = app_manager.saved_identities[0]
     assert identity is not None
@@ -215,7 +264,7 @@ async def test_save_session_history_uses_app_store_for_app_scoped_acp_session(
     assert saved_agent.agent_backed_tools == {}
     with pytest.raises(AttributeError):
         object.__getattribute__(saved_agent, "unknown_session_history_proxy_attribute")
-    assert session_info_updates == [{"updated_at": "2024-01-01T00:00:00"}]
+    assert session_info_updates == [{"updated_at": "2024-01-01T00:00:00+00:00"}]
     # Turn boundaries save at full fidelity; tool-loop iterations checkpoint.
     assert app_manager.saved_checkpoints == [False]
 
@@ -292,3 +341,119 @@ async def test_save_session_history_skips_request_use_history_false(
     await save_session_history(ctx)
 
     assert manager.saved_agents == []
+
+
+@pytest.mark.asyncio
+async def test_failed_turn_boundary_save_is_shown_but_failed_checkpoint_is_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shown: list[str] = []
+
+    class _FailingManager(_Manager):
+        def create_session(self, *, metadata: dict[str, object] | None = None) -> _Session:
+            self.current_session = _Session("s-1", metadata or {}, manager=self)
+            return self.current_session
+
+        async def save_current_session(self, *args: object, **kwargs: object) -> str:
+            raise RuntimeError("checkpoint is busy")
+
+    monkeypatch.setattr(
+        "fast_agent.hooks.session_history.get_current_context",
+        lambda: SimpleNamespace(config=SimpleNamespace(session_history=True)),
+    )
+    monkeypatch.setattr(
+        "fast_agent.hooks.hook_messages.show_hook_message",
+        lambda _target, message, **_kwargs: shown.append(str(message)),
+    )
+    history = [PromptMessageExtended(role="user", content=[TextContent(type="text", text="hi")])]
+    agent = _Agent(acp_context=None, history=history, session_manager=_FailingManager("app"))
+
+    for hook_type in ("after_tool_loop_iteration", "after_turn_complete"):
+        await save_session_history(
+            HookContext(
+                runner=SimpleNamespace(iteration=1, request_params=None),
+                agent=agent,
+                message=history[-1],
+                hook_type=hook_type,
+            )
+        )
+
+    assert shown == ["session not saved: checkpoint is busy"]
+
+
+@pytest.mark.asyncio
+async def test_m7_skipped_save_returns_early_without_reporting_resume_pointer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M7: When save_current_session returns None (skipped/invalidated), hook returns early."""
+    from fast_agent.integrations import herdr_session as hs
+
+    class _SkippedManager(_Manager):
+        def create_session(self, *, metadata: dict[str, object] | None = None) -> _Session:
+            self.current_session = _Session("old-deleted", metadata or {}, manager=self)
+            return self.current_session
+
+        async def save_current_session(self, *args: object, **kwargs: object) -> str | None:
+            del args, kwargs
+            return None
+
+    reported: list[str] = []
+    shown: list[str] = []
+    acp_updates: list[dict[str, object]] = []
+
+    class _RecordingAcp:
+        session_id = "acp-old"
+        session_cwd = None
+        session_store_scope = "workspace"
+        session_store_cwd = None
+
+        def resolved_instructions_snapshot(self) -> dict[str, str]:
+            return {}
+
+        async def send_session_info_update(
+            self,
+            *,
+            title: str | None | object = None,
+            updated_at: str | None | object = None,
+        ) -> None:
+            acp_updates.append({"title": title, "updated_at": updated_at})
+
+    monkeypatch.setattr(
+        "fast_agent.hooks.session_history.get_current_context",
+        lambda: SimpleNamespace(config=SimpleNamespace(session_history=True)),
+    )
+    monkeypatch.setattr(hs, "program_resume_configured", lambda: True)
+    monkeypatch.setattr(hs, "report_program_resume_session", reported.append)
+    monkeypatch.setattr(hs, "session_reporting_enabled", lambda: False)
+    monkeypatch.setattr(
+        "fast_agent.hooks.hook_messages.show_hook_message",
+        lambda _target, message, **_kwargs: shown.append(str(message)),
+    )
+
+    history = [PromptMessageExtended(role="user", content=[TextContent(type="text", text="hi")])]
+    agent = _Agent(acp_context=None, history=history, session_manager=_SkippedManager("app"))
+    await save_session_history(
+        HookContext(
+            runner=SimpleNamespace(iteration=1, request_params=None),
+            agent=agent,
+            message=history[-1],
+            hook_type="after_turn_complete",
+        )
+    )
+    assert reported == []
+    assert shown == []
+
+    acp_agent = _Agent(
+        acp_context=_RecordingAcp(),
+        history=history,
+        session_manager=_SkippedManager("app"),
+    )
+    await save_session_history(
+        HookContext(
+            runner=SimpleNamespace(iteration=1, request_params=None),
+            agent=acp_agent,
+            message=history[-1],
+            hook_type="after_turn_complete",
+        )
+    )
+    assert acp_updates == []

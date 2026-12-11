@@ -236,6 +236,20 @@ def _warning_text(message: str) -> Text:
     return Text(message, style="yellow")
 
 
+def format_session_exit_message(
+    *,
+    session_manager: "SessionManager | None" = None,
+    lead: str = "",
+) -> Text:
+    session = session_manager.current_session if session_manager is not None else None
+    prefix = f"{lead}exiting fast-agent session." if lead else "Exiting fast-agent session."
+    if session is None or not session.has_persisted_content():
+        return Text(prefix, style="red")
+    message = Text(f"{prefix}\nResume with:\n", style="red")
+    message.append(f"fast-agent --resume {session.session_id}", style="bold red")
+    return message
+
+
 def _turn_end_line_text(line: str) -> Text:
     """Quiet hc state; the background-process line warns that nothing will resume us."""
     if line.startswith("⧗"):
@@ -534,19 +548,13 @@ class InteractivePrompt:
         runtime_state: PromptLoopRuntimeState,
         lead: str,
     ) -> None:
-        current_session = (
-            runtime_state.session_manager.current_session
-            if runtime_state.session_manager is not None
-            else None
+        rich_print(
+            format_session_exit_message(
+                session_manager=runtime_state.session_manager,
+                lead=lead,
+            ),
+            soft_wrap=True,
         )
-        if current_session is None:
-            rich_print(Text(f"{lead}exiting fast-agent session.", style="red"))
-            return
-
-        session_id = current_session.info.name
-        message = Text(f"{lead}exiting fast-agent session.\nResume with: ", style="red")
-        message.append(f"fast-agent --resume {session_id}", style="bold red")
-        rich_print(message)
 
     def _handle_ctrl_c_interrupt(
         self,

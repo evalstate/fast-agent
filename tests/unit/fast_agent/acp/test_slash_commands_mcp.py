@@ -248,23 +248,23 @@ async def test_slash_command_mcp_inventory_status_attach_connect_reconnect_disco
     assert await handler.execute_command("mcp", "") == status
 
     attached = await handler.execute_command("mcp", "attach docs")
-    assert "Attached configured MCP server 'docs'" in attached
+    assert "docs attached" in attached
     assert app.attached_configs[-1] is None
 
     connected = await handler.execute_command("mcp", "CONNECT --name demo npx demo-server")
-    assert "Connected MCP server 'demo'" in connected
+    assert "demo connected" in connected
 
     alias_connected = await handler.execute_command("connect", "docs")
-    assert "Connected configured MCP server 'docs' via stdio." in alias_connected
+    assert "docs connected" in alias_connected
     assert app.attached_configs[-1] is None
 
     explicit_connected = await handler.execute_command("mcp", "connect docs")
-    assert "Connected MCP server 'docs' (stdio)." in explicit_connected
+    assert "docs connected" in explicit_connected
     explicit_config = app.attached_configs[-1]
     assert getattr(explicit_config, "command", None) == "docs"
 
     reconnected = await handler.execute_command("mcp", "ReConnect demo")
-    assert "Reconnected MCP server 'demo'" in reconnected
+    assert "demo reconnected" in reconnected
 
     disconnected = await handler.execute_command("mcp", "DISCONNECT demo")
     assert "Disconnected MCP server 'demo'" in disconnected
@@ -281,8 +281,8 @@ async def test_slash_command_mcp_uses_callbacks_not_instance_app() -> None:
     disconnected = await handler.execute_command("mcp", "disconnect demo")
 
     assert "Attached MCP servers" in listed
-    assert "Connected MCP server 'demo'" in connected
-    assert "Reconnected MCP server 'demo'" in reconnected
+    assert "demo connected" in connected
+    assert "demo reconnected" in reconnected
     assert "Disconnected MCP server 'demo'" in disconnected
 
 
@@ -339,7 +339,7 @@ async def test_slash_command_mcp_connect_sends_acp_progress_updates() -> None:
     handler.set_acp_context(cast("ACPContext", acp_context))
 
     connected = await handler.execute_command("mcp", "connect --name demo npx demo-server")
-    assert "Connected MCP server 'demo'" in connected
+    assert "demo connected" in connected
     assert len(acp_context.updates) >= 2
     assert any("auth.example.com" in str(update) for update in acp_context.updates)
     assert any(isinstance(update, ToolCallStart) for update in acp_context.updates)
@@ -354,7 +354,7 @@ async def test_slash_command_mcp_connect_sends_acp_progress_updates() -> None:
         isinstance(update, ToolCallProgress) and getattr(update, "status", None) == "completed"
         for update in acp_context.updates
     )
-    assert any("Connected MCP server 'demo'" in str(update) for update in acp_context.updates)
+    assert any("demo connected" in str(update) for update in acp_context.updates)
 
 
 @pytest.mark.asyncio
@@ -371,7 +371,7 @@ async def test_slash_command_mcp_connect_redacts_auth_in_acp_updates() -> None:
             "connect https://example.com/mcp --name demo --auth $MCP_TOKEN",
         )
 
-        assert "Connected MCP server 'demo'" in connected
+        assert "demo connected" in connected
         rendered_updates = "\n".join(str(update) for update in acp_context.updates)
         assert "secret-token-value" not in rendered_updates
         assert "--auth" in rendered_updates
@@ -393,7 +393,7 @@ async def test_slash_command_mcp_connect_preserves_quoted_target_arguments() -> 
         'connect --name docs demo-server --root "My Folder"',
     )
 
-    assert "Connected MCP server 'docs'" in connected
+    assert "docs connected" in connected
     assert app.attached_configs
     server_config = app.attached_configs[-1]
     assert getattr(server_config, "command", None) == "demo-server"
@@ -410,7 +410,7 @@ async def test_slash_command_mcp_connect_preserves_quoted_windows_path() -> None
         'connect --name docs "C:\\Program Files\\Tool\\tool.exe" --flag',
     )
 
-    assert "Connected MCP server 'docs'" in connected
+    assert "docs connected" in connected
     assert app.attached_configs
     server_config = app.attached_configs[-1]
     assert getattr(server_config, "command", None) == "C:\\Program Files\\Tool\\tool.exe"

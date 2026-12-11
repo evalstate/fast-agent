@@ -247,8 +247,12 @@ class ShellRuntime:
         )
         self._activation_reason = activation_reason
         self._logger = logger
+        self._host = host
         self._progress = ShellProgressReporter(logger, agent_name)
-        self._display_controller = ShellDisplayController(config=config)
+        self._display_controller = ShellDisplayController(
+            config=config,
+            display_provider=lambda: getattr(self._host, "display", None),
+        )
         self._timeout_seconds = timeout_seconds
         self._warning_interval_seconds = warning_interval_seconds
         self._output_byte_limit = DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT
@@ -261,7 +265,6 @@ class ShellRuntime:
         self._minimal_shell_tool_name = minimal_shell_tool_name
         self._minimal_shell_tool_requires_description = minimal_shell_tool_requires_description
         self._extended_guidance = extended_guidance
-        self._host = host
         self._managed_processes: dict[str, ManagedShellProcess] = {}
         self._waiting_process_ids: set[str] = set()
         self._next_process_id = 1
@@ -1884,6 +1887,7 @@ class ShellRuntime:
             details=details or ("failed" if result.is_error else "completed"),
             tool_state="failed" if result.is_error else "completed",
             tool_terminal=True,
+            process_id=str(process_id) if process_id else None,
             process_yield_reason=yield_reason,
         )
         return result
@@ -2042,6 +2046,8 @@ class ShellRuntime:
             details=progress_details,
             tool_state="failed" if status in {"failed", "unavailable"} else "completed",
             tool_terminal=True,
+            process_id=settled.spec.process_id,
+            process_command=summarize_command(parsed.command),
             process_yield_reason="background",
         )
         return result
@@ -2091,6 +2097,7 @@ class ShellRuntime:
             details=f"timed out after {hard_timeout_seconds}s",
             tool_state="failed",
             tool_terminal=True,
+            process_id=process.process_id,
         )
         return result
 
@@ -2243,6 +2250,8 @@ class ShellRuntime:
                     details=self._managed_completion_details(process, process_status),
                     tool_state="failed" if result.is_error else "completed",
                     tool_terminal=True,
+                    process_id=process.process_id,
+                    process_command=summarize_command(process.command),
                     process_yield_reason=(
                         metadata.get("process_yield_reason") if metadata is not None else None
                     ),
@@ -2258,6 +2267,7 @@ class ShellRuntime:
                     details="cancelled",
                     tool_state="failed",
                     tool_terminal=True,
+                    process_id=process.process_id if process is not None else None,
                 )
                 raise
             except Exception as exc:
@@ -2268,5 +2278,6 @@ class ShellRuntime:
                     details=f"failed: {exc}",
                     tool_state="failed",
                     tool_terminal=True,
+                    process_id=process.process_id if process is not None else None,
                 )
                 return text_result(f"Command execution failed: {exc}", is_error=True)

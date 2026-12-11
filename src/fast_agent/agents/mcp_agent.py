@@ -126,8 +126,11 @@ from fast_agent.tools.file_read_access import (
     FileReadAccess,
 )
 from fast_agent.tools.image_gen import (
+    IMAGE_GEN_AUTO_SPEC,
+    ImageGenModelOption,
     ImageGenRuntime,
     ResolvedImageGenModel,
+    image_gen_model_options,
     resolve_image_gen_model,
 )
 from fast_agent.tools.mcp_skills_tool import McpSkillsToolRuntime
@@ -239,6 +242,7 @@ class McpAgent(ABC, ToolAgent):
             **kwargs,
             agent_sampling_target_resolver=self._active_sampling_target,
         )
+        self._aggregator.display = self.display
         self._provider_managed_server_names = tuple(
             self._aggregator.server_display_name(name)
             for name in self._provider_managed_server_keys
@@ -306,6 +310,7 @@ class McpAgent(ABC, ToolAgent):
             )
         self._shell.allow_shell_notice = True
         self._image_gen_runtime: ImageGenRuntime | None = None
+        self._image_gen_override: str | None = None
 
         # Instantiate human input tool once if enabled in config
         self._human_input_tool = self._initial_human_input_tool()
@@ -771,9 +776,11 @@ class McpAgent(ABC, ToolAgent):
             return True
         return self._llm.model_info.supports_vision
 
-    def _resolve_image_gen_for_llm(self, llm: FastAgentLLMProtocol) -> ResolvedImageGenModel | None:
+    def _resolve_image_gen_for_llm(
+        self, llm: FastAgentLLMProtocol | None
+    ) -> ResolvedImageGenModel | None:
         image_gen_cfg = self.config.image_gen
-        if not image_gen_cfg or self.config.tool_only or self.config.subagent_child:
+        if not image_gen_cfg or not self.image_gen_supported:
             return None
         if self._shell.shell_environment is not None:
             from fast_agent.tools.local_shell_executor import LocalEnvironment
@@ -787,10 +794,10 @@ class McpAgent(ABC, ToolAgent):
         return resolve_image_gen_model(
             spec,
             settings=settings,
-            main_provider=llm.provider,
+            main_provider=llm.provider if llm is not None else None,
         )
 
-    def _configure_image_gen_runtime(self, llm: FastAgentLLMProtocol) -> None:
+    def _configure_image_gen_runtime(self, llm: FastAgentLLMProtocol | None) -> None:
         resolved = self._resolve_image_gen_for_llm(llm)
         if resolved is None:
             self._image_gen_runtime = None
@@ -824,6 +831,56 @@ class McpAgent(ABC, ToolAgent):
         return (
             self._image_gen_runtime.resolved.spec if self._image_gen_runtime is not None else None
         )
+
+    @property
+    def image_gen_supported(self) -> bool:
+        """Whether this agent can offer the built-in image tools at all."""
+        return not (self.config.tool_only or self.config.subagent_child)
+
+    @property
+    def image_gen_override(self) -> str | None:
+        """The image generation setting chosen at runtime: a model spec, ``off``, or ``None``."""
+        return self._image_gen_override
+
+    def image_gen_model_options(self) -> list[ImageGenModelOption]:
+        """``auto`` and the known image models with their availability for this agent.
+
+        May refresh stored OAuth tokens; UI callers should run it off the event loop.
+        """
+        return image_gen_model_options(
+            settings=self._context.config if self._context is not None else None,
+            main_provider=self._llm.provider if self._llm is not None else None,
+        )
+
+    def set_image_gen(self, spec: str | None) -> ResolvedImageGenModel | None:
+        """Enable image generation with ``spec`` (``auto`` or a model spec), or disable it with ``None``.
+
+        The model is resolved and its credentials checked before anything changes, so a failure
+        (``ProviderKeyError``, ``ValueError``, ``AgentConfigError``) leaves the current setting.
+        An automatic choice is pinned to the model it resolves to now, so a later model switch
+        does not move image generation to another backend.
+        """
+        if spec is None:
+            self.config.image_gen = False
+            self._image_gen_runtime = None
+            self._image_gen_override = "off"
+            return None
+        if not self.image_gen_supported:
+            raise AgentConfigError(f"Image generation is not available for agent '{self.name}'.")
+        requested = spec.strip()
+        previous = self.config.image_gen
+        self.config.image_gen = True if requested in {"", IMAGE_GEN_AUTO_SPEC} else requested
+        try:
+            resolved = self._resolve_image_gen_for_llm(self._llm)
+        except BaseException:
+            self.config.image_gen = previous
+            raise
+        assert resolved is not None
+        if self.config.image_gen is True:
+            self.config.image_gen = resolved.spec
+        self._configure_image_gen_runtime(self._llm)
+        self._image_gen_override = str(self.config.image_gen)
+        return resolved
 
     def _model_tool_output_byte_limit(
         self,
@@ -1354,9 +1411,7 @@ class McpAgent(ABC, ToolAgent):
                 ],
             )
         except Exception as e:
-            import traceback
-
-            print(f"Error in _call_human_input_tool: {traceback.format_exc()}")
+            self.logger.error("Error in _call_human_input_tool", exc_info=True)
             return CallToolResult(
                 is_error=True,
                 content=[TextContent(type="text", text=f"Error requesting human input: {e!s}")],
@@ -2022,7 +2077,9 @@ class McpAgent(ABC, ToolAgent):
     ) -> ToolResultDisplayRequest | None:
         if display_metadata.get("suppress_display", False):
             return None
-        if self._is_builtin_subagent_tool(call.metadata):
+        if self._is_builtin_subagent_tool(call.metadata) and not getattr(
+            self.display, "manages_terminal_viewport", False
+        ):
             await self._show_subagent_result(result)
             return None
 
@@ -2149,9 +2206,13 @@ class McpAgent(ABC, ToolAgent):
         self,
         call: PlannedMcpToolCall,
     ) -> ToolCallDisplayRequest | None:
-        if is_read_text_file_tool_name(call.display_tool_name):
+        if is_read_text_file_tool_name(call.display_tool_name) and not getattr(
+            self.display, "manages_terminal_viewport", False
+        ):
             return None
-        if self._is_builtin_subagent_tool(call.metadata):
+        if self._is_builtin_subagent_tool(call.metadata) and not getattr(
+            self.display, "manages_terminal_viewport", False
+        ):
             self._show_subagent_message(call.tool_args)
             return None
         return ToolCallDisplayRequest(
@@ -2293,6 +2354,46 @@ class McpAgent(ABC, ToolAgent):
 
         return filtered_result
 
+    async def _with_turn_context_notices(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None,
+        *,
+        tools: list[Tool] | None,
+        allow_tool_results: bool = False,
+    ) -> list[PromptMessageExtended]:
+        ptc_runtime = self._ptc.runtime()
+        if (
+            ptc_runtime is not None
+            and tools is not None
+            and any(tool.name == ptc_runtime.tool_name for tool in tools)
+        ):
+            messages = self._ptc.with_tool_sources_notice(
+                ptc_runtime,
+                messages,
+                request_params,
+                history=self.message_history,
+                allow_tool_results=allow_tool_results,
+            )
+        if self._mcp_skills_enabled():
+            await self._aggregator.mcp_skills.ensure_fresh_registries()
+            registries = self._aggregator.mcp_skills.runtime_skill_registries()
+            server_display_names = {
+                registry.server_name: self._aggregator.server_display_name(registry.server_name)
+                for registry in registries
+            }
+            messages = with_mcp_skills_notice(
+                messages,
+                request_params,
+                history=self.message_history,
+                registries=registries,
+                server_display_names=server_display_names,
+                local_manifests=self.config.skill_manifests,
+                default_use_history=self.config.use_history,
+                allow_tool_results=allow_tool_results,
+            )
+        return messages
+
     async def _generate_tool_turn_impl(
         self,
         messages: list[PromptMessageExtended],
@@ -2305,36 +2406,17 @@ class McpAgent(ABC, ToolAgent):
         with self._codex_web_search.turn(request_params):
             ptc_runtime = self._ptc.runtime()
             refresh_tools = refresh_tools or tools is None
-            if ptc_runtime is not None:
-                if tools is None:
-                    # Refresh the catalogue so the source roster reflects this turn's tools,
-                    # and keep the matching prepared-tag sidecar from the same read.
-                    list_result, prepared_tool_tags = await self.list_tools_with_prepared_tags()
-                    tools = list_result.tools
-                # Only point the model at search when this request exposes the sandbox.
-                if any(tool.name == ptc_runtime.tool_name for tool in tools):
-                    messages = self._ptc.with_tool_sources_notice(
-                        ptc_runtime,
-                        messages,
-                        request_params,
-                        history=self.message_history,
-                    )
-            if self._mcp_skills_enabled():
-                await self._aggregator.mcp_skills.ensure_fresh_registries()
-                registries = self._aggregator.mcp_skills.runtime_skill_registries()
-                server_display_names = {
-                    registry.server_name: self._aggregator.server_display_name(registry.server_name)
-                    for registry in registries
-                }
-                messages = with_mcp_skills_notice(
-                    messages,
-                    request_params,
-                    history=self.message_history,
-                    registries=registries,
-                    server_display_names=server_display_names,
-                    local_manifests=self.config.skill_manifests,
-                    default_use_history=self.config.use_history,
-                )
+            if ptc_runtime is not None and tools is None:
+                # Refresh the catalogue so the source roster reflects this turn's tools,
+                # and keep the matching prepared-tag sidecar from the same read.
+                list_result, prepared_tool_tags = await self.list_tools_with_prepared_tags()
+                tools = list_result.tools
+            messages = await self._with_turn_context_notices(
+                messages,
+                request_params,
+                tools=tools,
+                allow_tool_results=False,
+            )
             return await super()._generate_tool_turn_impl(
                 messages,
                 request_params,
@@ -2342,6 +2424,31 @@ class McpAgent(ABC, ToolAgent):
                 refresh_tools=refresh_tools,
                 prepared_tool_tags=prepared_tool_tags,
             )
+
+    async def _tool_runner_llm_step(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None = None,
+        tools: list[Tool] | None = None,
+    ) -> PromptMessageExtended:
+        messages = await self._with_turn_context_notices(
+            messages,
+            request_params,
+            tools=tools,
+            allow_tool_results=True,
+        )
+        ptc_runtime = self._ptc.runtime()
+        if (
+            ptc_runtime is not None
+            and tools is not None
+            and any(tool.name == ptc_runtime.tool_name for tool in tools)
+        ):
+            self._ptc.mark_description_sent()
+        return await super()._tool_runner_llm_step(
+            messages,
+            request_params=request_params,
+            tools=tools,
+        )
 
     def clear(self, *, clear_prompts: bool = False) -> None:
         super().clear(clear_prompts=clear_prompts)

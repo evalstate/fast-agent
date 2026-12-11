@@ -11,6 +11,7 @@ from fast_agent.commands.context import CommandContext
 from fast_agent.commands.handlers.model import (
     handle_model_fast,
     handle_model_reasoning,
+    handle_model_status,
     handle_model_switch,
     handle_model_task_budget,
     handle_model_verbosity,
@@ -319,6 +320,42 @@ def _texts(outcome: CommandOutcome) -> list[str]:
     return [str(m.text) for m in outcome.messages]
 
 
+def _detail_rows(outcome: CommandOutcome) -> dict[str, str]:
+    rows: dict[str, str] = {}
+    if not outcome.messages:
+        return rows
+    for line in str(outcome.messages[0].text).splitlines():
+        if not line.strip():
+            continue
+        label, value = line.split("  ", maxsplit=1)
+        rows[label.strip()] = value.strip()
+    return rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "window", "lite"),
+    [
+        ("sol", "500,000 tokens", "off (enable with ?lite=on)"),
+        ("sol?long_context=true&lite=on", "872,000 tokens", "on"),
+        ("responses.gpt-6.2-astra?context=1m", "1,050,000 tokens", None),
+    ],
+)
+async def test_model_status_shows_effective_window_and_lite_mode(
+    model: str, window: str, lite: str | None
+) -> None:
+    settings = Settings()
+    agent = LlmAgent(AgentConfig(name="test"), context=Context(config=settings))
+    await agent.attach_llm(ModelFactory.create_factory(model))
+
+    rows = _detail_rows(
+        await handle_model_status(_ctx(agent, settings=settings), agent_name="test")
+    )
+
+    assert rows["Context window"] == window
+    assert rows.get("Responses Lite") == lite
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "compaction_settings", "expected"),
@@ -344,7 +381,21 @@ def _texts(outcome: CommandOutcome) -> list[str]:
             CompactionSettings(auto=False),
             "provider-native (on-demand); auto-compaction off",
         ),
-        ("copilot.claude-sonnet-5.5", CompactionSettings(), "provider-native (in-request)"),
+        (
+            "copilot.claude-opus-5.5",
+            CompactionSettings(),
+            "provider-native (in-request); auto at 85% of context (850,000 tokens)",
+        ),
+        (
+            "copilot.claude-sonnet-5.5",
+            CompactionSettings(),
+            "provider-native (in-request); auto at 85% of context (850,000 tokens)",
+        ),
+        (
+            "copilot.claude-haiku-5.5?compact_at=40k",
+            CompactionSettings(),
+            "provider-native (in-request); auto at 50,000 tokens (5% of context)",
+        ),
         (
             "copilot.claude-sonnet-5.5?compaction=client",
             CompactionSettings(),
@@ -397,10 +448,10 @@ async def test_model_status_shows_effective_compaction(
     await agent.attach_llm(ModelFactory.create_factory(model))
     ctx = _ctx(agent, settings=settings)
 
-    outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
+    outcome = await handle_model_status(ctx, agent_name="test")
 
-    [line] = [str(m.text) for m in outcome.messages if str(m.text).startswith("Compaction:")]
-    assert line.startswith(f"Compaction: {expected}")
+    assert len(outcome.messages) == 1
+    assert _detail_rows(outcome)["Compaction"].startswith(expected)
 
 
 @pytest.mark.asyncio
@@ -435,14 +486,15 @@ async def test_model_reasoning_includes_shell_budget_details() -> None:
     ctx = _ctx(llm, shell_limit=21120)
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
-    text_messages = _texts(outcome)
+    assert len(outcome.messages) == 1
+    rows = _detail_rows(outcome)
 
-    assert "Provider: responses." in text_messages
-    assert "Selected model: claude-opus-4-6." in text_messages
-    assert "Display model: claude-opus-4-6." in text_messages
-    assert "Wire model: claude-opus-4-6." in text_messages
-    assert "Model max output tokens: 128000." in text_messages
-    assert "Shell output budget: 21120 bytes (~6.4k tokens, active runtime)." in text_messages
+    assert rows["Provider"] == "responses"
+    assert rows["Selected model"] == "claude-opus-4-6"
+    assert "Display model" not in rows
+    assert "Wire model" not in rows
+    assert rows["Max output"] == "128,000 tokens"
+    assert rows["Shell budget"] == "21,120 bytes (~6.4k tokens, active runtime)"
 
 
 @pytest.mark.asyncio
@@ -465,14 +517,14 @@ async def test_model_reasoning_is_overlay_aware_for_context_and_output_limits() 
     ctx = _ctx(llm)
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
-    text_messages = _texts(outcome)
+    rows = _detail_rows(outcome)
 
-    assert "Provider: anthropic." in text_messages
-    assert "Selected model: haikutiny." in text_messages
-    assert "Display model: haikutiny." in text_messages
-    assert "Wire model: claude-haiku-4-5." in text_messages
-    assert "Context window: 8192." in text_messages
-    assert "Model max output tokens: 1024." in text_messages
+    assert rows["Provider"] == "anthropic"
+    assert rows["Selected model"] == "haikutiny"
+    assert "Display model" not in rows
+    assert rows["Wire model"] == "claude-haiku-4-5"
+    assert rows["Context window"] == "8,192 tokens"
+    assert rows["Max output"] == "1,024 tokens"
 
 
 @pytest.mark.asyncio
@@ -487,9 +539,9 @@ async def test_model_reasoning_includes_config_override_budget_when_runtime_miss
     )
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
-    text_messages = _texts(outcome)
+    rows = _detail_rows(outcome)
 
-    assert "Shell output budget: 9000 bytes (~2.7k tokens, config override)." in text_messages
+    assert rows["Shell budget"] == "9,000 bytes (~2.7k tokens, config override)"
 
 
 @pytest.mark.asyncio
@@ -500,11 +552,12 @@ async def test_model_reasoning_includes_transport_details_for_configurable_model
     ctx = _ctx(llm)
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
-    text_messages = _texts(outcome)
+    rows = _detail_rows(outcome)
 
-    assert "Model transports: sse, websocket." in text_messages
-    assert "Configured transport: websocket." in text_messages
-    assert "Active transport: sse (websocket fallback was used for this turn)." in text_messages
+    assert (
+        rows["Transport"]
+        == "sse  (websocket fallback; configured: websocket; available: sse, websocket)"
+    )
 
 
 @pytest.mark.asyncio
@@ -521,12 +574,28 @@ async def test_model_reasoning_includes_runtime_setting_details_when_available()
     ctx = _ctx(llm)
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
-    text_messages = _texts(outcome)
+    rows = _detail_rows(outcome)
 
-    assert "Text verbosity: medium." in text_messages
-    assert "Service tier: flex." in text_messages
-    assert "Web search: enabled." in text_messages
-    assert "Web fetch: disabled." in text_messages
+    assert rows["Text verbosity"] == "medium"
+    assert rows["Service tier"] == "flex"
+    assert rows["Web search"] == "enabled"
+    assert rows["Web fetch"] == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_model_status_emits_single_message_without_reasoning_warning_when_unsupported() -> (
+    None
+):
+    llm = _StubLLM("gpt-4.1")
+    llm.reasoning_effort_spec = None
+    ctx = _ctx(llm)
+
+    outcome = await handle_model_status(ctx, agent_name="test")
+    assert len(outcome.messages) == 1
+    rows = _detail_rows(outcome)
+    assert rows["Provider"] == "responses"
+    assert rows["Selected model"] == "gpt-4.1"
+    assert "Reasoning" not in rows
 
 
 @pytest.mark.asyncio
@@ -536,10 +605,11 @@ async def test_model_reasoning_shows_model_details_when_reasoning_unsupported() 
     ctx = _ctx(llm)
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
+    rows = _detail_rows(outcome)
     text_messages = _texts(outcome)
 
-    assert "Provider: responses." in text_messages
-    assert "Selected model: gpt-4.1." in text_messages
+    assert rows["Provider"] == "responses"
+    assert rows["Selected model"] == "gpt-4.1"
     assert "Current model does not support reasoning effort configuration." in text_messages
 
 
@@ -559,12 +629,12 @@ async def test_model_reasoning_displays_sampling_overrides() -> None:
     ctx = _ctx(llm)
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
-    text_messages = _texts(outcome)
+    rows = _detail_rows(outcome)
 
-    assert (
-        "Sampling overrides: temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, "
-        "presence_penalty=0.0, repetition_penalty=1.0."
-    ) in text_messages
+    assert rows["Sampling"] == (
+        "temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, "
+        "presence_penalty=0.0, repetition_penalty=1.0"
+    )
 
 
 @pytest.mark.asyncio
@@ -581,9 +651,9 @@ async def test_model_reasoning_rounds_noisy_sampling_override_floats() -> None:
     ctx = _ctx(llm)
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
-    text_messages = _texts(outcome)
+    rows = _detail_rows(outcome)
 
-    assert "Sampling overrides: temperature=0.8, top_p=0.95, top_k=40, min_p=0.05." in text_messages
+    assert rows["Sampling"] == "temperature=0.8, top_p=0.95, top_k=40, min_p=0.05"
 
 
 @pytest.mark.asyncio
@@ -593,10 +663,11 @@ async def test_model_verbosity_shows_model_details_when_unsupported() -> None:
     ctx = _ctx(llm)
 
     outcome = await handle_model_verbosity(ctx, agent_name="test", value=None)
+    rows = _detail_rows(outcome)
     text_messages = _texts(outcome)
 
-    assert "Provider: responses." in text_messages
-    assert "Selected model: o1." in text_messages
+    assert rows["Provider"] == "responses"
+    assert rows["Selected model"] == "o1"
     assert "Current model does not support text verbosity configuration." in text_messages
 
 

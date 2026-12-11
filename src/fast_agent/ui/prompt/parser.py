@@ -49,6 +49,7 @@ from fast_agent.ui.command_payloads import (
     HistoryRewindCommand,
     HistoryViewCommand,
     HistoryWebClearCommand,
+    ImageGenCommand,
     ListPromptsCommand,
     ListSessionsCommand,
     ListToolsCommand,
@@ -672,6 +673,30 @@ def _parse_a2a_command(remainder: str) -> CommandPayload:
     return A2ACommand(action=action, argument=argument, error=f"Unknown /a2a action: {action}")
 
 
+_IMAGE_GEN_USAGE = "Usage: /image-gen [status|off|auto|<model>]"
+
+
+def _parse_image_gen_command(remainder: str) -> CommandPayload:
+    stripped = remainder.strip()
+    if not stripped:
+        return ImageGenCommand(action="sheet")
+    tokens = stripped.split()
+    head = tokens[0].lower()
+    if head in {"help", "-h", "--help", "?"} and len(tokens) == 1:
+        return ImageGenCommand(action="help")
+    if head == "status":
+        if len(tokens) > 1:
+            return ImageGenCommand(action="status", error=_IMAGE_GEN_USAGE)
+        return ImageGenCommand(action="status")
+    if head == "off":
+        if len(tokens) > 1:
+            return ImageGenCommand(action="off", error=_IMAGE_GEN_USAGE)
+        return ImageGenCommand(action="off")
+    if len(tokens) > 1:
+        return ImageGenCommand(action="set", spec=stripped, error=_IMAGE_GEN_USAGE)
+    return ImageGenCommand(action="set", spec=stripped)
+
+
 def _parse_action_argument_command(
     command_name: str,
     remainder: str,
@@ -737,6 +762,26 @@ def _parse_fast_alias(remainder: str) -> ModelFastCommand:
     return ModelFastCommand(value=_parse_single_alias_value(remainder))
 
 
+# Scheduled for removal in 0.11.0 — see docs/update-exceptions.md ("Scheduled removals").
+_DEPRECATED_HISTORY_ALIAS_REPLACEMENTS: dict[str, str] = {
+    "save": "/history save",
+    "save_history": "/history save",
+    "load": "/history load",
+    "load_history": "/history load",
+}
+
+
+def deprecated_history_alias_notice(command: str) -> str | None:
+    """Return a one-line deprecation notice for legacy ``/save``/``/load`` aliases."""
+    normalized = command.strip().lstrip("/").lower()
+    replacement = _DEPRECATED_HISTORY_ALIAS_REPLACEMENTS.get(normalized)
+    if replacement is None:
+        return None
+    return (
+        f"/{normalized} is deprecated and will be removed in 0.11.0 — use {replacement} or sessions"
+    )
+
+
 _SLASH_ALIAS_PARSERS: dict[str, _SlashAliasParser] = {
     "save_history": _parse_save_history_alias,
     "save": _parse_save_history_alias,
@@ -764,6 +809,8 @@ def _parse_slash_alias_command(
 _COMMAND_PARSERS: dict[str, _RemainderCommandParser] = {
     "help": _parse_help_command,
     "a2a": _parse_a2a_command,
+    "image-gen": _parse_image_gen_command,
+    "imagegen": _parse_image_gen_command,
     "compact": _parse_compact_command,
     "warm": _parse_warm_command,
     "history": _parse_history_command,

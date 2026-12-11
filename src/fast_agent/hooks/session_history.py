@@ -107,14 +107,14 @@ async def save_session_history(ctx: "HookContext") -> None:
     manager = identity.manager
     session = identity.session
 
-    previous_title = extract_session_title(session.info.metadata) if session else None
+    previous_title = extract_session_title(session) if session else None
 
     # Mid-turn tool-loop checkpoints happen after every tool call; keep them
     # cheap (compact JSON, reused git state). Turn boundaries, cancellations,
     # and errors do full-fidelity saves.
     checkpoint = ctx.hook_type == "after_tool_loop_iteration"
     try:
-        await manager.save_current_session(
+        saved_path = await manager.save_current_session(
             cast("AgentProtocol", history_agent),
             agent_registry=ctx.agent_registry,
             identity=identity,
@@ -126,6 +126,21 @@ async def save_session_history(ctx: "HookContext") -> None:
             "Failed to save session history",
             data={"error": str(exc), "error_type": type(exc).__name__},
         )
+        if not checkpoint:
+            # A missed mid-turn checkpoint is covered by the next save; a missed
+            # turn-boundary save may be the last one, so tell the user.
+            from fast_agent.hooks.hook_messages import show_hook_message
+
+            show_hook_message(
+                ctx.agent,
+                f"session not saved: {exc}",
+                hook_name="save_session_history",
+                hook_kind="agent",
+                style="bright_red",
+            )
+        return
+
+    if saved_path is None:
         return
 
     await _send_session_info_update(
@@ -197,8 +212,8 @@ async def _send_session_info_update(
     if acp_context is None or session is None:
         return
     try:
-        new_title = extract_session_title(session.info.metadata)
-        updated_at = session.info.last_activity.isoformat()
+        new_title = extract_session_title(session)
+        updated_at = session.snapshot.last_activity.isoformat()
         if new_title != previous_title:
             await acp_context.send_session_info_update(title=new_title, updated_at=updated_at)
             return

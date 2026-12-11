@@ -12,9 +12,8 @@ from urllib.parse import unquote, urlsplit
 
 from mcp_types import TextContent
 
-from fast_agent.constants import MCP_SKILLS_FINGERPRINT_META, OPENAI_COMPACTION_TRIGGER
-from fast_agent.history.turns import is_user_prompt
-from fast_agent.ptc.context_blocks import recent_ptc_messages
+from fast_agent.constants import MCP_SKILLS_FINGERPRINT_META
+from fast_agent.ptc.context_blocks import notice_target_index, recent_ptc_messages
 from fast_agent.skills.provenance import read_installed_skill_source
 
 if TYPE_CHECKING:
@@ -308,12 +307,11 @@ def with_mcp_skills_notice(
     server_display_names: Mapping[str, str] | None = None,
     local_manifests: Sequence[SkillManifest] | None = None,
     default_use_history: bool = True,
+    allow_tool_results: bool = False,
 ) -> list[PromptMessageExtended]:
-    """Append ``<fastagent:mcp-skills>`` to a user prompt when the catalog snapshot changed."""
-    if not messages:
-        return messages
-    last = messages[-1]
-    if not is_user_prompt(last) or OPENAI_COMPACTION_TRIGGER in (last.channels or {}):
+    """Append ``<fastagent:mcp-skills>`` when the catalog snapshot changed."""
+    target_index = notice_target_index(messages, allow_tool_results=allow_tool_results)
+    if target_index is None:
         return messages
     use_history = (
         request_params.use_history
@@ -341,4 +339,6 @@ def with_mcp_skills_notice(
         text=text,
         meta={MCP_SKILLS_FINGERPRINT_META: fingerprint},
     )
-    return [*messages[:-1], last.model_copy(update={"content": [*last.content, notice]})]
+    target = messages[target_index]
+    updated = target.model_copy(update={"content": [*target.content, notice]})
+    return [*messages[:target_index], updated, *messages[target_index + 1 :]]

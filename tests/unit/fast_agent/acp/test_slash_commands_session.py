@@ -122,7 +122,14 @@ async def test_handle_session_new_uses_acp_session_id(
 
         def create_session_with_id(self, session_id: str, metadata: dict | None = None):
             calls.append(("create_with_id", session_id, metadata))
-            return SimpleNamespace(info=SimpleNamespace(metadata=metadata or {}, name=session_id))
+            title = (metadata or {}).get("title")
+            return SimpleNamespace(
+                session_id=session_id,
+                snapshot=SimpleNamespace(
+                    display_title=title,
+                    metadata=SimpleNamespace(title=title, extras=metadata or {}),
+                ),
+            )
 
     agent.context.session_manager = _Manager()
     handler = make_slash_handler(_App(), agent, session_id="acp-session-1")
@@ -216,7 +223,7 @@ async def test_handle_session_export_leaves_agent_unset_for_latest_target(
     workspace.mkdir()
 
     class _Manager:
-        current_session = SimpleNamespace(info=SimpleNamespace(name="persisted-1"))
+        current_session = SimpleNamespace(session_id="persisted-1")
 
     agent.context.session_manager = _Manager()
 
@@ -301,7 +308,7 @@ async def test_handle_session_export_defaults_agent_only_with_current_session(
     workspace.mkdir()
 
     class _Manager:
-        current_session = SimpleNamespace(info=SimpleNamespace(name="persisted-1"))
+        current_session = SimpleNamespace(session_id="persisted-1")
 
     agent.context.session_manager = _Manager()
 
@@ -385,9 +392,13 @@ async def test_handle_session_export_uses_handler_session_when_manager_current_i
     class _Manager:
         current_session = None
 
-        def get_session(self, name: str):
+        def get_owned_session(self, name: str):
+            del name
+            return None
+
+        def read_session(self, name: str):
             if name == "persisted-1":
-                return SimpleNamespace(info=SimpleNamespace(name="persisted-1"))
+                return SimpleNamespace(session_id="persisted-1")
             return None
 
     agent.context.session_manager = _Manager()
@@ -434,9 +445,13 @@ async def test_handle_session_export_rejects_stale_manager_current_session(
     workspace.mkdir()
 
     class _Manager:
-        current_session = SimpleNamespace(info=SimpleNamespace(name="other-session"))
+        current_session = SimpleNamespace(session_id="other-session")
 
-        def get_session(self, name: str):
+        def get_owned_session(self, name: str):
+            del name
+            return None
+
+        def read_session(self, name: str):
             del name
             return None
 
@@ -484,7 +499,7 @@ async def test_acp_rename_alias_sets_session_title_and_emits_update(tmp_path: Pa
         output = await handler.execute_command("rename", "Sprint Notes")
 
         assert "Session title set: Sprint Notes" in output
-        assert session.info.metadata["title"] == "Sprint Notes"
+        assert session.snapshot.metadata.title == "Sprint Notes"
         assert updates == ["acp-session-1"]
 
         empty_output = await handler.execute_command("rename", "")

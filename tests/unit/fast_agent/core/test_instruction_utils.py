@@ -749,6 +749,37 @@ async def test_herdr_user_instructions_falls_back_to_user_home(
 
 
 @pytest.mark.asyncio
+async def test_herdr_instructions_interpolate_terminal_id_and_coordination_contracts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HC_TERMINAL_ID", "  t25k  ")
+    monkeypatch.setenv("HC_TERMINAL_SOCKET", "/run/hc.sock")
+    context: dict[str, str] = {}
+
+    refresh_execution_environment_context(context, LocalEnvironment(logger=get_logger(__name__)))
+    herdr = context["herdrInstructions"]
+
+    assert "{{hcTerminalId}}" not in herdr
+    assert "Your address is `t25k`" in herdr
+    assert "hc send t25k" in herdr
+    assert "$HC_TERMINAL_ID" in herdr
+    assert "worker's own address" in herdr
+    assert '"ended":true` with `"status":"idle"` is normal readiness' in herdr
+    assert "Never run `hc wait` or `hc wait --children` after `hc send`" in herdr
+    assert "multi-stage pipelines" in herdr
+
+    agent = McpAgent(
+        AgentConfig(name="coordinator", instruction="{{herdrInstructions}}"),
+        context=Context(shell_runtime=True),
+    )
+    await apply_instruction_context([agent], context)
+
+    assert "{{hcTerminalId}}" not in agent.instruction
+    assert "Your address is `t25k`" in agent.instruction
+    assert "hc send t25k" in agent.instruction
+
+
+@pytest.mark.asyncio
 async def test_noninteractive_placeholder_defaults_empty_and_accepts_context() -> None:
     from fast_agent.constants import NONINTERACTIVE_ENVIRONMENT_INSTRUCTION
 

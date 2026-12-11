@@ -64,6 +64,6 @@ async def test_saved_session_previews_exclude_generated_tool_context(tmp_path: P
 
     await session.save_history(cast("AgentProtocol", agent))
 
-    assert session.info.metadata["first_user_preview"] == "first question"
-    assert session.info.metadata["last_user_prompt"] == "latest question"
+    assert session.snapshot.metadata.first_user_preview == "first question"
+    assert session.snapshot.metadata.last_user_prompt == "latest question"
     assert session.set_last_user_prompt(_user_with_generated_context("typed")) == "typed"

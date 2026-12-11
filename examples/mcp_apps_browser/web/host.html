@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>fast-agent MCP Apps Browser Demo</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      body {
+        margin: 0;
+        padding: 24px;
+        background: #020617;
+        color: #e2e8f0;
+      }
+      .shell {
+        max-width: 780px;
+        margin: 0 auto;
+        display: grid;
+        gap: 16px;
+      }
+      .panel {
+        background: #0f172a;
+        border: 1px solid #1e293b;
+        border-radius: 12px;
+        padding: 16px;
+      }
+      h1 {
+        margin: 0 0 6px;
+        font-size: 1.2rem;
+      }
+      .meta {
+        font-size: 0.85rem;
+        color: #94a3b8;
+        font-family: ui-monospace, SFMono-Regular, monospace;
+        display: grid;
+        gap: 4px;
+      }
+      iframe {
+        width: 100%;
+        height: 360px;
+        border: 1px solid #334155;
+        border-radius: 10px;
+        background: #0f172a;
+      }
+      pre {
+        margin: 0;
+        font-size: 0.8rem;
+        color: #cbd5e1;
+        white-space: pre-wrap;
+        max-height: 160px;
+        overflow: auto;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <div class="panel">
+        <h1>fast-agent MCP Apps Browser Host</h1>
+        <div class="meta" id="host-meta"></div>
+      </div>
+      <div class="panel">
+        <iframe id="sandbox-frame" title="Sandboxed MCP App"></iframe>
+      </div>
+      <div class="panel">
+        <pre id="host-log"></pre>
+      </div>
+    </div>
+    <!-- __BOOTSTRAP_SCRIPT__ -->
+    <script type="module" src="/src/host.ts"></script>
+  </body>
+</html>

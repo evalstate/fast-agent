@@ -13,17 +13,21 @@ these files as views.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import functools
 import json
-import tempfile
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from fast_agent.utils.async_utils import run_in_thread
+from fast_agent.session.atomic_io import atomic_write_bytes
+from fast_agent.session.locking import SessionClosedError
 from fast_agent.utils.filename import sanitize_filename_component
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from fast_agent.session.session_manager import Session
     from fast_agent.types import PromptMessageExtended
 
@@ -90,30 +94,39 @@ def new_trajectory_id() -> str:
 
 async def save_trajectory_record(session: "Session", record: TrajectoryRecord) -> Path:
     """Atomically save a trajectory record in ``<session>/trajectories``."""
-
-    return await run_in_thread(_save_trajectory_record_sync, session, record)
+    session.enter_auxiliary_write()
+    try:
+        loop = asyncio.get_running_loop()
+        exec_fut = loop.run_in_executor(
+            None,
+            functools.partial(_save_trajectory_record_sync, session, record),
+        )
+        try:
+            return await asyncio.shield(exec_fut)
+        except BaseException:
+            while not exec_fut.done():
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(exec_fut)
+            raise
+    finally:
+        session.exit_auxiliary_write()
 
 
 def _save_trajectory_record_sync(session: "Session", record: TrajectoryRecord) -> Path:
-    directory = session.directory / TRAJECTORIES_DIR
-    directory.mkdir(parents=True, exist_ok=True)
-    path = _trajectory_path(directory, record)
+    from fast_agent.session.session_manager import HandleState
+
     payload = record.model_dump()
+    data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=directory,
-        prefix=f".{path.stem}.",
-        suffix=".tmp",
-        delete=False,
-    ) as tmp:
-        tmp_path = Path(tmp.name)
-        json.dump(payload, tmp, ensure_ascii=False, indent=2)
-        tmp.write("\n")
+    with session._commit_lock:
+        if session.state is not HandleState.OPEN or not session.directory.is_dir():
+            raise SessionClosedError(session.session_id)
 
-    tmp_path.replace(path)
-    return path
+        directory = session.directory / TRAJECTORIES_DIR
+        directory.mkdir(parents=True, exist_ok=True)
+        path = _trajectory_path(directory, record)
+        atomic_write_bytes(path, data)
+        return path
 
 
 def _trajectory_path(directory: Path, record: TrajectoryRecord) -> Path:

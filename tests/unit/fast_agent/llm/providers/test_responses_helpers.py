@@ -22,6 +22,7 @@ from mcp_types import (
 )
 from openai import AsyncOpenAI
 from openai.types.responses import Response, ResponseFunctionToolCall, ResponseUsage
+from packaging.version import Version
 from pydantic import ValidationError
 
 from fast_agent.config import (
@@ -1031,7 +1032,8 @@ def test_codexresponses_provider_defaults_to_websocket_preferred_transport() -> 
 
 
 @pytest.mark.parametrize(
-    "model_name", ["gpt-5.6-luna", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"]
+    "model_name",
+    ["gpt-5.6-luna", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.3-astra"],
 )
 def test_codexresponses_lite_uses_internal_request_contract(model_name: str) -> None:
     llm = _build_responses_family_llm(Provider.CODEX_RESPONSES, model_name=model_name, lite=True)
@@ -1146,7 +1148,8 @@ def test_gpt_6_astra_uses_standard_contract_through_responses_api() -> None:
     assert "extra_headers" not in args
 
 
-def test_gpt_6_astra_codex_client_meets_minimum_version() -> None:
+@pytest.mark.asyncio
+async def test_gpt_63_astra_codex_client_meets_minimum_version() -> None:
     payload = base64.urlsafe_b64encode(
         json.dumps(
             {
@@ -1157,11 +1160,16 @@ def test_gpt_6_astra_codex_client_meets_minimum_version() -> None:
         ).encode()
     ).decode()
     token = f"header.{payload.rstrip('=')}.signature"
-    llm = CodexResponsesLLM(model="gpt-6-astra", api_key=token)
+    llm = CodexResponsesLLM(model="gpt-6.3-astra", api_key=token)
 
-    headers = llm._build_websocket_headers()
-
-    assert headers["User-Agent"].startswith("codex_cli_rs/0.171.0 ")
+    async with llm._responses_client() as client:
+        for headers in (client.default_headers, llm._build_websocket_headers()):
+            protocol_version = headers["version"]
+            user_agent = headers["User-Agent"]
+            assert isinstance(protocol_version, str)
+            assert isinstance(user_agent, str)
+            assert Version(protocol_version) >= Version("0.177.1")
+            assert user_agent.startswith(f"codex_cli_rs/{protocol_version} ")
 
 
 def test_codexresponses_lite_adds_per_request_websocket_metadata() -> None:
@@ -2304,6 +2312,7 @@ def test_build_response_args_maps_service_tier_values(
         ("gpt-5.3-codex", None, None, "model=gpt-5.3-codex"),
         ("gpt-5.3-codex", "fast", "priority", "model=gpt-5.3-codex;tier=priority"),
         ("gpt-6.2-sol", "ultrafast", "ultrafast", "model=gpt-6.2-sol;tier=ultrafast"),
+        ("gpt-6.3-astra", "fast", "priority", "model=gpt-6.3-astra;tier=priority"),
     ],
 )
 def test_codexresponses_request_adds_routing_hint(

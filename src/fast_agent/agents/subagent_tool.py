@@ -836,20 +836,43 @@ def _create_child_session(
     task_preview: str,
 ) -> Session | None:
     """Create a child persistence target when this invocation has an active parent."""
+    parent_context = agent.context
     manager: SessionManager | None = (
-        agent.context.session_manager if agent.context is not None else None
+        parent_context.session_manager if parent_context is not None else None
     )
-    if manager is None or manager.current_session is None:
+    acp = getattr(parent_context, "acp", None) if parent_context is not None else None
+    acp_session_id = getattr(acp, "session_id", None)
+    explicit_acp_id = acp_session_id if isinstance(acp_session_id, str) and acp_session_id else None
+
+    if manager is None or (explicit_acp_id is None and manager.current_session is None):
         try:
             active_manager = get_active_session_manager()
         except RuntimeError:
             active_manager = None
-        if active_manager is not None and active_manager.current_session is not None:
+        if active_manager is not None and (
+            explicit_acp_id is not None or active_manager.current_session is not None
+        ):
             manager = active_manager
 
     if manager is None:
         return None
-    parent = manager.current_session
+    parent: Session | None = None
+    if explicit_acp_id is not None:
+        parent = manager.get_owned_session(explicit_acp_id)
+        if parent is None:
+            try:
+                parent, _created = manager.acquire_session_for_id(
+                    explicit_acp_id,
+                    activate=False,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to acquire ACP parent session for subagent child",
+                    data={"acp_session_id": explicit_acp_id, "error": str(exc)},
+                )
+                return None
+    else:
+        parent = manager.current_session
     if parent is None:
         return None
 
@@ -858,7 +881,7 @@ def _create_child_session(
         return manager.create_child_session(
             parent,
             SessionChildLinkSnapshot(
-                parent_session_id=parent.info.name,
+                parent_session_id=parent.session_id,
                 parent_agent_name=agent.name,
                 parent_tool_call_id=context.tool_use_id if context is not None else None,
             ),
@@ -869,7 +892,7 @@ def _create_child_session(
     except Exception as exc:
         logger.warning(
             "Failed to create subagent child session",
-            data={"parent_session": parent.info.name, "error": str(exc)},
+            data={"parent_session": parent.session_id, "error": str(exc)},
         )
         return None
 
@@ -877,7 +900,7 @@ def _create_child_session(
 def _child_subagent_alias(child_session: Session | None) -> str | None:
     if child_session is None:
         return None
-    alias = child_session.info.metadata.get(SUBAGENT_ALIAS_KEY)
+    alias = child_session.snapshot.metadata.extras.get(SUBAGENT_ALIAS_KEY)
     return alias if isinstance(alias, str) else None
 
 
@@ -976,7 +999,7 @@ async def _finalize_subagent_run(
                 child_name=child_name,
             )
             if child_session is not None and child_session.manager is not None:
-                child_session.manager.release_session(child_session.info.name)
+                child_session.manager.release_session(child_session)
     finally:
         progress.finish(effective_status)
     return result
@@ -1072,7 +1095,7 @@ async def _persist_subagent_run(
             logger.warning(
                 "Failed to update subagent child session status",
                 data={
-                    "session": child_session.info.name,
+                    "session": child_session.session_id,
                     "status": status,
                     "error": str(exc),
                 },
@@ -1084,7 +1107,7 @@ async def _persist_subagent_run(
         except Exception as exc:
             logger.warning(
                 "Failed to persist subagent child session",
-                data={"session": child_session.info.name, "error": str(exc)},
+                data={"session": child_session.session_id, "error": str(exc)},
             )
     elif clone is not None and child_messages and parent.subagent_trajectory_capture_enabled:
         from fast_agent.session.trajectory import TrajectoryRecord, new_trajectory_id
@@ -1180,11 +1203,11 @@ def _subagent_result_metadata(
             turn_count = len(accumulator.turns)
 
     metadata: dict[str, object] = {
-        "child_session_id": child_session.info.name if child_session is not None else None,
+        "child_session_id": child_session.session_id if child_session is not None else None,
         "child_agent_name": child_name,
         "alias": child_alias,
         "ordinal": (
-            child_session.info.metadata.get(SUBAGENT_ORDINAL_KEY)
+            child_session.snapshot.metadata.extras.get(SUBAGENT_ORDINAL_KEY)
             if child_session is not None
             else None
         ),

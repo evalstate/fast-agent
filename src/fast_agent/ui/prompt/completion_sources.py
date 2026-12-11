@@ -740,6 +740,15 @@ def _session_command_completions(
     return _subcommand_completions(partial, SESSION_COMMAND_COMPLETION_DESCRIPTIONS)
 
 
+def _previous_argument_token(argument: str) -> str:
+    tokens = argument.split()
+    if argument.endswith(" ") and tokens:
+        return tokens[-1]
+    if len(tokens) >= 2:
+        return tokens[-2]
+    return ""
+
+
 def _catalog_hint_action(
     command_name: str,
     action_name: str,
@@ -748,11 +757,34 @@ def _catalog_hint_action(
     extra_hints: tuple[tuple[str, str], ...] = (),
 ) -> MarketplaceCompletionHandler:
     def _handler(
-        _completer: "AgentCompleter",
+        completer: "AgentCompleter",
         argument: str,
         results: list[Completion],
     ) -> list[Completion]:
-        results.extend(_catalog_option_completions(command_name, action_name, argument))
+        prev_tok = _previous_argument_token(argument)
+        cur_tok = _current_argument_token(argument)
+        if command_name == "skills" and prev_tok in ("--registry", "-r"):
+            return _extend_registry_completions(
+                completer,
+                cur_tok,
+                results,
+                registry_completions=completer._complete_skill_registries(cur_tok),
+                include_paths=True,
+            )
+        if command_name == "skills" and prev_tok == "--skills-dir":
+            results.extend(completer._complete_registry_paths(cur_tok))
+            return results
+        option_completions = _catalog_option_completions(command_name, action_name, argument)
+        if (
+            completer.live_mode
+            and command_name == "skills"
+            and action_name in ("available", "search")
+        ):
+            hidden_flags = {"--page", "--limit", "--compact", "--full"}
+            option_completions = [
+                comp for comp in option_completions if comp.text not in hidden_flags
+            ]
+        results.extend(option_completions)
         if not argument:
             if signature_kind is not None:
                 results.extend(_signature_hints(signature_kind))
@@ -1182,11 +1214,16 @@ def _mcp_subcommand_completions(
     if not text_lower.startswith("/mcp "):
         return None
 
+    subcommands = (
+        {k: v for k, v in MCP_TOP_LEVEL_ACTION_DESCRIPTIONS.items() if k not in ("status", "list")}
+        if completer.live_mode
+        else MCP_TOP_LEVEL_ACTION_DESCRIPTIONS
+    )
     _parts, _remainder, results, _needs_subcommand_only = _command_completion_context(
         completer,
         command_name="mcp",
         text=text,
-        subcommands=MCP_TOP_LEVEL_ACTION_DESCRIPTIONS,
+        subcommands=subcommands,
     )
     return results
 
@@ -1520,6 +1557,59 @@ def _process_command_completions(
     )
 
 
+def _image_gen_spec_meta(spec: str) -> str:
+    prefix = spec.split(".", 1)[0].lower() if "." in spec else spec.lower()
+    backend_labels = {
+        "codexresponses": "Codex OAuth · image model",
+        "openai": "OpenAI · image model",
+        "xai": "xAI · image model",
+        "google": "Google · image model",
+    }
+    return backend_labels.get(prefix, "image model")
+
+
+def _image_gen_command_completions(
+    _completer: "AgentCompleter",
+    text: str,
+    text_lower: str,
+) -> list[Completion] | None:
+    prefix = next(
+        (
+            candidate
+            for candidate in ("/image-gen ", "/imagegen ")
+            if text_lower.startswith(candidate)
+        ),
+        None,
+    )
+    if prefix is None:
+        return None
+    partial = text[len(prefix) :].lstrip()
+    if " " in partial:
+        return []
+
+    from fast_agent.tools.image_gen import IMAGE_GEN_AUTO_SPEC, KNOWN_IMAGE_GEN_MODELS
+
+    options: dict[str, str] = {
+        IMAGE_GEN_AUTO_SPEC: "Select default image model for active credentials",
+        "off": "Disable built-in image generation tools",
+        "status": "Show current image generation model",
+    }
+    for spec in KNOWN_IMAGE_GEN_MODELS:
+        options[spec] = _image_gen_spec_meta(spec)
+
+    needle = partial.casefold()
+    return [
+        Completion(
+            cand,
+            start_position=-len(partial),
+            display=cand,
+            display_meta=meta,
+        )
+        for cand, meta in options.items()
+        if not needle or starts_with_casefold(cand, partial) or needle in cand.casefold()
+    ]
+
+
 def command_completions(
     completer: "AgentCompleter",
     text: str,
@@ -1531,6 +1621,7 @@ def command_completions(
         ...,
     ] = (
         _help_command_completions,
+        _image_gen_command_completions,
         _process_command_completions,
         _tools_command_completions,
         _history_command_completions,

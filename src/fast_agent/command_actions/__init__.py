@@ -13,6 +13,7 @@ from fast_agent.command_actions.models import (
     PluginCommandCompletion,
     PluginCommandCompletionContext,
     PluginCommandCompletionFunction,
+    TerminalInteractionUnavailable,
 )
 from fast_agent.command_actions.registry import (
     PluginCommandActionRegistry,
@@ -40,6 +41,7 @@ __all__ = [
     "PluginRuntime",
     "PluginRuntimeFacade",
     "PluginToolsState",
+    "TerminalInteractionUnavailable",
     "normalize_plugin_command_action_result",
     "parse_plugin_command_action_specs",
 ]

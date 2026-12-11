@@ -70,6 +70,16 @@ class HistoryAgent:
 
         return self.agent.ptc_enabled if isinstance(self.agent, PtcSettingProvider) else None
 
+    @property
+    def image_gen_override(self) -> str | None:
+        from fast_agent.session.snapshot import ImageGenSettingProvider
+
+        return (
+            self.agent.image_gen_override
+            if isinstance(self.agent, ImageGenSettingProvider)
+            else None
+        )
+
     def list_attached_mcp_servers(self) -> list[str]:
         list_servers = getattr(self.agent, "list_attached_mcp_servers", None)
         if callable(list_servers):

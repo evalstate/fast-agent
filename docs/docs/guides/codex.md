@@ -28,7 +28,7 @@ This starts **fast-agent** pre-configured for a Codex-style coding workflow.
 - A `dev` coding agent for interactive software work
 - A bounded rg-first search helper backed by `codexspark`
 - WebSocket-capable transport for modern Codex/OpenAI models
-- Filesystem editing tools selected for the model: GPT-6/6.1 models (Astra, Sol, Terra, Luna) default to
+- Filesystem editing tools selected for the model: GPT-6-family models (Astra, Sol, Terra, Luna) default to
   `write_text_file` plus `edit_file`; patch-oriented models use `apply_patch`
 - Preconfigured MCP targets available from `/mcp attach`
 
@@ -76,8 +76,8 @@ Device login failures do not automatically switch to browser login. Credentials
 are stored in your OS keyring, with a secure file fallback. After that you can use
 Codex OAuth model aliases such as:
 
-- `codexplan` — GPT-6-Astra with high reasoning
-- `sol` — GPT-6.1-Sol with high reasoning
+- `astra` or `codexplan` — GPT-6.3 Astra with high reasoning
+- `sol` — GPT-6.2 Sol with high reasoning
 - `terra` — GPT-6.1-Terra with high reasoning (`terra56` retains GPT-5.6-Terra)
 - `luna` — GPT-6-Luna with high reasoning
 

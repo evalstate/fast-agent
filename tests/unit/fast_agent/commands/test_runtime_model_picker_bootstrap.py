@@ -40,7 +40,7 @@ from fast_agent.config import Settings
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.llm.provider_types import Provider
 from fast_agent.session import SessionCheckpointBusyError
-from fast_agent.ui.model_picker import ModelPickerResult
+from fast_agent.ui.live.model_picker_sheet import ModelPickerOutcome
 from fast_agent.ui.model_picker_common import (
     LLAMACPP_PROVIDER_KEY,
     ProviderActivation,
@@ -53,16 +53,12 @@ def _picker_result(
     provider: str = "overlays",
     selected_model: str = "haikutiny",
     resolved_model: str | None = "haikutiny",
-    provider_available: bool = True,
     activation_action: ProviderActivation | None = None,
-) -> ModelPickerResult:
-    return ModelPickerResult(
+) -> ModelPickerOutcome:
+    return ModelPickerOutcome(
         provider=provider,
-        provider_available=provider_available,
         selected_model=selected_model,
         resolved_model=resolved_model,
-        source="curated",
-        refer_to_docs=False,
         activation_action=activation_action,
     )
 
@@ -126,19 +122,21 @@ def _read_saved_last_used(config_path: Path) -> str | None:
 
 def _seed_session_model(home: Path, session_id: str, model_spec: str) -> None:
     from fast_agent.session.session_manager import SessionManager
-    from fast_agent.session.snapshot import SessionAgentSnapshot, snapshot_from_session_info
+    from fast_agent.session.snapshot import SessionAgentSnapshot, SessionSnapshot
 
     manager = SessionManager(home_override=home)
     session = manager.create_session_with_id(session_id)
     history_file = "history_agent.json"
     (session.directory / history_file).write_text("[]", encoding="utf-8")
-    snapshot = snapshot_from_session_info(session.info)
-    snapshot.continuation.active_agent = "agent"
-    snapshot.continuation.agents["agent"] = SessionAgentSnapshot(
-        history_file=history_file,
-        model_spec=model_spec,
-    )
-    session._save_snapshot(snapshot)
+
+    def _patch(snapshot: SessionSnapshot) -> None:
+        snapshot.continuation.active_agent = "agent"
+        snapshot.continuation.agents["agent"] = SessionAgentSnapshot(
+            history_file=history_file,
+            model_spec=model_spec,
+        )
+
+    session.patch_snapshot(_patch)
     manager.close()
 
 
@@ -469,12 +467,12 @@ async def test_select_model_from_picker_preserves_overlay_token_when_resolved_mo
 ) -> None:
     request = _make_request()
 
-    async def fake_run_model_picker_async(**_kwargs: Any) -> ModelPickerResult:
+    async def fake_run_startup_model_picker(**_kwargs: Any) -> ModelPickerOutcome:
         return _picker_result()
 
     monkeypatch.setattr(
-        "fast_agent.ui.model_picker.run_model_picker_async",
-        fake_run_model_picker_async,
+        "fast_agent.ui.live.startup_model_picker.run_startup_model_picker",
+        fake_run_startup_model_picker,
     )
 
     assert await _select_model_from_picker(request, config_payload={}) == "haikutiny"
@@ -498,10 +496,9 @@ async def test_select_model_from_picker_handles_expired_oauth_provider(
     refreshes = 0
     logins = 0
 
-    async def fake_run_model_picker_async(**_kwargs: Any) -> ModelPickerResult:
+    async def fake_run_startup_model_picker(**_kwargs: Any) -> ModelPickerOutcome:
         return _picker_result(
             provider=Provider.XAI.config_name,
-            provider_available=False,
             selected_model="xai.grok-4",
             resolved_model="xai.grok-4",
             activation_action=ProviderActivation(Provider.XAI),
@@ -523,8 +520,8 @@ async def test_select_model_from_picker_handles_expired_oauth_provider(
         login=login,
     )
     monkeypatch.setattr(
-        "fast_agent.ui.model_picker.run_model_picker_async",
-        fake_run_model_picker_async,
+        "fast_agent.ui.live.startup_model_picker.run_startup_model_picker",
+        fake_run_startup_model_picker,
     )
     monkeypatch.setattr(
         "fast_agent.auth.providers.get_oauth_provider",
@@ -549,13 +546,13 @@ async def test_select_model_from_picker_passes_config_start_path(
     request = _make_request(config_path=str(config_path))
     captured_kwargs: dict[str, object] = {}
 
-    async def fake_run_model_picker_async(**kwargs: Any) -> ModelPickerResult:
+    async def fake_run_startup_model_picker(**kwargs: Any) -> ModelPickerOutcome:
         captured_kwargs.update(kwargs)
         return _picker_result()
 
     monkeypatch.setattr(
-        "fast_agent.ui.model_picker.run_model_picker_async",
-        fake_run_model_picker_async,
+        "fast_agent.ui.live.startup_model_picker.run_startup_model_picker",
+        fake_run_startup_model_picker,
     )
 
     selected = await _select_model_from_picker(request, config_payload={})
@@ -571,7 +568,7 @@ async def test_select_model_from_picker_can_import_llamacpp_overlay(
     request = _make_request()
     captured_import_kwargs: dict[str, object] = {}
 
-    async def fake_run_model_picker_async(**_kwargs: Any) -> ModelPickerResult:
+    async def fake_run_startup_model_picker(**_kwargs: Any) -> ModelPickerOutcome:
         return _picker_result(
             provider=LLAMACPP_PROVIDER_KEY,
             selected_model="llamacpp.__import__",
@@ -583,8 +580,8 @@ async def test_select_model_from_picker_can_import_llamacpp_overlay(
         return "llamacpp-qwen"
 
     monkeypatch.setattr(
-        "fast_agent.ui.model_picker.run_model_picker_async",
-        fake_run_model_picker_async,
+        "fast_agent.ui.live.startup_model_picker.run_startup_model_picker",
+        fake_run_startup_model_picker,
     )
     monkeypatch.setattr(
         "fast_agent.cli.commands.model.import_llamacpp_overlay_from_default_url",
