@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 import yaml
@@ -46,6 +46,7 @@ from fast_agent.ui.model_picker_common import (
     ProviderActivation,
     normalize_generic_model_spec,
 )
+from fast_agent.ui.model_picker_state import ModelPickerResult, StartupSession
 
 
 def _picker_result(
@@ -72,6 +73,8 @@ def _make_request(
     card_tools: list[str] | None = None,
     resume: str | None = None,
     force_model_picker: bool = False,
+    live: bool | None = None,
+    live_mode: Literal["fullscreen", "scrollback"] | None = None,
     home: Path | None = None,
     no_home: bool = False,
 ) -> AgentRunRequest:
@@ -107,6 +110,8 @@ def _make_request(
         reload=False,
         watch=False,
         force_model_picker=force_model_picker,
+        live=live,
+        live_mode=live_mode,
     )
 
 
@@ -462,10 +467,96 @@ async def test_force_model_picker_errors_without_tty(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("live", "live_mode", "configured", "expected"),
+    [
+        (None, None, {}, "inline"),
+        (None, None, {"live": True}, "sheet"),
+        (False, None, {"live": True}, "inline"),
+        (True, None, {"live": False}, "sheet"),
+        (None, "scrollback", {"live": True}, "inline"),
+        (True, None, {"live_mode": "stream"}, "inline"),
+        (None, "fullscreen", {"live_mode": "scrollback"}, "sheet"),
+    ],
+)
+async def test_startup_picker_matches_interactive_renderer(
+    monkeypatch: pytest.MonkeyPatch,
+    live: bool | None,
+    live_mode: Literal["fullscreen", "scrollback"] | None,
+    configured: dict[str, object],
+    expected: str,
+) -> None:
+    request = _make_request(live=live, live_mode=live_mode)
+    monkeypatch.setenv("TERM", "xterm-256color")
+
+    async def inline(**_kwargs: Any) -> ModelPickerResult:
+        return ModelPickerResult(
+            provider="overlays",
+            provider_available=True,
+            selected_model="inline",
+            resolved_model="inline",
+            source="curated",
+            refer_to_docs=False,
+        )
+
+    async def sheet(**_kwargs: Any) -> ModelPickerOutcome:
+        return _picker_result(resolved_model="sheet")
+
+    monkeypatch.setattr("fast_agent.ui.model_picker.run_model_picker_async", inline)
+    monkeypatch.setattr("fast_agent.ui.live.startup_model_picker.run_startup_model_picker", sheet)
+
+    assert await _select_model_from_picker(request, config_payload={"tui": configured}) == expected
+
+
+@pytest.mark.asyncio
+async def test_startup_picker_resume_uses_displayed_session_not_latest_or_last_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "fast-agent.yaml"
+    config.write_text("model_references:\n  system:\n    last_used: playback\n", encoding="utf-8")
+    _seed_session_model(tmp_path, "session-first", "passthrough")
+    request = _make_request(
+        home=tmp_path, config_path=str(config), force_model_picker=True, live=True
+    )
+    _set_tty(monkeypatch, is_tty=True)
+    monkeypatch.setattr(config_module, "_settings", None)
+
+    async def choose_resume(**kwargs: Any) -> StartupSession:
+        session = kwargs["load_session"]()
+        assert session.session_id == "session-first"
+        _seed_session_model(tmp_path, "session-newer", "other-model")
+        return session
+
+    monkeypatch.setattr(
+        "fast_agent.ui.live.startup_model_picker.run_startup_model_picker", choose_resume
+    )
+    assert await _select_startup_model_if_needed(request) == "session resumption"
+    assert request.resume == "session-first"
+    assert request.model == "passthrough"
+    assert request.force_model_picker is False
+    assert _read_saved_last_used(config) == "playback"
+
+
+@pytest.mark.asyncio
+async def test_startup_picker_omits_resume_without_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def choose_model(**kwargs: Any) -> ModelPickerOutcome:
+        assert kwargs["load_session"] is None
+        return _picker_result()
+
+    monkeypatch.setattr(
+        "fast_agent.ui.live.startup_model_picker.run_startup_model_picker", choose_model
+    )
+    request = _make_request(no_home=True, live=True)
+    assert await _select_model_from_picker(request, config_payload={}) == "haikutiny"
+
+
+@pytest.mark.asyncio
 async def test_select_model_from_picker_preserves_overlay_token_when_resolved_model_is_present(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    request = _make_request()
+    request = _make_request(live=True)
 
     async def fake_run_startup_model_picker(**_kwargs: Any) -> ModelPickerOutcome:
         return _picker_result()
@@ -492,7 +583,7 @@ async def test_select_model_from_picker_handles_expired_oauth_provider(
     expected_refreshes: int,
     expected_logins: int,
 ) -> None:
-    request = _make_request()
+    request = _make_request(live=True)
     refreshes = 0
     logins = 0
 
@@ -543,7 +634,7 @@ async def test_select_model_from_picker_passes_config_start_path(
     config_path = tmp_path / "project" / "fast-agent.yaml"
     config_path.parent.mkdir(parents=True)
     config_path.write_text("default_model: haikutiny\n", encoding="utf-8")
-    request = _make_request(config_path=str(config_path))
+    request = _make_request(config_path=str(config_path), live=True)
     captured_kwargs: dict[str, object] = {}
 
     async def fake_run_startup_model_picker(**kwargs: Any) -> ModelPickerOutcome:
@@ -565,7 +656,7 @@ async def test_select_model_from_picker_passes_config_start_path(
 async def test_select_model_from_picker_can_import_llamacpp_overlay(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    request = _make_request()
+    request = _make_request(live=True)
     captured_import_kwargs: dict[str, object] = {}
 
     async def fake_run_startup_model_picker(**_kwargs: Any) -> ModelPickerOutcome:

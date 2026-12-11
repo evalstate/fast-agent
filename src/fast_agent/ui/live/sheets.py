@@ -146,9 +146,12 @@ class WorkbenchSheetWidget(Widget):
     }
     """
 
-    def __init__(self, host: SheetHost[Any], *, id: str | None = None) -> None:
+    def __init__(
+        self, host: SheetHost[Any], *, id: str | None = None, reserved_rows: int = 6
+    ) -> None:
         super().__init__(id=id or f"workbench-sheet-{next(_SHEET_WIDGET_SEQ)}")
         self.host = host
+        self._reserved_rows = reserved_rows
 
     def compose(self) -> ComposeResult:
         yield _SheetBodyStatic(self._build_sheet_content(), classes="wb-sheet-body")
@@ -173,9 +176,7 @@ class WorkbenchSheetWidget(Widget):
         self.host.set_viewport_cols(cols)
         frame = self.host.frame()
         cap = 26 if frame.tall else 18
-        # Standalone sheets have no transcript or status bar to leave visible.
-        reserved = 6 if self.styles.is_docked else 2
-        max_rows = min(cap, max(5, app_h - reserved))
+        max_rows = min(cap, max(5, app_h - self._reserved_rows))
         lines = layout_frame(frame, cols, max_rows)
         self.host.note_rendered_rows(len(lines), cols=cols, max_rows=max_rows)
         out = Text()

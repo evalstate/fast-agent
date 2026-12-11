@@ -24,10 +24,22 @@ when no model resolves from an AgentCard, `--model`, `default_model`, or
 `FAST_AGENT_MODEL`. The picker is not used for `--resume`; the saved session
 model is restored.
 
-Use `fast-agent go --model` to open the picker explicitly. It uses the same
-sheet as `Ctrl+X m` in live mode. Switch providers with `←`/`→` or `Tab`,
-type to filter models, and press `Enter` to select. `?` toggles details,
-`Ctrl+G` opens custom model entry, and `Esc` clears the filter or cancels.
+Use `fast-agent go --model` to open the picker explicitly.
+
+- In full-screen live mode (`--live-mode fullscreen`), the picker opens as the
+  same bottom sheet as `Ctrl+X m`. Switch providers with `←`/`→` or `Tab`,
+  type to filter models, and press `Enter` to select. `?` toggles details,
+  `Ctrl+G` opens custom model entry, and `Esc` clears the filter or cancels.
+  Each model shows its active context window when known. On supported models,
+  `Alt+C` toggles long context before selection. Details show the larger window
+  available; using it may increase costs.
+  The last-used model starts selected. If a previous session is available,
+  press `↑` from the first model with an empty filter, then `Enter` to resume it,
+  or press `Ctrl+R` directly. `↓` or `Esc` returns from Resume to the model list.
+  Resuming restores the session's saved model, not the highlighted model.
+- With `--no-live` or `--live-mode scrollback`, the picker opens inline,
+  preserving terminal history. Use `Tab` to switch between providers and
+  models, `↑`/`↓` to move, `Enter` to select, and `q` to cancel.
 
 <div
   class="fa-terminal-demo"

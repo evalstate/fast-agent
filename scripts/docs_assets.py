@@ -65,7 +65,7 @@ def _tui_shell_scenario() -> TerminalCastScenario:
 
 
 def _model_picker_scenario() -> TerminalCastScenario:
-    command = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_COMMAND", "fast-agent go")
+    command = os.environ.get("FAST_AGENT_MODEL_PICKER_DEMO_COMMAND", "fast-agent go --live --model")
     return TerminalCastScenario(
         name="model-picker",
         title="fast-agent model picker",
