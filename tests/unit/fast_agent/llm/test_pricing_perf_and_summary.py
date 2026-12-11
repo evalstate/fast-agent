@@ -727,7 +727,7 @@ def test_hc_child_ledgers_are_named_cached_and_priced(
     child = manager.create_child_session(
         parent,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="lead",
             tool_name="hc",
             hc_terminal_id="t9",
@@ -756,7 +756,7 @@ def test_hc_child_ledgers_are_named_cached_and_priced(
     [again] = collect_hc_child_ledger_snapshots(manager, parent=parent, parent_agent_name="lead")
     assert collect_hc_child_ledger_snapshots(manager, parent=parent, parent_agent_name="x") == ()
 
-    assert (ledger.child_session_id, ledger.display_name) == (child.info.name, "reviewer")
+    assert (ledger.child_session_id, ledger.display_name) == (child.session_id, "reviewer")
     assert [attempt.prompt.total for attempt in ledger.attempts] == [1000]
     assert again.attempts == ledger.attempts
     assert len(parses) == 1  # unchanged file is not re-parsed

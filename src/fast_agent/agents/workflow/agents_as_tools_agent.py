@@ -251,6 +251,7 @@ if TYPE_CHECKING:
     from fast_agent.llm.request_params import ToolResultMode
     from fast_agent.mcp.definition_tags import PreparedToolTagContext
     from fast_agent.session.session_manager import Session, SessionManager
+    from fast_agent.session.snapshot import SessionSnapshot
 
 logger = get_logger(__name__)
 
@@ -1130,7 +1131,7 @@ class AgentsAsToolsAgent(McpAgent):
                 session,
                 TrajectoryRecord(
                     trajectory_id=new_trajectory_id(),
-                    session_id=session.info.name,
+                    session_id=session.session_id,
                     parent_agent_name=self.name,
                     agent_name=instance_name,
                     template_agent_name=child.name,
@@ -1202,8 +1203,12 @@ class AgentsAsToolsAgent(McpAgent):
         )
         if current_context is not None and current_context.config is not None:
             app_name = getattr(current_context.config, "name", None)
-            if app_name:
-                identity.session.info.metadata.setdefault("application", app_name)
+            if app_name and "application" not in identity.session.snapshot.metadata.extras:
+
+                def _set_application(snap: SessionSnapshot) -> None:
+                    snap.metadata.extras.setdefault("application", app_name)
+
+                identity.session.patch_snapshot(_set_application)
         return identity.session
 
     def _load_history_into_clone(

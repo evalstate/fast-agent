@@ -602,7 +602,7 @@ async def test_session_restores_original_routes_and_reports_missing_tools(
     manager = SessionManager(cwd=tmp_path, home_override=tmp_path, respect_env_override=False)
     session = manager.create_session()
     await session.save_history(harness.agent)
-    fork = manager.fork_session(session.info.name)
+    fork = manager.fork_session(session.session_id)
     assert fork is not None
 
     async with _running() as resumed:

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.session.atomic_io import atomic_write_json
 
 logger = get_logger(__name__)
 
@@ -118,24 +119,13 @@ def write_terminal_pointer(pointer: HcTerminalPointer) -> Path | None:
         "session_dir": str(pointer.session_dir.resolve()),
         "agent_name": pointer.agent_name,
     }
-    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     try:
-        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        if os.name == "posix":
-            try:
-                os.chmod(tmp_path, 0o600)
-            except OSError:
-                pass
-        os.replace(tmp_path, target)
+        atomic_write_json(target, payload, indent=2, mode=0o600)
         return target
     except OSError as exc:
         logger.debug(
             "Failed to write hc terminal pointer", data={"path": str(target), "error": str(exc)}
         )
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         return None
 
 

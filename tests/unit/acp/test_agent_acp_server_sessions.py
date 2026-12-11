@@ -24,9 +24,10 @@ from fast_agent.session import (
     SessionAgentSnapshot,
     SessionContinuationSnapshot,
     SessionHydrationResult,
+    SessionMetadataSnapshot,
     SessionSnapshot,
+    StoredSession,
 )
-from fast_agent.session.session_manager import SessionInfo
 from fast_agent.types import PromptMessageExtended
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
@@ -164,9 +165,43 @@ def _hydration_result(
     )
 
 
-def _persisted(label: str | None = None, **metadata: Any) -> SimpleNamespace:
+@dataclass(frozen=True, slots=True)
+class _LabeledStoredSession(StoredSession):
+    label: str | None = None
+
+
+def _stored_session(
+    name: str,
+    *,
+    last_activity: datetime | None = None,
+    cwd: str | None = None,
+    title: str | None = None,
+    label: str | None = None,
+    **extras: Any,
+) -> _LabeledStoredSession:
+    now = datetime(2026, 1, 1, 12, 0, 0)
+    snapshot = SessionSnapshot(
+        session_id=name,
+        created_at=now,
+        last_activity=last_activity or now,
+        metadata=SessionMetadataSnapshot(title=title, extras=extras),
+        continuation=SessionContinuationSnapshot(cwd=cwd),
+    )
+    return _LabeledStoredSession(
+        directory=Path("/workspace/.fast-agent/sessions") / name,
+        snapshot=snapshot,
+        label=label,
+    )
+
+
+def _persisted(
+    label: str | None = None,
+    *,
+    last_activity: datetime | None = None,
+    **metadata: Any,
+) -> _LabeledStoredSession:
     """A persisted session as returned by a session manager lookup."""
-    return SimpleNamespace(label=label, info=SimpleNamespace(metadata=metadata))
+    return _stored_session("s-1", last_activity=last_activity, label=label, **metadata)
 
 
 class _SessionStore:
@@ -177,7 +212,7 @@ class _SessionStore:
         workspace: Path = Path("/workspace"),
         *,
         session: Any = None,
-        sessions: list[SessionInfo] | None = None,
+        sessions: list[StoredSession] | None = None,
         base_dir: Path | None = None,
     ) -> None:
         self.workspace_dir = workspace
@@ -188,14 +223,14 @@ class _SessionStore:
     def resolve_session_name(self, name: str) -> str:
         return name
 
-    def get_session(self, name: str) -> Any:
+    def read_session(self, name: str) -> Any:
         assert name == "s-1"
         return self.session
 
     def load_session(self, name: str) -> Any:
-        return self.get_session(name)
+        return self.read_session(name)
 
-    def list_sessions(self) -> list[SessionInfo]:
+    def list_sessions(self) -> list[StoredSession]:
         return self.sessions
 
 
@@ -493,15 +528,6 @@ async def test_load_session_caches_prompt_only_when_hydrator_restored_it(
     assert harness.session_state.resolved_instructions["main"] == expected_instruction
 
 
-def _session_info(
-    name: str, *, last_activity: datetime | None = None, **metadata: Any
-) -> SessionInfo:
-    now = datetime(2026, 1, 1, 12, 0, 0)
-    return SessionInfo(
-        name=name, created_at=now, last_activity=last_activity or now, metadata=metadata
-    )
-
-
 def _patch_session_managers(
     monkeypatch: pytest.MonkeyPatch, server: AgentACPServer, request_store: Any, app_store: Any
 ) -> list[tuple[Any, Any, bool]]:
@@ -525,10 +551,10 @@ async def test_list_sessions_keeps_legacy_sessions_when_cwd_matches(
 ) -> None:
     server = _build_server(_build_instance(["main"]))
     workspace = tmp_path / "workspace"
-    sessions = [
-        _session_info("legacy"),
-        _session_info("explicit", cwd=str(workspace.resolve())),
-        _session_info("other", cwd=str((tmp_path / "other").resolve())),
+    sessions: list[StoredSession] = [
+        _stored_session("legacy"),
+        _stored_session("explicit", cwd=str(workspace.resolve())),
+        _stored_session("other", cwd=str((tmp_path / "other").resolve())),
     ]
 
     class _LegacyManager:
@@ -536,7 +562,7 @@ async def test_list_sessions_keeps_legacy_sessions_when_cwd_matches(
 
         base_dir = workspace / ".fast-agent" / "sessions"
 
-        def list_sessions(self) -> list[SessionInfo]:
+        def list_sessions(self) -> list[StoredSession]:
             return sessions
 
     manager = _LegacyManager()
@@ -562,8 +588,8 @@ async def test_list_sessions_uses_manager_workspace_for_legacy_sessions(
         workspace,
         base_dir=tmp_path / "custom-env" / "sessions",
         sessions=[
-            _session_info("legacy"),
-            _session_info("other", cwd=str((tmp_path / "other").resolve())),
+            _stored_session("legacy"),
+            _stored_session("other", cwd=str((tmp_path / "other").resolve())),
         ],
     )
     _patch_session_managers(monkeypatch, server, manager, manager)
@@ -582,7 +608,7 @@ async def test_list_sessions_uses_request_cwd_for_session_manager(
     server = _build_server(_build_instance(["main"]))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    manager = _SessionStore(workspace, sessions=[_session_info("workspace-session")])
+    manager = _SessionStore(workspace, sessions=[_stored_session("workspace-session")])
     manager_calls = _patch_session_managers(monkeypatch, server, manager, manager)
 
     response = await server.list_sessions(cwd=str(workspace))
@@ -603,10 +629,7 @@ async def test_load_session_prefers_workspace_duplicate_session_across_stores(
     workspace.mkdir()
 
     def store(label: str, last_activity: datetime, **metadata: Any) -> _SessionStore:
-        session = SimpleNamespace(
-            label=label,
-            info=SimpleNamespace(metadata=metadata, last_activity=last_activity),
-        )
+        session = _persisted(label, last_activity=last_activity, **metadata)
         return _SessionStore(workspace, session=session, base_dir=workspace / f"{label}-sessions")
 
     harness = _load_harness(
@@ -634,16 +657,18 @@ async def test_load_session_marks_selected_manager_session_current(
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     now = datetime.now()
-    candidate_session = SimpleNamespace(
-        info=SessionInfo(
-            name="s-1",
-            created_at=now,
-            last_activity=now,
-            metadata={"cwd": str(workspace.resolve())},
-        ),
+    candidate_session = _stored_session(
+        "s-1",
+        last_activity=now,
+        cwd=str(workspace.resolve()),
         label="candidate",
     )
-    loaded_session = SimpleNamespace(info=candidate_session.info, label="loaded")
+    loaded_session = _stored_session(
+        "s-1",
+        last_activity=now,
+        cwd=str(workspace.resolve()),
+        label="loaded",
+    )
 
     class _CurrentSessionStore(_SessionStore):
         current_session: Any = None
@@ -675,14 +700,14 @@ async def test_list_sessions_prefers_workspace_duplicate_session_across_stores(
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     cwd = str(workspace.resolve())
-    workspace_session = _session_info(
+    workspace_session = _stored_session(
         "s-1", last_activity=datetime(2024, 1, 1, 10, 0, 0), cwd=cwd, title="Workspace copy"
     )
-    app_session = _session_info(
+    app_session = _stored_session(
         "s-1", last_activity=datetime(2024, 1, 1, 11, 0, 0), cwd=cwd, title="App copy"
     )
 
-    def store(label: str, session: SessionInfo) -> _SessionStore:
+    def store(label: str, session: StoredSession) -> _SessionStore:
         return _SessionStore(
             workspace, base_dir=workspace / f"{label}-sessions", sessions=[session]
         )
@@ -696,7 +721,7 @@ async def test_list_sessions_prefers_workspace_duplicate_session_across_stores(
     assert len(response.sessions) == 1
     assert response.sessions[0].session_id == "s-1"
     assert response.sessions[0].title == "Workspace copy"
-    assert response.sessions[0].updated_at == workspace_session.last_activity.isoformat()
+    assert response.sessions[0].updated_at == workspace_session.snapshot.last_activity.isoformat()
 
 
 @pytest.mark.asyncio
@@ -717,10 +742,10 @@ async def test_load_session_falls_back_to_app_store(
     other_workspace = tmp_path / "other"
     other_workspace.mkdir()
     workspace_session = _persisted(cwd=str(other_workspace.resolve())) if workspace_hit else None
-    app_metadata = {"cwd": str(workspace.resolve())} if workspace_hit else {}
+    app_cwd = str(workspace.resolve()) if workspace_hit else None
     harness = _load_harness(
         request_store=_SessionStore(workspace, session=workspace_session),
-        app_store=_SessionStore(tmp_path / "server", session=_persisted("app", **app_metadata)),
+        app_store=_SessionStore(tmp_path / "server", session=_persisted("app", cwd=app_cwd)),
         expected_cwd=str(workspace.resolve()),
     )
     harness.install(monkeypatch)
@@ -751,7 +776,7 @@ async def test_load_session_rejects_noncanonical_identifier(
             requested_ids.append(name)
             return "s-1"
 
-        def get_session(self, name: str) -> Any:
+        def read_session(self, name: str) -> Any:
             assert name == "1"
             return None
 

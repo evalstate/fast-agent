@@ -3740,3 +3740,243 @@ async def test_nav_lowlight_and_multiline_prompt_glyph() -> None:
     session = StreamSession(store=store, reducer=reducer, initial_multiline=True)
     lines = session._build_composer_lines()
     assert any(UNICODE_GLYPHS.prompt_multiline in ln[0] for ln in lines)
+
+
+@pytest.mark.asyncio
+async def test_idle_slash_modal_sheet_remains_interactive_and_serializes_wake() -> None:
+    """Idle slash opening a modal sheet holds TurnOwner, stays interactive, and drains wakes after close."""
+    from fast_agent.ui.live.command_io import LiveSlashOutcome
+    from fast_agent.ui.live.sheet_host import ListItem, ListSheet
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    sent: list[object] = []
+    sheet_opened = asyncio.Event()
+    picked: list[object] = []
+
+    async def fake_send(payload: object, _agent: str) -> None:
+        sent.append(payload)
+
+    app = WorkbenchApp(send_func=fake_send, reducer=reducer, store=store, default_agent="dev")
+
+    async def fake_invoke_slash(*args: Any, **kwargs: Any) -> LiveSlashOutcome:
+        del args
+        io = kwargs["command_io"]
+        sheet = ListSheet(
+            "Pick One",
+            [ListItem(key="alpha", label="Alpha", value="alpha")],
+        )
+        sheet_opened.set()
+        picked.append(await io.run_sheet(sheet))
+        return LiveSlashOutcome(handled=True)
+
+    app.controller._invoke_slash_command = fake_invoke_slash  # type: ignore[method-assign]
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        app._submit_text_direct("/pick")
+        await asyncio.wait_for(sheet_opened.wait(), timeout=2.0)
+        await pilot.pause(0.05)
+
+        assert app.is_turn_active is True
+        assert app._open_sheet() is not None
+
+        app.dispatch_wake_payload("wake-after-sheet")
+        await pilot.pause(0.05)
+        assert sent == []
+
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+
+        assert picked == ["alpha"]
+        assert app._open_sheet() is None
+        assert sent == ["wake-after-sheet"]
+
+
+@pytest.mark.asyncio
+async def test_idle_slash_requeue_text_and_should_exit_through_turn_owner() -> None:
+    """Idle slash commands routed through TurnOwner honor requeue_text and should_exit."""
+    from fast_agent.ui.live.command_io import LiveSlashOutcome
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    sent: list[object] = []
+
+    async def fake_send(payload: object, _agent: str) -> None:
+        sent.append(payload)
+
+    app = WorkbenchApp(send_func=fake_send, reducer=reducer, store=store, default_agent="dev")
+
+    async def fake_invoke_slash(raw_cmd: str, *args: Any, **kwargs: Any) -> LiveSlashOutcome:
+        del args, kwargs
+        if raw_cmd == "/requeue":
+            return LiveSlashOutcome(handled=True, requeue_text="hello from requeue")
+        if raw_cmd == "/quit":
+            return LiveSlashOutcome(handled=True, should_exit=True)
+        return LiveSlashOutcome(handled=True)
+
+    app.controller._invoke_slash_command = fake_invoke_slash  # type: ignore[method-assign]
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        app._submit_text_direct("/requeue")
+        await pilot.pause(0.2)
+        assert sent == ["hello from requeue"]
+
+        app._submit_text_direct("/quit")
+        await pilot.pause(0.2)
+        assert app._stopping is True
+
+
+@pytest.mark.asyncio
+async def test_shortcuts_overlay_async_click_closes_overlay() -> None:
+    """Clicking the shortcuts overlay closes it cleanly via async _on_click."""
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("?")
+        await pilot.pause()
+        assert app.shortcuts_open is True
+
+        await pilot.click("#shortcuts-overlay")
+        await pilot.pause()
+        assert app.shortcuts_open is False
+
+
+@pytest.mark.asyncio
+async def test_plugin_shortcut_idle_serializes_through_turn_owner_and_preserves_mid_turn_immediate() -> (
+    None
+):
+    """Idle plugin shortcuts route through TurnOwner; mid-turn immediate shortcuts stay immediate."""
+    from fast_agent.ui.live.command_io import LiveSlashOutcome
+    from fast_agent.ui.live.plugin_keymap import PluginKeyBinding, PluginKeymap
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    events_log: list[tuple[str, object, bool | None]] = []
+    session_started = asyncio.Event()
+    release_session = asyncio.Event()
+    turn_started = asyncio.Event()
+    release_turn = asyncio.Event()
+    detail_ran = asyncio.Event()
+
+    async def fake_send(payload: object, _agent: str) -> None:
+        if payload == "blocking-turn":
+            turn_started.set()
+            await release_turn.wait()
+        events_log.append(("send", payload, None))
+
+    keymap = PluginKeymap(
+        bindings=(
+            PluginKeyBinding(command="/session resume", spec_key="f7", sequence=("f7",)),
+            PluginKeyBinding(command="/detail", spec_key="f8", sequence=("f8",)),
+        )
+    )
+    app = WorkbenchApp(
+        send_func=fake_send,
+        reducer=reducer,
+        store=store,
+        default_agent="dev",
+        plugin_keymap=keymap,
+    )
+
+    async def fake_invoke_slash(raw_cmd: str, *args: Any, **kwargs: Any) -> LiveSlashOutcome:
+        del args
+        is_active = bool(kwargs.get("is_turn_active", False))
+        if raw_cmd == "/session resume":
+            session_started.set()
+            await release_session.wait()
+            events_log.append(("slash", raw_cmd, is_active))
+            return LiveSlashOutcome(handled=True)
+        if raw_cmd == "/detail":
+            events_log.append(("slash", raw_cmd, is_active))
+            detail_ran.set()
+            return LiveSlashOutcome(handled=True)
+        return LiveSlashOutcome(handled=True)
+
+    app.controller._invoke_slash_command = fake_invoke_slash  # type: ignore[method-assign]
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.press("f7")
+        await asyncio.wait_for(session_started.wait(), timeout=2.0)
+        await pilot.pause(0.05)
+
+        assert app.is_turn_active is True
+
+        app.dispatch_wake_payload("wake-after-shortcut")
+        await pilot.pause(0.05)
+        assert events_log == []
+
+        release_session.set()
+        await pilot.pause(0.2)
+
+        assert events_log == [
+            ("slash", "/session resume", False),
+            ("send", "wake-after-shortcut", None),
+        ]
+        assert app.is_turn_active is False
+
+        # Mid-turn immediate plugin shortcut still runs immediately while a turn is active.
+        app._submit_text_direct("blocking-turn")
+        await asyncio.wait_for(turn_started.wait(), timeout=2.0)
+        assert app.is_turn_active is True
+
+        await pilot.press("f8")
+        await asyncio.wait_for(detail_ran.wait(), timeout=2.0)
+        assert ("slash", "/detail", True) in events_log
+
+        release_turn.set()
+        await pilot.pause(0.2)
+        assert ("send", "blocking-turn", None) in events_log
+
+
+@pytest.mark.asyncio
+async def test_idle_model_picker_shortcut_serializes_wake_through_turn_owner() -> None:
+    """Opening the model picker shortcut while idle holds TurnOwner and queues wakes."""
+    from fast_agent.ui.live.command_io import LiveSlashOutcome
+    from fast_agent.ui.live.sheet_host import ListItem, ListSheet
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    sent: list[object] = []
+    sheet_opened = asyncio.Event()
+    commands_seen: list[str] = []
+
+    async def fake_send(payload: object, _agent: str) -> None:
+        sent.append(payload)
+
+    app = WorkbenchApp(send_func=fake_send, reducer=reducer, store=store, default_agent="dev")
+
+    async def fake_invoke_slash(raw_cmd: str, *args: Any, **kwargs: Any) -> LiveSlashOutcome:
+        del args
+        commands_seen.append(raw_cmd)
+        io = kwargs["command_io"]
+        sheet = ListSheet(
+            "Models",
+            [ListItem(key="m1", label="Model 1", value="m1")],
+        )
+        sheet_opened.set()
+        await io.run_sheet(sheet)
+        return LiveSlashOutcome(handled=True)
+
+    app.controller._invoke_slash_command = fake_invoke_slash  # type: ignore[method-assign]
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.action_open_model_picker()
+        await asyncio.wait_for(sheet_opened.wait(), timeout=2.0)
+        await pilot.pause(0.05)
+
+        assert commands_seen == ["/models"]
+        assert app.is_turn_active is True
+        assert app._open_sheet() is not None
+
+        app.dispatch_wake_payload("wake-after-model-picker")
+        await pilot.pause(0.05)
+        assert sent == []
+
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+
+        assert app._open_sheet() is None
+        assert sent == ["wake-after-model-picker"]

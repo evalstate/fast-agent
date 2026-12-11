@@ -737,20 +737,18 @@ class SlashCommandHandler:
         manager = agent_context.session_manager if agent_context else None
         if manager is None:
             raise RuntimeError("ACP slash command session update has no active session manager.")
-        session = manager.current_session
-        if session is None or session.info.name != self.session_id:
-            session = manager.get_session(self.session_id)
-        if session is None:
+        target = manager.get_owned_session(self.session_id) or manager.read_session(self.session_id)
+        if target is None:
             return
 
-        title = extract_session_title(session.info.metadata)
+        title = extract_session_title(target)
         if title is None:
             return
 
         try:
             await self._acp_context.send_session_info_update(
                 title=title,
-                updated_at=session.info.last_activity.isoformat(),
+                updated_at=target.snapshot.last_activity.isoformat(),
             )
         except Exception as exc:
             self._logger.debug(
@@ -851,7 +849,10 @@ class SlashCommandHandler:
 
         session_manager = command_context.resolve_session_manager()
         parent_session = (
-            session_manager.get_session(self.session_id)
+            (
+                session_manager.get_owned_session(self.session_id)
+                or session_manager.read_session(self.session_id)
+            )
             if session_manager is not None and self.session_id
             else None
         )

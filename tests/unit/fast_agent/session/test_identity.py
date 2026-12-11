@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 from fast_agent.session.identity import (
@@ -8,6 +7,8 @@ from fast_agent.session.identity import (
     normalize_session_store_scope,
     resolve_session_for_save,
 )
+from fast_agent.session.session_manager import HandleState
+from fast_agent.session.snapshot import SessionSnapshot, seed_session_snapshot
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -17,43 +18,57 @@ if TYPE_CHECKING:
 
 
 class _Session:
-    def __init__(self, session_id: str, metadata: dict[str, object] | None = None) -> None:
-        self.info = SimpleNamespace(name=session_id, metadata=dict(metadata or {}))
-        self.save_calls = 0
+    def __init__(
+        self,
+        session_id: str,
+        manager: _Manager,
+        metadata: dict[str, object] | None = None,
+    ) -> None:
+        self.session_id = session_id
+        self.manager = manager
+        self.state = HandleState.OPEN
+        self.snapshot = seed_session_snapshot(session_id=session_id, metadata=metadata)
+        self.patch_calls = 0
 
-    def _save_metadata(self) -> None:
-        self.save_calls += 1
+    def patch_snapshot(self, mutator: Callable[[SessionSnapshot], None]) -> SessionSnapshot:
+        mutator(self.snapshot)
+        self.patch_calls += 1
+        return self.snapshot
 
 
 class _Manager:
     def __init__(self, generated_session_id: str = "generated") -> None:
         self.current_session: _Session | None = None
+        self.retain_multiple = False
         self.generated_session_id = generated_session_id
         self.known_sessions: dict[str, _Session] = {}
-        self.created_with_id: list[tuple[str, dict[str, object] | None]] = []
+        self.acquired_ids: list[tuple[str, dict[str, object] | None, bool]] = []
         self.created: list[dict[str, object] | None] = []
 
-    def get_session(self, name: str) -> _Session | None:
-        return self.known_sessions.get(name)
-
-    def set_current_session(self, session: _Session) -> None:
-        self.current_session = session
-
-    def create_session_with_id(
+    def acquire_session_for_id(
         self,
         session_id: str,
         metadata: dict[str, object] | None = None,
-    ) -> _Session:
+        *,
+        activate: bool = True,
+    ) -> tuple[_Session, bool]:
+        self.acquired_ids.append((session_id, metadata, activate))
+        existing = self.known_sessions.get(session_id)
+        if existing is not None:
+            if activate:
+                self.current_session = existing
+            return existing, False
         seeded_metadata = dict(metadata or {})
         seeded_metadata.setdefault("acp_session_id", session_id)
-        session = _Session(session_id, seeded_metadata)
-        self.current_session = session
-        self.created_with_id.append((session_id, metadata))
-        return session
+        session = _Session(session_id, self, seeded_metadata)
+        self.known_sessions[session_id] = session
+        if activate:
+            self.current_session = session
+        return session, True
 
     def create_session(self, name: str | None = None, metadata: dict | None = None) -> _Session:
         del name
-        session = _Session(self.generated_session_id, dict(metadata or {}))
+        session = _Session(self.generated_session_id, self, dict(metadata or {}))
         self.current_session = session
         self.created.append(metadata)
         return session
@@ -89,13 +104,11 @@ def test_resolve_session_for_save_uses_app_manager_for_app_scope(tmp_path: Path)
 
     assert manager_calls == [None]
     assert identity.created is True
-    assert identity.session.info.name == "acp-1"
-    assert identity.session.info.metadata == {
-        "agent_name": "main",
-        "model": "passthrough",
-        "cwd": str(workspace),
-        "acp_session_id": "acp-1",
-    }
+    assert identity.session.session_id == "acp-1"
+    assert identity.session.snapshot.continuation.cwd == str(workspace)
+    assert identity.session.snapshot.continuation.lineage.acp_session_id == "acp-1"
+    assert identity.session.snapshot.continuation.active_agent == "main"
+    assert identity.session.snapshot.metadata.extras == {"model": "passthrough"}
 
 
 def test_resolve_session_for_save_prefers_store_cwd_for_workspace_scope(tmp_path: Path) -> None:
@@ -126,8 +139,8 @@ def test_resolve_session_for_save_prefers_store_cwd_for_workspace_scope(tmp_path
 def test_resolve_session_for_save_loads_existing_acp_session(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     manager = _Manager()
-    existing = _Session("acp-1", {"agent_name": "old"})
-    manager.current_session = _Session("other")
+    existing = _Session("acp-1", manager, {"agent_name": "old"})
+    manager.current_session = _Session("other", manager)
     manager.known_sessions["acp-1"] = existing
 
     identity = resolve_session_for_save(
@@ -145,6 +158,6 @@ def test_resolve_session_for_save_loads_existing_acp_session(tmp_path: Path) -> 
     assert identity.created is False
     assert identity.session is existing
     assert manager.current_session is existing
-    assert existing.info.metadata["cwd"] == str(workspace)
-    assert existing.info.metadata["acp_session_id"] == "acp-1"
-    assert existing.save_calls == 1
+    assert existing.snapshot.continuation.cwd == str(workspace)
+    assert existing.snapshot.continuation.lineage.acp_session_id == "acp-1"
+    assert existing.patch_calls == 1

@@ -1082,7 +1082,7 @@ class McpShellController:
         if session_manager is None:
             return None
         session = session_manager.current_session
-        return session.info.name if session is not None else None
+        return session.session_id if session is not None else None
 
     def is_primary_shell_tool(self, tool_name: str) -> bool:
         return bool(

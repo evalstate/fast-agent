@@ -123,7 +123,9 @@ def render_session_list(handler: "SlashCommandHandler") -> str:
                 "Session commands are unavailable in this context.",
             ]
         )
-    summary = ctx.session_runtime.build_list_summary()
+    summary = ctx.session_runtime.build_list_summary(
+        current_session_id=handler.session_id,
+    )
     return render_session_list_markdown(summary, heading="sessions")
 
 

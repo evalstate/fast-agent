@@ -165,7 +165,7 @@ async def test_stored_values_are_saved_forked_and_resumed_with_the_session(tmp_p
     saved = session.load_snapshot().continuation.agents["coder"]
     assert saved.ptc_store_file == filename
     assert saved.ptc_enabled is True
-    fork = manager.fork_session(session.info.name)
+    fork = manager.fork_session(session.session_id)
     assert fork is not None and (fork.directory / filename).is_file()
 
     # A resumed session keeps its own PTC setting, not the one the agent started with.

@@ -58,12 +58,12 @@ async def test_dispatch_session_flow_updates_session_state(tmp_path: Path) -> No
 
         current_session = manager.current_session
         assert current_session is not None
-        assert current_session.info.metadata.get("pinned") is True
-        assert current_session.info.metadata.get("title") == "Sprint work"
+        assert current_session.snapshot.metadata.pinned is True
+        assert current_session.snapshot.metadata.title == "Sprint work"
 
         emitted = "\n".join(provider._agent("main").display.messages)
         assert "Created session:" in emitted
-        assert current_session.info.name in emitted
+        assert current_session.session_id in emitted
         assert "Pinned session:" in emitted
         assert "Sessions:" in emitted
         assert "(pin)" in emitted

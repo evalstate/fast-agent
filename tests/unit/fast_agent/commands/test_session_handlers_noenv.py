@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 _session_runtime = importlib.import_module("tests.support.session_runtime")
+StubSession = _session_runtime.StubSession
 StubSessionRuntime = _session_runtime.StubSessionRuntime
 
 
@@ -191,9 +192,7 @@ async def test_resume_session_switches_to_hydrated_active_agent() -> None:
     alpha = _Agent("alpha", history=[_assistant_message("alpha preview")])
     beta = _Agent("beta", history=[_assistant_message("beta preview")])
     io = _StubIO()
-    session = SimpleNamespace(
-        info=SimpleNamespace(name="s-1", metadata={"title": "[/bold] process work"})
-    )
+    session = StubSession(name="s-1", metadata={"title": "[/bold] process work"})
 
     async def _resume_agents(*args, **kwargs):
         del args, kwargs

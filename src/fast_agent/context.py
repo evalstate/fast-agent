@@ -239,7 +239,8 @@ async def initialize_context(
             home_override=config.home,
             surface="runtime",
         )
-        set_session_manager(context.session_manager)
+        if store_globally:
+            set_session_manager(context.session_manager)
 
     override_directories = None
     if config.skills.directories:

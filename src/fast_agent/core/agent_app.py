@@ -861,11 +861,11 @@ class AgentApp:
 
         def current_session_id() -> str | None:
             if session_manager is not None and session_manager.current_session is not None:
-                return session_manager.current_session.info.name
+                return session_manager.current_session.session_id
             if harness_session is not None:
                 harness_manager = harness_session.session_manager
                 if harness_manager is not None and harness_manager.current_session is not None:
-                    return harness_manager.current_session.info.name
+                    return harness_manager.current_session.session_id
                 return harness_session.id or None
             return None
 
@@ -1038,7 +1038,7 @@ class AgentApp:
                     and session_manager is not None
                     and session_manager.current_session is not None
                 ):
-                    resolved_session_id = session_manager.current_session.info.name
+                    resolved_session_id = session_manager.current_session.session_id
                 self._show_turn_usage(
                     agent_name,
                     turn_start_indices,

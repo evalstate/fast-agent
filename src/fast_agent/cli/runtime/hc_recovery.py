@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from fast_agent.cli.runtime.run_request import AgentRunRequest
-    from fast_agent.session.session_manager import SessionInfo
+    from fast_agent.session.snapshot import StoredSession
     from fast_agent.session.terminal_pointers import HcParentSessionTarget
 
 type HcRecoveryAction = Literal["resume", "fresh_clear", "fresh", "noop"]
@@ -42,7 +42,7 @@ class HcRecoveryPlan:
 
     terminal_id: str
     core_id: str | None
-    interrupted_session: SessionInfo | None
+    interrupted_session: StoredSession | None
     children: HcTerminalChildren | None
     interrupted_updated_at: datetime | None = None
     explicit_resume_target: str | None = None
@@ -95,7 +95,7 @@ def inspect_hc_recovery(request: AgentRunRequest) -> HcRecoveryPlan | None:
         return None
     core_id = read_hc_core_id()
     children = read_hc_terminal_children(env.terminal_id)
-    interrupted: SessionInfo | None = None
+    interrupted: StoredSession | None = None
     interrupted_updated_at: datetime | None = None
     explicit_resume_target: str | None = None
 
@@ -113,10 +113,10 @@ def inspect_hc_recovery(request: AgentRunRequest) -> HcRecoveryPlan | None:
         interrupted = manager.find_interrupted_terminal_session(env.terminal_id, core_id=core_id)
         if request.resume in ("", "latest"):
             sessions = manager.list_sessions()
-            target_id = sessions[0].name if sessions else None
+            target_id = sessions[0].session_id if sessions else None
         else:
             target_id = manager.resolve_session_name(request.resume)
-        if interrupted is not None and target_id == interrupted.name:
+        if interrupted is not None and target_id == interrupted.session_id:
             return HcRecoveryPlan(
                 terminal_id=env.terminal_id,
                 core_id=core_id,
@@ -140,14 +140,9 @@ def inspect_hc_recovery(request: AgentRunRequest) -> HcRecoveryPlan | None:
         manager = SessionManager(cwd=request.workspace, home_override=request.home)
         interrupted = manager.find_interrupted_terminal_session(env.terminal_id, core_id=core_id)
         if interrupted is not None:
-            session = manager.get_session(interrupted.name)
-            if session is not None:
-                try:
-                    attachment = session.load_snapshot().execution.terminal_attachment
-                except Exception:
-                    attachment = None
-                if attachment is not None:
-                    interrupted_updated_at = attachment.updated_at
+            attachment = interrupted.snapshot.execution.terminal_attachment
+            if attachment is not None:
+                interrupted_updated_at = attachment.updated_at
     return HcRecoveryPlan(
         terminal_id=env.terminal_id,
         core_id=core_id,
@@ -195,7 +190,7 @@ def _available_choices(plan: HcRecoveryPlan) -> tuple[dict[str, HcRecoveryAction
 def _render_recovery_summary(plan: HcRecoveryPlan) -> None:
     from rich.markup import escape
 
-    from fast_agent.session.session_manager import display_session_name, session_metadata_title
+    from fast_agent.session.session_manager import display_session_name
     from fast_agent.ui.console import console
 
     parts: list[str] = []
@@ -211,11 +206,11 @@ def _render_recovery_summary(plan: HcRecoveryPlan) -> None:
     console.print(f"[yellow]Terminal {escape(plan.terminal_id)} has {header}:[/yellow]")
 
     if plan.interrupted_session is not None:
-        info = plan.interrupted_session
-        short_id = display_session_name(info.name)
-        title = session_metadata_title(info.metadata)
+        stored = plan.interrupted_session
+        short_id = display_session_name(stored.session_id)
+        title = stored.snapshot.display_title
         preview = f' — "{title[:72]}"' if title else ""
-        age = _format_age(info.last_activity)
+        age = _format_age(stored.snapshot.last_activity)
         console.print(
             f"  [bold]Session:[/bold] [cyan]{escape(short_id)}[/cyan]"
             f"{escape(preview)} [dim]({age})[/dim]"
@@ -242,7 +237,7 @@ def _prompt_recovery_choice(plan: HcRecoveryPlan) -> HcRecoveryAction:
     _render_recovery_summary(plan)
     console.print()
     if plan.interrupted_session is not None:
-        short_id = display_session_name(plan.interrupted_session.name)
+        short_id = display_session_name(plan.interrupted_session.session_id)
         suffix = " [dim](default)[/dim]" if default_key == "r" else ""
         console.print(
             rf"  [bold]\[r][/bold] Resume [cyan]{escape(short_id)}[/cyan] "
@@ -298,14 +293,14 @@ async def resolve_hc_startup_recovery(
     action = chooser(plan)
 
     if action == "resume" and plan.interrupted_session is not None:
-        request.resume = plan.interrupted_session.name
+        request.resume = plan.interrupted_session.session_id
         return HcRecoveryOutcome(
             action="resume",
-            resumed_session_id=plan.interrupted_session.name,
+            resumed_session_id=plan.interrupted_session.session_id,
         )
 
     if plan.interrupted_session is not None:
-        session_id = plan.interrupted_session.name
+        session_id = plan.interrupted_session.session_id
         await asyncio.to_thread(
             _retire_declined_session,
             request,
@@ -411,7 +406,7 @@ def resolve_hc_parent_session(request: AgentRunRequest) -> HcParentSessionTarget
         return None
 
     sessions_dir = resolve_home_paths(override=pointer.home_dir).sessions
-    if not SessionLockStore(sessions_dir).is_owned(pointer.session_id):
+    if not SessionLockStore(sessions_dir).is_owned(pointer.session_dir):
         return None
 
     from fast_agent.cli.runtime.harness_startup import snapshot_model_spec

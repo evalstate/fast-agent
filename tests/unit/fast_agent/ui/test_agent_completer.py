@@ -908,7 +908,7 @@ def test_get_completions_for_session_export(tmp_path: Path, settings_override: A
     names = [c.text for c in completions]
 
     assert "latest" in names
-    assert session.info.name in names
+    assert session.session_id in names
 
 
 def test_get_completions_for_session_export_options() -> None:
@@ -969,7 +969,7 @@ def test_session_completion_uses_shared_title_extraction(
     completer = AgentCompleter(agents=["agent1"], session_manager=manager)
     completions = list(completer._complete_session_ids(""))
 
-    completion = next(item for item in completions if item.text == session.info.name)
+    completion = next(item for item in completions if item.text == session.session_id)
     assert "Actual prompt" in completion.display_meta_text
     assert "structured" not in completion.display_meta_text
     assert "not displayable" not in completion.display_meta_text
@@ -999,9 +999,9 @@ def test_session_resume_completion_excludes_current_session(
 
     export_names = _complete_names("/session export ", completer)
 
-    assert previous.info.name in resume_names
-    assert current.info.name not in resume_names
-    assert current.info.name in export_names
+    assert previous.session_id in resume_names
+    assert current.session_id not in resume_names
+    assert current.session_id in export_names
 
 
 def test_session_resume_completion_preserves_long_title_for_wide_terminals(
@@ -1019,7 +1019,7 @@ def test_session_resume_completion_preserves_long_title_for_wide_terminals(
 
     completer = AgentCompleter(agents=["agent1"], session_manager=manager)
     completions = list(completer._complete_session_ids("", include_current=False))
-    item = next(c for c in completions if c.text == target.info.name)
+    item = next(c for c in completions if c.text == target.session_id)
     assert long_title in item.display_meta_text
 
 

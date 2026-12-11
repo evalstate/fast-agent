@@ -107,7 +107,7 @@ async def save_session_history(ctx: "HookContext") -> None:
     manager = identity.manager
     session = identity.session
 
-    previous_title = extract_session_title(session.info.metadata) if session else None
+    previous_title = extract_session_title(session) if session else None
 
     # Mid-turn tool-loop checkpoints happen after every tool call; keep them
     # cheap (compact JSON, reused git state). Turn boundaries, cancellations,
@@ -212,8 +212,8 @@ async def _send_session_info_update(
     if acp_context is None or session is None:
         return
     try:
-        new_title = extract_session_title(session.info.metadata)
-        updated_at = session.info.last_activity.isoformat()
+        new_title = extract_session_title(session)
+        updated_at = session.snapshot.last_activity.isoformat()
         if new_title != previous_title:
             await acp_context.send_session_info_update(title=new_title, updated_at=updated_at)
             return

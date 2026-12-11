@@ -12,8 +12,11 @@ from mcp_types import CallToolResult, TextContent
 from pydantic import ValidationError
 
 from fast_agent.core.exceptions import ModelConfigError, ProviderKeyError
+from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.provider_types import Provider
 from fast_agent.tools.web_search import SearchCommands, WebSearchError
+
+logger = get_logger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Sequence
@@ -22,7 +25,8 @@ if TYPE_CHECKING:
     from fast_agent.llm.provider.openai.codex_responses import CodexResponsesLLM
     from fast_agent.llm.request_params import RequestParams
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-    from fast_agent.session.session_manager import Session
+    from fast_agent.session.session_manager import Session, SessionManager
+    from fast_agent.session.snapshot import SessionSnapshot, StoredSession
 
 
 WEB_RUN_TOOL_NAME = "web_run"
@@ -68,6 +72,7 @@ class CodexWebSearchAdapter:
         self.detached = False
         self.identity: str | None = None
         self.scope: str | None = None
+        self._identity_persisted = False
 
     @contextmanager
     def turn(self, params: RequestParams | None) -> Generator[None]:
@@ -79,7 +84,7 @@ class CodexWebSearchAdapter:
         finally:
             self.model.reset(token)
 
-    def _session(self) -> Session | None:
+    def _session_target(self) -> tuple[SessionManager, Session | StoredSession] | None:
         if self.detached:
             return None
         context = self.agent.context
@@ -87,13 +92,16 @@ class CodexWebSearchAdapter:
             return None
         manager = context.session_manager
         if context.acp is None:
-            return manager.current_session
+            current = manager.current_session
+            return (manager, current) if current is not None else None
         # ACP agents share a manager: never write another thread's current session.
         name = manager.resolve_session_name(context.acp.session_id)
         if name is None:
             return None
-        current = manager.current_session
-        return current if current and current.info.name == name else manager.get_session(name)
+        target: Session | StoredSession | None = manager.get_owned_session(
+            name
+        ) or manager.read_session(name)
+        return (manager, target) if target is not None else None
 
     def _scope_id(self) -> str | None:
         return None if self.detached else self.agent._current_shell_session_id()
@@ -108,6 +116,7 @@ class CodexWebSearchAdapter:
         if not messages:
             self.identity = str(uuid4())
             self.scope = self._scope_id()
+            self._identity_persisted = False
             self._persist_identity()
         else:
             # Compaction may remove all search results; retain the cached identity.
@@ -117,10 +126,14 @@ class CodexWebSearchAdapter:
                     if isinstance(value, str) and value:
                         self.identity = value
                         self.scope = self._scope_id()
+                        self._identity_persisted = False
                         self._persist_identity()
                         return
             if not any(is_compaction_message(message) for message in messages):
                 self.identity = None
+                self._identity_persisted = False
+            elif self.identity is not None and not self._identity_persisted:
+                self._persist_identity()
 
     def session_id(self) -> str:
         scope = self._scope_id()
@@ -128,24 +141,77 @@ class CodexWebSearchAdapter:
         if switched:
             self.identity = None
             self.scope = scope
-        session = self._session()
-        metadata = session.info.metadata if session else None
-        saved = metadata.get(self.metadata_key) if metadata is not None else None
-        if isinstance(saved, str) and saved:
+            self._identity_persisted = False
+        try:
+            resolved = self._session_target()
+        except OSError as exc:
+            logger.debug(
+                "Skipping web search session lookup after filesystem error",
+                data={"error": str(exc)},
+            )
+            resolved = None
+        saved = (
+            resolved[1].snapshot.metadata.extras.get(self.metadata_key)
+            if resolved is not None
+            else None
+        )
+        if isinstance(saved, str) and saved and (self.identity is None or self._identity_persisted):
             self.identity = saved
+            self._identity_persisted = True
         if self.identity is None:
             self.identity = search_session_id(
                 [] if switched else self.agent.message_history,
                 f"{scope}:{self.agent.name}" if scope else None,
             )
-        self._persist_identity()
+            self._identity_persisted = False
+        if not self._identity_persisted:
+            self._persist_identity()
         return self.identity
 
     def _persist_identity(self) -> None:
-        session = self._session()
-        if session is not None and session.info.metadata.get(self.metadata_key) != self.identity:
-            session.info.metadata[self.metadata_key] = self.identity
-            session._save_metadata()
+        if self.identity is None:
+            return
+        try:
+            resolved = self._session_target()
+        except OSError as exc:
+            self._identity_persisted = False
+            logger.debug(
+                "Deferring web search identity persistence after filesystem error",
+                data={"error": str(exc)},
+            )
+            return
+        if resolved is None:
+            self._identity_persisted = False
+            return
+        manager, target = resolved
+        if target.snapshot.metadata.extras.get(self.metadata_key) == self.identity:
+            self._identity_persisted = True
+            return
+        from fast_agent.session import (
+            SessionBusyError,
+            SessionCheckpointBusyError,
+            SessionClosedError,
+        )
+        from fast_agent.session.snapshot import StoredSession
+
+        identity = self.identity
+
+        def _set_identity(snap: SessionSnapshot) -> None:
+            snap.metadata.extras[self.metadata_key] = identity
+
+        try:
+            if isinstance(target, StoredSession):
+                updated = manager.patch_unowned(target.session_id, _set_identity)
+                self._identity_persisted = updated is not None
+            else:
+                target.patch_snapshot(_set_identity)
+                self._identity_persisted = True
+        except (SessionBusyError, SessionCheckpointBusyError, SessionClosedError, OSError) as exc:
+            self._identity_persisted = False
+            logger.debug(
+                "Deferring web search identity persistence due to session contention",
+                data={"session_id": target.session_id, "error": str(exc)},
+            )
 
     def _enabled_llm(self) -> CodexResponsesLLM | None:
         llm = self.agent.llm

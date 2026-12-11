@@ -510,8 +510,8 @@ async def test_plugin_keymap_chord_parity_preserves_draft() -> None:
         }
     )
     assert len(keymap.bindings) == 1
-    assert "`ctrl+x ctrl+r` `/review-pr`" in _live_help_markdown("stream", plugin_keymap=keymap)
-    assert "`ctrl+x ctrl+r` `/review-pr`" in _live_help_markdown("workbench", plugin_keymap=keymap)
+    assert "`ctrl+x ctrl+r` `/review-pr`" in _live_help_markdown("scrollback", plugin_keymap=keymap)
+    assert "`ctrl+x ctrl+r` `/review-pr`" in _live_help_markdown("fullscreen", plugin_keymap=keymap)
 
     # --- StreamSession ---
     triggered_stream: list[str] = []

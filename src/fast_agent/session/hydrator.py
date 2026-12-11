@@ -29,10 +29,10 @@ from .snapshot import (
     SessionHttpMcpServerSnapshot,
     SessionRequestSettingsSnapshot,
     SessionSnapshot,
+    StoredSession,
     is_credential_free_http_mcp_url,
     load_session_snapshot,
     set_session_receipt_watermark,
-    snapshot_from_session_info,
 )
 
 if TYPE_CHECKING:
@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     from fast_agent.session.snapshot import SessionGitSnapshot
 
     from .session_manager import Session
+
+type HydratableSession = Session | StoredSession
 
 
 DEFAULT_RESTORE_EVENT_MAX_AGE_MS = 24 * 60 * 60 * 1000
@@ -74,7 +76,7 @@ class SessionHydrationWarning:
 
 @dataclass(slots=True)
 class SessionHydrationResult:
-    session: Session
+    session: HydratableSession
     snapshot: SessionSnapshot
     loaded_agents: dict[str, Path]
     restored_prompts: dict[str, str]
@@ -145,7 +147,7 @@ class SessionHydrator:
     async def hydrate_session(
         self,
         *,
-        session: Session,
+        session: HydratableSession,
         agents: Mapping[str, AgentProtocol],
         fallback_agent_name: str | None,
         policy: SessionHydrationPolicy | None = None,
@@ -154,7 +156,7 @@ class SessionHydrator:
         snapshot = self._load_snapshot(session=session, warnings=warnings)
         if not snapshot.execution.resumable:
             raise NonResumableSessionError(snapshot.session_id)
-        warnings.extend(self._git_state_warnings(snapshot))
+        warnings.extend(await asyncio.to_thread(self._git_state_warnings, snapshot))
         agent_snapshots = self._select_agent_snapshots(
             session=session,
             snapshot=snapshot,
@@ -164,7 +166,8 @@ class SessionHydrator:
         effective_policy = policy or SessionHydrationPolicy()
         state = _HydrationState(warnings=warnings)
         # hc child usage already attributed to sealed receipts must stay attributed.
-        set_session_receipt_watermark(session, snapshot.analysis.receipt_watermark)
+        if not isinstance(session, StoredSession):
+            set_session_receipt_watermark(session, snapshot.analysis.receipt_watermark)
 
         if effective_policy.restore_runtime_state:
             for name, agent in agents.items():
@@ -187,6 +190,32 @@ class SessionHydrator:
                                 agent_name=name,
                             )
                         )
+                else:
+                    from fast_agent.mcp.types import McpAgentProtocol
+
+                    if isinstance(agent, McpAgentProtocol):
+                        aggregator = getattr(agent, "aggregator", None)
+                        has_tracked_tasks = getattr(aggregator, "has_tracked_tasks", None)
+                        if (
+                            aggregator is not None
+                            and callable(has_tracked_tasks)
+                            and has_tracked_tasks()
+                        ):
+                            try:
+                                task_reset = aggregator.tasks.reset()
+                                if inspect.isawaitable(task_reset):
+                                    await task_reset
+                            except Exception as exc:
+                                warnings.append(
+                                    SessionHydrationWarning(
+                                        code="mcp-task-reset-failed",
+                                        message=(
+                                            f"Failed to reset tracked MCP tasks for agent "
+                                            f"'{name}': {exc}"
+                                        ),
+                                        agent_name=name,
+                                    )
+                                )
 
         for agent_name, agent_snapshot in agent_snapshots.items():
             await self._hydrate_agent(
@@ -249,7 +278,7 @@ class SessionHydrator:
     async def _hydrate_agent(
         self,
         *,
-        session: Session,
+        session: HydratableSession,
         snapshot: SessionSnapshot,
         agent_name: str,
         agent_snapshot: SessionAgentSnapshot,
@@ -302,7 +331,7 @@ class SessionHydrator:
 
     @staticmethod
     def _restore_agent_shell(
-        session: Session,
+        session: HydratableSession,
         snapshot: SessionSnapshot,
         agent: AgentProtocol,
         agent_name: str,
@@ -324,7 +353,7 @@ class SessionHydrator:
         ):
             reason = "ACP sessions require current client authorization"
         elif (
-            session.manager is None
+            isinstance(session, StoredSession)
             or (saved_cwd := snapshot.continuation.cwd) is None
             or Path(saved_cwd).expanduser().resolve() != session.manager.workspace_dir
         ):
@@ -397,7 +426,7 @@ class SessionHydrator:
 
     @staticmethod
     def _restore_agent_ptc_store(
-        session: Session,
+        session: HydratableSession,
         agent: AgentProtocol,
         agent_name: str,
         agent_snapshot: SessionAgentSnapshot,
@@ -425,7 +454,7 @@ class SessionHydrator:
 
     async def _restore_agent_transcript(
         self,
-        session: Session,
+        session: HydratableSession,
         agent_name: str,
         agent: AgentProtocol,
         agent_snapshot: SessionAgentSnapshot,
@@ -504,7 +533,15 @@ class SessionHydrator:
                 )
             )
         else:
-            state.restored_prompts[agent_name] = agent.instruction
+            restored_instruction = agent.instruction
+            state.restored_prompts[agent_name] = restored_instruction
+            default_params = getattr(getattr(agent, "config", None), "default_request_params", None)
+            if default_params is not None:
+                default_params.system_prompt = restored_instruction
+            llm = getattr(agent, "llm", None)
+            llm_params = getattr(llm, "default_request_params", None) if llm is not None else None
+            if llm_params is not None:
+                llm_params.system_prompt = restored_instruction
 
     async def _restore_runtime_state(
         self,
@@ -1179,27 +1216,18 @@ class SessionHydrator:
     def _load_snapshot(
         self,
         *,
-        session: Session,
+        session: HydratableSession,
         warnings: list[SessionHydrationWarning],
     ) -> SessionSnapshot:
+        del warnings
         snapshot_path = session.directory / "session.json"
-        try:
-            with snapshot_path.open(encoding="utf-8") as handle:
-                return load_session_snapshot(json.load(handle))
-        except Exception as exc:
-            warnings.append(
-                SessionHydrationWarning(
-                    code="snapshot-load-fallback",
-                    message=f"Falling back to compatibility session info while loading snapshot: {exc}",
-                    ref=str(snapshot_path),
-                )
-            )
-            return snapshot_from_session_info(session.info)
+        with snapshot_path.open(encoding="utf-8") as handle:
+            return load_session_snapshot(json.load(handle))
 
     def _select_agent_snapshots(
         self,
         *,
-        session: Session,
+        session: HydratableSession,
         snapshot: SessionSnapshot,
         agents: Mapping[str, AgentProtocol],
         fallback_agent_name: str | None,
@@ -1207,21 +1235,25 @@ class SessionHydrator:
         if snapshot.continuation.agents:
             return snapshot.continuation.agents
 
-        metadata = session.info.metadata
-        history_map = metadata.get("last_history_by_agent") if isinstance(metadata, dict) else None
-        if isinstance(history_map, Mapping) and history_map:
-            return snapshot_from_session_info(session.info).continuation.agents
-
         fallback_name = fallback_agent_name if fallback_agent_name in agents else None
         if fallback_name is None:
             fallback_name = next(iter(agents), None)
         if fallback_name is None:
             return {}
 
-        history_path = session.latest_history_path(fallback_name)
+        history_path = self._fallback_history_path(session, fallback_name)
         if history_path is None or not history_path.exists():
             return {}
         return {fallback_name: SessionAgentSnapshot(history_file=history_path.name)}
+
+    @staticmethod
+    def _fallback_history_path(
+        session: HydratableSession,
+        agent_name: str,
+    ) -> Path | None:
+        from .session_manager import latest_history_path_for_session
+
+        return latest_history_path_for_session(session.directory, session.snapshot, agent_name)
 
     def _resolve_active_agent(
         self,

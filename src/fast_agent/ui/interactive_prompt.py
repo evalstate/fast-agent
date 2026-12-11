@@ -246,7 +246,7 @@ def format_session_exit_message(
     if not resolved_id and session_manager is not None:
         current_session = session_manager.current_session
         if current_session is not None:
-            resolved_id = current_session.info.name
+            resolved_id = current_session.session_id
     prefix = f"{lead}exiting fast-agent session." if lead else "Exiting fast-agent session."
     if not resolved_id:
         return Text(prefix, style="red")

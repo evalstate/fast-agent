@@ -415,9 +415,9 @@ async def test_hydrate_restores_event_subscriptions_after_mcp_attachments_and_em
     session = manager.create_session(name="2611260000-evres1")
 
     snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             active_agent="worker",
             agents={
@@ -505,9 +505,9 @@ async def test_hydrate_singular_notice_without_wakes(tmp_path: Path) -> None:
     session = manager.create_session(name="2611260000-evres2")
 
     snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             active_agent="worker",
             agents={
@@ -543,9 +543,9 @@ async def test_hydrate_warns_when_event_server_missing_or_restore_fails(tmp_path
     session = manager.create_session(name="2611260000-evwarn1")
 
     snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             active_agent="worker",
             agents={
@@ -620,9 +620,9 @@ def test_resumable_session_id_accepts_session_with_persisted_event_subscriptions
 
     events_session = manager.create_session(name="2611260000-evonly1")
     snapshot = SessionSnapshot(
-        session_id=events_session.info.name,
-        created_at=events_session.info.created_at,
-        last_activity=events_session.info.last_activity,
+        session_id=events_session.session_id,
+        created_at=events_session.snapshot.created_at,
+        last_activity=events_session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             active_agent="worker",
             agents={
@@ -639,8 +639,8 @@ def test_resumable_session_id_accepts_session_with_persisted_event_subscriptions
         ),
     )
     _write_snapshot(events_session.directory, snapshot)
-    assert events_session.info.history_files == []
-    assert _resumable_session_id(events_session) == events_session.info.name
+    assert events_session.snapshot.history_files == []
+    assert _resumable_session_id(events_session) == events_session.session_id
 
 
 class _CommandEventsAggregator:
@@ -939,9 +939,9 @@ async def test_handle_resume_session_preserves_restored_subscriptions_and_replay
     _write_snapshot(
         saved_session.directory,
         SessionSnapshot(
-            session_id=saved_session.info.name,
-            created_at=saved_session.info.created_at,
-            last_activity=saved_session.info.last_activity,
+            session_id=saved_session.session_id,
+            created_at=saved_session.snapshot.created_at,
+            last_activity=saved_session.snapshot.last_activity,
             continuation=SessionContinuationSnapshot(
                 active_agent="worker",
                 agents={
@@ -989,7 +989,7 @@ async def test_handle_resume_session_preserves_restored_subscriptions_and_replay
 
         # Valid resume replaces old subscription with restored one and keeps replayed event.
         outcome = await handle_resume_session(
-            ctx, agent_name="worker", session_id=saved_session.info.name
+            ctx, agent_name="worker", session_id=saved_session.session_id
         )
         assert not any(m.channel == "error" for m in outcome.messages)
         subs = agent.aggregator.events.subscriptions()
@@ -1029,9 +1029,9 @@ async def test_hydrator_downgrades_removed_declared_event_origin_to_user(
     manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
     session = manager.create_session(name="2611270000-decl1")
     snapshot = SessionSnapshot(
-        session_id=session.info.name,
-        created_at=session.info.created_at,
-        last_activity=session.info.last_activity,
+        session_id=session.session_id,
+        created_at=session.snapshot.created_at,
+        last_activity=session.snapshot.last_activity,
         continuation=SessionContinuationSnapshot(
             active_agent="worker",
             agents={

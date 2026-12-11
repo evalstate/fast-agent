@@ -195,7 +195,7 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
     child = manager.create_child_session(
         parent,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="lead",
             tool_name="hc",
             hc_terminal_id="t9",
@@ -206,7 +206,7 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
     monkeypatch.setattr(
         manager,
         "is_session_owned",
-        lambda sid: child_owned and sid == child.info.name,
+        lambda target: child_owned and target in (child.session_id, child.directory),
     )
 
     store = SessionActivityStore()
@@ -289,12 +289,12 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
             _assistant_msg_with_usage("Dispatched reviewer.", [t1_main]),
         ]
     )
-    await app._show_plugin_post_user_turn("lead", start_indices, session_id=parent.info.name)
+    await app._show_plugin_post_user_turn("lead", start_indices, session_id=parent.session_id)
     _record_turn_usage_hops(reducer, agent, agent_name="lead", start_offset=0)
     reducer.sync_world_from_provider(
         provider,
         "lead",
-        session_id=parent.info.name,
+        session_id=parent.session_id,
         session_manager=manager,
     )
     _finalize_turn_telemetry(
@@ -342,7 +342,7 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
 
     # Verify watermark persisted to parent session.json
     persisted_after_t1 = parent.load_snapshot_unlocked()
-    assert persisted_after_t1.analysis.receipt_watermark == {child.info.name: 1}
+    assert persisted_after_t1.analysis.receipt_watermark == {child.session_id: 1}
     manager.close()
 
     # ---- Turn 2: `reviewer` finished with a 2nd attempt; simulate fresh watermark load ----
@@ -374,7 +374,7 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
         respect_env_override=False,
     )
     monkeypatch.setattr(fresh_manager, "is_session_owned", lambda _sid: False)
-    resumed_parent = fresh_manager.load_session(parent.info.name)
+    resumed_parent = fresh_manager.load_session(parent.session_id)
     assert resumed_parent is not None
     fresh_watermarks: dict[str, Any] = {}
 
@@ -393,7 +393,7 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
     reducer.sync_world_from_provider(
         provider,
         "lead",
-        session_id=resumed_parent.info.name,
+        session_id=resumed_parent.session_id,
         session_manager=fresh_manager,
     )
     _finalize_turn_telemetry(
@@ -478,7 +478,7 @@ def test_end_to_end_resume_rehydrates_conduit_braille_gauge_and_warmth_rules(
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
     )
-    resumed_sess = resumed_manager.load_session(sess.info.name)
+    resumed_sess = resumed_manager.load_session(sess.session_id)
     assert resumed_sess is not None
 
     rehydrated_msgs = load_prompt(hist_path)
@@ -496,7 +496,7 @@ def test_end_to_end_resume_rehydrates_conduit_braille_gauge_and_warmth_rules(
     reducer.sync_world_from_provider(
         resumed_provider,
         "lead",
-        session_id=resumed_sess.info.name,
+        session_id=resumed_sess.session_id,
         session_manager=resumed_manager,
     )
 
@@ -541,7 +541,7 @@ def test_end_to_end_classic_mode_turn_usage_includes_rolled_up_cost_and_wall_tim
     child = manager.create_child_session(
         parent,
         SessionChildLinkSnapshot(
-            parent_session_id=parent.info.name,
+            parent_session_id=parent.session_id,
             parent_agent_name="lead",
             tool_name="hc",
             hc_terminal_id="t5",

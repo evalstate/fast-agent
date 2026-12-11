@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
 from rich.text import Text
@@ -14,6 +15,8 @@ from fast_agent.mcp.types import McpAgentProtocol
 from fast_agent.session import (
     SessionBusyError,
     SessionCheckpointBusyError,
+    SessionClosedError,
+    StoredSession,
     display_session_name,
     format_session_agent_label,
 )
@@ -24,10 +27,15 @@ from fast_agent.utils.count_display import format_count
 from fast_agent.utils.text import strip_to_none
 
 if TYPE_CHECKING:
-    from fast_agent.commands.context import CommandContext
+    from fast_agent.commands.context import CommandContext, SessionCommandRuntime
     from fast_agent.core.logging.logger import Logger
     from fast_agent.interfaces import AgentProtocol
-    from fast_agent.session import ResumeSessionAgentsResult, Session, SessionEntrySummary
+    from fast_agent.session import (
+        ResumeSessionAgentsResult,
+        Session,
+        SessionEntrySummary,
+        SessionSnapshot,
+    )
     from fast_agent.session.session_manager import SessionManager
 
 
@@ -56,14 +64,21 @@ def _session_runtime(ctx: CommandContext):
     return ctx.session_runtime, None
 
 
-async def _drain_outgoing_saves(runtime: object) -> None:
+async def _drain_outgoing_saves(
+    runtime: object,
+    *,
+    target_session_id: str | None = None,
+) -> None:
     from fast_agent.commands.session_runtime import SessionManagerCommandRuntime
     from fast_agent.session.session_manager import SessionManager as ConcreteSessionManager
 
     if isinstance(runtime, SessionManagerCommandRuntime):
         manager = runtime.resolve_manager()
         if isinstance(manager, ConcreteSessionManager):
-            await manager.drain_current_session_saves()
+            if target_session_id is not None:
+                await manager.wait_for_session_saves(target_session_id)
+            else:
+                await manager.drain_current_session_saves()
 
 
 def _append_session_metadata(line: Text, items: list[tuple[str, str]]) -> None:
@@ -96,12 +111,17 @@ def _session_for_pin(
     outcome: CommandOutcome,
     *,
     target: str | None,
+    acp_session_id: str | None = None,
     verb: str = "pin",
-) -> "Session | None":
+) -> "Session | StoredSession | None":
     target = strip_to_none(target)
     if target:
         resolved = manager.resolve_session_name(target)
-        session = manager.get_session(resolved) if resolved else None
+        session: Session | StoredSession | None = (
+            (manager.get_owned_session(resolved) or manager.read_session(resolved))
+            if resolved
+            else None
+        )
         if session is None:
             outcome.add_message(
                 f"Session not found: {target}",
@@ -110,13 +130,28 @@ def _session_for_pin(
             )
         return session
 
+    acp_id = strip_to_none(acp_session_id)
+    if acp_id:
+        acp_session: Session | StoredSession | None = manager.get_owned_session(
+            acp_id
+        ) or manager.read_session(acp_id)
+        if acp_session is not None:
+            return acp_session
+        outcome.add_message(
+            "Session not found or not yet saved.",
+            channel="warning",
+            right_info="session",
+        )
+        return None
+
     session = manager.current_session
     if session is not None:
         return session
 
     sessions = manager.list_sessions()
     if sessions:
-        return manager.get_session(sessions[0].name)
+        first_id = sessions[0].session_id
+        return manager.get_owned_session(first_id) or sessions[0]
 
     outcome.add_message(
         f"No session available to {verb}.",
@@ -184,24 +219,33 @@ async def handle_create_session(
     replace_existing: bool = False,
 ) -> CommandOutcome:
     if ctx.no_home:
-        return _no_home_outcome()
+        outcome = _no_home_outcome()
+        outcome.reset_session = False
+        return outcome
 
     runtime, unavailable = _session_runtime(ctx)
     if unavailable is not None:
+        unavailable.reset_session = False
         return unavailable
     assert runtime is not None
 
     outcome = CommandOutcome()
-    await _drain_outgoing_saves(runtime)
+    drain_target = strip_to_none(session_id) or strip_to_none(ctx.acp_session_id)
+    await _drain_outgoing_saves(runtime, target_session_id=drain_target)
     session_name = _strip_wrapping_quotes(session_name)
     metadata = {"title": session_name} if session_name else None
-    session = runtime.create_session(
-        session_name=session_name,
-        session_id=session_id,
-        replace_existing=replace_existing,
-        metadata=metadata,
-    )
-    label = session.info.metadata.get("title") or session.info.name
+    try:
+        session = runtime.create_session(
+            session_name=session_name,
+            session_id=session_id,
+            replace_existing=replace_existing,
+            metadata=metadata,
+        )
+    except (SessionBusyError, SessionCheckpointBusyError, SessionClosedError, OSError) as exc:
+        outcome.reset_session = False
+        outcome.add_message(str(exc), channel="error", right_info="session")
+        return outcome
+    label = session.snapshot.metadata.title or session.session_id
     outcome.add_message(f"Created session: {label}", channel="info", right_info="session")
     return outcome
 
@@ -213,6 +257,8 @@ async def apply_session_new_history_reset(
     logger: "Logger | None" = None,
 ) -> None:
     """Clear in-memory histories after starting a new conversation session."""
+    if not outcome.reset_session or any(msg.channel == "error" for msg in outcome.messages):
+        return
     cleared = await clear_agent_histories(ctx.agent_provider.registered_agents(), logger)
     if cleared:
         outcome.add_message(
@@ -264,19 +310,47 @@ async def handle_pin_session(
     assert runtime is not None
 
     manager = runtime.resolve_manager()
-    session = _session_for_pin(manager, outcome, target=None, verb="pin")
-    if session is None:
-        return outcome
-
+    acp_id = strip_to_none(ctx.acp_session_id)
     title = _strip_wrapping_quotes(title)
-    if not title:
-        outcome.add_message(_PIN_USAGE, channel="warning", right_info="session")
-        return outcome
+    if acp_id:
+        session: Session | StoredSession | None = manager.get_owned_session(
+            acp_id
+        ) or manager.read_session(acp_id)
+        if not title:
+            outcome.add_message(_PIN_USAGE, channel="warning", right_info="session")
+            return outcome
+        if session is None:
+            try:
+                activate = not manager.retain_multiple or manager.current_session is None
+                session, _created = manager.acquire_session_for_id(acp_id, activate=activate)
+            except (SessionBusyError, SessionCheckpointBusyError, SessionClosedError) as exc:
+                outcome.add_message(str(exc), channel="warning", right_info="session")
+                return outcome
+    else:
+        session = _session_for_pin(
+            manager,
+            outcome,
+            target=None,
+            acp_session_id=None,
+            verb="pin",
+        )
+        if session is None:
+            return outcome
+        if not title:
+            outcome.add_message(_PIN_USAGE, channel="warning", right_info="session")
+            return outcome
+
+    def _apply_pin(snap: "SessionSnapshot") -> None:
+        snap.metadata.title = title
+        snap.metadata.pinned = True
+        snap.last_activity = datetime.now(UTC)
 
     try:
-        session.set_title(title)
-        session.set_pinned(True)
-    except SessionCheckpointBusyError as exc:
+        if isinstance(session, StoredSession):
+            manager.patch_unowned(session.session_id, _apply_pin)
+        else:
+            session.patch_snapshot(_apply_pin)
+    except (SessionBusyError, SessionCheckpointBusyError, SessionClosedError) as exc:
         outcome.add_message(str(exc), channel="warning", right_info="session")
         return outcome
     outcome.add_message(
@@ -298,16 +372,28 @@ async def handle_unpin_session(ctx: CommandContext) -> CommandOutcome:
     assert runtime is not None
 
     manager = runtime.resolve_manager()
-    session = _session_for_pin(manager, outcome, target=None, verb="unpin")
+    session = _session_for_pin(
+        manager,
+        outcome,
+        target=None,
+        acp_session_id=ctx.acp_session_id,
+        verb="unpin",
+    )
     if session is None:
         return outcome
 
+    def _apply_unpin(snap: "SessionSnapshot") -> None:
+        snap.metadata.pinned = False
+
     try:
-        session.set_pinned(False)
-    except SessionCheckpointBusyError as exc:
+        if isinstance(session, StoredSession):
+            manager.patch_unowned(session.session_id, _apply_unpin)
+        else:
+            session.patch_snapshot(_apply_unpin)
+    except (SessionBusyError, SessionCheckpointBusyError, SessionClosedError) as exc:
         outcome.add_message(str(exc), channel="warning", right_info="session")
         return outcome
-    label = display_session_name(session.info.name)
+    label = display_session_name(session.session_id)
     outcome.add_message(
         f"Unpinned session: {label}",
         channel="info",
@@ -348,8 +434,8 @@ async def handle_clear_sessions(
             return outcome
         deleted = 0
         busy = 0
-        for session_info in all_sessions:
-            result = runtime.delete_session_result(session_info.name)
+        for stored_session in all_sessions:
+            result = runtime.delete_session_result(stored_session.session_id)
             if result.deleted:
                 deleted += 1
             elif result.status == "busy":
@@ -367,14 +453,14 @@ async def handle_clear_sessions(
             )
         return outcome
 
-    sessions = apply_session_window(runtime.list_sessions())
+    sessions = apply_session_window(runtime.resolve_manager().list_sessions(include_empty=False))
     target_name = target
     if target.isdigit():
         ordinal = int(target)
         if ordinal <= 0 or ordinal > len(sessions):
             outcome.add_message(f"Session not found: {target}", channel="error")
             return outcome
-        target_name = sessions[ordinal - 1].name
+        target_name = sessions[ordinal - 1].session_id
 
     delete_result = runtime.delete_session_result(target_name)
     if delete_result.deleted:
@@ -400,7 +486,7 @@ def _add_resume_result_messages(
 
     loaded = result.loaded
     session = result.session
-    session_reference = format_session_reference(session.info)
+    session_reference = format_session_reference(session)
     if loaded:
         loaded_list = ", ".join(sorted(loaded.keys()))
         outcome.add_message(
@@ -449,7 +535,7 @@ def _add_resumed_process_messages(
 ) -> None:
     from fast_agent.session import format_session_reference
 
-    session_reference = format_session_reference(result.session.info)
+    session_reference = format_session_reference(result.session)
     if attached_process_ids:
         count = len(attached_process_ids)
         outcome.add_message(
@@ -565,6 +651,86 @@ async def _display_resumed_history(
         )
 
 
+async def _resume_acp_scoped_agents(
+    runtime: "SessionCommandRuntime",
+    agents_map: Mapping[str, "AgentProtocol"],
+    *,
+    acp_session_id: str,
+    session_id: str | None,
+    fallback_agent_name: str | None,
+) -> "ResumeSessionAgentsResult | None":
+    import inspect
+
+    from fast_agent.commands.session_runtime import SessionManagerCommandRuntime
+    from fast_agent.session import ResumeSessionAgentsResult
+    from fast_agent.session.hydrator import SessionHydrator
+    from fast_agent.session.session_manager import SessionManager as ConcreteSessionManager
+
+    if not isinstance(runtime, SessionManagerCommandRuntime):
+        return await runtime.resume_agents(
+            agents_map,
+            session_id,
+            fallback_agent_name=fallback_agent_name,
+        )
+
+    manager = runtime.resolve_manager()
+    if not isinstance(manager, ConcreteSessionManager) or not manager.retain_multiple:
+        return await runtime.resume_agents(
+            agents_map,
+            session_id,
+            fallback_agent_name=fallback_agent_name,
+        )
+
+    if session_id is not None:
+        resolved_id = manager.resolve_session_name(session_id)
+    else:
+        resolved_id = None
+        for stored in manager.list_sessions(include_empty=False):
+            if stored.session_id != acp_session_id and manager.is_session_owned(stored.directory):
+                continue
+            resolved_id = stored.session_id
+            break
+
+    if resolved_id is None:
+        return None
+
+    if resolved_id == acp_session_id:
+        return await manager.resume_session_agents_async(
+            agents_map,
+            resolved_id,
+            fallback_agent_name=fallback_agent_name,
+            activate=False,
+        )
+
+    if manager.is_session_owned(resolved_id):
+        owned_sibling = manager.get_owned_session(resolved_id)
+        owner = (
+            owned_sibling._lease.owner
+            if owned_sibling is not None and owned_sibling._lease is not None
+            else None
+        )
+        raise SessionBusyError(resolved_id, owner)
+
+    stored = manager.read_session(resolved_id)
+    if stored is None:
+        return None
+
+    hydration = SessionHydrator().hydrate_session(
+        session=stored,
+        agents=agents_map,
+        fallback_agent_name=fallback_agent_name,
+    )
+    resolved_hydration = await hydration if inspect.isawaitable(hydration) else hydration
+    return ResumeSessionAgentsResult(
+        session=stored,
+        loaded=dict(resolved_hydration.loaded_agents),
+        missing_agents=list(resolved_hydration.skipped_agents),
+        usage_notices=list(resolved_hydration.usage_notices),
+        warnings=list(resolved_hydration.warnings),
+        active_agent=resolved_hydration.active_agent,
+    )
+
+
 async def handle_resume_session(
     ctx: CommandContext,
     *,
@@ -592,11 +758,21 @@ async def handle_resume_session(
     fallback_agent_name = ctx.agent_provider.resolve_target_agent_name(agent_name)
 
     try:
-        result = await runtime.resume_agents(
-            agents_map,
-            session_id,
-            fallback_agent_name=fallback_agent_name,
-        )
+        acp_id = strip_to_none(ctx.acp_session_id)
+        if acp_id is not None:
+            result = await _resume_acp_scoped_agents(
+                runtime,
+                agents_map,
+                acp_session_id=acp_id,
+                session_id=session_id,
+                fallback_agent_name=fallback_agent_name,
+            )
+        else:
+            result = await runtime.resume_agents(
+                agents_map,
+                session_id,
+                fallback_agent_name=fallback_agent_name,
+            )
     except SessionBusyError as exc:
         outcome.add_message(str(exc), channel="error", right_info="session")
         return outcome
@@ -613,7 +789,7 @@ async def handle_resume_session(
 
     process_resume = await resume_durable_processes(
         agents_map,
-        session_id=result.session.info.name,
+        session_id=result.session.session_id,
         fallback_agent_name=active_agent_name,
     )
     _add_resume_result_messages(outcome, result)
@@ -666,7 +842,7 @@ async def handle_title_session(
 
     try:
         session = runtime.title_session(title, session_id=session_id)
-    except SessionCheckpointBusyError as exc:
+    except (SessionBusyError, SessionCheckpointBusyError, SessionClosedError) as exc:
         outcome.add_message(str(exc), channel="warning", right_info="session")
         return outcome
     if session is None:
@@ -692,10 +868,26 @@ async def handle_fork_session(
         return unavailable
     assert runtime is not None
 
-    await _drain_outgoing_saves(runtime)
     title = _strip_wrapping_quotes(title)
+    acp_id = strip_to_none(ctx.acp_session_id)
+    await _drain_outgoing_saves(runtime, target_session_id=acp_id)
+    release_unactivated_fork = False
     try:
-        forked = runtime.fork_current_session(title=title)
+        if acp_id:
+            manager = runtime.resolve_manager()
+            acp_source = manager.get_owned_session(acp_id) or manager.read_session(acp_id)
+            if acp_source is None:
+                outcome.add_message(
+                    "No persisted session to fork yet.",
+                    channel="warning",
+                    right_info="session",
+                )
+                return outcome
+            activate = not manager.retain_multiple
+            forked = manager.fork_session(acp_source, title=title, activate=activate)
+            release_unactivated_fork = not activate
+        else:
+            forked = runtime.fork_current_session(title=title)
     except SessionCheckpointBusyError as exc:
         outcome.add_message(str(exc), channel="warning", right_info="session")
         return outcome
@@ -706,17 +898,20 @@ async def handle_fork_session(
         return outcome
 
     active_dropped = 0
-    for agent in ctx.agent_provider.registered_agents().values():
-        if not isinstance(agent, McpAgentProtocol):
-            continue
-        if not agent.aggregator.has_tracked_tasks():
-            continue
-        active_dropped += sum(
-            1 for entry in agent.aggregator.tasks.entries() if not entry.is_terminal
-        )
-        await agent.aggregator.tasks.reset()
+    if not release_unactivated_fork:
+        for agent in ctx.agent_provider.registered_agents().values():
+            if not isinstance(agent, McpAgentProtocol):
+                continue
+            if not agent.aggregator.has_tracked_tasks():
+                continue
+            active_dropped += sum(
+                1 for entry in agent.aggregator.tasks.entries() if not entry.is_terminal
+            )
+            await agent.aggregator.tasks.reset()
 
-    label = forked.info.metadata.get("title") or forked.info.name
+    label = forked.snapshot.metadata.title or forked.session_id
+    if release_unactivated_fork:
+        await forked.close_cleanly()
     outcome.add_message(f"Forked session: {label}", channel="info", right_info="session")
     if active_dropped > 0:
         outcome.add_message(

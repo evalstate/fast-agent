@@ -16,8 +16,9 @@ if TYPE_CHECKING:
         ResumeSessionAgentsResult,
         Session,
         SessionDeleteResult,
-        SessionInfo,
         SessionManager,
+        SessionSnapshot,
+        StoredSession,
     )
     from fast_agent.session.identity import SessionStoreScope
 
@@ -53,24 +54,33 @@ class SessionManagerCommandRuntime:
 
     def current_session_id(self) -> str | None:
         current_session = self.resolve_manager().current_session
-        return current_session.info.name if current_session is not None else None
+        return current_session.session_id if current_session is not None else None
 
     def active_session_id(self, *, fallback_session_id: str | None = None) -> str | None:
         manager = self.resolve_manager()
         current_session = manager.current_session
-        current_session_id = current_session.info.name if current_session is not None else None
+        current_session_id = current_session.session_id if current_session is not None else None
         if fallback_session_id is None or current_session_id == fallback_session_id:
             return current_session_id
 
-        session = manager.get_session(fallback_session_id)
-        return session.info.name if session is not None else None
+        owned = manager.get_owned_session(fallback_session_id)
+        if owned is not None:
+            return owned.session_id
+        stored = manager.read_session(fallback_session_id)
+        return stored.session_id if stored is not None else None
 
-    def build_list_summary(self, *, show_help: bool = False) -> SessionListSummary:
+    def build_list_summary(
+        self,
+        *,
+        show_help: bool = False,
+        current_session_id: str | None = None,
+    ) -> SessionListSummary:
         from fast_agent.commands.session_summaries import build_session_list_summary
 
         return build_session_list_summary(
             manager=self.resolve_manager(),
             show_help=show_help,
+            current_session_id=current_session_id,
         )
 
     def create_session(
@@ -86,10 +96,33 @@ class SessionManagerCommandRuntime:
             return manager.create_session(session_name)
 
         if replace_existing:
-            manager.delete_session(session_id)
+            from fast_agent.session import SessionBusyError
+
+            get_owned = getattr(manager, "get_owned_session", None)
+            owned = get_owned(session_id) if callable(get_owned) else None
+            if owned is not None:
+                deleted = manager.delete_owned_session(owned, only_if_empty=False)
+                if not deleted:
+                    owner = owned._lease.owner if owned._lease is not None else None
+                    raise SessionBusyError(session_id, owner)
+            else:
+                delete_result_fn = getattr(manager, "delete_session_result", None)
+                if callable(delete_result_fn):
+                    delete_result = manager.delete_session_result(session_id)
+                    if delete_result.status == "busy":
+                        raise SessionBusyError(session_id, delete_result.owner)
+                    if delete_result.status in ("error", "invalid"):
+                        raise OSError(
+                            f"Failed to replace session '{session_id}' ({delete_result.status})."
+                        )
+                else:
+                    manager.delete_session(session_id)
+        if hasattr(manager, "retain_multiple"):
+            activate = not manager.retain_multiple or manager.current_session is None
+            return manager.create_session_with_id(session_id, metadata=metadata, activate=activate)
         return manager.create_session_with_id(session_id, metadata=metadata)
 
-    def list_sessions(self) -> list[SessionInfo]:
+    def list_sessions(self) -> list[StoredSession]:
         return self.resolve_manager().list_sessions()
 
     def delete_session(self, session_id: str) -> bool:
@@ -101,8 +134,8 @@ class SessionManagerCommandRuntime:
     def resolve_session_name(self, name: str | None) -> str | None:
         return self.resolve_manager().resolve_session_name(name)
 
-    def get_session(self, session_id: str) -> Session | None:
-        return self.resolve_manager().get_session(session_id)
+    def read_session(self, session_id: str) -> StoredSession | None:
+        return self.resolve_manager().read_session(session_id)
 
     async def resume_agents(
         self,
@@ -117,16 +150,48 @@ class SessionManagerCommandRuntime:
             fallback_agent_name=fallback_agent_name,
         )
 
-    def title_session(self, title: str, *, session_id: str | None = None) -> Session | None:
+    def title_session(
+        self,
+        title: str,
+        *,
+        session_id: str | None = None,
+    ) -> Session | StoredSession | None:
         manager = self.resolve_manager()
-        session = manager.current_session
         if session_id:
-            if session is None or session.info.name != session_id:
-                session = manager.create_session_with_id(session_id)
-        elif session is None:
-            session = manager.create_session()
-        if session is not None:
+            owned = manager.get_owned_session(session_id)
+            if owned is not None:
+                owned.set_title(title)
+                return owned
+
+            stored = manager.read_session(session_id)
+            if stored is not None:
+                from datetime import UTC, datetime
+
+                from fast_agent.utils.text import strip_to_none
+
+                normalized = strip_to_none(title)
+
+                def _apply_title(snap: SessionSnapshot) -> None:
+                    snap.metadata.title = normalized
+                    snap.last_activity = datetime.now(UTC)
+
+                updated = manager.patch_unowned(stored.session_id, _apply_title)
+                if updated is None:
+                    return None
+                return manager.read_session(stored.session_id)
+
+            activate = not manager.retain_multiple or manager.current_session is None
+            session, _created = manager.acquire_session_for_id(
+                session_id,
+                activate=activate,
+            )
             session.set_title(title)
+            return session
+
+        session = manager.current_session
+        if session is None:
+            session = manager.create_session()
+        session.set_title(title)
         return session
 
     def fork_current_session(self, *, title: str | None = None) -> Session | None:

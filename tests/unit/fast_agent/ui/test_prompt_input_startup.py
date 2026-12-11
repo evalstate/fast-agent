@@ -222,8 +222,8 @@ async def test_shell_startup_shows_available_process_session_reference(
         (
             _ProcessSnapshot(
                 _ProcessStatus("running"),
-                _ProcessSpec("process-running", session.info.name),
-                (session.info.name, linked_session.info.name),
+                _ProcessSpec("process-running", session.session_id),
+                (session.session_id, linked_session.session_id),
             ),
         ),
         tmp_path,
@@ -254,9 +254,9 @@ async def test_shell_startup_shows_available_process_session_reference(
 
     output = "\n".join(item.plain for item in printed)
     assert "Resume an associated session to inherit its processes" in output
-    assert display_session_name(session.info.name) in output
+    assert display_session_name(session.session_id) in output
     assert "Process work" in output
-    assert display_session_name(linked_session.info.name) in output
+    assert display_session_name(linked_session.session_id) in output
     assert "Linked work" in output
 
 

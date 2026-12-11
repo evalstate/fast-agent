@@ -442,7 +442,7 @@ def _live_atif_session_id(
     if harness_session is not None:
         return harness_session.id
     if session_manager is not None and session_manager.current_session is not None:
-        return session_manager.current_session.info.name
+        return session_manager.current_session.session_id
     return f"run_{uuid.uuid4().hex}"
 
 

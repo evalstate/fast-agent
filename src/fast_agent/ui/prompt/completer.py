@@ -722,10 +722,10 @@ class AgentCompleter(Completer):
 
         manager = self.session_manager or get_session_manager()
         current_session = manager.current_session
-        current_session_id = current_session.info.name if current_session is not None else None
+        current_session_id = current_session.session_id if current_session is not None else None
         sessions = apply_session_window(manager.list_sessions(include_empty=False))
-        for session_info in sessions:
-            session_id = session_info.name
+        for stored in sessions:
+            session_id = stored.session_id
             if not include_current and session_id == current_session_id:
                 continue
             display_name = display_session_name(session_id)
@@ -734,8 +734,8 @@ class AgentCompleter(Completer):
                 or starts_with_casefold(display_name, partial)
             ):
                 continue
-            display_time = session_info.last_activity.strftime("%Y-%m-%d %H:%M")
-            summary = extract_session_title(session_info.metadata)
+            display_time = stored.snapshot.last_activity.astimezone().strftime("%Y-%m-%d %H:%M")
+            summary = extract_session_title(stored)
             if summary:
                 normalized_summary = " ".join(summary.split())
                 if len(normalized_summary) > 240:

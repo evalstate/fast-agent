@@ -89,7 +89,7 @@ async def resume_session_if_requested(
 
     process_resume = await resume_durable_processes(
         agent_app.registered_agents(),
-        session_id=result.session.info.name,
+        session_id=result.session.session_id,
         fallback_agent_name=request.target_agent_name or default_agent.name,
     )
     emit_resume_process_notices(
@@ -110,8 +110,10 @@ async def resume_session_if_requested(
     preview_agent = resume_preview_agent(agent_app, request, default_agent, result.loaded)
     if request.is_repl:
         from fast_agent.integrations.herdr_session import report_session
+        from fast_agent.session import Session
 
-        report_session(result.session, agent=preview_agent)
+        if isinstance(result.session, Session):
+            report_session(result.session, agent=preview_agent)
     emit_resume_assistant_preview(
         agent_app,
         preview_agent,
@@ -184,8 +186,8 @@ def emit_resume_status_notices(
     from fast_agent.session import format_session_reference
 
     session = result.session
-    session_reference = format_session_reference(session.info)
-    session_time = session.info.last_activity.strftime("%y-%m-%d %H:%M")
+    session_reference = format_session_reference(session)
+    session_time = session.snapshot.last_activity.astimezone().strftime("%y-%m-%d %H:%M")
     resume_notice = (
         f"[dim]Resumed session[/dim] [cyan]{escape(session_reference)}[/cyan] "
         f"[dim]({session_time})[/dim]"
@@ -221,7 +223,7 @@ def emit_resume_process_notices(
 ) -> None:
     from fast_agent.session import format_session_reference
 
-    session_reference = format_session_reference(result.session.info)
+    session_reference = format_session_reference(result.session)
     if attached_process_ids:
         count = len(attached_process_ids)
         emit_resume_notice(

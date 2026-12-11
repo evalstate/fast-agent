@@ -567,11 +567,13 @@ class _TranscriptScroll(VerticalScroll):
 class _ShortcutsOverlay(Middle):
     """Centered full-screen transparent overlay hosting the `?` / `F1` shortcuts card."""
 
-    def _on_click(self, event: events.Click) -> None:
+    async def _on_click(self, event: events.Click) -> None:
         app = self.app
         if isinstance(app, WorkbenchApp) and app.shortcuts_open:
             app.close_shortcuts()
             event.stop()
+            return
+        await super()._on_click(event)
 
 
 class WorkbenchApp(App[str | None]):
@@ -2003,11 +2005,6 @@ class WorkbenchApp(App[str | None]):
                 cmd_head = text.split(None, 1)[0]
                 self.set_toast(f"queued {cmd_head} · runs after turn · ↑ edit")
             return
-        if text.startswith(("/", "@", "!")) or (
-            text.startswith("#") and not text.startswith("###") and not leading_file
-        ):
-            self.run_worker(self._handle_slash_command(text), exclusive=False)
-            return
         self._enqueue_or_run(text)
 
     @property
@@ -3315,6 +3312,11 @@ class WorkbenchApp(App[str | None]):
     def action_open_model_picker(self) -> None:
         if self._open_sheet() is not None or self._suspended_for_shell:
             return
+        if not getattr(self, "is_turn_active", True):
+            enqueue = getattr(self, "_enqueue_or_run", None)
+            if callable(enqueue):
+                enqueue("/models")
+                return
         self.run_worker(self._handle_slash_command("/models"), exclusive=False)
 
     def action_paste_clipboard_image(self) -> None:
@@ -3485,6 +3487,10 @@ class WorkbenchApp(App[str | None]):
 
     async def _dispatch_plugin_shortcut(self, binding: PluginKeyBinding) -> None:
         """Dispatch a matched plugin shortcut without modifying the composer draft."""
+
+        async def _run_idle(cmd: str) -> None:
+            self._enqueue_or_run(cmd)
+
         await dispatch_plugin_shortcut(
             binding,
             is_turn_running=self.is_turn_active,
@@ -3499,7 +3505,7 @@ class WorkbenchApp(App[str | None]):
                 )
             ),
             notify_toast=self.set_toast,
-            run_idle_command=self._handle_slash_command,
+            run_idle_command=_run_idle,
         )
 
     def _dispatch_ctrl_x_action(self, action_name: str) -> None:

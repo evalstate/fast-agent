@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from fast_agent.core.harness import AgentHarness, HarnessSession
     from fast_agent.core.harness_app import HarnessAppSession
     from fast_agent.session.session_manager import Session, SessionManager
-    from fast_agent.session.snapshot import SessionSnapshot
+    from fast_agent.session.snapshot import SessionSnapshot, StoredSession
     from fast_agent.session.terminal_pointers import HcParentSessionTarget
     from fast_agent.tools.environment_registry import EnvironmentSelection
 
@@ -120,11 +120,11 @@ def should_use_harness_startup(request: AgentRunRequest) -> bool:
     return request.mode == "interactive" and request.allow_sessions
 
 
-def _session_has_assistant_preview(session: "Session") -> bool:
+def _session_has_assistant_preview(session: "Session | StoredSession") -> bool:
     from fast_agent.mcp.prompt_serialization import load_messages
     from fast_agent.session.preview import find_last_assistant_preview_text
 
-    history_files = list(session.info.history_files)
+    history_files = list(session.snapshot.history_files)
     if not history_files:
         history_files = [path.name for path in session.directory.glob("history_*.json")]
 
@@ -143,23 +143,37 @@ def _session_has_assistant_preview(session: "Session") -> bool:
     return False
 
 
+def _stored_session_has_persisted_content(stored: "StoredSession") -> bool:
+    for filename in stored.snapshot.history_files:
+        if (stored.directory / filename).is_file():
+            return True
+    for entry in stored.directory.glob("history_*.json"):
+        if not entry.name.endswith("_previous.json") and entry.is_file():
+            return True
+    trajectory_dir = stored.directory / "trajectories"
+    if trajectory_dir.is_dir() and any(trajectory_dir.iterdir()):
+        return True
+    children_dir = stored.directory / "children"
+    if children_dir.is_dir() and any(children_dir.iterdir()):
+        return True
+    return False
+
+
 def _latest_session_id_with_assistant_preview(manager: "SessionManager") -> str | None:
-    for info in manager.list_sessions():
-        if manager.owned_elsewhere(info.name):
+    for stored in manager.list_sessions():
+        if manager.owned_elsewhere(stored.session_id):
             continue
-        session = manager.get_session(info.name)
-        if session is not None and _session_has_assistant_preview(session):
-            return info.name
+        if _session_has_assistant_preview(stored):
+            return stored.session_id
     return None
 
 
 def _latest_session_id_with_content(manager: "SessionManager") -> str | None:
-    for info in manager.list_sessions():
-        if manager.owned_elsewhere(info.name):
+    for stored in manager.list_sessions():
+        if manager.owned_elsewhere(stored.session_id):
             continue
-        session = manager.get_session(info.name)
-        if session is not None and session.has_persisted_content():
-            return info.name
+        if _stored_session_has_persisted_content(stored):
+            return stored.session_id
     return None
 
 
@@ -197,11 +211,11 @@ def resume_bootstrap_model(request: AgentRunRequest) -> str | None:
     session_id = resolve_harness_resume_session_id(request, manager)
     if session_id is None:
         return None
-    session = manager.get_session(session_id)
-    if session is None:
+    stored = manager.read_session(session_id)
+    if stored is None:
         return None
 
-    return snapshot_model_spec(session.load_snapshot())
+    return snapshot_model_spec(stored.snapshot)
 
 
 def snapshot_model_spec(snapshot: SessionSnapshot) -> str | None:

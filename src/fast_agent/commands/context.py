@@ -20,8 +20,8 @@ if TYPE_CHECKING:
         ResumeSessionAgentsResult,
         Session,
         SessionDeleteResult,
-        SessionInfo,
         SessionManager,
+        StoredSession,
     )
     from fast_agent.session.identity import SessionStoreScope
     from fast_agent.types import PromptMessageExtended
@@ -160,7 +160,12 @@ class SessionCommandRuntime(Protocol):
 
     def active_session_id(self, *, fallback_session_id: str | None = None) -> str | None: ...
 
-    def build_list_summary(self, *, show_help: bool = False) -> "SessionListSummary": ...
+    def build_list_summary(
+        self,
+        *,
+        show_help: bool = False,
+        current_session_id: str | None = None,
+    ) -> "SessionListSummary": ...
 
     def create_session(
         self,
@@ -171,7 +176,7 @@ class SessionCommandRuntime(Protocol):
         metadata: dict[str, str] | None = None,
     ) -> "Session": ...
 
-    def list_sessions(self) -> list["SessionInfo"]: ...
+    def list_sessions(self) -> list["StoredSession"]: ...
 
     def delete_session(self, session_id: str) -> bool: ...
 
@@ -179,7 +184,7 @@ class SessionCommandRuntime(Protocol):
 
     def resolve_session_name(self, name: str | None) -> str | None: ...
 
-    def get_session(self, session_id: str) -> "Session | None": ...
+    def read_session(self, session_id: str) -> "StoredSession | None": ...
 
     async def resume_agents(
         self,
@@ -189,7 +194,9 @@ class SessionCommandRuntime(Protocol):
         fallback_agent_name: str | None,
     ) -> "ResumeSessionAgentsResult | None": ...
 
-    def title_session(self, title: str, *, session_id: str | None = None) -> "Session | None": ...
+    def title_session(
+        self, title: str, *, session_id: str | None = None
+    ) -> "Session | StoredSession | None": ...
 
     def fork_current_session(self, *, title: str | None = None) -> "Session | None": ...
 

@@ -354,7 +354,7 @@ def _finalize_turn_telemetry(
         getattr(harness_session, "session_manager", None) if harness_session is not None else None
     )
     cur_session = eff_sm.current_session if eff_sm is not None else None
-    sess_id = cur_session.info.name if cur_session is not None else None
+    sess_id = cur_session.session_id if cur_session is not None else None
 
     wm_key = sess_id or "__ephemeral__"
     wm = watermarks_by_session.get(wm_key)

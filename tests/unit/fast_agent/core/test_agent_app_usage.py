@@ -300,7 +300,7 @@ async def test_interactive_post_user_turn_plugin_receives_active_session_id(
         session = session_manager.current_session
         assert session is not None
         assert result == "done"
-        assert displayed == ["no session", session.info.name]
+        assert displayed == ["no session", session.session_id]
     finally:
         session_manager.close()
 
@@ -352,7 +352,7 @@ async def test_interactive_post_user_turn_plugin_falls_back_to_harness_session(
         session = session_manager.current_session
         assert session is not None
         assert result == "done"
-        assert displayed == ["harness-transient-id", session.info.name]
+        assert displayed == ["harness-transient-id", session.session_id]
     finally:
         session_manager.close()
 

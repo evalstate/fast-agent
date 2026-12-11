@@ -522,13 +522,6 @@ class RecordingAttachmentMcpAgent(McpAgent):
         )
 
 
-class SlowSaveSession(Session):
-    async def save_history(self, *args: Any, **kwargs: Any) -> str:
-        del args, kwargs
-        await asyncio.Event().wait()
-        raise AssertionError("unreachable")
-
-
 class FailingArtifactLocalEnvironment(LocalEnvironment):
     async def write_temporary_text(
         self,
@@ -1015,7 +1008,10 @@ async def test_incomplete_isolated_clone_is_shutdown() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_finalization_timeout_still_releases_clone_and_merges_usage(tmp_path) -> None:
+async def test_finalization_timeout_still_releases_clone_and_merges_usage(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     created: list[InspectingLLM] = []
     manager = SessionManager(
         cwd=tmp_path,
@@ -1026,16 +1022,19 @@ async def test_finalization_timeout_still_releases_clone_and_merges_usage(tmp_pa
     persisted_child = manager.create_child_session(
         parent_session,
         SessionChildLinkSnapshot(
-            parent_session_id=parent_session.info.name,
+            parent_session_id=parent_session.session_id,
             parent_agent_name="parent",
             parent_tool_call_id="parent-call",
         ),
     )
-    child_session = SlowSaveSession(
-        persisted_child.info,
-        persisted_child.directory,
-        manager=manager,
-    )
+
+    async def _slow_save_history(*args: Any, **kwargs: Any) -> str:
+        del args, kwargs
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(persisted_child, "save_history", _slow_save_history)
+    child_session = persisted_child
     parent = ToolAgent(AgentConfig("parent"))
     clone = TrackingToolAgent(AgentConfig("parent[child]"))
     await parent.attach_llm(inspecting_factory(created))
@@ -1082,7 +1081,7 @@ async def test_finalization_timeout_still_releases_clone_and_merges_usage(tmp_pa
     assert parent.usage_accumulator is not None
     assert parent.usage_accumulator.summary.prompt.total == 3
     assert parent.subagent_usage_accumulator.summary.completion.total == 2
-    assert not manager.owns_session(persisted_child.info.name)
+    assert not manager.owns_session(persisted_child.session_id)
     await parent.shutdown()
 
 
@@ -1425,8 +1424,10 @@ async def test_subagent_persists_nested_child_with_call_correlation(tmp_path) ->
         assert not result.is_error, get_text(result.content[0])
         assert global_manager.current_session is None
         assert manager.current_session is parent_session
-        assert [info.name for info in global_manager.list_sessions()] == []
-        assert [info.name for info in manager.list_sessions()] == [parent_session.info.name]
+        assert [stored.session_id for stored in global_manager.list_sessions()] == []
+        assert [stored.session_id for stored in manager.list_sessions()] == [
+            parent_session.session_id
+        ]
 
         children = manager.list_child_sessions(parent_session)
         assert len(children) == 1
@@ -1437,7 +1438,7 @@ async def test_subagent_persists_nested_child_with_call_correlation(tmp_path) ->
 
         assert snapshot.execution.resumable is False
         assert snapshot.execution.child_link is not None
-        assert snapshot.execution.child_link.parent_session_id == parent_session.info.name
+        assert snapshot.execution.child_link.parent_session_id == parent_session.session_id
         assert snapshot.execution.child_link.parent_agent_name == "parent"
         assert snapshot.execution.child_link.parent_tool_call_id == "tool-123"
         assert snapshot.execution.status == "completed"
@@ -1513,7 +1514,7 @@ async def test_subagent_persists_last_turn_when_history_is_disabled(tmp_path) ->
 
     trajectory = build_atif_trajectory(
         AtifRunSource(
-            session_id=parent_session.info.name,
+            session_id=parent_session.session_id,
             agent_name="parent",
             model_name="passthrough",
             provider="fast-agent",
@@ -1784,7 +1785,7 @@ async def test_subagent_live_display_uses_chat_panels_and_preserves_result_metad
 
         children = manager.list_child_sessions(parent_session)
         assert len(children) == 1
-        assert details["child_session_id"] == children[0].info.name
+        assert details["child_session_id"] == children[0].session_id
         assert display.events == [
             (
                 "user",
@@ -1796,7 +1797,7 @@ async def test_subagent_live_display_uses_chat_panels_and_preserves_result_metad
                     "message": text,
                     "name": "subagent: 01_research_pal",
                     "model": "passthrough",
-                    "bottom_items": [f"session {children[0].info.name}"],
+                    "bottom_items": [f"session {children[0].session_id}"],
                 },
             ),
         ]
@@ -1964,7 +1965,7 @@ async def test_mcp_subagent_live_display_uses_chat_panels_for_supplied_label(tmp
         }
 
         children = manager.list_child_sessions(parent_session)
-        assert [child.info.name for child in children] == [details["child_session_id"]]
+        assert [child.session_id for child in children] == [details["child_session_id"]]
         text = get_text(result.content[0])
         assert text is not None
         assert display.events == [
@@ -2016,7 +2017,7 @@ async def test_mcp_parallel_subagent_live_display_keeps_generated_call_identity(
         }
 
         children = manager.list_child_sessions(parent_session)
-        assert {child.info.name for child in children} == {
+        assert {child.session_id for child in children} == {
             generated_details["child_session_id"],
             supplied_details["child_session_id"],
         }
@@ -2024,9 +2025,11 @@ async def test_mcp_parallel_subagent_live_display_keeps_generated_call_identity(
         supplied_text = get_text(supplied.content[0])
         assert generated_text is not None
         assert supplied_text is not None
-        assert display.events == [
+        assert display.events[:2] == [
             ("user", {"message": "generated task", "name": "parent → subagent"}),
             ("user", {"message": "supplied task", "name": "parent → reviewer"}),
+        ]
+        expected_assistant_events = [
             (
                 "assistant",
                 {
@@ -2046,6 +2049,9 @@ async def test_mcp_parallel_subagent_live_display_keeps_generated_call_identity(
                 },
             ),
         ]
+        assert len(display.events[2:]) == 2
+        for expected_event in expected_assistant_events:
+            assert expected_event in display.events[2:]
         assert not [event for event, _ in display.events if event.startswith("tool_")]
 
 
@@ -2072,7 +2078,7 @@ async def test_mcp_subagent_error_result_uses_assistant_panel(tmp_path) -> None:
         assert details["parent_tool_call_id"] == "call-error"
 
         children = manager.list_child_sessions(parent_session)
-        assert [child.info.name for child in children] == [details["child_session_id"]]
+        assert [child.session_id for child in children] == [details["child_session_id"]]
         assert display.events == [
             ("user", {"message": "fail", "name": "parent → reviewer"}),
             (

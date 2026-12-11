@@ -1,11 +1,9 @@
-from datetime import UTC, datetime
-
 import pytest
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.mcp.prompt import Prompt
-from fast_agent.session.session_manager import Session, SessionInfo
+from fast_agent.session import SessionManager
 from fast_agent.session.trajectory import TrajectoryRecord, save_trajectory_record
 
 
@@ -16,14 +14,15 @@ def test_save_trajectory_requires_stateless_agent() -> None:
 
 @pytest.mark.asyncio
 async def test_save_trajectory_record_writes_replay_fields(tmp_path) -> None:
-    now = datetime.now(UTC)
-    session = Session(
-        SessionInfo(name="session-1", created_at=now, last_activity=now),
-        tmp_path,
+    manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
     )
+    session = manager.create_session_with_id("session-1")
     record = TrajectoryRecord(
         trajectory_id="traj_1",
-        session_id=session.info.name,
+        session_id=session.session_id,
         parent_agent_name="parent",
         agent_name="child[1]",
         template_agent_name="child",
@@ -46,7 +45,7 @@ async def test_save_trajectory_record_writes_replay_fields(tmp_path) -> None:
 
     path = await save_trajectory_record(session, record)
 
-    assert path.parent == tmp_path / "trajectories"
+    assert path.parent == session.directory / "trajectories"
     text = path.read_text(encoding="utf-8")
     assert '"tool_input_schema"' in text
     assert '"tool_arguments"' in text
@@ -54,18 +53,20 @@ async def test_save_trajectory_record_writes_replay_fields(tmp_path) -> None:
     assert '"usage_summary"' in text
     assert '"cumulative_input_tokens": 42' in text
     assert '"messages"' in text
+    manager.close()
 
 
 @pytest.mark.asyncio
 async def test_trajectory_only_session_is_not_deleted_as_empty(tmp_path) -> None:
-    now = datetime.now(UTC)
-    session = Session(
-        SessionInfo(name="session-1", created_at=now, last_activity=now),
-        tmp_path,
+    manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
     )
+    session = manager.create_session_with_id("session-1")
     record = TrajectoryRecord(
         trajectory_id="traj_1",
-        session_id=session.info.name,
+        session_id=session.session_id,
         parent_agent_name="parent",
         agent_name="child[1]",
         template_agent_name="child",
@@ -84,3 +85,4 @@ async def test_trajectory_only_session_is_not_deleted_as_empty(tmp_path) -> None
 
     assert session.delete_if_empty() is False
     assert path.exists()
+    manager.close()

@@ -1,7 +1,6 @@
 """ATIF v1.8 writer for persisted Fast-Agent sessions."""
 
 import json
-import tempfile
 import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
@@ -13,6 +12,7 @@ from typing import Literal, TypedDict
 from urllib.parse import parse_qs, urlparse
 
 from mcp_types import AudioContent, CallToolResult, ContentBlock, ImageContent, TextContent
+from pydantic import ValidationError
 
 from fast_agent.constants import (
     FAST_AGENT_COMPACTION_CHANNEL,
@@ -30,6 +30,7 @@ from fast_agent.constants import (
     REASONING,
 )
 from fast_agent.core.exceptions import AgentConfigError
+from fast_agent.core.logging.logger import get_logger
 from fast_agent.history.atif_reconstruction import (
     COMPACTION_BOUNDARY,
     COPIED_CONTEXT,
@@ -67,6 +68,7 @@ from fast_agent.session.atif_models import (
     atif_audio_media_type,
     atif_image_media_type,
 )
+from fast_agent.session.atomic_io import atomic_write_bytes
 from fast_agent.session.snapshot import load_session_snapshot
 from fast_agent.session.trace_export_common import (
     TraceSanitization,
@@ -1186,12 +1188,30 @@ def _embed_subagent_trajectories(
         # Children of calls made from PTC code hang off the exported exec_sandbox call.
         return outer_tool_call_id(parent_call_id) in exported_call_ids
 
+    logger = get_logger(__name__)
     parent_session_dir = source.parent_session_dir
-    if parent_session_dir is not None:
+    parent_root_resolved = parent_session_dir.resolve() if parent_session_dir is not None else None
+    if parent_session_dir is not None and parent_root_resolved is not None:
         children_dir = parent_session_dir / "children"
-        if children_dir.is_dir():
+        if (
+            not children_dir.is_symlink()
+            and children_dir.is_dir()
+            and children_dir.resolve().is_relative_to(parent_root_resolved)
+        ):
             for child_dir in sorted(children_dir.iterdir()):
-                child = _load_child_session_trajectory(source, child_dir)
+                if child_dir.is_symlink() or not child_dir.resolve().is_relative_to(
+                    parent_root_resolved
+                ):
+                    logger.warning(
+                        "Skipping symlinked or escaping child session directory during ATIF export",
+                        data={"path": str(child_dir)},
+                    )
+                    continue
+                child = _load_child_session_trajectory(
+                    source,
+                    child_dir,
+                    session_root_resolved=parent_root_resolved,
+                )
                 if child is None or child.session_id is None:
                     continue
                 if child.session_id in embedded_session_ids:
@@ -1218,36 +1238,78 @@ def _embed_subagent_trajectories(
             _attach_subagent_ref(root, outer_tool_call_id(parent_call_id), child)
 
     directory = source.child_trajectory_dir
+    derived_from_parent = False
     if directory is None and parent_session_dir is not None:
         directory = parent_session_dir / "trajectories"
-    if directory is None or not directory.is_dir():
+        derived_from_parent = True
+    if (
+        directory is None
+        or directory.is_symlink()
+        or not directory.is_dir()
+        or (
+            derived_from_parent
+            and parent_root_resolved is not None
+            and not directory.resolve().is_relative_to(parent_root_resolved)
+        )
+    ):
         if embedded:
             root.subagent_trajectories = embedded
             _include_subagent_metrics(root, embedded)
         return
 
+    trajectory_root_resolved = directory.resolve()
     for path in sorted(directory.glob("*.json")):
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict) or payload.get("session_id") != source.session_id:
-            continue
-        parent_agent_name = payload.get("parent_agent_name")
-        if isinstance(parent_agent_name, str) and parent_agent_name != source.agent_name:
-            continue
-        parent_call_id = payload.get("parent_tool_call_id")
-        child_session_id = payload.get("child_session_id")
-        if isinstance(parent_call_id, str) and not _is_exported(parent_call_id):
+        if path.is_symlink() or not path.resolve().is_relative_to(trajectory_root_resolved):
+            logger.warning(
+                "Skipping symlinked or escaping subagent trajectory during ATIF export",
+                data={"path": str(path)},
+            )
             continue
         if (
-            isinstance(child_session_id, str)
-            and child_session_id in embedded_session_ids
-            or isinstance(parent_call_id, str)
-            and parent_call_id in embedded_call_ids
+            derived_from_parent
+            and parent_root_resolved is not None
+            and not path.resolve().is_relative_to(parent_root_resolved)
         ):
+            logger.warning(
+                "Skipping subagent trajectory escaping session root during ATIF export",
+                data={"path": str(path)},
+            )
             continue
-        record = _trajectory_record_from_payload(payload)
-        if record is None:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or payload.get("session_id") != source.session_id:
+                continue
+            parent_agent_name = payload.get("parent_agent_name")
+            if isinstance(parent_agent_name, str) and parent_agent_name != source.agent_name:
+                continue
+            parent_call_id = payload.get("parent_tool_call_id")
+            child_session_id = payload.get("child_session_id")
+            if isinstance(parent_call_id, str) and not _is_exported(parent_call_id):
+                continue
+            if (
+                isinstance(child_session_id, str)
+                and child_session_id in embedded_session_ids
+                or isinstance(parent_call_id, str)
+                and parent_call_id in embedded_call_ids
+            ):
+                continue
+            record = _trajectory_record_from_payload(payload)
+            if record is None:
+                continue
+            child = _trajectory_record_to_atif(source, record, persistence=None)
+        except (
+            OSError,
+            json.JSONDecodeError,
+            ValidationError,
+            ValueError,
+            KeyError,
+            TypeError,
+        ) as exc:
+            logger.warning(
+                "Skipping unreadable subagent trajectory during ATIF export",
+                data={"path": str(path), "error": str(exc)},
+            )
             continue
-        child = _trajectory_record_to_atif(source, record, persistence=None)
         embedded.append(child)
         if isinstance(parent_call_id, str) and child.trajectory_id is not None:
             embedded_call_ids.add(parent_call_id)
@@ -1337,13 +1399,35 @@ def _trajectory_record_from_payload(
     )
 
 
+def _has_symlink_component(root_dir: Path, rel_path: Path) -> bool:
+    current = root_dir
+    for part in rel_path.parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
 def _load_child_session_trajectory(
     source: AtifRunSource,
     child_dir: Path,
+    *,
+    session_root_resolved: Path | None = None,
 ) -> AtifTrajectory | None:
     """Load a direct built-in subagent child after validating its typed backlink."""
+    if child_dir.is_symlink() or not child_dir.is_dir():
+        return None
+    resolved_child_dir = child_dir.resolve()
+    if session_root_resolved is not None and not resolved_child_dir.is_relative_to(
+        session_root_resolved
+    ):
+        return None
     metadata_path = child_dir / "session.json"
-    if not child_dir.is_dir() or not metadata_path.is_file():
+    if (
+        metadata_path.is_symlink()
+        or not metadata_path.is_file()
+        or not metadata_path.resolve().is_relative_to(resolved_child_dir)
+    ):
         return None
     try:
         snapshot = load_session_snapshot(json.loads(metadata_path.read_text(encoding="utf-8")))
@@ -1366,9 +1450,17 @@ def _load_child_session_trajectory(
     if active_agent is None or active_agent.history_file is None:
         return None
 
-    resolved_child_dir = child_dir.resolve()
-    history_path = (child_dir / active_agent.history_file).resolve()
+    rel_history = Path(active_agent.history_file)
+    if (
+        rel_history.is_absolute()
+        or any(part in {"", ".", ".."} for part in rel_history.parts)
+        or _has_symlink_component(child_dir, rel_history)
+    ):
+        return None
+    history_path = (child_dir / rel_history).resolve()
     if not history_path.is_relative_to(resolved_child_dir) or not history_path.is_file():
+        return None
+    if session_root_resolved is not None and not history_path.is_relative_to(session_root_resolved):
         return None
     try:
         history = load_messages(str(history_path))
@@ -1764,12 +1856,5 @@ def _sanitize_trajectory(
 def write_atif_trajectory(trajectory: AtifTrajectory, output_path: Path) -> None:
     """Atomically write one self-contained ATIF document."""
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=output_path.parent, delete=False
-    ) as handle:
-        temporary_path = Path(handle.name)
-        json.dump(trajectory.to_json_dict(), handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
-        handle.flush()
-    temporary_path.replace(output_path)
+    payload = json.dumps(trajectory.to_json_dict(), ensure_ascii=False, indent=2) + "\n"
+    atomic_write_bytes(output_path, payload.encode("utf-8"))

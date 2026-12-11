@@ -275,11 +275,11 @@ def test_session_terminal_binding_interrupted_clean_switch_and_fork(tmp_path: Pa
     # Fresh manager sees s1 as interrupted on (core-1, t120), but not on core-2.
     probe = SessionManager(cwd=tmp_path, home_override=home)
     found = probe.find_interrupted_terminal_session("t120", core_id="core-1")
-    assert found is not None and found.name == s1.info.name
+    assert found is not None and found.session_id == s1.session_id
     assert probe.find_interrupted_terminal_session("t120", core_id="core-2") is None
 
     # Forked session must not inherit terminal_attachment.
-    loaded = probe.load_session(s1.info.name)
+    loaded = probe.load_session(s1.session_id)
     assert loaded is not None
     forked = probe.fork_current_session()
     assert forked is not None
@@ -289,7 +289,7 @@ def test_session_terminal_binding_interrupted_clean_switch_and_fork(tmp_path: Pa
     # Switch-then-clean-exit without another turn closes both old and new cleanly.
     m2 = SessionManager(cwd=tmp_path, home_override=home)
     m2.bind_terminal("t120", core_id="core-1")
-    m2.load_session(s1.info.name)
+    m2.load_session(s1.session_id)
     s2 = m2.create_session()
     _persist_dummy_history(s2.directory)
     m2.close_terminal_binding_cleanly()
@@ -371,8 +371,8 @@ async def test_resolve_hc_startup_recovery_resume_and_fresh_clear(
         return "resume"
 
     outcome_resume = await resolve_hc_startup_recovery(req_resume, prompt_choice=pick_resume)
-    assert outcome_resume == HcRecoveryOutcome(action="resume", resumed_session_id=s1.info.name)
-    assert req_resume.resume == s1.info.name
+    assert outcome_resume == HcRecoveryOutcome(action="resume", resumed_session_id=s1.session_id)
+    assert req_resume.resume == s1.session_id
     assert len(seen_plans) == 1
     assert seen_plans[0].stopped_by_restart == ("t1bb",)
 
@@ -400,13 +400,13 @@ def test_resuming_older_session_then_crashing_finds_resumed_session(tmp_path: Pa
     s_new = m.create_session()
     _persist_dummy_history(s_new.directory)
     # Switch back to older session without another turn, then crash.
-    m.load_session(s_old.info.name)
+    m.load_session(s_old.session_id)
     m.close()
 
     found = SessionManager(cwd=tmp_path, home_override=home).find_interrupted_terminal_session(
         "t120", core_id="core-1"
     )
-    assert found is not None and found.name == s_old.info.name
+    assert found is not None and found.session_id == s_old.session_id
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="simulated hc is a POSIX script")
@@ -441,7 +441,7 @@ async def test_explicit_resume_skips_prompt_for_same_session_and_prompts_for_oth
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)
 
     # Resuming the SAME interrupted session: no prompt, notices deliver there.
-    same_req = _make_request(home=home, resume=s_interrupted.info.name)
+    same_req = _make_request(home=home, resume=s_interrupted.session_id)
     same_called = False
 
     def _fail_if_called(_plan: HcRecoveryPlan):
@@ -452,10 +452,10 @@ async def test_explicit_resume_skips_prompt_for_same_session_and_prompts_for_oth
     same_outcome = await resolve_hc_startup_recovery(same_req, prompt_choice=_fail_if_called)
     assert same_outcome.action == "noop"
     assert not same_called
-    assert same_req.resume == s_interrupted.info.name
+    assert same_req.resume == s_interrupted.session_id
 
     # Resuming a DIFFERENT session: prompts to clear stopped_by_restart children, preserving resume target.
-    other_req = _make_request(home=home, resume=s_other.info.name)
+    other_req = _make_request(home=home, resume=s_other.session_id)
     seen_plan: list[HcRecoveryPlan] = []
 
     def _choose_clear(plan: HcRecoveryPlan):
@@ -465,7 +465,7 @@ async def test_explicit_resume_skips_prompt_for_same_session_and_prompts_for_oth
     other_outcome = await resolve_hc_startup_recovery(other_req, prompt_choice=_choose_clear)
     assert other_outcome.action == "fresh_clear"
     assert other_outcome.removed_terminals == ("t121",)
-    assert other_req.resume == s_other.info.name
+    assert other_req.resume == s_other.session_id
     assert len(seen_plan) == 1
     assert seen_plan[0].interrupted_session is None
     assert seen_plan[0].explicit_resume_target is not None

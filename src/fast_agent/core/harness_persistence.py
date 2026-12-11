@@ -117,7 +117,7 @@ class FileHarnessSessionPersistence:
 
             instance.app.set_session_restore_result(
                 ResumeSessionAgentsResult(
-                    session=hydration.session,
+                    session=persisted_session,
                     loaded=hydration.loaded_agents,
                     missing_agents=hydration.skipped_agents,
                     usage_notices=hydration.usage_notices,
@@ -125,7 +125,7 @@ class FileHarnessSessionPersistence:
                     active_agent=hydration.active_agent,
                 )
             )
-            return hydration.session
+            return persisted_session
         except BaseException:
             persisted_session.delete_if_empty()
             manager.close()

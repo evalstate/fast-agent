@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -47,6 +47,7 @@ from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.prompt_serialization import load_messages
 from fast_agent.session import ResumeSessionAgentsResult, SessionBusyError
 from fast_agent.session.hydrator import SessionHydrationWarning
+from fast_agent.session.snapshot import SessionSnapshot
 from fast_agent.tools.environment_registry import UnknownEnvironmentError
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
@@ -277,6 +278,14 @@ class _DummyFastRuntime:
         self.handled_errors.append(exc)
 
 
+def _fake_session(session_id: str) -> SimpleNamespace:
+    ts = datetime(2026, 2, 26, 12, 0, 0, tzinfo=timezone.utc)
+    return SimpleNamespace(
+        session_id=session_id,
+        snapshot=SessionSnapshot(session_id=session_id, created_at=ts, last_activity=ts),
+    )
+
+
 def _make_request(
     *,
     result_file: str | None,
@@ -470,13 +479,7 @@ async def test_run_cli_flow_harness_resume_queues_assistant_preview(
             content=[TextContent(type="text", text="welcome back")],
         )
     ]
-    session = SimpleNamespace(
-        info=SimpleNamespace(
-            name="2607032031-AiS7lt",
-            last_activity=datetime(2026, 2, 26, 12, 0, 0),
-            metadata={},
-        )
-    )
+    session = _fake_session("2607032031-AiS7lt")
     fast.harness_app._session_restore_result = ResumeSessionAgentsResult(
         session=cast("Any", session),
         loaded={"agent": Path("history_agent.json")},
@@ -584,7 +587,7 @@ def test_initial_harness_session_id_preserves_concurrent_empty_session(tmp_path:
 
     session_id = initial_harness_session_id(request)
 
-    assert session_id != concurrent.info.name
+    assert session_id != concurrent.session_id
     assert concurrent.directory.exists()
     assert not (tmp_path / "sessions" / session_id).exists()
 
@@ -1457,13 +1460,7 @@ async def test_resume_session_interactive_queues_markdown_preview(
     app._agents["alpha"] = alpha
     app._agents["beta"] = beta
 
-    session = SimpleNamespace(
-        info=SimpleNamespace(
-            name="session-1",
-            last_activity=datetime(2026, 2, 26, 12, 0, 0),
-            metadata={},
-        )
-    )
+    session = _fake_session("session-1")
 
     app._session_restore_result = ResumeSessionAgentsResult(
         session=cast("Any", session),
@@ -1508,13 +1505,7 @@ async def test_resume_session_interactive_queues_git_warning_after_preview(
     app = _DummyAgentApp(["agent"], default_agent="agent")
     app._agents["agent"] = agent
 
-    session = SimpleNamespace(
-        info=SimpleNamespace(
-            name="session-1",
-            last_activity=datetime(2026, 2, 26, 12, 0, 0),
-            metadata={},
-        )
-    )
+    session = _fake_session("session-1")
     app._session_restore_result = ResumeSessionAgentsResult(
         session=cast("Any", session),
         loaded={"agent": Path("history_agent.json")},
@@ -1570,13 +1561,7 @@ async def test_resume_session_preview_fallback_preserves_loaded_order(
     app._agents["alpha"] = alpha
     app._agents["beta"] = beta
 
-    session = SimpleNamespace(
-        info=SimpleNamespace(
-            name="session-ordered",
-            last_activity=datetime(2026, 2, 26, 12, 0, 0),
-            metadata={},
-        )
-    )
+    session = _fake_session("session-ordered")
 
     app._session_restore_result = ResumeSessionAgentsResult(
         session=cast("Any", session),
@@ -1619,13 +1604,7 @@ async def test_resume_session_interactive_handles_usage_notices_from_result(
     app = _DummyAgentApp(["agent"], default_agent="agent")
     app._agents["agent"] = agent
 
-    session = SimpleNamespace(
-        info=SimpleNamespace(
-            name="session-2",
-            last_activity=datetime(2026, 2, 26, 12, 0, 0),
-            metadata={},
-        )
-    )
+    session = _fake_session("session-2")
 
     app._session_restore_result = ResumeSessionAgentsResult(
         session=cast("Any", session),
@@ -1671,13 +1650,7 @@ async def test_resume_session_applies_hydrated_active_agent_to_request(
     app._agents["alpha"] = alpha
     app._agents["beta"] = beta
 
-    session = SimpleNamespace(
-        info=SimpleNamespace(
-            name="session-2b",
-            last_activity=datetime(2026, 2, 26, 12, 0, 0),
-            metadata={},
-        )
-    )
+    session = _fake_session("session-2b")
 
     app._session_restore_result = ResumeSessionAgentsResult(
         session=cast("Any", session),
@@ -1720,13 +1693,7 @@ async def test_resume_session_prefers_explicit_target_agent_for_fallback_history
     request.resume = "latest"
 
     app = _DummyAgentApp(["alpha", "beta"], default_agent="alpha")
-    session = SimpleNamespace(
-        info=SimpleNamespace(
-            name="session-3",
-            last_activity=datetime(2026, 2, 26, 12, 0, 0),
-            metadata={},
-        )
-    )
+    session = _fake_session("session-3")
     app._session_restore_result = ResumeSessionAgentsResult(
         session=cast("Any", session),
         loaded={"beta": Path("history_beta.json")},

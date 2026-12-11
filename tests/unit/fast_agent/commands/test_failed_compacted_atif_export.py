@@ -201,7 +201,7 @@ async def test_harness_exports_compacted_tool_turn(
     output = tmp_path / "trajectory.json"
     request = _make_request(result_file=None, trajectory_output=output)
     try:
-        harness_session = await sessions.create(session.info.name, agent_name="agent")
+        harness_session = await sessions.create(session.session_id, agent_name="agent")
         if error is None:
             await _run_cli_flow(
                 app, request, session_manager=manager, harness_session=harness_session

@@ -30,6 +30,7 @@ from fast_agent.ui.live.command_io import (
     LiveSlashOutcome,
     dispatch_live_slash_command,
     format_elicitation_result,
+    is_leading_file_mention,
     parse_elicitation_schema,
 )
 from fast_agent.ui.live.display_adapter import record_message_images
@@ -1284,8 +1285,17 @@ class LiveSessionController:
                 return 0
         if isinstance(raw_input, str):
             stripped = raw_input.strip()
+            leading_file = (
+                is_leading_file_mention(
+                    stripped,
+                    known_agents=self.available_agents,
+                    cwd=self.resolve_active_cwd(target_agent_name),
+                )
+                if stripped.startswith("#")
+                else False
+            )
             if stripped.startswith(("/", "@", "!")) or (
-                stripped.startswith("#") and not stripped.startswith("###")
+                stripped.startswith("#") and not stripped.startswith("###") and not leading_file
             ):
                 outcome = await self._invoke_slash_command(
                     stripped,
@@ -1301,6 +1311,18 @@ class LiveSessionController:
                     self.store.world.phase = "idle"
                     self.store.notify()
                     return 0
+                if outcome.requeue_text:
+                    self.enqueue_input(
+                        QueuedInputMessage(
+                            queue_id=f"q-{uuid.uuid4().hex[:8]}",
+                            text=outcome.requeue_text,
+                            source="user",
+                            sender=None,
+                        )
+                    )
+                    self.store.world.phase = "idle"
+                    self.store.notify()
+                    return int(outcome.shell_exit_code or 0)
                 if forwarded is not None:
                     raw_input = forwarded
                 elif outcome.handled:

@@ -155,7 +155,7 @@ def test_live_completion_hides_mcp_status_list_and_events_select() -> None:
     events_ghost = derive_ghost_hint("/events ")
     assert events_ghost is not None and "select" not in events_ghost
 
-    help_md = _live_help_markdown("stream")
+    help_md = _live_help_markdown("scrollback")
     assert "/mcp list" not in help_md
     assert "/mcp status" not in help_md
 

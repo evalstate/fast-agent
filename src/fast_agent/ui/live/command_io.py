@@ -30,6 +30,7 @@ from fast_agent.ui.command_payloads import (
     A2ACommand,
     AttachCommand,
     ClearCommand,
+    ClearSessionsCommand,
     CommandError,
     CommandPayload,
     CompactCommand,
@@ -44,13 +45,16 @@ from fast_agent.ui.command_payloads import (
     McpConnectCommand,
     McpListCommand,
     ModelSwitchCommand,
+    PinSessionCommand,
     ResumeSessionCommand,
     ShellCommand,
     ShowMcpStatusCommand,
     SkillsCommand,
     SwitchAgentCommand,
     SwitchSessionCommand,
+    TitleSessionCommand,
     UnknownCommand,
+    UnpinSessionCommand,
     WarmCommand,
 )
 from fast_agent.ui.enhanced_prompt import parse_special_input
@@ -2043,6 +2047,38 @@ async def dispatch_live_slash_command(
         ),
     ) or (isinstance(parsed, ClearCommand) and parsed.kind == "clear_history"):
         emitted.clear_review_rules = True
+    if session_manager is not None and isinstance(
+        parsed,
+        (
+            CreateSessionCommand,
+            SwitchSessionCommand,
+            ResumeSessionCommand,
+            TitleSessionCommand,
+            ForkSessionCommand,
+            ClearSessionsCommand,
+            PinSessionCommand,
+            UnpinSessionCommand,
+            ClearCommand,
+        ),
+    ):
+        from fast_agent.integrations.herdr_session import report_current_session
+
+        next_agent = str(emitted.switch_agent or current_agent)
+
+        def _lookup_agent() -> Any:
+            if prompt_provider is None:
+                return None
+            registered = getattr(prompt_provider, "registered_agents", None)
+            if callable(registered):
+                agents_map = registered()
+                if isinstance(agents_map, dict):
+                    return agents_map.get(next_agent)
+            return None
+
+        report_current_session(
+            session_manager,
+            agent_lookup=_lookup_agent,
+        )
     return emitted
 
 

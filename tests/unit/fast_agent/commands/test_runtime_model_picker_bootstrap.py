@@ -126,19 +126,21 @@ def _read_saved_last_used(config_path: Path) -> str | None:
 
 def _seed_session_model(home: Path, session_id: str, model_spec: str) -> None:
     from fast_agent.session.session_manager import SessionManager
-    from fast_agent.session.snapshot import SessionAgentSnapshot, snapshot_from_session_info
+    from fast_agent.session.snapshot import SessionAgentSnapshot, SessionSnapshot
 
     manager = SessionManager(home_override=home)
     session = manager.create_session_with_id(session_id)
     history_file = "history_agent.json"
     (session.directory / history_file).write_text("[]", encoding="utf-8")
-    snapshot = snapshot_from_session_info(session.info)
-    snapshot.continuation.active_agent = "agent"
-    snapshot.continuation.agents["agent"] = SessionAgentSnapshot(
-        history_file=history_file,
-        model_spec=model_spec,
-    )
-    session._save_snapshot(snapshot)
+
+    def _patch(snapshot: SessionSnapshot) -> None:
+        snapshot.continuation.active_agent = "agent"
+        snapshot.continuation.agents["agent"] = SessionAgentSnapshot(
+            history_file=history_file,
+            model_spec=model_spec,
+        )
+
+    session.patch_snapshot(_patch)
     manager.close()
 
 

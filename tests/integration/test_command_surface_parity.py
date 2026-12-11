@@ -46,8 +46,8 @@ async def test_tui_and_acp_share_session_pin_state_effect(tmp_path: Path) -> Non
             session_manager=manager,
         )
         assert manager.current_session is not None
-        assert manager.current_session.info.metadata.get("pinned") is True
-        assert manager.current_session.info.metadata.get("title") == "Sprint plan"
+        assert manager.current_session.snapshot.metadata.pinned is True
+        assert manager.current_session.snapshot.metadata.title == "Sprint plan"
         assert any(
             "Pinned session:" in message for message in provider._agent("main").display.messages
         )
@@ -57,12 +57,12 @@ async def test_tui_and_acp_share_session_pin_state_effect(tmp_path: Path) -> Non
         handler = build_acp_handler(provider)
         response = await handler.execute_command("session", "pin ACP plan")
 
-        assert manager.current_session.info.metadata.get("pinned") is True
-        assert manager.current_session.info.metadata.get("title") == "ACP plan"
+        assert manager.current_session.snapshot.metadata.pinned is True
+        assert manager.current_session.snapshot.metadata.title == "ACP plan"
         assert "Pinned session:" in response
 
         response = await handler.execute_command("session", "unpin")
-        assert manager.current_session.info.metadata.get("pinned") is None
+        assert manager.current_session.snapshot.metadata.pinned is False
         assert "Unpinned session:" in response
     finally:
         update_global_settings(old_settings)

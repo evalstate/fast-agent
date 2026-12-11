@@ -53,7 +53,7 @@ async def hydrate_current_session_for_refresh(
     if current_session is None:
         return None
 
-    loaded_session = manager.load_session(current_session.info.name) or current_session
+    loaded_session = manager.load_session(current_session.session_id) or current_session
     hydration = SessionHydrator().hydrate_session(
         session=loaded_session,
         agents=agents,

@@ -885,7 +885,7 @@ class TestCompactConversation:
             assert archive_path.is_file()
             assert archive_path.parent.parent == workspace / ".fast-agent" / "sessions"
             assert manager.current_session is not None
-            assert archive_path.name not in manager.current_session.info.history_files
+            assert archive_path.name not in manager.current_session.snapshot.history_files
             from fast_agent.history.atif_reconstruction import (
                 is_export_marker,
                 reconstruct_history,

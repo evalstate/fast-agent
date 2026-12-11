@@ -287,10 +287,12 @@ async def show_shell_startup(
                     for session_id in session_ids:
                         if session_id is None:
                             continue
-                        session = session_manager.get_session(session_id)
+                        session = session_manager.get_owned_session(
+                            session_id
+                        ) or session_manager.read_session(session_id)
                         if session is None:
                             continue
-                        reference = format_session_reference(session.info)
+                        reference = format_session_reference(session)
                         if reference in process_references:
                             continue
                         process_references.add(reference)
