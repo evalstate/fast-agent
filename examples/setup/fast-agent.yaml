@@ -247,6 +247,12 @@ mcp:
       target: "uvx mcp-server-fetch"
     filesystem:
       target: "npx -y @modelcontextprotocol/server-filesystem ."
+    floo:
+      target: "https://api.getfloo.com/mcp"
+      # headers:
+      # "Authorization": "Bearer ${FLOO_KEY}"
+      # auth:
+      #   oauth: true
     huggingface:
       target: "https://huggingface.co/mcp?login"
       # protocol_mode: auto # auto (default), modern, or legacy
