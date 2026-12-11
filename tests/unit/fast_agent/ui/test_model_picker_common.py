@@ -149,8 +149,9 @@ def test_huggingface_provider_is_inactive_without_hub_login_or_token(
 @pytest.mark.parametrize(
     ("model", "model_name", "default"),
     [
-        ("astra", "gpt-6.2-astra", "high"),
-        ("codexplan", "gpt-6.2-astra", "high"),
+        ("astra", "gpt-6.3-astra", "high"),
+        ("codexplan", "gpt-6.3-astra", "high"),
+        ("gpt-6.3-astra", "gpt-6.3-astra", "medium"),
         ("gpt-6.2-astra", "gpt-6.2-astra", "medium"),
         ("astra6", "gpt-6-astra", "high"),
         ("gpt-6-astra", "gpt-6-astra", "medium"),

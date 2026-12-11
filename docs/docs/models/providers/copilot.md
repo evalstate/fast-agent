@@ -88,6 +88,9 @@ configuration too.
 
 ## Exact model names
 
+`copilot.astra` selects GPT-6.2 Astra. The authenticated Copilot model catalog
+checked on December 11, 2026 listed 6.2, not 6.3; see [GitHub’s supported models](https://docs.github.com/en/copilot/reference/ai-models/supported-models).
+
 Use these provider-qualified names; `copilot.opus` and `copilot.opus55` select
 Opus 5.5. Unknown IDs
 are rejected rather than routed to another provider. `copilot.claude-opus5` is

@@ -3,7 +3,13 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
-from mcp_types import CallToolRequest, ContentBlock, EmbeddedResource
+from mcp_types import (
+    AudioContent,
+    BlobResourceContents,
+    CallToolRequest,
+    ContentBlock,
+    EmbeddedResource,
+)
 
 from fast_agent.constants import (
     ANTHROPIC_SERVER_TOOLS_CHANNEL,
@@ -15,8 +21,9 @@ from fast_agent.constants import (
     OPENAI_REASONING_ENCRYPTED,
     OPENAI_TOOL_CALL_METADATA,
 )
-from fast_agent.core.exceptions import ProviderCheckpointError
+from fast_agent.core.exceptions import ModelConfigError, ProviderCheckpointError
 from fast_agent.llm.compaction_support import CompactionStrategy, read_compaction_metadata
+from fast_agent.llm.model_mime_support import RESPONSES_AUDIO_MIME_TYPES
 from fast_agent.llm.provider.openai.compaction_replay import (
     compaction_replay_origin,
     parse_compaction_replay,
@@ -33,7 +40,7 @@ from fast_agent.mcp.helpers.content_helpers import (
     is_resource_link,
     is_text_content,
 )
-from fast_agent.mcp.mime_utils import is_image_mime_type, is_text_mime_type
+from fast_agent.mcp.mime_utils import is_image_mime_type, is_text_mime_type, normalize_mime_type
 from fast_agent.tools.apply_patch_tool import APPLY_PATCH_INPUT_FIELD
 from fast_agent.types.assistant_message_phase import coerce_assistant_message_phase
 
@@ -49,6 +56,23 @@ class _ToolCallProvenance(TypedDict):
     type: Literal["function_call", "custom_tool_call"]
     call_id: str
     id: NotRequired[str]
+
+
+def _inline_audio_part(content: ContentBlock, mime_type: str) -> dict[str, Any]:
+    if mime_type not in RESPONSES_AUDIO_MIME_TYPES:
+        raise ModelConfigError(f"Unsupported Responses audio format: {mime_type}")
+    if isinstance(content, AudioContent):
+        data = content.data
+    elif isinstance(content, EmbeddedResource) and isinstance(
+        content.resource, BlobResourceContents
+    ):
+        data = content.resource.blob
+    else:
+        raise ModelConfigError("Responses audio requires embedded audio data, not a resource link.")
+    prefix = f"data:{mime_type};base64,"
+    if len(prefix) + len(data) > 50 * 1024 * 1024:
+        raise ModelConfigError("Inline Responses audio exceeds the 50 MiB data URL limit.")
+    return {"type": "input_audio", "audio_url": prefix + data}
 
 
 def developer_message_item(text: str) -> dict[str, Any]:
@@ -109,8 +133,9 @@ class ResponsesContentMixin:
         self, messages: list[PromptMessageExtended]
     ) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
+        native_audio = self._supports_native_audio()
         for msg in messages:
-            items.extend(self._convert_message_to_items(msg))
+            items.extend(self._convert_message_to_items(msg, native_audio=native_audio))
         return self._dedupe_input_items(items)
 
     def _dedupe_input_items(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -133,7 +158,12 @@ class ResponsesContentMixin:
         item_id = item.get("id")
         return (str(item_id),) if item_id else None
 
-    def _convert_message_to_items(self, msg: PromptMessageExtended) -> list[dict[str, Any]]:
+    def _supports_native_audio(self, model: object = None) -> bool:
+        return False
+
+    def _convert_message_to_items(
+        self, msg: PromptMessageExtended, *, native_audio: bool = False
+    ) -> list[dict[str, Any]]:
         channels = msg.channels or {}
         # Other Responses-family providers cannot read OpenAI checkpoints: they get
         # the checkpoint's visible text through ordinary conversion instead.
@@ -161,22 +191,19 @@ class ResponsesContentMixin:
 
         if msg.tool_results:
             items.extend(self._convert_tool_results(msg.tool_results))
-            if raw_assistant_items:
-                items.extend(raw_assistant_items)
-            else:
-                message_item = self._build_message_item(msg.role, msg.content, phase=msg.phase)
-                if message_item:
-                    items.append(message_item)
-            return items
-
         if raw_assistant_items:
             items.extend(raw_assistant_items)
         else:
-            message_item = self._build_message_item(msg.role, msg.content, phase=msg.phase)
+            message_item = self._build_message_item(
+                msg.role,
+                msg.content,
+                phase=msg.phase,
+                native_audio=native_audio,
+            )
             if message_item:
                 items.append(message_item)
 
-        if msg.tool_calls:
+        if msg.tool_calls and not msg.tool_results:
             items.extend(
                 self._convert_tool_calls(
                     msg.tool_calls, replay_metadata=channels.get(OPENAI_TOOL_CALL_METADATA, ())
@@ -495,10 +522,11 @@ class ResponsesContentMixin:
         content: list[ContentBlock],
         *,
         phase: AssistantMessagePhase | None = None,
+        native_audio: bool = False,
     ) -> dict[str, Any] | None:
         if not content:
             return None
-        parts = self._convert_content_parts(content, role)
+        parts = self._convert_content_parts(content, role, native_audio=native_audio)
         if not parts:
             return None
         item: dict[str, Any] = {
@@ -511,7 +539,7 @@ class ResponsesContentMixin:
         return item
 
     def _convert_content_parts(
-        self, content: list[ContentBlock], role: str
+        self, content: list[ContentBlock], role: str, *, native_audio: bool = False
     ) -> list[dict[str, Any]]:
         parts: list[dict[str, Any]] = []
         text_type = "output_text" if role == "assistant" else "input_text"
@@ -521,6 +549,12 @@ class ResponsesContentMixin:
                 text = get_text(item) or ""
                 parts.append({"type": text_type, "text": text})
                 continue
+
+            if native_audio and role == "user":
+                mime = normalize_mime_type(self._content_mime_type(item))
+                if mime and mime.startswith("audio/"):
+                    parts.append(_inline_audio_part(item, mime))
+                    continue
 
             if is_resource_content(item):
                 text_part = self._content_to_input_text_part(item)

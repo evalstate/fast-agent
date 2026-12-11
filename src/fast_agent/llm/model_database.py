@@ -15,7 +15,11 @@ from fast_agent.constants import (
     MAX_PROCESS_POLL_WAIT_SECONDS,
     MAX_TERMINAL_OUTPUT_BYTE_LIMIT,
 )
-from fast_agent.llm.model_mime_support import ResourceSource, tokenizes_support_mime
+from fast_agent.llm.model_mime_support import (
+    RESPONSES_AUDIO_MIME_TYPES,
+    ResourceSource,
+    tokenizes_support_mime,
+)
 from fast_agent.llm.provider.copilot.models import (
     COPILOT_MODELS,
     CopilotModelSpec,
@@ -751,6 +755,15 @@ class ModelDatabase:
         response_service_tiers=("fast", "ultrafast"),
         managed_process_poll_folding=False,
         responses_turn_scoped_instructions=True,
+    )
+
+    # GPT-6.3 Astra supports Fast, but not Ultrafast.
+    OPENAI_GPT_63_ASTRA = _model_variant(OPENAI_GPT_62_ASTRA, response_service_tiers=("fast",))
+    # Both first-party Responses routes accept inline audio; don't advertise it to Chat Completions
+    # or other providers that share the base model lookup but not our audio serializer.
+    OPENAI_GPT_63_ASTRA_RESPONSES = _model_variant(
+        OPENAI_GPT_63_ASTRA,
+        tokenizes=[*OPENAI_MULTIMODAL, *RESPONSES_AUDIO_MIME_TYPES],
     )
 
     # Terra supports none through max effort, with medium as the API default.
@@ -1524,6 +1537,7 @@ class ModelDatabase:
         "gpt-5.6-sol": OPENAI_GPT_56,
         "gpt-5.6-terra": _with_fast(OPENAI_GPT_56),
         "gpt-5.6-luna": _with_fast(OPENAI_GPT_56_LUNA),
+        "gpt-6.3-astra": OPENAI_GPT_63_ASTRA,
         "gpt-6.2-astra": OPENAI_GPT_62_ASTRA,
         "gpt-6.2-sol": OPENAI_GPT_62_SOL,
         "gpt-6-astra": OPENAI_GPT_6_ASTRA,
@@ -1694,11 +1708,16 @@ class ModelDatabase:
             ("gpt-5.6-luna", _with_fast(OPENAI_GPT_56_LUNA)),
         )
     }
+    # Chat Completions rejects function tools together with Astra reasoning effort.
+    _PROVIDER_MODEL_OVERRIDES[Provider.OPENAI, "gpt-6.3-astra"] = _model_variant(
+        OPENAI_GPT_63_ASTRA, ptc_enabled=False
+    )
     # GPT-6 extended windows are opt-in and route-specific.
     _PROVIDER_MODEL_OVERRIDES.update(
         {
             (provider, model): _with_long_context(params, window)
             for model, params in (
+                ("gpt-6.3-astra", OPENAI_GPT_63_ASTRA_RESPONSES),
                 ("gpt-6.2-astra", OPENAI_GPT_62_ASTRA),
                 ("gpt-6.2-sol", OPENAI_GPT_62_SOL),
                 ("gpt-6-astra", OPENAI_GPT_6_ASTRA),
@@ -1713,9 +1732,10 @@ class ModelDatabase:
             )
         }
     )
-    # Keep the intentional high-effort Codex defaults, including GPT-6.2 successors.
+    # Keep the intentional high-effort defaults on the Codex subscription route.
     # GPT-6.1/6.2 Sol have a 500k base window; their opt-in long window is unchanged.
     for _model, _window in (
+        ("gpt-6.3-astra", None),
         ("gpt-6.2-astra", None),
         ("gpt-6.2-sol", 500_000),
         ("gpt-6-astra", None),

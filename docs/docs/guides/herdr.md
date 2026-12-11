@@ -137,7 +137,7 @@ Put reusable worker or reviewer roles in `~/.config/herdr-core/templates/<name>.
 ---
 name: reviewer
 description: Read-only code reviewer
-command: fast-agent go --shell --no-subagents --model 'codexresponses.gpt-6.2-astra?reasoning=high'
+command: fast-agent go --shell --no-subagents --model 'codexresponses.gpt-6.3-astra?reasoning=high'
 ---
 Review the requested changes read-only. Do not edit files or run git mutations.
 Report findings to your parent with `hc send` and end your turn.
@@ -168,7 +168,7 @@ Put your own model preferences and coordination conventions in `~/.fast-agent/AG
 
 ```markdown title="~/.fast-agent/AGENTS.herdr.md"
 Good models for delegated work:
-- `codexresponses.gpt-6.2-astra?reasoning=high` — strong for code reviews, coordination, and second opinions. Constrain it to favor simplicity on repeat passes.
+- `codexresponses.gpt-6.3-astra?reasoning=high` — strong for code reviews, coordination, and second opinions. Constrain it to favor simplicity on repeat passes.
 - `google.gemini-4-hydrogen` — fast, reliable implementation and analysis.
 
 Use Claude Code for user experience design reviews.

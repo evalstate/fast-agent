@@ -1,8 +1,9 @@
 | Model Alias | Maps to |
 | --- | --- |
-| `astra` | `codexresponses.gpt-6.2-astra?reasoning=high` |
+| `astra` | `codexresponses.gpt-6.3-astra?reasoning=high` |
 | `astra6` | `codexresponses.gpt-6-astra?reasoning=high` |
-| `codexplan` | `codexresponses.gpt-6.2-astra?reasoning=high` |
+| `astra62` | `codexresponses.gpt-6.2-astra?reasoning=high` |
+| `codexplan` | `codexresponses.gpt-6.3-astra?reasoning=high` |
 | `codexplan53` | `codexresponses.gpt-5.3-codex?reasoning=medium` |
 | `codexplan54` | `codexresponses.gpt-5.4?reasoning=high` |
 | `codexplan55` | `codexresponses.gpt-5.5?reasoning=medium` |

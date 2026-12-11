@@ -13,6 +13,7 @@ PTC defaults to **on** for these catalog model IDs, including aliases that resol
 - `gpt-6.1-terra`
 - `gpt-6.2-astra`
 - `gpt-6.2-sol`
+- `gpt-6.3-astra`
 - `kimi-k3.1-pro`
 - `moonshotai/kimi-k3.1-pro`
 - `qwen/qwen3.8-2.4t-a95b`

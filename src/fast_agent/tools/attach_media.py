@@ -55,6 +55,8 @@ ATTACHABLE_MIME_TYPES = [
     "audio/mp3",
     "audio/wav",
     "audio/mp4",
+    "audio/webm",
+    "audio/ogg",
     "video/mp4",
     "video/mpeg",
     "video/quicktime",

@@ -4,6 +4,8 @@ from typing import Literal
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.mime_utils import DOCUMENT_MIME_TYPES, normalize_mime_type
 
+RESPONSES_AUDIO_MIME_TYPES = ("audio/wav", "audio/mpeg", "audio/mp4", "audio/webm", "audio/ogg")
+
 ResourceSource = Literal["embedded", "link"]
 
 
@@ -55,6 +57,13 @@ def tokenizes_support_mime(
         and resource_source == "embedded"
         and candidate.startswith("video/")
     ):
+        return False
+    if (
+        provider in {Provider.RESPONSES, Provider.CODEX_RESPONSES}
+        and resource_source == "link"
+        and candidate.startswith("audio/")
+    ):
+        # Responses audio requires inline bytes or a provider file ID, not an external URL.
         return False
     if candidate.endswith("/*") and "/" in candidate:
         prefix = candidate.split("/", 1)[0] + "/"

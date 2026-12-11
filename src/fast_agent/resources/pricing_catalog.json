@@ -1,6 +1,6 @@
 {
   "schema": "fast-agent.pricing/v1",
-  "catalog_version": "2026-12-02.1",
+  "catalog_version": "2026-12-11.1",
   "currency": "USD",
   "unit": "usd_per_million_tokens",
   "rules": [
@@ -331,6 +331,178 @@
         "input": "1.00",
         "cache_read": "0.05",
         "output": "5.00"
+      }
+    },
+    {
+      "id": "gpt-6.3-astra-standard-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.3-astra"
+          ]
+        },
+        "providers": [
+          "openai",
+          "responses",
+          "codexresponses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "8.00",
+        "cache_read": "0.40",
+        "cache_write": "10.00",
+        "cache_write_12h": "20.00",
+        "output": "40.00"
+      }
+    },
+    {
+      "id": "gpt-6.3-astra-standard-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.3-astra"
+          ]
+        },
+        "providers": [
+          "openai",
+          "responses",
+          "codexresponses"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "16.00",
+        "cache_read": "0.80",
+        "cache_write": "20.00",
+        "cache_write_12h": "40.00",
+        "output": "60.00"
+      }
+    },
+    {
+      "id": "gpt-6.3-astra-batch-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.3-astra"
+          ]
+        },
+        "providers": [
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.20",
+        "cache_write": "5.00",
+        "cache_write_12h": "10.00",
+        "output": "20.00"
+      }
+    },
+    {
+      "id": "gpt-6.3-astra-batch-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.3-astra"
+          ]
+        },
+        "providers": [
+          "openai",
+          "responses"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "8.00",
+        "cache_read": "0.40",
+        "cache_write": "10.00",
+        "cache_write_12h": "20.00",
+        "output": "30.00"
+      }
+    },
+    {
+      "id": "gpt-6.3-astra-fast-short",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.3-astra"
+          ]
+        },
+        "providers": [
+          "openai",
+          "responses",
+          "codexresponses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "maximum": 272000
+      },
+      "context": "short",
+      "rates": {
+        "input": "16.00",
+        "cache_read": "0.80",
+        "cache_write": "20.00",
+        "cache_write_12h": "40.00",
+        "output": "80.00"
+      }
+    },
+    {
+      "id": "gpt-6.3-astra-fast-long",
+      "match": {
+        "model": {
+          "values": [
+            "gpt-6.3-astra"
+          ]
+        },
+        "providers": [
+          "openai",
+          "responses",
+          "codexresponses"
+        ],
+        "service_tiers": [
+          "fast"
+        ]
+      },
+      "prompt_tokens": {
+        "minimum": 272001
+      },
+      "context": "long",
+      "rates": {
+        "input": "32.00",
+        "cache_read": "1.60",
+        "cache_write": "40.00",
+        "cache_write_12h": "80.00",
+        "output": "120.00"
       }
     },
     {

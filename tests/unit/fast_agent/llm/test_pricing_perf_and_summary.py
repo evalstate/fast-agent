@@ -290,6 +290,42 @@ def test_openai_twelve_hour_cache_writes_use_their_own_rate() -> None:
     assert priced("paid-model").status == "unpriced"
 
 
+@pytest.mark.parametrize(("tier", "factor"), [("standard", 1), ("batch", 0.5), ("fast", 2)])
+@pytest.mark.parametrize(("prompt", "standard_cost"), [(272_000, 2.2688), (272_001, 4.517616)])
+def test_bundled_astra_63_prices_entire_request_at_context_tier(
+    tier: str, factor: float, prompt: int, standard_cost: float
+) -> None:
+    # OpenAI's GPT-6.3 Astra model page: 2k reads, 4k short + 5k long writes,
+    # 1k output, ordinary input for the rest. Crossing 272k reprices all buckets.
+    attempt = _attempt(
+        "gpt-6.3-astra",
+        provider=Provider.RESPONSES,
+        service_tier=tier,
+        prompt=prompt,
+        completion=1_000,
+        cache_read=2_000,
+        cache_write=9_000,
+        raw_usage={
+            "input_tokens_details": {
+                "cache_write_tokens_details": {"ttl_30m_tokens": 4_000, "ttl_12h_tokens": 5_000}
+            }
+        },
+    )
+    catalog = pricing.load_catalog(pricing.BUNDLED_CATALOG_PATH)
+    assert catalog is not None
+    assert price_turn_usage(attempt, catalog=catalog).cost_usd == pytest.approx(
+        standard_cost * factor
+    )
+
+
+@pytest.mark.parametrize("tier", ["ultrafast", "flex"])
+def test_bundled_astra_63_has_no_price_for_unsupported_tier(tier: str) -> None:
+    catalog = pricing.load_catalog(pricing.BUNDLED_CATALOG_PATH)
+    assert catalog is not None
+    attempt = _attempt("gpt-6.3-astra", service_tier=tier)
+    assert price_turn_usage(attempt, catalog=catalog).status == "unpriced"
+
+
 def test_rollup_statuses() -> None:
     def rollup(*attempts: TurnUsage) -> pricing.PricedRollup:
         return aggregate_priced_attempts(attempts, catalog=CATALOG)

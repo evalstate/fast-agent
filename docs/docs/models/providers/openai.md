@@ -46,14 +46,53 @@ Encrypted reasoning blocks are used to maintain model intelligence between tool 
 The tables below show current recommended aliases for each OpenAI-facing provider path.
 For the complete generated capability reference, see [Models Reference](../models_reference/).
 
+### GPT-6.3 Astra
+
+| Credentials | Model to use | fast-agent default reasoning |
+| --- | --- | --- |
+| Codex subscription (OAuth) | `astra` or `codexplan` → `codexresponses.gpt-6.3-astra` | `high` |
+| OpenAI API key | `gpt63astra` or `gpt-6.3-astra` → `responses.gpt-6.3-astra` | `medium` |
+
+Codex 6.3 needs a current client identity: `0.177.1` worked against the live
+ChatGPT backend where `0.177.0` returned `model_not_in_accessible_catalog` on
+the same account. If a current client still lacks access, use `astra62`. `copilot.astra` also stays on 6.2: GitHub's Copilot
+catalog did not list 6.3 on December 11, 2026.
+
+The explicit Chat Completions route is `openai.gpt-6.3-astra`. It rejects function tools
+with reasoning effort, so PTC defaults to off there. Use `responses.gpt-6.3-astra`
+for tool-enabled agents. OpenRouter lists
+`openrouter.openai/gpt-6.3-astra` through its normal model discovery. Prefer
+`responses` for first-party Responses features such as inline audio input.
+
+For a fixed effort, use `low`, `medium`, `high`, `xhigh`, or `max`; `none` is not
+supported. If migrating a GPT-6.2 Responses configuration that requests
+`service_tier=ultrafast`, change it to `fast` or omit it: GPT-6.3 Astra supports
+Fast mode, not Ultrafast. On Responses and Codex it uses the freeform shell and defaults to
+programmatic tool calling (PTC) on supported local POSIX systems.
+See [Responses prompt caching](../../guides/responses-caching.md) for how to
+change effort without rewriting earlier turns.
+
+On Responses and Codex, attach audio as embedded WAV, MP3, M4A, WebM audio, or
+Ogg audio, not a remote URL. Astra's hosted video tool and Persistent reasoning
+beta are separate API features, not fast-agent attachment or effort settings.
+
+Astra starts with a 272,000-token context budget on both routes.
+With `?long_context=true`, the budget rises to 872,000 on Codex and
+1,050,000 on the Responses API (922,000 maximum input, 128,000 maximum output).
+
+[OpenAI's model page](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+lists Standard text pricing per million tokens: **$8 input / $0.40 cached input /
+$40 output**. Above 272,000 input tokens, **$16 / $0.80 / $60** applies to the
+entire request. Cache writes are priced separately. These are API rates, not
+Codex subscription charges. [Audio understanding](https://developers.openai.com/api/docs/guides/audio-understanding)
+uses about 600 context tokens per minute but is billed at 1,200 input tokens per minute.
+
 ### GPT-6.2 Astra and Sol
 
-`astra` / `codexplan` and `sol` select `codexresponses.gpt-6.2-astra` and
-`codexresponses.gpt-6.2-sol` at `high` reasoning. For API-key access, use
-`gpt62astra` / `gpt62sol`, or the explicit `responses.gpt-6.2-astra` /
-`responses.gpt-6.2-sol` names (default `medium`). These are fast-agent defaults,
-not claims about the provider's omitted-effort default. `astra6` and `sol61`
-retain the preceding Codex models; existing explicit model IDs are unchanged.
+To stay on GPT-6.2 Astra, use `astra62` on Codex or `gpt62astra` on Responses.
+Explicit versioned model IDs are unchanged. `sol` still selects
+`codexresponses.gpt-6.2-sol` at `high` reasoning; `gpt62sol` selects
+`responses.gpt-6.2-sol` at `medium`.
 
 Both support `low`, `medium`, `high`, `xhigh`, and `max` reasoning with the
 existing freeform shell/PTC contract. `none` is unsupported. Codex's advertised
@@ -65,8 +104,7 @@ Output capacity remains 128,000; Codex does not accept explicit output limits.
 Standard, `service_tier=fast`, and `service_tier=ultrafast` are available on
 Responses (on Codex, `ultrafast` is currently advertised for `gpt-6.2-sol`);
 Flex is not advertised for these models in the current pricing docs and is not
-enabled. Copilot did not list
-either GPT-6.2 model in the catalogue checked on 2026-11-17.
+enabled. Copilot exposes both GPT-6.2 models.
 
 [Published Standard pricing](https://developers.openai.com/api/docs/pricing) per
 million tokens is **$8 / $0.40 / $40** for Astra and **$2 / $0.10 / $10** for Sol
@@ -153,7 +191,7 @@ Current Codex Responses models:
 Examples:
 
 - `astra`
-- `codexresponses.gpt-6-astra?reasoning=max`
+- `codexresponses.gpt-6.3-astra?reasoning=max`
 - `sol`
 - `terra`
 - `codexresponses.gpt-6.1-terra?reasoning=none`
@@ -163,14 +201,14 @@ Examples:
 - `codexresponses.gpt-5.5?reasoning=high`
 - `codexresponses.gpt-5.3-codex-spark?web_search=on`
 
-### Legacy Chat Completions models
+### Chat Completions models
 
 !!! note "Legacy Models" 
 
     Use `openai` when you specifically need the legacy Chat Completions-compatible path. Prefer
     the explicit `openai.` prefix so the selected API surface is obvious.
 
-Current legacy Chat Completions models:
+Current models on this route:
 
 --8<-- "_generated/current_models_openai.md"
 
@@ -276,8 +314,8 @@ for card-scoped runtime targets.
 ## Codex (OAuth Responses)
 
 **`fast-agent`** supports using your OpenAI Codex subscription. Run `fast-agent auth provider login codex`
-once, then use a Codex OAuth model alias such as `astra` (GPT-6-Astra), `sol` (GPT-6.1-Sol),
-`sol6` (GPT-6-Sol), `luna` (GPT-6-Luna), `codexplan` (GPT-6-Astra, medium reasoning),
+once, then use a Codex OAuth model alias such as `astra` or `codexplan` (GPT-6.3 Astra),
+`sol` (GPT-6.2 Sol), `sol6` (GPT-6 Sol), `luna` (GPT-6 Luna),
 `codexplan54` (GPT-5.4 planning), `codexplan53` (GPT-5.3 Codex planning), or
 `codexspark` (GPT-5.3 Codex Spark).
 
@@ -290,7 +328,7 @@ fast-agent auth provider login codex
 # Alternatively, use browser callback login if device auth is unavailable
 fast-agent auth provider login codex --method browser
 
-# Use GPT-6-Astra through the Codex subscription
+# Use GPT-6.3 Astra through the Codex subscription
 fast-agent --model astra
 
 # Pin a previous planning model via OAuth
@@ -317,12 +355,8 @@ codexresponses:
 **Notes:**
 
 - Tokens are stored in your OS keyring, with a secure file fallback, via `fast-agent auth provider login codex`.
-- `astra` maps to `codexresponses.gpt-6-astra?reasoning=high`.
-- `gpt-6-astra` maps to the API-key-backed `responses.gpt-6-astra?reasoning=medium` route; availability still depends on the OpenAI API account's model access.
-- `sol` maps to `codexresponses.gpt-6.1-sol?reasoning=high`; `gpt-6.1-sol` (alias
-  `gpt61sol`) uses the API-key-backed `responses` route. GPT-6.1-Sol uses the same shell
-  tool layout and transports as GPT-6-Sol, but like Astra it accepts only `low`,
-  `medium`, `high`, `xhigh` and `max` reasoning; `none` is rejected.
+- `astra` and `codexplan` select GPT-6.3 Astra on Codex OAuth; `gpt63astra` selects it on the API-key-backed Responses route.
+- `sol` selects GPT-6.2 Sol on Codex OAuth. For GPT-6.1 Sol, use `sol61` on Codex or `gpt61sol` on Responses.
 - `sol6` maps to `codexresponses.gpt-6-sol?reasoning=medium`, and `luna` maps to
   `codexresponses.gpt-6-luna?reasoning=high`. `gpt-6-sol` and `gpt-6-luna` use the
   API-key-backed `responses` route. Unlike Astra and GPT-6.1-Sol, GPT-6-Sol and Luna also
@@ -330,12 +364,11 @@ codexresponses:
 - The GPT-5.6 `sol` and `luna` targets remain available as `sol56`
   (`codexresponses.gpt-5.6-sol?reasoning=high`) and `luna56`
   (`codexresponses.gpt-5.6-luna?reasoning=medium`).
-- `codexplan` maps to `codexresponses.gpt-6-astra?reasoning=high`.
 - `codexplan54` maps to `codexresponses.gpt-5.4?reasoning=high`.
 - `codexplan53` maps to `codexresponses.gpt-5.3-codex?reasoning=medium`.
 - `codexspark` maps to `codexresponses.gpt-5.3-codex-spark`.
 - On Codex OAuth, Astra, GPT-6.1-Sol and Luna default to `high` reasoning, including
-  bare model names such as `codexresponses.gpt-6-astra`; GPT-6-Sol and the API-key
+  bare model names such as `codexresponses.gpt-6.3-astra`; GPT-6-Sol and the API-key
   `responses` route default to `medium`.
 - All Codex OAuth aliases use the same stored OAuth token.
 - Long conversations compact into OpenAI provider-native checkpoints by default on
@@ -439,18 +472,15 @@ limit. `response_length` requests detail, not a client-side hard cap.
 ### GPT-6 context: explicit opt-in
 
 fast-agent keeps the default context window at **272,000 tokens** for both
-`astra` (Codex OAuth) and `gpt-6-astra` (Responses API). Larger context is opt-in,
+`astra` (Codex OAuth) and `gpt63astra` (Responses API). Larger context is opt-in,
 not an automatic increase: retaining more input can increase cost. GPT-6.1-Sol
-(`sol`/`gpt-6.1-sol`), GPT-6-Sol (`sol6`/`gpt-6-sol`) and GPT-6-Luna (`luna`/`gpt-6-luna`)
+(`sol61`/`gpt-6.1-sol`), GPT-6-Sol (`sol6`/`gpt-6-sol`) and GPT-6-Luna (`luna`/`gpt-6-luna`)
 use the same route-specific defaults and opt-in windows as Astra, except that Codex
-OAuth serves GPT-6.1-Sol (`sol`) with a **500,000-token** default window.
+OAuth serves GPT-6.1-Sol (`sol61`) with a **500,000-token** default window.
 
-The local Codex source snapshot (`~/reference/codex/codex-rs/`) lists
-`gpt-6-astra` as the first entry in `models-manager/models.json`, with
-`context_window: 272000` and `max_context_window: 872000`.
-In `models-manager/src/model_info.rs`, `with_config_overrides` applies
-`config.model_context_window`, clamping it to `max_context_window` when present.
-This distinguishes Codex's default from its configurable ceiling.
+The [Codex model catalog](https://github.com/openai/codex/blob/219674a394/codex-rs/models-manager/models.json)
+sets `context_window: 272000` and `max_context_window: 872000` for GPT-6.3 Astra.
+The first is the default; the second is the configurable ceiling.
 
 The public OpenAI Astra model page reports a **1,050,000-token context window**,
 **922,000-token maximum input**, and **128,000-token maximum output**. These API
@@ -464,7 +494,7 @@ Prefer the model query flag to opt in; no overlay is needed:
 fast-agent go --model 'astra?long_context=true'
 
 # Responses API: 1,050,000 tokens
-fast-agent go --model 'gpt-6-astra?long_context=true'
+fast-agent go --model 'gpt63astra?long_context=true'
 ```
 
 Omit the flag or use `long_context=false` to retain the 272,000-token default.

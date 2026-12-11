@@ -60,8 +60,9 @@ class ModelSelectionCatalog:
 
     CATALOG_ENTRIES_BY_PROVIDER: ClassVar[dict[Provider, tuple[CatalogModelEntry, ...]]] = {
         Provider.RESPONSES: (
-            _builtin_entry("gpt-6.2-astra"),
+            _builtin_entry("gpt-6.3-astra"),
             _builtin_entry("gpt-6.2-sol"),
+            _builtin_entry("gpt-6.2-astra", current=False),
             _builtin_entry("gpt-6-astra", current=False),
             _builtin_entry("gpt-6.1-sol", current=False),
             _builtin_entry("gpt-6.1-terra", fast=True),
@@ -79,6 +80,11 @@ class ModelSelectionCatalog:
             _builtin_entry("gpt-5.2", current=False),
         ),
         Provider.OPENAI: (
+            CatalogModelEntry(
+                alias="openai.gpt-6.3-astra",
+                model="openai.gpt-6.3-astra",
+                display_label="GPT-6.3-Astra",
+            ),
             _builtin_entry("gpt-4.1"),
             _builtin_entry("gpt-4o"),
             _builtin_entry("gpt-4.1-mini", fast=True),
@@ -321,8 +327,9 @@ class ModelSelectionCatalog:
             #            CatalogModelEntry(alias="deepseek31", model="hf.deepseek-ai/DeepSeek-V3.1"),
         ),
         Provider.CODEX_RESPONSES: (
-            _builtin_entry("astra", display_label="GPT-6.2-Astra"),
+            _builtin_entry("astra", display_label="GPT-6.3-Astra"),
             _builtin_entry("sol", display_label="GPT-6.2-Sol"),
+            _builtin_entry("astra62", display_label="GPT-6.2-Astra", current=False),
             _builtin_entry("astra6", display_label="GPT-6-Astra", current=False),
             _builtin_entry("sol61", display_label="GPT-6.1-Sol", current=False),
             _builtin_entry("terra", display_label="GPT-6.1-Terra", fast=True),

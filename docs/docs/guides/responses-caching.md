@@ -18,23 +18,23 @@ one. Independent LLM instances start with different keys. Copilot sends the key,
 the configuration updates below, for `gpt-6.2-astra` and `gpt-6.2-sol`. Other providers
 keep their existing behavior, including xAI Responses.
 
-## System prompt placement (GPT-6.2)
+## System prompt placement (GPT-6.2 and later)
 
 From GPT-6.2, top-level `instructions` are turn-scoped: the API appends them after
-`input` and bills them at the uncached rate on every request. For `gpt-6.2-astra` and
-`gpt-6.2-sol` on Responses, Codex Responses, and Copilot, fast-agent sends the system
-prompt as the first `developer` input message instead, so it stays in the cached
-prefix. Older models keep top-level `instructions`. Refreshing the system prompt
-rewrites that message, which changes the prefix (as does changing tools).
+`input` and bills them at the uncached rate on every request. On Responses and
+Codex Responses, fast-agent sends the system prompt as the first `developer`
+input message for GPT-6.3 Astra, GPT-6.2 Astra, and GPT-6.2 Sol. This keeps it
+in the cached prefix. Copilot does the same for its GPT-6.2 models.
+Older models keep top-level `instructions`. Refreshing the system prompt rewrites
+that message, which changes the prefix (as does changing tools).
 
 See OpenAI's [Keep the prefix unchanged](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged).
 
 ## Changing reasoning effort
 
-For **`gpt-6-astra`, `gpt-6.2-astra`, and `gpt-6.2-sol` on Responses/Codex
-in standard, single-agent mode only**, changing reasoning
-effort preserves the original request-level `reasoning.effort`. Before the next
-user message, fast-agent inserts:
+For **GPT-6, 6.2, and 6.3 Astra and GPT-6.2 Sol on Responses/Codex in standard,
+single-agent mode only**, changing effort preserves the original request-level
+`reasoning.effort`. Before the next user message, fast-agent inserts:
 
 ```json
 {"type": "configuration_update", "reasoning": {"effort": "high"}}
@@ -105,12 +105,14 @@ WebSocket continuation remains automatic.
 
 See OpenAI's [Change reasoning mid-conversation](https://developers.openai.com/api/docs/guides/reasoning#change-reasoning-mid-conversation).
 
-## GPT-6.2 history preservation
+## History preservation on GPT-6.2 and later
 
-GPT-6.2 may remove encrypted reasoning after edits or insertions before a reasoning
-item, or after changing `safety_identifier`. Appending items or deleting complete
-items does not by itself trigger a prefix mismatch. The provider reports removal
-reasons in `input_transformations`. Local history rewrites and client-side summary
+On GPT-6.3 Astra, as on GPT-6.2, keep earlier messages and `safety_identifier`
+stable. Editing an earlier tool result or deleting an earlier user message can
+cause the API to drop subsequent reasoning items. Appending new items does not
+change the earlier prefix. fast-agent leaves previously sent process-poll results
+intact on these models. The provider reports removal reasons in
+`input_transformations`. Local history rewrites and client-side summary
 compaction do not guarantee reasoning preservation; provider-native checkpoints
 are the appropriate option when preservation matters.
 
