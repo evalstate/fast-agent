@@ -521,8 +521,11 @@ def sanitize_style_ansi16(style: Style | str | None, *, no_color: bool = False) 
     if not no_color and safe_link and fg_color is None:
         fg_color = "cyan"
 
+    # Stacked charts use the background for the second series in a split cell.
+    bg_color = parsed.bgcolor.name if not no_color and parsed.bgcolor is not None else None
     return Style(
         color=fg_color,
+        bgcolor=bg_color if bg_color in _ALLOWED_ANSI16_COLOR_NAMES else None,
         bold=parsed.bold,
         dim=parsed.dim,
         italic=parsed.italic,
