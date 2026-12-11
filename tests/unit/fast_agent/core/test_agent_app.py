@@ -140,6 +140,31 @@ async def test_prompt_warns_and_delegates_to_interactive() -> None:
 
 
 @pytest.mark.asyncio
+async def test_interactive_uses_startup_config_for_renderer(monkeypatch) -> None:
+    from fast_agent.config import Settings, TUISettings
+
+    settings = Settings(tui=TUISettings(live=True, live_mode="scrollback"))
+    agent = _Agent("main", default=True)
+    monkeypatch.setattr(agent, "context", SimpleNamespace(config=settings), raising=False)
+    app = AgentApp(agents={"main": cast("AgentProtocol", agent)})
+    monkeypatch.setattr("fast_agent.config.get_settings", lambda: Settings(tui=TUISettings()))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setenv("TERM", "xterm-256color")
+
+    async def run_live(*, live_mode: str, **_kwargs) -> str:
+        return live_mode
+
+    monkeypatch.setattr("fast_agent.ui.live.runner.run_live_interactive", run_live)
+    monkeypatch.setattr(
+        "fast_agent.ui.interactive_prompt.InteractivePrompt.prompt_loop", AsyncMock()
+    )
+
+    assert await app.interactive() == "scrollback"
+    assert await app.interactive(live_mode="fullscreen") == "fullscreen"
+
+
+@pytest.mark.asyncio
 async def test_prompt_records_and_reports_user_text_before_sending(monkeypatch) -> None:
     events: list[tuple[str, object]] = []
     agent = cast("AgentProtocol", _Agent("main", default=True))

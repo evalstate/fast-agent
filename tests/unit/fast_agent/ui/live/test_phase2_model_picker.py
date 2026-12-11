@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,7 @@ from fast_agent.ui.model_picker_state import (
     RECENT_TAB_KEY,
     LocalLlamaCppModel,
     ModelPickerController,
+    StartupSession,
 )
 
 
@@ -266,6 +268,81 @@ def test_controller_typing_claude_filters_without_toggling_catalog_and_auto_wide
     assert isinstance(esc2, SheetStep)
     assert esc2.done is True
     assert esc2.result is None
+
+
+def _astra_picker(initial: str) -> ModelPickerController:
+    codex = ProviderOption(
+        provider=Provider.CODEX_RESPONSES,
+        active=True,
+        curated_entries=(
+            CatalogModelEntry(
+                alias="astra",
+                model="codexresponses.gpt-6.3-astra?reasoning=high",
+                current=True,
+            ),
+        ),
+    )
+    return ModelPickerController(
+        ModelPickerSnapshot(providers=(codex,), config_payload={}),
+        initial_model_spec=initial,
+    )
+
+
+@pytest.mark.asyncio
+async def test_startup_context_toggle_changes_preview_and_selected_window() -> None:
+    from fast_agent.llm.model_factory import ModelFactory
+
+    app = StartupModelPickerApp(_astra_picker("astra"))
+    async with app.run_test(size=(110, 22)) as pilot:
+        frame = app.sheet.frame()
+        assert frame.rows[0].trail.startswith("272k")
+        assert frame.detail is not None
+        assert any("272k · 872k available" in line.plain for line in frame.detail.lines)
+        assert any(h.key == "alt+c" for h in frame.hints)
+
+        await pilot.press("alt+c")
+        frame = app.sheet.frame()
+        assert frame.rows[0].trail.startswith("872k")
+        assert frame.detail is not None
+        assert any("872k · long context on" in line.plain for line in frame.detail.lines)
+        assert frame.echo == "--model codexresponses.gpt-6.3-astra?reasoning=high&long_context=true"
+        await pilot.press("enter")
+
+    assert isinstance(app.return_value, ModelPickerOutcome)
+    selected = app.return_value.resolved_model
+    assert selected and frame.echo == f"--model {selected}"
+    assert ModelFactory.resolve_model_spec(selected).context_window == 872_000
+
+
+@pytest.mark.parametrize("setting", ["long_context=true", "context=1m"])
+def test_live_picker_reopens_long_context_and_switches_back(setting: str) -> None:
+    spec = f"astra?reasoning=low&{setting}"
+    sheet = ModelPickerSheet(_astra_picker(spec), show_detail=False)
+    assert sheet.frame().rows[0].trail.startswith("872k")
+    assert sheet.frame().echo == f"/model switch {spec}"
+    sheet.handle(KeyEvent("alt_c"))
+    assert sheet.frame().rows[0].trail.startswith("272k")
+    assert sheet.frame().echo == "/model switch astra?reasoning=low"
+    step = sheet.handle(KeyEvent("enter"))
+    assert step and step.result and step.result.resolved_model == "astra?reasoning=low"
+
+
+@pytest.mark.parametrize(
+    ("spec", "window"),
+    [("anthropic.claude-haiku-4-5", "200k"), ("astra?context_window=123000", "123k")],
+)
+def test_fixed_context_is_shown_without_toggle(spec: str, window: str) -> None:
+    controller = (
+        _astra_picker(spec)
+        if spec.startswith("astra")
+        else ModelPickerController(_make_snapshot(), initial_model_spec=spec)
+    )
+    sheet = ModelPickerSheet(controller)
+    frame = sheet.frame()
+    assert frame.rows[frame.cursor].trail.startswith(window)
+    assert not any(h.key == "alt+c" for h in frame.hints)
+    sheet.handle(KeyEvent("alt_c"))
+    assert sheet.frame().echo == f"/model switch {spec}"
 
 
 def test_ctrl_l_and_alt_a_toggle_curated_vs_all() -> None:
@@ -831,8 +908,73 @@ async def test_startup_picker_restores_legacy_model_and_selects_filtered_overlay
         assert app.sheet.frame().echo == "--model local-qwen"
         await pilot.press("enter")
 
-    assert app.return_value is not None
+    assert isinstance(app.return_value, ModelPickerOutcome)
     assert app.return_value.resolved_model == "local-qwen"
+
+
+def _last_session() -> StartupSession:
+    return StartupSession("session-123", "Model picker improvements", datetime.now(UTC), "other")
+
+
+@pytest.mark.asyncio
+async def test_startup_resume_sits_above_last_used_without_stealing_enter() -> None:
+    controller = ModelPickerController(
+        _make_snapshot(copilot_active=True),
+        initial_provider="anthropic",
+        initial_model_spec="anthropic.claude-haiku-4-5",
+    )
+    app = StartupModelPickerApp(controller, load_session=_last_session)
+    async with app.run_test(size=(96, 21)) as pilot:
+        await app.workers.wait_for_complete()
+        assert "Model picker improvements" in str(app.startup.render())
+        assert app.sheet.frame().cursor == 0
+        assert app.sheet.frame().echo == "--model anthropic.claude-haiku-4-5"
+        await pilot.press("down")
+        assert app.sheet.frame().echo == "--model anthropic.claude-opus-4-6"
+        await pilot.press("up", "up")
+        assert app.sheet.frame().cursor == -1
+        assert app.sheet.frame().echo == "--resume session-123"
+        await pilot.press("down")
+        assert app.sheet.frame().cursor == 0
+        await pilot.press("enter")
+
+    assert isinstance(app.return_value, ModelPickerOutcome)
+    assert app.return_value.resolved_model == "anthropic.claude-haiku-4-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keys", [("up", "enter"), ("down", "ctrl+r")])
+async def test_startup_picker_returns_displayed_session(keys: tuple[str, ...]) -> None:
+    controller = ModelPickerController(
+        _make_snapshot(copilot_active=True), initial_provider="anthropic"
+    )
+    session = _last_session()
+    app = StartupModelPickerApp(controller, load_session=lambda: session)
+    async with app.run_test(size=(48, 12)) as pilot:
+        await app.workers.wait_for_complete()
+        assert "Ctrl+R" in str(app.startup.render())
+        await pilot.press(*keys)
+    assert app.return_value == session
+
+
+@pytest.mark.asyncio
+async def test_startup_resume_returns_to_provider_and_filter_navigation() -> None:
+    controller = ModelPickerController(
+        _make_snapshot(copilot_active=True), initial_provider="anthropic"
+    )
+    app = StartupModelPickerApp(controller, load_session=_last_session)
+    async with app.run_test() as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.press("up", "right")
+        assert controller.active_tab.key != "anthropic"
+        await pilot.press("left", "up", "escape")
+        assert controller.active_tab.key == "anthropic"
+        assert app.sheet.frame().cursor == 0
+        await pilot.press("up", "h", "a", "i", "up")
+        assert controller.query == "hai"
+        assert app.sheet.frame().echo == "--model anthropic.claude-haiku-4-5"
+        await pilot.press("escape", "escape")
+    assert app.return_value is None
 
 
 @pytest.mark.asyncio
@@ -840,9 +982,24 @@ async def test_startup_picker_stays_at_bottom_on_resize() -> None:
     app = StartupModelPickerApp(ModelPickerController(_make_snapshot(copilot_active=True)))
     async with app.run_test(size=(160, 48)) as pilot:
         assert app.picker.region.bottom == 48
+        assert app.picker.region.width == 160
+        startup = app.query_one("#startup-screen")
+        assert "Ctrl+X m" in str(startup.render())
+        assert startup.region.bottom <= app.picker.region.y
+
+        # A height-only resize need not resize the sheet widget itself.
+        await pilot.resize_terminal(160, 12)
+        await pilot.pause()
+        assert app.picker.region.bottom == 12
+        assert "fast-agent" in str(startup.render())
+        assert "Ctrl+X m" not in str(startup.render())
+        assert startup.region.bottom <= app.picker.region.y
+
         await pilot.resize_terminal(80, 24)
         await pilot.pause()
         assert app.picker.region.bottom == 24
+        assert app.picker.region.width == 80
+        assert "Ctrl+X m" in str(startup.render())
 
 
 @pytest.mark.asyncio
@@ -856,7 +1013,7 @@ async def test_startup_picker_narrow_escape_and_custom_entry() -> None:
         assert app.sheet.frame().echo == "--model generic.llama3"
         await pilot.press("enter")
 
-    assert app.return_value is not None
+    assert isinstance(app.return_value, ModelPickerOutcome)
     assert app.return_value.resolved_model == "generic.llama3"
 
 

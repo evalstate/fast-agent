@@ -109,7 +109,9 @@ class ModelCapabilities:
     reasoning_values: tuple[str, ...]
     default_reasoning: str
     web_search_supported: bool
+    context_window: int | None
     supports_long_context: bool
+    long_context_enabled: bool
     long_context_window: int | None
     cache_ttl_default: str | None
 
@@ -745,7 +747,6 @@ def model_capabilities(model_spec: str) -> ModelCapabilities:
     )
     long_context_window = resolved.long_context_window
     cache_ttl_default = resolved.cache_ttl
-    supports_long_context = long_context_window is not None
 
     return ModelCapabilities(
         provider=parsed.provider,
@@ -759,7 +760,9 @@ def model_capabilities(model_spec: str) -> ModelCapabilities:
                 and resolved.anthropic_web_search_version is not None
             )
         ),
-        supports_long_context=supports_long_context,
+        context_window=resolved.context_window,
+        supports_long_context=long_context_window is not None and parsed.context_window is None,
+        long_context_enabled=parsed.long_context,
         long_context_window=long_context_window,
         cache_ttl_default=cache_ttl_default,
     )

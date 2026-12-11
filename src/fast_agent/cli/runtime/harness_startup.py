@@ -159,22 +159,17 @@ def _stored_session_has_persisted_content(stored: "StoredSession") -> bool:
     return False
 
 
-def _latest_session_id_with_assistant_preview(manager: "SessionManager") -> str | None:
+def latest_resumable_session(manager: SessionManager) -> StoredSession | None:
+    """Match --resume latest without activating or leasing the displayed session."""
+    fallback = None
     for stored in manager.list_sessions():
         if manager.owned_elsewhere(stored.session_id):
             continue
         if _session_has_assistant_preview(stored):
-            return stored.session_id
-    return None
-
-
-def _latest_session_id_with_content(manager: "SessionManager") -> str | None:
-    for stored in manager.list_sessions():
-        if manager.owned_elsewhere(stored.session_id):
-            continue
-        if _stored_session_has_persisted_content(stored):
-            return stored.session_id
-    return None
+            return stored
+        if fallback is None and _stored_session_has_persisted_content(stored):
+            fallback = stored
+    return fallback
 
 
 def initial_harness_session_id(request: AgentRunRequest) -> str:
@@ -197,10 +192,8 @@ def resolve_harness_resume_session_id(
         return None
     if request.resume not in RESUME_LATEST_ALIASES:
         return manager.resolve_session_name(request.resume)
-    preview_session_id = _latest_session_id_with_assistant_preview(manager)
-    if preview_session_id is not None:
-        return preview_session_id
-    return _latest_session_id_with_content(manager)
+    latest = latest_resumable_session(manager)
+    return latest.session_id if latest else None
 
 
 def resume_bootstrap_model(request: AgentRunRequest) -> str | None:

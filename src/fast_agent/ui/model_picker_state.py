@@ -9,6 +9,7 @@ from __future__ import annotations
 import difflib
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qsl, urlencode
 
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.model_picker_common import (
@@ -36,6 +37,7 @@ from fast_agent.utils.text import strip_to_none
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from datetime import datetime
     from pathlib import Path
 
 RECENT_TAB_KEY = "recent"
@@ -63,6 +65,16 @@ AVAILABILITY_GLYPHS: dict[ModelAvailability, str] = {
     "attention": "○",
     "inactive": "✗",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class StartupSession:
+    """An exact resume target, separate from a new session's model choice."""
+
+    session_id: str
+    title: str
+    last_activity: datetime
+    model_spec: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,6 +396,7 @@ class ModelPickerController:
         )
         self._llamacpp_models: tuple[LocalLlamaCppModel, ...] = ()
         self._capabilities_cache: dict[str, ModelCapabilities | None] = {}
+        self._selection_specs: dict[ModelOption, str] = {}
 
         # Precomputed row, haystack, and filtered-view caches for O(1) frame().
         self._tab_rows_cache: dict[tuple[str, ModelSource], tuple[ModelPickerRow, ...]] = {}
@@ -396,6 +409,7 @@ class ModelPickerController:
         self._tabs: tuple[ModelPickerTab, ...] = ()
         self._active_tab_index: int = 0
         self._cursor: int = 0
+        self._pinned_model: tuple[str, str] | None = None
 
         self._rebuild_tabs(
             preferred_tab_key=self._resolve_initial_tab_key(
@@ -664,6 +678,35 @@ class ModelPickerController:
         self._reconcile_cursor(preferred_spec=selected_spec)
         return True
 
+    def selection_spec(self, row: ModelPickerRow) -> str:
+        """Keep edits separate from catalog identities, filters and cursor anchors."""
+        return self._selection_specs.get(row.option, row.selected_value)
+
+    def display_spec(self, row: ModelPickerRow) -> str:
+        """Show the expanded spec for an unedited overlay."""
+        return self._selection_specs.get(row.option, row.option.spec)
+
+    def context_options(self, row: ModelPickerRow) -> ModelCapabilities | None:
+        """Return capabilities only when this selection can switch context windows."""
+        if row.option.activation_action is not None or row.llamacpp_model is not None:
+            return None
+        caps = self.get_capabilities(self.display_spec(row))
+        return caps if caps and caps.supports_long_context else None
+
+    def toggle_long_context(self) -> None:
+        row = self.selected_row()
+        if row is None or (caps := self.context_options(row)) is None:
+            return
+        base, _, query = self.selection_spec(row).partition("?")
+        pairs = parse_qsl(query, keep_blank_values=True)
+        params = [(k, v) for k, v in pairs if k not in {"long_context", "context"}]
+        if not caps.long_context_enabled:
+            params.append(("long_context", "true"))
+        elif len(params) == len(pairs):
+            # The preset itself opts in; removing the query would just re-enable it.
+            params.append(("long_context", "false"))
+        self._selection_specs[row.option] = f"{base}?{urlencode(params)}" if params else base
+
     def get_capabilities(self, model_spec: str) -> ModelCapabilities | None:
         """Lazily resolve and cache ``ModelCapabilities`` for ``model_spec``."""
         if model_spec in self._capabilities_cache:
@@ -748,7 +791,7 @@ class ModelPickerController:
         if row is None:
             return None
 
-        selected_value = row.selected_value
+        selected_value = self.selection_spec(row)
         if row.option.activation_action is not None:
             return ModelPickerResult(
                 provider=row.provider_key,
@@ -910,6 +953,14 @@ class ModelPickerController:
                 return
         self._active_tab_index = 0
 
+    def pin_initial_model(self) -> None:
+        """Keep the last-used row directly below the startup resume action."""
+        row = self.selected_row()
+        if row is not None and row.is_current:
+            self._pinned_model = (self.active_tab.key, row.option.spec)
+            self._invalidate_row_caches()
+            self._cursor = 0
+
     def _select_initial_model_cursor(self) -> None:
         target = self._initial_model_spec or self._default_model
         if not target:
@@ -924,6 +975,11 @@ class ModelPickerController:
                 self._source = "curated"
         if idx is not None:
             self._cursor = idx
+            row = self.visible_rows()[idx]
+            # Identity matching ignores query options. Keep the current window and
+            # other explicit settings when reopening a catalog row.
+            if row.is_current and "?" in target:
+                self._selection_specs[row.option] = target
 
     def _reconcile_cursor(self, *, preferred_spec: str | None = None) -> None:
         rows = self.visible_rows()
@@ -1165,6 +1221,9 @@ class ModelPickerController:
         else:
             rows = ()
 
+        if self._pinned_model and self._pinned_model[0] == tab.key:
+            _, spec = self._pinned_model
+            rows = tuple(sorted(rows, key=lambda row: row.option.spec != spec))
         self._tab_rows_cache[cache_key] = rows
         return rows
 
@@ -1201,6 +1260,7 @@ __all__ = [
     "PROVIDER_DISPLAY_NAME_OVERRIDES",
     "ProviderAvailability",
     "RECENT_TAB_KEY",
+    "StartupSession",
     "availability_glyph",
     "format_context_window",
     "format_reasoning_gauge",

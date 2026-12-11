@@ -90,8 +90,8 @@ committed player support files, all embedded `.cast` references, and the interna
 That index is committed at `docs/docs/assets/asciinema-index.json`; use it to review which terminal
 recordings are present, where each one is embedded, the cast dimensions/timing, and the command that
 regenerates it.
-The `model-picker` scenario records `fast-agent go` opening the startup model picker, then navigates
-the provider/model lists with arrow keys.
+The `model-picker` scenario records `fast-agent go --live --model` opening the startup sheet, then
+navigates the provider/model lists with arrow keys.
 The skills scenarios record direct install and update-check flows from a temporary local git
 repository, using either CLI commands or `/skills` slash commands in the TUI.
 The `skills-over-mcp` scenario connects to `https://huggingface.co/mcp`, selects

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -19,6 +20,7 @@ from fast_agent.utils.text import strip_to_none
 if TYPE_CHECKING:
     from fast_agent.config import Settings
     from fast_agent.ui.model_picker_common import ProviderActivation
+    from fast_agent.ui.model_picker_state import StartupSession
 
     from .run_request import AgentRunRequest
 
@@ -450,14 +452,36 @@ def activate_model_picker_provider(action: ProviderActivation) -> bool:
     return True
 
 
+def _startup_session(home: Path | None) -> StartupSession | None:
+    from fast_agent.session.session_manager import SessionManager, display_session_name
+    from fast_agent.ui.model_picker_state import StartupSession
+
+    from .harness_startup import latest_resumable_session, snapshot_model_spec
+
+    # Discovery is optional. An unreadable session store must not block new chats.
+    try:
+        stored = latest_resumable_session(SessionManager(home_override=home))
+    except (OSError, ValueError):
+        logger.debug("Could not read the latest session for the startup picker", exc_info=True)
+        return None
+    if stored is None:
+        return None
+    return StartupSession(
+        session_id=stored.session_id,
+        title=stored.snapshot.display_title or display_session_name(stored.session_id),
+        last_activity=stored.snapshot.last_activity,
+        model_spec=snapshot_model_spec(stored.snapshot),
+    )
+
+
 async def select_model_from_picker(
     request: AgentRunRequest,
     *,
     config_payload: dict[str, Any] | None = None,
     initial_provider: str | None = None,
     initial_model_spec: str | None = None,
-) -> str:
-    """Prompt user for model selection and return a resolved model string."""
+) -> str | StartupSession:
+    """Choose a new model or a specific session to resume."""
     from fast_agent.integrations.herdr_lifecycle import herdr_blocked
 
     # Startup picker: terminal managers (herdr-core) should show this as waiting.
@@ -476,20 +500,46 @@ async def _select_model_from_picker(
     config_payload: dict[str, Any] | None,
     initial_provider: str | None,
     initial_model_spec: str | None,
-) -> str:
+) -> str | StartupSession:
+    from fast_agent.config import TUISettings
     from fast_agent.llm.model_reference_config import resolve_model_reference_start_path
     from fast_agent.llm.provider_types import Provider
-    from fast_agent.ui.live.startup_model_picker import run_startup_model_picker
+    from fast_agent.ui.model_picker import run_model_picker_async
     from fast_agent.ui.model_picker_common import LLAMACPP_PROVIDER_KEY
+    from fast_agent.ui.model_picker_state import StartupSession
 
     config_path = Path(request.config_path) if request.config_path else None
+    if config_path is None or config_payload is None:
+        settings = load_request_settings(request)
+        if config_payload is None:
+            config_payload = settings.model_dump()
     picker_start_path = (
         config_path.parent
         if config_path is not None
-        else resolve_model_reference_start_path(settings=load_request_settings(request))
+        else resolve_model_reference_start_path(settings=settings)
     )
+
+    # Only the fullscreen workbench owns the alternate screen. Keep startup
+    # inline for both classic sessions and the live scrollback renderer.
+    tui = TUISettings.model_validate(config_payload.get("tui", {}))
+    live = request.live
+    if live is None:
+        live = tui.live and os.environ.get("TERM", "").lower() != "dumb"
+    mode = request.live_mode or tui.live_mode
+    if live and mode == "fullscreen":
+        from fast_agent.ui.live.startup_model_picker import run_startup_model_picker
+
+        load_session = (
+            partial(_startup_session, request.home)
+            if request.allow_sessions and request.model_base_url is None
+            else None
+        )
+        run_picker = partial(run_startup_model_picker, load_session=load_session)
+    else:
+        run_picker = run_model_picker_async
+
     while True:
-        picker_result = await run_startup_model_picker(
+        picker_result = await run_picker(
             config_path=config_path,
             config_payload=config_payload,
             start_path=picker_start_path,
@@ -500,6 +550,9 @@ async def _select_model_from_picker(
             typer.echo("Model selection cancelled.", err=True)
             raise typer.Exit(1)
 
+        if isinstance(picker_result, StartupSession):
+            return picker_result
+
         initial_provider = picker_result.provider
 
         if picker_result.activation_action is not None:
@@ -507,11 +560,8 @@ async def _select_model_from_picker(
                 from fast_agent.cli.runtime.copilot_activation import activate_copilot
                 from fast_agent.config import CopilotSettings
 
-                settings = load_request_settings(request)
-                copilot_settings = (
-                    CopilotSettings.model_validate(config_payload.get("copilot") or {})
-                    if config_payload is not None
-                    else settings.copilot
+                copilot_settings = CopilotSettings.model_validate(
+                    config_payload.get("copilot") or {}
                 )
                 activated = await activate_copilot(copilot_settings)
             else:

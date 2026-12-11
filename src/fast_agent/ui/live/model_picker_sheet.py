@@ -413,6 +413,8 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             actions.append(action_hint("ctrl+r", "probe"))
         if not turn_active:
             actions.append(action_hint("ctrl+g", "custom"))
+        if selected is not None and self.controller.context_options(selected) is not None:
+            actions.append(action_hint("alt+c", "context", priority=PRIO_ACTION))
         actions.append(action_hint("alt+a", "all"))
 
         return SheetFrame(
@@ -460,12 +462,13 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
 
         # Drop row meta when detail pane is visible (detail pane already displays spec)
         # or when auto-widen already places provider_label in trail.
+        spec = self.controller.display_spec(row)
         if self._show_detail:
             meta = ""
-        elif row.option.spec == row.option.label:
+        elif spec == row.option.label:
             meta = ""
         else:
-            meta = row.option.spec
+            meta = spec
 
         trail = ""
         trail_slot = "muted"
@@ -483,12 +486,11 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             ]
             trail = "/".join(ctx_parts) if ctx_parts else (lm.status or "local")
         else:
-            # Read cached capabilities without triggering resolution on every row during frame().
-            caps = self.controller._capabilities_cache.get(row.option.spec)
+            caps = self.controller.get_capabilities(spec)
             if caps is not None:
                 parts: list[str] = []
-                if caps.long_context_window:
-                    parts.append(format_context_window(caps.long_context_window))
+                if caps.context_window:
+                    parts.append(format_context_window(caps.context_window))
                 gauge = format_reasoning_gauge(caps.reasoning_values, caps.default_reasoning)
                 if gauge:
                     parts.append(gauge)
@@ -524,7 +526,8 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
 
         spec_line = Text()
         spec_line.append("spec        ", style=muted_s)
-        spec_line.append(row.option.spec, style=strong_s)
+        spec = self.controller.display_spec(row)
+        spec_line.append(spec, style=strong_s)
         lines.append(spec_line)
 
         auth_line = Text()
@@ -574,15 +577,18 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                     srv_line.append(" · router mode", style=muted_s)
                 lines.append(srv_line)
         else:
-            caps = self.controller.get_capabilities(row.option.spec)
+            caps = self.controller.get_capabilities(spec)
             if caps is not None:
-                if caps.long_context_window:
+                if caps.context_window:
                     ctx_line = Text()
                     ctx_line.append("context     ", style=muted_s)
-                    ctx_line.append(
-                        f"{format_context_window(caps.long_context_window)} long-context",
-                        style=strong_s,
-                    )
+                    ctx_line.append(format_context_window(caps.context_window), style=strong_s)
+                    if caps.supports_long_context:
+                        if caps.long_context_enabled:
+                            ctx_line.append(" · long context on", style=focus_s)
+                        else:
+                            available = format_context_window(caps.long_context_window)
+                            ctx_line.append(f" · {available} available", style=muted_s)
                     lines.append(ctx_line)
                 if caps.reasoning_values:
                     gauge = format_reasoning_gauge(caps.reasoning_values, caps.default_reasoning)
@@ -636,11 +642,12 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             return "Browse/import llama.cpp model…"
         if row.refer_to_docs:
             return f"Refer to docs ({row.provider_label})"
+        spec = self.controller.selection_spec(row)
         if self._turn_active():
-            return f"Queue {row.selected_value} for next turn"
+            return f"Queue {spec} for next turn"
         if self._startup:
-            return f"Start with {row.selected_value}"
-        return f"Switch to {row.selected_value}"
+            return f"Start with {spec}"
+        return f"Switch to {spec}"
 
     def _echo_for_row(self, row: ModelPickerRow) -> str:
         if row.option.activation_action is not None:
@@ -651,7 +658,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             return "Browse/import llama.cpp model…"
         if row.refer_to_docs:
             return f"Refer to docs for {row.provider_label}"
-        return self._model_echo(row.selected_value)
+        return self._model_echo(self.controller.selection_spec(row))
 
     def _model_echo(self, spec: str) -> str:
         if self._startup:
@@ -699,6 +706,10 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                 return SheetStep(done=True, result=None)
             if name == "f1":
                 self._show_detail = not self._show_detail
+                return SheetStep()
+            if name == "alt_c":
+                self.controller.toggle_long_context()
+                self._detail_scroll = 0
                 return SheetStep()
             if name in ("ctrl_l", "alt_a"):
                 self.controller.toggle_catalog_source()

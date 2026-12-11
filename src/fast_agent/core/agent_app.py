@@ -962,7 +962,11 @@ class AgentApp:
 
         from fast_agent.config import get_settings
 
-        settings = get_settings()
+        # A fresh global lookup may ignore the CLI's --config-path or --no-home
+        # and open a different renderer from the one used by the startup picker.
+        agent = self._agents[target_name]
+        context = agent.context if isinstance(agent, _ContextBearing) else None
+        settings = context.config if context and context.config is not None else get_settings()
         tui_settings = settings.tui
         use_live = tui_settings.live if live is None else live
         if use_live:
