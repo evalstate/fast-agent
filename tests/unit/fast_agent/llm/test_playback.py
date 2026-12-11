@@ -1,4 +1,5 @@
 import pytest
+from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, ImageContent
 from pydantic import BaseModel
 
 from fast_agent.agents.agent_types import AgentConfig
@@ -125,3 +126,140 @@ async def test_playback_does_not_report_character_counts_as_tokens(llm):
 
     assert llm.usage_accumulator.turns == []
     assert llm.usage_accumulator.summary.total is None
+
+
+class Invoice(BaseModel):
+    invoice: str
+    total: int
+
+
+@pytest.mark.asyncio
+async def test_strict_playback_retries_across_agent_calls():
+    agent = LlmAgent(AgentConfig(name="invoice", use_history=True))
+    await agent.attach_llm(ModelFactory.create_factory("playback-strict"))
+    await agent.generate(
+        [
+            Prompt.user("Load invoice Q-18"),
+            Prompt.assistant("Invoice Q-18 loaded."),
+            Prompt.user("Show its amount"),
+            Prompt.assistant('{"invoice":"Q-18","total":420}'),
+        ]
+    )
+
+    with pytest.raises(ModelConfigError, match="turn 1") as exc:
+        await agent.send("Load invoice Q-99")
+    error_text = str(exc.value)
+    assert "Q-18" not in error_text
+    assert "Q-99" not in error_text
+
+    image = ImageContent(type="image", data="AA==", mime_type="image/png")
+    with pytest.raises(ModelConfigError, match="turn 1"):
+        await agent.send(Prompt.user("Load invoice Q-18", image))
+
+    assert await agent.send("Load invoice Q-18") == "Invoice Q-18 loaded."
+
+    with pytest.raises(ModelConfigError, match="turn 2"):
+        await agent.structured([Prompt.user("Show its amount ")], Invoice)
+
+    invoice, _ = await agent.structured([Prompt.user("Show its amount")], Invoice)
+    assert invoice == Invoice(invoice="Q-18", total=420)
+
+    with pytest.raises(ModelConfigError, match="exhausted"):
+        await agent.send("Load invoice Q-18")
+
+
+@pytest.mark.asyncio
+async def test_strict_playback_rejects_invalid_history():
+    agent = LlmAgent(AgentConfig(name="check"))
+    llm = await agent.attach_llm(ModelFactory.create_factory("playback-strict"))
+    user = Prompt.user("expected")
+    reply = Prompt.assistant("recorded")
+    multipart = Prompt.user("expected", "extra")
+    tool_calls = {
+        "1": CallToolRequest(method="tools/call", params=CallToolRequestParams(name="read"))
+    }
+    tool_results = {"1": CallToolResult(content=[])}
+
+    invalid_recordings = [
+        [],
+        [user],
+        [reply, user],
+        [multipart, reply],
+        [user, reply, user, user],
+        [user, reply.model_copy(update={"tool_calls": tool_calls})],
+        [user, reply.model_copy(update={"tool_results": tool_results})],
+    ]
+    for recording in invalid_recordings:
+        with pytest.raises(ModelConfigError):
+            await llm.generate(recording)
+
+    loaded = await llm.generate([user, reply])
+    assert loaded.first_text() == "HISTORY LOADED (2) messages"
+
+    response = await llm.generate([user])
+    assert response.first_text() == "recorded"
+
+
+@pytest.mark.asyncio
+async def test_strict_playback_rejects_invalid_input_without_advancing():
+    agent = LlmAgent(AgentConfig(name="check"))
+    llm = await agent.attach_llm(ModelFactory.create_factory("playback-strict"))
+    user = Prompt.user("expected")
+    reply = Prompt.assistant("recorded")
+    multipart = Prompt.user("expected", "extra")
+    tool_calls = {
+        "1": CallToolRequest(method="tools/call", params=CallToolRequestParams(name="read"))
+    }
+    tool_results = {"1": CallToolResult(content=[])}
+
+    await llm.generate([user, reply])
+
+    invalid_inputs = [
+        [],
+        [reply],
+        [multipart],
+        [Prompt.user("extra"), user],
+        [user.model_copy(update={"channels": {"extra": []}})],
+        [user.model_copy(update={"tool_calls": tool_calls})],
+        [user.model_copy(update={"tool_results": tool_results})],
+    ]
+    for messages in invalid_inputs:
+        with pytest.raises(ModelConfigError, match="turn 1"):
+            await llm.generate(messages)
+
+    response = await llm.generate([user])
+    assert response.first_text() == "recorded"
+
+
+@pytest.mark.asyncio
+async def test_strict_playback_structured_consumes_turn_on_parse_failure():
+    agent = LlmAgent(AgentConfig(name="structured"))
+    llm = await agent.attach_llm(ModelFactory.create_factory("playback-strict"))
+    user = Prompt.user("expected")
+
+    await llm.generate([user, Prompt.assistant("not JSON")])
+
+    result, raw = await llm.structured([user], Invoice)
+    assert result is None
+    assert raw.first_text() == "not JSON"
+
+    with pytest.raises(ModelConfigError, match="exhausted"):
+        await llm.structured([user], Invoice)
+
+
+@pytest.mark.asyncio
+async def test_strict_playback_keeps_the_validated_recording():
+    agent = LlmAgent(AgentConfig(name="snapshot"))
+    llm = await agent.attach_llm(ModelFactory.create_factory("fast-agent.playback-strict"))
+    user = Prompt.user("original")
+    reply = Prompt.assistant("recorded")
+
+    await llm.generate([user, reply])
+    user.content.clear()
+    reply.content.clear()
+
+    with pytest.raises(ModelConfigError, match="turn 1"):
+        await llm.generate([Prompt.assistant("not a user turn")])
+
+    response = await llm.generate([Prompt.user("original")])
+    assert response.first_text() == "recorded"

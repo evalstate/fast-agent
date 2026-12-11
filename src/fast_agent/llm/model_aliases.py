@@ -219,4 +219,5 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "qwen3-32b": "groq.qwen/qwen3-32b",
     "passthrough": "passthrough",
     "playback": "playback",
+    "playback-strict": "playback-strict",
 }
