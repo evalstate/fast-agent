@@ -57,6 +57,7 @@ LIVE_STYLES: dict[str, str] = {
     "role.tool": "magenta",
     "role.tool_strong": "bold magenta",
     "role.peer": "cyan",
+    "role.peer_dim": "dim cyan",
     "role.peer_strong": "bold cyan",
     "role.system": "yellow",
     "state.running": "yellow",
@@ -287,6 +288,12 @@ def resolve_style(slot: str, *, no_color: bool | None = None) -> Style:
         if part in ("bold", "dim", "italic", "underline", "reverse", "strike")
     ]
     return Style.parse(" ".join(keep)) if keep else Style()
+
+
+def step_done_style(detail: DisclosureLevel, *, no_color: bool) -> Style:
+    return resolve_style(
+        "state.ok_dim" if detail == "minimal" else "state.ok_tick", no_color=no_color
+    )
 
 
 def agent_identity_color(agent_name: str, *, no_color: bool | None = None) -> str:

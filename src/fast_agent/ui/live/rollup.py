@@ -33,10 +33,12 @@ from fast_agent.ui.live.status_bar import (
 )
 from fast_agent.ui.live.styles import (
     ASCII_GLYPHS,
+    DisclosureLevel,
     GlyphSet,
     no_color_enabled,
     resolve_glyph_set,
     resolve_style,
+    step_done_style,
     truncate_text_cells,
 )
 
@@ -266,6 +268,7 @@ class _MinimalRollupState:
     muted: Style
     text_s: Style
     peer_s: Style
+    peer_icon_s: Style
     ok_s: Style
     run_s: Style
     fail_s: Style
@@ -537,7 +540,7 @@ def _flush_rollup_hc(st: _MinimalRollupState) -> None:
     if st.hc_running:
         row.append(f"{st.active_glyph} ", style=st.run_s)
     else:
-        row.append(f"{st.hc_glyph} ", style=st.peer_s)
+        row.append(f"{st.hc_glyph} ", style=st.peer_icon_s)
 
     if st.hc_bucket == "spawn":
         row.append("spawning " if st.hc_running else "spawned ", style=st.muted)
@@ -1504,6 +1507,7 @@ def render_step_rows(
     *,
     cols: int,
     depth: int = 0,
+    detail: DisclosureLevel = "calm",
     open_: bool = False,
     interactive: bool = True,
     active: bool = False,
@@ -1537,12 +1541,11 @@ def render_step_rows(
             glyphs=g,
             no_color=is_no_color,
             cmd_max=48,
+            detail=detail,
         )
         if not rows:
             fallback = Text(" ")
-            fallback.append(
-                f"{g.done} ", style=resolve_style("state.ok_tick", no_color=is_no_color)
-            )
+            fallback.append(f"{g.done} ", style=step_done_style(detail, no_color=is_no_color))
             fallback.append(
                 getattr(item, "tool_name", "step") or "step",
                 style=resolve_style("muted", no_color=is_no_color),
@@ -1575,6 +1578,7 @@ def render_minimal_machinery_rollup(
     active: bool = False,
     focused: bool = False,
     cmd_max: int = 28,
+    detail: DisclosureLevel = "minimal",
 ) -> list[Text]:
     """Coalesce consecutive thought/read/compute hops into 1 exploration line while keeping
     mutations (`edit`/`write`), `shell` commands, external MCP/delegations, and errors explicit.
@@ -1598,7 +1602,10 @@ def render_minimal_machinery_rollup(
         muted=resolve_style("muted", no_color=is_no_color),
         text_s=resolve_style("text", no_color=is_no_color),
         peer_s=resolve_style("role.peer", no_color=is_no_color),
-        ok_s=resolve_style("state.ok_tick", no_color=is_no_color),
+        peer_icon_s=resolve_style(
+            "role.peer_dim" if detail == "minimal" else "role.peer", no_color=is_no_color
+        ),
+        ok_s=step_done_style(detail, no_color=is_no_color),
         run_s=resolve_style("state.running", no_color=is_no_color),
         fail_s=resolve_style("state.fail", no_color=is_no_color),
         no_color=is_no_color,

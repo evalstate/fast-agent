@@ -9,6 +9,7 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
+from rich.console import Console
 from rich.style import Style
 
 from fast_agent.ui.live.model import (
@@ -79,6 +80,25 @@ def _has_reverse_span(text: Text) -> bool:
 # ---------------------------------------------------------------------------
 # 1. Unified Step Grammar: semantic equivalence & zero reverse-video spans
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("no_color", [False, True])
+def test_minimal_rollup_dims_success_icons_not_live_or_failed_icons(no_color: bool) -> None:
+    done = ToolRowItem(item_id="1", turn_id="t", tool_name="lookup", state="completed")
+    failed = ToolRowItem(item_id="2", turn_id="t", tool_name="lookup", state="failed")
+    live = ToolRowItem(item_id="3", turn_id="t", tool_name="lookup", state="running")
+    rows = render_minimal_machinery_rollup(
+        [done, failed, live], cols=80, glyphs=UNICODE_GLYPHS, no_color=no_color, interactive=True
+    )
+    console = Console()
+    # Column 0 is the group disclosure handle, not the step status.
+    success, failure, running = rows
+    assert success.plain[1] == UNICODE_GLYPHS.done
+    assert success.get_style_at_offset(console, 1).dim
+    assert failure.plain[1] == UNICODE_GLYPHS.fail
+    assert not failure.get_style_at_offset(console, 1).dim
+    assert running.plain[1] in UNICODE_GLYPHS.spinner_frames
+    assert not running.get_style_at_offset(console, 1).dim
 
 
 def test_render_step_rows_semantic_equivalence_and_zero_reverse_spans() -> None:
@@ -363,6 +383,45 @@ async def test_workbench_minimal_rollup_11_steps_expand_open_collapse_regression
         for w in (*sbx_widgets, *th_widgets, *tool_widgets):
             assert not w.has_class("-open")
             assert w.has_class("-step-nested")
+
+
+@pytest.mark.asyncio
+async def test_nested_sandbox_command_summaries_stay_one_line_when_resized() -> None:
+    cell = SandboxCellItem(
+        item_id="sbx",
+        turn_id="t1",
+        cell_number=1,
+        state="completed",
+        calls=[
+            SandboxChildCall(
+                call_id=name,
+                tool_name="shell",
+                verb="run",
+                state="completed",
+                subject=f"{name} " + "a long path " * 20,
+            )
+            for name in ("cat", "rg")
+        ],
+    )
+    store = SessionActivityStore()
+    store.turns = [TurnRecord(turn_id="t1", turn_number=1, agent_name="agent", items=[cell])]
+    app = WorkbenchApp(store=store)
+    app.disclosure = "minimal"
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        app.query_one(MinimalRollupWidget).toggle_expanded()
+        await pilot.pause()
+        sandbox = app.query_one(SandboxCellWidget)
+        sandbox.toggle_expanded()
+        calls = sandbox.query_one("#sbx-calls", ChromeStatic)
+        for width in (100, 56):
+            await pilot.resize_terminal(width, 30)
+            await pilot.pause()
+            assert calls.size.height == 2
+            for i, name in enumerate(("cat", "rg")):
+                line = calls.render_line(i).text.rstrip()
+                assert name in line
+                assert line.endswith("…")
 
 
 # ---------------------------------------------------------------------------

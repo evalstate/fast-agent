@@ -346,6 +346,7 @@ from fast_agent.ui.live.styles import (
     resolve_glyph_set,
     resolve_style,
     sanitize_rich_text_ansi16,
+    step_done_style,
     truncate_text_cells,
     width_tier,
 )
@@ -701,6 +702,7 @@ def _render_sandbox_cell_parts(
     step_rows = render_step_rows(
         cell,
         cols=cols,
+        detail=detail,
         open_=is_exp or (not is_minimal_collapsed and detail == "calm" and _step_has_body(cell)),
         interactive=show_chevron,
         active=focused,
@@ -1356,6 +1358,7 @@ def render_item_parts(
         step_rows = render_step_rows(
             item,
             cols=cols,
+            detail=detail,
             open_=is_exp,
             interactive=show_chevron,
             active=focused,
@@ -1398,6 +1401,7 @@ def render_item_parts(
         step_rows = render_step_rows(
             item,
             cols=cols,
+            detail=detail,
             open_=is_exp,
             interactive=show_chevron,
             active=focused,
@@ -2666,7 +2670,7 @@ def render_subagent_minimal_row(
     muted = resolve_style("muted", no_color=is_no_color)
     text_s = resolve_style("text", no_color=is_no_color)
     pulse_s = resolve_style("state.pulse", no_color=is_no_color)
-    ok_s = resolve_style("state.ok_tick", no_color=is_no_color)
+    ok_s = step_done_style("minimal", no_color=is_no_color)
     fail_s = resolve_style("state.fail", no_color=is_no_color)
 
     rows = list(item.rows.values())
@@ -2722,7 +2726,7 @@ def _render_subagent_row(
     text_s = resolve_style("text", no_color=no_color)
     peer_s = resolve_style("role.peer", no_color=no_color)
     pulse_s = resolve_style("state.pulse", no_color=no_color)
-    ok_s = resolve_style("state.ok_tick", no_color=no_color)
+    ok_s = step_done_style(detail, no_color=no_color)
     fail_s = resolve_style("state.fail", no_color=no_color)
 
     is_running = _subagent_row_is_running(row)
@@ -2828,7 +2832,7 @@ def render_subagent_group_parts(
     muted = resolve_style("muted", no_color=is_no_color)
     text_s = resolve_style("text", no_color=is_no_color)
     pulse_s = resolve_style("state.pulse", no_color=is_no_color)
-    ok_s = resolve_style("state.ok_tick", no_color=is_no_color)
+    ok_s = step_done_style(detail, no_color=is_no_color)
     fail_s = resolve_style("state.fail", no_color=is_no_color)
 
     if detail == "minimal" and not item.expanded:

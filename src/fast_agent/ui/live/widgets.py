@@ -736,9 +736,7 @@ class SandboxCellWidget(ExpandableCard):
         yield PayloadStatic(Text(), id="sbx-code", classes="sandbox-code step-body")
         yield ChromeStatic(Text(), id="sbx-code-elision", classes="sandbox-elision step-body")
         yield PayloadStatic(Text(), id="sbx-code-tail", classes="sandbox-code-tail step-body")
-        yield ChromeStatic(
-            Text(), id="sbx-calls", classes="sandbox-calls multiline-chrome step-body"
-        )
+        yield ChromeStatic(Text(), id="sbx-calls", classes="sandbox-calls step-body")
         yield ChromeStatic(Text(), id="sbx-stdout-lbl", classes="sandbox-output-label step-body")
         yield PayloadStatic(Text(), id="sbx-stdout", classes="sandbox-stdout step-body")
         yield ChromeStatic(Text(), id="sbx-result-lbl", classes="sandbox-output-label step-body")
@@ -1090,6 +1088,7 @@ class SandboxCellWidget(ExpandableCard):
             self.item,
             cols=cols,
             depth=self._depth,
+            detail=self.disclosure,
             open_=self._is_visually_open(),
             interactive=True,
             active=bool(self._hovered or is_focused),
@@ -1516,6 +1515,7 @@ class ToolRowWidget(ExpandableCard):
             self.item,
             cols=cols,
             depth=self._depth,
+            detail=self.disclosure,
             open_=self._show_body(),
             interactive=True,
             active=bool(self._hovered or is_focused),
@@ -1763,6 +1763,7 @@ class ReasoningWidget(ExpandableCard):
             self.item,
             cols=cols,
             depth=self._depth,
+            detail=self.disclosure,
             open_=self._show_body(),
             interactive=True,
             active=bool(self._hovered or is_focused),
