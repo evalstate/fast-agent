@@ -1,7 +1,7 @@
 """Compare transcript focus cues on sample data: uv run scripts/transcript_selection_demo.py.
 
 Alt+T cycles treatments without moving focus. Use ↑/↓ to move, Enter to expand,
-and Esc or the footer to return to the prompt. No saved session or API key needed.
+and Esc or the footer to return to the prompt. All treatments use the terminal's ANSI palette.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from textual.app import ComposeResult
     from textual.binding import BindingType
 
-MODES = ("current", "tint", "rail", "both")
+MODES = ("both", "rail", "tint", "chevron")
 
 
 class SelectionDemo(WorkbenchApp):
@@ -28,22 +28,15 @@ class SelectionDemo(WorkbenchApp):
     ]
     CSS = """
     #comparison { height: 1; color: ansi_cyan; }
-    /* Reserve the rail column so stepping between cards doesn't reflow the text. */
-    #transcript-scroll.rail ExpandableCard, #transcript-scroll.both ExpandableCard {
+    /* 'both' is the workbench default. Disable one or both cues for comparison. */
+    #transcript-scroll.rail ExpandableCard:focus, #transcript-scroll.rail ExpandableCard:focus Static,
+    #transcript-scroll.chevron ExpandableCard:focus, #transcript-scroll.chevron ExpandableCard:focus Static {
+        background: ansi_default;
+        color: ansi_default;
+    }
+    #transcript-scroll.tint ExpandableCard:focus, #transcript-scroll.chevron ExpandableCard:focus {
+        border-left: none;
         padding-left: 1;
-    }
-    #transcript-scroll.rail ExpandableCard:focus, #transcript-scroll.both ExpandableCard:focus {
-        padding-left: 0;
-        border-left: wide ansi_cyan;
-    }
-    #transcript-scroll.tint ExpandableCard:focus { border-left: none; }
-    #transcript-scroll.tint ExpandableCard:focus, #transcript-scroll.tint ExpandableCard:focus Static,
-    #transcript-scroll.both ExpandableCard:focus, #transcript-scroll.both ExpandableCard:focus Static {
-        background: #272b36;
-    }
-    #transcript-scroll.light.tint ExpandableCard:focus, #transcript-scroll.light.tint ExpandableCard:focus Static,
-    #transcript-scroll.light.both ExpandableCard:focus, #transcript-scroll.light.both ExpandableCard:focus Static {
-        background: #e1e6ee;
     }
     """
     treatment = 0
@@ -58,7 +51,6 @@ class SelectionDemo(WorkbenchApp):
 
     def _show_treatment(self) -> None:
         scroll = self.query_one("#transcript-scroll")
-        scroll.set_class(self.theme == "ansi-light", "light")
         mode = MODES[self.treatment]
         for name in MODES:
             scroll.set_class(name == mode, name)

@@ -632,6 +632,19 @@ class WorkbenchApp(App[str | None]):
         scrollbar-color: ansi_bright_black;
         scrollbar-background: ansi_default;
     }
+    /* Trade one gutter cell for the rail on focus; the payload never moves. */
+    #transcript-scroll ExpandableCard, #transcript-scroll EarlierTurnsBanner {
+        padding-left: 1;
+    }
+    #transcript-scroll ExpandableCard:focus, #transcript-scroll EarlierTurnsBanner:focus {
+        padding-left: 0;
+        border-left: wide ansi_cyan;
+    }
+    #transcript-scroll ExpandableCard:focus, #transcript-scroll ExpandableCard:focus Static,
+    #transcript-scroll EarlierTurnsBanner:focus {
+        background: ansi_black;
+        color: ansi_white;
+    }
     #transcript-scroll .nav-dimmed,
     #transcript-scroll .nav-dimmed Static {
         text-style: dim;

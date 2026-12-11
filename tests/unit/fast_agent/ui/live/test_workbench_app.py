@@ -3739,6 +3739,7 @@ async def test_nav_lowlight_and_multiline_prompt_glyph() -> None:
     reducer.end_turn()
 
     app = WorkbenchApp(store=store, reducer=reducer, default_agent="assistant")
+    app.disclosure = "minimal"
     async with app.run_test(size=(100, 24)) as pilot:
         await pilot.pause()
         comp = app.query_one("#live-composer", LiveComposer)
@@ -3752,6 +3753,10 @@ async def test_nav_lowlight_and_multiline_prompt_glyph() -> None:
         await pilot.pause()
         assert comp._render_prompt("").plain == UNICODE_GLYPHS.prompt
 
+        header = app.query_one("#rollup-lines")
+        original_region = header.region
+        original_bg = header.styles.background
+
         # Tab into NAV mode -> unfocused siblings receive .nav-dimmed
         await pilot.press("tab")
         await pilot.pause()
@@ -3759,10 +3764,16 @@ async def test_nav_lowlight_and_multiline_prompt_glyph() -> None:
         assert app.focused is not None
         assert not app.focused.has_class("nav-dimmed")
 
+        assert app.focused.styles.border_left[1].ansi == 6  # cyan rail
+        assert header.styles.background.ansi == 0  # black, not RGB or terminal default
+        assert header.region == original_region
+
         # Esc back to composer -> .nav-dimmed cleared
         await pilot.press("escape")
         await pilot.pause()
         assert len(app.query(".nav-dimmed")) == 0
+        assert header.styles.background == original_bg
+        assert header.region == original_region
 
     # StreamSession multiline prompt uses bold vertical line glyph too
     session = StreamSession(store=store, reducer=reducer, initial_multiline=True)
