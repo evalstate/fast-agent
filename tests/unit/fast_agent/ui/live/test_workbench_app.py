@@ -684,7 +684,7 @@ async def test_copy_honesty_fallback_and_command_io_fail_closed(
         available_agents=["dev"],
         io=io,
         store=store,
-        mode="stream",
+        mode="scrollback",
     )
     assert res_stream.handled is True
     assert any("Ctrl+O" in m.plain_text() for m in io.emitted_messages)
@@ -1572,10 +1572,10 @@ async def test_single_bar_startup_dim_shortcuts_mcp_alerts_and_live_keymap_card(
 
     # 1. Pure status bar contract: startup dim shortcuts -> ultra-quiet `ctx 20% · ?`, silent healthy MCP
     startup_t = render_status_bar(
-        store.world, cols=110, show_startup_hints=True, view_mode="stream", no_color=False
+        store.world, cols=110, show_startup_hints=True, view_mode="scrollback", no_color=False
     )
     assert "gemini-3-flash ⣤" in startup_t.plain
-    assert "? shortcuts · / commands · F3 view · F4 stats · ctrl+o screen" in startup_t.plain
+    assert "? shortcuts · / commands · F3 view · F4 stats · ctrl+o fullscreen" in startup_t.plain
     assert "TVD" not in startup_t.plain
     assert "NRM" not in startup_t.plain
     assert "0.5.0" not in startup_t.plain
@@ -1662,7 +1662,7 @@ async def test_single_bar_startup_dim_shortcuts_mcp_alerts_and_live_keymap_card(
         assert len(app.query("#header-bar")) == 0
         bar_init = str(app.query_one("#keybar", ChromeStatic).render())
         assert "? shortcuts" in bar_init
-        assert "ctrl+o stream" in bar_init
+        assert "ctrl+o scrollback" in bar_init
 
         # Pressing `?` on empty composer opens #shortcuts-panel without typing `?` into input
         await pilot.press("question_mark")

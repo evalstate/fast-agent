@@ -154,17 +154,61 @@ def test_plugin_keymap_reserves_builtin_ctrl_x_second_keys() -> None:
 
 
 def test_shortcuts_card_grouped_by_intent_and_macos_hints() -> None:
-    """Shortcuts card renders all intent groups and macOS ^X digit hints."""
+    """Shortcuts card renders a framed multi-column layout without truncating sections."""
     store = _make_store_with_cards()
-    lines = render_shortcuts_card(store.world, cols=110, view_mode="workbench")
+    store.world.version = "0.10.82"
+    lines = render_shortcuts_card(store.world, cols=110, view_mode="fullscreen")
     plain = "\n".join(ln.plain for ln in lines)
+    assert lines[0].plain.startswith("╭") and lines[0].plain.endswith("╮")
+    assert lines[-1].plain.startswith("╰") and lines[-1].plain.endswith("╯")
     for section in ("send", "edit", "find", "move", "copy", "model", "view", "^X", "exit"):
         assert section in plain
+    # ^X chords and version wrap instead of being clipped with ellipsis.
+    assert "0-9 = F-keys" in plain
+    assert "fast-agent 0.10.82" in plain
+
+    # Tight vertical budget still preserves the frame and stays within max_rows.
+    capped = render_shortcuts_card(store.world, cols=80, view_mode="scrollback", max_rows=12)
+    assert len(capped) <= 12
+    assert capped[0].plain.startswith("╭")
+    assert capped[-1].plain.startswith("╰")
 
     mac_rows = build_shortcuts_card_rows(is_macos=True)
     mac_text = " ".join(k for _, items in mac_rows for k, _, _ in items)
     assert "F6 (^X 6)" in mac_text
     assert "F3 (^X 3)" in mac_text
+
+
+@pytest.mark.asyncio
+async def test_shortcuts_overlay_floats_without_shifting_composer() -> None:
+    """Opening `?` pops up a centered overlay layer without displacing the composer."""
+    from fast_agent.ui.live.widgets import LiveComposer
+
+    app = WorkbenchApp(store=_make_store_with_cards())
+    async with app.run_test(size=(110, 32)) as pilot:
+        await pilot.pause()
+        composer = app.query_one("#live-composer", LiveComposer)
+        overlay = app.query_one("#shortcuts-overlay")
+        panel = app.query_one("#shortcuts-panel")
+        initial_composer_y = composer.region.y
+        assert overlay.display is False
+
+        await pilot.press("question_mark")
+        await pilot.pause()
+        assert app.shortcuts_open is True
+        assert overlay.display is True
+        assert panel.display is True
+        # Composer stays anchored at the bottom; card floats centered over the screen.
+        assert composer.region.y == initial_composer_y
+        assert panel.region.x > 0
+        assert panel.region.y > 0
+
+        # Esc closes the overlay cleanly.
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.shortcuts_open is False
+        assert overlay.display is False
+        assert panel.display is False
 
 
 # ---------------------------------------------------------------------------

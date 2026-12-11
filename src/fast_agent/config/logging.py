@@ -113,7 +113,7 @@ class ToolDisplaySettings(BaseModel):
     """Aggregate safe parallel calls to the same generic tool."""
 
 
-type LiveUIMode = Literal["workbench", "stream"]
+type LiveUIMode = Literal["fullscreen", "scrollback"]
 type LiveDetailLevel = Literal["minimal", "calm", "detail"]
 type LiveReasoningDisplay = Literal["collapse", "show", "hide"]
 type LiveToolsExpandPolicy = Literal["failures", "never", "always"]
@@ -133,9 +133,22 @@ class TUISettings(BaseModel):
         description="Use the live interactive TUI renderer by default for interactive sessions.",
     )
     live_mode: LiveUIMode = Field(
-        default="workbench",
-        description="Live renderer backend: 'workbench' (default full-screen interactive view) or 'stream' (primary-screen differential stream; Ctrl+O toggles).",
+        default="fullscreen",
+        description="Live renderer mode: 'fullscreen' (default alt-screen view; aliases: 'workbench', 'screen') or 'scrollback' (primary-screen scrollback; alias: 'stream'). Ctrl+O toggles.",
     )
+
+    @field_validator("live_mode", mode="before")
+    @classmethod
+    def _normalize_live_mode(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            token = value.strip().casefold()
+            if token in ("workbench", "screen", "reflow"):
+                return "fullscreen"
+            if token == "stream":
+                return "scrollback"
+            return token
+        return value
+
     detail: LiveDetailLevel = Field(
         default="minimal",
         description="Default progressive disclosure level in live mode ('minimal', 'calm', or 'detail').",

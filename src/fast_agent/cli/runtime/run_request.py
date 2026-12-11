@@ -89,7 +89,7 @@ class AgentRunRequest:
     force_model_picker: bool = False
     ptc_search_forced: bool = False
     live: bool | None = None
-    live_mode: Literal["workbench", "stream"] | None = None
+    live_mode: Literal["fullscreen", "scrollback"] | None = None
 
     def __post_init__(self) -> None:
         self._validate_environment_options()
@@ -146,10 +146,14 @@ class AgentRunRequest:
     def _validate_live_options(self) -> None:
         if self.live_mode is not None:
             normalized_mode = self.live_mode.strip().casefold()
-            if normalized_mode in ("screen", "reflow"):
-                normalized_mode = "workbench"
-            if normalized_mode not in ("workbench", "stream"):
-                raise ValueError("--live-mode must be 'stream', 'screen', or 'workbench'")
+            if normalized_mode in ("workbench", "screen", "reflow"):
+                normalized_mode = "fullscreen"
+            elif normalized_mode == "stream":
+                normalized_mode = "scrollback"
+            if normalized_mode not in ("fullscreen", "scrollback"):
+                raise ValueError(
+                    "--live-mode must be 'fullscreen', 'scrollback', 'workbench', 'screen', or 'stream'"
+                )
             self.live_mode = normalized_mode  # type: ignore[assignment]
             if self.live is False:
                 raise ValueError("--live-mode cannot be combined with --no-live")

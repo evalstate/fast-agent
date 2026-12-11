@@ -439,9 +439,9 @@ async def test_tool_review_sheet_e2e_stream_and_workbench() -> None:
 
         # 3) `/plugins review` lists rule, `/plugins review clear` removes it
         cmd_io = LiveCommandIO(store=store_s, reducer=red_s, agent_name="dev")
-        await ctrl_s.dispatch_slash("/plugins review", mode="stream", command_io=cmd_io)
+        await ctrl_s.dispatch_slash("/plugins review", mode="scrollback", command_io=cmd_io)
         assert ctrl_s.review_rules.list_rules()
-        await ctrl_s.dispatch_slash("/plugins review clear", mode="stream", command_io=cmd_io)
+        await ctrl_s.dispatch_slash("/plugins review clear", mode="scrollback", command_io=cmd_io)
         assert not ctrl_s.review_rules.list_rules()
 
         # 4) Press 'r' + note + Enter -> deny_with_note
@@ -725,7 +725,7 @@ async def test_stream_execute_turn_plugins_review_clear_revokes_rule_and_headles
         # Clear via execute_turn (the exact path Stream idle submissions use!)
         exit_code = await controller.execute_turn(
             "/plugins review clear",
-            mode="stream",
+            mode="scrollback",
             command_io=cmd_io,
         )
         assert exit_code == 0

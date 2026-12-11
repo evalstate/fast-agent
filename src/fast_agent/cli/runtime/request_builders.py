@@ -569,14 +569,16 @@ def build_agent_run_request(
         raise typer.BadParameter(
             "Cannot combine --ptc-all with --ptc-search.", param_hint="--ptc-search"
         )
-    normalized_live_mode: Literal["workbench", "stream"] | None = None
+    normalized_live_mode: Literal["fullscreen", "scrollback"] | None = None
     if live_mode is not None:
         candidate_mode = live_mode.strip().casefold()
-        if candidate_mode in ("screen", "reflow"):
-            candidate_mode = "workbench"
-        if candidate_mode not in ("workbench", "stream"):
+        if candidate_mode in ("workbench", "screen", "reflow"):
+            candidate_mode = "fullscreen"
+        elif candidate_mode == "stream":
+            candidate_mode = "scrollback"
+        if candidate_mode not in ("fullscreen", "scrollback"):
             raise typer.BadParameter(
-                "Must be 'stream', 'screen', or 'workbench'.",
+                "Must be 'fullscreen', 'scrollback', 'workbench', 'screen', or 'stream'.",
                 param_hint="--live-mode",
             )
         normalized_live_mode = candidate_mode  # type: ignore[assignment]

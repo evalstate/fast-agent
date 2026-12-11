@@ -50,7 +50,7 @@ FLIGHT = 0.3
 _WORK = (
     ("send", "send", "send"),
     ("send", "newline", "new line"),
-    ("send", "editor", "editor"),
+    ("view", "view", "view mode"),
     ("move", "home", "stop / back"),
     ("exit", "cancel/clear (×2 quit)", "cancel · ×2 quit"),
 )
@@ -61,9 +61,25 @@ _DISCOVER = (
     ("^X", "model", "model"),
     ("help", "", "all shortcuts"),
 )
-_ESSENTIAL = (_WORK[0], _DISCOVER[0], _DISCOVER[1], _DISCOVER[2], _DISCOVER[4], _WORK[4])
-# Strip order puts discovery first, so truncation in narrow panes keeps the way to learn more.
-_STRIP = (_WORK[0], _DISCOVER[0], _DISCOVER[4], _DISCOVER[1], _DISCOVER[2], _WORK[4])
+_ESSENTIAL = (
+    _WORK[0],
+    _WORK[2],
+    _DISCOVER[0],
+    _DISCOVER[1],
+    _DISCOVER[2],
+    _DISCOVER[4],
+    _WORK[4],
+)
+# Strip order puts discovery and view mode first, so narrow panes keep the essentials.
+_STRIP = (
+    _WORK[0],
+    _WORK[2],
+    _DISCOVER[0],
+    _DISCOVER[4],
+    _DISCOVER[1],
+    _DISCOVER[2],
+    _WORK[4],
+)
 
 
 @dataclass(frozen=True, slots=True)

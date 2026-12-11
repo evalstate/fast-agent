@@ -101,11 +101,11 @@ def test_convenience_flag_normalization_for_live() -> None:
     assert args4 == ["fast-agent", "--live", "--live-mode", "screen"]
     req_screen = build_command_run_request(**_base_request_kwargs(live_mode="screen"))
     assert req_screen.live is True
-    assert req_screen.live_mode == "workbench"
+    assert req_screen.live_mode == "fullscreen"
 
     req_reflow = build_command_run_request(**_base_request_kwargs(live_mode="reflow"))
     assert req_reflow.live is True
-    assert req_reflow.live_mode == "workbench"
+    assert req_reflow.live_mode == "fullscreen"
 
 
 def test_build_command_run_request_live_validation() -> None:
@@ -115,7 +115,15 @@ def test_build_command_run_request_live_validation() -> None:
 
     req_stream = build_command_run_request(**_base_request_kwargs(live_mode="stream"))
     assert req_stream.live is True
-    assert req_stream.live_mode == "stream"
+    assert req_stream.live_mode == "scrollback"
+
+    req_scrollback = build_command_run_request(**_base_request_kwargs(live_mode="scrollback"))
+    assert req_scrollback.live is True
+    assert req_scrollback.live_mode == "scrollback"
+
+    req_fullscreen = build_command_run_request(**_base_request_kwargs(live_mode="fullscreen"))
+    assert req_fullscreen.live is True
+    assert req_fullscreen.live_mode == "fullscreen"
 
     with pytest.raises(typer.BadParameter, match="workbench"):
         build_command_run_request(**_base_request_kwargs(live=True, live_mode="invalid"))
@@ -142,7 +150,7 @@ def test_tui_settings_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) ->
         monkeypatch.delenv(env_key, raising=False)
     settings = Settings()
     assert settings.tui.live is False
-    assert settings.tui.live_mode == "workbench"
+    assert settings.tui.live_mode == "fullscreen"
     assert settings.tui.detail == "minimal"
     assert settings.tui.reasoning == "collapse"
     assert settings.tui.tools_expand == "failures"
@@ -150,8 +158,14 @@ def test_tui_settings_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) ->
 
     custom = Settings(tui={"live": True, "live_mode": "stream", "detail": "detail"})
     assert custom.tui.live is True
-    assert custom.tui.live_mode == "stream"
+    assert custom.tui.live_mode == "scrollback"
     assert custom.tui.detail == "detail"
+
+    scrollback = Settings(tui={"live": True, "live_mode": "scrollback"})
+    assert scrollback.tui.live_mode == "scrollback"
+
+    fullscreen = Settings(tui={"live": True, "live_mode": "fullscreen"})
+    assert fullscreen.tui.live_mode == "fullscreen"
 
 
 def test_program_resume_preserves_live_flags(tmp_path: Path) -> None:

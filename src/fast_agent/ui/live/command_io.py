@@ -1044,7 +1044,7 @@ def create_queue_sheet(
 
 
 def _live_help_markdown(
-    mode: Literal["workbench", "stream"] = "stream",
+    mode: Literal["fullscreen", "scrollback"] = "scrollback",
     *,
     plugin_keymap: Any | None = None,
 ) -> str:
@@ -1062,7 +1062,7 @@ def _live_help_markdown(
 
         parts = [f"`{format_key_sequence(b.sequence)}` `{b.command}`" for b in bindings]
         plugin_line = "\n- Plugin shortcuts: " + " · ".join(parts)
-    if mode == "stream":
+    if mode == "scrollback":
         return (
             "Live stream commands & keys:\n"
             + common_cmds
@@ -1590,7 +1590,7 @@ async def _handle_live_shell_command(
     io: LiveCommandIO | None = None,
     prompt_provider: Any = None,
     current_agent: str = "fast-agent",
-    mode: Literal["workbench", "stream"] = "stream",
+    mode: Literal["fullscreen", "scrollback"] = "scrollback",
     extra_meta: dict[str, Any] | None = None,
 ) -> CommandOutcome:
     from fast_agent.ui.live.styles import sanitize_display_text
@@ -1645,7 +1645,7 @@ async def _handle_live_shell_command(
                 else sanitize_display_text(shell_outcome.result.stdout).rstrip()
             )
             include_fence = (
-                not (mode == "stream" and used_pty) and not payload.interactive and not saw_alt
+                not (mode == "scrollback" and used_pty) and not payload.interactive and not saw_alt
             )
             return _format_shell_command_outcome(
                 cmd=cmd,
@@ -1718,7 +1718,7 @@ async def dispatch_live_slash_command(
     quiet_send_func: Callable[[Any, str], Awaitable[str]] | None = None,
     is_turn_active: bool = False,
     is_turn_active_fn: Callable[[], bool] | None = None,
-    mode: Literal["workbench", "stream"] = "stream",
+    mode: Literal["fullscreen", "scrollback"] = "scrollback",
     review_rules: Any | None = None,
     plugin_keymap: Any | None = None,
 ) -> LiveSlashOutcome:
@@ -2109,7 +2109,7 @@ class _LiveDispatchArgs:
     quiet_send_func: Callable[[Any, str], Awaitable[str]] | None
     is_turn_active: bool
     is_turn_active_fn: Callable[[], bool]
-    mode: Literal["workbench", "stream"]
+    mode: Literal["fullscreen", "scrollback"]
     meta: dict[str, Any]
 
 
@@ -3496,7 +3496,7 @@ async def _execute_payload(
     quiet_send_func: Callable[[Any, str], Awaitable[str]] | None = None,
     is_turn_active: bool = False,
     is_turn_active_fn: Callable[[], bool] | None = None,
-    mode: Literal["workbench", "stream"] = "stream",
+    mode: Literal["fullscreen", "scrollback"] = "scrollback",
     extra_meta: dict[str, Any] | None = None,
 ) -> CommandOutcome | None:
     meta = extra_meta if extra_meta is not None else {}

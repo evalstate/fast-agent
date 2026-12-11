@@ -467,7 +467,7 @@ async def run_live_interactive(
     default_prompt: str = "",
     session_manager: Any | None = None,
     harness_session: Any | None = None,
-    live_mode: Literal["workbench", "stream"] = "workbench",
+    live_mode: Literal["fullscreen", "scrollback"] = "fullscreen",
 ) -> str:
     """Run an interactive `--live` TUI session (`workbench` or `stream`)."""
     del agent_types, pinned_agent
@@ -713,8 +713,8 @@ async def run_live_interactive(
         )
         controller.rebuild_plugin_keymap()
         wake_task: asyncio.Task[None] | None = None
-        active_mode: Literal["workbench", "stream"] = (
-            "stream" if live_mode == "stream" else "workbench"
+        active_mode: Literal["fullscreen", "scrollback"] = (
+            "scrollback" if live_mode == "scrollback" else "fullscreen"
         )
         pending_prompt = default_prompt
         handoff = HostHandoff(detail=tui_settings.detail)
@@ -749,7 +749,7 @@ async def run_live_interactive(
                     current_agent=controller.current_agent,
                     cwd=controller.resolve_active_cwd(),
                 )
-                if active_mode == "stream":
+                if active_mode == "scrollback":
                     stream_handoff = await _run_stream_mode(
                         controller=controller,
                         default_prompt=pending_prompt,
@@ -766,7 +766,7 @@ async def run_live_interactive(
                     handoff.handoff_turn_task = None
                     if stream_handoff.reason == "switch_to_workbench":
                         handoff = stream_handoff
-                        active_mode = "workbench"
+                        active_mode = "fullscreen"
                         continue
                     final_exit_reason = (
                         str(stream_handoff.reason) if stream_handoff.reason else None
@@ -872,7 +872,7 @@ async def run_live_interactive(
                             detail=app.disclosure,
                             handoff_turn_task=app.handoff_turn_task,
                         )
-                        active_mode = "stream"
+                        active_mode = "scrollback"
                         continue
                     final_exit_reason = wb_res
                     break
@@ -998,7 +998,7 @@ async def _run_stream_mode(
         assert sess is not None
         outcome = await controller.dispatch_mid_turn_slash(
             raw_cmd,
-            mode="stream",
+            mode="scrollback",
             command_io=command_io,
             is_turn_active_fn=lambda: sess.is_turn_active,
         )
@@ -1008,7 +1008,7 @@ async def _run_stream_mode(
     async def _submit_stream_turn(raw_text: Any) -> int:
         return await controller.execute_turn(
             raw_text,
-            mode="stream",
+            mode="scrollback",
             command_io=command_io,
             cancel_uncancels_task=False,
             is_turn_active=False,

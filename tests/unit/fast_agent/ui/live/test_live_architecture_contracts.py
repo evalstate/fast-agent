@@ -862,7 +862,7 @@ async def test_workbench_ctrl_d_exit_prints_resume_on_dedicated_line(
         default_agent="agent",
         available_agents=["agent"],
         session_manager=_FakeSessionManager(),
-        live_mode="workbench",
+        live_mode="fullscreen",
     )
     out = capsys.readouterr().out
     assert (

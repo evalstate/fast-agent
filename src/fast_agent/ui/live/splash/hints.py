@@ -79,7 +79,7 @@ def _key_for(table: dict[tuple[str, str], str], row: str, label: str) -> str:
 
 
 def _shortcuts_key() -> str:
-    return "F1"
+    return "? / F1"
 
 
 def pick_pairs(picks: Sequence[tuple[str, str, str]]) -> list[tuple[str, str]]:

@@ -269,7 +269,7 @@ def test_idle_bar_drops_mode_clutter() -> None:
     world.web_search_supported = True
     world.web_fetch_supported = True
     world.last_compaction_pct = (84, 22)
-    quiet = _bar(world, disclosure="detail", view_mode="workbench").plain
+    quiet = _bar(world, disclosure="detail", view_mode="fullscreen").plain
     assert "⣤" in quiet
     for absent in ("▲", "▼", "»", "⊕", "⇣", "detail", "tab ↑ transcript", "compacted"):
         assert absent not in quiet

@@ -141,7 +141,7 @@ def test_mid_turn_hc_and_user_consumption_via_controller_and_reducer() -> None:
         exit_code = asyncio.run(
             controller.execute_turn(
                 "Coordinate the workers",
-                mode="stream",
+                mode="scrollback",
                 command_io=command_io,
             )
         )

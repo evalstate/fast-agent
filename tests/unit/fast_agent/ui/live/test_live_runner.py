@@ -274,7 +274,7 @@ async def test_stream_mode_runner_executes_ptc_and_elicitation_end_to_end(
         send_func=_fake_send,
         default_agent="coder",
         available_agents=["coder"],
-        live_mode="stream",
+        live_mode="scrollback",
     )
     await driver
     assert final == "All done!"
@@ -343,7 +343,7 @@ async def test_background_wake_capable_agent_clean_shutdown_in_stream_and_screen
         send_func=_fake_send,
         default_agent="coder",
         available_agents=["coder"],
-        live_mode="stream",
+        live_mode="scrollback",
     )
     await d_task
     assert res == "reply:hello"
@@ -369,7 +369,7 @@ async def test_background_wake_capable_agent_clean_shutdown_in_stream_and_screen
             send_func=_fake_send,
             default_agent="coder",
             available_agents=["coder"],
-            live_mode="workbench",
+            live_mode="fullscreen",
         )
     finally:
         monkeypatch.setattr(WorkbenchApp, "run_async", orig_run_async)
@@ -502,7 +502,7 @@ async def test_ctrl_o_interactive_screen_mode_sends_prompts_resizes_and_returns_
         send_func=_fake_send,
         default_agent="coder",
         available_agents=["coder"],
-        live_mode="stream",
+        live_mode="scrollback",
     )
     await drv
     assert final == "ans-1"
@@ -590,7 +590,7 @@ async def test_ctrl_o_mid_turn_handoff_preserves_inflight_turn_both_ways(
         send_func=_slow_send,
         default_agent="coder",
         available_agents=["coder"],
-        live_mode="stream",
+        live_mode="scrollback",
     )
     await drv
     assert final == "done:inflight-job"

@@ -241,7 +241,7 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         action="handle_ctrl_o",
         description="Return",
         card_row="view",
-        card_label="stream",
+        card_label="scrollback",
     ),
     # Silent Alt aliases for ^X actions (non-Alt primary lives in CTRL_X_SPECS)
     KeySpec(
@@ -570,7 +570,7 @@ def build_shortcuts_card_rows(
     *,
     disclosure: str = "calm",
     multiline: bool = False,
-    view_mode: Literal["stream", "workbench"] = "workbench",
+    view_mode: Literal["scrollback", "fullscreen"] = "fullscreen",
     tier_val: str | None = None,
     effort_val: str | None = None,
     verbosity_val: str | None = None,
@@ -583,7 +583,7 @@ def build_shortcuts_card_rows(
     def _fk(name: str, digit: str) -> str:
         return f"{name} (^X {digit})" if mac else name
 
-    ctrl_o_desc = "stream" if view_mode == "workbench" else "screen"
+    ctrl_o_desc = "scrollback" if view_mode == "fullscreen" else "fullscreen"
     ellipsis = "..." if ascii_mode else "…"
     up_arrow = "up" if ascii_mode else "↑"
     x2 = "x2" if ascii_mode else "×2"

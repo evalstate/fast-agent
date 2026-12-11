@@ -1407,9 +1407,10 @@ class StreamSession:
                 cols=safe_cols,
                 disclosure=self.renderer.disclosure,
                 multiline=is_mlt,
-                view_mode="stream",
+                view_mode="scrollback",
                 glyphs=self._glyphs,
                 no_color=self._no_color,
+                max_rows=max(8, self.renderer.rows - 4),
             )
             out.extend((render_text_ansi16(r, no_color=self._no_color), True) for r in card_rows)
 
@@ -1425,7 +1426,7 @@ class StreamSession:
             disclosure=self.renderer.disclosure,
             toast=self._active_toast(),
             show_startup_hints=show_startup,
-            view_mode="stream",
+            view_mode="scrollback",
             glyphs=self._glyphs,
             no_color=self._no_color,
         )

@@ -22,7 +22,7 @@ from rich.text import Text
 from textual import events
 from textual._context import active_app as _textual_active_app
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal, Middle, VerticalScroll
 from textual.css.query import NoMatches
 from textual.errors import NoWidget
 from textual.widgets import Static, TextArea
@@ -564,6 +564,16 @@ class _TranscriptScroll(VerticalScroll):
                     event.stop()
 
 
+class _ShortcutsOverlay(Middle):
+    """Centered full-screen transparent overlay hosting the `?` / `F1` shortcuts card."""
+
+    def _on_click(self, event: events.Click) -> None:
+        app = self.app
+        if isinstance(app, WorkbenchApp) and app.shortcuts_open:
+            app.close_shortcuts()
+            event.stop()
+
+
 class WorkbenchApp(App[str | None]):
     """Full-screen ANSI-16 Textual workbench with single-scroll transcript and zero-chrome copy."""
 
@@ -589,6 +599,7 @@ class WorkbenchApp(App[str | None]):
         link-style-hover: bold underline;
     }
     Screen {
+        layers: base overlay;
         background: ansi_default;
         color: ansi_default;
         layout: vertical;
@@ -660,9 +671,25 @@ class WorkbenchApp(App[str | None]):
         border-top: solid ansi_bright_black;
         color: ansi_bright_black;
     }
-    #shortcuts-panel {
+    #shortcuts-overlay {
+        layer: overlay;
         display: none;
         width: 100%;
+        height: 100%;
+        align: center middle;
+        background: transparent;
+    }
+    #shortcuts-scroll {
+        width: auto;
+        height: auto;
+        max-width: 96%;
+        max-height: 92%;
+        background: ansi_default;
+        padding: 0;
+    }
+    #shortcuts-panel {
+        display: none;
+        width: auto;
         height: auto;
         padding: 0;
         background: ansi_default;
@@ -896,6 +923,7 @@ class WorkbenchApp(App[str | None]):
         self._w_keybar: ChromeStatic | None = None
         self._w_phase_ribbon: ChromeStatic | None = None
         self._w_composer: LiveComposer | None = None
+        self._w_shortcuts_overlay: _ShortcutsOverlay | None = None
         self._w_shortcuts_panel: ChromeStatic | None = None
         self._w_live_badge: ChromeStatic | None = None
 
@@ -971,12 +999,16 @@ class WorkbenchApp(App[str | None]):
             ),
             id="live-composer",
         )
-        shortcuts_panel = ChromeStatic("", id="shortcuts-panel")
-        shortcuts_panel.display = False
-        yield shortcuts_panel
         initial_keybar = self._render_keybar()
         self._last_keybar_key = _text_cache_key(initial_keybar)
         yield ChromeStatic(initial_keybar, id="keybar")
+        shortcuts_overlay = _ShortcutsOverlay(id="shortcuts-overlay")
+        shortcuts_overlay.display = False
+        with shortcuts_overlay:
+            with VerticalScroll(id="shortcuts-scroll", can_focus=False):
+                shortcuts_panel = ChromeStatic("", id="shortcuts-panel")
+                shortcuts_panel.display = False
+                yield shortcuts_panel
 
     def _enter_tty_control_writer(self) -> None:
         if self.is_headless or self._tty_control_writer_cm is not None:
@@ -1152,6 +1184,7 @@ class WorkbenchApp(App[str | None]):
         self._w_keybar = self.query_one("#keybar", ChromeStatic)
         self._w_phase_ribbon = self.query_one("#phase-ribbon", ChromeStatic)
         self._w_composer = self.query_one("#live-composer", LiveComposer)
+        self._w_shortcuts_overlay = self.query_one("#shortcuts-overlay", _ShortcutsOverlay)
         self._w_shortcuts_panel = self.query_one("#shortcuts-panel", ChromeStatic)
         self._w_live_badge = self.query_one("#live-badge", ChromeStatic)
         self._w_phase_ribbon.display = False
@@ -1713,12 +1746,14 @@ class WorkbenchApp(App[str | None]):
         keybar_widget = self._w_keybar
         ribbon_widget = self._w_phase_ribbon
         comp = self._w_composer
+        shortcuts_overlay = self._w_shortcuts_overlay
         shortcuts_widget = self._w_shortcuts_panel
         badge = self._w_live_badge
         if (
             keybar_widget is None
             or ribbon_widget is None
             or comp is None
+            or shortcuts_overlay is None
             or shortcuts_widget is None
             or badge is None
         ):
@@ -1726,6 +1761,7 @@ class WorkbenchApp(App[str | None]):
                 keybar_widget = self.query_one("#keybar", ChromeStatic)
                 ribbon_widget = self.query_one("#phase-ribbon", ChromeStatic)
                 comp = self.query_one("#live-composer", LiveComposer)
+                shortcuts_overlay = self.query_one("#shortcuts-overlay", _ShortcutsOverlay)
                 shortcuts_widget = self.query_one("#shortcuts-panel", ChromeStatic)
                 badge = self.query_one("#live-badge", ChromeStatic)
             except NoMatches:
@@ -1733,6 +1769,7 @@ class WorkbenchApp(App[str | None]):
             self._w_keybar = keybar_widget
             self._w_phase_ribbon = ribbon_widget
             self._w_composer = comp
+            self._w_shortcuts_overlay = shortcuts_overlay
             self._w_shortcuts_panel = shortcuts_widget
             self._w_live_badge = badge
         cols = max(
@@ -1750,21 +1787,24 @@ class WorkbenchApp(App[str | None]):
         )
 
         if self.shortcuts_open and self._open_sheet() is None:
+            overlay_cols = max(24, min(cols - 4, 102) if cols >= 32 else cols)
             card_lines = render_shortcuts_card(
                 self.store.world,
-                cols=cols,
+                cols=overlay_cols,
                 disclosure=self.disclosure,
                 multiline=self.multiline_mode,
-                view_mode="workbench",
+                view_mode="fullscreen",
             )
             joined = Text()
             for idx, ln in enumerate(card_lines):
                 if idx > 0:
                     joined.append("\n")
                 joined.append_text(ln)
+            shortcuts_overlay.display = True
             shortcuts_widget.display = True
             shortcuts_widget.update(joined)
         else:
+            shortcuts_overlay.display = False
             shortcuts_widget.display = False
 
         total_items = self._count_transcript_items()
@@ -1882,7 +1922,7 @@ class WorkbenchApp(App[str | None]):
             disclosure=self.disclosure,
             toast=self._toast_text or None,
             show_startup_hints=show_startup,
-            view_mode="workbench",
+            view_mode="fullscreen",
             scrolled_up=not self._sticky_bottom,
         )
 
@@ -2249,7 +2289,7 @@ class WorkbenchApp(App[str | None]):
         self.controller.available_agents = list(self.available_agents)
         outcome, forwarded = await self.controller.dispatch_slash(
             raw_line,
-            mode="workbench",
+            mode="fullscreen",
             command_io=self.command_io,
             is_turn_active=self.is_turn_active,
             is_turn_active_fn=lambda: self.is_turn_active,
@@ -2271,7 +2311,7 @@ class WorkbenchApp(App[str | None]):
             self.controller.available_agents = list(self.available_agents)
             exit_code = await self.controller.execute_turn(
                 raw_input,
-                mode="workbench",
+                mode="fullscreen",
                 command_io=self.command_io,
                 cancel_uncancels_task=True,
                 is_turn_active=False,

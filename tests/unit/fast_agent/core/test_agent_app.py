@@ -32,7 +32,7 @@ class _PromptAgentApp(AgentApp):
         session_manager: "SessionManager | None" = None,
         harness_session: "HarnessSession | None" = None,
         live: bool | None = None,
-        live_mode: Literal["workbench", "stream"] | None = None,
+        live_mode: Literal["fullscreen", "scrollback"] | None = None,
     ) -> "PromptLoopResult":
         del (
             agent_name,

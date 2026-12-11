@@ -30,10 +30,12 @@ def test_render_startup_lines_wide_with_update_notice() -> None:
     assert "0.10.70 available" in plains[0]
     assert "uv tool install -U fast-agent-mcp" in plains[0]
     assert "enter" in joined
+    assert "F3" in joined
+    assert "view mode" in joined
     assert "commands" in joined
     assert "agents" in joined
     assert "files" in joined
-    assert "F1" in joined
+    assert "? / F1" in joined
     assert all(cell_len(p) <= 90 for p in plains)
 
 
@@ -41,10 +43,12 @@ def test_render_startup_lines_respects_narrow_short_and_ascii_constraints() -> N
     narrow = render_startup_lines(cols=34, version="0.10.69")
     assert narrow
     assert all(cell_len(line.plain) <= 34 for line in narrow)
+    assert "F3" in "\n".join(line.plain for line in narrow)
 
     short = render_startup_lines(cols=80, max_rows=4, version="0.10.69")
     assert 1 <= len(short) <= 4
     assert "fast-agent 0.10.69" in short[0].plain
+    assert "F3" in "\n".join(line.plain for line in short)
 
     tiny = render_startup_lines(cols=80, max_rows=1, version="0.10.69")
     assert len(tiny) == 1

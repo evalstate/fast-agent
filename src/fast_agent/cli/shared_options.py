@@ -321,8 +321,8 @@ class CommonAgentOptions:
         return typer.Option(
             None,
             "--live-mode",
-            metavar="<stream|screen|workbench>",
-            help="Live renderer mode: 'workbench'/'screen' (default full-screen interactive reflow on window resize) or 'stream' (primary-screen scrollback; Ctrl+O toggles live).",
+            metavar="<fullscreen|scrollback>",
+            help="Live renderer mode: 'fullscreen' (default alt-screen view; aliases: 'workbench', 'screen') or 'scrollback' (primary-screen scrollback; alias: 'stream'). Ctrl+O toggles live.",
         )
 
 

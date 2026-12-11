@@ -828,7 +828,7 @@ class AgentApp:
         session_manager: "SessionManager | None" = None,
         harness_session: "HarnessSession | None" = None,
         live: bool | None = None,
-        live_mode: Literal["workbench", "stream"] | None = None,
+        live_mode: Literal["fullscreen", "scrollback"] | None = None,
     ) -> PromptLoopResult:
         """
         Interactive prompt for sending messages with advanced features.
@@ -984,7 +984,7 @@ class AgentApp:
         if use_live:
             from fast_agent.ui.live.runner import run_live_interactive
 
-            resolved_mode: Literal["workbench", "stream"] = (
+            resolved_mode: Literal["fullscreen", "scrollback"] = (
                 live_mode if live_mode is not None else tui_settings.live_mode
             )
             return await run_live_interactive(

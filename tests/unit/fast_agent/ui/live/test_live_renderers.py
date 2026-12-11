@@ -866,7 +866,7 @@ def test_status_bar_idle_omits_tab_navigation_hint() -> None:
         world,
         cols=100,
         show_startup_hints=False,
-        view_mode="workbench",
+        view_mode="fullscreen",
         glyphs=UNICODE_GLYPHS,
         no_color=False,
     )
@@ -879,7 +879,7 @@ def test_status_bar_idle_omits_tab_navigation_hint() -> None:
         world,
         cols=110,
         show_startup_hints=True,
-        view_mode="workbench",
+        view_mode="fullscreen",
         no_color=True,
     )
     assert "tab ↑ transcript" not in bar_startup.plain
@@ -890,7 +890,7 @@ def test_status_bar_idle_omits_tab_navigation_hint() -> None:
         world,
         cols=100,
         show_startup_hints=False,
-        view_mode="stream",
+        view_mode="scrollback",
         no_color=True,
     )
     assert "tab ↑ transcript" not in bar_stream.plain
@@ -900,7 +900,7 @@ def test_status_bar_idle_omits_tab_navigation_hint() -> None:
         world,
         cols=50,
         show_startup_hints=False,
-        view_mode="workbench",
+        view_mode="fullscreen",
         no_color=True,
     )
     assert "tab ↑ transcript" not in bar_tight.plain
@@ -913,7 +913,7 @@ def test_status_bar_idle_omits_tab_navigation_hint() -> None:
         cols=100,
         toast="copied",
         show_startup_hints=False,
-        view_mode="workbench",
+        view_mode="fullscreen",
         no_color=True,
     )
     assert "copied" in bar_toast.plain
@@ -925,7 +925,7 @@ def test_status_bar_idle_omits_tab_navigation_hint() -> None:
             world,
             cols=cols,
             show_startup_hints=False,
-            view_mode="workbench",
+            view_mode="fullscreen",
             no_color=False,
         )
         ansi_lines = export_ansi16_lines([bar], cols=cols, wrap=False, no_color=False)

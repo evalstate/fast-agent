@@ -1009,12 +1009,12 @@ def _render_idle_status_bar(
     world: WorldStateSnapshot,
     *,
     show_startup_hints: bool,
-    view_mode: Literal["stream", "workbench"],
+    view_mode: Literal["scrollback", "fullscreen"],
 ) -> Text:
     idle_conduit = _build_state_conduit(ctx, world, None, tick=None)
     wake_token, wake_compact, bg_chip = _build_idle_wake_tokens(ctx, world)
 
-    ctrl_o_label = "ctrl+o stream" if view_mode == "workbench" else "ctrl+o screen"
+    ctrl_o_label = "ctrl+o scrollback" if view_mode == "fullscreen" else "ctrl+o fullscreen"
     startup_tiers = (
         [
             f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view{ctx.sep}F4 stats{ctx.sep}{ctrl_o_label}",
@@ -1213,7 +1213,7 @@ def render_status_bar(
     toast: str | None = None,
     show_startup_hints: bool = False,
     show_nav_hint: bool | None = None,
-    view_mode: Literal["stream", "workbench"] = "stream",
+    view_mode: Literal["scrollback", "fullscreen"] = "scrollback",
     scrolled_up: bool = False,
     glyphs: GlyphSet | None = None,
     no_color: bool | None = None,
@@ -1245,52 +1245,32 @@ def render_shortcuts_card(
     cols: int,
     disclosure: DisclosureLevel = "calm",
     multiline: bool = False,
-    view_mode: Literal["stream", "workbench"] = "stream",
+    view_mode: Literal["scrollback", "fullscreen"] = "scrollback",
     glyphs: GlyphSet | None = None,
     no_color: bool | None = None,
+    max_rows: int | None = None,
 ) -> list[Text]:
-    """Render the unified `?` / `F1` live keymap & ambient status card for StreamSession and WorkbenchApp."""
+    """Render the unified `?` / `F1` live keymap & ambient status pop-up card."""
     is_no_color = no_color_enabled() if no_color is None else no_color
     g = glyphs or resolve_glyph_set()
     ascii_mode = g is ASCII_GLYPHS
-    safe_cols = max(20, cols)
-    edge_ch = "-" if ascii_mode else "─"
+    safe_cols = max(24, cols)
+
+    h_ch = "-" if ascii_mode else "─"
+    v_ch = "|" if ascii_mode else "│"
+    tl, tr, bl, br = ("+", "+", "+", "+") if ascii_mode else ("╭", "╮", "╰", "╯")
+    ml, mr = ("+", "+") if ascii_mode else ("├", "┤")
     sep = " . " if ascii_mode else " · "
+
     edge_s = resolve_style("code.edge", no_color=is_no_color)
+    title_s = resolve_style("strong", no_color=is_no_color)
+    heading_s = resolve_style("role.peer", no_color=is_no_color)
     muted = resolve_style("muted", no_color=is_no_color)
-    key_s = resolve_style("text", no_color=is_no_color)
+    key_s = resolve_style("strong", no_color=is_no_color)
     val_s = resolve_style("role.peer", no_color=is_no_color)
     ok_s = resolve_style("state.ok", no_color=is_no_color)
     fail_s = resolve_style("state.fail", no_color=is_no_color)
     warn_s = resolve_style("state.attention", no_color=is_no_color)
-
-    header = Text()
-    header.append(f"{edge_ch * 2} ", style=edge_s)
-    header.append("shortcuts & status ", style=muted)
-    right_hint = Text()
-    right_hint.append(" ? or esc to close ", style=muted)
-    right_hint.append(edge_ch * 2, style=edge_s)
-    rem = safe_cols - cell_len(header.plain) - cell_len(right_hint.plain)
-    if rem >= 2:
-        header.append(edge_ch * rem, style=edge_s)
-        header.append_text(right_hint)
-    elif safe_cols > cell_len(header.plain):
-        header.append(edge_ch * (safe_cols - cell_len(header.plain)), style=edge_s)
-    lines: list[Text] = [_fit_line(header, safe_cols)]
-
-    def _row(cat: str, items: list[tuple[str, str, str | None]]) -> Text:
-        row = Text()
-        row.append(f"  {cat:<7} ", style=muted)
-        for idx, (k_txt, desc_txt, live_val) in enumerate(items):
-            if idx > 0:
-                row.append(sep, style=muted)
-            if k_txt:
-                row.append(k_txt, style=key_s)
-            if desc_txt:
-                row.append(f" {desc_txt}" if k_txt else desc_txt, style=muted)
-            if live_val:
-                row.append(f": {live_val}", style=val_s)
-        return _fit_line(row, safe_cols)
 
     from fast_agent.ui.live.keymap_spec import build_shortcuts_card_rows
 
@@ -1300,7 +1280,7 @@ def render_shortcuts_card(
         else None
     )
     effort_val = world.reasoning_effort or None
-    for cat, items in build_shortcuts_card_rows(
+    rows_data = build_shortcuts_card_rows(
         disclosure=disclosure,
         multiline=multiline,
         view_mode=view_mode,
@@ -1308,39 +1288,167 @@ def render_shortcuts_card(
         effort_val=effort_val,
         verbosity_val=world.text_verbosity or None,
         ascii_mode=ascii_mode,
-    ):
-        lines.append(_row(cat, items))
+    )
+    sections: dict[str, list[tuple[str, str, str | None]]] = {
+        cat: items for cat, items in rows_data
+    }
 
-    env_row = Text()
-    env_row.append(f"  {'env':<7} ", style=muted)
-    env_started = False
+    def _render_section(cat: str, items: list[tuple[str, str, str | None]]) -> list[Text]:
+        key_w = max((cell_len(k_txt) for k_txt, _, _ in items if k_txt), default=0)
+        sec_lines: list[Text] = [Text(cat, style=heading_s)]
+        for k_txt, desc_txt, live_val in items:
+            row = Text()
+            if k_txt:
+                row.append(k_txt.ljust(key_w), style=key_s)
+                if desc_txt:
+                    row.append(f"  {desc_txt}", style=muted)
+            elif desc_txt:
+                row.append(desc_txt, style=muted)
+            if live_val:
+                row.append(f": {live_val}", style=val_s)
+            sec_lines.append(row)
+        return sec_lines
 
-    def _env_sep() -> None:
-        nonlocal env_started
-        if env_started:
-            env_row.append(sep, style=muted)
-        env_started = True
+    def _build_col(cats: tuple[str, ...]) -> list[Text]:
+        col_lines: list[Text] = []
+        for idx, cat in enumerate(cats):
+            items = sections.get(cat)
+            if not items:
+                continue
+            if idx > 0 and col_lines:
+                col_lines.append(Text(""))
+            col_lines.extend(_render_section(cat, items))
+        return col_lines
 
+    pad_x = 2 if safe_cols >= 50 else 1
+    max_inner = max(12, safe_cols - 2 - (pad_x * 2))
+    col_gap = 3
+
+    layouts: tuple[tuple[tuple[str, ...], ...], ...] = (
+        (("send", "edit", "exit"), ("find", "move"), ("view", "model", "copy")),
+        (("send", "edit", "move", "copy"), ("find", "view", "model", "exit")),
+        (("send", "find", "view", "model", "edit", "move", "copy", "exit"),),
+    )
+
+    cols_rendered: list[list[Text]] = []
+    col_widths: list[int] = []
+    grid_w = 0
+    for layout in layouts:
+        candidate = [_build_col(cats) for cats in layout]
+        widths = [max((cell_len(ln.plain) for ln in col), default=0) for col in candidate]
+        needed = sum(widths) + col_gap * max(0, len(widths) - 1)
+        if needed <= max_inner or len(layout) == 1:
+            cols_rendered = candidate
+            col_widths = widths
+            grid_w = needed
+            break
+
+    # Size the box snugly to the grid while leaving comfortable width for ^X and env lines.
+    target_inner = max(grid_w, min(max_inner, 72))
+    inner_w = min(max_inner, target_inner)
+    box_w = inner_w + 2 + (pad_x * 2)
+
+    def _frame_line(content: Text) -> Text:
+        fitted = _fit_line(content, inner_w)
+        w = cell_len(fitted.plain)
+        framed = Text()
+        framed.append(v_ch, style=edge_s)
+        framed.append(" " * pad_x)
+        framed.append_text(fitted)
+        framed.append(" " * (max(0, inner_w - w) + pad_x))
+        framed.append(v_ch, style=edge_s)
+        return framed
+
+    def _divider() -> Text:
+        return Text(f"{ml}{h_ch * (box_w - 2)}{mr}", style=edge_s)
+
+    def _wrap_prefixed(label: str, pieces: list[Text]) -> list[Text]:
+        if not pieces:
+            return []
+        prefix_str = f"{label:<4} "
+        cont_str = " " * len(prefix_str)
+        wrapped: list[Text] = []
+        cur = Text()
+        cur.append(prefix_str, style=heading_s)
+        first = True
+        for piece in pieces:
+            sep_len = 0 if first else cell_len(sep)
+            if not first and cell_len(cur.plain) + sep_len + cell_len(piece.plain) > inner_w:
+                wrapped.append(_frame_line(cur))
+                cur = Text(cont_str)
+                cur.append_text(piece)
+            else:
+                if not first:
+                    cur.append(sep, style=muted)
+                cur.append_text(piece)
+                first = False
+        if cur.plain.strip():
+            wrapped.append(_frame_line(cur))
+        return wrapped
+
+    # Top border with title & dismiss hint.
+    title_txt = " shortcuts & status "
+    hint_txt = " ? or esc to close " if box_w >= 46 else " ? / esc "
+    top = Text()
+    rem = box_w - 2 - 1 - cell_len(title_txt) - cell_len(hint_txt) - 1
+    top.append(f"{tl}{h_ch}", style=edge_s)
+    top.append(title_txt, style=title_s)
+    if rem >= 1:
+        top.append(h_ch * rem, style=edge_s)
+        top.append(hint_txt, style=muted)
+        top.append(f"{h_ch}{tr}", style=edge_s)
+    else:
+        rem_title = max(0, box_w - 2 - 1 - cell_len(title_txt))
+        top.append(f"{h_ch * rem_title}{tr}", style=edge_s)
+
+    body_lines: list[Text] = []
+    max_col_rows = max((len(col) for col in cols_rendered), default=0)
+    extra = max(0, inner_w - grid_w)
+    actual_gap = col_gap + min(4, extra // (len(col_widths) - 1)) if len(col_widths) > 1 else 0
+    for r_idx in range(max_col_rows):
+        row = Text()
+        for c_idx, col in enumerate(cols_rendered):
+            cell = col[r_idx] if r_idx < len(col) else Text("")
+            row.append_text(cell)
+            if c_idx < len(cols_rendered) - 1:
+                row.append(" " * (col_widths[c_idx] - cell_len(cell.plain) + actual_gap))
+        body_lines.append(_frame_line(row))
+
+    # ^X chords wrapped cleanly.
+    ctrl_x_items = sections.get("^X", [])
+    ctrl_x_pieces: list[Text] = []
+    for k_txt, desc_txt, _ in ctrl_x_items:
+        piece = Text()
+        if k_txt:
+            piece.append(k_txt, style=key_s)
+        if desc_txt:
+            piece.append(f" {desc_txt}" if k_txt else desc_txt, style=muted)
+        ctrl_x_pieces.append(piece)
+    if ctrl_x_pieces:
+        body_lines.append(_divider())
+        body_lines.extend(_wrap_prefixed("^X", ctrl_x_pieces))
+
+    # Ambient environment footer wrapped cleanly.
+    env_pieces: list[Text] = []
     if world.mcp_servers:
-        _env_sep()
+        mcp_piece = Text()
         unhealthy = [s for s in world.mcp_servers.values() if s.state != "connected"]
+        mcp_piece.append("mcp: ", style=muted)
         if not unhealthy:
-            env_row.append("mcp: ", style=muted)
-            env_row.append(f"{len(world.mcp_servers)} healthy", style=ok_s)
+            mcp_piece.append(f"{len(world.mcp_servers)} healthy", style=ok_s)
         else:
-            env_row.append("mcp: ", style=muted)
             names = ", ".join(f"{s.server_name} ({s.state})" for s in unhealthy[:2])
             st = (
                 fail_s
                 if any(s.state in ("disconnected", "auth_expired") for s in unhealthy)
                 else warn_s
             )
-            env_row.append(names, style=st)
-            env_row.append(" -> /mcp" if ascii_mode else " → /mcp", style=muted)
+            mcp_piece.append(names, style=st)
+            mcp_piece.append(" -> /mcp" if ascii_mode else " → /mcp", style=muted)
+        env_pieces.append(mcp_piece)
 
     ctx_pct = resolve_world_context_pct(world)
     if ctx_pct is not None:
-        _env_sep()
         ctx_txt = f"ctx: {ctx_pct:.0f}%"
         window = world.context_window_max or 0
         if world.context_tokens_used > 0 and window > 0:
@@ -1348,23 +1456,38 @@ def render_shortcuts_card(
             if world.compaction_trigger_tokens:
                 detail += f", compacts at {_fmt_tokens(world.compaction_trigger_tokens)}"
             ctx_txt += f" ({detail})"
-        env_row.append(ctx_txt, style=muted)
+        env_pieces.append(Text(ctx_txt, style=muted))
 
     if world.capabilities.strip():
-        _env_sep()
-        env_row.append(f"caps: {world.capabilities.strip()}", style=muted)
+        env_pieces.append(Text(f"caps: {world.capabilities.strip()}", style=muted))
 
     short_cwd = _shorten_home_path(world.cwd)
     if short_cwd:
-        _env_sep()
-        env_row.append(f"cwd: {short_cwd}", style=muted)
+        env_pieces.append(Text(f"cwd: {short_cwd}", style=muted))
 
     if world.version:
-        _env_sep()
-        env_row.append(f"fast-agent {world.version}", style=muted)
+        env_pieces.append(Text(f"fast-agent {world.version}", style=muted))
 
-    if env_started:
-        lines.append(_fit_line(env_row, safe_cols))
+    footer_lines: list[Text] = []
+    if env_pieces:
+        footer_lines.append(_divider())
+        footer_lines.extend(_wrap_prefixed("env", env_pieces))
+
+    bottom = Text(f"{bl}{h_ch * (box_w - 2)}{br}", style=edge_s)
+    lines = [_fit_line(top, box_w), *body_lines, *footer_lines, bottom]
+
+    if max_rows is not None and max_rows >= 4 and len(lines) > max_rows:
+        # Preserve top border, bottom border, and env footer when possible.
+        keep_tail = [*footer_lines, bottom] if (1 + len(footer_lines) + 2) <= max_rows else [bottom]
+        body_budget = max(0, max_rows - 1 - len(keep_tail))
+        if body_budget >= 2:
+            trimmed = [
+                *body_lines[: body_budget - 1],
+                _frame_line(Text("..." if ascii_mode else "…", style=muted)),
+            ]
+        else:
+            trimmed = body_lines[:body_budget]
+        lines = [_fit_line(top, box_w), *trimmed, *keep_tail]
 
     return lines
 
