@@ -82,6 +82,11 @@ def test_frames_stay_inside_the_pane_through_every_phase(cols: int, rows: int) -
         assert max(cell_len(text) for text in _plain(lines)) <= cols
 
 
+def test_compact_splash_keeps_shortcut_help_on_one_line() -> None:
+    lines = VARIANT.render(_ctx(60, 16, 4.0))
+    assert any("? / F1 all shortcuts" in line.plain for line in lines)
+
+
 @pytest.mark.parametrize(("cols", "rows"), [(116, 52), (62, 18), (200, 70)])
 def test_every_style_choice_renders_within_bounds(cols: int, rows: int) -> None:
     for knob in VARIANT.knobs:

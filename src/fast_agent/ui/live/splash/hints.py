@@ -109,15 +109,30 @@ def hint_pairs(mode: str = "full") -> list[tuple[str, str]]:
     return [(k, w) for k, w in pairs if k]
 
 
-def hint_strip(palette: Palette, *, sep: str = "  ·  ", mode: str = "compact") -> Text:
-    """One-line hints: ``enter send · / commands · @ agents · # files · F1 all shortcuts``."""
+def _format_strip(palette: Palette, pairs: Sequence[tuple[str, str]], sep: str) -> Text:
     line = Text()
-    for idx, (key, wording) in enumerate(hint_pairs(mode)):
+    for idx, (key, wording) in enumerate(pairs):
         if idx:
             line.append(sep, style=palette.muted)
         line.append(key, style=palette.key)
         line.append(f" {wording}", style=palette.label)
     return line
+
+
+def hint_strip(palette: Palette, *, max_cols: int) -> Text:
+    """Fit whole hints on one line, keeping the shortcuts hint as space gets tight."""
+    pairs = hint_pairs("compact")
+    line = _format_strip(palette, pairs, "  ·  ")
+    if line.cell_len <= max_cols:
+        return line
+    while pairs:
+        line = _format_strip(palette, pairs, "  ")
+        if line.cell_len <= max_cols:
+            return line
+        if len(pairs) == 1:
+            break
+        del pairs[-2]  # The last pair opens all shortcuts.
+    return Text()
 
 
 def footer_line(palette: Palette) -> Text:
@@ -178,15 +193,11 @@ def hint_block(
     cols = ctx.cols if max_cols is None else max_cols
     lines: list[Text]
     if mode == "full" and ctx.tier == "full":
-        lines = hint_columns(palette)
-        if max((cell_len(line.plain) for line in lines), default=0) > cols:
-            lines = [hint_strip(palette)]
-        else:
-            lines += [Text(""), footer_line(palette)]
+        lines = [*hint_columns(palette), Text(""), footer_line(palette)]
+        if any(line.cell_len > cols for line in lines):
+            lines = [hint_strip(palette, max_cols=cols)]
     else:
-        lines = [hint_strip(palette)]
-    if cell_len(lines[0].plain) > cols and len(lines) == 1:
-        lines = [hint_strip(palette, sep="  ", mode="compact")]
+        lines = [hint_strip(palette, max_cols=cols)]
     p = ctx.visibility if reveal is None else clamp01(reveal)
     if p < 1:
         lines = [reveal_text(line, stagger(p, i, len(lines), 0.7)) for i, line in enumerate(lines)]

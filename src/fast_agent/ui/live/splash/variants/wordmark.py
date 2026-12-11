@@ -30,7 +30,7 @@ from fast_agent.ui.live.splash.core import (
     reveal_text,
     vcenter,
 )
-from fast_agent.ui.live.splash.hints import hint_block, hint_pairs, hint_strip
+from fast_agent.ui.live.splash.hints import hint_block, hint_strip
 from fast_agent.ui.live.splash.variants._wordmark_data import WORDMARKS, WordmarkData
 
 if TYPE_CHECKING:
@@ -191,32 +191,12 @@ def _populate_dots(plan: _Plan, fill: str, tone: str, seed: int) -> None:
     plan.sheen_idx = [(i, ink) for _, i, ink in sheen]
 
 
-def _strip(ctx: SplashContext, max_cols: int) -> Text:
-    """One-line hints that fit ``max_cols``: the shared strip, else fewer pairs (F1 stays)."""
-    palette = ctx.palette
-    for line in (hint_strip(palette), hint_strip(palette, sep="  ", mode="compact")):
-        if cell_len(line.plain) <= max_cols:
-            return line
-    pairs = hint_pairs("compact")
-    while True:
-        line = Text()
-        for i, (key, wording) in enumerate(pairs):
-            line.append("  " if i else "")
-            line.append(key, style=palette.key)
-            line.append(f" {wording}", style=palette.label)
-        if cell_len(line.plain) <= max_cols or len(pairs) <= 1:
-            return line
-        del pairs[-2]
-
-
 def _hint_lines(ctx: SplashContext, plan_strip: bool, max_cols: int, reveal: float) -> list[Text]:
     if ctx.params.hint_mode == "off":
         return []
-    if not plan_strip:
-        lines = hint_block(ctx, max_cols=max_cols, reveal=reveal)
-        if len(lines) != 1 or cell_len(lines[0].plain) <= max_cols:
-            return lines
-    return [reveal_text(_strip(ctx, max_cols), reveal)]
+    if plan_strip:
+        return [reveal_text(hint_strip(ctx.palette, max_cols=max_cols), reveal)]
+    return hint_block(ctx, max_cols=max_cols, reveal=reveal)
 
 
 def _meta_text(ctx: SplashContext) -> str:
