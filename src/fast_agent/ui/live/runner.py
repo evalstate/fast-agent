@@ -891,14 +891,11 @@ async def run_live_interactive(
             release_agent()
 
     if final_exit_reason != "terminal_hangup":
-        resolved_sid, _ = _current_session_meta(session_manager, harness_session)
-        if not resolved_sid:
-            resolved_sid = store.world.session_id or None
         if final_exit_reason == "ctrl_d":
             exit_lead: str | None = "Ctrl+D received; "
         elif final_exit_reason == "ctrl_c":
             exit_lead = "Second Ctrl+C received; "
-        elif resolved_sid:
+        elif (eff_sm is not None and eff_sm.current_session is not None) or store.world.session_id:
             exit_lead = ""
         else:
             exit_lead = None
@@ -908,8 +905,7 @@ async def run_live_interactive(
 
             rich_print(
                 format_session_exit_message(
-                    session_manager=session_manager,
-                    session_id=resolved_sid,
+                    session_manager=eff_sm,
                     lead=exit_lead,
                 ),
                 soft_wrap=True,

@@ -806,22 +806,18 @@ def test_runtime_ast_has_no_untracked_console_displays_or_bare_prints() -> None:
 
 
 @pytest.mark.asyncio
-async def test_workbench_ctrl_d_exit_prints_resume_on_dedicated_line(
+@pytest.mark.parametrize("saved_turn", [False, True], ids=["empty", "saved-turn"])
+async def test_workbench_ctrl_d_exit_only_offers_resume_for_saved_session(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    saved_turn: bool,
 ) -> None:
-    """Ctrl+D in workbench mode returns 'ctrl_d' and run_live_interactive prints copyable resume line."""
-    from fast_agent.ui.interactive_prompt import format_session_exit_message
+    from fast_agent.mcp.prompt import Prompt
+    from fast_agent.mcp.prompt_serialization import save_json
+    from fast_agent.session.session_manager import SessionManager
     from fast_agent.ui.live.runner import run_live_interactive
     from fast_agent.ui.live.workbench_app import WorkbenchApp
-
-    msg = format_session_exit_message(session_id="sess-copy-42", lead="Ctrl+D received; ")
-    lines = msg.plain.splitlines()
-    assert lines == [
-        "Ctrl+D received; exiting fast-agent session.",
-        "Resume with:",
-        "fast-agent --resume sess-copy-42",
-    ]
 
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
@@ -839,14 +835,13 @@ async def test_workbench_ctrl_d_exit_prints_resume_on_dedicated_line(
     monkeypatch.setattr("fast_agent.ui.live.runner.unwrap_tty_stream", lambda stream: stream)
     monkeypatch.setenv("TERM", "xterm-256color")
 
-    class _FakeSessionInfo:
-        name = "sess-wb-999"
-
-    class _FakeSession:
-        info = _FakeSessionInfo()
-
-    class _FakeSessionManager:
-        current_session = _FakeSession()
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path, respect_env_override=False)
+    session = manager.create_session_with_id("sess-wb-999")
+    if saved_turn:
+        save_json(
+            [Prompt.user("hello"), Prompt.assistant("hi")],
+            str(session.directory / "history_agent.json"),
+        )
 
     class _FakeProvider:
         def _agent(self, _name: str) -> None:
@@ -861,14 +856,15 @@ async def test_workbench_ctrl_d_exit_prints_resume_on_dedicated_line(
         quiet_send_func=_noop_send,
         default_agent="agent",
         available_agents=["agent"],
-        session_manager=_FakeSessionManager(),
+        session_manager=manager,
         live_mode="fullscreen",
     )
     out = capsys.readouterr().out
-    assert (
-        "Ctrl+D received; exiting fast-agent session.\nResume with:\nfast-agent --resume sess-wb-999\n"
-        in out
-    )
+    assert "Ctrl+D received; exiting fast-agent session." in out
+    if saved_turn:
+        assert "Resume with:\nfast-agent --resume sess-wb-999\n" in out
+    else:
+        assert "Resume with:" not in out
 
 
 def test_stream_and_workbench_implement_live_frontend_view_directly() -> None:

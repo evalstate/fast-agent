@@ -239,19 +239,14 @@ def _warning_text(message: str) -> Text:
 def format_session_exit_message(
     *,
     session_manager: "SessionManager | None" = None,
-    session_id: str | None = None,
     lead: str = "",
 ) -> Text:
-    resolved_id = session_id
-    if not resolved_id and session_manager is not None:
-        current_session = session_manager.current_session
-        if current_session is not None:
-            resolved_id = current_session.session_id
+    session = session_manager.current_session if session_manager is not None else None
     prefix = f"{lead}exiting fast-agent session." if lead else "Exiting fast-agent session."
-    if not resolved_id:
+    if session is None or not session.has_persisted_content():
         return Text(prefix, style="red")
     message = Text(f"{prefix}\nResume with:\n", style="red")
-    message.append(f"fast-agent --resume {resolved_id}", style="bold red")
+    message.append(f"fast-agent --resume {session.session_id}", style="bold red")
     return message
 
 
