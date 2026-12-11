@@ -7,6 +7,7 @@ import contextvars
 import logging
 import os
 import re
+import select
 import selectors
 import signal
 import sys
@@ -318,6 +319,9 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
         def close(self) -> None:
             wt = self._writer_thread
             if self._hung_up or (wt is not None and not wt.is_alive()):
+                # An empty buffer flushes successfully even on a revoked PTY.
+                # Late writer-thread or shutdown output still needs a usable fd.
+                outputs = select.poll()
                 for stream in (
                     self._file,
                     sys.stdout,
@@ -325,18 +329,13 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
                     sys.__stdout__,
                     sys.__stderr__,
                 ):
-                    if stream is None:
-                        continue
-                    try:
-                        stream.flush()
-                    except OSError:
-                        with suppress(Exception):
-                            devnull_fd = os.open(os.devnull, os.O_WRONLY)
-                            try:
-                                os.dup2(devnull_fd, stream.fileno())
-                            finally:
-                                os.close(devnull_fd)
-                            stream.flush()
+                    if stream is not None:
+                        with suppress(AttributeError, OSError, ValueError):
+                            outputs.register(stream.fileno(), 0)
+                for fd, events in outputs.poll(0):
+                    if events & (select.POLLHUP | select.POLLERR):
+                        with open(os.devnull, "wb") as sink:
+                            os.dup2(sink.fileno(), fd)
                 return
             super().close()
 

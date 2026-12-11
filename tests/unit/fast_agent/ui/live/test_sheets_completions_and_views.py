@@ -661,6 +661,46 @@ async def test_gate1_regressions_handoff_guard_alt_keys_windowing_and_honest_wid
     assert "▸" not in empty_sbx._render_header().plain
 
 
+def test_workbench_hangup_preserves_redirected_stderr_and_handles_late_stdout() -> None:
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX PTY test")
+
+    code = textwrap.dedent(
+        """
+        import asyncio, sys
+        from fast_agent.ui.live.model import SessionActivityStore
+        from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+        app = WorkbenchApp(store=SessionActivityStore(), default_agent="agent")
+        assert asyncio.run(app.run_async()) == "terminal_hangup"
+        # No bytes pending during driver.close(); CPython flushes this at exit.
+        sys.stdout.write("late output")
+        print("diagnostics still work", file=sys.stderr)
+        """
+    )
+    master, slave = os.openpty()
+    os.close(master)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=slave,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            timeout=15,
+        )
+    finally:
+        os.close(slave)
+    assert result.returncode == 0, result.stderr
+    assert b"diagnostics still work" in result.stderr
+
+
 @pytest.mark.asyncio
 async def test_pty_hangup_and_eof_exit_cleanly_without_cpu_spin() -> None:
     """WorkbenchApp and StreamSession must exit promptly on stdin EOF or closed PTY master without spinning CPU."""

@@ -89,6 +89,12 @@ When upgrading any dependency listed below:
        `resume_application_mode()` emit `?1004l` when `HC_TERMINAL_ID` is set so
        `herdr-core` does not forward per-viewer `\x1b[O` blurs while another viewer
        remains focused.
+  - On hangup, `close()` avoids `WriterThread.stop()` (which can block enqueueing
+    its sentinel to a dead writer) and polls the driver's `_file` and standard
+    output/error descriptors for `POLLHUP` / `POLLERR`. Only disconnected outputs
+    are redirected to `/dev/null`: an empty buffer can flush successfully before a
+    late write makes CPython's final flush fail with exit 120. On Textual upgrades,
+    recheck writer shutdown and when `App` restores its captured streams.
   - `WorkbenchApp` triggers `self._check_resize()` inside a short post-mount timer
     so real PTY dimensions override any stale `$LINES`/`$COLUMNS` captured on frame 0,
     and routes fallback wheel events (including out-of-bounds pre-resize remote/mobile
