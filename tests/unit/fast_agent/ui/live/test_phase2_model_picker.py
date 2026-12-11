@@ -765,7 +765,10 @@ def test_model_picker_shared_chrome_hints_custom_tab_fix_and_llamacpp_plural() -
     sheet._enter_custom_spec_mode(initial_text="anthrpic.claude-sonnet-4-5")
     assert "tab fix" in format_hints_plain(sheet.frame().hints)
     sheet.handle(KeyEvent("tab"))
-    assert sheet.frame().input_value == ("anthropic.claude-sonnet-4-5", len("anthropic.claude-sonnet-4-5"))
+    assert sheet.frame().input_value == (
+        "anthropic.claude-sonnet-4-5",
+        len("anthropic.claude-sonnet-4-5"),
+    )
     assert "tab fix" not in format_hints_plain(sheet.frame().hints)
 
     # llama.cpp sub-mode: singular "1 model" vs plural "2 models", truthful esc clear vs back

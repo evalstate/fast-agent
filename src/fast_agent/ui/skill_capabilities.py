@@ -903,7 +903,9 @@ def build_skill_capability_model(
             )
         )
 
-    mcp_skills_enabled = bool(getattr(agent_cfg, "mcp_skills", True)) if agent_cfg is not None else True
+    mcp_skills_enabled = (
+        bool(getattr(agent_cfg, "mcp_skills", True)) if agent_cfg is not None else True
+    )
     mcp_runtime = getattr(getattr(agent_obj, "aggregator", None), "mcp_skills", None)
     for reg in mcp_registries:
         server_name = getattr(reg, "server_name", None)

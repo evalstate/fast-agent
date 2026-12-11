@@ -25,7 +25,9 @@ from fast_agent.ui.live.splash.variants import get_variant, load_variants
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--variant", default="reference")
     parser.add_argument("--size", default="116x52", help="COLSxROWS")
     parser.add_argument("--at", default="idle", help="comma list: seconds | idle | exit:<0..1>")
@@ -39,7 +41,9 @@ def main(argv: list[str] | None = None) -> int:
         for variant in load_variants():
             print(f"{variant.name}: {variant.title}")
             for knob in (*COMMON_KNOBS, *variant.knobs):
-                print(f"    {knob.name:<12} {knob.fmt(default_params(variant)[knob.name]):<8} {knob.help}")
+                print(
+                    f"    {knob.name:<12} {knob.fmt(default_params(variant)[knob.name]):<8} {knob.help}"
+                )
         return 0
 
     variant = get_variant(args.variant)
@@ -68,8 +72,14 @@ def main(argv: list[str] | None = None) -> int:
         else:
             now = float(at)
         ctx = build_context(
-            cols=int(cols), rows=int(rows), now=now, timeline=timeline, params=params,
-            version="0.9.24", agent="dev", model="sonnet",
+            cols=int(cols),
+            rows=int(rows),
+            now=now,
+            timeline=timeline,
+            params=params,
+            version="0.9.24",
+            agent="dev",
+            model="sonnet",
         )
         started = time.perf_counter()
         lines = render_splash(variant, ctx)

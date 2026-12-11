@@ -12,6 +12,7 @@ from rich.text import Text
 from fast_agent.ui.live.model import QueuedInputMessage
 from fast_agent.ui.live.sheet_host import (
     FilterListNav,
+    FilterListNavMixin,
     InputEvent,
     KeyEvent,
     PasteEvent,
@@ -85,7 +86,7 @@ class HistorySelection:
     submit_now: bool = False
 
 
-class HistorySearchSheet:
+class HistorySearchSheet(FilterListNavMixin):
     """Interactive ``Ctrl+R`` prompt-history search sheet."""
 
     def __init__(
@@ -107,30 +108,6 @@ class HistorySearchSheet:
         self._entries: list[tuple[int, str]] = entries
         self._nav = FilterListNav(query=initial_query, page_step=_PAGE_STEP)
         self._show_detail: bool = True
-
-    @property
-    def _query(self) -> str:
-        return self._nav.query
-
-    @_query.setter
-    def _query(self, value: str) -> None:
-        self._nav.query = value
-
-    @property
-    def _cursor(self) -> int:
-        return self._nav.cursor
-
-    @_cursor.setter
-    def _cursor(self, value: int) -> None:
-        self._nav.cursor = value
-
-    @property
-    def _detail_scroll(self) -> int:
-        return self._nav.detail_scroll
-
-    @_detail_scroll.setter
-    def _detail_scroll(self, value: int) -> None:
-        self._nav.detail_scroll = value
 
     def _filtered_entries(self) -> list[tuple[int, str]]:
         if not self._query.strip():

@@ -1503,9 +1503,7 @@ class ActivityReducer:
                 stale_ids.extend(last_stale)
                 last_set = set(last_stale)
                 last_turn.items[:] = [it for it in last_turn.items if it.item_id not in last_set]
-        pre_stale = [
-            it.item_id for it in self.store.pre_turn_notices if _is_pending_compaction(it)
-        ]
+        pre_stale = [it.item_id for it in self.store.pre_turn_notices if _is_pending_compaction(it)]
         if pre_stale:
             stale_ids.extend(pre_stale)
             pre_set = set(pre_stale)
@@ -2150,7 +2148,11 @@ class ActivityReducer:
                 if h.provider
             )
             world = self.store.world
-            sess_usd = world.total_cost_usd if world.total_cost_status != "unpriced" or world.total_cost_usd > 0 else None
+            sess_usd = (
+                world.total_cost_usd
+                if world.total_cost_status != "unpriced" or world.total_cost_usd > 0
+                else None
+            )
             sess_status: Literal["priced", "partial", "unpriced", "free"] = (
                 world.total_cost_status
                 if world.total_cost_status != "unpriced"
@@ -4312,10 +4314,7 @@ class ActivityReducer:
                     if self.store.active_turn is not None:
                         for nxt in messages[msg_idx + 1 :]:
                             nxt_ch = getattr(nxt, "channels", None)
-                            if (
-                                isinstance(nxt_ch, dict)
-                                and FAST_AGENT_COMPACTION_CHANNEL in nxt_ch
-                            ):
+                            if isinstance(nxt_ch, dict) and FAST_AGENT_COMPACTION_CHANNEL in nxt_ch:
                                 continue
                             nxt_role = getattr(nxt, "role", None)
                             nxt_tool_res = getattr(nxt, "tool_results", None)

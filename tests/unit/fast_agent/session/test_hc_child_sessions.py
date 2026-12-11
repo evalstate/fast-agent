@@ -791,7 +791,7 @@ async def test_terminal_binding_close_waits_for_in_flight_history_save(
     save_started = asyncio.Event()
     real_transaction = session._save_history_transaction
 
-    async def slow_transaction(*args: object, **kwargs: object) -> str:
+    async def slow_transaction(*args: object, **kwargs: object) -> str | None:
         save_started.set()
         await release_save.wait()
         return await real_transaction(*args, **kwargs)  # ty: ignore[invalid-argument-type]

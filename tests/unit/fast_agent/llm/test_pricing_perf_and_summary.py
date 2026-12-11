@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
@@ -218,7 +218,7 @@ def test_local_provider_is_free(monkeypatch: pytest.MonkeyPatch) -> None:
     ],
 )
 def test_rule_matching_honours_tier_weekday_and_effective_window(
-    fields: dict[str, object], model: str, expected: float | None
+    fields: dict[str, Any], model: str, expected: float | None
 ) -> None:
     assert _price(_attempt(model, **fields)).cost_usd == (
         None if expected is None else pytest.approx(expected)
@@ -228,10 +228,22 @@ def test_rule_matching_honours_tier_weekday_and_effective_window(
 def test_rule_matching_honours_prompt_bounds_and_upstream_provider() -> None:
     assert _price(_attempt("window-model", prompt=1000, completion=0)).cost_usd is None
     assert _price(_attempt("window-model", prompt=1001, completion=0)).cost_usd is not None
-    routed = {"provider": Provider.HUGGINGFACE, "prompt": 1000, "completion": 0}
-    assert _price(_attempt("routed-model", **routed)).cost_usd is None
     assert (
-        _price(_attempt("routed-model", upstream_provider="Together", **routed)).cost_usd
+        _price(
+            _attempt("routed-model", provider=Provider.HUGGINGFACE, prompt=1000, completion=0)
+        ).cost_usd
+        is None
+    )
+    assert (
+        _price(
+            _attempt(
+                "routed-model",
+                provider=Provider.HUGGINGFACE,
+                prompt=1000,
+                completion=0,
+                upstream_provider="Together",
+            )
+        ).cost_usd
         is not None
     )
 
@@ -519,8 +531,7 @@ def test_watermark_attributes_each_hc_attempt_to_exactly_one_turn() -> None:
     # Main-model input_tokens stay 0 when only hc children ran; child deltas appear in delegated/turn_cost.
     assert [s.input_tokens for s in (turn_one, preview, turn_two, turn_three)] == [0, 0, 0, 0]
     assert [
-        sum(d.input_tokens for d in s.delegated)
-        for s in (turn_one, preview, turn_two, turn_three)
+        sum(d.input_tokens for d in s.delegated) for s in (turn_one, preview, turn_two, turn_three)
     ] == [100, 500, 500, 0]
     assert turn_three.total_input_tokens == 600
     assert turn_three.delegated == ()

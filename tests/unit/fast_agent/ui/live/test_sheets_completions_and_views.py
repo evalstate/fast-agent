@@ -1053,7 +1053,7 @@ async def test_live_image_probe_guard_mcp_stdout_wall_pageup_and_thin_scrollbar(
     )
     calm_parts = render_item_parts(cell, cols=80, detail="calm")
     calm_joined = "\n".join(p.text.plain for p in calm_parts)
-    assert "▾ ✓ huggingface_co.hf_space_tools" in calm_joined
+    assert "▾✓ huggingface_co.hf_space_tools" in calm_joined
     assert len(calm_joined.splitlines()) <= 8
 
     detail_parts = render_item_parts(cell, cols=80, detail="detail")

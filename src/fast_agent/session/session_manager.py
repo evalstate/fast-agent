@@ -18,6 +18,8 @@ import string
 import tempfile
 import threading
 import time
+import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -66,7 +68,7 @@ from fast_agent.utils.async_utils import run_coroutine
 from fast_agent.utils.text import strip_to_none
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Generator, Mapping, Sequence
 
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.ptc.store import SandboxStore
@@ -360,20 +362,78 @@ class SessionPruneResult:
     busy: tuple[SessionDeleteResult, ...] = ()
 
 
-@dataclass(slots=True)
+def _is_directory_user_visible(session_dir: pathlib.Path) -> bool:
+    """Evaluate whether a session directory contains user-visible content on disk."""
+    if not session_dir.is_dir():
+        return False
+    metadata_file = session_dir / "session.json"
+    if metadata_file.is_file():
+        try:
+            with metadata_file.open(encoding="utf-8") as handle:
+                snapshot = load_session_snapshot(json.load(handle))
+            info = session_info_from_snapshot(snapshot)
+        except Exception:
+            return True
+        if is_session_pinned(info) or session_metadata_title(info.metadata) is not None:
+            return True
+        if info.history_files:
+            return True
+        if any(agent.history_file for agent in snapshot.continuation.agents.values()):
+            return True
+        history_map = info.metadata.get("last_history_by_agent")
+        if isinstance(history_map, dict) and history_map:
+            return True
+    trajectory_dir = session_dir / TRAJECTORIES_DIR
+    if trajectory_dir.is_dir() and any(trajectory_dir.iterdir()):
+        return True
+    children_dir = session_dir / "children"
+    if children_dir.is_dir() and any(children_dir.iterdir()):
+        return True
+    for entry in session_dir.iterdir():
+        if entry.name == "session.json" or entry.name.startswith("."):
+            continue
+        if entry.is_file():
+            return True
+    return False
+
+
+@dataclass(slots=True, weakref_slot=True)
 class _SessionPersistenceState:
     """Manager-owned persistence coordinator shared by all handles for one incarnation."""
 
     session_id: str
+    directory: pathlib.Path
+    lock_id: str
     incarnation: int
     save_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending_saves: int = 0
     deleted: bool = False
-    release_after_save: bool = False
+    retained: bool = False
     lease: SessionOwnerLease | None = None
-    # The store object and revision last written per agent, so unchanged stores are skipped
-    # on the frequent mid-turn checkpoints.
-    saved_ptc_stores: dict[str, tuple[SandboxStore, int]] = field(default_factory=dict)
+    # Weak reference to the store object and revision last written per agent, so
+    # unchanged stores are skipped on frequent checkpoints without retaining dead stores.
+    saved_ptc_stores: dict[str, tuple[weakref.ref[SandboxStore], int]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedSaveRequest:
+    """Immutable agent-owned save payload frozen before awaiting the save FIFO."""
+
+    export_agent: AgentProtocol
+    prepared_snapshot: SessionSnapshot
+    first_preview: str | None
+    last_user_prompt: str | None
+    agent_name: str | None
+    rotating: bool
+    current_filename: str | None
+    previous_filename: str | None
+    target_filename: str
+    checkpoint: bool
+    ptc_agent_name: str | None
+    ptc_store: SandboxStore | None
+    ptc_revision: int | None
+    ptc_state: str | None
+    ptc_unlink: bool
 
 
 class Session:
@@ -391,9 +451,14 @@ class Session:
         self.directory = directory
         self._manager = manager
         self._state = (
-            manager._get_or_create_state(info.name)
+            manager._get_or_create_state(info.name, directory)
             if manager is not None
-            else _SessionPersistenceState(session_id=info.name, incarnation=0)
+            else _SessionPersistenceState(
+                session_id=info.name,
+                directory=directory.resolve(),
+                lock_id=info.name,
+                incarnation=0,
+            )
         )
 
     @property
@@ -405,10 +470,87 @@ class Session:
         if self._state.deleted or not self.directory.exists():
             return True
         if self._manager is not None:
-            active_state = self._manager._session_states.get(self.info.name)
+            key = self._state.directory
+            active_state = self._manager._session_states.get(key)
             if active_state is not None and active_state is not self._state:
                 return True
+            live_state = self._manager._live_states.get(key)
+            if live_state is not None and live_state is not self._state:
+                return True
         return False
+
+    def _capture_save_request(
+        self,
+        agent: AgentProtocol,
+        filename: str | None,
+        *,
+        agent_registry: Mapping[str, AgentProtocol] | None,
+        identity: "SessionSaveIdentity | None",
+        resolved_prompts: Mapping[str, str] | None,
+        checkpoint: bool,
+    ) -> _PreparedSaveRequest:
+        """Freeze all agent-owned state synchronously before any potentially-contended await."""
+        messages = list(agent.message_history)
+        export_agent = cast("AgentProtocol", HistoryAgent(agent=agent, message_history=messages))
+        first_preview = _first_user_preview(messages)
+        last_user_prompt = _last_user_prompt(messages)
+
+        rotating = filename is None
+        current_filename: str | None = None
+        previous_filename: str | None = None
+        agent_name = getattr(agent, "name", None)
+
+        if filename is None:
+            agent_label = _sanitize_component(agent_name or "agent")
+            current_filename = f"history_{agent_label}.json"
+            previous_filename = f"history_{agent_label}_previous.json"
+            target_filename = current_filename
+        else:
+            target_filename = filename
+
+        ptc_agent_name: str | None = None
+        ptc_store: SandboxStore | None = None
+        ptc_revision: int | None = None
+        ptc_state: str | None = None
+        ptc_unlink = False
+        if isinstance(agent, PtcStoreProvider) and (store := agent.ptc_store) is not None:
+            store_revision = store.revision
+            saved = self._state.saved_ptc_stores.get(agent.name)
+            if not (saved is not None and saved[0]() is store and saved[1] == store_revision):
+                ptc_agent_name = agent.name
+                ptc_store = store
+                ptc_revision = store_revision
+                if len(store) == 0:
+                    ptc_unlink = True
+                else:
+                    ptc_state = store.to_state()
+
+        prepared_snapshot = capture_session_snapshot(
+            session=self,
+            active_agent=agent,
+            agent_registry=agent_registry,
+            identity=identity or self._default_save_identity(),
+            resolved_prompts=resolved_prompts,
+            refresh_git=not checkpoint,
+        )
+
+        return _PreparedSaveRequest(
+            export_agent=export_agent,
+            prepared_snapshot=prepared_snapshot,
+            first_preview=first_preview,
+            last_user_prompt=last_user_prompt,
+            agent_name=agent_name,
+            rotating=rotating,
+            current_filename=current_filename,
+            previous_filename=previous_filename,
+            target_filename=target_filename,
+            checkpoint=checkpoint,
+            ptc_agent_name=ptc_agent_name,
+            ptc_store=ptc_store,
+            ptc_revision=ptc_revision,
+            ptc_state=ptc_state,
+            ptc_unlink=ptc_unlink,
+        )
 
     async def save_history(
         self,
@@ -433,26 +575,25 @@ class Session:
         if self._is_invalidated():
             return None
         if self._manager is not None:
-            self._manager._acquire_owner(self.info.name)
+            self._manager._acquire_owner_for_state(state, retain=False)
         state.pending_saves += 1
+        if self._manager is not None:
+            self._manager._session_states[state.directory] = state
         try:
+            request = self._capture_save_request(
+                agent,
+                filename,
+                agent_registry=agent_registry,
+                identity=identity,
+                resolved_prompts=resolved_prompts,
+                checkpoint=checkpoint,
+            )
             async with state.save_lock:
-                return await self._save_history_transaction(
-                    agent,
-                    filename,
-                    agent_registry=agent_registry,
-                    identity=identity,
-                    resolved_prompts=resolved_prompts,
-                    checkpoint=checkpoint,
-                )
+                return await self._save_history_transaction(request)
         finally:
             state.pending_saves -= 1
-            if state.pending_saves == 0 and state.release_after_save:
-                state.release_after_save = False
-                if self._manager is not None and (
-                    self._manager._current_session is None
-                    or self._manager._current_session._state is not state
-                ):
+            if state.pending_saves == 0 and not state.retained:
+                if self._manager is not None:
                     self._manager._release_state_lease(state)
 
     async def wait_for_history_save(self) -> None:
@@ -483,8 +624,8 @@ class Session:
         """Acquire the checkpoint lock with bounded async backoff.
 
         Returns the acquired ``FileLock``, or ``None`` if this incarnation was
-        invalidated while waiting. Raises ``SessionCheckpointBusyError`` once
-        the bounded retry window is exhausted.
+        invalidated or its lease was released while waiting. Raises
+        ``SessionCheckpointBusyError`` once the bounded retry window is exhausted.
         """
         manager = self._manager
         if manager is None:
@@ -492,10 +633,9 @@ class Session:
         deadline = time.monotonic() + _COMMIT_LOCK_RETRY_DEADLINE_S
         delay = _COMMIT_LOCK_INITIAL_DELAY_S
         while True:
-            if self._is_invalidated():
+            if self._is_invalidated() or self._state.lease is None:
                 return None
-            manager._acquire_owner(self.info.name)
-            lock = manager._locks.auxiliary(self.info.name, "checkpoint", timeout=0)
+            lock = manager._locks.auxiliary(self._state.lock_id, "checkpoint", timeout=0)
             try:
                 lock.acquire()
                 return lock
@@ -508,68 +648,49 @@ class Session:
 
     async def _save_history_transaction(
         self,
-        agent: AgentProtocol,
-        filename: str | None,
-        *,
-        agent_registry: Mapping[str, AgentProtocol] | None,
-        identity: "SessionSaveIdentity | None",
-        resolved_prompts: Mapping[str, str] | None,
-        checkpoint: bool,
+        request: _PreparedSaveRequest,
     ) -> str | None:
         """Stage history and PTC files off-lock, then commit synchronously under checkpoint lock."""
         from fast_agent.history.history_exporter import HistoryExporter
 
-        if self._is_invalidated():
+        if self._is_invalidated() or self._state.lease is None:
             return None
-
-        # --- Freeze all agent-owned state synchronously BEFORE the first await ---
-        messages = list(agent.message_history)
-        export_agent = cast("AgentProtocol", HistoryAgent(agent=agent, message_history=messages))
 
         existing_before_prepare = self._load_snapshot_or_compatibility()
         prev_last_prompt = existing_before_prepare.metadata.last_user_prompt
         first_preview = (
-            _first_user_preview(messages)
+            request.first_preview
             if existing_before_prepare.metadata.first_user_preview is None
             and "first_user_preview" not in self.info.metadata
             else None
         )
-        last_user_prompt = _last_user_prompt(messages)
+        last_user_prompt = request.last_user_prompt
+        rotating = request.rotating
+        current_filename = request.current_filename
+        previous_filename = request.previous_filename
+        target_filename = request.target_filename
+        agent_name = request.agent_name
+        checkpoint = request.checkpoint
 
-        rotating = filename is None
-        current_filename: str | None = None
-        previous_filename: str | None = None
-        agent_name = getattr(agent, "name", None)
-
-        if filename is None:
-            agent_label = _sanitize_component(agent_name or "agent")
-            current_filename = f"history_{agent_label}.json"
-            previous_filename = f"history_{agent_label}_previous.json"
-            target_filename = current_filename
-        else:
-            target_filename = filename
-
+        ptc_record: tuple[str, SandboxStore, int] | None = None
         ptc_state: str | None = None
         ptc_unlink = False
-        ptc_record: tuple[str, SandboxStore, int] | None = None
-        if isinstance(agent, PtcStoreProvider) and (store := agent.ptc_store) is not None:
-            store_revision = store.revision
-            saved = self._state.saved_ptc_stores.get(agent.name)
-            if not (saved is not None and saved[0] is store and saved[1] == store_revision):
-                ptc_record = (agent.name, store, store_revision)
-                if len(store) == 0:
-                    ptc_unlink = True
-                else:
-                    ptc_state = store.to_state()
+        if (
+            request.ptc_agent_name is not None
+            and request.ptc_store is not None
+            and request.ptc_revision is not None
+        ):
+            saved = self._state.saved_ptc_stores.get(request.ptc_agent_name)
+            if not (
+                saved is not None
+                and saved[0]() is request.ptc_store
+                and saved[1] == request.ptc_revision
+            ):
+                ptc_record = (request.ptc_agent_name, request.ptc_store, request.ptc_revision)
+                ptc_state = request.ptc_state
+                ptc_unlink = request.ptc_unlink
 
-        prepared_snapshot = capture_session_snapshot(
-            session=self,
-            active_agent=agent,
-            agent_registry=agent_registry,
-            identity=identity or self._default_save_identity(),
-            resolved_prompts=resolved_prompts,
-            refresh_git=not checkpoint,
-        )
+        prepared_snapshot = request.prepared_snapshot
 
         target_path = self.directory / target_filename
         staging_dir = self._staging_dir()
@@ -590,7 +711,7 @@ class Session:
             ) as handle:
                 history_tmp = pathlib.Path(handle.name)
 
-            await HistoryExporter.save(export_agent, str(history_tmp), compact=checkpoint)
+            await HistoryExporter.save(request.export_agent, str(history_tmp), compact=checkpoint)
 
             if ptc_record is not None and ptc_state is not None:
                 ptc_filename = ptc_store_filename(ptc_record[0])
@@ -627,7 +748,7 @@ class Session:
             if commit_lock is None:
                 return None
             try:
-                if self._is_invalidated():
+                if self._is_invalidated() or self._state.lease is None:
                     return None
 
                 existing_snapshot = self._load_snapshot_or_compatibility()
@@ -653,7 +774,10 @@ class Session:
                     else:
                         assert ptc_tmp is not None
                         ptc_tmp.replace(ptc_path)
-                    self._state.saved_ptc_stores[ptc_agent_name] = (ptc_store, ptc_revision)
+                    self._state.saved_ptc_stores[ptc_agent_name] = (
+                        weakref.ref(ptc_store),
+                        ptc_revision,
+                    )
 
                 # Update session info and merge session-owned mutable metadata from disk.
                 if rotating and current_filename:
@@ -775,7 +899,13 @@ class Session:
         """Attach and atomically persist the per-child ``hc`` receipt watermark when ``session.json`` exists."""
         from fast_agent.session.snapshot import set_session_receipt_watermark
 
-        clean = {str(k): int(v) for k, v in watermark.items() if isinstance(v, int) and not isinstance(v, bool) and v >= 0}
+        if self._is_invalidated():
+            raise RuntimeError(f"Session handle '{self.info.name}' has been invalidated.")
+        clean = {
+            str(k): int(v)
+            for k, v in watermark.items()
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 0
+        }
         set_session_receipt_watermark(self, clean)
         metadata_file = self.directory / "session.json"
         if not metadata_file.exists():
@@ -901,12 +1031,12 @@ class Session:
 
     def delete_if_empty(self) -> bool:
         """Delete this session when it only contains startup metadata."""
-        if self._state.pending_saves > 0 or self.is_user_visible():
+        if self._is_invalidated() or self._state.pending_saves > 0:
             return False
         manager = self._manager
         if manager is None:
             return False
-        return manager.delete_owned_session(self)
+        return manager.delete_owned_session(self, only_if_empty=True)
 
     def _atomic_write_json(self, path: pathlib.Path, payload: dict[str, Any]) -> None:
         self._atomic_write_text(path, json.dumps(payload, indent=2))
@@ -941,14 +1071,25 @@ class Session:
         manager = self._manager
         if manager is None:
             raise RuntimeError("Persisted session operations require an owning SessionManager.")
-        return manager._locks.checkpoint(self.info.name)
+        return manager._locks.checkpoint(self._state.lock_id)
 
-    def _mutation_lock(self):
+    @contextmanager
+    def _mutation_lock(self) -> Generator[None]:
         manager = self._manager
         if manager is None:
             raise RuntimeError("Persisted session operations require an owning SessionManager.")
-        manager._acquire_owner(self.info.name)
-        return manager._locks.checkpoint(self.info.name)
+        if self._is_invalidated():
+            raise RuntimeError(f"Session handle '{self.info.name}' has been invalidated.")
+        state = self._state
+        manager._acquire_owner_for_state(state, retain=False)
+        try:
+            with manager._locks.checkpoint(state.lock_id):
+                if self._is_invalidated():
+                    raise RuntimeError(f"Session handle '{self.info.name}' has been invalidated.")
+                yield
+        finally:
+            if state.pending_saves == 0 and not state.retained:
+                manager._release_state_lease(state)
 
     def delete(self) -> None:
         """Delete this session."""
@@ -1065,23 +1206,58 @@ class SessionManager:
         self._surface = surface
         self._retain_multiple = retain_multiple
         self._next_incarnation = 0
-        self._session_states: dict[str, _SessionPersistenceState] = {}
+        self._session_states: dict[pathlib.Path, _SessionPersistenceState] = {}
+        self._live_states: weakref.WeakValueDictionary[pathlib.Path, _SessionPersistenceState] = (
+            weakref.WeakValueDictionary()
+        )
         self._current_session: Session | None = None
         self._terminal_binding: SessionTerminalAttachmentSnapshot | None = None
 
-    def _get_or_create_state(self, session_id: str) -> _SessionPersistenceState:
-        state = self._session_states.get(session_id)
+    def _lock_id_for_dir(self, directory: pathlib.Path, session_id: str) -> str:
+        # Lock files are a cross-process contract keyed by session id (hc recovery and
+        # parent-side child inspection look them up by id), so the location never changes it.
+        del directory
+        return session_id
+
+    def _get_or_create_state(
+        self, session_id: str, directory: pathlib.Path | None = None
+    ) -> _SessionPersistenceState:
+        key = (directory if directory is not None else self.base_dir / session_id).resolve()
+        state = self._session_states.get(key)
         if state is not None and not state.deleted:
             return state
+        live_state = self._live_states.get(key)
+        if live_state is not None and not live_state.deleted:
+            return live_state
         self._next_incarnation += 1
-        state = _SessionPersistenceState(session_id=session_id, incarnation=self._next_incarnation)
-        self._session_states[session_id] = state
+        state = _SessionPersistenceState(
+            session_id=session_id,
+            directory=key,
+            lock_id=self._lock_id_for_dir(key, session_id),
+            incarnation=self._next_incarnation,
+        )
+        self._live_states[key] = state
         return state
+
+    def _lookup_active_state(self, target: str | Session) -> _SessionPersistenceState | None:
+        if isinstance(target, Session):
+            return self._session_states.get(target.directory.resolve())
+        top_key = (self.base_dir / target).resolve()
+        state = self._session_states.get(top_key)
+        if state is not None:
+            return state
+        for candidate in self._session_states.values():
+            if candidate.session_id == target:
+                return candidate
+        return None
 
     def _release_state_lease(self, state: _SessionPersistenceState) -> None:
         lease = state.lease
         state.lease = None
-        state.release_after_save = False
+        state.retained = False
+        state.saved_ptc_stores.clear()
+        if state.pending_saves == 0 and self._session_states.get(state.directory) is state:
+            self._session_states.pop(state.directory, None)
         if lease is not None:
             try:
                 lease.release()
@@ -1095,25 +1271,51 @@ class SessionManager:
 
     def _invalidate_session_state(
         self,
-        session_id: str,
+        directory: pathlib.Path,
         *,
         expected_state: _SessionPersistenceState | None = None,
     ) -> None:
-        state = (
-            expected_state if expected_state is not None else self._session_states.get(session_id)
-        )
-        if state is None:
-            return
-        state.deleted = True
-        if self._session_states.get(session_id) is state:
-            self._session_states.pop(session_id, None)
-        self._release_state_lease(state)
+        target_dir = directory.resolve()
+        states_to_invalidate: list[_SessionPersistenceState] = []
+        seen: set[int] = set()
+
+        def _collect(candidate: _SessionPersistenceState | None) -> None:
+            if candidate is None or id(candidate) in seen:
+                return
+            seen.add(id(candidate))
+            states_to_invalidate.append(candidate)
+
+        if expected_state is not None:
+            _collect(expected_state)
+        else:
+            _collect(self._session_states.get(target_dir))
+            _collect(self._live_states.get(target_dir))
+
+        for mapping in (self._session_states, self._live_states):
+            for key, candidate in list(mapping.items()):
+                if key == target_dir or target_dir in key.parents:
+                    _collect(candidate)
+
+        for state in states_to_invalidate:
+            state.deleted = True
+            state.retained = False
+            state.saved_ptc_stores.clear()
+            if self._session_states.get(state.directory) is state:
+                self._session_states.pop(state.directory, None)
+            if self._live_states.get(state.directory) is state:
+                self._live_states.pop(state.directory, None)
+            self._release_state_lease(state)
 
     async def wait_for_session_saves(self, session_id: str | None = None) -> None:
         """Wait for all pending history saves on one session (or all sessions)."""
         if session_id is not None:
-            state = self._session_states.get(session_id)
-            if state is not None:
+            top_key = (self.base_dir / session_id).resolve()
+            matches = [
+                state
+                for state in list(self._session_states.values())
+                if state.directory == top_key or state.session_id == session_id
+            ]
+            for state in matches:
                 while state.pending_saves > 0:
                     async with state.save_lock:
                         if state.pending_saves == 0:
@@ -1293,7 +1495,7 @@ class SessionManager:
             break
         if acquire_owner:
             try:
-                self._acquire_owner(child_id)
+                self._acquire_owner(child_id, directory=child_dir)
             except BaseException:
                 shutil.rmtree(child_dir, ignore_errors=True)
                 raise
@@ -1327,7 +1529,7 @@ class SessionManager:
             child._save_snapshot(snapshot)
         except Exception:
             shutil.rmtree(child_dir, ignore_errors=True)
-            self.release_session(child_id)
+            self.release_session(child)
             raise
         logger.info(
             "Created child session",
@@ -1481,10 +1683,15 @@ class SessionManager:
         for info in self.list_sessions():
             if info.name == current_name:
                 continue
-            session = self.get_session(info.name)
-            if session is None or session._state.pending_saves > 0 or session.is_user_visible():
+            session_dir = (self.base_dir / info.name).resolve()
+            active_state = self._session_states.get(session_dir)
+            if (
+                active_state is not None and active_state.pending_saves > 0
+            ) or _is_directory_user_visible(session_dir):
                 continue
-            result = self.delete_session_result(info.name)
+            result = self._delete_session_result_impl(info.name, only_if_empty=True)
+            if result is None:
+                continue
             if result.deleted:
                 removed += 1
             elif result.status == "busy":
@@ -1530,6 +1737,13 @@ class SessionManager:
 
     def delete_session_result(self, name: str) -> SessionDeleteResult:
         """Delete a session unless any manager or process owns it."""
+        result = self._delete_session_result_impl(name, only_if_empty=False)
+        assert result is not None
+        return result
+
+    def _delete_session_result_impl(
+        self, name: str, *, only_if_empty: bool
+    ) -> SessionDeleteResult | None:
         session_id = _normalize_explicit_session_id(name)
         if session_id is None:
             logger.warning(
@@ -1542,7 +1756,8 @@ class SessionManager:
         if not session_dir.is_dir():
             return SessionDeleteResult(session_id, "not_found")
 
-        state = self._session_states.get(session_id)
+        resolved_dir = session_dir.resolve()
+        state = self._session_states.get(resolved_dir)
         if state is not None and state.lease is not None:
             return SessionDeleteResult(session_id, "busy", state.lease.owner)
 
@@ -1559,10 +1774,15 @@ class SessionManager:
         try:
             with self._locks.checkpoint(session_id):
                 with self._locks.auxiliary(session_id, "subagents", timeout=2.0):
+                    if only_if_empty and (
+                        (state is not None and state.pending_saves > 0)
+                        or _is_directory_user_visible(session_dir)
+                    ):
+                        return None
                     if self._has_owned_descendant(session_dir):
                         return SessionDeleteResult(session_id, "busy")
                     shutil.rmtree(session_dir)
-            self._invalidate_session_state(session_id)
+            self._invalidate_session_state(resolved_dir)
             logger.info(f"Deleted session: {session_id}")
             return SessionDeleteResult(session_id, "deleted")
         except Exception as e:
@@ -1571,30 +1791,63 @@ class SessionManager:
         finally:
             lease.release()
 
-    def delete_owned_session(self, session: Session) -> bool:
+    def delete_owned_session(self, session: Session, *, only_if_empty: bool = False) -> bool:
         """Delete a session owned by this manager as an explicit lifecycle action."""
         session_id = session.info.name
         state = session._state
         if state.deleted:
             return False
-        active_state = self._session_states.get(session_id)
+        active_state = self._session_states.get(state.directory)
         if active_state is not None and active_state is not state:
             return False
+        live_state = self._live_states.get(state.directory)
+        if live_state is not None and live_state is not state:
+            return False
         if state.lease is None:
-            deleted = self.delete_session(session_id)
-            if deleted:
-                self._invalidate_session_state(session_id, expected_state=state)
-            return deleted
+            try:
+                lease = self._locks.acquire_owner(
+                    state.lock_id,
+                    started_at=self._started_at,
+                    surface=self._surface or "maintenance",
+                    token=secrets.token_urlsafe(24),
+                )
+            except SessionBusyError:
+                return False
+            try:
+                with self._locks.checkpoint(state.lock_id):
+                    with self._locks.auxiliary(state.lock_id, "subagents", timeout=2.0):
+                        if not session.directory.is_dir():
+                            self._invalidate_session_state(state.directory, expected_state=state)
+                            return False
+                        if only_if_empty and (
+                            state.pending_saves > 0 or _is_directory_user_visible(session.directory)
+                        ):
+                            return False
+                        if self._has_owned_descendant(session.directory):
+                            return False
+                        shutil.rmtree(session.directory)
+            except FileNotFoundError:
+                self._invalidate_session_state(state.directory, expected_state=state)
+                return False
+            finally:
+                lease.release()
+            self._invalidate_session_state(state.directory, expected_state=state)
+            logger.info(f"Deleted session: {session_id}")
+            return True
         try:
-            with self._locks.checkpoint(session_id):
-                with self._locks.auxiliary(session_id, "subagents", timeout=2.0):
+            with self._locks.checkpoint(state.lock_id):
+                with self._locks.auxiliary(state.lock_id, "subagents", timeout=2.0):
+                    if only_if_empty and (
+                        state.pending_saves > 0 or _is_directory_user_visible(session.directory)
+                    ):
+                        return False
                     if self._has_owned_descendant(session.directory):
                         return False
                     shutil.rmtree(session.directory)
         except FileNotFoundError:
-            self._invalidate_session_state(session_id, expected_state=state)
+            self._invalidate_session_state(state.directory, expected_state=state)
             return False
-        self._invalidate_session_state(session_id, expected_state=state)
+        self._invalidate_session_state(state.directory, expected_state=state)
         logger.info(f"Deleted session: {session_id}")
         return True
 
@@ -1785,7 +2038,7 @@ class SessionManager:
         if not source:
             return None
 
-        with self._locks.checkpoint(source.info.name):
+        with self._locks.checkpoint(source._state.lock_id):
             source_snapshot = self._load_authoritative_snapshot(source)
             new_session = self._publish_fork(
                 source=source,
@@ -1826,15 +2079,18 @@ class SessionManager:
                 cloned_at=created_at,
                 title=title,
             )
-            session = Session(
+            staging_session = Session(
                 session_info_from_snapshot(forked_snapshot),
                 staging_dir,
+                manager=None,
+            )
+            staging_session._write_snapshot(forked_snapshot)
+            staging_dir.replace(session_dir)
+            return Session(
+                session_info_from_snapshot(forked_snapshot),
+                session_dir,
                 manager=self,
             )
-            session._write_snapshot(forked_snapshot)
-            staging_dir.replace(session_dir)
-            session.directory = session_dir
-            return session
         except BaseException:
             shutil.rmtree(staging_dir, ignore_errors=True)
             self.release_session(session_id)
@@ -1989,18 +2245,39 @@ class SessionManager:
             if filename is not None and (source.directory / filename).is_file():
                 shutil.copy2(source.directory / filename, dest_dir / filename)
 
-    def _acquire_owner(self, session_id: str) -> SessionOwnerLease:
-        state = self._get_or_create_state(session_id)
+    def _acquire_owner_for_state(
+        self, state: _SessionPersistenceState, *, retain: bool = True
+    ) -> SessionOwnerLease:
+        if state.deleted:
+            raise RuntimeError(f"Session handle '{state.session_id}' has been invalidated.")
         if state.lease is not None:
+            if retain:
+                state.retained = True
+            self._session_states[state.directory] = state
             return state.lease
         lease = self._locks.acquire_owner(
-            session_id,
+            state.lock_id,
             started_at=self._started_at,
             surface=self._surface,
             token=secrets.token_urlsafe(24),
         )
         state.lease = lease
+        if retain:
+            state.retained = True
+        self._session_states[state.directory] = state
+        self._live_states[state.directory] = state
         return lease
+
+    def _acquire_owner(
+        self,
+        session_id: str,
+        *,
+        directory: pathlib.Path | None = None,
+        retain: bool = True,
+    ) -> SessionOwnerLease:
+        target_dir = (directory if directory is not None else self.base_dir / session_id).resolve()
+        state = self._get_or_create_state(session_id, target_dir)
+        return self._acquire_owner_for_state(state, retain=retain)
 
     def _has_owned_descendant(self, session_dir: pathlib.Path) -> bool:
         children_dir = session_dir / "children"
@@ -2010,7 +2287,12 @@ class SessionManager:
             if not child_dir.is_dir():
                 continue
             child_id = child_dir.name
-            if self.owns_session(child_id) or self._locks.is_owned(child_id):
+            resolved_child = child_dir.resolve()
+            child_state = self._session_states.get(resolved_child)
+            lock_id = self._lock_id_for_dir(resolved_child, child_id)
+            if (child_state is not None and child_state.lease is not None) or self._locks.is_owned(
+                lock_id
+            ):
                 return True
             if self._has_owned_descendant(child_dir):
                 return True
@@ -2092,34 +2374,42 @@ class SessionManager:
             and current is not None
             and current._state is not session._state
         ):
-            if self.owns_session(current.info.name):
+            if self.owns_session(current):
                 if self._terminal_binding is not None:
                     current.set_terminal_attachment(
                         self._terminal_binding.model_copy(update={"active": False})
                     )
                 self._finalize_hc_child_if_active(current)
-            if current._state.pending_saves > 0:
-                current._state.release_after_save = True
-            else:
+            current._state.retained = False
+            if current._state.pending_saves == 0:
                 self._release_state_lease(current._state)
-        session._state.release_after_save = False
+        if session._state.lease is not None:
+            session._state.retained = True
         self._current_session = session
-        if self._terminal_binding is not None and self.owns_session(session.info.name):
+        if self._terminal_binding is not None and self.owns_session(session):
             session.set_terminal_attachment(self._terminal_binding)
             self._publish_terminal_pointer(session, self._terminal_binding)
 
-    def owns_session(self, session_id: str) -> bool:
+    def owns_session(self, session_id: str | Session) -> bool:
         """Return whether this manager retains the session owner lease."""
-        state = self._session_states.get(session_id)
+        state = self._lookup_active_state(session_id)
         return state is not None and state.lease is not None
 
-    def is_session_owned(self, session_id: str) -> bool:
+    def is_session_owned(self, session_id: str | Session) -> bool:
         """Return whether this manager or another live process holds the owner lease."""
-        return self.owns_session(session_id) or self._locks.is_owned(session_id)
+        if self.owns_session(session_id):
+            return True
+        if isinstance(session_id, Session):
+            return self._locks.is_owned(session_id._state.lock_id)
+        return self._locks.is_owned(session_id)
 
-    def owned_elsewhere(self, session_id: str) -> bool:
+    def owned_elsewhere(self, session_id: str | Session) -> bool:
         """Return whether another manager or process holds the session owner lease."""
-        return not self.owns_session(session_id) and self._locks.is_owned(session_id)
+        if self.owns_session(session_id):
+            return False
+        if isinstance(session_id, Session):
+            return self._locks.is_owned(session_id._state.lock_id)
+        return self._locks.is_owned(session_id)
 
     def retire_terminal_binding(
         self,
@@ -2211,17 +2501,29 @@ class SessionManager:
             return info
         return None
 
-    def release_session(self, session_id: str) -> None:
+    def release_session(self, session_id: str | Session) -> None:
         """Release one retained session owner lease."""
-        state = self._session_states.get(session_id)
+        state = self._lookup_active_state(session_id)
         if state is not None:
-            self._release_state_lease(state)
+            if state.pending_saves > 0:
+                self._invalidate_session_state(state.directory, expected_state=state)
+            else:
+                self._release_state_lease(state)
 
     def close(self) -> None:
-        """Release all retained owner leases."""
-        for state in list(self._session_states.values()):
+        """Release all retained owner leases and terminate pending writers."""
+        seen: set[int] = set()
+        states: list[_SessionPersistenceState] = []
+        for state in list(self._session_states.values()) + list(self._live_states.values()):
+            if id(state) not in seen:
+                seen.add(id(state))
+                states.append(state)
+        for state in states:
+            state.deleted = True
             self._release_state_lease(state)
         self._session_states.clear()
+        self._live_states.clear()
+        self._current_session = None
 
     def set_current_session(self, session: Session) -> None:
         """Set the current session."""

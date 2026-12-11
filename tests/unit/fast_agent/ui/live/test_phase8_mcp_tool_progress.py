@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 
 from fast_agent.core.logging.events import Event
@@ -13,6 +15,9 @@ from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.renderers import render_item_parts, render_minimal_machinery_rollup
 from fast_agent.ui.live.status_bar import format_tool_progress
 from fast_agent.ui.live.widgets import SandboxCellWidget, ToolRowWidget
+
+if TYPE_CHECKING:
+    from fast_agent.ui.live.styles import DisclosureLevel
 
 
 def _tool_progress_event(
@@ -49,7 +54,7 @@ def _tool_progress_event(
     )
 
 
-def _rendered_lines(item, *, detail: str, cols: int = 120) -> list[str]:
+def _rendered_lines(item, *, detail: DisclosureLevel, cols: int = 120) -> list[str]:
     parts = render_item_parts(item, cols=cols, detail=detail, no_color=True, show_chevron=False)
     return [line for part in parts for line in part.text.plain.splitlines()]
 

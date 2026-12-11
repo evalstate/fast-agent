@@ -30,7 +30,8 @@ class _FakeEventsManager:
     def display_server_name(self, server_name: str) -> str:
         return server_name
 
-    def can_push(self, _server_name: str) -> bool:
+    def can_push(self, server_name: str) -> bool:
+        del server_name
         return True
 
     async def subscribe(
@@ -57,9 +58,9 @@ class _FakeEventsManager:
         self._subs[sub.key] = sub
         return sub
 
-    async def unsubscribe(self, key: str) -> EventSubscription | None:
+    async def unsubscribe(self, key: str) -> bool:
         self.unsubscribed.append(key)
-        return self._subs.pop(key, None)
+        return self._subs.pop(key, None) is not None
 
     async def set_wake(self, key: str, wake: bool) -> EventSubscription | None:
         self.wake_toggles.append((key, wake))
@@ -94,8 +95,11 @@ class _FakeEventsAggregator:
     async def supports_events(self, name: str) -> bool:
         return name in self._descriptors
 
-    async def list_descriptors(self, name: str, *, refresh: bool = False) -> list[EventDescriptor]:
-        return list(self._descriptors.get(name, ()))
+    async def list_descriptors(
+        self, server_name: str, *, refresh: bool = False
+    ) -> list[EventDescriptor]:
+        del refresh
+        return list(self._descriptors.get(server_name, ()))
 
 
 class _FakeAgent:
@@ -523,11 +527,14 @@ async def test_no_sheet_host_or_text_fallback_flags_defer_mid_turn(cmd: str) -> 
 
     # Even with a sheet host, /skills flag combos that fall back to text must defer;
     # without a sheet host, sheet commands themselves must defer rather than print.
+    async def _noop_sheet(_s: Any) -> None:
+        return None
+
     has_host = cmd.startswith("/skills ")
     io_obj = LiveCommandIO(
         store=store,
         agent_name="dev",
-        run_sheet_callback=(lambda _s: None) if has_host else None,  # type: ignore[arg-type]
+        run_sheet_callback=_noop_sheet if has_host else None,
     )
 
     res = await dispatch_live_slash_command(

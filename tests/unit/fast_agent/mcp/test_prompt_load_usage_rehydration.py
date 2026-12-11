@@ -500,6 +500,7 @@ def test_rehydrate_usage_restores_every_provider_and_prices_missing_cost(
 
     assert rehydrate_usage_from_history(agent, [Prompt.user("hello"), assistant]) is None
 
+    assert llm.usage_accumulator is not None
     [attempt] = llm.usage_accumulator.turns
     assert attempt.provider == Provider(provider)
     assert attempt.total == 1100

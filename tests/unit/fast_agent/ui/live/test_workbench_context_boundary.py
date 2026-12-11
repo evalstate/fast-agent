@@ -356,7 +356,7 @@ async def test_live_frontend_view_contract_from_empty_context() -> None:
             elif name == "set_image_paste_enabled":
                 app.set_image_paste_enabled(True)
             elif name == "set_disclosure":
-                app.set_disclosure("full")
+                app.set_disclosure("detail")
             elif name == "set_toast":
                 app.set_toast("hello")
             elif name == "copy_latest_artifact":
@@ -634,3 +634,118 @@ async def test_finding8_workbench_handoff_drains_queue_when_transferred_task_alr
         await pilot.pause(0.02)
         assert sent == ["queued-for-wb"]
         assert store.queued_inputs == []
+
+
+@pytest.mark.asyncio
+async def test_m10_wake_stays_bound_to_source_agent_across_agent_switch() -> None:
+    """M10: A wake taken for agent A delivers to A even if current_agent switches to B before send."""
+    from contextlib import suppress
+    from types import SimpleNamespace
+
+    from mcp.types import TextContent
+
+    from fast_agent.ui.live.controller import background_wake_pump
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    received: list[tuple[str | None, str]] = []
+    delivered = asyncio.Event()
+
+    class _Wake:
+        async def wait_for_wake(self) -> None:
+            pass
+
+        def take_wake_messages(self) -> list[PromptMessageExtended]:
+            return [
+                PromptMessageExtended(
+                    role="user", content=[TextContent(type="text", text="A-only event")]
+                )
+            ]
+
+        def record_wake_turn(self) -> None:
+            pass
+
+    async def fake_send(payload: Any, agent: str) -> None:
+        received.append((payload.first_text(), agent))
+        delivered.set()
+
+    agents = {name: SimpleNamespace(background_wake=_Wake()) for name in ("A", "B")}
+    provider = SimpleNamespace(_agent=lambda name: agents[name])
+    app = WorkbenchApp(
+        send_func=fake_send,
+        reducer=reducer,
+        store=store,
+        default_agent="A",
+        prompt_provider=provider,
+    )
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+
+        def dispatch(payload: Any) -> None:
+            asyncio.get_running_loop().call_soon(app.set_active_agent, "B")
+            app.dispatch_wake_payload(payload)
+
+        pump = asyncio.create_task(
+            background_wake_pump(
+                prompt_provider=provider,
+                get_agent_name=lambda: app.current_agent,
+                is_idle=lambda: not app.is_turn_active,
+                dispatch_wake_payload=dispatch,
+            )
+        )
+        try:
+            await asyncio.wait_for(delivered.wait(), timeout=2.0)
+            assert received == [("A-only event", "A")]
+            assert app.current_agent == "B"
+        finally:
+            pump.cancel()
+            with suppress(asyncio.CancelledError):
+                await pump
+
+
+@pytest.mark.asyncio
+async def test_m10_wake_for_removed_agent_is_visibly_discarded_not_retargeted() -> None:
+    """M10: If a wake's target agent no longer exists when it runs, visibly discard it."""
+    from types import SimpleNamespace
+
+    from mcp.types import TextContent
+
+    from fast_agent.ui.live.controller import BoundWakePayload
+    from fast_agent.ui.live.model import LifecycleNoticeItem
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    received: list[tuple[Any, str]] = []
+
+    async def fake_send(payload: Any, agent: str) -> None:
+        received.append((payload, agent))
+
+    agents: dict[str, Any] = {"B": SimpleNamespace()}
+    provider = SimpleNamespace(_agent=lambda name: agents[name])
+    app = WorkbenchApp(
+        send_func=fake_send,
+        reducer=reducer,
+        store=store,
+        default_agent="B",
+        prompt_provider=provider,
+    )
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        app.dispatch_wake_payload(
+            BoundWakePayload(
+                payload=PromptMessageExtended(
+                    role="user", content=[TextContent(type="text", text="ghost event")]
+                ),
+                target_agent="A",
+            )
+        )
+        await pilot.pause(0.05)
+        assert received == []
+        warnings = [
+            item
+            for item in store.pre_turn_notices
+            if isinstance(item, LifecycleNoticeItem)
+            and item.kind == "warning"
+            and "unavailable agent 'A'" in item.message
+        ]
+        assert len(warnings) == 1

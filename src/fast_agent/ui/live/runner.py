@@ -370,23 +370,33 @@ def _finalize_turn_telemetry(
         wm = ReceiptWatermark.from_dict(persisted_wm)
         watermarks_by_session[wm_key] = wm
 
-    usage_acc_after = getattr(agent_after, "usage_accumulator", None) if agent_after is not None else None
-    if usage_acc_after is None and agent_after is not None and getattr(agent_after, "llm", None) is not None:
+    usage_acc_after = (
+        getattr(agent_after, "usage_accumulator", None) if agent_after is not None else None
+    )
+    if (
+        usage_acc_after is None
+        and agent_after is not None
+        and getattr(agent_after, "llm", None) is not None
+    ):
         usage_acc_after = getattr(agent_after.llm, "usage_accumulator", None)
 
-    all_main_attempts = list(getattr(usage_acc_after, "turns", ()) or ()) if usage_acc_after is not None else []
+    all_main_attempts = (
+        list(getattr(usage_acc_after, "turns", ()) or ()) if usage_acc_after is not None else []
+    )
     main_turn_attempts = (
-        all_main_attempts[turns_before:]
-        if turns_before < len(all_main_attempts)
-        else []
+        all_main_attempts[turns_before:] if turns_before < len(all_main_attempts) else []
     )
 
-    sub_acc_after = getattr(agent_after, "subagent_usage_accumulator", None) if agent_after is not None else None
-    all_sub_attempts = list(getattr(sub_acc_after, "turns", ()) or ()) if sub_acc_after is not None else []
+    sub_acc_after = (
+        getattr(agent_after, "subagent_usage_accumulator", None)
+        if agent_after is not None
+        else None
+    )
+    all_sub_attempts = (
+        list(getattr(sub_acc_after, "turns", ()) or ()) if sub_acc_after is not None else []
+    )
     sub_turn_attempts = (
-        all_sub_attempts[sub_turns_before:]
-        if sub_turns_before < len(all_sub_attempts)
-        else []
+        all_sub_attempts[sub_turns_before:] if sub_turns_before < len(all_sub_attempts) else []
     )
 
     hc_children = (
@@ -534,7 +544,9 @@ async def run_live_interactive(
                     and cur_sess_init is not None
                     and hasattr(cur_sess_init, "load_snapshot_unlocked")
                 ):
-                    persisted_init = cur_sess_init.load_snapshot_unlocked().analysis.receipt_watermark
+                    persisted_init = (
+                        cur_sess_init.load_snapshot_unlocked().analysis.receipt_watermark
+                    )
                 if not persisted_init:
                     seeded = {
                         child.child_session_id: len(child.attempts)
@@ -588,7 +600,9 @@ async def run_live_interactive(
                     watermarks_by_session=watermarks_by_session,
                 )
             except Exception:
-                logger.debug("Failed to finalize turn telemetry; falling back to hop rollup", exc_info=True)
+                logger.debug(
+                    "Failed to finalize turn telemetry; falling back to hop rollup", exc_info=True
+                )
 
         stop_reason, stop_detail = _inspect_last_stop_reason(agent, history_before)
         if stop_reason == LlmStopReason.CANCELLED.value:
@@ -754,7 +768,9 @@ async def run_live_interactive(
                         handoff = stream_handoff
                         active_mode = "workbench"
                         continue
-                    final_exit_reason = str(stream_handoff.reason) if stream_handoff.reason else None
+                    final_exit_reason = (
+                        str(stream_handoff.reason) if stream_handoff.reason else None
+                    )
                     break
                 else:
                     from fast_agent.ui.live.stream_session import _LiveStderrCapture

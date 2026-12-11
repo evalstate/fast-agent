@@ -31,7 +31,11 @@ class ReferenceVariant:
         canvas = BrailleCanvas(art_rows * 2, art_rows)  # square in dot space
         size = canvas.h
         r = size * ctx.params["weight"]
-        canvas.polyline([(size * 0.34, size * 0.2), (size * 0.66, size * 0.5), (size * 0.34, size * 0.8)], r, ACCENT)
+        canvas.polyline(
+            [(size * 0.34, size * 0.2), (size * 0.66, size * 0.5), (size * 0.34, size * 0.8)],
+            r,
+            ACCENT,
+        )
         # Dissolve: each dot has a stable random threshold; visibility sweeps past it.
         vis = ease_out(ctx.visibility)
         seed = int(ctx.params["seed"])

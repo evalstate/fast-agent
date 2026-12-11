@@ -405,9 +405,7 @@ def _extract_resource_payload(
         mime_type = item.mime_type
     elif isinstance(item, BlobResourceContents):
         if len(item.blob) > ((MAX_RESOURCE_BYTES + 2) // 3) * 4:
-            raise _VerificationMismatchError(
-                f"MCP resource exceeds 16 MiB limit: {requested_uri}"
-            )
+            raise _VerificationMismatchError(f"MCP resource exceeds 16 MiB limit: {requested_uri}")
         try:
             raw_bytes = base64.b64decode(item.blob, validate=True)
         except Exception as exc:
@@ -433,9 +431,7 @@ def _verify_skill_md_bytes(skill: McpRegistrySkill, raw_bytes: bytes) -> str:
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise _VerificationMismatchError(
-            f"SKILL.md is not valid UTF-8: {skill.uri}"
-        ) from exc
+        raise _VerificationMismatchError(f"SKILL.md is not valid UTF-8: {skill.uri}") from exc
     manifest, error = SkillRegistry.parse_manifest_text(text)
     if manifest is None:
         raise _VerificationMismatchError(f"Failed to parse SKILL.md manifest: {error}")
@@ -480,11 +476,7 @@ class McpSkillRuntimeManager:
         if server_key in self._aggregator._mcp_skill_registries:
             return True
         caps = self._aggregator.cached_capabilities(server_key)
-        return (
-            caps is not None
-            and caps.resources is not None
-            and server_supports_mcp_skills(caps)
-        )
+        return caps is not None and caps.resources is not None and server_supports_mcp_skills(caps)
 
     async def _resolve_skills_server(self, server: str) -> str:
         if not isinstance(server, str) or not server.strip():
@@ -494,9 +486,7 @@ class McpSkillRuntimeManager:
             raise McpSkillError(f"MCP server '{server}' is not attached.")
         display = self._aggregator.server_display_name(server_key)
         if self._server_skills_policy(server_key) is False:
-            raise McpSkillError(
-                f"Runtime MCP skills are disabled for server '{display}'."
-            )
+            raise McpSkillError(f"Runtime MCP skills are disabled for server '{display}'.")
         if self._is_skills_capable_key(server_key):
             return server_key
         caps = await self._aggregator.get_capabilities(server_key)
@@ -603,7 +593,11 @@ class McpSkillRuntimeManager:
             expected_resource=expected_resource,
             is_skill_md=True,
         )
-        text = verified_text if verified_text is not None else verified.raw_bytes.decode("utf-8", errors="replace")
+        text = (
+            verified_text
+            if verified_text is not None
+            else verified.raw_bytes.decode("utf-8", errors="replace")
+        )
         self._cached_skill_md[(server_key, skill.uri)] = text
         return text
 
@@ -613,9 +607,7 @@ class McpSkillRuntimeManager:
             server_keys = [await self._resolve_skills_server(server_name)]
         else:
             server_keys = [
-                key
-                for key in self._aggregator.server_names
-                if self._is_skills_capable_key(key)
+                key for key in self._aggregator.server_names if self._is_skills_capable_key(key)
             ]
 
         now = time.monotonic()
@@ -702,9 +694,7 @@ class McpSkillRuntimeManager:
         )
         policy = self._server_skills_policy(server_key)
         raw_skills = registry.skills if registry is not None else []
-        skills = tuple(
-            s for s in raw_skills if policy != "static_only" or s.resources != "dynamic"
-        )
+        skills = tuple(s for s in raw_skills if policy != "static_only" or s.resources != "dynamic")
         return McpSkillListSkillsResult(
             server_key=server_key,
             server_display_name=display_name,
@@ -950,9 +940,7 @@ class McpSkillRuntimeManager:
                 server_version=server_version,
             )
         except Exception as exc:
-            raise McpSkillError(
-                f"Skill '{skill_uri}' failed manifest validation: {exc}"
-            ) from exc
+            raise McpSkillError(f"Skill '{skill_uri}' failed manifest validation: {exc}") from exc
 
         if skill.uri != skill_uri:
             raise McpSkillError(
@@ -1018,9 +1006,7 @@ class McpSkillRuntimeManager:
                 if size_ok:
                     try:
                         verified_text = (
-                            _verify_skill_md_bytes(skill, cached.raw_bytes)
-                            if is_skill_md
-                            else None
+                            _verify_skill_md_bytes(skill, cached.raw_bytes) if is_skill_md else None
                         )
                     except _VerificationMismatchError:
                         size_ok = False
@@ -1226,9 +1212,7 @@ class McpSkillRuntimeManager:
 
             cursor = result.next_cursor
             if cursor is None:
-                entries.sort(
-                    key=lambda item: (0 if item.kind == "directory" else 1, item.path)
-                )
+                entries.sort(key=lambda item: (0 if item.kind == "directory" else 1, item.path))
                 return tuple(entries)
             if not isinstance(cursor, str) or cursor in seen_cursors:
                 raise McpSkillError(

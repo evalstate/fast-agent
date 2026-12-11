@@ -110,7 +110,9 @@ def _draw_hero(mark: str, rows: int, angle: float, ext: Sequence[float]) -> Spri
     return _sprite(canvas)
 
 
-def _draw_burst(canvas: BrailleCanvas, mid: float, k: float, angle: float, ext: Sequence[float]) -> None:
+def _draw_burst(
+    canvas: BrailleCanvas, mid: float, k: float, angle: float, ext: Sequence[float]
+) -> None:
     """Five round capsules at 72 degree steps (burst.svg); ``ext`` extends each from the hub."""
     for i, e in enumerate(ext):
         if e <= 0.02:
@@ -120,7 +122,14 @@ def _draw_burst(canvas: BrailleCanvas, mid: float, k: float, angle: float, ext: 
         grow = min(1.0, e * 2.5)
         inner = 8 * k * grow
         outer = max(inner, (8 + 28 * e) * k)
-        canvas.capsule(mid + ux * inner, mid + uy * inner, mid + ux * outer, mid + uy * outer, 11 * k * grow, ACCENT)
+        canvas.capsule(
+            mid + ux * inner,
+            mid + uy * inner,
+            mid + ux * outer,
+            mid + uy * outer,
+            11 * k * grow,
+            ACCENT,
+        )
 
 
 def _draw_soft_star(canvas: BrailleCanvas, mid: float, k: float, angle: float) -> None:
@@ -134,7 +143,9 @@ def _draw_soft_star(canvas: BrailleCanvas, mid: float, k: float, angle: float) -
     canvas.polyline([*pts, pts[0]], 6 * k, ACCENT)
 
 
-def _draw_big_sparkle(canvas: BrailleCanvas, mid: float, k: float, angle: float, ext: Sequence[float]) -> None:
+def _draw_big_sparkle(
+    canvas: BrailleCanvas, mid: float, k: float, angle: float, ext: Sequence[float]
+) -> None:
     """Eight rays with dot terminals (sparkle.svg), heavy enough to read as the hero."""
     for i, e in enumerate(ext):
         if e <= 0.02:
@@ -289,7 +300,9 @@ class _PlanBuilder:
     def __init__(self, ctx: SplashContext) -> None:
         self.ctx = ctx
         self.cols, self.rows = ctx.cols, ctx.rows
-        self.hints = [_fit(line, ctx.cols) for line in hint_block(ctx, max_cols=ctx.cols - 2, reveal=1.0)]
+        self.hints = [
+            _fit(line, ctx.cols) for line in hint_block(ctx, max_cols=ctx.cols - 2, reveal=1.0)
+        ]
         self.hint_w = max((cell_len(line.plain) for line in self.hints), default=0)
         self.texts: list[_TextItem] = []
         self.reserved: list[Rect] = []
@@ -319,7 +332,10 @@ class _PlanBuilder:
         word_rows = _lettering(index).rows if index >= 0 else 0
         side_room = self.cols - hero_rows * 2 - gap - 1
         tagline = hero_rows >= word_rows + 3 and side_room >= len(TAGLINE)
-        lines = [_fit(line, side_room) for line in _name_lines(self.ctx, tagline=tagline, lettered=index >= 0)]
+        lines = [
+            _fit(line, side_room)
+            for line in _name_lines(self.ctx, tagline=tagline, lettered=index >= 0)
+        ]
         side_w = max([word_cols, *(cell_len(line.plain) for line in lines)])
         side_h = word_rows + (1 if word_rows and lines else 0) + len(lines)
         lock_w = hero_rows * 2 + gap + side_w
@@ -347,7 +363,10 @@ class _PlanBuilder:
             if found is not None:
                 hero_rows, index, tagline = found[0], found[1], with_tag
                 break
-        lines = [_fit(line, self.cols - 2) for line in _name_lines(self.ctx, tagline=tagline, lettered=index >= 0)]
+        lines = [
+            _fit(line, self.cols - 2)
+            for line in _name_lines(self.ctx, tagline=tagline, lettered=index >= 0)
+        ]
         word_rows = _lettering(index).rows if index >= 0 else 0
         name_h = (word_rows + 1 if word_rows else 1) + len(lines)
         total_h = hero_rows + name_h + gap_v + hint_h
@@ -366,7 +385,9 @@ class _PlanBuilder:
         self._add_hints((self.cols - self.hint_w) // 2, top + hero_rows + name_h + gap_v)
         return (left, top, hero_rows), word
 
-    def _stack_fit(self, want: int, room: int, *, with_tag: bool, with_word: bool) -> tuple[int, int] | None:
+    def _stack_fit(
+        self, want: int, room: int, *, with_tag: bool, with_word: bool
+    ) -> tuple[int, int] | None:
         """Largest hero (and lettering) that stacks into ``room`` rows, or None."""
         extra = (1 if with_tag else 0) + 1  # tagline + meta/identity line
         floor = max(5, round(want * 0.6)) if with_word else 4
@@ -429,14 +450,18 @@ class _PlanBuilder:
                 box = (col - half_c - 1, row - half_r, col + half_c + 2, row + half_r + 1)
                 if any(_overlap(box, other) for other in boxes):
                     continue
-                score = min(((s.col - col) ** 2 + (2 * (s.row - row)) ** 2 for s in placed), default=0.0)
+                score = min(
+                    ((s.col - col) ** 2 + (2 * (s.row - row)) ** 2 for s in placed), default=0.0
+                )
                 if best is None or score > best[0]:
                     best = (score, col, row)
             if best is None:
                 continue
             _, col, row = best
             ink = _star_ink(radius, hash01(col, row, seed + 3))
-            placed.append(_Star(col, row, radius, ink, hash01(row, col, seed + 5), hash01(col, n, seed + 9)))
+            placed.append(
+                _Star(col, row, radius, ink, hash01(row, col, seed + 5), hash01(col, n, seed + 9))
+            )
             boxes.append((col - half_c - 1, row - half_r, col + half_c + 2, row + half_r + 1))
         return tuple(placed)
 
@@ -523,10 +548,14 @@ class AtomicVariant:
     name: str = "atomic"
     title: str = "atomic — ratcheting capsule burst in a twinkling sparkle field"
     knobs: tuple[Knob, ...] = (
-        Knob("layout", 0, 0, len(LAYOUTS) - 1, 1, "print-ad lockup or stacked on one axis", LAYOUTS),
+        Knob(
+            "layout", 0, 0, len(LAYOUTS) - 1, 1, "print-ad lockup or stacked on one axis", LAYOUTS
+        ),
         Knob("mark", 0, 0, len(MARKS) - 1, 1, "hero mark", MARKS),
         Knob("sparkles", 0, 0, len(SPARKLES) - 1, 1, "ambient field style", SPARKLES),
-        Knob("lettering", 0, 0, len(LETTERING) - 1, 1, "baked Fraunces name or plain text", LETTERING),
+        Knob(
+            "lettering", 0, 0, len(LETTERING) - 1, 1, "baked Fraunces name or plain text", LETTERING
+        ),
         Knob("idle", 3, 0, len(IDLES) - 1, 1, "idle loop", IDLES),
         Knob("ratchet_s", 5.0, 1.5, 20.0, 0.5, "pause between 72° ratchets (seconds)"),
     )
@@ -573,7 +602,11 @@ class AtomicVariant:
         grow = clamp01(pose.enter / 0.62)
         shrink = clamp01(pose.leave / 0.8)
         ext = tuple(
-            round(ease_pop(stagger(grow, i, parts, 0.55)) * (1 - ease_in(stagger(shrink, i, parts, 0.5))), 2)
+            round(
+                ease_pop(stagger(grow, i, parts, 0.55))
+                * (1 - ease_in(stagger(shrink, i, parts, 0.5))),
+                2,
+            )
             for i in range(parts)
         )
         if not any(ext):
@@ -599,7 +632,11 @@ class AtomicVariant:
             key = (star.radius, level, star.ink)
             sprite = self._stars.get(key)
             if sprite is None:
-                sprite = _cached(self._stars, key, lambda s=star, lv=level: _draw_star_sprite(s.radius, lv, s.ink))
+                sprite = _cached(
+                    self._stars,
+                    key,
+                    lambda s=star, lv=level: _draw_star_sprite(s.radius, lv, s.ink),
+                )
             _stamp(grid, ctx.cols, sprite, star.col, star.row)
 
 
@@ -665,10 +702,18 @@ def _stamp_word(grid: Grid, ctx: SplashContext, plan: _Plan, pose: _Pose) -> Non
         return
     index, col, row = plan.word
     mark = _lettering(index)
-    reveal = min(clamp01((pose.enter - 0.2) / 0.45) if pose.enter < 1 else 1.0, 1 - clamp01(pose.leave / 0.7))
+    reveal = min(
+        clamp01((pose.enter - 0.2) / 0.45) if pose.enter < 1 else 1.0, 1 - clamp01(pose.leave / 0.7)
+    )
     if reveal <= 0:
         return
-    _stamp(grid, ctx.cols, mark.sprite if reveal >= 1 else mark.partial(ease_in_out(reveal) * 1.001), col, row)
+    _stamp(
+        grid,
+        ctx.cols,
+        mark.sprite if reveal >= 1 else mark.partial(ease_in_out(reveal) * 1.001),
+        col,
+        row,
+    )
 
 
 VARIANT = AtomicVariant()

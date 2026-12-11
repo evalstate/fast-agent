@@ -212,9 +212,7 @@ class PrimaryStreamRenderer:
         self._last_rendered_rows: list[tuple[str, bool, int]] = []
         self._last_frame_geometry: tuple[int, int] | None = None
         self._last_hide_cursor: bool = False
-        self._chrome_line_memo: dict[
-            int, tuple[Text, int, int, int, bool, object, TailLine]
-        ] = {}
+        self._chrome_line_memo: dict[int, tuple[Text, int, int, int, bool, object, TailLine]] = {}
 
         # Permanent scrollback commit tracking (O(active uncommitted) cursors)
         self._committed_item_ids: set[str] = set()
@@ -951,7 +949,10 @@ class PrimaryStreamRenderer:
                 self._evict_item_transient_caches(item.item_id)
                 self._has_committed_anything = True
             else:
-                if isinstance(item, AssistantProseItem) and item.item_id in self._partial_prose_chars:
+                if (
+                    isinstance(item, AssistantProseItem)
+                    and item.item_id in self._partial_prose_chars
+                ):
                     prev_chars = self._resolve_committed_prose_offset(
                         item.item_id, item.markdown_text
                     )
@@ -976,9 +977,7 @@ class PrimaryStreamRenderer:
                             after_machinery=after_mach,
                         )
                         doc_refs = (
-                            extract_markdown_link_refs(
-                                item.markdown_text, complete_lines_only=True
-                            )
+                            extract_markdown_link_refs(item.markdown_text, complete_lines_only=True)
                             if "]:" in item.markdown_text
                             else None
                         )
@@ -1067,26 +1066,7 @@ class PrimaryStreamRenderer:
             if not raw_line.endswith("\n") or line_end >= total_len:
                 break
             stripped_nl = raw_line.rstrip("\r\n")
-            if fence_ch:
-                spaces = 0
-                while spaces < 3 and spaces < len(stripped_nl) and stripped_nl[spaces] == " ":
-                    spaces += 1
-                rest = stripped_nl[spaces:]
-                cnt = 0
-                while cnt < len(rest) and rest[cnt] == fence_ch:
-                    cnt += 1
-                if cnt >= fence_len and not rest[cnt:].strip():
-                    fence_ch = ""
-                    fence_len = 0
-            else:
-                m = _FENCE_OPEN_RE.match(stripped_nl)
-                if m is not None:
-                    delim = m.group(1)
-                    ch = delim[0]
-                    info = m.group(2).strip()
-                    if not (ch == "`" and "`" in info):
-                        fence_ch = ch
-                        fence_len = len(delim)
+            fence_ch, fence_len, _ = self._advance_fence_state(stripped_nl, fence_ch, fence_len)
 
             if not has_non_ws and stripped_nl.strip():
                 has_non_ws = True
@@ -1109,6 +1089,30 @@ class PrimaryStreamRenderer:
             best,
         )
         return best
+
+    @staticmethod
+    def _advance_fence_state(
+        stripped_nl: str, fence_ch: str, fence_len: int
+    ) -> tuple[str, int, bool]:
+        if fence_ch:
+            spaces = 0
+            while spaces < 3 and spaces < len(stripped_nl) and stripped_nl[spaces] == " ":
+                spaces += 1
+            rest = stripped_nl[spaces:]
+            cnt = 0
+            while cnt < len(rest) and rest[cnt] == fence_ch:
+                cnt += 1
+            if cnt >= fence_len and not rest[cnt:].strip():
+                return "", 0, False
+            return fence_ch, fence_len, False
+        m = _FENCE_OPEN_RE.match(stripped_nl)
+        if m is not None:
+            delim = m.group(1)
+            ch = delim[0]
+            info = m.group(2).strip()
+            if not (ch == "`" and "`" in info):
+                return ch, len(delim), True
+        return fence_ch, fence_len, False
 
     @staticmethod
     def _committable_prose_boundary(markdown_text: str, start_idx: int) -> int:
@@ -1134,29 +1138,9 @@ class PrimaryStreamRenderer:
         for raw_line in markdown_text.splitlines(keepends=True):
             line_end = pos + len(raw_line)
             stripped_nl = raw_line.rstrip("\r\n")
-            opened_fence = False
-
-            if fence_ch:
-                spaces = 0
-                while spaces < 3 and spaces < len(stripped_nl) and stripped_nl[spaces] == " ":
-                    spaces += 1
-                rest = stripped_nl[spaces:]
-                cnt = 0
-                while cnt < len(rest) and rest[cnt] == fence_ch:
-                    cnt += 1
-                if cnt >= fence_len and not rest[cnt:].strip():
-                    fence_ch = ""
-                    fence_len = 0
-            else:
-                m = _FENCE_OPEN_RE.match(stripped_nl)
-                if m is not None:
-                    delim = m.group(1)
-                    ch = delim[0]
-                    info = m.group(2).strip()
-                    if not (ch == "`" and "`" in info):
-                        fence_ch = ch
-                        fence_len = len(delim)
-                        opened_fence = True
+            fence_ch, fence_len, opened_fence = PrimaryStreamRenderer._advance_fence_state(
+                stripped_nl, fence_ch, fence_len
+            )
 
             if (
                 check_refs
@@ -1459,9 +1443,7 @@ class PrimaryStreamRenderer:
                 cur_phys_row = prefix_phys_rows
             elif prefix_count == len(old_specs):
                 # Old tail is unchanged and new rows are appended below it.
-                self._append_vertical_move(
-                    parts, (prefix_phys_rows - 1) - self._cursor_row_offset
-                )
+                self._append_vertical_move(parts, (prefix_phys_rows - 1) - self._cursor_row_offset)
                 parts.append("\r\n" + ERASE_TO_END)
                 for rel_idx, (line, is_chrome, _phys) in enumerate(new_specs[prefix_count:]):
                     if rel_idx > 0:
@@ -1666,9 +1648,7 @@ class PrimaryStreamRenderer:
                     streaming=item.streaming,
                     finalized=item.finalized,
                 )
-                body_tail.extend(
-                    self._format_active_item_tail(tail_item, extra_link_refs=doc_refs)
-                )
+                body_tail.extend(self._format_active_item_tail(tail_item, extra_link_refs=doc_refs))
             else:
                 body_tail.extend(self._format_active_item_tail(item))
 
@@ -1742,9 +1722,7 @@ class PrimaryStreamRenderer:
         self._cursor_row_offset = min(self._cursor_row_offset, max(0, self._last_rows - 1))
 
         target_store = store if store is not None else self._last_store
-        target_startup = (
-            startup_lines if startup_lines is not None else self._last_startup_lines
-        )
+        target_startup = startup_lines if startup_lines is not None else self._last_startup_lines
         target_composer = (
             composer_lines if composer_lines is not None else self._last_composer_lines
         )

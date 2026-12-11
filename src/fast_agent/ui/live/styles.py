@@ -374,7 +374,9 @@ def render_conduit_context_gauge(
 
     width = cells if ascii_mode else cells * 2
     fill = 0 if safe_pct <= 0.0 else max(1, min(width, int(round(safe_pct * width / 100.0))))
-    post = min(width - 1, int(math.floor(trigger_frac * width))) if trigger_frac is not None else None
+    post = (
+        min(width - 1, int(math.floor(trigger_frac * width))) if trigger_frac is not None else None
+    )
 
     out = Text()
     if ascii_mode:

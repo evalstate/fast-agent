@@ -315,6 +315,30 @@ def _find_closing_delim(line: str, delim: str, start: int, *, word_bounded: bool
     return -1
 
 
+def _scan_inline_code_span(line: str, i: int) -> tuple[int, int]:
+    """Scan an inline backtick span starting at ``i``; return ``(ticks, close_idx)``."""
+    n = len(line)
+    ticks = 1
+    while i + ticks < n and line[i + ticks] == "`":
+        ticks += 1
+    delim = "`" * ticks
+    search_from = i + ticks
+    close_idx = -1
+    while search_from < n:
+        cand = line.find(delim, search_from)
+        if cand == -1:
+            break
+        after_cand = cand + ticks
+        if after_cand < n and line[after_cand] == "`":
+            while after_cand < n and line[after_cand] == "`":
+                after_cand += 1
+            search_from = after_cand
+            continue
+        close_idx = cand
+        break
+    return ticks, close_idx
+
+
 def _append_inline_md(
     out: Text,
     line: str,
@@ -358,24 +382,7 @@ def _append_inline_md(
 
         # 2. Inline code spans (`code` or ``code``)
         if ch == "`":
-            ticks = 1
-            while i + ticks < n and line[i + ticks] == "`":
-                ticks += 1
-            delim = "`" * ticks
-            search_from = i + ticks
-            close_idx = -1
-            while search_from < n:
-                cand = line.find(delim, search_from)
-                if cand == -1:
-                    break
-                after_cand = cand + ticks
-                if after_cand < n and line[after_cand] == "`":
-                    while after_cand < n and line[after_cand] == "`":
-                        after_cand += 1
-                    search_from = after_cand
-                    continue
-                close_idx = cand
-                break
+            ticks, close_idx = _scan_inline_code_span(line, i)
             if close_idx != -1:
                 _flush_plain(i)
                 code_inner = line[i + ticks : close_idx]
@@ -1381,24 +1388,7 @@ def _find_explicit_ref_keys_in_line(line: str) -> list[str]:
             i += 2
             continue
         if ch == "`":
-            ticks = 1
-            while i + ticks < n and line[i + ticks] == "`":
-                ticks += 1
-            delim = "`" * ticks
-            search_from = i + ticks
-            close_idx = -1
-            while search_from < n:
-                cand = line.find(delim, search_from)
-                if cand == -1:
-                    break
-                after_cand = cand + ticks
-                if after_cand < n and line[after_cand] == "`":
-                    while after_cand < n and line[after_cand] == "`":
-                        after_cand += 1
-                    search_from = after_cand
-                    continue
-                close_idx = cand
-                break
+            ticks, close_idx = _scan_inline_code_span(line, i)
             i = (close_idx + ticks) if close_idx != -1 else (i + ticks)
             continue
         if ch == "!" and i + 1 < n and line[i + 1] == "[":

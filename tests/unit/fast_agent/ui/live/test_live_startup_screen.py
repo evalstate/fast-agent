@@ -90,7 +90,9 @@ def test_drain_queued_startup_notices_extracts_release_update_without_duplicatin
 
 
 @pytest.mark.asyncio
-async def test_stream_session_startup_screen_shows_initially_and_disappears_on_first_submit() -> None:
+async def test_stream_session_startup_screen_shows_initially_and_disappears_on_first_submit() -> (
+    None
+):
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
     store.world.version = "0.10.69"

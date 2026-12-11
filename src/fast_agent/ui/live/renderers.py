@@ -374,7 +374,6 @@ class RenderedBlockPart:
     copy_artifact: CopyArtifact | None = None
 
 
-
 def render_phase_ribbon(
     world: WorldStateSnapshot,
     turn: TurnRecord | None,
@@ -1126,9 +1125,7 @@ class IncrementalProseTailCache:
         if not md_segments:
             tail_t = Text()
             if is_streaming:
-                append_streaming_cursor(
-                    tail_t, glyphs=g, no_color=is_no_color, visible=cursor_on
-                )
+                append_streaming_cursor(tail_t, glyphs=g, no_color=is_no_color, visible=cursor_on)
             out_empty: list[Text] = [tail_t]
             if item.footer_chips and not is_streaming:
                 chip_t = render_footer_chips_line(
@@ -1202,9 +1199,7 @@ class IncrementalProseTailCache:
                 )
                 if rule_label:
                     out.append(
-                        _build_live_code_rule(
-                            rule_label, cols=cols, glyphs=g, no_color=is_no_color
-                        )
+                        _build_live_code_rule(rule_label, cols=cols, glyphs=g, no_color=is_no_color)
                     )
                 code_lines = seg_cache.render_lines(
                     seg.text,
@@ -1511,9 +1506,7 @@ def render_item_parts(
         if not md_segments:
             tail_t = Text()
             if is_streaming:
-                append_streaming_cursor(
-                    tail_t, glyphs=g, no_color=is_no_color, visible=cursor_on
-                )
+                append_streaming_cursor(tail_t, glyphs=g, no_color=is_no_color, visible=cursor_on)
             empty_parts = [RenderedBlockPart(kind="payload", text=tail_t)]
             if item.footer_chips and not is_streaming:
                 chip_t = render_footer_chips_line(
@@ -1814,7 +1807,11 @@ def _receipt_headline_fields(
     )
     fields.extend(cost_groups)
     # When the turn has no priced cost at all, still surface active/completed worker count cleanly.
-    if item.delegated and (item.cost_status == "unpriced" or item.cost_usd is None) and item.cost_status != "free":
+    if (
+        item.delegated
+        and (item.cost_status == "unpriced" or item.cost_usd is None)
+        and item.cost_status != "free"
+    ):
         worker_count = _delegate_count(item.delegated)
         running_count = _delegate_count([e for e in item.delegated if e.running])
         noun = " worker" if worker_count == 1 else " workers"
@@ -1881,9 +1878,7 @@ def _resolve_main_money(item: TurnReceiptItem, *, ascii_only: bool) -> list[Rece
     return []
 
 
-def _worker_breakdown_segments(
-    item: TurnReceiptItem, *, ascii_only: bool
-) -> list[ReceiptSegment]:
+def _worker_breakdown_segments(item: TurnReceiptItem, *, ascii_only: bool) -> list[ReceiptSegment]:
     """Option B parenthesized sum: `` ($1.35 + 7 workers $16.46)``."""
     entries = item.delegated
     if not entries:
@@ -2250,7 +2245,6 @@ def render_inspector_lines(
                 lines.append(_fit_line(row_txt, cols))
 
     return lines
-
 
 
 def export_ansi16_lines(

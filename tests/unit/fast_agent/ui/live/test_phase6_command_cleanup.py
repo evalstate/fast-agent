@@ -211,8 +211,9 @@ async def test_a2a_detail_and_browse_subcommands_open_sheet_with_initial_state()
     sheet_tasks = opened[-1]
     assert sheet_tasks._mode == "detail"
     assert sheet_tasks.frame().active_tab == 1  # ("overview", "tasks", "card", "transport")
-    assert sheet_tasks._current_summary() is not None
-    assert sheet_tasks._current_summary().name == "beta"
+    summary = sheet_tasks._current_summary()
+    assert summary is not None
+    assert summary.name == "beta"
     # Esc goes back to browse list
     sheet_tasks.handle(KeyEvent("escape"))
     assert sheet_tasks._mode == "browse"
@@ -361,8 +362,10 @@ async def test_prompt_selection_after_message_opens_rich_list_sheet_in_live_mode
             encoding="utf-8",
         )
     captured_sheets.clear()
-    settings = SimpleNamespace(
-        skills=SimpleNamespace(directories=[str(skills_dir)], marketplace_url=None),
+    from fast_agent.config import Settings, SkillsSettings
+
+    settings = Settings(
+        skills=SkillsSettings(directories=[str(skills_dir)], marketplace_url=None),
         environment_dir=str(tmp_path),
     )
     skill_ctx = CommandContext(
@@ -371,7 +374,7 @@ async def test_prompt_selection_after_message_opens_rich_list_sheet_in_live_mode
         ),
         current_agent_name="dev",
         io=io,
-        settings=settings,  # type: ignore[arg-type]
+        settings=settings,
     )
     await handle_remove_skill(skill_ctx, agent_name="dev", argument=None, interactive=True)
     assert len(captured_sheets) == 1

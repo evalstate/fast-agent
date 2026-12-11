@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from weakref import WeakSet
 
 if TYPE_CHECKING:
@@ -85,6 +85,8 @@ class TurnOwner:
         run_in_host_context: Callable[[Callable[[], None]], None] | None = None,
     ) -> None:
         self.active_task: asyncio.Task[Any] | None = None
+        self._adopted_source_task: asyncio.Task[Any] | None = None
+        self._phase: Literal["idle", "starting", "active", "retiring"] = "idle"
         self._reducer = reducer
         self._logger = logger
         self._can_start = can_start
@@ -99,15 +101,22 @@ class TurnOwner:
 
     @property
     def is_busy(self) -> bool:
-        """True while a turn task is active or completed-but-not-yet-retired."""
-        return self.active_task is not None
+        """True while a turn slot is starting, active, or retiring."""
+        return self._phase != "idle" or self.active_task is not None
 
     def start(self, raw_input: Any) -> asyncio.Task[Any] | None:
-        """Start a turn task as the active owner if the host can start turns."""
-        if not self._can_start():
+        """Start a turn task as the active owner if idle and the host can start turns."""
+        if self.is_busy or not self._can_start():
             return None
-        task = self._create_turn_task(raw_input)
+        self._phase = "starting"
+        try:
+            task = self._create_turn_task(raw_input)
+        except BaseException:
+            self._phase = "idle"
+            raise
         self.active_task = task
+        self._adopted_source_task = None
+        self._phase = "active"
         supervise_turn_task(
             task,
             reducer=self._reducer,
@@ -124,6 +133,8 @@ class TurnOwner:
         if external_task is None:
             self.drain_if_idle()
             return None
+        if self.is_busy:
+            return None
         already_supervised = external_task in _SUPERVISED_TASKS
         if external_task.done():
             if not already_supervised:
@@ -137,8 +148,16 @@ class TurnOwner:
                 self._on_turn_retired()
             self.drain_if_idle()
             return None
-        wrapper = self._create_adopt_task(external_task)
+        self._phase = "starting"
+        self._adopted_source_task = external_task
+        try:
+            wrapper = self._create_adopt_task(external_task)
+        except BaseException:
+            self._adopted_source_task = None
+            self._phase = "idle"
+            raise
         self.active_task = wrapper
+        self._phase = "active"
         supervise_turn_task(
             wrapper,
             reducer=self._reducer,
@@ -150,46 +169,86 @@ class TurnOwner:
 
     def detach_for_handoff(self) -> asyncio.Task[Any] | None:
         """Transfer ownership of the active task for Ctrl+O mode switch."""
+        source = self._adopted_source_task
         task = self.active_task
         self.active_task = None
-        if task is None or task.done():
+        self._adopted_source_task = None
+        self._phase = "idle"
+        target = source if source is not None else task
+        if target is None or target.done():
             return None
-        return task
+        return target
 
     def cancel_active(self) -> bool:
-        """Cancel the active turn task if it is still running."""
+        """Cancel the active turn task (and original adopted source task, if any)."""
+        cancelled = False
+        source = self._adopted_source_task
+        if source is not None and not source.done():
+            source.cancel()
+            cancelled = True
         task = self.active_task
         if task is not None and not task.done():
             task.cancel()
-            return True
-        return False
+            cancelled = True
+        return cancelled
 
     def drain_if_idle(self) -> bool:
         """Start the next queued input if no turn is active and the host can drain."""
-        if self.active_task is not None or not self._can_drain():
+        if self.is_busy or not self._can_drain():
             return False
-        nxt = self._pop_next_input()
+        self._phase = "retiring"
+        try:
+            nxt = self._pop_next_input()
+        except BaseException:
+            self._phase = "idle"
+            raise
+        self._phase = "idle"
         if nxt is None:
             return False
         return self.start(nxt) is not None
+
+    def _run_in_context(self, fn: Callable[[], None]) -> None:
+        if self._run_in_host_context is not None:
+            self._run_in_host_context(fn)
+        else:
+            fn()
+
+    def _finish_retire(self, task: asyncio.Task[Any]) -> None:
+        if task is not self.active_task:
+            return
+        self._phase = "retiring"
+        self.active_task = None
+        self._adopted_source_task = None
+        try:
+            if self._on_turn_retired is not None:
+                self._on_turn_retired()
+            if not self._can_drain():
+                self._phase = "idle"
+                return
+            nxt = self._pop_next_input()
+        except BaseException:
+            self._phase = "idle"
+            raise
+        self._phase = "idle"
+        if nxt is not None:
+            self.start(nxt)
+            return
+        if self._on_idle is not None:
+            self._on_idle()
 
     def _on_task_done(self, task: asyncio.Task[Any]) -> None:
         def _retire_and_drain() -> None:
             if task is not self.active_task:
                 return
-            self.active_task = None
-            if self._on_turn_retired is not None:
-                self._on_turn_retired()
-            if not self._can_drain():
+            source = self._adopted_source_task
+            if source is not None and not source.done():
+                # The wrapper finished (e.g. cancelled before its first step) while
+                # the original adopted turn is still running; hold the slot until
+                # the original task actually terminates.
+                source.add_done_callback(
+                    lambda _src: self._run_in_context(lambda: self._finish_retire(task))
+                )
                 return
-            nxt = self._pop_next_input()
-            if nxt is not None:
-                self.start(nxt)
-                return
-            if self._on_idle is not None:
-                self._on_idle()
+            self._finish_retire(task)
 
-        if self._run_in_host_context is not None:
-            self._run_in_host_context(_retire_and_drain)
-        else:
-            _retire_and_drain()
+        self._run_in_context(_retire_and_drain)

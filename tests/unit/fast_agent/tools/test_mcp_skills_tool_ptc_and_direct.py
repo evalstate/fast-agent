@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import time
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from mcp_types import (
@@ -144,16 +144,20 @@ def _wire_fake_skill_servers(
     aggregator.initialized = True
     aggregator.server_names = list(servers.keys())
     aggregator._attached_server_names = list(servers.keys())
-    aggregator._server_capabilities = {
+    aggregator._capabilities_cache = {
         name: cfg["caps"] for name, cfg in servers.items() if cfg.get("caps") is not None
     }
     aggregator._mcp_skill_registries = {
-        name: cfg["registry"]
-        for name, cfg in servers.items()
-        if cfg.get("registry") is not None
+        name: cfg["registry"] for name, cfg in servers.items() if cfg.get("registry") is not None
     }
 
-    async def fake_get_skill(uri: str, server_name: str) -> GetSkillResult:
+    async def fake_get_skill(
+        uri: str,
+        server_name: str,
+        *,
+        cache_mode: Literal["use", "refresh", "bypass"] = "use",
+    ) -> GetSkillResult:
+        del cache_mode
         cfg = servers[server_name]
         entries: dict[str, SkillEntry] = cfg.get("entries", {})
         if uri not in entries:
@@ -233,10 +237,9 @@ async def test_read_mcp_skill_upfront_in_ptc_with_search_forced_and_zero_skill_s
     agent = McpAgent(
         AgentConfig(name="ptc-forced", servers=["skills_only", "big"], shell=True),
         context=Context(
-            config=Settings(
-                ptc=ProgrammaticToolCallingSettings(enabled=True, search_forced=True)
-            ),
+            config=Settings(ptc=ProgrammaticToolCallingSettings(enabled=True)),
             ptc_enabled=True,
+            ptc_search_forced=True,
         ),
     )
     try:
@@ -512,7 +515,14 @@ async def test_policy_knobs_agent_server_and_static_only() -> None:
     try:
         _wire_fake_skill_servers(
             agent_off.aggregator,
-            servers={"srv": {"caps": _skills_caps(), "registry": registry, "entries": all_entries, "files": all_files}},
+            servers={
+                "srv": {
+                    "caps": _skills_caps(),
+                    "registry": registry,
+                    "entries": all_entries,
+                    "files": all_files,
+                }
+            },
         )
         tools = (await agent_off.list_tools()).tools
         assert all(t.name != READ_MCP_SKILL_TOOL_NAME for t in tools)
@@ -535,7 +545,14 @@ async def test_policy_knobs_agent_server_and_static_only() -> None:
         )
         _wire_fake_skill_servers(
             agent_srv_off.aggregator,
-            servers={"srv": {"caps": _skills_caps(), "registry": registry, "entries": all_entries, "files": all_files}},
+            servers={
+                "srv": {
+                    "caps": _skills_caps(),
+                    "registry": registry,
+                    "entries": all_entries,
+                    "files": all_files,
+                }
+            },
         )
         tools = (await agent_srv_off.list_tools()).tools
         assert all(t.name != READ_MCP_SKILL_TOOL_NAME for t in tools)
@@ -557,7 +574,14 @@ async def test_policy_knobs_agent_server_and_static_only() -> None:
         )
         _wire_fake_skill_servers(
             agent_static.aggregator,
-            servers={"srv": {"caps": _skills_caps(), "registry": registry, "entries": all_entries, "files": all_files}},
+            servers={
+                "srv": {
+                    "caps": _skills_caps(),
+                    "registry": registry,
+                    "entries": all_entries,
+                    "files": all_files,
+                }
+            },
         )
         await agent_static.list_tools()
 
@@ -597,7 +621,14 @@ async def test_policy_knobs_agent_server_and_static_only() -> None:
     try:
         _wire_fake_skill_servers(
             agent_no_dyn.aggregator,
-            servers={"srv": {"caps": _skills_caps(), "registry": registry, "entries": all_entries, "files": all_files}},
+            servers={
+                "srv": {
+                    "caps": _skills_caps(),
+                    "registry": registry,
+                    "entries": all_entries,
+                    "files": all_files,
+                }
+            },
         )
         assert agent_no_dyn.aggregator.runtime_skills_policy("srv") == "static_only"
     finally:

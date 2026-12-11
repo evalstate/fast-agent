@@ -325,7 +325,7 @@ async def test_mid_turn_connect_delivers_roster_skills_and_instructions_once(
                     name="datasets",
                     description="Work with datasets",
                     uri="skill://hf/datasets/SKILL.md",
-                    resources="static",
+                    resources=(),
                 )
             ],
             fetched_at=1.0,

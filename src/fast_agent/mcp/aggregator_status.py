@@ -521,15 +521,17 @@ def apply_config_status(
             first_arg = ""
             if server_cfg.args:
                 cand = server_cfg.args[0].strip()
-                if cand and "=" not in cand and not cand.startswith(("--token", "--key", "--secret")):
+                if (
+                    cand
+                    and "=" not in cand
+                    and not cand.startswith(("--token", "--key", "--secret"))
+                ):
                     first_arg = f" {cand}"
             status.endpoint = f"{server_cfg.command}{first_arg}"
 
     if status.auth_mode is None:
         if server_cfg.auth is not None and server_cfg.auth.oauth:
-            status.auth_mode = (
-                "oauth · hf" if server_cfg.auth.forward == "huggingface" else "oauth"
-            )
+            status.auth_mode = "oauth · hf" if server_cfg.auth.forward == "huggingface" else "oauth"
         elif server_cfg.access_token:
             status.auth_mode = "bearer"
         elif server_cfg.headers and any(k.lower() == "authorization" for k in server_cfg.headers):

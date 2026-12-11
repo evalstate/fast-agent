@@ -1,9 +1,16 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import pytest
 
 from fast_agent.commands.context import CommandContext
 from fast_agent.commands.handlers import prompts as prompt_handlers
 from fast_agent.mcp.mcp_aggregator import SEP
 from tests.support.command_stubs import StubCommandIO as _BaseStubCommandIO
+
+if TYPE_CHECKING:
+    from fast_agent.commands.handlers.shared import SelectionOption
 
 
 class StubPromptArgument:
@@ -167,7 +174,7 @@ class _LiveSelectionStubIO(StubCommandIO):
     def __init__(self, selection: str | None) -> None:
         super().__init__({})
         self._selection = selection
-        self.sheet_calls: list[tuple[str, list[object], bool, str | None]] = []
+        self.sheet_calls: list[tuple[str, list[SelectionOption], bool, str | None]] = []
 
     async def prompt_selection_sheet(
         self,

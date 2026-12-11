@@ -1072,7 +1072,11 @@ class WorkbenchApp(App[str | None]):
             self._sync_scheduler.flush_if_dirty()
 
     async def run_async(self, *args: Any, **kwargs: Any) -> Any:
-        result = await super().run_async(*args, **kwargs)
+        try:
+            result = await super().run_async(*args, **kwargs)
+        finally:
+            if not self._stopping:
+                self._begin_shutdown()
         task = asyncio.current_task()
         if task is not None and task.cancelling() > 0:
             raise asyncio.CancelledError
@@ -1191,10 +1195,20 @@ class WorkbenchApp(App[str | None]):
         self._sync_scheduler.close()
         if self._switching_mode:
             detached = self._turn_owner.detach_for_handoff()
+            if detached is None and self._initial_adopted_turn_task is not None:
+                pending = self._initial_adopted_turn_task
+                self._initial_adopted_turn_task = None
+                if not pending.done():
+                    detached = pending
             if detached is not None:
                 self.handoff_turn_task = detached
         else:
             self._turn_owner.cancel_active()
+            if self._initial_adopted_turn_task is not None:
+                pending = self._initial_adopted_turn_task
+                self._initial_adopted_turn_task = None
+                if not pending.done():
+                    pending.cancel()
         if self._ui_mounted:
             for sheet in list(self._active_sheets):
                 sheet.host.finish(None)

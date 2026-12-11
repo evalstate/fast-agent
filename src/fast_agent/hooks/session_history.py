@@ -114,7 +114,7 @@ async def save_session_history(ctx: "HookContext") -> None:
     # and errors do full-fidelity saves.
     checkpoint = ctx.hook_type == "after_tool_loop_iteration"
     try:
-        await manager.save_current_session(
+        saved_path = await manager.save_current_session(
             cast("AgentProtocol", history_agent),
             agent_registry=ctx.agent_registry,
             identity=identity,
@@ -138,6 +138,9 @@ async def save_session_history(ctx: "HookContext") -> None:
                 hook_kind="agent",
                 style="bright_red",
             )
+        return
+
+    if saved_path is None:
         return
 
     await _send_session_info_update(

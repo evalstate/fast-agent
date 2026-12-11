@@ -233,10 +233,7 @@ def build_roster(
     for python_name in deferred:
         source = sources[python_name]
         counts[source] = counts.get(source, 0) + 1
-    entries = [
-        SourceEntry(name, count, _extension_notes(name))
-        for name, count in counts.items()
-    ]
+    entries = [SourceEntry(name, count, _extension_notes(name)) for name, count in counts.items()]
     entries.extend(
         SourceEntry(
             name,

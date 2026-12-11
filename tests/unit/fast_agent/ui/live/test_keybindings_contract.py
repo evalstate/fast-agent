@@ -7,6 +7,7 @@ from io import StringIO
 from typing import Any
 
 import pytest
+from textual.binding import Binding
 
 from fast_agent.command_actions.models import PluginCommandActionSpec
 from fast_agent.ui.live.keymap_spec import (
@@ -29,7 +30,7 @@ from fast_agent.ui.live.model import (
     ToolRowItem,
     TurnRecord,
 )
-from fast_agent.ui.live.plugin_keymap import build_plugin_keymap
+from fast_agent.ui.live.plugin_keymap import PluginKeyBinding, build_plugin_keymap
 from fast_agent.ui.live.sheet_host import KeyEvent, SheetFrame, SheetStep, TextEvent
 from fast_agent.ui.live.status_bar import render_shortcuts_card
 from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer
@@ -53,9 +54,7 @@ def _make_store_with_cards() -> SessionActivityStore:
     store.world.agent_name = "test-agent"
     store.world.model = "claude-sonnet-4-5"
     t1 = TurnRecord(turn_id="turn-1", turn_number=1, phase="done", ended_at=1.0)
-    t1.items.append(
-        ReasoningItem(item_id="r-1", turn_id="turn-1", text="thinking step 1")
-    )
+    t1.items.append(ReasoningItem(item_id="r-1", turn_id="turn-1", text="thinking step 1"))
     t1.items.append(
         ToolRowItem(
             item_id="tc-1",
@@ -76,7 +75,9 @@ def _make_store_with_cards() -> SessionActivityStore:
         )
     )
     t2.items.append(
-        AssistantProseItem(item_id="ap-2", turn_id="turn-2", markdown_text="All done!", finalized=True)
+        AssistantProseItem(
+            item_id="ap-2", turn_id="turn-2", markdown_text="All done!", finalized=True
+        )
     )
     store.turns.extend([t1, t2])
     return store
@@ -95,7 +96,7 @@ def test_no_forbidden_keys_in_keymap_spec_or_workbench_bindings() -> None:
             assert k.lower() not in FORBIDDEN_TUI_KEYS
 
     for binding in WorkbenchApp.BINDINGS:
-        key = binding.key if hasattr(binding, "key") else binding[0]
+        key = binding.key if isinstance(binding, Binding) else binding[0]
         assert not is_forbidden_tui_key(key), f"Forbidden key {key!r} in WorkbenchApp.BINDINGS"
         assert key.lower() not in ("ctrl+e", "ctrl+y", "ctrl+d", "ctrl+q")
 
@@ -372,16 +373,20 @@ async def test_ctrl_x_prefix_strip_actions_selection_cut_and_unknown_swallow() -
 
     def fake_editor(text: str, cursor: int) -> EditorOutcome:
         editor_calls.append(text)
-        return EditorOutcome(text=text + " edited", changed=True)
+        return EditorOutcome(text=text + " edited", cursor=cursor, changed=True)
 
     copied: list[str] = []
     plugin_km = build_plugin_keymap(
-        {"myplug": PluginCommandActionSpec(name="myplug", handler="h:f", key="c-x p", description="run plug")}
+        {
+            "myplug": PluginCommandActionSpec(
+                name="myplug", handler="h:f", key="c-x p", description="run plug"
+            )
+        }
     )
-    plugin_hits: list[str] = []
+    plugin_hits: list[PluginKeyBinding] = []
 
-    async def on_plug(cmd: str) -> None:
-        plugin_hits.append(cmd)
+    async def on_plug(binding: PluginKeyBinding) -> None:
+        plugin_hits.append(binding)
 
     app = WorkbenchApp(
         store=_make_store_with_cards(),
@@ -518,7 +523,7 @@ async def test_ctrl_d_busy_confirm_ctrl_c_undoable_and_esc_safety() -> None:
     store = _make_store_with_cards()
     cancelled: list[bool] = []
     app = WorkbenchApp(store=store)
-    app._external_cancel_turn = lambda: (cancelled.append(True) or True)
+    app._external_cancel_turn = lambda: cancelled.append(True) or True
 
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
@@ -575,7 +580,9 @@ async def test_stream_session_ctrl_x_and_sheet_cancel_fallback() -> None:
     out = StringIO()
     renderer = PrimaryStreamRenderer(stream=out, cols=100)
     copied: list[str] = []
-    session = StreamSession(store=store, renderer=renderer, copy_fn=lambda s: copied.append(s) or True)
+    session = StreamSession(
+        store=store, renderer=renderer, copy_fn=lambda s: copied.append(s) or True
+    )
 
     # ^X opens pending state; unknown ^X z is swallowed without inserting 'z'
     await session.handle_event(KeyEvent("ctrl_x"))

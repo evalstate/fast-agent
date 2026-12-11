@@ -495,7 +495,6 @@ class PluginPostTurnItem:
     plugin_name: str = ""
 
 
-
 type TranscriptItem = (
     UserPromptItem
     | PeerReportItem

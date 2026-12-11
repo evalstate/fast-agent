@@ -938,3 +938,282 @@ async def test_extensionless_filename_roundtrips_as_delimited_text(
         ("assistant", "answer"),
     ]
     manager.close()
+
+
+@pytest.mark.asyncio
+async def test_m4_waiting_save_freezes_agent_state_before_fifo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M4: A save queued behind an active FIFO save must freeze agent state before awaiting."""
+    from fast_agent.session.history_agent import HistoryAgent
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    manager = SessionManager(
+        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+    )
+    try:
+        session_a = manager.create_session()
+        live = _StubAgent(history=[_user_message("A history")])
+        live.instruction = "instruction in A"
+        hist = HistoryAgent(
+            agent=cast("AgentProtocol", live),
+            message_history=list(live.message_history),
+        )
+        started, release = _pause_during_prepare(monkeypatch)
+        one = asyncio.create_task(session_a.save_history(cast("AgentProtocol", hist)))
+        await started.wait()
+        two = asyncio.create_task(session_a.save_history(cast("AgentProtocol", hist)))
+        await asyncio.sleep(0)
+        assert session_a._state.pending_saves == 2
+        manager.create_session()
+        live.instruction = "private B instruction"
+        release.set()
+        await asyncio.gather(one, two)
+        assert "A history" in (session_a.directory / "history_main.json").read_text(
+            encoding="utf-8"
+        )
+        assert (
+            session_a.load_snapshot().continuation.agents["main"].resolved_prompt
+            == "instruction in A"
+        )
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_m3_released_and_deleted_children_do_not_retain_ptc_stores(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M3: Releasing children or deleting their parent drops PTC stores and state records."""
+    import gc
+    import weakref
+
+    from fast_agent.ptc.store import SandboxStore
+    from fast_agent.session.snapshot import SessionChildLinkSnapshot
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    manager = SessionManager(
+        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+    )
+    try:
+        parent = manager.create_session()
+        refs: list[weakref.ref[SandboxStore]] = []
+        for _ in range(4):
+            child = manager.create_child_session(
+                parent,
+                SessionChildLinkSnapshot(
+                    parent_session_id=parent.info.name,
+                    parent_agent_name="main",
+                    tool_name="subagent",
+                ),
+            )
+            store = SandboxStore()
+            await store.functions()["store"]("payload", "x" * 1000)
+            refs.append(weakref.ref(store))
+            agent = _StubAgent(history=[_user_message("msg")], ptc_store=store)
+            await child.save_history(cast("AgentProtocol", agent))
+            manager.release_session(child)
+            del child, agent, store
+        gc.collect()
+        assert all(ref() is None for ref in refs)
+        assert len(manager._session_states) == 1
+
+        # Deleting parent also drops any live descendant records.
+        child2 = manager.create_child_session(
+            parent,
+            SessionChildLinkSnapshot(
+                parent_session_id=parent.info.name,
+                parent_agent_name="main",
+                tool_name="subagent",
+            ),
+        )
+        store2 = SandboxStore()
+        await store2.functions()["store"]("payload", "y" * 1000)
+        ref2 = weakref.ref(store2)
+        await child2.save_history(
+            cast("AgentProtocol", _StubAgent(history=[_user_message("m")], ptc_store=store2))
+        )
+        del store2
+        parent.delete()
+        gc.collect()
+        assert child2._is_invalidated()
+        assert ref2() is None
+        assert len(manager._session_states) == 0
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_m1_failed_save_on_displaced_handle_releases_temporary_lease(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1: A temporary lease acquired by a displaced save is released on prepare failure."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    home = tmp_path / ".fast-agent"
+    m = SessionManager(cwd=tmp_path, home_override=home, respect_env_override=False)
+    n = SessionManager(cwd=tmp_path, home_override=home, respect_env_override=False)
+    try:
+        a = m.create_session()
+        b = m.create_session()
+        assert not m.owns_session(a.info.name)
+
+        async def broken(*_args: object, **_kwargs: object) -> str:
+            raise OSError("ENOSPC")
+
+        monkeypatch.setattr(HistoryExporter, "save", broken)
+        with pytest.raises(OSError, match="ENOSPC"):
+            await a.save_history(cast("AgentProtocol", _StubAgent(history=[_user_message("x")])))
+        assert m.current_session is b
+        assert not m.owns_session(a.info.name)
+        assert not n.owned_elsewhere(a.info.name)
+        assert a._state.pending_saves == 0
+    finally:
+        m.close()
+        n.close()
+
+
+@pytest.mark.asyncio
+async def test_m1_close_while_save_pending_is_terminal_and_leaves_no_orphan_lease(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1: close() while a save is pending discards cleanly and never reacquires a lease."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    home = tmp_path / ".fast-agent"
+    m = SessionManager(cwd=tmp_path, home_override=home, respect_env_override=False)
+    n = SessionManager(cwd=tmp_path, home_override=home, respect_env_override=False)
+    try:
+        a = m.create_session()
+        started, release = _pause_during_prepare(monkeypatch)
+        task = asyncio.create_task(
+            a.save_history(cast("AgentProtocol", _StubAgent(history=[_user_message("final")])))
+        )
+        await started.wait()
+        m.close()
+        release.set()
+        assert await task is None
+        assert m.current_session is None
+        assert not m.owns_session(a.info.name)
+        assert not n.owned_elsewhere(a.info.name)
+    finally:
+        m.close()
+        n.close()
+
+
+@pytest.mark.asyncio
+async def test_m1_release_during_save_discards_pending_writer_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1: release_session() during a pending save invalidates the writer so it cannot publish."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    home = tmp_path / ".fast-agent"
+    m = SessionManager(cwd=tmp_path, home_override=home, respect_env_override=False)
+    n = SessionManager(cwd=tmp_path, home_override=home, respect_env_override=False)
+    try:
+        a = m.create_session_with_id("victim")
+        started, release = _pause_during_prepare(monkeypatch)
+        task = asyncio.create_task(
+            a.save_history(
+                cast("AgentProtocol", _StubAgent(history=[_user_message("stale private")]))
+            )
+        )
+        await started.wait()
+        m.release_session("victim")
+        assert n.delete_session("victim")
+        b = n.create_session_with_id("victim")
+        n.release_session("victim")
+        release.set()
+        assert await task is None
+        assert not (b.directory / "history_main.json").exists()
+        assert m.current_session is None
+        assert not m.owns_session("victim")
+    finally:
+        m.close()
+        n.close()
+
+
+@pytest.mark.asyncio
+async def test_m2_delete_if_empty_rechecks_on_disk_custom_history_under_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M2: delete_if_empty re-evaluates emptiness from on-disk state, not stale handle info."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    manager = SessionManager(
+        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+    )
+    try:
+        a1 = manager.create_session_with_id("victim")
+        a2 = manager.load_session("victim")
+        assert a2 is not None
+        await a1.save_history(
+            cast("AgentProtocol", _StubAgent(history=[_user_message("real transcript")])),
+            "transcript.json",
+        )
+        manager.create_session()
+        assert a2.delete_if_empty() is False
+        assert a1.directory.exists()
+        assert (a1.directory / "transcript.json").is_file()
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_m6_cancelled_public_export_does_not_unlink_newer_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M6: A late cancelled JSON export worker must never unlink a newer public export."""
+    import threading
+    from contextlib import suppress
+
+    from fast_agent.history import history_exporter
+
+    path = tmp_path / "export.json"
+    done = threading.Event()
+    started = threading.Event()
+    release = threading.Event()
+    real_write = history_exporter._write_bytes
+    real_cancellable = history_exporter._write_bytes_cancellable
+
+    def gated_write(p: str, data: bytes) -> None:
+        real_write(p, data)
+        if b"first export" in data:
+            started.set()
+            release.wait(5)
+
+    def wrapped_cancellable(p: str, data: bytes, cancelled: threading.Event) -> None:
+        try:
+            real_cancellable(p, data, cancelled)
+        finally:
+            if b"first export" in data:
+                done.set()
+
+    monkeypatch.setattr(history_exporter, "_write_bytes", gated_write)
+    monkeypatch.setattr(history_exporter, "_write_bytes_cancellable", wrapped_cancellable)
+
+    first = asyncio.create_task(
+        HistoryExporter.save(
+            cast("AgentProtocol", _StubAgent(history=[_user_message("first export")])),
+            str(path),
+        )
+    )
+    assert await asyncio.to_thread(started.wait, 4)
+    first.cancel()
+    with suppress(asyncio.CancelledError):
+        await first
+
+    await HistoryExporter.save(
+        cast("AgentProtocol", _StubAgent(history=[_user_message("second export")])),
+        str(path),
+    )
+    assert "second export" in path.read_text(encoding="utf-8")
+
+    release.set()
+    assert await asyncio.to_thread(done.wait, 4)
+    assert path.exists()
+    assert "second export" in path.read_text(encoding="utf-8")

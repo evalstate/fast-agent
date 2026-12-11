@@ -287,15 +287,27 @@ class MinimalVariant:
     title = "minimal — small plain-face name condenses bottom-left; version + essential keys"
     handles_text_tier = True
     knobs: tuple[Knob, ...] = (
-        Knob("face", 0, 0, 2, 1, "lettering: DM Mono / Figtree / plain terminal text", FACE_CHOICES),
+        Knob(
+            "face", 0, 0, 2, 1, "lettering: DM Mono / Figtree / plain terminal text", FACE_CHOICES
+        ),
         Knob("size", 1, 0, 2, 1, "lettering height: 3 / 4 / 5 rows", SIZE_CHOICES),
         Knob("tone", 0, 0, 2, 1, "lettering colour role", TONE_CHOICES),
-        Knob("notice", 0, 0, 2, 1, "why we are showing: auto = update if one is known", NOTICE_CHOICES),
+        Knob(
+            "notice",
+            0,
+            0,
+            2,
+            1,
+            "why we are showing: auto = update if one is known",
+            NOTICE_CHOICES,
+        ),
         Knob("anchor", 0, 0, 2, 1, "where the block sits", ANCHOR_CHOICES),
         Knob("margin", 2, 0, 12, 1, "left indent in cells (bottom gap = margin / 2)"),
         Knob("scatter", 16, 0, 40, 2, "how far dots travel while condensing (dots)"),
         Knob("idle", 0, 0, 1, 1, "still, or a faint shimmer of single dots", IDLE_CHOICES),
-        Knob("leave", 0, 0, 1, 1, "exit: evaporate back to cloud, or dots fall away", LEAVE_CHOICES),
+        Knob(
+            "leave", 0, 0, 1, 1, "exit: evaporate back to cloud, or dots fall away", LEAVE_CHOICES
+        ),
         Knob("linger_s", 0, 0, 30, 1, "auto-dismiss after N idle seconds (0 = until typing)"),
     )
 
@@ -345,7 +357,9 @@ class MinimalVariant:
             block += self._art_lines(ctx, art, q, avail)
             block.append(Text(""))
         if vis < 1:
-            text = [reveal_text(line, stagger(vis, i, len(text), 0.75)) for i, line in enumerate(text)]
+            text = [
+                reveal_text(line, stagger(vis, i, len(text), 0.75)) for i, line in enumerate(text)
+            ]
         block += text
         return self._place(ctx, block, margin, bottom_gap)
 
@@ -395,7 +409,9 @@ class MinimalVariant:
             self._rest[key] = lines
         return lines
 
-    def _place(self, ctx: SplashContext, block: list[Text], margin: int, bottom_gap: int) -> list[Text]:
+    def _place(
+        self, ctx: SplashContext, block: list[Text], margin: int, bottom_gap: int
+    ) -> list[Text]:
         anchor = _choice(ctx, "anchor", ANCHOR_CHOICES)
         block = block[: ctx.rows]
         spare = ctx.rows - len(block)

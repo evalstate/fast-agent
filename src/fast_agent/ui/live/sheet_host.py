@@ -2837,6 +2837,44 @@ class FilterListNav:
         return True
 
 
+class FilterListNavMixin:
+    """Mixin forwarding legacy ``_query``/``_cursor``/``_detail_scroll``/``_focus`` properties to ``self._nav``."""
+
+    _nav: FilterListNav
+
+    @property
+    def _query(self) -> str:
+        return self._nav.query
+
+    @_query.setter
+    def _query(self, value: str) -> None:
+        self._nav.query = value
+
+    @property
+    def _cursor(self) -> int:
+        return self._nav.cursor
+
+    @_cursor.setter
+    def _cursor(self, value: int) -> None:
+        self._nav.cursor = value
+
+    @property
+    def _detail_scroll(self) -> int:
+        return self._nav.detail_scroll
+
+    @_detail_scroll.setter
+    def _detail_scroll(self, value: int) -> None:
+        self._nav.detail_scroll = value
+
+    @property
+    def _focus(self) -> Literal["filter", "list"]:
+        return self._nav.focus
+
+    @_focus.setter
+    def _focus(self, value: Literal["filter", "list"]) -> None:
+        self._nav.focus = value
+
+
 def should_keep_completion_dir_drill(
     cands: Sequence[Any],
     menu_idx: int | None,
@@ -2888,6 +2926,7 @@ __all__ = [
     "CARET_SENTINEL",
     "ElicitationInteractiveSheet",
     "FilterListNav",
+    "FilterListNavMixin",
     "InputEvent",
     "InteractiveSheet",
     "KeyEvent",

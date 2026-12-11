@@ -324,10 +324,7 @@ class MCPClientCallbackRuntime:
             and self.tool_list_changed_callback is not None
         ):
             asyncio.create_task(self._notify_tool_list_changed())
-        if (
-            isinstance(message, ResourceListChangedNotification)
-            and self.aggregator is not None
-        ):
+        if isinstance(message, ResourceListChangedNotification) and self.aggregator is not None:
             self.aggregator.mcp_skills.mark_stale(self.display_server_name)
         if self.aggregator is not None and not isinstance(
             message, ProgressNotification | Exception

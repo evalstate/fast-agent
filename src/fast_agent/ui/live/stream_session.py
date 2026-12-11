@@ -1594,11 +1594,7 @@ class StreamSession:
                 self._frame_scheduler.note_rendered(time.monotonic() - started_at)
 
     def _build_startup_lines(self, *, reserved_bottom_rows: int) -> list[Text] | None:
-        if (
-            not self.store.show_startup_screen
-            or self._active_sheet is not None
-            or self._help_open
-        ):
+        if not self.store.show_startup_screen or self._active_sheet is not None or self._help_open:
             return None
         max_rows = self.renderer.rows - reserved_bottom_rows - 2
         if max_rows < 1:
@@ -3071,8 +3067,7 @@ class StreamSession:
             return True
 
         if name == "ctrl_c":
-            if self._is_turn_running() and self._active_turn_task is not None:
-                self._active_turn_task.cancel()
+            if self.cancel_active_turn():
                 self._flash_toast("interrupting…")
                 self._redraw()
                 return True

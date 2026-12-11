@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import inspect
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from textual.app import App, ComposeResult
@@ -23,6 +23,8 @@ from fast_agent.ui.live.widgets import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from rich.text import Text
 
 
@@ -44,9 +46,7 @@ async def test_assistant_prose_completed_segments_not_rerendered_or_updated_on_s
     monkeypatch.setattr(widgets, "_flashing_cursor_visible", lambda: cursor_state["visible"])
 
     initial_md = (
-        "Intro paragraph.\n\n"
-        "```python\ndef add(a, b):\n    return a + b\n```\n\n"
-        "Trailing text"
+        "Intro paragraph.\n\n```python\ndef add(a, b):\n    return a + b\n```\n\nTrailing text"
     )
     item = AssistantProseItem(
         item_id="prose-1",
@@ -70,17 +70,17 @@ async def test_assistant_prose_completed_segments_not_rerendered_or_updated_on_s
         orig_highlight = widgets.highlight_code_ansi16
         orig_rule = widgets._build_live_code_rule
 
-        def spy_prose(text: str, *args: object, **kwargs: object) -> Text:
+        def spy_prose(text: str, *args: Any, **kwargs: Any) -> Text:
             prose_calls.append(text)
-            return orig_render_prose(text, *args, **kwargs)  # type: ignore[arg-type]
+            return orig_render_prose(text, *args, **kwargs)
 
-        def spy_highlight(code: str, *args: object, **kwargs: object) -> Text:
+        def spy_highlight(code: str, *args: Any, **kwargs: Any) -> Text:
             code_calls.append(code)
-            return orig_highlight(code, *args, **kwargs)  # type: ignore[arg-type]
+            return orig_highlight(code, *args, **kwargs)
 
-        def spy_rule(label: str, *args: object, **kwargs: object) -> Text:
+        def spy_rule(label: str, *args: Any, **kwargs: Any) -> Text:
             rule_calls.append(label)
-            return orig_rule(label, *args, **kwargs)  # type: ignore[arg-type]
+            return orig_rule(label, *args, **kwargs)
 
         monkeypatch.setattr(widgets, "_render_markdown_prose_text", spy_prose)
         monkeypatch.setattr(widgets, "highlight_code_ansi16", spy_highlight)
@@ -90,10 +90,10 @@ async def test_assistant_prose_completed_segments_not_rerendered_or_updated_on_s
         for idx, seg_w in enumerate(initial_widgets):
             orig_update = seg_w.update
 
-            def _make_spy(i: int, fn: object) -> object:
-                def _spy(*args: object, **kwargs: object) -> object:
+            def _make_spy(i: int, fn: Callable[..., Any]) -> Callable[..., Any]:
+                def _spy(*args: Any, **kwargs: Any) -> Any:
                     update_counts[i] += 1
-                    return fn(*args, **kwargs)  # type: ignore[operator]
+                    return fn(*args, **kwargs)
 
                 return _spy
 
@@ -121,11 +121,7 @@ async def test_assistant_prose_cursor_blink_only_updates_live_trailing_segment(
     cursor_state = {"visible": True}
     monkeypatch.setattr(widgets, "_flashing_cursor_visible", lambda: cursor_state["visible"])
 
-    md = (
-        "First paragraph.\n\n"
-        "```python\nx = 1\n```\n\n"
-        "Second paragraph still streaming"
-    )
+    md = "First paragraph.\n\n```python\nx = 1\n```\n\nSecond paragraph still streaming"
     item = AssistantProseItem(
         item_id="prose-blink",
         turn_id="turn-1",
@@ -162,10 +158,10 @@ async def test_assistant_prose_cursor_blink_only_updates_live_trailing_segment(
         for idx, seg_w in enumerate(prose._segment_widgets):
             orig_update = seg_w.update
 
-            def _make_spy(i: int, fn: object) -> object:
-                def _spy(*args: object, **kwargs: object) -> object:
+            def _make_spy(i: int, fn: Callable[..., Any]) -> Callable[..., Any]:
+                def _spy(*args: Any, **kwargs: Any) -> Any:
                     update_counts[i] += 1
-                    return fn(*args, **kwargs)  # type: ignore[operator]
+                    return fn(*args, **kwargs)
 
                 return _spy
 
@@ -308,5 +304,7 @@ def test_expandable_card_hierarchy_and_uniform_refresh_from_item_signatures() ->
         SubagentGroupWidget,
     ):
         sig = inspect.signature(item_widget_cls.refresh_from_item)
-        assert "disclosure" in sig.parameters, f"{item_widget_cls.__name__} missing disclosure kwarg"
+        assert "disclosure" in sig.parameters, (
+            f"{item_widget_cls.__name__} missing disclosure kwarg"
+        )
         assert sig.parameters["disclosure"].default is None

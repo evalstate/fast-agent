@@ -200,7 +200,7 @@ class PricingCatalog:
                     dash_m = folded_m.replace(".", "-")
                     if dash_m not in models:
                         models.append(dash_m)
-        for ignore_provider in ((False, True) if provider in SUBSCRIPTION_PROVIDERS else (False,)):
+        for ignore_provider in (False, True) if provider in SUBSCRIPTION_PROVIDERS else (False,):
             for model in models:
                 matches = [
                     rule

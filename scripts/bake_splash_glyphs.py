@@ -62,7 +62,10 @@ def bake(
     if rotate:
         img = img.rotate(rotate, resample=Image.Resampling.BICUBIC, expand=True)
     img = img.crop(img.getbbox())
-    img = img.resize((max(1, img.width // oversample), max(1, img.height // oversample)), Image.Resampling.LANCZOS)
+    img = img.resize(
+        (max(1, img.width // oversample), max(1, img.height // oversample)),
+        Image.Resampling.LANCZOS,
+    )
     w, h = img.size
     pixels = img.load()
     rows: list[str] = []
@@ -77,9 +80,13 @@ def bake(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--text", required=True)
-    parser.add_argument("--px", type=int, required=True, help="font size in dots (cap+descender box)")
+    parser.add_argument(
+        "--px", type=int, required=True, help="font size in dots (cap+descender box)"
+    )
     parser.add_argument("--name", default="MASK")
     parser.add_argument("--font", default=DEFAULT_FONT)
     parser.add_argument("--rotate", type=float, default=0.0)
@@ -88,7 +95,8 @@ def main() -> int:
     parser.add_argument("--weight", type=int, default=900)
     parser.add_argument("--threshold", type=int, default=110)
     parser.add_argument(
-        "--axes", default=None,
+        "--axes",
+        default=None,
         help='variable-font axes, e.g. "700" for Figtree; "static" for non-variable fonts (DM Mono)',
     )
     parser.add_argument("--preview", action="store_true", help="print braille preview to stderr")
@@ -97,8 +105,15 @@ def main() -> int:
     if args.axes is not None:
         axes = [] if args.axes == "static" else [float(a) for a in args.axes.split(",")]
     w, rows = bake(
-        args.text, args.px, font_path=args.font, rotate=args.rotate, tracking=args.tracking,
-        leading=args.leading, weight=args.weight, threshold=args.threshold, axes=axes,
+        args.text,
+        args.px,
+        font_path=args.font,
+        rotate=args.rotate,
+        tracking=args.tracking,
+        leading=args.leading,
+        weight=args.weight,
+        threshold=args.threshold,
+        axes=axes,
     )
     print(f"# {args.text!r} px={args.px} rotate={args.rotate} ({w}x{len(rows)} dots)")
     print(f"{args.name} = ({w}, (")

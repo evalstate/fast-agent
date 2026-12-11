@@ -1853,9 +1853,7 @@ class AssistantProseWidget(Widget):
         g = resolve_glyph_set()
         no_color = no_color_enabled()
         glyph_id = id(g)
-        old_cache: dict[tuple[Any, ...], Text] | None = getattr(
-            self, "_segment_render_cache", None
-        )
+        old_cache: dict[tuple[Any, ...], Text] | None = getattr(self, "_segment_render_cache", None)
         if old_cache is None:
             old_cache = {}
         new_cache: dict[tuple[Any, ...], Text] = {}

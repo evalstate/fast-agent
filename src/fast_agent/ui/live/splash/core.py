@@ -58,7 +58,16 @@ class Palette:
 
 PALETTES: tuple[Palette, ...] = (
     Palette("brand", "yellow", "red", "cyan", "default", "dim", "bold yellow", "default"),
-    Palette("bright", "bright_yellow", "bright_red", "bright_cyan", "bold", "dim", "bold bright_yellow", "default"),
+    Palette(
+        "bright",
+        "bright_yellow",
+        "bright_red",
+        "bright_cyan",
+        "bold",
+        "dim",
+        "bold bright_yellow",
+        "default",
+    ),
     Palette("amber", "yellow", "yellow", "dim yellow", "default", "dim", "bold", "dim"),
     Palette("teal", "cyan", "yellow", "dim cyan", "default", "dim", "bold cyan", "default"),
     Palette("mono", "bold", "default", "dim", "default", "dim", "bold", "dim"),

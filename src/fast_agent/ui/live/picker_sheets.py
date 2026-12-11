@@ -21,6 +21,7 @@ from fast_agent.ui.events_picker import (
 from fast_agent.ui.live.markdown import _wrap_cell_text
 from fast_agent.ui.live.sheet_host import (
     FilterListNav,
+    FilterListNavMixin,
     InputEvent,
     KeyEvent,
     PasteEvent,
@@ -135,7 +136,7 @@ class _DisplayRow:
     matching_tokens: int = 0
 
 
-class ToolCapabilitySheet:
+class ToolCapabilitySheet(FilterListNavMixin):
     """Unified interactive sheet for ``/tools``, ``/tools select``, and ``Alt+T`` staging."""
 
     def __init__(
@@ -196,38 +197,6 @@ class ToolCapabilitySheet:
         tabs = self._tabs()
         self._active_tab: str = self._default_tab_key(tabs)
         self._nav.cursor = self._first_leaf_index(self._visible_rows())
-
-    @property
-    def _query(self) -> str:
-        return self._nav.query
-
-    @_query.setter
-    def _query(self, value: str) -> None:
-        self._nav.query = value
-
-    @property
-    def _cursor(self) -> int:
-        return self._nav.cursor
-
-    @_cursor.setter
-    def _cursor(self, value: int) -> None:
-        self._nav.cursor = value
-
-    @property
-    def _detail_scroll(self) -> int:
-        return self._nav.detail_scroll
-
-    @_detail_scroll.setter
-    def _detail_scroll(self, value: int) -> None:
-        self._nav.detail_scroll = value
-
-    @property
-    def _focus(self) -> Literal["filter", "list"]:
-        return self._nav.focus
-
-    @_focus.setter
-    def _focus(self, value: Literal["filter", "list"]) -> None:
-        self._nav.focus = value
 
     @property
     def focus(self) -> Literal["filter", "list"]:

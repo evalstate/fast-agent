@@ -65,7 +65,7 @@ class _Manager:
         identity: SessionSaveIdentity | None = None,
         resolved_prompts: dict[str, str] | None = None,
         checkpoint: bool = False,
-    ) -> str:
+    ) -> str | None:
         del filename, agent_registry
         self.saved_agents.append(agent)
         self.saved_identities.append(identity)
@@ -330,3 +330,81 @@ async def test_failed_turn_boundary_save_is_shown_but_failed_checkpoint_is_not(
         )
 
     assert shown == ["session not saved: checkpoint is busy"]
+
+
+@pytest.mark.asyncio
+async def test_m7_skipped_save_returns_early_without_reporting_resume_pointer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M7: When save_current_session returns None (skipped/invalidated), hook returns early."""
+    from fast_agent.integrations import herdr_session as hs
+
+    class _SkippedManager(_Manager):
+        def create_session(self, *, metadata: dict[str, object] | None = None) -> _Session:
+            self.current_session = _Session("old-deleted", metadata or {})
+            return self.current_session
+
+        async def save_current_session(self, *args: object, **kwargs: object) -> str | None:
+            del args, kwargs
+            return None
+
+    reported: list[str] = []
+    shown: list[str] = []
+    acp_updates: list[dict[str, object]] = []
+
+    class _RecordingAcp:
+        session_id = "acp-old"
+        session_cwd = None
+        session_store_scope = "workspace"
+        session_store_cwd = None
+
+        def resolved_instructions_snapshot(self) -> dict[str, str]:
+            return {}
+
+        async def send_session_info_update(
+            self,
+            *,
+            title: str | None | object = None,
+            updated_at: str | None | object = None,
+        ) -> None:
+            acp_updates.append({"title": title, "updated_at": updated_at})
+
+    monkeypatch.setattr(
+        "fast_agent.hooks.session_history.get_current_context",
+        lambda: SimpleNamespace(config=SimpleNamespace(session_history=True)),
+    )
+    monkeypatch.setattr(hs, "program_resume_configured", lambda: True)
+    monkeypatch.setattr(hs, "report_program_resume_session", reported.append)
+    monkeypatch.setattr(hs, "session_reporting_enabled", lambda: False)
+    monkeypatch.setattr(
+        "fast_agent.hooks.hook_messages.show_hook_message",
+        lambda _target, message, **_kwargs: shown.append(str(message)),
+    )
+
+    history = [PromptMessageExtended(role="user", content=[TextContent(type="text", text="hi")])]
+    agent = _Agent(acp_context=None, history=history, session_manager=_SkippedManager("app"))
+    await save_session_history(
+        HookContext(
+            runner=SimpleNamespace(iteration=1, request_params=None),
+            agent=agent,
+            message=history[-1],
+            hook_type="after_turn_complete",
+        )
+    )
+    assert reported == []
+    assert shown == []
+
+    acp_agent = _Agent(
+        acp_context=_RecordingAcp(),
+        history=history,
+        session_manager=_SkippedManager("app"),
+    )
+    await save_session_history(
+        HookContext(
+            runner=SimpleNamespace(iteration=1, request_params=None),
+            agent=acp_agent,
+            message=history[-1],
+            hook_type="after_turn_complete",
+        )
+    )
+    assert acp_updates == []

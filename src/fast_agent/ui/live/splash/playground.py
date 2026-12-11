@@ -158,7 +158,9 @@ class SplashPlayground(App[None]):
         elif key in ("shift+tab", "up", "k"):
             self.knob_index = (self.knob_index - 1) % len(knobs)
         elif key in ("left", "h", "minus", "right", "l", "plus", "equals_sign"):
-            self._nudge(knobs[self.knob_index % len(knobs)], -1 if key in ("left", "h", "minus") else 1)
+            self._nudge(
+                knobs[self.knob_index % len(knobs)], -1 if key in ("left", "h", "minus") else 1
+            )
         elif key == "0":
             knob = knobs[self.knob_index % len(knobs)]
             self.current.values[knob.name] = default_params(self.variant)[knob.name]
@@ -209,11 +211,21 @@ class SplashPlayground(App[None]):
         avail_cols = term_cols
         avail_rows = max(1, term_rows - controls_rows - chrome_rows)
         label, forced = VIEWPORTS[self.viewport_index]
-        cols, rows = (avail_cols, avail_rows) if forced is None else (min(forced[0], avail_cols), min(forced[1], avail_rows))
+        cols, rows = (
+            (avail_cols, avail_rows)
+            if forced is None
+            else (min(forced[0], avail_cols), min(forced[1], avail_rows))
+        )
 
         ctx = build_context(
-            cols=cols, rows=rows, now=now, timeline=self.timeline, params=self.current,
-            version="0.9.24", agent="dev", model="sonnet",
+            cols=cols,
+            rows=rows,
+            now=now,
+            timeline=self.timeline,
+            params=self.current,
+            version="0.9.24",
+            agent="dev",
+            model="sonnet",
         )
         started = time.perf_counter()
         try:
@@ -241,7 +253,9 @@ class SplashPlayground(App[None]):
         out.extend(Text("") for _ in range(body_rows - len(out)))
         out = out[:body_rows]
         if self.controls:
-            out.extend(self._control_strip(term_cols, ctx.phase, ctx.tier, f"{label} {cols}x{rows}"))
+            out.extend(
+                self._control_strip(term_cols, ctx.phase, ctx.tier, f"{label} {cols}x{rows}")
+            )
         return Group(*out)
 
     def _mock_chrome(self, cols: int) -> list[Text]:
@@ -293,9 +307,21 @@ class SplashPlayground(App[None]):
         else:
             help_line = Text(" ", style="dim")
             for key, what in (
-                ("1-9", "variant"), ("↑↓", "knob"), ("←→", "adjust"), ("0", "reset"), ("r", "replay"),
-                ("x", "exit"), ("t", "type"), ("a", "loop"), ("space", "pause"), (",.", "step"),
-                ("v", "size"), ("c", "chrome"), ("f", "strip"), ("s", "save"), ("q", "quit"),
+                ("1-9", "variant"),
+                ("↑↓", "knob"),
+                ("←→", "adjust"),
+                ("0", "reset"),
+                ("r", "replay"),
+                ("x", "exit"),
+                ("t", "type"),
+                ("a", "loop"),
+                ("space", "pause"),
+                (",.", "step"),
+                ("v", "size"),
+                ("c", "chrome"),
+                ("f", "strip"),
+                ("s", "save"),
+                ("q", "quit"),
             ):
                 help_line.append(key, style="bold")
                 help_line.append(f" {what}  ", style="dim")
@@ -308,9 +334,13 @@ class SplashPlayground(App[None]):
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--variant", default=None)
-    parser.add_argument("--save", type=Path, default=DEFAULT_SAVE, help="settings file (loaded if present)")
+    parser.add_argument(
+        "--save", type=Path, default=DEFAULT_SAVE, help="settings file (loaded if present)"
+    )
     args = parser.parse_args(argv)
     variants = load_variants()
     app = SplashPlayground(variants, args.variant, args.save)

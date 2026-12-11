@@ -976,7 +976,7 @@ async def _finalize_subagent_run(
                 child_name=child_name,
             )
             if child_session is not None and child_session.manager is not None:
-                child_session.manager.release_session(child_session.info.name)
+                child_session.manager.release_session(child_session)
     finally:
         progress.finish(effective_status)
     return result

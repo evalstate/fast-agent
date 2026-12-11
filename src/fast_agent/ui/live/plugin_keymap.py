@@ -279,8 +279,7 @@ def build_plugin_keymap(
             second_norm = seq[1][len("ctrl_") :] if seq[1].startswith("ctrl_") else seq[1]
             if second_norm in reserved_ctrl_x_second:
                 msg = (
-                    f"key {disp} for {slash_cmd} ignored "
-                    f"(conflicts with built-in ^X {second_norm})"
+                    f"key {disp} for {slash_cmd} ignored (conflicts with built-in ^X {second_norm})"
                 )
                 logger.warning(msg)
                 conflicts.append(msg)

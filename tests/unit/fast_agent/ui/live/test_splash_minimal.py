@@ -30,7 +30,12 @@ def _ctx(cols: int, rows: int, at: str, **knobs: float) -> SplashContext:
     else:
         now = float(at)
     return build_context(
-        cols=cols, rows=rows, now=now, timeline=timeline, params=params, version="0.9.24",
+        cols=cols,
+        rows=rows,
+        now=now,
+        timeline=timeline,
+        params=params,
+        version="0.9.24",
         latest_version=str(knobs.get("_latest", "")),
     )
 
@@ -67,8 +72,14 @@ def test_shows_version_and_discovery_key_but_no_update_on_first_run() -> None:
 def test_update_notice_names_the_new_version() -> None:
     params = default_params(VARIANT)
     ctx = build_context(
-        cols=116, rows=50, now=10.0, timeline=SplashTimeline(), params=params,
-        version="0.9.24", latest_version="0.9.30", update_command="uv tool install -U fast-agent-mcp",
+        cols=116,
+        rows=50,
+        now=10.0,
+        timeline=SplashTimeline(),
+        params=params,
+        version="0.9.24",
+        latest_version="0.9.30",
+        update_command="uv tool install -U fast-agent-mcp",
     )
     text = "\n".join(line.plain for line in render_splash(VARIANT, ctx))
     assert "0.9.30 available" in text
@@ -99,7 +110,11 @@ def test_linger_auto_dismisses() -> None:
     params = default_params(VARIANT)
     params.values["linger_s"] = 2
     ctx = build_context(
-        cols=116, rows=50, now=params["enter_s"] + 2 + params["exit_s"] + 0.2,
-        timeline=SplashTimeline(), params=params, version="0.9.24",
+        cols=116,
+        rows=50,
+        now=params["enter_s"] + 2 + params["exit_s"] + 0.2,
+        timeline=SplashTimeline(),
+        params=params,
+        version="0.9.24",
     )
     assert not "".join(line.plain for line in render_splash(VARIANT, ctx)).strip()

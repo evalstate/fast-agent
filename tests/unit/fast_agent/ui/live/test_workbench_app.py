@@ -3728,6 +3728,7 @@ async def test_nav_lowlight_and_multiline_prompt_glyph() -> None:
         await pilot.press("tab")
         await pilot.pause()
         assert len(app.query(".nav-dimmed")) > 0
+        assert app.focused is not None
         assert not app.focused.has_class("nav-dimmed")
 
         # Esc back to composer -> .nav-dimmed cleared
@@ -3739,4 +3740,3 @@ async def test_nav_lowlight_and_multiline_prompt_glyph() -> None:
     session = StreamSession(store=store, reducer=reducer, initial_multiline=True)
     lines = session._build_composer_lines()
     assert any(UNICODE_GLYPHS.prompt_multiline in ln[0] for ln in lines)
-

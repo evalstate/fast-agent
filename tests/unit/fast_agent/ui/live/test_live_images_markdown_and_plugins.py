@@ -352,8 +352,10 @@ def test_live_display_preserves_multiline_citations_with_clickable_urls() -> Non
         if isinstance(it, AssistantProseItem) and it.rich_text is not None
     ]
     assert len(rich_items) == 1
-    ansi = render_text_ansi16(rich_items[0].rich_text)
-    assert "Sources" in rich_items[0].rich_text.plain
+    rich_text = rich_items[0].rich_text
+    assert rich_text is not None
+    ansi = render_text_ansi16(rich_text)
+    assert "Sources" in rich_text.plain
     assert "https://fast-agent.ai/docs\x1b\\" in ansi
 
 

@@ -163,7 +163,9 @@ def hint_columns(palette: Palette, *, gap: int = 5, headings: bool = True) -> li
     return out
 
 
-def hint_block(ctx: SplashContext, *, max_cols: int | None = None, reveal: float | None = None) -> list[Text]:
+def hint_block(
+    ctx: SplashContext, *, max_cols: int | None = None, reveal: float | None = None
+) -> list[Text]:
     """The standard hint block for the current tier / ``hints`` knob, left-aligned as a unit.
 
     ``reveal`` (0..1) staggers a typewriter reveal line by line; default follows ``ctx.visibility``.

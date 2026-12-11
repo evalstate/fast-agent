@@ -341,17 +341,28 @@ CTRL_X_SPECS: tuple[CtrlXSpec, ...] = (
     CtrlXSpec("s", "cycle_service_tier", "tier", "Cycle service tier"),
     CtrlXSpec("d", "clear_attachments", "drop att", "Clear draft attachments"),
     CtrlXSpec("?", "toggle_shortcuts", "all", "Show all shortcuts"),
-    CtrlXSpec("h", "toggle_shortcuts", "help", "Show all shortcuts", strip_visible=False, card_visible=False),
+    CtrlXSpec(
+        "h",
+        "toggle_shortcuts",
+        "help",
+        "Show all shortcuts",
+        strip_visible=False,
+        card_visible=False,
+    ),
     # F-key parity for macOS / Fn-less keyboards
     CtrlXSpec("1", "toggle_shortcuts", "F1", "Shortcuts", strip_visible=False, card_visible=False),
     CtrlXSpec("3", "toggle_disclosure", "F3", "View mode", strip_visible=False, card_visible=False),
     CtrlXSpec("4", "toggle_inspector", "F4", "Inspector", strip_visible=False, card_visible=False),
     CtrlXSpec("5", "cycle_agent", "F5", "Cycle agent", strip_visible=False, card_visible=False),
-    CtrlXSpec("6", "cycle_reasoning", "F6", "Reasoning effort", strip_visible=False, card_visible=False),
+    CtrlXSpec(
+        "6", "cycle_reasoning", "F6", "Reasoning effort", strip_visible=False, card_visible=False
+    ),
     CtrlXSpec("7", "cycle_verbosity", "F7", "Verbosity", strip_visible=False, card_visible=False),
     CtrlXSpec("8", "cycle_web_search", "F8", "Web search", strip_visible=False, card_visible=False),
     CtrlXSpec("9", "cycle_web_fetch", "F9", "Web fetch", strip_visible=False, card_visible=False),
-    CtrlXSpec("0", "clear_attachments", "F10", "Drop attachments", strip_visible=False, card_visible=False),
+    CtrlXSpec(
+        "0", "clear_attachments", "F10", "Drop attachments", strip_visible=False, card_visible=False
+    ),
 )
 
 _CTRL_X_BY_KEY: dict[str, CtrlXSpec] = {spec.key: spec for spec in CTRL_X_SPECS}
@@ -487,7 +498,13 @@ def normalize_ctrl_x_second_key(key: str, character: str | None = None) -> str |
         return _PUNCT_KEY_NAMES[low]
     if len(low) == 1 and low.isascii() and low.isprintable() and not low.isspace():
         return low
-    if character and len(character) == 1 and character.isascii() and character.isprintable() and not character.isspace():
+    if (
+        character
+        and len(character) == 1
+        and character.isascii()
+        and character.isprintable()
+        and not character.isspace()
+    ):
         return character.lower()
     return None
 

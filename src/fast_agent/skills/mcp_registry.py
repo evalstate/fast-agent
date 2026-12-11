@@ -296,9 +296,7 @@ def _partition_valid_skills(
 
     for entry in entries:
         try:
-            skill = _registry_skill(
-                entry, server_name=server_name, server_version=server_version
-            )
+            skill = _registry_skill(entry, server_name=server_name, server_version=server_version)
         except Exception as exc:
             invalid_count += 1
             logger.warning(
@@ -326,7 +324,11 @@ def _partition_valid_skills(
     if invalid_count:
         logger.debug(
             "Filtered invalid MCP skill entries during scan",
-            data={"server": server_name, "invalid_count": invalid_count, "valid_count": len(validated)},
+            data={
+                "server": server_name,
+                "invalid_count": invalid_count,
+                "valid_count": len(validated),
+            },
         )
     return validated
 

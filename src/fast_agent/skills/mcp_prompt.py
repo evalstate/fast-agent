@@ -42,7 +42,7 @@ _HEADER_LINES: Final = (
         f"(supersedes any earlier <{MCP_SKILLS_TAG}> listing)."
     ),
     "These skills live on remote MCP servers, NOT on the local filesystem:",
-    "- Load a skill's instructions with `read_mcp_skill(server=\"<server>\", uri=\"<uri>\")`.",
+    '- Load a skill\'s instructions with `read_mcp_skill(server="<server>", uri="<uri>")`.',
     (
         "- Read relative companion files referenced by a skill with "
         '`read_mcp_skill(server="<server>", uri="<uri>", path="<relative-path>")` '
@@ -115,17 +115,13 @@ def _disambiguate_prefixes(skills: Sequence[McpRegistrySkill]) -> dict[str, str]
         chosen: dict[str, str] | None = None
         for depth in range(1, max_depth + 1):
             candidate = {
-                uri: "/".join(segs[-depth:]) if segs else ""
-                for uri, segs in seg_map.items()
+                uri: "/".join(segs[-depth:]) if segs else "" for uri, segs in seg_map.items()
             }
             if len(set(candidate.values())) == len(candidate) and all(candidate.values()):
                 chosen = candidate
                 break
         if chosen is None:
-            chosen = {
-                uri: "/".join(segs) if segs else uri
-                for uri, segs in seg_map.items()
-            }
+            chosen = {uri: "/".join(segs) if segs else uri for uri, segs in seg_map.items()}
         prefixes.update(chosen)
     return prefixes
 
@@ -254,10 +250,10 @@ def format_mcp_skills_block(
         included = 0
 
         for idx, skill in enumerate(ordered_skills[:limit]):
-            is_local = (
-                (registry.server_name, skill.uri) in local_installed
-                or (display_name, skill.uri) in local_installed
-            )
+            is_local = (registry.server_name, skill.uri) in local_installed or (
+                display_name,
+                skill.uri,
+            ) in local_installed
             skill_xml = _format_skill_xml(
                 skill,
                 prefix=prefixes.get(skill.uri),

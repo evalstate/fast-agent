@@ -1319,7 +1319,9 @@ async def test_compaction_row_aligns_with_machinery_has_no_gap_and_expands_summa
     ]
 
     artifacts = store.copyable_artifacts()
-    assert any(a.label == "compaction summary" and "Context Checkpoint" in a.content for a in artifacts)
+    assert any(
+        a.label == "compaction summary" and "Context Checkpoint" in a.content for a in artifacts
+    )
 
     app = WorkbenchApp(store=store, default_agent="agent", available_agents=["agent"])
     app.disclosure = "minimal"
@@ -1386,7 +1388,9 @@ async def test_compaction_row_aligns_with_machinery_has_no_gap_and_expands_summa
 
 
 @pytest.mark.asyncio
-async def test_compaction_and_whisper_edge_cases_sanitization_wrap_focus_and_midturn_hydration() -> None:
+async def test_compaction_and_whisper_edge_cases_sanitization_wrap_focus_and_midturn_hydration() -> (
+    None
+):
     """Regression coverage for terminal sanitization, error wrapping, non-expandable click focus,
     between-turn placeholder cleanup, and mid-turn checkpoint hydration."""
     from fast_agent.history.compaction import CompactionStrategy, build_summary_message
@@ -1495,4 +1499,3 @@ async def test_compaction_and_whisper_edge_cases_sanitization_wrap_focus_and_mid
     assert turn_items[1].compaction is not None
     assert turn_items[1].compaction.summary_text == "Mid-turn handoff summary."
     assert isinstance(turn_items[2], AssistantProseItem)
-

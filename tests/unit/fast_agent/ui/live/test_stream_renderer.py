@@ -1011,8 +1011,11 @@ def test_long_tail_lazy_serialization_matches_eager_byte_for_byte(
     long_list = "".join(f"- item number {i} with some descriptive text\n" for i in range(120))
 
     class _EagerStreamRenderer(PrimaryStreamRenderer):
-        def _format_active_item_tail(self, item: Any) -> list[Any]:
-            return [self._render_chrome(t) for t in super()._format_active_item_tail(item)]
+        def _format_active_item_tail(self, item: Any, *, extra_link_refs: Any = None) -> list[Any]:
+            return [
+                self._render_chrome(t)
+                for t in super()._format_active_item_tail(item, extra_link_refs=extra_link_refs)
+            ]
 
     for payload in (long_fence, long_list):
         for no_color in (False, True):
@@ -1133,9 +1136,9 @@ async def test_b8_input_chunk_coalesces_multi_key_burst_and_separates_force_repa
     render_calls: list[bool] = []
     orig_render = session.renderer.render
 
-    def _spy_render(*args: Any, **kwargs: Any) -> None:
+    def _spy_render(*args: Any, **kwargs: Any) -> bool:
         render_calls.append(bool(kwargs.get("force", False)))
-        orig_render(*args, **kwargs)
+        return orig_render(*args, **kwargs)
 
     session.renderer.render = _spy_render  # type: ignore[method-assign]
 
@@ -1269,10 +1272,7 @@ def test_b9_incremental_uncommitted_prose_fence_list_table_byte_equivalence(
     doc = (
         "Intro paragraph with **bold** and `code` tokens.\n\n"
         "```python\n"
-        + "".join(
-            f"def compute_{i}(x: int) -> int:\n    return (x + {i}) * 2\n"
-            for i in range(18)
-        )
+        + "".join(f"def compute_{i}(x: int) -> int:\n    return (x + {i}) * 2\n" for i in range(18))
         + "```\n\n"
         + "".join(f"{i}. Ordered item {i} crossing marker width boundary\n" for i in range(1, 14))
         + "\n| Key | Value | Notes |\n| --- | --- | --- |\n"
@@ -1594,7 +1594,9 @@ def test_progressive_prose_finalize_local_image_longer_prefix_does_not_duplicate
     assert "p.png)" not in full_text
 
 
-def test_progressive_prose_replace_prose_rollback_and_shorter_rewrite_preserve_new_content() -> None:
+def test_progressive_prose_replace_prose_rollback_and_shorter_rewrite_preserve_new_content() -> (
+    None
+):
     """§6.1c: `replace_prose` rollback/retry and shorter rewrites must not drop or mid-word split new text."""
     from fast_agent.ui.live.reducer import ActivityReducer
 
@@ -1649,7 +1651,9 @@ def test_progressive_prose_replace_prose_rollback_and_shorter_rewrite_preserve_n
     reducer3.begin_turn("snapshot", agent_name="agent")
     reducer3.append_prose("Stable first paragraph.\n\ndraft v1", agent_name="agent")
     renderer3.render(store3)
-    reducer3.replace_prose("Stable first paragraph.\n\nPolished second paragraph.", agent_name="agent")
+    reducer3.replace_prose(
+        "Stable first paragraph.\n\nPolished second paragraph.", agent_name="agent"
+    )
     reducer3.finalize_prose(None, agent_name="agent")
     reducer3.end_turn(exit_code=0)
     renderer3.flush_sealed(store3)
@@ -1756,14 +1760,15 @@ def test_b9_caches_invalidate_cleanly_on_non_append_replace_prose() -> None:
     assert store_cb.active_turn is not None
     cb_item = next(it for it in store_cb.active_turn.items if isinstance(it, AssistantProseItem))
     cb_fresh = "\n".join(
-        p.text.plain
-        for p in render_item_parts(cb_item, cols=80, no_color=True, show_chevron=False)
+        p.text.plain for p in render_item_parts(cb_item, cols=80, no_color=True, show_chevron=False)
     )
     assert "very_wide_cell │ 3" in cb_fresh
     assert "very_wide_cell │ 3" in "\n".join(vt_cb.non_empty_lines())
 
 
-def test_reference_style_links_defined_in_later_paragraph_or_across_fences_resolve_cleanly() -> None:
+def test_reference_style_links_defined_in_later_paragraph_or_across_fences_resolve_cleanly() -> (
+    None
+):
     """§6.2: Reference links `[text][id]` / `[text][]` resolve across paragraphs and fences without losing URLs."""
     from fast_agent.ui.live.reducer import ActivityReducer
     from fast_agent.ui.live.widgets import AssistantProseWidget
@@ -1898,7 +1903,9 @@ def test_b10_clear_tail_resize_and_exact_col_cursor_interactions() -> None:
     store = SessionActivityStore()
     turn = TurnRecord(turn_id="t1", turn_number=1)
     store.turns.append(turn)
-    prose = AssistantProseItem(item_id="p1", turn_id="t1", markdown_text="streaming line", streaming=True)
+    prose = AssistantProseItem(
+        item_id="p1", turn_id="t1", markdown_text="streaming line", streaming=True
+    )
     store.register_item(turn, prose)
 
     # Exact `cols` (20 cells) soft-wrapped composer line with cursor at EOL above a status bar:
@@ -1916,8 +1923,12 @@ def test_b10_clear_tail_resize_and_exact_col_cursor_interactions() -> None:
     r_diff.clear_tail()
     r_full.clear_tail()
     prose.markdown_text = "after clear_tail"
-    r_diff.render(store, composer_lines=[(f"> ok{CURSOR_MARKER}", False)], status_lines=status, force=False)
-    r_full.render(store, composer_lines=[(f"> ok{CURSOR_MARKER}", False)], status_lines=status, force=True)
+    r_diff.render(
+        store, composer_lines=[(f"> ok{CURSOR_MARKER}", False)], status_lines=status, force=False
+    )
+    r_full.render(
+        store, composer_lines=[(f"> ok{CURSOR_MARKER}", False)], status_lines=status, force=True
+    )
     assert [ln.rstrip() for ln in vt_diff.lines] == [ln.rstrip() for ln in vt_full.lines]
     assert (vt_diff.row, vt_diff.col) == (vt_full.row, vt_full.col)
 
@@ -1952,4 +1963,3 @@ def test_b10_clear_tail_resize_and_exact_col_cursor_interactions() -> None:
     )
     assert [ln.rstrip() for ln in vt_diff.lines] == [ln.rstrip() for ln in vt_full.lines]
     assert (vt_diff.row, vt_diff.col) == (vt_full.row, vt_full.col)
-

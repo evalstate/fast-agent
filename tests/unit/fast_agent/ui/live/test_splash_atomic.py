@@ -20,7 +20,9 @@ SIZES = [(60, 16), (62, 18), (80, 24), (116, 30), (116, 52), (140, 40), (200, 60
 MOMENTS = [(0.0, None), (0.3, None), (0.9, None), (4.0, None), (6.5, None), (8.2, 8.0), (0.7, 0.6)]
 
 
-def _frame(cols: int, rows: int, now: float, exit_at: float | None = None, **knobs: float) -> list[str]:
+def _frame(
+    cols: int, rows: int, now: float, exit_at: float | None = None, **knobs: float
+) -> list[str]:
     params = default_params(VARIANT)
     params.values.update(knobs)
     timeline = SplashTimeline(started_at=0.0, exit_at=exit_at)
@@ -55,7 +57,9 @@ def test_frames_stay_in_bounds(cols: int, rows: int, now: float, exit_at: float 
     assert len(frame) == rows
 
 
-@pytest.mark.parametrize("knob", [knob for knob in VARIANT.knobs if knob.choices], ids=lambda k: k.name)
+@pytest.mark.parametrize(
+    "knob", [knob for knob in VARIANT.knobs if knob.choices], ids=lambda k: k.name
+)
 @pytest.mark.parametrize(("cols", "rows"), [(62, 18), (116, 52)])
 def test_every_choice_renders(knob, cols: int, rows: int) -> None:
     for value in range(len(knob.choices)):
@@ -63,9 +67,13 @@ def test_every_choice_renders(knob, cols: int, rows: int) -> None:
             _frame(cols, rows, now, exit_at, **{knob.name: value})
 
 
-@pytest.mark.parametrize("extreme", [{"scale": 0.5}, {"scale": 1.6}, {"density": 0.0}, {"density": 1.0}, {"hints": 2}])
+@pytest.mark.parametrize(
+    "extreme", [{"scale": 0.5}, {"scale": 1.6}, {"density": 0.0}, {"density": 1.0}, {"hints": 2}]
+)
 @pytest.mark.parametrize(("cols", "rows"), SIZES)
-def test_common_knob_extremes_stay_in_bounds(extreme: dict[str, float], cols: int, rows: int) -> None:
+def test_common_knob_extremes_stay_in_bounds(
+    extreme: dict[str, float], cols: int, rows: int
+) -> None:
     assert _ink(_frame(cols, rows, 4.0, **extreme)) > 0
 
 

@@ -9,7 +9,9 @@ to choose JSON (for .json files) or Markdown-like delimited text otherwise.
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -78,11 +80,20 @@ class HistoryExporter:
             # hand the (potentially multi-MB) file write to a worker thread so
             # per-checkpoint disk latency does not block streaming or the UI.
             json_bytes = to_json_bytes(messages, indent=None if compact else 2)
+            target_path = Path(target)
+            tmp_path = target_path.with_name(f".{target_path.name}.{uuid.uuid4().hex}.tmp")
             cancelled = threading.Event()
             try:
-                await asyncio.to_thread(_write_bytes_cancellable, target, json_bytes, cancelled)
+                await asyncio.to_thread(
+                    _write_bytes_cancellable, str(tmp_path), json_bytes, cancelled
+                )
             except BaseException:
                 cancelled.set()
+                raise
+            try:
+                os.replace(tmp_path, target_path)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
                 raise
         else:
             save_messages(messages, target)

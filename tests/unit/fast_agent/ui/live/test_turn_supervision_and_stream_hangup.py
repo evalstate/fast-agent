@@ -581,3 +581,119 @@ def test_mid_turn_injection_preserves_structured_wake_payload_and_queue_sheet_is
     assert step_drop is not None and not step_drop.done
     assert len(store.queued_inputs) == 1
     assert reducer.pop_next_queued_input() is wake_payload
+
+
+@pytest.mark.asyncio
+async def test_m8_stream_store_notification_during_start_queues_instead_of_parallel_turn() -> None:
+    """M8: Re-entering submit_or_enqueue from a synchronous store listener queues, never runs parallel."""
+    store = SessionActivityStore()
+    buf = io.StringIO()
+    runs: list[str] = []
+    release_first = asyncio.Event()
+    second_done = asyncio.Event()
+
+    async def submit(prompt: Any) -> int:
+        runs.append(str(prompt))
+        if prompt == "first":
+            await release_first.wait()
+        elif prompt == "second":
+            second_done.set()
+        return 0
+
+    stream = StreamSession(
+        store,
+        reducer=ActivityReducer(store),
+        submit_turn=submit,
+        renderer=PrimaryStreamRenderer(buf),
+        output_stream=buf,
+    )
+    stream._running = True
+    stream._suspended_for_overlay = True
+    fired = False
+
+    def listener(_version: int) -> None:
+        nonlocal fired
+        if not fired:
+            fired = True
+            stream.submit_or_enqueue("second")
+
+    unsub = store.subscribe(listener)
+    try:
+        stream.submit_or_enqueue("first")
+        await asyncio.sleep(0)
+        assert runs == ["first"]
+        assert [m.text for m in store.queued_inputs] == ["second"]
+        release_first.set()
+        await asyncio.wait_for(second_done.wait(), timeout=2.0)
+        assert runs == ["first", "second"]
+    finally:
+        unsub()
+        release_first.set()
+
+
+@pytest.mark.asyncio
+async def test_m8_cancel_adopted_turn_before_wrapper_step_cancels_original_and_waits_to_drain() -> (
+    None
+):
+    """M8: Cancelling an adopted turn cancels the original task and drains only after it finishes."""
+    store = SessionActivityStore()
+    buf = io.StringIO()
+    started_next = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    original_done_when_next_started: list[bool] = []
+
+    async def original_turn() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await release_cleanup.wait()
+            raise
+
+    old = asyncio.create_task(original_turn())
+    await asyncio.sleep(0)
+
+    async def submit(_payload: Any) -> int:
+        original_done_when_next_started.append(old.done())
+        started_next.set()
+        return 0
+
+    stream = StreamSession(
+        store,
+        reducer=ActivityReducer(store),
+        submit_turn=submit,
+        renderer=PrimaryStreamRenderer(buf),
+        output_stream=buf,
+    )
+    stream._suspended_for_overlay = True
+    stream._running = True
+    stream.adopt_turn_task(old)
+    stream.submit_or_enqueue("next")
+    assert stream.cancel_active_turn() is True
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    # Original task was cancelled, and next turn has NOT drained while original is still cleaning up.
+    assert old.cancelling() > 0 or old.cancelled()
+    assert not started_next.is_set()
+
+    release_cleanup.set()
+    await asyncio.wait_for(started_next.wait(), timeout=2.0)
+    assert original_done_when_next_started == [True]
+    assert old.done()
+
+
+@pytest.mark.asyncio
+async def test_m8_workbench_teardown_cancels_unadopted_handed_off_task() -> None:
+    """M8: Teardown before mount/adoption still cancels _initial_adopted_turn_task."""
+    from contextlib import suppress
+
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    handed_off = asyncio.create_task(asyncio.Event().wait())
+    await asyncio.sleep(0)
+    app = WorkbenchApp(store=store, reducer=reducer, adopted_turn_task=handed_off)
+    app._begin_shutdown()
+    with suppress(asyncio.CancelledError):
+        await asyncio.wait_for(handed_off, timeout=2.0)
+    assert handed_off.cancelled()

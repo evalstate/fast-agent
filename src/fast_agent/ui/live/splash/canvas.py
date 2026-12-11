@@ -128,7 +128,9 @@ class BrailleCanvas:
             lambda x, y: (x - cx) ** 2 + (y - cy) ** 2 - rr, (cx - r, cy - r, cx + r, cy + r), ink
         )
 
-    def capsule(self, x0: float, y0: float, x1: float, y1: float, r: float, ink: int = ACCENT) -> None:
+    def capsule(
+        self, x0: float, y0: float, x1: float, y1: float, r: float, ink: int = ACCENT
+    ) -> None:
         """Round-capped thick segment (the brand's capsule / soft stroke)."""
         dx, dy = x1 - x0, y1 - y0
         ll = dx * dx + dy * dy
@@ -140,7 +142,9 @@ class BrailleCanvas:
             ex, ey = px - t * dx, py - t * dy
             return ex * ex + ey * ey - rr
 
-        self.fill_sdf(sdf, (min(x0, x1) - r, min(y0, y1) - r, max(x0, x1) + r, max(y0, y1) + r), ink)
+        self.fill_sdf(
+            sdf, (min(x0, x1) - r, min(y0, y1) - r, max(x0, x1) + r, max(y0, y1) + r), ink
+        )
 
     def polyline(self, points: Sequence[Point], r: float, ink: int = ACCENT) -> None:
         """Round-joined, round-capped stroke of half-width ``r`` through ``points``."""

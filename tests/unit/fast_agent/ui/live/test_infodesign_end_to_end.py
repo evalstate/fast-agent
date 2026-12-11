@@ -65,9 +65,7 @@ def _make_turn_usage(
     current_context_tokens: int | None = None,
 ) -> TurnUsage:
     schema = (
-        UsageSchema.ANTHROPIC
-        if provider is Provider.ANTHROPIC
-        else UsageSchema.OPENAI_RESPONSES
+        UsageSchema.ANTHROPIC if provider is Provider.ANTHROPIC else UsageSchema.OPENAI_RESPONSES
     )
     ctx_tok = current_context_tokens if current_context_tokens is not None else prompt_total
     return TurnUsage(
@@ -217,7 +215,9 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
     agent = _FakeAgent("lead", context_window=200_000, display=live_disp)
     provider = _FakeProvider(agent)
 
-    usage_tracker_path = Path("/home/ssmith/source/card-packs/plugins/usage-tracker/usage_tracker.py")
+    usage_tracker_path = Path(
+        "/home/ssmith/source/card-packs/plugins/usage-tracker/usage_tracker.py"
+    )
     plugin_specs: tuple[PluginPostUserTurnSpec, ...] = ()
     usage_data_dir = tmp_path / "usage-db"
     plugin_cfg: dict[str, Any] = {}
@@ -289,9 +289,7 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
             _assistant_msg_with_usage("Dispatched reviewer.", [t1_main]),
         ]
     )
-    await app._show_plugin_post_user_turn(
-        "lead", start_indices, session_id=parent.info.name
-    )
+    await app._show_plugin_post_user_turn("lead", start_indices, session_id=parent.info.name)
     _record_turn_usage_hops(reducer, agent, agent_name="lead", start_offset=0)
     reducer.sync_world_from_provider(
         provider,
@@ -416,7 +414,9 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
     assert r1.cost_usd is not None and r2.cost_usd is not None and r2.session_cost_usd is not None
     # Conservation law: Turn 1 delta + Turn 2 delta == cumulative Session total!
     assert (r1.cost_usd + r2.cost_usd) == pytest.approx(r2.session_cost_usd)
-    r2_min_lines = [ln.plain for ln in render_turn_receipt_lines(r2, cols=120, disclosure="minimal")]
+    r2_min_lines = [
+        ln.plain for ln in render_turn_receipt_lines(r2, cols=120, disclosure="minimal")
+    ]
     assert "of ≈$" in r2_min_lines[0]
     assert not r2_min_lines[0].rstrip().endswith("+")
 
@@ -606,7 +606,11 @@ async def test_legacy_usage_tracker_output_is_suppressed_while_preserving_herdr_
         encoding="utf-8",
     )
     handlers = load_plugin_post_user_turn_handlers(
-        (PluginPostUserTurnSpec(plugin_name="usage-tracker", handler=f"{legacy_mod}:on_post_user_turn"),)
+        (
+            PluginPostUserTurnSpec(
+                plugin_name="usage-tracker", handler=f"{legacy_mod}:on_post_user_turn"
+            ),
+        )
     )
     displayed: list[str] = []
     reported_usage: list[str] = []

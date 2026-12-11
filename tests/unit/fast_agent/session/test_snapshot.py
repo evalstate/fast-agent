@@ -162,7 +162,7 @@ class _Agent:
         self.instruction = instruction
         self.config = config
         self.llm = llm
-        self.usage_accumulator = (
+        self.usage_accumulator: UsageAccumulator | None = (
             _UsageAccumulator(usage_summary) if usage_summary is not None else None
         )
         self._attached_mcp_servers = list(attached_mcp_servers or [])

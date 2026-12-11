@@ -173,8 +173,6 @@ def _join_left_right(left: Text, right: Text, *, cols: int) -> Text:
     return _fit_line(out, safe_cols)
 
 
-
-
 _DEFAULT_AGENT_NAMES: frozenset[str] = frozenset({"", "agent", "default", "fast-agent"})
 _REASONING_GAUGE_MAP: dict[str, str] = {
     "none": "⠀",

@@ -11,7 +11,7 @@ import inspect
 import time
 import uuid
 from contextlib import nullcontext, suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, runtime_checkable
 
@@ -264,7 +264,9 @@ def build_live_shortcut_callbacks(
     def _sync() -> None:
         sid, stitle = _current_session_meta(session_manager, harness_session)
         eff_sm = session_manager or (
-            getattr(harness_session, "session_manager", None) if harness_session is not None else None
+            getattr(harness_session, "session_manager", None)
+            if harness_session is not None
+            else None
         )
         reducer.sync_world_from_provider(
             prompt_provider,
@@ -641,6 +643,24 @@ async def idle_cache_and_wake_status_pump(
             report_session_attached(None)
 
 
+@dataclass(frozen=True, slots=True)
+class BoundWakePayload:
+    """Background wake payload bound to the destination agent it was drained from."""
+
+    payload: Any
+    target_agent: str
+
+    def first_text(self) -> str | None:
+        fn = getattr(self.payload, "first_text", None)
+        return fn() if callable(fn) else (self.payload if isinstance(self.payload, str) else None)
+
+    def all_text(self) -> str:
+        fn = getattr(self.payload, "all_text", None)
+        if callable(fn):
+            return str(fn())
+        return self.payload if isinstance(self.payload, str) else str(self.payload)
+
+
 async def background_wake_pump(
     *,
     prompt_provider: Any,
@@ -721,7 +741,7 @@ async def background_wake_pump(
                     content=[block for message in messages for block in message.content],
                 )
             )
-            dispatch_wake_payload(payload)
+            dispatch_wake_payload(BoundWakePayload(payload=payload, target_agent=agent_name))
             await asyncio.sleep(0.1)
     finally:
         if warm_task is not None:
@@ -1247,6 +1267,21 @@ class LiveSessionController:
         is_turn_active_fn: Callable[[], bool] | None = None,
     ) -> int:
         """Execute one live user/wake turn or slash command end-to-end."""
+        target_agent_name = self.current_agent
+        if isinstance(raw_input, BoundWakePayload):
+            target_agent_name = raw_input.target_agent
+            raw_input = raw_input.payload
+            if (
+                self.prompt_provider is not None
+                and _resolve_provider_agent(self.prompt_provider, target_agent_name) is None
+            ):
+                self.reducer.add_notice(
+                    "warning",
+                    f"Discarded background wake for unavailable agent '{target_agent_name}'",
+                )
+                self.store.world.phase = "idle"
+                self.store.notify()
+                return 0
         if isinstance(raw_input, str):
             stripped = raw_input.strip()
             if stripped.startswith(("/", "@", "!")) or (
@@ -1286,7 +1321,7 @@ class LiveSessionController:
                 ) = await resolve_live_turn_input(
                     raw_input,
                     prompt_provider=self.prompt_provider,
-                    agent_name=self.current_agent,
+                    agent_name=target_agent_name,
                 )
                 for w_msg in mention_warnings:
                     self.reducer.add_notice("warning", w_msg)
@@ -1298,13 +1333,13 @@ class LiveSessionController:
 
         self.reducer.begin_turn(
             prompt_label,
-            agent_name=self.current_agent,
+            agent_name=target_agent_name,
             attachments=attachment_labels,
         )
         record_message_images(
             self.reducer,
             send_payload,
-            agent_name=self.current_agent,
+            agent_name=target_agent_name,
             role="user",
         )
         exit_code = 0
@@ -1313,7 +1348,7 @@ class LiveSessionController:
         try:
             if self.send_func is not None:
                 target_agent = (
-                    _resolve_provider_agent(self.prompt_provider, self.current_agent)
+                    _resolve_provider_agent(self.prompt_provider, target_agent_name)
                     if self.prompt_provider is not None
                     else None
                 )
@@ -1325,7 +1360,7 @@ class LiveSessionController:
                 sig = inspect.signature(self.send_func)
                 with input_source:
                     if len(sig.parameters) >= 2:
-                        res = await self.send_func(send_payload, self.current_agent)
+                        res = await self.send_func(send_payload, target_agent_name)
                     else:
                         res = await self.send_func(send_payload)
                 if isinstance(res, str) and res.startswith("▲ **System Error:**"):

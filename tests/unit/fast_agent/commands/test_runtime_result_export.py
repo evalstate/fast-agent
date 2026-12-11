@@ -1791,14 +1791,19 @@ async def test_run_cli_flow_interactive_runner_ctrl_c_retries_silently(
     calls = 0
 
     class _CancelThenReturnApp(_DummyAgentApp):
-        async def interactive(self, **kwargs: Any) -> str:
+        async def interactive(
+            self,
+            agent_name: str | None = None,
+            session_manager: object | None = None,
+            harness_session: object | None = None,
+        ) -> None:
+            del agent_name, session_manager, harness_session
             nonlocal calls
             calls += 1
             self.interactive_calls = calls
             if calls == 1:
                 entered.set()
                 await asyncio.Event().wait()
-            return ""
 
     app = _CancelThenReturnApp(["agent"])
     request = _make_request(result_file=None, message=None)

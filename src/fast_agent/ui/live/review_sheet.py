@@ -334,7 +334,12 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
                 pat_disp = pat if len(pat) <= 32 else f"{pat[:31]}{g.elision}"
                 hint_items.append(action_hint("a", f"always ({pat_disp})"))
             hint_items.extend(
-                [action_hint("n", "deny"), action_hint("r", "note"), scroll_hint(), esc_hint("cancel")]
+                [
+                    action_hint("n", "deny"),
+                    action_hint("r", "note"),
+                    scroll_hint(),
+                    esc_hint("cancel"),
+                ]
             )
         else:
             pat = self._session_pattern_for(focused) if focused is not None else None

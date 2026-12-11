@@ -397,9 +397,7 @@ async def test_skill_sheet_flags_mcp_local_copy_install_as_advanced_and_keeps_in
                 skill_count=1,
             ),
         ),
-        catalog_groups=(
-            CatalogSkillGroup(key="mcp:hf", description="", entries=(mcp_entry,)),
-        ),
+        catalog_groups=(CatalogSkillGroup(key="mcp:hf", description="", entries=(mcp_entry,)),),
         catalog_loaded=True,
     )
 
@@ -594,7 +592,8 @@ async def test_skill_sheet_pre_activation_fetch_and_post_activation_display(tmp_
     from fast_agent.ui.sheet_hints import format_hints_plain
 
     assert "enter fetch & read" in format_hints_plain(sheet_pre.frame().hints)
-    detail_pre = "\n".join(line.plain for line in (sheet_pre.frame().detail.lines if sheet_pre.frame().detail else ()))
+    pre_detail = sheet_pre.frame().detail
+    detail_pre = "\n".join(line.plain for line in (pre_detail.lines if pre_detail else ()))
     assert "press v to fetch" in detail_pre.lower()
 
     step = sheet_pre.handle(TextEvent("v"))
@@ -609,7 +608,9 @@ async def test_skill_sheet_pre_activation_fetch_and_post_activation_display(tmp_
 
     # 2. Post-activation: cached SKILL.md is shown immediately in detail & reader (0 RPC)
     fake_runtime = SimpleNamespace(
-        cached_skill_markdown=lambda srv, uri: "---\nname: api-guide\ndescription: API reference skill\n---\n# Loaded Body\n\nAlready active!",
+        cached_skill_markdown=lambda srv, uri: (
+            "---\nname: api-guide\ndescription: API reference skill\n---\n# Loaded Body\n\nAlready active!"
+        ),
         is_skill_active=lambda srv, uri: True,
     )
     fake_agent = SimpleNamespace(aggregator=SimpleNamespace(mcp_skills=fake_runtime), config=None)
@@ -625,6 +626,7 @@ async def test_skill_sheet_pre_activation_fetch_and_post_activation_display(tmp_
         if d is not None and d.title == "api-guide":
             break
         sheet_post.handle(KeyEvent("down"))
-    detail_post = "\n".join(line.plain for line in (sheet_post.frame().detail.lines if sheet_post.frame().detail else ()))
+    post_detail = sheet_post.frame().detail
+    detail_post = "\n".join(line.plain for line in (post_detail.lines if post_detail else ()))
     assert "Already active!" in detail_post
     assert "fetch & read" not in format_hints_plain(sheet_post.frame().hints)

@@ -17,12 +17,12 @@ Covers:
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from mcp_types import Tool
 
+from fast_agent.a2a.remote_agent import A2ADiagnostics
 from fast_agent.commands.handlers.a2a import A2AAgentSummary
 from fast_agent.commands.tool_summaries import ToolsListing, ToolSummary
 from fast_agent.human_input.tool_review_prompt import (
@@ -35,6 +35,7 @@ from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.aggregator_status import ServerStatus
 from fast_agent.mcp.events_extension import EventDescriptor
 from fast_agent.mcp.oauth_prompt import OAuthCallbackPromptRequest
+from fast_agent.plugins.models import PluginToolCall
 from fast_agent.tools.tool_surface import SurfaceTool, ToolExposure, ToolSurface
 from fast_agent.ui.live.a2a_sheet import A2AAgentSheet
 from fast_agent.ui.live.composer_sheets import HistorySearchSheet, QueueSheet
@@ -162,7 +163,7 @@ def _make_review_sheet(tmp_path: Path) -> ToolReviewSheet:
     long_cmd = " && ".join(f"echo step_{i}" for i in range(1, 40))
     items = (
         ToolReviewItem(
-            call=SimpleNamespace(
+            call=PluginToolCall(
                 id="c1",
                 name="execute",
                 arguments={"command": long_cmd},
@@ -170,7 +171,7 @@ def _make_review_sheet(tmp_path: Path) -> ToolReviewSheet:
             )
         ),
         ToolReviewItem(
-            call=SimpleNamespace(
+            call=PluginToolCall(
                 id="c2",
                 name="read_file",
                 arguments={"path": "README.md"},
@@ -178,7 +179,7 @@ def _make_review_sheet(tmp_path: Path) -> ToolReviewSheet:
             )
         ),
         ToolReviewItem(
-            call=SimpleNamespace(
+            call=PluginToolCall(
                 id="c3",
                 name="write_file",
                 arguments={"path": "out.txt"},
@@ -310,20 +311,35 @@ class _DummyEventsManager:
     def subscriptions(self) -> list[Any]:
         return []
 
-    def can_push(self, _server: str) -> bool:
+    def can_push(self, server_name: str) -> bool:
+        del server_name
         return True
 
-    async def subscribe(self, **_kwargs: Any) -> Any:
+    async def subscribe(
+        self,
+        server_name: str,
+        name: str,
+        arguments: dict[str, object] | None = None,
+        *,
+        wake: bool = False,
+        once: bool = False,
+        min_poll_ms: int | None = None,
+        origin: Any = "user",
+    ) -> Any:
+        del server_name, name, arguments, wake, once, min_poll_ms, origin
         return None
 
-    async def unsubscribe(self, _key: str) -> bool:
+    async def unsubscribe(self, key: str) -> bool:
+        del key
         return True
 
-    async def set_wake(self, _key: str, _wake: bool) -> bool:
+    async def set_wake(self, key: str, wake: bool) -> bool:
+        del key, wake
         return True
 
-    def trigger_poll(self, _key: str) -> None:
-        return None
+    def poll_now(self, key: str) -> bool:
+        del key
+        return True
 
 
 def _make_events_sheet() -> EventsPickerSheet:
@@ -333,7 +349,7 @@ def _make_events_sheet() -> EventsPickerSheet:
         delivery=("push",),
     )
     return EventsPickerSheet(
-        manager=_DummyEventsManager(),  # type: ignore[arg-type]
+        manager=_DummyEventsManager(),
         descriptors_by_server={"github": [desc]},
     )
 
@@ -348,7 +364,7 @@ def _make_mcp_sheet() -> McpServerSheet:
         call_counts={"tools/call": 5, "tools/list": 1},
         ping_ok_count=1,
         ping_fail_count=0,
-        last_activity=datetime.now(timezone.utc),
+        last_call_at=datetime.now(timezone.utc),
     )
     return McpServerSheet({"github": status})
 
@@ -374,7 +390,16 @@ def _make_a2a_sheet() -> A2AAgentSheet:
         pending_task_ids=(),
         interfaces=(),
         skills_summary=("search",),
-        raw_diagnostics=SimpleNamespace(),  # type: ignore[arg-type]
+        raw_diagnostics=A2ADiagnostics(
+            url="https://agents.example.com/research",
+            transport="JSONRPC",
+            remote_name="Researcher",
+            context_id=None,
+            current_task_id=None,
+            last_task_state=None,
+            last_event_kind=None,
+            selected_transport_class="JsonRpcTransport",
+        ),
     )
     return A2AAgentSheet([summary])
 
@@ -421,8 +446,10 @@ def test_textual_key_to_input_event_maps_detail_scroll_and_f1(
     textual_key: str,
     expected_name: str,
 ) -> None:
-    fake_ev = SimpleNamespace(key=textual_key, is_printable=False, character=None)
-    result = textual_key_to_input_event(fake_ev)  # type: ignore[arg-type]
+    from textual.events import Key
+
+    fake_ev = Key(textual_key, None)
+    result = textual_key_to_input_event(fake_ev)
     assert result == KeyEvent(expected_name)
 
 

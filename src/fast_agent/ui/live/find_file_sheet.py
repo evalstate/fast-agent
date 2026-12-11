@@ -13,6 +13,7 @@ from rich.text import Text
 
 from fast_agent.ui.live.sheet_host import (
     FilterListNav,
+    FilterListNavMixin,
     InputEvent,
     KeyEvent,
     PasteEvent,
@@ -215,7 +216,7 @@ def _build_file_preview(
     return (tuple(out), " · ".join(meta_parts))
 
 
-class FindFileSheet:
+class FindFileSheet(FilterListNavMixin):
     """Interactive ``Ctrl+P`` workspace fuzzy file finder implementing ``InteractiveSheet``."""
 
     def __init__(
@@ -236,30 +237,6 @@ class FindFileSheet:
         self._matches: list[PathMatch] = []
         self._preview_cache: tuple[str, tuple[Text, ...], str] | None = None
         self._requery()
-
-    @property
-    def _query(self) -> str:
-        return self._nav.query
-
-    @_query.setter
-    def _query(self, value: str) -> None:
-        self._nav.query = value
-
-    @property
-    def _cursor(self) -> int:
-        return self._nav.cursor
-
-    @_cursor.setter
-    def _cursor(self, value: int) -> None:
-        self._nav.cursor = value
-
-    @property
-    def _detail_scroll(self) -> int:
-        return self._nav.detail_scroll
-
-    @_detail_scroll.setter
-    def _detail_scroll(self, value: int) -> None:
-        self._nav.detail_scroll = value
 
     @property
     def query(self) -> str:

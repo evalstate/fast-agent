@@ -646,6 +646,7 @@ def test_assistant_prose_plain_text_mirrors_markdown_text() -> None:
     reducer.begin_turn("prose test")
 
     item = reducer.append_prose("Hello ")
+    assert item is not None
     assert item.markdown_text == "Hello "
     assert item.plain_text == "Hello "
 

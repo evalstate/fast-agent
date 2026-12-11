@@ -14,6 +14,7 @@ from fast_agent.skills.source_resolver import MCP_REGISTRY_PREFIX
 from fast_agent.ui.live.clipboard import copy_text_with_fallback_file
 from fast_agent.ui.live.sheet_host import (
     FilterListNav,
+    FilterListNavMixin,
     InputEvent,
     KeyEvent,
     PasteEvent,
@@ -156,7 +157,7 @@ def _installed_trail(entry: InstalledSkillEntry) -> str:
     return ""
 
 
-class SkillCapabilitySheet:
+class SkillCapabilitySheet(FilterListNavMixin):
     """Interactive three-tab capability sheet for ``/skills``."""
 
     def __init__(
@@ -238,38 +239,6 @@ class SkillCapabilitySheet:
         self._status_kind: Literal["info", "warning", "error"] = "info"
 
         self._nav.cursor = self._first_leaf_index(self._build_nodes())
-
-    @property
-    def _query(self) -> str:
-        return self._nav.query
-
-    @_query.setter
-    def _query(self, value: str) -> None:
-        self._nav.query = value
-
-    @property
-    def _cursor(self) -> int:
-        return self._nav.cursor
-
-    @_cursor.setter
-    def _cursor(self, value: int) -> None:
-        self._nav.cursor = value
-
-    @property
-    def _detail_scroll(self) -> int:
-        return self._nav.detail_scroll
-
-    @_detail_scroll.setter
-    def _detail_scroll(self, value: int) -> None:
-        self._nav.detail_scroll = value
-
-    @property
-    def _focus(self) -> Literal["filter", "list"]:
-        return self._nav.focus
-
-    @_focus.setter
-    def _focus(self, value: Literal["filter", "list"]) -> None:
-        self._nav.focus = value
 
     @property
     def model(self) -> SkillCapabilityModel:

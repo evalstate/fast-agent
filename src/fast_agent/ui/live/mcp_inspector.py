@@ -35,10 +35,12 @@ from fast_agent.utils.text import strip_casefold
 from fast_agent.utils.time import format_compact_duration, format_two_unit_duration
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
+
+    from rich.style import Style
 
     from fast_agent.mcp.aggregator_status import ServerStatus
-    from fast_agent.mcp.transport_tracking import ChannelSnapshot
+    from fast_agent.mcp.transport_tracking import ChannelSnapshot, TransportSnapshot
     from fast_agent.ui.mcp_display import _ChannelSummaryEntry
 
 
@@ -408,7 +410,9 @@ def _render_attention_section(
 ) -> list[Text]:
     if not items:
         return []
-    lines: list[Text] = [_section_rule("attention", sym=sym, no_color=no_color, col_width=col_width)]
+    lines: list[Text] = [
+        _section_rule("attention", sym=sym, no_color=no_color, col_width=col_width)
+    ]
     muted_s = resolve_style("muted", no_color=no_color)
     text_s = resolve_style("text", no_color=no_color)
     tag_w = max(8, min(12, max(len(t) for _, t, _ in items))) if col_width > INSPECT_WIDTH else 0
@@ -449,11 +453,19 @@ def _render_connection_section(
     no_color: bool,
     col_width: int = INSPECT_WIDTH,
 ) -> list[Text]:
-    lines: list[Text] = [_section_rule("connection", sym=sym, no_color=no_color, col_width=col_width)]
+    lines: list[Text] = [
+        _section_rule("connection", sym=sym, no_color=no_color, col_width=col_width)
+    ]
 
     srv_name = status.implementation_name or status.server_name or server_name
-    srv_label = f"{srv_name} {status.implementation_version}" if status.implementation_version else srv_name
-    lines.extend(_kv_wrapped("server", srv_label, no_color=no_color, value_slot="strong", col_width=col_width))
+    srv_label = (
+        f"{srv_name} {status.implementation_version}" if status.implementation_version else srv_name
+    )
+    lines.extend(
+        _kv_wrapped(
+            "server", srv_label, no_color=no_color, value_slot="strong", col_width=col_width
+        )
+    )
 
     if status.client_info_name or status.spoofing_enabled:
         cli_parts: list[tuple[str, str]] = []
@@ -481,18 +493,32 @@ def _render_connection_section(
         if not status.session_id:
             lines.extend(
                 _kv_wrapped(
-                    "session", "none", no_color=no_color, value_slot="state.warn_dim", col_width=col_width
+                    "session",
+                    "none",
+                    no_color=no_color,
+                    value_slot="state.warn_dim",
+                    col_width=col_width,
                 )
             )
         elif status.session_id == "local":
             lines.extend(
-                _kv_wrapped("session", "local", no_color=no_color, value_slot="role.peer", col_width=col_width)
+                _kv_wrapped(
+                    "session",
+                    "local",
+                    no_color=no_color,
+                    value_slot="role.peer",
+                    col_width=col_width,
+                )
             )
         else:
             short_sid = _truncate_middle(status.session_id, max_length=23, edge_length=10)
             lines.extend(
                 _kv_wrapped(
-                    "session", short_sid, no_color=no_color, value_slot="state.ok_tick", col_width=col_width
+                    "session",
+                    short_sid,
+                    no_color=no_color,
+                    value_slot="state.ok_tick",
+                    col_width=col_width,
                 )
             )
 
@@ -611,6 +637,74 @@ def _timeline_buckets_text(
     return out
 
 
+def _append_channel_legend_and_callouts(
+    lines: list[Text],
+    *,
+    entries: Sequence[_ChannelSummaryEntry],
+    snap: TransportSnapshot | None,
+    has_any_buckets: bool,
+    is_stdio: bool,
+    show_ping: bool,
+    seen_kinds: set[str],
+    sym: _ChannelSymbols,
+    muted_s: Style,
+    no_color: bool,
+    col_width: int,
+    show_direction_hint: bool = False,
+    blank_before_callouts: bool = True,
+) -> None:
+    if has_any_buckets:
+        legend = Text()
+        legend.append("  ", style=muted_s)
+        if is_stdio:
+            legend_items: list[tuple[str, str, str]] = [
+                (sym.stdio_act, "state.ok_tick", "activity"),
+                (sym.idle, "code.edge", "idle"),
+            ]
+        else:
+            legend_items = [
+                (sym.req, "mcp.req", "req"),
+                (sym.resp, "mcp.resp", "resp"),
+                (sym.notif, "mcp.notif", "notif"),
+            ]
+            if show_ping and "ping" in seen_kinds:
+                legend_items.append((sym.ping, "mcp.ping", "ping"))
+            if "error" in seen_kinds:
+                legend_items.append((sym.err, "state.critical", "err"))
+            legend_items.append((sym.idle, "code.edge", "idle"))
+        for idx, (lg_sym, lg_slot, lg_name) in enumerate(legend_items):
+            if idx > 0:
+                legend.append("  ", style=muted_s)
+            legend.append(lg_sym, style=resolve_style(lg_slot, no_color=no_color))
+            legend.append(f" {lg_name}", style=muted_s)
+        if show_direction_hint and not is_stdio:
+            legend.append(
+                f"    {sym.in_solid} in  {sym.out_solid} out  {sym.in_hollow}/{sym.out_hollow} inactive",
+                style=muted_s,
+            )
+        lines.append(_clamp_w(legend, col_width))
+
+    callout_items: list[tuple[bool, str, str]] = []
+    for entry in entries:
+        ch_err = _channel_error_entry(entry.label, entry.channel)
+        if ch_err is not None:
+            callout_items.append((True, _short_channel_name(entry.label), ch_err.message))
+    disc = snap.discovery if snap is not None else None
+    if disc is not None and disc.state in {"legacy-fallback", "failed"}:
+        det = disc.detail or "probe failed"
+        if disc.state == "legacy-fallback":
+            det = f"{det}; legacy fallback"
+        callout_items.append((disc.state == "failed", "discovery", det))
+    if callout_items:
+        if blank_before_callouts:
+            lines.append(Text(""))
+        lines.extend(
+            _render_attention_section(
+                callout_items, sym=sym, no_color=no_color, col_width=col_width
+            )[1:]
+        )
+
+
 def _render_channels_section(
     status: ServerStatus,
     *,
@@ -631,7 +725,11 @@ def _render_channels_section(
         _TIMELINE_BUCKETS if col_width <= INSPECT_WIDTH else 20
     )
     if col_width >= 60:
-        bucket_count = _TIMELINE_BUCKETS if col_width <= INSPECT_WIDTH else min(_TIMELINE_BUCKETS, max(8, raw_max))
+        bucket_count = (
+            _TIMELINE_BUCKETS
+            if col_width <= INSPECT_WIDTH
+            else min(_TIMELINE_BUCKETS, max(8, raw_max))
+        )
         lbl_w = 11
     elif col_width >= 50:
         bucket_count = min(16, max(8, raw_max))
@@ -741,51 +839,21 @@ def _render_channels_section(
                 row.append(f"{rq:>5} {rs:>5} {nt:>5}", style=text_s)
         lines.append(_clamp_w(row, col_width))
 
-    if has_any_buckets:
-        legend = Text()
-        legend.append("  ", style=muted_s)
-        if is_stdio:
-            legend_items: list[tuple[str, str, str]] = [
-                (sym.stdio_act, "state.ok_tick", "activity"),
-                (sym.idle, "code.edge", "idle"),
-            ]
-        else:
-            legend_items = [
-                (sym.req, "mcp.req", "req"),
-                (sym.resp, "mcp.resp", "resp"),
-                (sym.notif, "mcp.notif", "notif"),
-            ]
-            if show_ping and "ping" in seen_kinds:
-                legend_items.append((sym.ping, "mcp.ping", "ping"))
-            if "error" in seen_kinds:
-                legend_items.append((sym.err, "state.critical", "err"))
-            legend_items.append((sym.idle, "code.edge", "idle"))
-        for idx, (lg_sym, lg_slot, lg_name) in enumerate(legend_items):
-            if idx > 0:
-                legend.append("  ", style=muted_s)
-            legend.append(lg_sym, style=resolve_style(lg_slot, no_color=no_color))
-            legend.append(f" {lg_name}", style=muted_s)
-        lines.append(_clamp_w(legend, col_width))
-
-    callout_items: list[tuple[bool, str, str]] = []
-    for entry in entries:
-        ch_err = _channel_error_entry(entry.label, entry.channel)
-        if ch_err is not None:
-            callout_items.append((True, _short_channel_name(entry.label), ch_err.message))
-    disc = snap.discovery if snap is not None else None
-    if disc is not None and disc.state in {"legacy-fallback", "failed"}:
-        det = disc.detail or "probe failed"
-        if disc.state == "legacy-fallback":
-            det = f"{det}; legacy fallback"
-        callout_items.append((disc.state == "failed", "discovery", det))
-    if callout_items:
-        if has_any_buckets:
-            lines.append(Text(""))
-        lines.extend(
-            _render_attention_section(
-                callout_items, sym=sym, no_color=no_color, col_width=col_width
-            )[1:]
-        )
+    _append_channel_legend_and_callouts(
+        lines,
+        entries=entries,
+        snap=snap,
+        has_any_buckets=has_any_buckets,
+        is_stdio=is_stdio,
+        show_ping=show_ping,
+        seen_kinds=seen_kinds,
+        sym=sym,
+        muted_s=muted_s,
+        no_color=no_color,
+        col_width=col_width,
+        show_direction_hint=False,
+        blank_before_callouts=has_any_buckets,
+    )
 
     return lines
 
@@ -818,7 +886,11 @@ def _render_activity_section(
         ordered = sorted(status.call_counts.items(), key=lambda kv: (-kv[1], kv[0]))
         max_name_w = min(20, max(len(m) for m, _ in ordered))
         for method_name, count in ordered:
-            m_disp = method_name if len(method_name) <= max_name_w else f"{method_name[: max_name_w - 1]}…"
+            m_disp = (
+                method_name
+                if len(method_name) <= max_name_w
+                else f"{method_name[: max_name_w - 1]}…"
+            )
             ln = Text()
             ln.append(_CONT_INDENT, style=muted_s)
             ln.append(f"{m_disp:<{max_name_w}}  ", style=muted_s)
@@ -852,7 +924,10 @@ def _render_activity_section(
             ping_parts.append((m_str, "state.attention" if misses > 0 else "muted"))
             if status.ping_ok_count is not None or status.ping_fail_count is not None:
                 ping_parts.append(
-                    (f"{status.ping_ok_count or 0} ok / {status.ping_fail_count or 0} fail", "muted")
+                    (
+                        f"{status.ping_ok_count or 0} ok / {status.ping_fail_count or 0} fail",
+                        "muted",
+                    )
                 )
         body.extend(_kv_parts("ping", ping_parts, no_color=no_color, col_width=col_width))
 
@@ -1013,11 +1088,7 @@ def _build_capability_groups(
 
     skills_qual = ""
     if status.mcp_skills_enabled:
-        skills_qual = (
-            "live · directoryRead"
-            if server_supports_directory_read(sc)
-            else "live"
-        )
+        skills_qual = "live · directoryRead" if server_supports_directory_read(sc) else "live"
 
     server_caps = [
         _CapEntry(
@@ -1512,7 +1583,9 @@ def _render_connection_view_section(
     cols: int,
     col_width: int,
 ) -> list[Text]:
-    lines: list[Text] = [_section_rule("connection", sym=sym, no_color=no_color, col_width=col_width)]
+    lines: list[Text] = [
+        _section_rule("connection", sym=sym, no_color=no_color, col_width=col_width)
+    ]
     two_col = cols >= 88
     gap_w = len(_COLUMN_GAP)
     if two_col:
@@ -1540,18 +1613,26 @@ def _render_connection_view_section(
     elif status.transport:
         left_kv.extend(
             _kv_wrapped(
-                "transport", status.transport, no_color=no_color, value_slot="text", col_width=left_w
+                "transport",
+                status.transport,
+                no_color=no_color,
+                value_slot="text",
+                col_width=left_w,
             )
         )
     if status.client_info_name:
         cli_label = " ".join(p for p in (status.client_info_name, status.client_info_version) if p)
         if cli_label:
             left_kv.extend(
-                _kv_wrapped("client", cli_label, no_color=no_color, value_slot="text", col_width=left_w)
+                _kv_wrapped(
+                    "client", cli_label, no_color=no_color, value_slot="text", col_width=left_w
+                )
             )
     if status.auth_mode:
         left_kv.extend(
-            _kv_wrapped("auth", status.auth_mode, no_color=no_color, value_slot="text", col_width=left_w)
+            _kv_wrapped(
+                "auth", status.auth_mode, no_color=no_color, value_slot="text", col_width=left_w
+            )
         )
 
     right_kv: list[Text] = []
@@ -1569,7 +1650,11 @@ def _render_connection_view_section(
         if not status.session_id:
             right_kv.extend(
                 _kv_wrapped(
-                    "session", "none", no_color=no_color, value_slot="state.warn_dim", col_width=right_w
+                    "session",
+                    "none",
+                    no_color=no_color,
+                    value_slot="state.warn_dim",
+                    col_width=right_w,
                 )
             )
         elif status.session_id == "local":
@@ -1616,7 +1701,11 @@ def _render_connection_view_section(
         cache_slot = "muted" if status.tool_cache_mode in {"off", "bypass"} else "text"
         right_kv.extend(
             _kv_wrapped(
-                "cache", status.tool_cache_mode, no_color=no_color, value_slot=cache_slot, col_width=right_w
+                "cache",
+                status.tool_cache_mode,
+                no_color=no_color,
+                value_slot=cache_slot,
+                col_width=right_w,
             )
         )
 
@@ -1901,55 +1990,21 @@ def _render_channels_wide_section(
         row.append(f"  {last_str:>7}", style=muted_s)
         lines.append(_clamp_w(row, col_width))
 
-    if has_any_buckets:
-        legend = Text()
-        legend.append("  ", style=muted_s)
-        if is_stdio:
-            legend_items: list[tuple[str, str, str]] = [
-                (sym.stdio_act, "state.ok_tick", "activity"),
-                (sym.idle, "code.edge", "idle"),
-            ]
-        else:
-            legend_items = [
-                (sym.req, "mcp.req", "req"),
-                (sym.resp, "mcp.resp", "resp"),
-                (sym.notif, "mcp.notif", "notif"),
-            ]
-            if show_ping and "ping" in seen_kinds:
-                legend_items.append((sym.ping, "mcp.ping", "ping"))
-            if "error" in seen_kinds:
-                legend_items.append((sym.err, "state.critical", "err"))
-            legend_items.append((sym.idle, "code.edge", "idle"))
-        for idx, (lg_sym, lg_slot, lg_name) in enumerate(legend_items):
-            if idx > 0:
-                legend.append("  ", style=muted_s)
-            legend.append(lg_sym, style=resolve_style(lg_slot, no_color=no_color))
-            legend.append(f" {lg_name}", style=muted_s)
-        if not is_stdio:
-            legend.append(
-                f"    {sym.in_solid} in  {sym.out_solid} out  {sym.in_hollow}/{sym.out_hollow} inactive",
-                style=muted_s,
-            )
-        lines.append(_clamp_w(legend, col_width))
-
-    callout_items: list[tuple[bool, str, str]] = []
-    for entry in entries:
-        ch_err = _channel_error_entry(entry.label, entry.channel)
-        if ch_err is not None:
-            callout_items.append((True, _short_channel_name(entry.label), ch_err.message))
-    disc = snap.discovery if snap is not None else None
-    if disc is not None and disc.state in {"legacy-fallback", "failed"}:
-        det = disc.detail or "probe failed"
-        if disc.state == "legacy-fallback":
-            det = f"{det}; legacy fallback"
-        callout_items.append((disc.state == "failed", "discovery", det))
-    if callout_items:
-        lines.append(Text(""))
-        lines.extend(
-            _render_attention_section(
-                callout_items, sym=sym, no_color=no_color, col_width=col_width
-            )[1:]
-        )
+    _append_channel_legend_and_callouts(
+        lines,
+        entries=entries,
+        snap=snap,
+        has_any_buckets=has_any_buckets,
+        is_stdio=is_stdio,
+        show_ping=show_ping,
+        seen_kinds=seen_kinds,
+        sym=sym,
+        muted_s=muted_s,
+        no_color=no_color,
+        col_width=col_width,
+        show_direction_hint=True,
+        blank_before_callouts=True,
+    )
 
     return lines
 
@@ -2041,9 +2096,7 @@ def _render_activity_table_section(
 
     if status.call_counts and total_calls > 0:
         ordered = sorted(status.call_counts.items(), key=lambda kv: (-kv[1], kv[0]))
-        method_rows = [
-            (m_name, cnt, round(cnt * 100 / total_calls)) for m_name, cnt in ordered
-        ]
+        method_rows = [(m_name, cnt, round(cnt * 100 / total_calls)) for m_name, cnt in ordered]
         if cols >= 88 and len(method_rows) >= 2:
             gutter = "      "
             usable = col_width - len(gutter)
@@ -2175,7 +2228,9 @@ def _render_activity_table_section(
             if tk.input_required_count:
                 sub_modes.append(f"{tk.input_required_count} input")
             tk_active = (
-                f"{tk.active_count} ({', '.join(sub_modes)})" if sub_modes else str(tk.active_count),
+                f"{tk.active_count} ({', '.join(sub_modes)})"
+                if sub_modes
+                else str(tk.active_count),
                 "text",
             )
         else:
@@ -2218,8 +2273,12 @@ def _render_activity_table_section(
             for s_name, (st_t, st_s), (ac_t, ac_s), (pr_t, pr_s), (is_t, is_s) in sub_rows:
                 r_ln = Text()
                 r_ln.append(f"  {s_name:<{sub_w}}  ", style=text_s)
-                r_ln.append(f"{st_t[:st_w]:<{st_w}}  ", style=resolve_style(st_s, no_color=no_color))
-                r_ln.append(f"{ac_t[:act_w]:<{act_w}}  ", style=resolve_style(ac_s, no_color=no_color))
+                r_ln.append(
+                    f"{st_t[:st_w]:<{st_w}}  ", style=resolve_style(st_s, no_color=no_color)
+                )
+                r_ln.append(
+                    f"{ac_t[:act_w]:<{act_w}}  ", style=resolve_style(ac_s, no_color=no_color)
+                )
                 r_ln.append(
                     f"{pr_t[:proc_w]:<{proc_w}}  ", style=resolve_style(pr_s, no_color=no_color)
                 )
@@ -2322,6 +2381,7 @@ def build_mcp_view_lines(
         )
     )
     return tuple(out)
+
 
 def build_mcp_inspection(
     server_name: str,

@@ -81,7 +81,7 @@ class _FakeServer:
         *,
         display_name: str | None = None,
         directory_read: bool = False,
-        list_pages: dict[str | None, ListSkillsResult] | None = None,
+        list_pages: dict[str | None, ListSkillsResult | BaseException] | None = None,
         skills_by_uri: dict[str, SkillEntry] | None = None,
         resources: dict[str, tuple[bytes | str, str | None]] | None = None,
         stale_resources: dict[str, tuple[bytes | str, str | None]] | None = None,
@@ -90,13 +90,15 @@ class _FakeServer:
     ) -> None:
         self.display_name = display_name
         self.directory_read = directory_read
-        self.list_pages = list_pages or {None: ListSkillsResult(skills=[])}
+        self.list_pages: dict[str | None, ListSkillsResult | BaseException] = list_pages or {
+            None: ListSkillsResult(skills=[])
+        }
         self.skills_by_uri = skills_by_uri or {}
         self.resources = resources or {}
         self.stale_resources = stale_resources or {}
         self.directory_pages = directory_pages or {}
         self.skills_capable = skills_capable
-        self.calls: list[tuple[str, Any]] = []
+        self.calls: list[tuple[Any, ...]] = []
 
     def capabilities(self) -> ServerCapabilities:
         if not self.skills_capable:
@@ -151,7 +153,10 @@ class _FakeAggregator:
     async def list_skills(self, server_name: str, cursor: str | None) -> ListSkillsResult:
         server = self._servers[self._resolve_server_key(server_name)]
         server.calls.append(("skills/list", cursor))
-        return server.list_pages[cursor]
+        page = server.list_pages[cursor]
+        if isinstance(page, BaseException):
+            raise page
+        return page
 
     async def get_skill(self, uri: str, server_name: str) -> GetSkillResult:
         server = self._servers[self._resolve_server_key(server_name)]
@@ -435,7 +440,9 @@ async def test_dynamic_skill_verifies_frontmatter_and_lists_via_paginated_read_d
         directory_pages={
             (base_dir, None): ReadResourceDirectoryResult(
                 resources=[
-                    Resource(uri=f"{base_dir}/SKILL.md", name="SKILL.md", mime_type="text/markdown"),
+                    Resource(
+                        uri=f"{base_dir}/SKILL.md", name="SKILL.md", mime_type="text/markdown"
+                    ),
                     Resource(uri=f"{base_dir}/refs", name="refs", mime_type="inode/directory"),
                 ],
                 next_cursor="p2",
@@ -513,7 +520,9 @@ async def test_utf8_codepoint_safe_chunking_and_lru_zero_rpc_second_chunk() -> N
     assert len(read_calls) == 1
 
     # Direct helper edge case: max_bytes smaller than a single 4-byte character still makes progress.
-    chunk, ret_bytes, next_off, trunc = slice_utf8_bytes("😀a".encode("utf-8"), offset=0, max_bytes=2)
+    chunk, ret_bytes, next_off, trunc = slice_utf8_bytes(
+        "😀a".encode("utf-8"), offset=0, max_bytes=2
+    )
     assert chunk == "😀"
     assert ret_bytes == 4
     assert next_off == 4
@@ -741,9 +750,7 @@ async def test_ttl_expiration_and_mark_stale_refresh() -> None:
 @pytest.mark.asyncio
 async def test_byte_cache_hit_verifies_current_size_and_frontmatter() -> None:
     md_text = "---\nname: alpha\ndescription: v1\n---\nHello\n"
-    entry_v1, files = _entry(
-        "alpha", md_text, frontmatter={"name": "alpha", "description": "v1"}
-    )
+    entry_v1, files = _entry("alpha", md_text, frontmatter={"name": "alpha", "description": "v1"})
     server = _FakeServer(
         list_pages={None: ListSkillsResult(skills=[entry_v1])},
         resources={k: (v, "text/markdown") for k, v in files.items()},
@@ -778,12 +785,8 @@ async def test_byte_cache_hit_verifies_current_size_and_frontmatter() -> None:
 async def test_fresh_top_level_reload_picks_up_refreshed_listed_version() -> None:
     v1_text = "---\nname: alpha\ndescription: v1\n---\nVersion 1\n"
     v2_text = "---\nname: alpha\ndescription: v2\n---\nVersion 2\n"
-    entry_v1, res_v1 = _entry(
-        "alpha", v1_text, frontmatter={"name": "alpha", "description": "v1"}
-    )
-    entry_v2, res_v2 = _entry(
-        "alpha", v2_text, frontmatter={"name": "alpha", "description": "v2"}
-    )
+    entry_v1, res_v1 = _entry("alpha", v1_text, frontmatter={"name": "alpha", "description": "v1"})
+    entry_v2, res_v2 = _entry("alpha", v2_text, frontmatter={"name": "alpha", "description": "v2"})
     server = _FakeServer(
         list_pages={None: ListSkillsResult(skills=[entry_v1])},
         resources={k: (v, "text/markdown") for k, v in res_v1.items()},
@@ -813,7 +816,7 @@ async def test_failed_refresh_preserves_last_good_catalog_and_recovers() -> None
     assert [s.uri for s in agg._mcp_skill_registries["s1"].skills] == [v1.uri]
 
     # Simulate transient skills/list outage on refresh.
-    server.list_pages[None] = RuntimeError("temporary 503")  # type: ignore[assignment]
+    server.list_pages[None] = RuntimeError("temporary 503")
     agg.mcp_skills.mark_stale("s1")
     await agg.mcp_skills.ensure_fresh_registries()
     # Healthy catalog must NOT be wiped to empty.
