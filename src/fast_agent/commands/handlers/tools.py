@@ -260,6 +260,9 @@ def _append_context(line: Text, summary: ToolSummary) -> None:
     if summary.deferred:
         line.append(f" {format_token_estimate(summary.stub_tokens)} on demand", style="dim")
         return
+    if summary.late:
+        line.append(f" {format_token_estimate(summary.stub_tokens)} late", style="dim")
+        return
     if summary.context_tokens is not None:
         line.append(f" {format_token_estimate(summary.context_tokens)}", style="dim")
     if summary.large:

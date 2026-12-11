@@ -568,6 +568,11 @@ class ToolCapabilitySheet(FilterListNavMixin):
                 style=text_s,
             )
         ]
+        if group.kind == "builtin":
+            lines.append(Text(""))
+            lines.append(
+                Text("Use /image-gen to configure built-in image generation tools.", style=muted_s)
+            )
         return SheetDetail(
             lines=tuple(lines),
             title=group.key,

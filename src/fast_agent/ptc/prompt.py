@@ -276,7 +276,8 @@ def render_instructions(
     type_check: bool,
 ) -> str:
     """Render the prose instructions section of ``exec_sandbox``."""
-    shared = ", ".join(f"`{name}`" for name in catalog.shared_functions)
+    upfront_names = {function.python_name for function in catalog.upfront}
+    shared = ", ".join(f"`{name}`" for name in catalog.shared_functions if name in upfront_names)
     shell = catalog.shell_function
     return _INSTRUCTIONS.format(
         output_limit=f"{max(1, round(result_byte_limit / 1000))} KB",

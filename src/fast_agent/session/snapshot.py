@@ -219,6 +219,8 @@ class SessionAgentSnapshot(BaseModel):
     ptc_bindings: PtcBindings | None = None
     # Whether the session used programmatic tool calling; resumed sessions keep it.
     ptc_enabled: bool | None = None
+    # Image generation chosen at runtime (/image-gen): a model spec or "off"; None if never changed.
+    image_gen: str | None = None
     resolved_prompt: str | None = None
     model: str | None = None
     model_spec: str | None = None
@@ -369,6 +371,21 @@ class PtcSettingProvider(Protocol):
 
     @property
     def ptc_enabled(self) -> bool | None: ...
+
+
+@runtime_checkable
+class ImageGenSettingProvider(Protocol):
+    """An agent whose runtime image generation choice is saved with its session."""
+
+    @property
+    def image_gen_override(self) -> str | None: ...
+
+
+@runtime_checkable
+class ImageGenSessionAgent(ImageGenSettingProvider, Protocol):
+    """An agent that resumes a session's runtime image generation choice."""
+
+    def set_image_gen(self, spec: str | None) -> object: ...
 
 
 @runtime_checkable
@@ -912,6 +929,11 @@ def _capture_agent_snapshot(
             agent.ptc_enabled
             if isinstance(agent, PtcSettingProvider)
             else (existing_snapshot.ptc_enabled if existing_snapshot is not None else None)
+        ),
+        image_gen=(
+            agent.image_gen_override
+            if isinstance(agent, ImageGenSettingProvider) and agent.image_gen_override is not None
+            else (existing_snapshot.image_gen if existing_snapshot is not None else None)
         ),
         resolved_prompt=resolved_prompt if resolved_prompt is not None else agent.instruction,
         model=(

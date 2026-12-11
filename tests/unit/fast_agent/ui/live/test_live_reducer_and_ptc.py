@@ -666,3 +666,40 @@ def test_assistant_prose_plain_text_mirrors_markdown_text() -> None:
     legacy = AssistantProseItem(item_id="p1", turn_id="t1", plain_text="fallback text")
     assert legacy.markdown_text == "fallback text"
     assert legacy.plain_text == "fallback text"
+
+
+def test_images_from_nested_ptc_calls_are_shown_inline() -> None:
+    from io import BytesIO
+
+    from mcp.types import ImageContent
+    from PIL import Image
+
+    from fast_agent.ui.live.model import ImageBlockItem
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    display = LiveDisplay(store, reducer)
+    display.show_tool_call(
+        "exec_sandbox", {"code": "await generate_image(prompt='fox')"}, tool_call_id="tu-1"
+    )
+    buf = BytesIO()
+    Image.new("RGB", (8, 8), (200, 40, 40)).save(buf, format="PNG")
+    image = ImageContent(
+        type="image", data=base64.b64encode(buf.getvalue()).decode("ascii"), mime_type="image/png"
+    )
+    # call_nested_tool reports built-in tools called from sandbox code like this.
+    display.show_tool_call(
+        "generate_image", {"prompt": "fox"}, tool_call_id="tu-1::ptc-1", source_label="PTC"
+    )
+    display.show_tool_result(
+        CallToolResult(content=[image, TextContent(type="text", text="Saved fox.png")]),
+        name="dev",
+        tool_name="generate_image",
+        tool_call_id="tu-1::ptc-1",
+        timing_ms=10.0,
+        source_label="PTC",
+    )
+
+    [item] = [i for i in store.all_items() if isinstance(i, ImageBlockItem)]
+    assert item.data == buf.getvalue()
+    assert item.metadata == ("Saved fox.png",)

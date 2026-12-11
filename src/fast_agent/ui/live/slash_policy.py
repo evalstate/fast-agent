@@ -42,6 +42,8 @@ _IMMEDIATE_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "/model": frozenset({"switch"}),
     "/models": frozenset({""}),
     "/a2a": frozenset({"", "list", "status", "tasks", "card", "transport"}),
+    "/image-gen": frozenset({""}),
+    "/imagegen": frozenset({""}),
 }
 
 _SKILLS_BARE_ONLY_SUBS: frozenset[str] = frozenset({"", "list", "registry", "source"})

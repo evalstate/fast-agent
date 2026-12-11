@@ -1557,6 +1557,59 @@ def _process_command_completions(
     )
 
 
+def _image_gen_spec_meta(spec: str) -> str:
+    prefix = spec.split(".", 1)[0].lower() if "." in spec else spec.lower()
+    backend_labels = {
+        "codexresponses": "Codex OAuth · image model",
+        "openai": "OpenAI · image model",
+        "xai": "xAI · image model",
+        "google": "Google · image model",
+    }
+    return backend_labels.get(prefix, "image model")
+
+
+def _image_gen_command_completions(
+    _completer: "AgentCompleter",
+    text: str,
+    text_lower: str,
+) -> list[Completion] | None:
+    prefix = next(
+        (
+            candidate
+            for candidate in ("/image-gen ", "/imagegen ")
+            if text_lower.startswith(candidate)
+        ),
+        None,
+    )
+    if prefix is None:
+        return None
+    partial = text[len(prefix) :].lstrip()
+    if " " in partial:
+        return []
+
+    from fast_agent.tools.image_gen import IMAGE_GEN_AUTO_SPEC, KNOWN_IMAGE_GEN_MODELS
+
+    options: dict[str, str] = {
+        IMAGE_GEN_AUTO_SPEC: "Select default image model for active credentials",
+        "off": "Disable built-in image generation tools",
+        "status": "Show current image generation model",
+    }
+    for spec in KNOWN_IMAGE_GEN_MODELS:
+        options[spec] = _image_gen_spec_meta(spec)
+
+    needle = partial.casefold()
+    return [
+        Completion(
+            cand,
+            start_position=-len(partial),
+            display=cand,
+            display_meta=meta,
+        )
+        for cand, meta in options.items()
+        if not needle or starts_with_casefold(cand, partial) or needle in cand.casefold()
+    ]
+
+
 def command_completions(
     completer: "AgentCompleter",
     text: str,
@@ -1568,6 +1621,7 @@ def command_completions(
         ...,
     ] = (
         _help_command_completions,
+        _image_gen_command_completions,
         _process_command_completions,
         _tools_command_completions,
         _history_command_completions,

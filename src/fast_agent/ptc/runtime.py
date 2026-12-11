@@ -280,6 +280,15 @@ class _PrintedOutput:
         return printed
 
 
+@dataclass(frozen=True, slots=True)
+class _DescriptionBaseline:
+    """Upfront stubs captured when ``exec_sandbox`` was first sent in the conversation."""
+
+    stubs: Mapping[str, str]
+    signatures: Mapping[str, str]
+    search_active: bool
+
+
 class ProgrammaticToolRuntime:
     """Owns the Monty pool, a fresh sandbox per run, and the store that runs share."""
 
@@ -299,6 +308,8 @@ class ProgrammaticToolRuntime:
         self._warned_patterns: set[str] = set()
         self._ledger = ledger if ledger is not None else PtcNameLedger()
         self._catalog = PtcCatalog(type_check_stubs=render_stubs({}))
+        self._catalog_built = False
+        self._sent_baseline: _DescriptionBaseline | None = None
         self._direct_shell_tool: str | None = None
         self._tool_format: PtcToolFormat = "json"
         # Shell output guidance in effect: "off" unless sandbox code can run local shell commands.
@@ -400,6 +411,7 @@ class ProgrammaticToolRuntime:
             skills_sources=skills_sources,
             routes=routes or {},
         )
+        self._catalog_built = True
         return [self.tool(), *direct]
 
     def _build_catalog(
@@ -445,6 +457,21 @@ class ProgrammaticToolRuntime:
             and (self.search_forced or extra_stub_bytes > PTC_SEARCH_EXTRA_BYTE_THRESHOLD)
         )
         deferred = frozenset(extras) if search_active else frozenset()
+        baseline = (
+            self._sent_baseline
+            if canonical
+            and self._sent_baseline is not None
+            and self._sent_baseline.search_active == search_active
+            else None
+        )
+        late = (
+            frozenset(
+                name for name in functions if name not in deferred and name not in baseline.stubs
+            )
+            if baseline is not None
+            else frozenset()
+        )
+        excluded = deferred | late
         stubs = render_stubs(functions) + "".join(helper.stubs for helper in active_helpers)
         if search_active:
             stubs += SEARCH_STUBS
@@ -453,6 +480,7 @@ class ProgrammaticToolRuntime:
             tools=tools,
             sources=function_sources,
             deferred=deferred,
+            late=late,
             search_active=search_active,
             roster=(
                 build_roster(
@@ -474,7 +502,7 @@ class ProgrammaticToolRuntime:
                 (
                     function
                     for name, function in functions.items()
-                    if name not in deferred and _returns_shell_output(tools[function.tool_name])
+                    if name not in excluded and _returns_shell_output(tools[function.tool_name])
                 ),
                 None,
             ),
@@ -522,19 +550,21 @@ class ProgrammaticToolRuntime:
             stub = function.stub()
             tokens = estimate_tokens(stub)
             deferred = name in catalog.deferred
+            late = name in catalog.late
             signature = function.signature()
             nested.append(
                 SurfaceTool(
                     tool=catalog.tools[function.tool_name],
                     exposure=ToolExposure.PROGRAMMATIC,
-                    context_tokens=0 if deferred else tokens,
+                    context_tokens=0 if (deferred or late) else tokens,
                     python_name=function.python_name,
                     signature=signature,
                     stub=stub,
                     deferred=deferred,
+                    late=late,
                     stub_tokens=tokens,
                     source=catalog.sources[name],
-                    seen=deferred and signature in seen_signatures,
+                    seen=(deferred or late) and signature in seen_signatures,
                 )
             )
         return ToolSurface(
@@ -632,11 +662,22 @@ class ProgrammaticToolRuntime:
             PTC_VOCABULARY_META: self.vocabulary,
         }
 
+    def _upfront_stub(self, function: PtcFunction) -> str:
+        baseline = self._sent_baseline
+        name = function.python_name
+        if (
+            baseline is not None
+            and baseline.search_active == self._catalog.search_active
+            and baseline.signatures.get(name) == function.signature()
+        ):
+            return baseline.stubs[name]
+        return function.stub()
+
     def tool(self) -> Tool:
         catalog = self._catalog
         stubs = "\n\n".join(
             [
-                *(function.stub() for function in catalog.upfront),
+                *(self._upfront_stub(function) for function in catalog.upfront),
                 *([SEARCH_STUBS.rstrip()] if catalog.search_active else []),
                 STORE_STUBS.rstrip(),
             ]
@@ -835,11 +876,49 @@ class ProgrammaticToolRuntime:
         """Values sandbox code keeps between runs; sessions persist and restore it."""
         return self._store
 
+    def mark_description_sent(self) -> None:
+        """Freeze the upfront function set once ``exec_sandbox`` is sent to the model.
+
+        Functions added later in the conversation stay out of the description (preserving the
+        prompt prefix cache) and are announced via ``<fastagent:tool-definitions>`` instead.
+        A search-mode flip already rebuilds the description, so it captures a new baseline.
+        """
+        if self.vocabulary != 1 or not self._catalog_built:
+            return
+        catalog = self._catalog
+        if (
+            self._sent_baseline is not None
+            and self._sent_baseline.search_active == catalog.search_active
+        ):
+            return
+        self._sent_baseline = _DescriptionBaseline(
+            stubs={function.python_name: function.stub() for function in catalog.upfront},
+            signatures={function.python_name: function.signature() for function in catalog.upfront},
+            search_active=catalog.search_active,
+        )
+
+    def reset_description_baseline(self) -> None:
+        """Allow the next request to capture a fresh ``exec_sandbox`` description baseline."""
+        self._sent_baseline = None
+        if self._catalog.late:
+            catalog = self._catalog
+            shell_function = catalog.shell_function or next(
+                (
+                    function
+                    for name, function in catalog.functions.items()
+                    if name not in catalog.deferred
+                    and _returns_shell_output(catalog.tools[function.tool_name])
+                ),
+                None,
+            )
+            self._catalog = replace(catalog, late=frozenset(), shell_function=shell_function)
+
     def reset_conversation(self) -> None:
         """Forget what earlier runs of this conversation kept: stored values, media and names."""
         self._store.clear()
         self._media.clear()
         self._ledger.clear()
+        self.reset_description_baseline()
         # The tools are unchanged; only names from earlier in the conversation are forgotten.
         self._catalog = replace(self._catalog, retired=frozenset())
 

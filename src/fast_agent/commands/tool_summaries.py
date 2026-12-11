@@ -70,6 +70,8 @@ class ToolSummary:
     large: bool = False
     deferred: bool = False
     """A PTC function left out of the code tool description, found through ``search_tools``."""
+    late: bool = False
+    """A PTC function added after the code tool description was first sent."""
     stub_tokens: int = 0
     source: str | None = None
 
@@ -456,6 +458,7 @@ def _summarize_surface_tool(
     summary.signature = surface_tool.signature
     summary.large = surface_tool.large
     summary.deferred = surface_tool.deferred
+    summary.late = surface_tool.late
     summary.stub_tokens = surface_tool.stub_tokens
     summary.source = surface_tool.source
     return summary

@@ -20,6 +20,7 @@ from fast_agent.mcp.prompts.prompt_load import (
 from fast_agent.ptc.catalog import PtcBindings
 
 from .snapshot import (
+    ImageGenSessionAgent,
     PtcBindingsRestorer,
     PtcSessionAgent,
     PtcStoreProvider,
@@ -539,6 +540,7 @@ class SessionHydrator:
                     agent_name=agent_name,
                 )
             )
+        self._restore_image_gen(agent, agent_name, agent_snapshot, warnings)
         self._restore_agent_request_settings(agent, agent_name, agent_snapshot, warnings)
         self._restore_agent_capability_mode(agent, agent_name, agent_snapshot, warnings)
         await self._restore_mcp_attachments(agent, agent_name, agent_snapshot, warnings)
@@ -547,6 +549,31 @@ class SessionHydrator:
         )
         await self._restore_mcp_tasks(agent, agent_name, agent_snapshot, warnings, usage_notices)
         self._restore_agent_tool_attachments(agent, agent_name, agent_snapshot, agents, warnings)
+
+    @staticmethod
+    def _restore_image_gen(
+        agent: AgentProtocol,
+        agent_name: str,
+        agent_snapshot: SessionAgentSnapshot,
+        warnings: list[SessionHydrationWarning],
+    ) -> None:
+        """Re-apply an image generation choice made with /image-gen, after the model is restored."""
+        saved = agent_snapshot.image_gen
+        if saved is None or not isinstance(agent, ImageGenSessionAgent):
+            return
+        try:
+            agent.set_image_gen(None if saved == "off" else saved)
+        except Exception as exc:
+            warnings.append(
+                SessionHydrationWarning(
+                    code="image-gen-restore-failed",
+                    message=(
+                        f"Agent {agent_name!r} used image generation ({saved}), which could not "
+                        f"be restored: {exc}"
+                    ),
+                    agent_name=agent_name,
+                )
+            )
 
     async def _restore_agent_model(
         self,

@@ -126,8 +126,11 @@ from fast_agent.tools.file_read_access import (
     FileReadAccess,
 )
 from fast_agent.tools.image_gen import (
+    IMAGE_GEN_AUTO_SPEC,
+    ImageGenModelOption,
     ImageGenRuntime,
     ResolvedImageGenModel,
+    image_gen_model_options,
     resolve_image_gen_model,
 )
 from fast_agent.tools.mcp_skills_tool import McpSkillsToolRuntime
@@ -307,6 +310,7 @@ class McpAgent(ABC, ToolAgent):
             )
         self._shell.allow_shell_notice = True
         self._image_gen_runtime: ImageGenRuntime | None = None
+        self._image_gen_override: str | None = None
 
         # Instantiate human input tool once if enabled in config
         self._human_input_tool = self._initial_human_input_tool()
@@ -772,9 +776,11 @@ class McpAgent(ABC, ToolAgent):
             return True
         return self._llm.model_info.supports_vision
 
-    def _resolve_image_gen_for_llm(self, llm: FastAgentLLMProtocol) -> ResolvedImageGenModel | None:
+    def _resolve_image_gen_for_llm(
+        self, llm: FastAgentLLMProtocol | None
+    ) -> ResolvedImageGenModel | None:
         image_gen_cfg = self.config.image_gen
-        if not image_gen_cfg or self.config.tool_only or self.config.subagent_child:
+        if not image_gen_cfg or not self.image_gen_supported:
             return None
         if self._shell.shell_environment is not None:
             from fast_agent.tools.local_shell_executor import LocalEnvironment
@@ -788,10 +794,10 @@ class McpAgent(ABC, ToolAgent):
         return resolve_image_gen_model(
             spec,
             settings=settings,
-            main_provider=llm.provider,
+            main_provider=llm.provider if llm is not None else None,
         )
 
-    def _configure_image_gen_runtime(self, llm: FastAgentLLMProtocol) -> None:
+    def _configure_image_gen_runtime(self, llm: FastAgentLLMProtocol | None) -> None:
         resolved = self._resolve_image_gen_for_llm(llm)
         if resolved is None:
             self._image_gen_runtime = None
@@ -825,6 +831,56 @@ class McpAgent(ABC, ToolAgent):
         return (
             self._image_gen_runtime.resolved.spec if self._image_gen_runtime is not None else None
         )
+
+    @property
+    def image_gen_supported(self) -> bool:
+        """Whether this agent can offer the built-in image tools at all."""
+        return not (self.config.tool_only or self.config.subagent_child)
+
+    @property
+    def image_gen_override(self) -> str | None:
+        """The image generation setting chosen at runtime: a model spec, ``off``, or ``None``."""
+        return self._image_gen_override
+
+    def image_gen_model_options(self) -> list[ImageGenModelOption]:
+        """``auto`` and the known image models with their availability for this agent.
+
+        May refresh stored OAuth tokens; UI callers should run it off the event loop.
+        """
+        return image_gen_model_options(
+            settings=self._context.config if self._context is not None else None,
+            main_provider=self._llm.provider if self._llm is not None else None,
+        )
+
+    def set_image_gen(self, spec: str | None) -> ResolvedImageGenModel | None:
+        """Enable image generation with ``spec`` (``auto`` or a model spec), or disable it with ``None``.
+
+        The model is resolved and its credentials checked before anything changes, so a failure
+        (``ProviderKeyError``, ``ValueError``, ``AgentConfigError``) leaves the current setting.
+        An automatic choice is pinned to the model it resolves to now, so a later model switch
+        does not move image generation to another backend.
+        """
+        if spec is None:
+            self.config.image_gen = False
+            self._image_gen_runtime = None
+            self._image_gen_override = "off"
+            return None
+        if not self.image_gen_supported:
+            raise AgentConfigError(f"Image generation is not available for agent '{self.name}'.")
+        requested = spec.strip()
+        previous = self.config.image_gen
+        self.config.image_gen = True if requested in {"", IMAGE_GEN_AUTO_SPEC} else requested
+        try:
+            resolved = self._resolve_image_gen_for_llm(self._llm)
+        except BaseException:
+            self.config.image_gen = previous
+            raise
+        assert resolved is not None
+        if self.config.image_gen is True:
+            self.config.image_gen = resolved.spec
+        self._configure_image_gen_runtime(self._llm)
+        self._image_gen_override = str(self.config.image_gen)
+        return resolved
 
     def _model_tool_output_byte_limit(
         self,
@@ -2381,6 +2437,13 @@ class McpAgent(ABC, ToolAgent):
             tools=tools,
             allow_tool_results=True,
         )
+        ptc_runtime = self._ptc.runtime()
+        if (
+            ptc_runtime is not None
+            and tools is not None
+            and any(tool.name == ptc_runtime.tool_name for tool in tools)
+        ):
+            self._ptc.mark_description_sent()
         return await super()._tool_runner_llm_step(
             messages,
             request_params=request_params,

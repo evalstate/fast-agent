@@ -18,6 +18,7 @@ from fast_agent.ui.command_payloads import (
     EnvironmentCommand,
     EventsCommand,
     HistoryViewCommand,
+    ImageGenCommand,
     ListPromptsCommand,
     ListSessionsCommand,
     ListSkillsCommand,
@@ -70,6 +71,7 @@ def is_concurrent_safe_command(parsed: str | CommandPayload) -> bool:
             ListSkillsCommand,
             ListSessionsCommand,
             HistoryViewCommand,
+            ImageGenCommand,
         ),
     ):
         return True

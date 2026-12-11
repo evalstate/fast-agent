@@ -35,7 +35,7 @@ from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp_server_registry import ServerRegistry
 from fast_agent.ptc.catalog import TOOL_SOURCES_FINGERPRINT_META
 from fast_agent.ptc.context_blocks import is_generated_ptc_context_block, user_authored_content
-from fast_agent.ptc.mentions import expand_tool_mentions
+from fast_agent.ptc.mentions import TOOL_DEFINITIONS_META, expand_tool_mentions
 from fast_agent.session import SessionHydrationPolicy, SessionHydrator
 from fast_agent.session.session_manager import SessionManager
 from fast_agent.skills.mcp_registry import McpRegistrySkill, McpSkillRegistry
@@ -291,8 +291,16 @@ async def test_connect_reports_search_when_the_server_tools_are_deferred(
     else:
         expected_noun = "tool" if tool_count == 1 else "tools"
         assert tool_result_text == f"# mcp\n\nhf connected · {tool_count} {expected_noun}"
-        assert tool_msg.content == []
         assert harness.notices() == []
+        assert len(tool_msg.content) == 1
+        block = tool_msg.content[0]
+        assert isinstance(block, TextContent)
+        assert (block.meta or {}).get(TOOL_DEFINITIONS_META) == [
+            f"hf__op_{index}" for index in range(tool_count)
+        ]
+        assert is_generated_ptc_context_block(block)
+        assert user_authored_content(tool_msg.content) == []
+        assert not is_user_prompt(tool_msg)
 
 
 @pytest.mark.asyncio

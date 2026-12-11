@@ -24,7 +24,11 @@ from fast_agent.mcp.helpers.content_helpers import (
 )
 from fast_agent.ptc.catalog import TOOL_SOURCES_FINGERPRINT_META
 from fast_agent.ptc.context_blocks import is_generated_ptc_context_block
-from fast_agent.ptc.mentions import TOOL_DEFINITIONS_META, TOOL_MENTION_SERVER
+from fast_agent.ptc.mentions import (
+    LATE_TOOL_DEFINITIONS_META,
+    TOOL_DEFINITIONS_META,
+    TOOL_MENTION_SERVER,
+)
 from fast_agent.types import LlmStopReason
 from fast_agent.utils.tool_names import (
     EXECUTE_TOOL_NAME,
@@ -64,7 +68,7 @@ def extract_user_attachments(message: PromptMessageExtended) -> list[str]:
     attachments: list[str] = []
     for content in message.content:
         meta = content.meta or {}
-        if TOOL_SOURCES_FINGERPRINT_META in meta:
+        if TOOL_SOURCES_FINGERPRINT_META in meta or LATE_TOOL_DEFINITIONS_META in meta:
             continue
         if TOOL_DEFINITIONS_META in meta:
             names = meta[TOOL_DEFINITIONS_META]

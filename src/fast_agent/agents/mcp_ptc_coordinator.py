@@ -47,6 +47,7 @@ from fast_agent.ptc.context_blocks import (
     recent_ptc_messages,
     seen_tool_signatures,
 )
+from fast_agent.ptc.mentions import render_tool_definitions
 from fast_agent.ptc.search import SEARCH_FUNCTION_NAME, ToolSearchResult
 from fast_agent.ptc.store import SandboxStore
 from fast_agent.ptc.vocabulary import (
@@ -295,6 +296,8 @@ class McpPtcCoordinator:
         return self.decision.canonical
 
     def on_llm_attached(self, llm: FastAgentLLMProtocol) -> PtcDecision:
+        if self._runtime is not None:
+            self._runtime.reset_description_baseline()
         self._decision = self.decide(llm)
         self._sync_canonical(llm, self._decision)
         return self._decision
@@ -380,11 +383,16 @@ class McpPtcCoordinator:
         *,
         reconcile_tools: Callable[[], Awaitable[object]],
     ) -> frozenset[str]:
-        """Apply the saved assignments and return unresolved Python names."""
+        """Apply the saved assignments and return unresolved Python names.
+
+        The description baseline stays unset on resume so the next request captures a fresh
+        full description of all currently connected tools.
+        """
         self._names.restore(bindings)
         runtime = self.runtime()
         if runtime is None or runtime.vocabulary != 1:
             return frozenset()
+        runtime.reset_description_baseline()
         # Reconcile what is already connected. Normal discovery can resolve more later.
         await reconcile_tools()
         return runtime.catalog.retired
@@ -683,6 +691,11 @@ class McpPtcCoordinator:
             result_byte_limit=self.output_byte_limit(),
         )
 
+    def mark_description_sent(self) -> None:
+        """Record that the owned runtime's ``exec_sandbox`` description was sent to the model."""
+        if self._runtime is not None:
+            self._runtime.mark_description_sent()
+
     def tool_surface(
         self,
         model_tools: Sequence[Tool],
@@ -693,7 +706,12 @@ class McpPtcCoordinator:
         runtime = self.runtime()
         if runtime is None:
             return ToolSurface.direct(model_tools)
-        seen = seen_tool_signatures(history) if runtime.catalog.search_active else frozenset()
+        catalog = runtime.catalog
+        seen = (
+            seen_tool_signatures(history)
+            if (catalog.search_active or bool(catalog.late))
+            else frozenset()
+        )
         return runtime.surface(model_tools, seen_signatures=seen)
 
     def with_tool_sources_notice(
@@ -705,7 +723,7 @@ class McpPtcCoordinator:
         history: Sequence[PromptMessageExtended],
         allow_tool_results: bool = False,
     ) -> list[PromptMessageExtended]:
-        """Append the searchable source roster when it changed."""
+        """Append the searchable source roster and any newly available late function stubs."""
         target_index = notice_target_index(messages, allow_tool_results=allow_tool_results)
         if target_index is None:
             return messages
@@ -715,21 +733,41 @@ class McpPtcCoordinator:
             else self._config.use_history
         )
         context = [*history, *messages] if use_history else messages
-        announced = _last_tool_sources_fingerprint(context)
+        notices: list[TextContent] = []
         catalog = runtime.catalog
+
+        announced = _last_tool_sources_fingerprint(context)
         if catalog.search_active:
             fingerprint, text = catalog.roster.fingerprint, catalog.roster.render()
-        elif announced in {None, _INACTIVE_TOOL_SOURCES}:
+            if announced != fingerprint:
+                notices.append(
+                    TextContent(
+                        type="text", text=text, meta={TOOL_SOURCES_FINGERPRINT_META: fingerprint}
+                    )
+                )
+        elif announced not in {None, _INACTIVE_TOOL_SOURCES}:
+            notices.append(
+                TextContent(
+                    type="text",
+                    text=_TOOL_SOURCES_RETRACTION,
+                    meta={TOOL_SOURCES_FINGERPRINT_META: _INACTIVE_TOOL_SOURCES},
+                )
+            )
+
+        if catalog.late:
+            seen = seen_tool_signatures(context)
+            unseen = [
+                function for function in catalog.late_functions if function.signature() not in seen
+            ]
+            if unseen:
+                notices.append(
+                    render_tool_definitions(unseen, tool_name=runtime.tool_name, late=True)
+                )
+
+        if not notices:
             return messages
-        else:
-            fingerprint, text = _INACTIVE_TOOL_SOURCES, _TOOL_SOURCES_RETRACTION
-        if announced == fingerprint:
-            return messages
-        notice = TextContent(
-            type="text", text=text, meta={TOOL_SOURCES_FINGERPRINT_META: fingerprint}
-        )
         target = messages[target_index]
-        updated = target.model_copy(update={"content": [*target.content, notice]})
+        updated = target.model_copy(update={"content": [*target.content, *notices]})
         return [*messages[:target_index], updated, *messages[target_index + 1 :]]
 
     def _is_builtin_subagent_tool(self, tool_name: str) -> bool:

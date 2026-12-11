@@ -133,6 +133,8 @@ def derive_ghost_hint(line_before_cursor: str) -> str | None:
         if len(tokens) == 2:
             return _format_connect_ghost_hint()
         return _format_connect_flags_hint(tokens[2:])
+    if cmd in ("image-gen", "imagegen"):
+        return "[auto|off|status|<model>]" if len(tokens) == 1 else None
 
     spec = get_command_spec(cmd)
     if spec is None:

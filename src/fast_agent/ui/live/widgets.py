@@ -111,6 +111,11 @@ if TYPE_CHECKING:
     from rich.style import Style
     from textual import events
     from textual.app import ComposeResult
+    from textual.geometry import Size
+    from textual.timer import Timer
+
+    from fast_agent.config import TerminalImageSettings
+    from fast_agent.ui.terminal_images.renderer import ImageArtifact
 
 logger = logging.getLogger(__name__)
 
@@ -2644,8 +2649,58 @@ class TurnReceiptWidget(ChromeStatic):
         return Text("\n").join(part.text for part in parts)
 
 
-def _build_live_image_widget(item: ImageBlockItem) -> Widget | None:
-    """Instantiate a sized ``textual-image`` widget honoring ``TerminalImageSettings``."""
+_IMAGE_RESIZE_DEBOUNCE_S = 0.1
+_HERDR_HALFCELL_WIDGET_CLS: type[Widget] | None = None
+
+
+def _on_live_image_error(exc: Exception) -> Widget:
+    logger.debug("Failed to render live terminal image", exc_info=exc)
+    return Static("")
+
+
+def _get_herdr_halfcell_widget_cls() -> type[Widget]:
+    global _HERDR_HALFCELL_WIDGET_CLS
+    if _HERDR_HALFCELL_WIDGET_CLS is None:
+        from textual_image.widget._base import Image as BaseImageWidget
+
+        from fast_agent.ui.terminal_images.halfcell import HerdrAwareHalfcellImage
+
+        class _HerdrHalfcellWidget(BaseImageWidget, Renderable=HerdrAwareHalfcellImage):
+            pass
+
+        _HERDR_HALFCELL_WIDGET_CLS = _HerdrHalfcellWidget
+    return _HERDR_HALFCELL_WIDGET_CLS
+
+
+def _apply_live_image_dimensions(
+    img_widget: Widget,
+    target_cols: int | str | None,
+    target_rows: int | str | None,
+) -> None:
+    if isinstance(target_cols, int) and target_cols > 0:
+        img_widget.styles.width = max(1, target_cols)
+    else:
+        img_widget.styles.max_width = "80%"
+    if isinstance(target_rows, int) and target_rows > 0:
+        img_widget.styles.height = max(1, target_rows)
+    else:
+        img_widget.styles.height = 18
+
+
+def _create_live_image_bundle(
+    item: ImageBlockItem,
+    *,
+    viewport: tuple[int, int] | None = None,
+) -> (
+    tuple[
+        Widget,
+        ImageArtifact,
+        TerminalImageSettings,
+        tuple[int, int],
+        tuple[int | str | None, int | str | None],
+    ]
+    | None
+):
     from io import BytesIO
 
     from PIL import Image as PILImage
@@ -2657,6 +2712,8 @@ def _build_live_image_widget(item: ImageBlockItem) -> Widget | None:
         _active_terminal_image_settings,
         _herdr_active,
         _resolve_render_dimensions,
+        _terminal_cell_pixel_size,
+        resolve_render_dimensions_for_viewport,
     )
 
     img_settings = _active_terminal_image_settings(get_settings())
@@ -2670,14 +2727,7 @@ def _build_live_image_widget(item: ImageBlockItem) -> Widget | None:
 
     backend = img_settings.backend
     if backend == "halfcell" and _herdr_active():
-        from textual_image.widget._base import Image as BaseImageWidget
-
-        from fast_agent.ui.terminal_images.halfcell import HerdrAwareHalfcellImage
-
-        class _HerdrHalfcellWidget(BaseImageWidget, Renderable=HerdrAwareHalfcellImage):
-            pass
-
-        widget_cls: Any = _HerdrHalfcellWidget
+        widget_cls: Any = _get_herdr_halfcell_widget_cls()
     else:
         widget_cls = {
             "kitty": ti_widget.TGPImage,
@@ -2685,6 +2735,10 @@ def _build_live_image_widget(item: ImageBlockItem) -> Widget | None:
             "halfcell": ti_widget.HalfcellImage,
             "unicode": ti_widget.UnicodeImage,
         }.get(backend, ti_widget.Image)
+
+    pil_img = PILImage.open(BytesIO(item.data))
+    pil_img.load()
+    pixel_size = pil_img.size
 
     artifact = ImageArtifact(
         data=item.data,
@@ -2694,20 +2748,37 @@ def _build_live_image_widget(item: ImageBlockItem) -> Widget | None:
         width=item.width,
         height=item.height,
     )
-    target_cols, target_rows = _resolve_render_dimensions(artifact, img_settings)
+    if viewport is not None:
+        cell_w, cell_h = _terminal_cell_pixel_size()
+        target_cols, target_rows = resolve_render_dimensions_for_viewport(
+            artifact,
+            img_settings,
+            cols=viewport[0],
+            rows=viewport[1],
+            cell_width_px=cell_w,
+            cell_height_px=cell_h,
+            pixel_size=pixel_size,
+        )
+    else:
+        target_cols, target_rows = _resolve_render_dimensions(artifact, img_settings)
 
-    pil_img = PILImage.open(BytesIO(item.data))
-    pil_img.load()
-    img_widget: Widget = widget_cls(pil_img, classes="live-image-view")
-    if isinstance(target_cols, int) and target_cols > 0:
-        img_widget.styles.width = max(1, target_cols)
-    else:
-        img_widget.styles.max_width = "80%"
-    if isinstance(target_rows, int) and target_rows > 0:
-        img_widget.styles.height = max(1, target_rows)
-    else:
-        img_widget.styles.height = 18
-    return img_widget
+    img_widget: Widget = widget_cls(
+        pil_img,
+        classes="live-image-view",
+        on_error=_on_live_image_error,
+    )
+    _apply_live_image_dimensions(img_widget, target_cols, target_rows)
+    return img_widget, artifact, img_settings, pixel_size, (target_cols, target_rows)
+
+
+def _build_live_image_widget(
+    item: ImageBlockItem,
+    *,
+    viewport: tuple[int, int] | None = None,
+) -> Widget | None:
+    """Instantiate a sized ``textual-image`` widget honoring ``TerminalImageSettings``."""
+    bundle = _create_live_image_bundle(item, viewport=viewport)
+    return bundle[0] if bundle is not None else None
 
 
 class ImageBlockWidget(Widget):
@@ -2735,14 +2806,33 @@ class ImageBlockWidget(Widget):
     def __init__(self, item: ImageBlockItem, *, id: str | None = None) -> None:
         super().__init__(id=id)
         self.item = item
+        self._img_widget: Widget | None = None
+        self._artifact: ImageArtifact | None = None
+        self._img_settings: TerminalImageSettings | None = None
+        self._pixel_size: tuple[int, int] | None = None
+        self._applied_dims: tuple[int | str | None, int | str | None] | None = None
+        self._last_viewport: tuple[int, int] | None = None
+        self._initial_layout_applied = False
+        self._resize_timer: Timer | None = None
         if item.role == "user":
             self.add_class("user-image")
 
     def compose(self) -> ComposeResult:
         mounted_img = False
         try:
-            img_widget = _build_live_image_widget(self.item)
-            if img_widget is not None:
+            initial_viewport = self._available_viewport()
+            bundle = _create_live_image_bundle(self.item, viewport=initial_viewport)
+            if bundle is not None:
+                (
+                    img_widget,
+                    self._artifact,
+                    self._img_settings,
+                    self._pixel_size,
+                    self._applied_dims,
+                ) = bundle
+                self._img_widget = img_widget
+                self._last_viewport = initial_viewport
+                self._initial_layout_applied = self.content_region.width > 0
                 yield img_widget
                 mounted_img = True
         except Exception:
@@ -2766,6 +2856,131 @@ class ImageBlockWidget(Widget):
             else:
                 cap.append(self.item.uri, style=resolve_style("muted"))
         yield ChromeStatic(cap, classes="image-caption")
+
+    def on_mount(self) -> None:
+        if self._img_widget is None:
+            return
+        try:
+            self.watch(self.screen, "virtual_size", self._on_screen_virtual_size, init=False)
+        except Exception:
+            logger.debug("Failed to attach screen resize watcher for live image", exc_info=True)
+
+    def on_unmount(self) -> None:
+        self._cancel_resize_timer()
+
+    def on_resize(self, _event: events.Resize) -> None:
+        if self._img_widget is None or self._artifact is None or not self.is_mounted:
+            return
+        if not self._initial_layout_applied and self.content_region.width > 0:
+            self._initial_layout_applied = True
+            self._cancel_resize_timer()
+            self._apply_viewport_size()
+            return
+        self._schedule_debounced_resize()
+
+    def _on_screen_virtual_size(self, _old: Size, _new: Size) -> None:
+        if not self._initial_layout_applied:
+            return
+        self._schedule_debounced_resize()
+
+    def _schedule_debounced_resize(self) -> None:
+        if self._img_widget is None or self._artifact is None or not self.is_mounted:
+            return
+        try:
+            if self._resize_timer is None and self._available_viewport() == self._last_viewport:
+                return
+            self._cancel_resize_timer()
+            self._resize_timer = self.set_timer(_IMAGE_RESIZE_DEBOUNCE_S, self._on_resize_timer)
+        except Exception:
+            logger.debug("Failed to schedule live terminal image resize", exc_info=True)
+
+    def _cancel_resize_timer(self) -> None:
+        timer = self._resize_timer
+        self._resize_timer = None
+        if timer is not None:
+            with suppress(Exception):
+                timer.stop()
+
+    def _on_resize_timer(self) -> None:
+        self._resize_timer = None
+        self._apply_viewport_size()
+
+    def _available_viewport(self) -> tuple[int, int]:
+        pad_x = 2 if self.has_class("user-image") else 0
+        cols = 0
+        if self.content_region.width > 0:
+            cols = self.content_region.width
+        elif self.size.width > 0:
+            cols = max(1, self.size.width - self.gutter.width)
+        else:
+            parent = self.parent
+            while parent is not None:
+                if isinstance(parent, Widget) and parent.content_region.width > 0:
+                    cols = max(1, parent.content_region.width - pad_x)
+                    break
+                parent = parent.parent
+            if cols <= 0:
+                with suppress(Exception):
+                    scroll = self.app.query_one("#transcript-scroll", Widget)
+                    if scroll.content_region.width > 0:
+                        cols = max(1, scroll.content_region.width - pad_x)
+            if cols <= 0:
+                with suppress(Exception):
+                    if self.app.size.width > 0:
+                        cols = max(1, self.app.size.width - pad_x)
+
+        rows = 0
+        with suppress(Exception):
+            if self.app.size.height > 0:
+                rows = self.app.size.height
+            elif self.screen.size.height > 0:
+                rows = self.screen.size.height
+
+        if cols <= 0 or rows <= 0:
+            from fast_agent.ui.terminal_images.renderer import _terminal_viewport_geometry
+
+            fb_cols, fb_rows, _, _ = _terminal_viewport_geometry()
+            if cols <= 0:
+                cols = max(1, fb_cols - pad_x)
+            if rows <= 0:
+                rows = max(1, fb_rows)
+
+        return max(1, cols), max(1, rows)
+
+    def _apply_viewport_size(self) -> None:
+        if self._img_widget is None or self._artifact is None or not self.is_mounted:
+            return
+        try:
+            from fast_agent.config import get_settings
+            from fast_agent.ui.terminal_images.renderer import (
+                _active_terminal_image_settings,
+                _terminal_cell_pixel_size,
+                resolve_render_dimensions_for_viewport,
+            )
+
+            cols, rows = self._available_viewport()
+            self._last_viewport = (cols, rows)
+            img_settings = _active_terminal_image_settings(get_settings()) or self._img_settings
+            if img_settings is None:
+                return
+            self._img_settings = img_settings
+            cell_w, cell_h = _terminal_cell_pixel_size()
+            target_cols, target_rows = resolve_render_dimensions_for_viewport(
+                self._artifact,
+                img_settings,
+                cols=cols,
+                rows=rows,
+                cell_width_px=cell_w,
+                cell_height_px=cell_h,
+                pixel_size=self._pixel_size,
+            )
+            next_dims = (target_cols, target_rows)
+            if next_dims == self._applied_dims:
+                return
+            self._applied_dims = next_dims
+            _apply_live_image_dimensions(self._img_widget, target_cols, target_rows)
+        except Exception:
+            logger.debug("Failed to resize live terminal image", exc_info=True)
 
 
 class SubagentGroupWidget(ExpandableCard):

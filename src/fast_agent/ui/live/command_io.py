@@ -37,6 +37,7 @@ from fast_agent.ui.command_payloads import (
     EventsCommand,
     ForkSessionCommand,
     HashAgentCommand,
+    ImageGenCommand,
     InterruptCommand,
     ListSkillsCommand,
     ListToolsCommand,
@@ -956,6 +957,7 @@ def _resolve_no_home(prompt_provider: Any) -> bool:
 
 
 LIVE_EXTRA_COMMANDS: dict[str, str] = {
+    "image-gen": "Configure built-in image generation (/image-gen [auto|off|status|<model>])",
     "copy": "Copy latest code or response block (picker when multiple; Alt+Y)",
     "clear": "Clear conversation history and transcript",
     "inspector": "Toggle live inspector drawer (F4)",
@@ -1052,7 +1054,7 @@ def _live_help_markdown(
         "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/minimal` / `/calm` / `/detail` or `F3` disclosure · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
         "- Composer & search: `Alt+T` stage `^tool:` functions · `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
         "- MCP: `/mcp` servers · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"
-        "- Standard commands: `/model` / `/model switch`, `/tools` / `/tools select`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins` (`/plugins review`), `/reload`, `/attach`, `!` / `!cmd` / `!!` / `!!!cmd`\n"
+        "- Standard commands: `/model` / `/model switch`, `/image-gen`, `/tools` / `/tools select`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins` (`/plugins review`), `/reload`, `/attach`, `!` / `!cmd` / `!!` / `!!!cmd`\n"
         "- Model shortcuts: `Shift+Tab` service tier · `F5` agent mode · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch\n"
     )
     plugin_line = ""
@@ -3299,6 +3301,164 @@ async def _live_a2a(payload: A2ACommand, args: _LiveDispatchArgs) -> CommandOutc
     return out
 
 
+async def _live_image_gen(payload: ImageGenCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    from fast_agent.core.exceptions import AgentConfigError, ProviderKeyError
+    from fast_agent.tools.image_gen import IMAGE_GEN_AUTO_SPEC
+    from fast_agent.ui.live.image_gen_sheet import (
+        ImageGenSheet,
+        ImageGenSheetResult,
+        format_image_gen_error,
+        format_image_gen_status,
+        format_resolved_overrides,
+    )
+
+    if payload.error:
+        outcome = CommandOutcome()
+        outcome.add_message(payload.error, channel="error", right_info="image-gen")
+        return outcome
+
+    if payload.action == "help":
+        if args.is_turn_active_fn():
+            return _defer_active_turn_outcome()
+        outcome = CommandOutcome()
+        outcome.add_message(
+            "Usage: /image-gen [status|off|auto|<model>] — open picker, inspect status, disable, or select a model.",
+            channel="info",
+            right_info="image-gen",
+        )
+        return outcome
+
+    provider = (
+        args.prompt_provider if args.prompt_provider is not None else args.context.agent_provider
+    )
+    agent_obj: Any = None
+    if provider is not None and hasattr(provider, "_agent"):
+        with suppress(Exception):
+            agent_obj = provider._agent(args.current_agent)
+    if agent_obj is None and hasattr(args.context.agent_provider, "_agent"):
+        with suppress(Exception):
+            agent_obj = args.context.agent_provider._agent(args.current_agent)
+
+    if (
+        agent_obj is None
+        or not callable(getattr(agent_obj, "set_image_gen", None))
+        or not getattr(agent_obj, "image_gen_supported", True)
+    ):
+        if args.is_turn_active_fn():
+            return _defer_active_turn_outcome()
+        outcome = CommandOutcome()
+        outcome.add_message(
+            f"Image generation is not available for agent '{args.current_agent}'.",
+            channel="error",
+            right_info="image-gen",
+        )
+        return outcome
+
+    def _lookup_credential_sync(target_spec: str | None) -> str | None:
+        if not target_spec:
+            return None
+        opts_fn = getattr(agent_obj, "image_gen_model_options", None)
+        if not callable(opts_fn):
+            return None
+        with suppress(Exception):
+            opts = opts_fn()
+            for opt in opts:
+                if not opt.is_auto and opt.spec == target_spec and opt.credential:
+                    return opt.credential
+            for opt in opts:
+                if opt.resolved is not None and opt.resolved.spec == target_spec and opt.credential:
+                    return opt.credential
+        return None
+
+    def _sync_world() -> None:
+        if args.reducer is not None and hasattr(args.reducer, "sync_world_from_provider"):
+            args.reducer.sync_world_from_provider(args.prompt_provider, args.current_agent)
+
+    live_io = args.context.io if isinstance(args.context.io, LiveCommandIO) else None
+    if payload.action == "sheet" and live_io is not None and live_io.has_sheet_host:
+        sheet = ImageGenSheet(agent_obj, is_turn_active=args.is_turn_active_fn)
+        res = await live_io.run_sheet(sheet)
+        outcome = CommandOutcome()
+        if isinstance(res, ImageGenSheetResult) and res.changed:
+            _sync_world()
+            outcome.requires_refresh = True
+            outcome.add_message(
+                format_image_gen_status(res.spec, res.credential),
+                channel="info",
+                right_info="image-gen",
+            )
+        return outcome
+
+    if args.is_turn_active_fn():
+        return _defer_active_turn_outcome()
+
+    if payload.action in ("status", "sheet"):
+        raw_cur = getattr(agent_obj, "image_gen_model", None)
+        current = raw_cur if isinstance(raw_cur, str) and raw_cur else None
+        cred = await asyncio.to_thread(_lookup_credential_sync, current) if current else None
+        outcome = CommandOutcome()
+        outcome.add_message(
+            format_image_gen_status(current, cred),
+            channel="info",
+            right_info="image-gen",
+        )
+        return outcome
+
+    if payload.action == "off":
+        try:
+            await asyncio.to_thread(agent_obj.set_image_gen, None)
+        except (ProviderKeyError, ValueError, AgentConfigError) as exc:
+            outcome = CommandOutcome()
+            outcome.add_message(
+                format_image_gen_error(exc),
+                channel="error",
+                right_info="image-gen",
+            )
+            return outcome
+        _sync_world()
+        outcome = CommandOutcome(requires_refresh=True)
+        outcome.add_message(
+            format_image_gen_status(None),
+            channel="info",
+            right_info="image-gen",
+        )
+        return outcome
+
+    target_spec = payload.spec or IMAGE_GEN_AUTO_SPEC
+
+    def _apply_spec() -> tuple[Any, str | None]:
+        resolved = agent_obj.set_image_gen(target_spec)
+        resolved_spec = (
+            resolved.spec if resolved is not None else getattr(agent_obj, "image_gen_model", None)
+        )
+        cred = _lookup_credential_sync(resolved_spec)
+        return resolved, cred
+
+    try:
+        resolved, cred = await asyncio.to_thread(_apply_spec)
+    except (ProviderKeyError, ValueError, AgentConfigError) as exc:
+        outcome = CommandOutcome()
+        outcome.add_message(
+            format_image_gen_error(exc),
+            channel="error",
+            right_info="image-gen",
+        )
+        return outcome
+
+    _sync_world()
+    final_spec = (
+        resolved.spec if resolved is not None else getattr(agent_obj, "image_gen_model", None)
+    )
+    overrides = format_resolved_overrides(resolved)
+    outcome = CommandOutcome(requires_refresh=True)
+    outcome.add_message(
+        format_image_gen_status(final_spec, cred, overrides=overrides),
+        channel="info",
+        right_info="image-gen",
+    )
+    return outcome
+
+
 async def _live_model_switch(
     payload: ModelSwitchCommand,
     args: _LiveDispatchArgs,
@@ -3474,6 +3634,7 @@ _LIVE_PAYLOAD_OVERRIDES: dict[type[CommandPayload], _LivePayloadHandler] = {
     ModelSwitchCommand: _live_model_switch,
     AttachCommand: _live_attach,
     A2ACommand: _live_a2a,
+    ImageGenCommand: _live_image_gen,
     UnknownCommand: _live_unknown_command,
     CommandError: _live_command_error,
     InterruptCommand: _live_interrupt,

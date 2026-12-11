@@ -40,6 +40,7 @@ from fast_agent.tools.tool_surface import SurfaceTool, ToolExposure, ToolSurface
 from fast_agent.ui.live.a2a_sheet import A2AAgentSheet
 from fast_agent.ui.live.composer_sheets import HistorySearchSheet, QueueSheet
 from fast_agent.ui.live.find_file_sheet import FindFileSheet
+from fast_agent.ui.live.image_gen_sheet import ImageGenSheet
 from fast_agent.ui.live.model import (
     ElicitationFieldSpec,
     ElicitationResponsePayload,
@@ -404,6 +405,29 @@ def _make_a2a_sheet() -> A2AAgentSheet:
     return A2AAgentSheet([summary])
 
 
+def _make_image_gen_sheet() -> ImageGenSheet:
+    from fast_agent.tools.image_gen import ImageGenModelOption, ResolvedImageGenModel
+
+    codex_res = ResolvedImageGenModel(backend="codexresponses", model="gpt-image-2.6-flare")
+    openai_res = ResolvedImageGenModel(backend="openai", model="gpt-image-2.6-flare")
+    opts = [
+        ImageGenModelOption("auto", codex_res, "Codex OAuth", None, None),
+        ImageGenModelOption(codex_res.spec, codex_res, "Codex OAuth", None, None),
+        ImageGenModelOption(
+            openai_res.spec,
+            openai_res,
+            None,
+            "OPENAI_API_KEY is required for openai.* image generation.",
+            "Set OPENAI_API_KEY.",
+        ),
+    ]
+    return ImageGenSheet(
+        options=opts,
+        current_model=codex_res.spec,
+        set_image_gen_fn=lambda _spec: codex_res,
+    )
+
+
 def _all_12_sheets(tmp_path: Path) -> list[tuple[str, InteractiveSheet[Any]]]:
     return [
         ("ListSheet", _make_list_sheet()),
@@ -420,6 +444,7 @@ def _all_12_sheets(tmp_path: Path) -> list[tuple[str, InteractiveSheet[Any]]]:
         ("EventsPickerSheet", _make_events_sheet()),
         ("McpServerSheet", _make_mcp_sheet()),
         ("A2AAgentSheet", _make_a2a_sheet()),
+        ("ImageGenSheet", _make_image_gen_sheet()),
     ]
 
 
@@ -505,6 +530,7 @@ def test_ctrl_c_closes_filter_sheets_even_with_non_empty_query(tmp_path: Path) -
         ("SkillCapabilitySheet", _make_skill_sheet(tmp_path)),
         ("ToolCapabilitySheet", _make_tool_capability_sheet()),
         ("EventsPickerSheet", _make_events_sheet()),
+        ("ImageGenSheet", _make_image_gen_sheet()),
     ]
     for name, sheet in filter_sheets:
         # Type non-empty filter text
@@ -648,6 +674,7 @@ def test_ctrl_d_does_not_close_filter_sheets_when_query_non_empty(tmp_path: Path
         ("SkillCapabilitySheet", _make_skill_sheet(tmp_path)),
         ("ToolCapabilitySheet", _make_tool_capability_sheet()),
         ("EventsPickerSheet", _make_events_sheet()),
+        ("ImageGenSheet", _make_image_gen_sheet()),
     ]
     for name, sheet in filter_sheets:
         sheet.handle(TextEvent("z"))
@@ -705,6 +732,7 @@ def _detail_scroll_sheets(tmp_path: Path) -> list[tuple[str, InteractiveSheet[An
         ("SkillCapabilitySheet", sk),
         ("ToolCapabilitySheet", tc),
         ("McpServerSheet", mcp),
+        ("ImageGenSheet", _make_image_gen_sheet()),
     ]
 
 
@@ -757,6 +785,7 @@ def test_ctrl_w_deletes_word_backward_in_every_filterable_sheet(tmp_path: Path) 
         ("SkillCapabilitySheet", _make_skill_sheet(tmp_path), "pdf bar", "pdf "),
         ("ToolCapabilitySheet", _make_tool_capability_sheet(), "foo bar", "foo "),
         ("EventsPickerSheet", _make_events_sheet(), "github", ""),
+        ("ImageGenSheet", _make_image_gen_sheet(), "foo bar", "foo "),
     ]
     for name, sheet, typed, expected in filter_sheets:
         for ch in typed:
@@ -781,6 +810,7 @@ def test_question_mark_and_f1_detail_toggle_consistency(tmp_path: Path) -> None:
         ("SkillCapabilitySheet", _make_skill_sheet(tmp_path), "_show_detail"),
         ("ToolCapabilitySheet", _make_tool_capability_sheet(), "_show_detail"),
         ("EventsPickerSheet", _make_events_sheet(), "_show_preview"),
+        ("ImageGenSheet", _make_image_gen_sheet(), "_show_detail"),
     ]
     for name, sheet, attr in sheets:
         initial_open = bool(getattr(sheet, attr))

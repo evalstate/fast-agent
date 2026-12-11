@@ -624,6 +624,11 @@ class LiveDisplay(ConsoleDisplay):
                     duration_ms=timing_ms,
                     result_text=text,
                 )
+            # Built-in tools called from exec_sandbox (e.g. generate_image) report here.
+            if not is_error:
+                _record_result_images(
+                    self.reducer, result, agent_name=name or self.store.world.agent_name
+                )
             return
 
         proj = project_tool_result_for_live(result)

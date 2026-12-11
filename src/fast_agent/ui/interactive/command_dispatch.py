@@ -61,6 +61,7 @@ from fast_agent.ui.command_payloads import (
     HistoryRewindCommand,
     HistoryViewCommand,
     HistoryWebClearCommand,
+    ImageGenCommand,
     InterruptCommand,
     ListPromptsCommand,
     ListSessionsCommand,
@@ -522,6 +523,16 @@ async def _dispatch_a2a_payload(
         )
         result.available_agents_set = set(result.available_agents)
     return result
+
+
+async def _dispatch_image_gen_payload(
+    payload: CommandPayload,
+    _req: _DispatchRequest,
+) -> DispatchResult | None:
+    if not isinstance(payload, ImageGenCommand):
+        return None
+    rich_print("`/image-gen` is available in the live TUI (`--live`).")
+    return DispatchResult(handled=True)
 
 
 async def _dispatch_display_payload(
@@ -1426,6 +1437,7 @@ _PAYLOAD_DISPATCHERS: tuple[_PayloadDispatcher, ...] = (
     _dispatch_prompt_payload,
     _dispatch_catalog_payload,
     _dispatch_a2a_payload,
+    _dispatch_image_gen_payload,
     _dispatch_display_payload,
     _dispatch_compact_request,
     _dispatch_warm_payload,

@@ -263,7 +263,9 @@ class PtcCatalog:
     sources: Mapping[str, str] = field(default_factory=dict)
     """Source group by Python name."""
     deferred: frozenset[str] = frozenset()
-    """Python names whose definitions are not in the code tool's description."""
+    """Python names deferred behind ``search_tools`` rather than listed in the description."""
+    late: frozenset[str] = frozenset()
+    """Python names added after the conversation's initial description was sent."""
     search_active: bool = False
     roster: SourceRoster = field(default_factory=SourceRoster)
     shared_functions: tuple[str, ...] = ()
@@ -287,8 +289,13 @@ class PtcCatalog:
 
     @property
     def upfront(self) -> list[PtcFunction]:
-        return [f for name, f in self.functions.items() if name not in self.deferred]
+        excluded = self.deferred | self.late
+        return [f for name, f in self.functions.items() if name not in excluded]
 
     @property
     def deferred_functions(self) -> list[PtcFunction]:
         return [f for name, f in self.functions.items() if name in self.deferred]
+
+    @property
+    def late_functions(self) -> list[PtcFunction]:
+        return [f for name, f in self.functions.items() if name in self.late]
