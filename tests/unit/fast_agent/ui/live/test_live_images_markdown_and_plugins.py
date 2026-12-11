@@ -24,7 +24,11 @@ from fast_agent.ui.live.model import (
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.renderers import _render_markdown_prose_text, split_markdown_fences
 from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer, render_text_ansi16
-from fast_agent.ui.live.styles import highlight_code_ansi16, resolve_style
+from fast_agent.ui.live.styles import (
+    highlight_code_ansi16,
+    render_trusted_markup_ansi16,
+    resolve_style,
+)
 from fast_agent.ui.live.workbench_app import WorkbenchApp
 
 if TYPE_CHECKING:
@@ -345,6 +349,14 @@ async def test_live_plugin_slash_command_renders_images_and_markup_without_sessi
     assert prose[0].rich_text is not None
     assert "[link=" not in prose[0].rich_text.plain
     assert "https://example.com/view" in render_text_ansi16(prose[0].rich_text)
+
+
+def test_plugin_chart_split_cells_preserve_only_ansi16_backgrounds() -> None:
+    markup = "[blue on red]▄[/][yellow on bright_cyan]▉[/][green on #123456]▌[/][on color(200)]▍[/]"
+    chart = render_trusted_markup_ansi16(markup, no_color=False)
+    assert render_text_ansi16(chart) == ("\x1b[34;41m▄\x1b[0m\x1b[33;106m▉\x1b[0m\x1b[32m▌\x1b[0m▍")
+    plain = render_trusted_markup_ansi16(markup, no_color=True)
+    assert render_text_ansi16(plain) == "▄▉▌▍"
 
 
 def test_live_display_preserves_multiline_citations_with_clickable_urls() -> None:
