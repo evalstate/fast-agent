@@ -1597,7 +1597,6 @@ def test_gpt_6_sol_luna_reasoning_default_and_none(model: str, query: str, expec
 )
 @pytest.mark.parametrize("query", ["", "?long_context=false", "?long_context=true", "?context=1m"])
 def test_astra_long_context_real_llm(model: str, window: int, base: int, query: str) -> None:
-    from fast_agent.commands.model_details import _iter_model_identity_lines
     from fast_agent.llm.provider.openai.codex_responses import CodexResponsesLLM
 
     llm = ModelFactory.create_factory(f"{model}{query}")(LlmAgent(AgentConfig(name="test")))
@@ -1612,7 +1611,6 @@ def test_astra_long_context_real_llm(model: str, window: int, base: int, query: 
     resolved_info = llm.resolved_model.build_model_info()
     assert resolved_info is not None
     assert resolved_info.context_window == expected
-    assert ("Context window", str(expected), False) in _iter_model_identity_lines(llm)
 
 
 @pytest.mark.parametrize(
@@ -1699,9 +1697,6 @@ def test_codex_responses_lite_is_opt_in_from_model_string(model: str, lite: bool
     assert ("instructions" in args) is not bool(developer)
     assert bool(developer) or not lite
     assert llm.standalone_web_search_enabled() is False  # web search is off by default
-    from fast_agent.commands.model_details import _iter_model_identity_lines
-
-    assert ("Responses Lite", "on", False) in _iter_model_identity_lines(llm) or not lite
 
 
 @pytest.mark.parametrize(
@@ -1720,8 +1715,6 @@ def test_codex_responses_lite_rejects_unsupported_models_and_providers(
 
 @pytest.mark.parametrize("model", ["openai.gpt-6-astra", "responses.gpt-5"])
 def test_long_context_does_not_enable_unsupported_models_or_routes(model: str) -> None:
-    from fast_agent.commands.model_details import _iter_model_identity_lines
-
     llm = ModelFactory.create_factory(f"{model}?long_context=true")(
         LlmAgent(AgentConfig(name="test"))
     )
@@ -1730,11 +1723,6 @@ def test_long_context_does_not_enable_unsupported_models_or_routes(model: str) -
     assert llm.model_info is not None
     assert llm._usage_accumulator.context_window_size == llm.model_info.context_window
     assert llm.resolved_model.context_window == llm.model_info.context_window
-    assert (
-        "Context window",
-        str(llm.model_info.context_window),
-        False,
-    ) in _iter_model_identity_lines(llm)
 
 
 def test_anthropic_does_not_advertise_astra_long_context() -> None:

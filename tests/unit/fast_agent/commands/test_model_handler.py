@@ -334,6 +334,30 @@ def _detail_rows(outcome: CommandOutcome) -> dict[str, str]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("model", "window", "lite"),
+    [
+        ("sol", "500,000 tokens", "off (enable with ?lite=on)"),
+        ("sol?long_context=true&lite=on", "872,000 tokens", "on"),
+        ("responses.gpt-6.2-astra?context=1m", "1,050,000 tokens", None),
+    ],
+)
+async def test_model_status_shows_effective_window_and_lite_mode(
+    model: str, window: str, lite: str | None
+) -> None:
+    settings = Settings()
+    agent = LlmAgent(AgentConfig(name="test"), context=Context(config=settings))
+    await agent.attach_llm(ModelFactory.create_factory(model))
+
+    rows = _detail_rows(
+        await handle_model_status(_ctx(agent, settings=settings), agent_name="test")
+    )
+
+    assert rows["Context window"] == window
+    assert rows.get("Responses Lite") == lite
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("model", "compaction_settings", "expected"),
     [
         ("sol", CompactionSettings(), "provider-native (on-demand); auto at 85% of context"),
