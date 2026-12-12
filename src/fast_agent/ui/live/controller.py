@@ -8,10 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import time
 import uuid
 from contextlib import nullcontext, suppress
-from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, runtime_checkable
 
@@ -24,7 +22,13 @@ from fast_agent.human_input.tool_review_prompt import (
     ToolReviewSessionRules,
     run_with_session_rules,
 )
+from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.interfaces import BackgroundWakeCapable
+from fast_agent.mcp.background_wake import is_mcp_wake_message
+from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.ui.live.background_monitor import (
+    idle_cache_and_wake_status_pump as idle_cache_and_wake_status_pump,
+)
 from fast_agent.ui.live.command_io import (
     LiveCommandIO,
     LiveSlashOutcome,
@@ -35,6 +39,7 @@ from fast_agent.ui.live.command_io import (
 )
 from fast_agent.ui.live.display_adapter import record_message_images
 from fast_agent.ui.live.model import (
+    BoundWakePayload,
     ElicitationResponsePayload,
     ElicitationSheetRequest,
     LivePhase,
@@ -43,6 +48,7 @@ from fast_agent.ui.live.model import (
 )
 from fast_agent.ui.live.plugin_keymap import PluginKeymap, build_plugin_keymap
 from fast_agent.ui.live.reducer import _resolve_provider_agent
+from fast_agent.ui.message_display_helpers import build_user_message_display
 from fast_agent.ui.prompt.attachment_tokens import append_attachment_tokens
 
 if TYPE_CHECKING:
@@ -146,17 +152,8 @@ def _inspect_last_stop_reason(agent: Any, history_len_before: int) -> tuple[str 
 
 
 def _resolve_active_agent_and_llm(prompt_provider: Any, agent_name: str) -> tuple[Any, Any]:
-    agent: Any = None
-    with suppress(Exception):
-        getter = getattr(prompt_provider, "_agent", None)
-        if callable(getter):
-            agent = getter(agent_name)
-        else:
-            agents_map = getattr(prompt_provider, "agents", None)
-            if isinstance(agents_map, dict):
-                agent = agents_map.get(agent_name)
-    llm = getattr(agent, "llm", None) if agent is not None else None
-    return agent, llm
+    agent = _resolve_provider_agent(prompt_provider, agent_name)
+    return agent, getattr(agent, "llm", None)
 
 
 def _llm_supports_image_paste(llm: Any) -> bool:
@@ -194,7 +191,6 @@ async def resolve_live_turn_input(
     from pathlib import Path
     from urllib.parse import urlparse
 
-    from fast_agent.integrations.hc_children import is_hc_message
     from fast_agent.ptc.mentions import TOOL_MENTION_SERVER
     from fast_agent.ui.prompt.attachment_tokens import FILE_MENTION_SERVER, URL_MENTION_SERVER
     from fast_agent.ui.prompt.resource_mentions import (
@@ -403,265 +399,6 @@ def build_live_shortcut_callbacks(
     }
 
 
-def _format_external_wake_summary(
-    resuming: Sequence[Any],
-    ev_waits: Sequence[str],
-    task_waits: Sequence[str],
-    ev_paused: bool,
-) -> str | None:
-    parts: list[str] = []
-    if resuming:
-        shown = [str(getattr(c, "name", None) or getattr(c, "address", "")) for c in resuming[:2]]
-        child_str = ", ".join(s for s in shown if s)
-        if len(resuming) > 2:
-            child_str = f"{child_str} +{len(resuming) - 2}" if child_str else f"+{len(resuming)}"
-        if child_str:
-            parts.append(child_str)
-    if ev_waits and not ev_paused:
-        parts.append(f"{len(ev_waits)} ev")
-    if task_waits and not ev_paused:
-        n_tasks = len(task_waits)
-        parts.append(f"{n_tasks} task" if n_tasks == 1 else f"{n_tasks} tasks")
-    return " · ".join(parts) if parts else None
-
-
-def _project_external_wake(
-    reducer: ActivityReducer,
-    active: bool,
-    summary: str | None,
-    *,
-    count: int = 0,
-    since: float | None = None,
-) -> None:
-    world: Any = reducer.store.world
-    is_active = bool(active)
-    clean_summary = summary or ""
-    prev_active = bool(getattr(world, "external_wake_active", False))
-    prev_summary = getattr(world, "external_wake_summary", "")
-    prev_count = int(getattr(world, "external_wake_count", 0))
-    prev_since = getattr(world, "external_wake_since", None)
-
-    resolved_count = max(0, int(count)) if is_active else 0
-    if not is_active:
-        resolved_since: float | None = None
-    elif since is not None:
-        resolved_since = since
-    elif prev_active and prev_since is not None:
-        resolved_since = prev_since
-    else:
-        resolved_since = time.monotonic()
-
-    extra_changed = False
-    if hasattr(world, "external_wake_count") and prev_count != resolved_count:
-        world.external_wake_count = resolved_count
-        extra_changed = True
-    if hasattr(world, "external_wake_since") and prev_since != resolved_since:
-        world.external_wake_since = resolved_since
-        extra_changed = True
-
-    set_wake = getattr(reducer, "set_external_wake", None)
-    if callable(set_wake):
-        before_active = bool(getattr(world, "external_wake_active", False))
-        before_summary = getattr(world, "external_wake_summary", "")
-        set_wake(is_active, clean_summary)
-        after_active = bool(getattr(world, "external_wake_active", False))
-        after_summary = getattr(world, "external_wake_summary", "")
-        if extra_changed and before_active == after_active and before_summary == after_summary:
-            reducer.store.notify()
-        return
-
-    if hasattr(world, "external_wake_active"):
-        base_changed = prev_active != is_active or prev_summary != clean_summary
-        if base_changed:
-            world.external_wake_active = is_active
-            if hasattr(world, "external_wake_summary"):
-                world.external_wake_summary = clean_summary
-        if base_changed or extra_changed:
-            reducer.store.notify()
-
-
-async def idle_cache_and_wake_status_pump(
-    *,
-    prompt_provider: Any,
-    reducer: ActivityReducer,
-    get_agent_name: Callable[[], str],
-    is_idle: Callable[[], bool],
-) -> None:
-    """Keep prompt cache warmth, OSC 7501 attachments, and external-wake status fresh while idle."""
-    from fast_agent.core.cache_warmer import format_status_summary
-    from fast_agent.integrations.hc_children import (
-        HcAttachments,
-        active_background_waits,
-        current_hc_attachments,
-        hc_terminal_id,
-        hc_waiting_since,
-        refresh_hc_attachments,
-    )
-    from fast_agent.integrations.hc_children import (
-        format_status_summary as format_hc_status_summary,
-    )
-    from fast_agent.integrations.herdr_lifecycle import (
-        report_session_attached,
-        report_session_warm,
-    )
-    from fast_agent.ui.prompt.status_bar.renderer import active_process_count
-
-    try:
-        while True:
-            if not is_idle():
-                await asyncio.sleep(0.25)
-                continue
-
-            agent_name = get_agent_name()
-            agent, _ = _resolve_active_agent_and_llm(prompt_provider, agent_name)
-            warmer = getattr(agent, "cache_warmer", None) if agent is not None else None
-
-            in_hc = hc_terminal_id() is not None
-            attachments = HcAttachments()
-            if in_hc:
-                with suppress(Exception):
-                    attachments = await refresh_hc_attachments(reuse_recent=True)
-
-            ev_waits, task_waits, ev_paused = (
-                active_background_waits(agent) if agent is not None else ((), (), False)
-            )
-            if ev_waits or task_waits:
-                attachments = replace(
-                    attachments,
-                    event_waits=ev_waits,
-                    task_waits=task_waits,
-                    event_wake_paused=ev_paused,
-                )
-
-            bg_procs = 0
-            if in_hc:
-                with suppress(Exception):
-                    bg_procs = active_process_count(prompt_provider, agent_name)
-
-            if not in_hc and not attachments.has_background_waits:
-                report_session_attached(None)
-            else:
-                report_session_attached(format_hc_status_summary(attachments, bg_procs))
-
-            resuming = attachments.resuming
-            hc_attached = bool(resuming)
-            active_ev_waits = ev_waits if not ev_paused else ()
-            active_task_waits = task_waits if not ev_paused else ()
-            has_event_waits = bool(active_ev_waits or active_task_waits)
-            external_wake_active = bool(hc_attached or has_event_waits)
-            external_wake_count = (
-                len(resuming) + len(active_ev_waits) + len(active_task_waits)
-                if external_wake_active
-                else 0
-            )
-            external_wake_since = hc_waiting_since() if hc_attached else None
-            external_wake_summary = _format_external_wake_summary(
-                resuming, ev_waits, task_waits, ev_paused
-            )
-            _project_external_wake(
-                reducer,
-                external_wake_active,
-                external_wake_summary,
-                count=external_wake_count,
-                since=external_wake_since,
-            )
-
-            attached = external_wake_active
-            armed_until = getattr(warmer, "armed_until", None) if warmer is not None else None
-            armed = armed_until is not None
-
-            def _sync_warm(
-                line: str | None = None,
-                *,
-                _aname: str = agent_name,
-                _w: Any = warmer,
-            ) -> None:
-                with suppress(Exception):
-                    if _w is not None:
-                        st = _w.status()
-                        report_session_warm(format_status_summary(st))
-                        if line and getattr(st, "state", "off") == "failed":
-                            reducer.add_notice("warning", line)
-                    reducer.sync_world_from_provider(prompt_provider, _aname)
-
-            _sync_warm(None)
-            reason = "/warm" if armed else ("hc" if hc_attached else "events")
-            warming_ctx = (
-                warmer.keep_warm(reason, automatic=attached, armed=armed, report=_sync_warm)
-                if (
-                    warmer is not None
-                    and (armed or attached)
-                    and callable(getattr(warmer, "keep_warm", None))
-                )
-                else nullcontext()
-            )
-            try:
-                async with warming_ctx:
-                    ticks = 0
-                    was_warm = (
-                        reducer.store.world.cache_warm_lapses_at is not None
-                        and reducer.store.world.cache_warm_lapses_at > time.time()
-                    )
-                    while is_idle() and get_agent_name() == agent_name:
-                        cur_armed = (
-                            getattr(warmer, "armed_until", None) if warmer is not None else None
-                        )
-                        if cur_armed != armed_until:
-                            break
-                        cur_resuming = current_hc_attachments().resuming
-                        if bool(cur_resuming) != hc_attached or len(cur_resuming) != len(resuming):
-                            break
-                        # Subscriptions change while idle too (session resume, /events picker).
-                        if agent is not None and active_background_waits(agent) != (
-                            ev_waits,
-                            task_waits,
-                            ev_paused,
-                        ):
-                            break
-                        await asyncio.sleep(0.25)
-                        ticks += 1
-                        lapses_at = reducer.store.world.cache_warm_lapses_at
-                        now_ts = time.time()
-                        just_expired = bool(
-                            was_warm and lapses_at is not None and lapses_at <= now_ts
-                        )
-                        if just_expired:
-                            was_warm = False
-                        # Refresh faster (every 5s = 20 ticks) when under 10m remaining so `cache M:SS` stays crisp
-                        cadence_ticks = (
-                            20 if (lapses_at is not None and 0 < lapses_at - now_ts < 600) else 60
-                        )
-                        if just_expired or ticks % cadence_ticks == 0:
-                            _sync_warm(None)
-                        elif external_wake_active and ticks % 4 == 0:
-                            reducer.store.notify()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                await asyncio.sleep(1.0)
-    finally:
-        with suppress(Exception):
-            report_session_attached(None)
-
-
-@dataclass(frozen=True, slots=True)
-class BoundWakePayload:
-    """Background wake payload bound to the destination agent it was drained from."""
-
-    payload: Any
-    target_agent: str
-
-    def first_text(self) -> str | None:
-        fn = getattr(self.payload, "first_text", None)
-        return fn() if callable(fn) else (self.payload if isinstance(self.payload, str) else None)
-
-    def all_text(self) -> str:
-        fn = getattr(self.payload, "all_text", None)
-        if callable(fn):
-            return str(fn())
-        return self.payload if isinstance(self.payload, str) else str(self.payload)
-
-
 async def background_wake_pump(
     *,
     prompt_provider: Any,
@@ -671,8 +408,6 @@ async def background_wake_pump(
     reducer: ActivityReducer | None = None,
 ) -> None:
     """Watch ``BackgroundWakeCapable`` agents while idle and trigger wake turns automatically."""
-    from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-
     warm_task = (
         asyncio.create_task(
             idle_cache_and_wake_status_pump(
@@ -688,52 +423,29 @@ async def background_wake_pump(
     try:
         while True:
             agent_name = get_agent_name()
-            agent: Any = None
-            with suppress(Exception):
-                getter = getattr(prompt_provider, "_agent", None)
-                if callable(getter):
-                    agent = getter(agent_name)
+            agent = _resolve_provider_agent(prompt_provider, agent_name)
             if not isinstance(agent, BackgroundWakeCapable) or not is_idle():
                 await asyncio.sleep(0.25)
                 continue
+            source = agent.background_wake
             try:
-                wait_task = asyncio.create_task(agent.background_wake.wait_for_wake())
-                try:
-                    await asyncio.wait_for(wait_task, timeout=0.5)
-                except TimeoutError:
-                    wait_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await wait_task
-                    continue
-            except asyncio.CancelledError:
-                raise
+                await asyncio.wait_for(source.wait_for_wake(), timeout=0.5)
+            except TimeoutError:
+                continue
             except Exception:
                 await asyncio.sleep(0.5)
                 continue
 
-            if not is_idle():
+            # Never drain a stale source after a reload, agent switch, or user turn.
+            if not is_idle() or get_agent_name() != agent_name:
+                continue
+            current_agent = _resolve_provider_agent(prompt_provider, agent_name)
+            if getattr(current_agent, "background_wake", None) is not source:
                 await asyncio.sleep(0)
                 continue
-            current_agent_name = get_agent_name()
-            if current_agent_name != agent_name:
-                await asyncio.sleep(0)
-                continue
-            current_agent: Any = None
-            with suppress(Exception):
-                getter = getattr(prompt_provider, "_agent", None)
-                if callable(getter):
-                    current_agent = getter(current_agent_name)
-            if (
-                current_agent is not agent
-                and getattr(current_agent, "background_wake", None) is not agent.background_wake
-            ):
-                await asyncio.sleep(0)
-                continue
-            messages = agent.background_wake.take_wake_messages()
+            messages = source.take_wake_messages()
             if not messages:
                 continue
-            with suppress(Exception):
-                agent.background_wake.record_wake_turn()
             payload = (
                 messages[0]
                 if len(messages) == 1
@@ -742,7 +454,9 @@ async def background_wake_pump(
                     content=[block for message in messages for block in message.content],
                 )
             )
-            dispatch_wake_payload(BoundWakePayload(payload=payload, target_agent=agent_name))
+            dispatch_wake_payload(
+                BoundWakePayload(payload=payload, target_agent=agent_name, source=source)
+            )
             await asyncio.sleep(0.1)
     finally:
         if warm_task is not None:
@@ -1269,12 +983,17 @@ class LiveSessionController:
     ) -> int:
         """Execute one live user/wake turn or slash command end-to-end."""
         target_agent_name = self.current_agent
-        if isinstance(raw_input, BoundWakePayload):
-            target_agent_name = raw_input.target_agent
-            raw_input = raw_input.payload
-            if (
-                self.prompt_provider is not None
-                and _resolve_provider_agent(self.prompt_provider, target_agent_name) is None
+        bound_wake = raw_input if isinstance(raw_input, BoundWakePayload) else None
+        if bound_wake is not None:
+            target_agent_name = bound_wake.target_agent
+            raw_input = bound_wake.payload
+            target = _resolve_provider_agent(self.prompt_provider, target_agent_name)
+            if self.prompt_provider is not None and (
+                target is None
+                or (
+                    bound_wake.source is not None
+                    and getattr(target, "background_wake", None) is not bound_wake.source
+                )
             ):
                 self.reducer.add_notice(
                     "warning",
@@ -1283,7 +1002,7 @@ class LiveSessionController:
                 self.store.world.phase = "idle"
                 self.store.notify()
                 return 0
-        if isinstance(raw_input, str):
+        if bound_wake is None and isinstance(raw_input, str):
             stripped = raw_input.strip()
             leading_file = (
                 is_leading_file_mention(
@@ -1330,10 +1049,15 @@ class LiveSessionController:
                     self.store.notify()
                     return int(outcome.shell_exit_code or 0)
 
+        is_wake = bound_wake is not None or (
+            isinstance(raw_input, PromptMessageExtended) and is_mcp_wake_message(raw_input)
+        )
         send_payload: Any = raw_input
-        prompt_label = raw_input if isinstance(raw_input, str) else "[background event]"
+        prompt_label = ""
         attachment_labels: list[str] = []
-        if isinstance(raw_input, str):
+        authored_text: str | None = None
+        if not is_wake and isinstance(raw_input, str):
+            authored_text = raw_input
             try:
                 (
                     send_payload,
@@ -1353,11 +1077,19 @@ class LiveSessionController:
                 self.store.notify()
                 return 1
 
-        self.reducer.begin_turn(
-            prompt_label,
-            agent_name=target_agent_name,
-            attachments=attachment_labels,
-        )
+        if is_wake:
+            self.reducer.begin_wake_turn(send_payload, agent_name=target_agent_name)
+        else:
+            if isinstance(raw_input, PromptMessageExtended):
+                prompt_label, structured_attachments = build_user_message_display([raw_input])
+                attachment_labels = structured_attachments or []
+                if raw_input.role == "user":
+                    authored_text = raw_input.first_text()
+            self.reducer.begin_turn(
+                prompt_label,
+                agent_name=target_agent_name,
+                attachments=attachment_labels,
+            )
         record_message_images(
             self.reducer,
             send_payload,
@@ -1374,8 +1106,17 @@ class LiveSessionController:
                     if self.prompt_provider is not None
                     else None
                 )
+                if isinstance(target_agent, BackgroundWakeCapable):
+                    if is_wake:
+                        target_agent.background_wake.record_wake_turn()
+                    elif authored_text is not None and not is_hc_message(authored_text):
+                        target_agent.background_wake.reset_wake_budget()
                 input_source = (
-                    queued_input_source(target_agent, self.reducer.take_mid_turn_messages)
+                    queued_input_source(
+                        target_agent,
+                        self.reducer.take_mid_turn_messages,
+                        on_background_wake=self.reducer.record_mcp_wake_delivery,
+                    )
                     if target_agent is not None
                     else nullcontext()
                 )

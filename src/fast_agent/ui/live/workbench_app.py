@@ -60,6 +60,7 @@ from fast_agent.ui.live.host_services import (
     dispatch_plugin_shortcut,
     flush_expired_chord,
     invoke_editor_callable,
+    make_wake_queued_input,
     normalize_editor_outcome,
 )
 from fast_agent.ui.live.host_services import (
@@ -1006,7 +1007,7 @@ class WorkbenchApp(App[str | None]):
         badge.display = False
         yield badge
         queued_bar = QueuedInputBar("", id="queued-bar")
-        queued_bar.display = bool(self.store.queued_inputs)
+        queued_bar.display = bool(self.store.queue_rail_items)
         yield queued_bar
         yield LiveComposer(
             available_agents=self.available_agents,
@@ -1206,7 +1207,6 @@ class WorkbenchApp(App[str | None]):
         self._w_live_badge = self.query_one("#live-badge", ChromeStatic)
         self._w_phase_ribbon.display = False
         self._w_live_badge.display = False
-        self.query_one("#queued-bar", QueuedInputBar).display = bool(self.store.queued_inputs)
         inspector = self.query_one("#inspector-panel", InspectorPanel)
         inspector.display = self.store.inspector_open
         self._apply_inspector_layout()
@@ -1236,7 +1236,10 @@ class WorkbenchApp(App[str | None]):
             comp.set_history(self.saved_history)
         if self.initial_draft:
             comp.set_text(self.initial_draft)
-        comp.focus_input()
+        if self.store.inspector_open:
+            inspector.focus()
+        else:
+            comp.focus_input()
         self._sync_composer_nav_visuals()
         self.call_after_refresh(self._clear_and_repaint_alt_screen)
 
@@ -1775,7 +1778,7 @@ class WorkbenchApp(App[str | None]):
             scroll.scroll_end(animate=False, immediate=True)
             self._pending_bottom_scroll = False
 
-        self.query_one("#queued-bar", QueuedInputBar).update_queue(self.store.queued_inputs)
+        self.query_one("#queued-bar", QueuedInputBar).update_queue(self.store.queue_rail_items)
         inspector = self.query_one("#inspector-panel", InspectorPanel)
         inspector.display = self.store.inspector_open
         if inspector.display:
@@ -2227,23 +2230,7 @@ class WorkbenchApp(App[str | None]):
         self._request_exit("command_exit")
 
     def _make_wake_queued_message(self, payload: Any) -> QueuedInputMessage:
-        if isinstance(payload, str):
-            text = payload
-            source, sender = _classify_queued_input(payload)
-            if source == "user":
-                source = "hc_notice"
-        else:
-            first_text_fn = getattr(payload, "first_text", None)
-            extracted = first_text_fn() if callable(first_text_fn) else None
-            text = str(extracted) if extracted else "[background event]"
-            source, sender = ("hc_notice", None)
-        return QueuedInputMessage(
-            queue_id=f"q-{uuid.uuid4().hex[:8]}",
-            source=source,
-            sender=sender,
-            text=text,
-            payload=payload,
-        )
+        return make_wake_queued_input(f"q-{uuid.uuid4().hex[:8]}", payload)
 
     def dispatch_wake_payload(self, payload: Any) -> None:
         """Start (or queue) a background-wake turn synchronously inside the app's context."""
@@ -2781,12 +2768,11 @@ class WorkbenchApp(App[str | None]):
             event.stop()
             self.action_focus_or_toggle_latest()
             return
-        if self.store.inspector_open and event.key in ("1", "2", "3", "4"):
-            focused = self.focused
-            if focused is None or isinstance(focused, (InspectorPanel, VerticalScroll)):
-                inspector = self.query_one("#inspector-panel", InspectorPanel)
-                tab_map: dict[str, Literal[1, 2, 3, 4]] = {"1": 1, "2": 2, "3": 3, "4": 4}
-                inspector.set_tab(tab_map[event.key])
+        if self.store.inspector_open and self.focused is None:
+            inspector = self.query_one("#inspector-panel", InspectorPanel)
+            if inspector.select_tab_key(event.key):
+                inspector.focus()
+                event.prevent_default()
                 event.stop()
                 return
         # Type-anywhere auto-focus: never swallow typing when #transcript-scroll or Screen holds focus!
@@ -2795,12 +2781,6 @@ class WorkbenchApp(App[str | None]):
             inp = composer.query_one("#composer-input", TextArea)
             focused = self.focused
             is_expandable_focus = isinstance(focused, _EXPANDABLE_WIDGET_TYPES)
-            is_inspector_hotkey = (
-                self.store.inspector_open
-                and isinstance(focused, InspectorPanel)
-                and event.key
-                in ("1", "2", "3", "4", "c", "left_square_bracket", "right_square_bracket")
-            )
             is_expandable_hotkey = is_expandable_focus and event.key in (
                 "enter",
                 "space",
@@ -2821,7 +2801,7 @@ class WorkbenchApp(App[str | None]):
                 "home",
                 "end",
             )
-            if focused is not inp and not is_inspector_hotkey and not is_expandable_hotkey:
+            if focused is not inp and not is_expandable_hotkey:
                 if (event.character == "?" or event.key == "question_mark") and not composer.text:
                     event.prevent_default()
                     event.stop()
@@ -2899,8 +2879,7 @@ class WorkbenchApp(App[str | None]):
             if self._ui_mounted:
                 with suppress(NoMatches):
                     bar = self.query_one("#queued-bar", QueuedInputBar)
-                    bar.update_queue(self.store.queued_inputs)
-                    bar.display = bool(self.store.queued_inputs)
+                    bar.update_queue(self.store.queue_rail_items)
             self.store.notify()
         return popped
 
@@ -3079,8 +3058,7 @@ class WorkbenchApp(App[str | None]):
         if self._ui_mounted:
             with suppress(NoMatches):
                 bar = self.query_one("#queued-bar", QueuedInputBar)
-                bar.update_queue(self.store.queued_inputs)
-                bar.display = bool(self.store.queued_inputs)
+                bar.update_queue(self.store.queue_rail_items)
         if isinstance(res, QueueActionResult) and res.action == "edit" and self._ui_mounted:
             with suppress(NoMatches):
                 comp = self.query_one("#live-composer", LiveComposer)
@@ -3428,6 +3406,9 @@ class WorkbenchApp(App[str | None]):
             sheet.refresh_sheet()
             return
 
+        if isinstance(self.focused, InspectorPanel):
+            self.focused.scroll_body("pageup" if direction < 0 else "pagedown")
+            return
         if not self._ui_mounted:
             return
         scroll = self.query_one("#transcript-scroll", VerticalScroll)

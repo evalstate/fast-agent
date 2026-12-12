@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.ui.live.command_io import resolve_missing_draft_file_refs
+from fast_agent.ui.live.model import BoundWakePayload, QueuedInputMessage
+from fast_agent.ui.live.queue_preview import wake_display
 from fast_agent.ui.live.sheet_host import notify_questionable_attachment
 from fast_agent.ui.prompt.completion_adapter import CompletionCandidate, CompletionQuery
 
@@ -56,10 +58,25 @@ def classify_queued_input(
     """Classify queued input as normal user text, herdr peer message, or herdr notice."""
     if not is_hc_message(raw_text):
         return ("user", None)
-    match = HC_FROM_RE.search(raw_text)
-    if match:
-        return ("hc_peer", match.group("sender") or "hc")
-    return ("hc_notice", None)
+    return classify_hc_paste(raw_text)
+
+
+def make_wake_queued_input(queue_id: str, payload: Any) -> QueuedInputMessage:
+    """Keep the original wake for delivery; queue text is display-only for MCP wakes."""
+    if isinstance(payload, str):
+        source, sender = classify_queued_input(payload)
+        if source != "user":
+            return QueuedInputMessage(queue_id, source, sender, payload, payload=payload)
+    heading, body = wake_display(
+        payload.payload if isinstance(payload, BoundWakePayload) else payload
+    )
+    return QueuedInputMessage(
+        queue_id,
+        "mcp_wake",
+        heading if heading != "MCP wake" else None,
+        body or "Background wake",
+        payload=payload,
+    )
 
 
 def open_external_url(

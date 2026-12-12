@@ -23,7 +23,10 @@ from fast_agent.ui.tool_previews import FileEditPreview as FileEditPreview  # no
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
+
+    from fast_agent.mcp.background_wake import BackgroundWake
+    from fast_agent.ui.live.keymap_spec import InspectorTab
 
 type TurnKind = Literal["user", "command", "wake", "peer"]
 
@@ -553,19 +556,49 @@ class BackgroundTaskSnapshot:
     """SEP-2663 MCP task, background shell process, or attached Herdr worker."""
 
     task_id: str
-    kind: Literal["mcp_task", "shell_process", "hc_worker"]
+    kind: Literal["mcp_task", "shell_process", "hc_worker", "a2a_task"]
     label: str
     state: Literal["running", "idle", "completed", "failed", "blocked"] = "running"
     progress_text: str = ""
     elapsed_s: float = 0.0
+    wake: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BackgroundWatchSnapshot:
+    """A subscription, not a queued delivery or a running job."""
+
+    label: str
+    wake: bool
+    delivery: str = ""
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class BoundWakePayload:
+    """Background wake payload bound to the destination agent it was drained from."""
+
+    payload: Any
+    target_agent: str
+    source: BackgroundWake | None = None
+
+    def first_text(self) -> str | None:
+        fn = getattr(self.payload, "first_text", None)
+        return fn() if callable(fn) else (self.payload if isinstance(self.payload, str) else None)
+
+    def all_text(self) -> str:
+        fn = getattr(self.payload, "all_text", None)
+        if callable(fn):
+            return str(fn())
+        return self.payload if isinstance(self.payload, str) else str(self.payload)
 
 
 @dataclass(slots=True)
 class QueuedInputMessage:
-    """User message or ``<hc>`` wakeup queued while a turn is actively running."""
+    """Input awaiting delivery; structured wakes retain the original payload."""
 
     queue_id: str
-    source: Literal["user", "hc_peer", "hc_notice"]
+    source: Literal["user", "hc_peer", "hc_notice", "mcp_wake"]
     sender: str | None
     text: str
     timestamp: float = field(default_factory=time.time)
@@ -627,6 +660,8 @@ class WorldStateSnapshot:
     phase_started_at: float = field(default_factory=time.monotonic)
     mcp_servers: dict[str, MCPServerHealth] = field(default_factory=dict)
     background_tasks: dict[str, BackgroundTaskSnapshot] = field(default_factory=dict)
+    background_watches: list[BackgroundWatchSnapshot] = field(default_factory=list)
+    wake_paused: bool = False
     ptc_enabled: bool = False
     sandbox_stored_keys: list[str] = field(default_factory=list)
     context_tokens_used: int = 0
@@ -660,6 +695,13 @@ class WorldStateSnapshot:
     draft_attachment_kinds: tuple[str, ...] = ()
     last_compaction_pct: tuple[int, int] | None = None
 
+    @property
+    def running_processes(self) -> int:
+        return sum(
+            task.kind == "shell_process" and task.state == "running"
+            for task in self.background_tasks.values()
+        )
+
 
 class SessionActivityStore:
     """Single source of truth shared by ``LiveDisplay``, ``WorkbenchApp``, and ``StreamSession``."""
@@ -671,6 +713,7 @@ class SessionActivityStore:
         self.queued_inputs: list[QueuedInputMessage] = []
         self.active_elicitation: ElicitationSheetRequest | None = None
         self.inspector_open: bool = False
+        self.inspector_tab: InspectorTab = "inference"
         self.discovered_tools: set[str] = set()
         self.recent_models: list[str] = []
         self.next_sandbox_number: int = 1
@@ -678,6 +721,13 @@ class SessionActivityStore:
         self.version: int = 0
         self._items_by_id: dict[str, TranscriptItem] = {}
         self._listeners: list[Callable[[int], None]] = []
+
+    @property
+    def queue_rail_items(self) -> Sequence[QueuedInputMessage]:
+        """The Tasks tab already presents the full queue above the composer."""
+        if self.inspector_open and self.inspector_tab == "tasks":
+            return ()
+        return self.queued_inputs
 
     def subscribe(self, listener: Callable[[int], None]) -> Callable[[], None]:
         self._listeners.append(listener)

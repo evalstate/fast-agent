@@ -135,6 +135,17 @@ class CtrlXSpec:
     card_visible: bool = True
 
 
+# Inspector keys are contextual: digits still type normally in the composer.
+type InspectorTab = Literal["inference", "mcp", "tasks", "agents"]
+INSPECTOR_TAB_KEYS: dict[str, InspectorTab] = {
+    "1": "inference",
+    "2": "mcp",
+    "3": "tasks",
+    "4": "agents",
+}
+INSPECTOR_SCROLL_KEYS = frozenset({"up", "down", "pageup", "pagedown", "home", "end"})
+
+
 # Direct WorkbenchApp bindings.
 # Note:
 # - ctrl+e, ctrl+y, ctrl+d are intentionally NOT in WorkbenchApp.BINDINGS so
@@ -163,7 +174,7 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         action="toggle_inspector",
         description="Inspector",
         card_row="view",
-        card_label="stats & mcp",
+        card_label="inspector",
         mac_hint="F4 (^X 4)",
     ),
     KeySpec(

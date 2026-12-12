@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any, Literal
 from rich.text import Text
 
 from fast_agent.ui.live.model import QueuedInputMessage
+from fast_agent.ui.live.queue_preview import queue_display_body, queue_source_label
+from fast_agent.ui.live.queue_state import is_editable_queued_input
 from fast_agent.ui.live.sheet_host import (
     FilterListNav,
     FilterListNavMixin,
@@ -35,7 +37,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _PAGE_STEP = 8
-_HC_TAG_RE = re.compile(r"</?hc[^>]*>")
 _MD_HEADING_RE = re.compile(r"^#+\s*")
 
 
@@ -50,12 +51,6 @@ def _collapse_multiline(text: str) -> str:
     if non_empty:
         return " ↵ ".join(non_empty)
     return sanitize_display_text(text, preserve_newlines=False).strip()
-
-
-def _strip_hc_wrapper(text: str) -> str:
-    """Strip ``<hc ...>`` wrapper tags for clean display while keeping inner body."""
-    stripped = _HC_TAG_RE.sub("", text).strip()
-    return stripped or text.strip()
 
 
 def _is_subsequence(needle: str, haystack: str) -> bool:
@@ -271,6 +266,20 @@ class QueueActionResult:
     removed_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _DroppedInput:
+    message: QueuedInputMessage
+    earlier_ids: frozenset[str]
+
+    def restore_index(self, items: Sequence[QueuedInputMessage]) -> int:
+        # Any original successor or new arrival belongs after this message.
+        # Surviving predecessors stay ahead; already-delivered items are not replayed.
+        return next(
+            (index for index, item in enumerate(items) if item.queue_id not in self.earlier_ids),
+            len(items),
+        )
+
+
 class QueueSheet:
     """Interactive mid-turn queue manager sheet (``Alt+Q`` / ``/queue``)."""
 
@@ -280,7 +289,7 @@ class QueueSheet:
         *,
         on_pop_by_id: Callable[[str], QueuedInputMessage | None] | None = None,
         on_reorder_by_id: Callable[[str, int], bool] | None = None,
-        on_restore: Callable[[QueuedInputMessage], None] | None = None,
+        on_restore: Callable[[int, QueuedInputMessage], object] | None = None,
         on_pop_at: Callable[[int], QueuedInputMessage | None] | None = None,
         on_remove: Callable[[int, QueuedInputMessage], None] | None = None,
         on_reorder: Callable[[int, int], None] | None = None,
@@ -309,7 +318,7 @@ class QueueSheet:
         self._detail_scroll: int = 0
         self._status: str = ""
         self._status_kind: Literal["info", "warning", "error"] = "info"
-        self._last_dropped: QueuedInputMessage | None = None
+        self._last_dropped: _DroppedInput | None = None
         # Initialize selection to first item if present
         initial = self._current_items()
         if initial:
@@ -444,51 +453,32 @@ class QueueSheet:
         return True
 
     def _detail_lines_for_item(self, item: QueuedInputMessage) -> tuple[Text, ...]:
-        body = _strip_hc_wrapper(item.text) if item.source != "user" else item.text
-        return _detail_lines_for_text(body)
+        return _detail_lines_for_text(queue_display_body(item))
 
     def frame(self) -> SheetFrame:
         items = self._current_items()
         selected = self._sync_selection(items)
         rows: list[SheetRow] = []
         for item in items:
+            body = _collapse_multiline(queue_display_body(item))
+            source_label = queue_source_label(item)
             if item.source == "hc_peer":
-                sender = item.sender or "peer"
-                body = _strip_md_heading_prefix(_collapse_multiline(_strip_hc_wrapper(item.text)))
-                rows.append(
-                    SheetRow(
-                        key=item.queue_id,
-                        label=body,
-                        badge="",
-                        state_glyph="◂",
-                        state_slot="role.peer",
-                        trail=sender,
-                    )
-                )
-            elif item.source == "hc_notice":
-                body = _collapse_multiline(_strip_hc_wrapper(item.text))
-                rows.append(
-                    SheetRow(
-                        key=item.queue_id,
-                        label=body,
-                        badge="",
-                        state_glyph="○",
-                        state_slot="muted",
-                        trail="hc",
-                    )
-                )
+                body = _strip_md_heading_prefix(body)
+                glyph, slot = "◂", "role.peer"
+            elif item.source in ("hc_notice", "mcp_wake"):
+                glyph, slot = "○", "muted"
             else:
-                body = _collapse_multiline(item.text)
-                rows.append(
-                    SheetRow(
-                        key=item.queue_id,
-                        label=body,
-                        badge="",
-                        state_glyph="❯",
-                        state_slot="muted",
-                        trail="you",
-                    )
+                glyph, slot = "❯", "muted"
+            rows.append(
+                SheetRow(
+                    key=item.queue_id,
+                    label=body,
+                    badge="",
+                    state_glyph=glyph,
+                    state_slot=slot,
+                    trail=source_label,
                 )
+            )
 
         detail: SheetDetail | None = None
         if self._show_detail and selected is not None:
@@ -496,9 +486,11 @@ class QueueSheet:
             max_scroll = max(0, len(detail_lines) - 1)
             self._detail_scroll = max(0, min(max_scroll, self._detail_scroll))
             if selected.source == "hc_peer":
-                detail_title = f"peer · {selected.sender or 'hc'}"
+                detail_title = f"peer · {queue_source_label(selected)}"
             elif selected.source == "hc_notice":
                 detail_title = "hc notice"
+            elif selected.source == "mcp_wake":
+                detail_title = queue_source_label(selected)
             else:
                 detail_title = "queued prompt"
             detail = SheetDetail(
@@ -511,7 +503,7 @@ class QueueSheet:
         count = len(items)
         summary = f"{count} item{'s' if count != 1 else ''}"
         actions: list[SheetHint] = []
-        is_user = selected is not None and selected.source == "user"
+        is_user = selected is not None and is_editable_queued_input(selected)
         if is_user:
             actions.append(action_hint("d", "drop"))
         if self._last_dropped is not None:
@@ -538,37 +530,42 @@ class QueueSheet:
             fill_height=True,
         )
 
-    def _drop_selected(self, *, force: bool = False) -> SheetStep[QueueActionResult | None]:
+    def _drop_selected(self) -> SheetStep[QueueActionResult | None]:
         items = self._current_items()
         resolved = self._resolve_live_selected(items)
         if resolved is None:
             return SheetStep()
         idx, item = resolved
-        if item.source != "user" and not force:
-            self._status = "peer <hc> reports cannot be dropped"
+        if not is_editable_queued_input(item):
+            self._status = (
+                "peer <hc> reports cannot be dropped"
+                if item.source in ("hc_peer", "hc_notice")
+                else "background wakes cannot be dropped"
+            )
             self._status_kind = "warning"
             return SheetStep()
         removed = self._pop_item(idx, item)
         if removed is None:
             return SheetStep()
-        self._last_dropped = removed
+        if self._on_restore is not None or self._static_list is not None:
+            self._last_dropped = _DroppedInput(
+                removed, frozenset(message.queue_id for message in items[:idx])
+            )
         self._status = "dropped 1 queued message"
         self._status_kind = "info"
         return SheetStep()
 
     def _undo_drop(self) -> SheetStep[QueueActionResult | None]:
-        if self._last_dropped is None:
+        dropped = self._last_dropped
+        if dropped is None:
             return SheetStep()
-        item = self._last_dropped
+        self._last_dropped = None
+        index = dropped.restore_index(self._current_items())
         if self._on_restore is not None:
-            self._last_dropped = None
-            self._on_restore(item)
+            self._on_restore(index, dropped.message)
         elif self._static_list is not None:
-            self._last_dropped = None
-            self._static_list.append(item)
-        else:
-            return SheetStep()
-        self._selected_id = item.queue_id
+            self._static_list.insert(index, dropped.message)
+        self._selected_id = dropped.message.queue_id
         self._sync_selection(self._current_items())
         self._status = "restored 1 queued message"
         self._status_kind = "info"
@@ -582,8 +579,12 @@ class QueueSheet:
         if resolved is None:
             return SheetStep()
         idx, item = resolved
-        if item.source != "user":
-            self._status = "peer <hc> messages are read-only"
+        if not is_editable_queued_input(item):
+            self._status = (
+                "peer <hc> messages are read-only"
+                if item.source in ("hc_peer", "hc_notice")
+                else "background wakes are read-only"
+            )
             self._status_kind = "warning"
             return SheetStep()
         removed = self._pop_item(idx, item)
@@ -616,7 +617,7 @@ class QueueSheet:
                 return self._edit_selected()
 
             if name == "delete":
-                return self._drop_selected(force=False)
+                return self._drop_selected()
 
             selected = self._sync_selection(items)
 
@@ -649,10 +650,8 @@ class QueueSheet:
             if ch == "]":
                 self._move_selected(1)
                 return SheetStep()
-            if ch == "d":
-                return self._drop_selected(force=False)
-            if ch == "D":
-                return self._drop_selected(force=True)
+            if ch in ("d", "D"):
+                return self._drop_selected()
             if ch == "u":
                 return self._undo_drop()
             if ch == "e":
@@ -677,7 +676,7 @@ def pop_last_user_queued_input(
     """
     for idx in range(len(queued_inputs) - 1, -1, -1):
         msg = queued_inputs[idx]
-        if msg.source != "user":
+        if not is_editable_queued_input(msg):
             continue
         if reducer is not None and hasattr(reducer, "remove_queued_input_by_id"):
             removed = reducer.remove_queued_input_by_id(msg.queue_id)

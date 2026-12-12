@@ -322,13 +322,18 @@ def _build_bar_alert(
     if blocked_tasks:
         t0 = blocked_tasks[0]
         extra = f" +{len(blocked_tasks) - 1}" if len(blocked_tasks) > 1 else ""
-        return (f"{glyphs.needs_you} {t0.label} needs input{extra}", warn_s)
+        label = t0.task_id if t0.kind == "mcp_task" else t0.label
+        return (f"{glyphs.needs_you} {label} needs input{extra} {arrow} F4", warn_s)
 
     failed_tasks = [t for t in world.background_tasks.values() if t.state == "failed"]
     if failed_tasks:
         t0 = failed_tasks[0]
         extra = f" +{len(failed_tasks) - 1}" if len(failed_tasks) > 1 else ""
-        return (f"{glyphs.fail} {t0.label} failed{extra}", fail_s)
+        label = t0.task_id if t0.kind == "mcp_task" else t0.label
+        return (f"{glyphs.fail} {label} failed{extra} {arrow} F4", fail_s)
+
+    if world.wake_paused:
+        return (f"MCP wake paused {arrow} F4", warn_s)
 
     return None
 
@@ -984,12 +989,12 @@ def _build_idle_wake_tokens(
     These badges never enter the conduit: it is reserved for the context gauge while idle.
     """
     g = ctx.glyphs
-    running_bg = sum(1 for t in world.background_tasks.values() if t.state == "running")
+    processes = world.running_processes
+    bg_chip = (f"{g.background} {processes}", ctx.peer_s) if processes else None
     if not world.external_wake_active:
-        bg_chip = (f"{g.background} {running_bg}", ctx.peer_s) if running_bg > 0 else None
         return None, None, bg_chip
 
-    wait_count = world.external_wake_count if world.external_wake_count > 0 else running_bg
+    wait_count = world.external_wake_count
     summary = (world.external_wake_summary or "").strip().removeprefix(g.queued).strip()
     elapsed_wait = (
         _format_wait_elapsed(max(0.0, time.monotonic() - world.external_wake_since))
@@ -1001,7 +1006,7 @@ def _build_idle_wake_tokens(
     body = ctx.sep.join(part for part in parts if part)
     wake_label = f"{g.queued} {body}" if body else compact_label
     wake_compact = (compact_label, ctx.peer_s) if compact_label != wake_label else None
-    return (wake_label, ctx.peer_s), wake_compact, None
+    return (wake_label, ctx.peer_s), wake_compact, bg_chip
 
 
 def _render_idle_status_bar(
@@ -1021,7 +1026,7 @@ def _render_idle_status_bar(
             f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view{ctx.sep}ctrl+o",
             f"? shortcuts{ctx.sep}/ cmds",
         ]
-        if show_startup_hints and not ctx.toast_token and not ctx.alert
+        if show_startup_hints and not (ctx.toast_token or ctx.alert or wake_token or bg_chip)
         else []
     )
 

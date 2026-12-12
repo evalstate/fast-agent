@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from rich.text import Text
-from textual.containers import Horizontal, Vertical, VerticalGroup
+from textual.containers import Horizontal, Vertical, VerticalGroup, VerticalScroll
 from textual.css.query import NoMatches
 from textual.message import Message
 from textual.widget import Widget
@@ -31,6 +31,8 @@ from fast_agent.ui.live.command_io import (
     scan_draft_tokens,
 )
 from fast_agent.ui.live.host_services import text_cache_key as _text_cache_key
+from fast_agent.ui.live.inspector_view import inspector_key_hint
+from fast_agent.ui.live.keymap_spec import INSPECTOR_SCROLL_KEYS, INSPECTOR_TAB_KEYS
 from fast_agent.ui.live.markdown import (
     _append_inline_md,
     _wrap_cell_text,
@@ -56,6 +58,7 @@ from fast_agent.ui.live.model import (
     UserPromptItem,
     WorldStateSnapshot,
 )
+from fast_agent.ui.live.queue_preview import queue_rail_previews
 from fast_agent.ui.live.renderers import (
     _build_live_code_rule,
     _flashing_cursor_visible,
@@ -3732,7 +3735,7 @@ class TranscriptTurnContainer(Vertical):
 
 
 class InspectorPanel(Widget):
-    """F4 Inference & MCP Inspector (tabs 1 Inference, 2 MCP & PTC, 3 Tasks & Queue)."""
+    """F4 inspector with pinned controls and a separately scrollable body."""
 
     can_focus = True
 
@@ -3743,14 +3746,15 @@ class InspectorPanel(Widget):
         height: auto;
     }
     InspectorPanel.inspector-side {
-        width: 44;
+        width: 64%;
+        max-width: 112;
         height: 100%;
         border-left: solid ansi_bright_black;
     }
     InspectorPanel.inspector-drawer {
         dock: bottom;
         width: 100%;
-        height: 14;
+        height: 88%;
         border-top: solid ansi_bright_black;
     }
     InspectorPanel .inspector-tabs {
@@ -3758,14 +3762,16 @@ class InspectorPanel(Widget):
         height: 1;
         background: ansi_default;
     }
-    InspectorPanel .inspector-body {
+    InspectorPanel #inspector-scroll {
         width: 100%;
         height: 1fr;
+        min-height: 0;
+        overflow-x: hidden;
         background: ansi_default;
     }
     InspectorPanel .inspector-footer {
         width: 100%;
-        height: 1;
+        height: auto;
         background: ansi_default;
         color: ansi_bright_black;
     }
@@ -3774,30 +3780,48 @@ class InspectorPanel(Widget):
     def __init__(self, store: SessionActivityStore, *, id: str | None = None) -> None:
         super().__init__(id=id or "inspector-panel")
         self.store = store
-        self.active_tab: Literal[1, 2, 3, 4] = 1
         self._turn_offset: int = 0
 
+    @property
+    def active_tab(self) -> int:
+        return tuple(INSPECTOR_TAB_KEYS.values()).index(self.store.inspector_tab) + 1
+
+    @property
+    def _chrome_cols(self) -> int:
+        return self.content_size.width or 64
+
     def compose(self) -> ComposeResult:
-        yield ChromeStatic(self._render_tabs(), id="inspector-tabs", classes="inspector-tabs")
-        yield ChromeStatic(
-            self._render_body(),
-            id="inspector-body",
-            classes="inspector-body multiline-chrome",
-        )
-        yield ChromeStatic(
-            Text(
-                "[1-4] tab · [ ] turn · c copy JSON · F4 close",
-                style=resolve_style("muted"),
-            ),
-            classes="inspector-footer",
-        )
+        yield ChromeStatic("", id="inspector-tabs", classes="inspector-tabs")
+        with VerticalScroll(id="inspector-scroll", can_focus=False):
+            yield ChromeStatic("", id="inspector-body")
+        yield ChromeStatic("", id="inspector-footer", classes="inspector-footer")
 
     def on_resize(self, _event: events.Resize) -> None:
         self.refresh_view()
 
-    def set_tab(self, tab: Literal[1, 2, 3, 4]) -> None:
-        self.active_tab = tab
-        self.refresh_view()
+    def select_tab_key(self, key: str) -> bool:
+        tab = INSPECTOR_TAB_KEYS.get(key)
+        if tab is None:
+            return False
+        if self.store.inspector_tab != tab:
+            self.store.inspector_tab = tab
+            self.store.notify()
+            self.refresh_view()
+            self.query_one("#inspector-scroll", VerticalScroll).scroll_home(
+                animate=False, immediate=True
+            )
+        return True
+
+    def scroll_body(self, key: str) -> None:
+        scroll = self.query_one("#inspector-scroll", VerticalScroll)
+        if key == "home":
+            scroll.scroll_home(animate=False, immediate=True)
+        elif key == "end":
+            scroll.scroll_end(animate=False, immediate=True)
+        else:
+            step = max(1, scroll.size.height - 1) if key in ("pageup", "pagedown") else 1
+            delta = -step if key in ("up", "pageup") else step
+            scroll.scroll_relative(y=delta, animate=False, immediate=True)
 
     def step_turn(self, delta: int) -> None:
         if not self.store.turns:
@@ -3809,8 +3833,16 @@ class InspectorPanel(Widget):
     def refresh_view(self) -> None:
         if not _widget_ready(self, "#inspector-tabs"):
             return
-        self.query_one("#inspector-tabs", ChromeStatic).update(self._render_tabs())
-        self.query_one("#inspector-body", ChromeStatic).update(self._render_body())
+        # Reserve one column for the scrollbar so toggling overflow never reflows the body.
+        tabs, *body = render_inspector_lines(
+            self.store,
+            cols=max(1, self._chrome_cols - 1),
+            tab=self.store.inspector_tab,
+            glyphs=resolve_glyph_set(),
+        )
+        self.query_one("#inspector-tabs", ChromeStatic).update(tabs)
+        self.query_one("#inspector-body", ChromeStatic).update(Text("\n").join(body))
+        self.query_one("#inspector-footer", ChromeStatic).update(self._render_footer())
 
     def _selected_turn(self) -> TurnRecord | None:
         if not self.store.turns:
@@ -3818,53 +3850,21 @@ class InspectorPanel(Widget):
         idx = max(0, len(self.store.turns) - 1 - self._turn_offset)
         return self.store.turns[idx]
 
-    def _render_tabs(self) -> Text:
-        tabs = [(1, "1 Inference"), (2, "2 MCP & PTC"), (3, "3 Tasks & Queue"), (4, "4 Agents")]
-        out = Text()
-        for num, label in tabs:
-            if num > 1:
-                out.append("  ")
-            if num == self.active_tab:
-                out.append(f" {label} ", style=resolve_style("focus"))
-            else:
-                out.append(label, style=resolve_style("muted"))
-        return out
-
-    def _render_body(self) -> Text:
-        tab_map: dict[int, Literal["inference", "mcp", "tasks", "agents"]] = {
-            1: "inference",
-            2: "mcp",
-            3: "tasks",
-            4: "agents",
-        }
-        tab_name = tab_map.get(self.active_tab, "inference")
-        cols = max(32, (self.size.width - 2) if self.size.width > 4 else 60)
-        lines = render_inspector_lines(
-            self.store,
-            cols=cols,
-            tab=tab_name,
-            glyphs=resolve_glyph_set(),
-        )
-        body_lines = lines[1:] if len(lines) > 1 else lines
-        out = Text()
-        for idx, line in enumerate(body_lines):
-            if idx > 0:
-                out.append("\n")
-            out.append_text(line)
-        return out
+    def _render_footer(self) -> Text:
+        hint = inspector_key_hint(self._chrome_cols)
+        if self.store.inspector_tab == "inference" and self._chrome_cols >= 22:
+            details = "[ ] turn · c copy JSON"
+            sep = "  ·  " if len(hint) + len(details) + 5 <= self._chrome_cols else "\n"
+            hint = f"{hint}{sep}{details}"
+        return Text(hint, style=resolve_style("muted"))
 
     def on_key(self, event: events.Key) -> None:
-        if event.key == "1":
-            self.set_tab(1)
+        if self.select_tab_key(event.key):
+            event.prevent_default()
             event.stop()
-        elif event.key == "2":
-            self.set_tab(2)
-            event.stop()
-        elif event.key == "3":
-            self.set_tab(3)
-            event.stop()
-        elif event.key == "4":
-            self.set_tab(4)
+        elif event.key in INSPECTOR_SCROLL_KEYS:
+            self.scroll_body(event.key)
+            event.prevent_default()
             event.stop()
         elif event.key in ("[", "left_square_bracket"):
             self.step_turn(1)
@@ -3906,15 +3906,15 @@ class InspectorPanel(Widget):
 
 
 class QueuedInputBar(ChromeStatic):
-    """Displays ``⧗ queued (N): ...`` above the composer when inputs are queued."""
+    """Displays up to two queued inputs and an overflow count above the composer."""
 
-    _last_queue_sig: tuple[tuple[str | None, str], ...] | None = None
+    _last_queue_sig: tuple[str, ...] | None = None
 
     DEFAULT_CSS = """
     QueuedInputBar {
         display: none;
         width: 100%;
-        height: 1;
+        height: auto;
         padding: 0 1;
         background: ansi_default;
         color: ansi_bright_black;
@@ -3930,26 +3930,17 @@ class QueuedInputBar(ChromeStatic):
             _set_display(self, False)
             self.update("")
             return
-        sig = tuple((q.sender, q.text) for q in queued)
-        if sig == self._last_queue_sig and self.display:
+        previews = queue_rail_previews(queued)
+        if previews == self._last_queue_sig and self.display:
             return
-        self._last_queue_sig = sig
+        self._last_queue_sig = previews
         _set_display(self, True)
-        g = resolve_glyph_set()
-        out = Text()
-        for idx, qmsg in enumerate(queued[:2]):
-            if idx > 0:
-                out.append("\n")
-            prev_q = (
-                unwrap_hc_message(qmsg.text).splitlines()[0].strip()[:64]
-                if qmsg.text.strip()
-                else ""
+        rail = resolve_glyph_set().queued_rail
+        self.update(
+            Text(
+                "\n".join(f"{rail} {preview}" for preview in previews), style=resolve_style("muted")
             )
-            label = f"{qmsg.sender}: {prev_q}" if qmsg.sender else prev_q
-            out.append(f"{g.queued_rail} {label}", style=resolve_style("muted"))
-        if len(queued) > 2:
-            out.append(f"\n{g.queued_rail} +{len(queued) - 2} more", style=resolve_style("muted"))
-        self.update(out)
+        )
 
 
 class _ComposerTextArea(TextArea):

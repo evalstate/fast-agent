@@ -663,7 +663,7 @@ async def test_keybindings_and_workbench_handoff() -> None:
     await input_q.put(b"\x1bOS")
     await asyncio.sleep(0.03)
     assert store.inspector_open is True
-    assert "[inference]" in strip_ansi(stream.getvalue())
+    assert "[1 Inference]" in strip_ansi(stream.getvalue())
     await input_q.put(b"\x1b")
     await asyncio.sleep(0.08)
     assert store.inspector_open is False

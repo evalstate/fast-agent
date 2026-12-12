@@ -20,6 +20,10 @@ from urllib.parse import unquote, urlparse
 
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.integrations.herdr_lifecycle import report_queued_input
+from fast_agent.mcp.background_wake import (
+    is_mcp_wake_message,
+)
+from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.tools.apply_patch_tool import (
     APPLY_PATCH_INPUT_FIELD as FREEFORM_TOOL_INPUT_FIELD,
 )
@@ -56,6 +60,7 @@ from fast_agent.ui.live.model import (
     TurnRecord,
     UserPromptItem,
 )
+from fast_agent.ui.live.queue_state import is_editable_queued_input, pop_queued_delivery
 from fast_agent.ui.live.styles import (
     _ANSI_ESCAPE_RE,
     sanitize_display_text,
@@ -1029,6 +1034,8 @@ class ActivityReducer:
         self._subagent_rows_by_tool_use_id: dict[str, tuple[SubagentGroupItem, SubagentRow]] = {}
         self._subagent_rows_by_id: dict[str, tuple[SubagentGroupItem, SubagentRow]] = {}
         self._process_commands: dict[str, str] = {}
+        self._shell_runtime: object | None = None
+        self.shell_exit_revision = 0
         self._last_hop_by_agent_model: dict[tuple[str, str], RequestInferenceMetrics] = {}
         self._pending_turn_summary: Any | None = None
         self._turn_image_digests: set[str] = set()
@@ -1290,10 +1297,7 @@ class ActivityReducer:
         attachments: list[str] | None = None,
     ) -> TurnRecord:
         """Start a turn, parsing ``<hc from="X">`` peer cards and coalescing bare ``<hc>`` notices."""
-        self._turn_image_digests.clear()
-        self.store.world.last_compaction_pct = None
-        self.store.world.agent_name = agent_name
-
+        self._prepare_new_turn(agent_name)
         envelopes = _parse_hc_envelopes(prompt_text)
         if envelopes is not None:
             # 1. All bare <hc>NOTICE</hc> envelopes
@@ -1346,6 +1350,41 @@ class ActivityReducer:
 
         self.set_phase("sending")
         return turn
+
+    def begin_wake_turn(self, payload: object, *, agent_name: str) -> TurnRecord:
+        """Start a turn for a background delivery, not a human prompt."""
+        self._prepare_new_turn(agent_name)
+        turn = self._append_new_turn(agent_name=agent_name, kind="wake")
+        self._append_mcp_wake_item(turn, payload)
+        self.set_phase("sending")
+        return turn
+
+    def record_mcp_wake_delivery(self, message: PromptMessageExtended) -> None:
+        """Show a wake drained into the model's current turn without starting another turn."""
+        turn = self.store.active_turn
+        if turn is not None:
+            self._append_mcp_wake_item(turn, message)
+            self.store.notify()
+
+    def _append_mcp_wake_item(self, turn: TurnRecord, payload: object) -> None:
+        from fast_agent.ui.live.queue_preview import wake_display
+
+        heading, body = wake_display(payload)
+        message = f"{heading}\n{body}" if body.strip() else heading
+        self.store.register_item(
+            turn,
+            LifecycleNoticeItem(
+                item_id=self._next_id("notice"),
+                turn_id=turn.turn_id,
+                kind="mcp_notice",
+                message=sanitize_display_text(message, preserve_newlines=True),
+            ),
+        )
+
+    def _prepare_new_turn(self, agent_name: str) -> None:
+        self._turn_image_digests.clear()
+        self.store.world.last_compaction_pct = None
+        self.store.world.agent_name = agent_name
 
     def _append_new_turn(
         self,
@@ -1703,22 +1742,34 @@ class ActivityReducer:
         active: bool,
         summary: str = "",
         *,
+        count: int = 0,
+        since: float | None = None,
         notify: bool = True,
-    ) -> None:
-        """Update the ambient external-wake indicator without spurious idle redraws."""
-        is_active = bool(active)
-        clean_summary = (
-            sanitize_display_text(summary.strip(), preserve_newlines=False) if is_active else ""
+    ) -> bool:
+        """Publish all fields of the external wait together, including count-only changes."""
+        world = self.store.world
+        incoming = (
+            active,
+            sanitize_display_text(summary.strip(), preserve_newlines=False) if active else "",
+            count if active else 0,
+            since if active else None,
         )
-        if (
-            self.store.world.external_wake_active == is_active
-            and self.store.world.external_wake_summary == clean_summary
+        if incoming == (
+            world.external_wake_active,
+            world.external_wake_summary,
+            world.external_wake_count,
+            world.external_wake_since,
         ):
-            return
-        self.store.world.external_wake_active = is_active
-        self.store.world.external_wake_summary = clean_summary
+            return False
+        (
+            world.external_wake_active,
+            world.external_wake_summary,
+            world.external_wake_count,
+            world.external_wake_since,
+        ) = incoming
         if notify:
             self.store.notify()
+        return True
 
     def set_active_agent(
         self,
@@ -1780,7 +1831,12 @@ class ActivityReducer:
         self.set_phase(restore_phase, detail=restore_detail, notify=notify)
 
     def enqueue_input(self, message: QueuedInputMessage, *, notify: bool = True) -> int:
-        self.store.queued_inputs.append(message)
+        return self.insert_queued_input(len(self.store.queued_inputs), message, notify=notify)
+
+    def insert_queued_input(
+        self, index: int, message: QueuedInputMessage, *, notify: bool = True
+    ) -> int:
+        self.store.queued_inputs.insert(index, message)
         count = len(self.store.queued_inputs)
         report_queued_input(count)
         if notify:
@@ -1788,34 +1844,20 @@ class ActivityReducer:
         return count
 
     def pop_next_queued_text(self, *, notify: bool = True) -> str | None:
-        if not self.store.queued_inputs:
-            report_queued_input(0)
+        """Take text only; never consume a structured wake to get its display string."""
+        queued = self.store.queued_inputs
+        if queued and queued[0].payload is not None and not isinstance(queued[0].payload, str):
             return None
-        first = self.store.queued_inputs.pop(0)
-        if first.source == "hc_notice":
-            coalesced = [first.text]
-            while (
-                self.store.queued_inputs
-                and self.store.queued_inputs[0].source == "hc_notice"
-                and self.store.queued_inputs[0].payload is None
-            ):
-                coalesced.append(self.store.queued_inputs.pop(0).text)
-            text = "\n".join(coalesced)
-        else:
-            text = first.text
-        report_queued_input(len(self.store.queued_inputs))
-        if notify:
-            self.store.notify()
-        return text
+        return self.pop_next_queued_input(notify=notify)
 
     def pop_next_queued_input(self, *, notify: bool = True) -> Any:
-        if not self.store.queued_inputs:
-            report_queued_input(0)
-            return None
-        if self.store.queued_inputs[0].payload is not None:
-            removed = self.remove_queued_input(0, notify=notify)
-            return removed.payload if removed is not None else None
-        return self.pop_next_queued_text(notify=notify)
+        queued = self.store.queued_inputs
+        had_inputs = bool(queued)
+        delivery = pop_queued_delivery(queued)
+        report_queued_input(len(queued))
+        if had_inputs and notify:
+            self.store.notify()
+        return delivery
 
     def remove_queued_input(
         self,
@@ -1840,13 +1882,9 @@ class ActivityReducer:
     ) -> QueuedInputMessage | None:
         for idx, item in enumerate(self.store.queued_inputs):
             if item.queue_id == queue_id:
-                if require_user and item.source != "user":
+                if require_user and not is_editable_queued_input(item):
                     return None
-                removed = self.store.queued_inputs.pop(idx)
-                report_queued_input(len(self.store.queued_inputs))
-                if notify:
-                    self.store.notify()
-                return removed
+                return self.remove_queued_input(idx, notify=notify)
         return None
 
     def reorder_queued_input_by_id(
@@ -1948,7 +1986,9 @@ class ActivityReducer:
         messages: list[str] = []
         consumed_count = 0
         for qmsg in self.store.queued_inputs:
-            if qmsg.payload is not None and not isinstance(qmsg.payload, str):
+            if qmsg.source == "mcp_wake" or (
+                qmsg.payload is not None and not isinstance(qmsg.payload, str)
+            ):
                 break
             text = qmsg.text
             stripped = text.lstrip()
@@ -2529,54 +2569,70 @@ class ActivityReducer:
         self._refresh_sandbox_running_detail(cell)
         return call
 
-    def upsert_background_task(
+    def bind_shell_runtime(self, runtime: object | None) -> None:
+        """Local process handles are valid only for the lifetime of one runtime."""
+        if self._shell_runtime is runtime:
+            return
+        if self._shell_runtime is not None:
+            self._process_commands.clear()
+            world = self.store.world
+            if any(task.kind == "shell_process" for task in world.background_tasks.values()):
+                world.background_tasks = {
+                    key: task
+                    for key, task in world.background_tasks.items()
+                    if task.kind != "shell_process"
+                }
+                self.store.notify()
+        self._shell_runtime = runtime
+
+    def update_shell_process_task(
         self,
-        task_id: str,
+        process_id: str,
         *,
-        label: str,
-        kind: Literal[
-            "mcp_task", "shell_process", "hc_worker", "process", "subagent", "hc_child"
-        ] = "shell_process",
-        state: Literal["running", "idle", "completed", "failed", "blocked"] = "running",
-        elapsed_s: float = 0.0,
-        progress_text: str = "",
+        state: Literal["running", "exited"],
+        command: str | None = None,
+        elapsed_s: float | None = None,
+        output_bytes: int | None = None,
         notify: bool = True,
-    ) -> None:
-        tid = task_id.strip()
-        if not tid:
-            return
-        normalized_kind: Literal["mcp_task", "shell_process", "hc_worker"]
-        if kind in ("process", "shell_process"):
-            normalized_kind = "shell_process"
-        elif kind in ("subagent", "hc_child", "hc_worker"):
-            normalized_kind = "hc_worker"
+    ) -> bool:
+        """Apply a partial process update without resetting telemetry absent from the event."""
+        pid = process_id.strip()
+        tasks = self.store.world.background_tasks
+        previous = tasks.get(pid)
+        if previous is not None and previous.kind != "shell_process":
+            return False
+        if state == "exited":
+            self.shell_exit_revision += 1
+            if tasks.pop(pid, None) is None:
+                return False
         else:
-            normalized_kind = "mcp_task"
-        if normalized_kind == "shell_process" and state in ("completed", "failed"):
-            self.remove_background_task(tid, notify=notify)
-            return
-        clean_label = sanitize_display_text(
-            _preview_shell_command_line(label, max_len=96) if label else tid,
-            preserve_newlines=False,
-        )
-        clean_progress = sanitize_display_text(progress_text, preserve_newlines=False)
-        self.store.world.background_tasks[tid] = BackgroundTaskSnapshot(
-            task_id=tid,
-            kind=normalized_kind,
-            label=clean_label or tid,
-            state=state,
-            progress_text=clean_progress,
-            elapsed_s=max(0.0, float(elapsed_s)),
-        )
+            progress = previous.progress_text if previous else ""
+            if output_bytes is not None:
+                if output_bytes >= 1024:
+                    progress = f"{output_bytes // 1024}KB"
+                else:
+                    progress = f"{output_bytes}B" if output_bytes > 0 else ""
+            label = previous.label if previous else pid
+            if command:
+                label = sanitize_display_text(
+                    _preview_shell_command_line(command, max_len=96), preserve_newlines=False
+                )
+            if elapsed_s is None:
+                elapsed_s = previous.elapsed_s if previous else 0.0
+            task = BackgroundTaskSnapshot(
+                task_id=pid,
+                kind="shell_process",
+                label=label or pid,
+                state="running",
+                elapsed_s=max(0.0, elapsed_s),
+                progress_text=progress,
+            )
+            if previous == task:
+                return False
+            tasks[pid] = task
         if notify:
             self.store.notify()
-
-    def remove_background_task(self, task_id: str, *, notify: bool = True) -> None:
-        tid = task_id.strip()
-        if tid and tid in self.store.world.background_tasks:
-            self.store.world.background_tasks.pop(tid, None)
-            if notify:
-                self.store.notify()
+        return True
 
     def register_process_command(self, process_id: str, command: str) -> None:
         pid = process_id.strip()
@@ -4109,6 +4165,7 @@ class ActivityReducer:
             FAST_AGENT_COMPACTION_CHANNEL,
             FAST_AGENT_PTC_CALLS,
             FAST_AGENT_TIMING,
+            FAST_AGENT_TOOL_LOOP_MESSAGE,
             FAST_AGENT_TOOL_TIMING,
             FAST_AGENT_USAGE,
             REASONING,
@@ -4265,9 +4322,22 @@ class ActivityReducer:
                 )
 
         for msg_idx, msg in enumerate(messages):
+            channels = getattr(msg, "channels", None)
+            tool_loop_input = (
+                isinstance(channels, dict) and FAST_AGENT_TOOL_LOOP_MESSAGE in channels
+            )
+            if isinstance(msg, PromptMessageExtended) and is_mcp_wake_message(msg):
+                if tool_loop_input and self.store.active_turn is not None:
+                    self.record_mcp_wake_delivery(msg)
+                else:
+                    if self.store.active_turn is not None:
+                        self.end_turn()
+                    self.begin_wake_turn(msg, agent_name=agent_name)
+                _record_blocks_images(msg.content)
+                continue
+
             role = getattr(msg, "role", None)
             text, attachments = _extract_clean_text(msg)
-            channels = getattr(msg, "channels", None)
 
             if role == "user":
                 tool_results = getattr(msg, "tool_results", None)
@@ -4320,8 +4390,13 @@ class ActivityReducer:
                             nxt_tool_res = getattr(nxt, "tool_results", None)
                             if nxt_role == "assistant" or (
                                 nxt_role == "user"
-                                and isinstance(nxt_tool_res, dict)
-                                and bool(nxt_tool_res)
+                                and (
+                                    bool(nxt_tool_res)
+                                    or (
+                                        isinstance(nxt_ch, dict)
+                                        and FAST_AGENT_TOOL_LOOP_MESSAGE in nxt_ch
+                                    )
+                                )
                             ):
                                 mid_turn_continuation = True
                             break
@@ -4380,9 +4455,12 @@ class ActivityReducer:
                         from_history=True,
                     )
                 else:
-                    if self.store.active_turn is not None:
-                        self.end_turn()
-                    self.begin_turn(text, agent_name=agent_name, attachments=attachments)
+                    if tool_loop_input and self.store.active_turn is not None:
+                        self.append_mid_turn_input(text)
+                    else:
+                        if self.store.active_turn is not None:
+                            self.end_turn()
+                        self.begin_turn(text, agent_name=agent_name, attachments=attachments)
                     _record_blocks_images(getattr(msg, "content", None))
             elif role == "assistant":
                 if isinstance(channels, dict) and REASONING in channels:

@@ -1,4 +1,4 @@
-"""Exercise plugin-owned prompt_toolkit dialogs through both live CLIs."""
+"""Exercise terminal interactions and mode handoffs through the live CLI."""
 
 from __future__ import annotations
 
@@ -172,6 +172,74 @@ def test_live_plugin_picker_returns_terminal_input(
         os.write(master, b"/pty-check 2\r")
         terminal.expect(b"PTY_COMMAND_OK_2")
 
+        os.write(master, b"/exit\r")
+        assert process.wait(timeout=10) == 0
+    finally:
+        os.close(master)
+        if process is not None:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
+
+
+def test_inspector_tab_survives_live_mode_switches(plugin_home: Path, tmp_path: Path) -> None:
+    import fcntl
+    import termios
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("FAST_AGENT_", "HC_", "TEXTUAL_", "XDG_"))
+    }
+    env.update(
+        HOME=str(tmp_path),
+        TERM="xterm-256color",
+        FAST_AGENT_DISABLE_PROGRAM_STATUS="1",
+    )
+    master, slave = os.openpty()
+    process = None
+    try:
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 84, 0, 0))
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "fast_agent.cli",
+                    "go",
+                    "--home",
+                    str(plugin_home),
+                    "--model",
+                    "passthrough",
+                    "--no-subagents",
+                    "--no-shell",
+                    "--live",
+                    "--live-mode",
+                    "scrollback",
+                ],
+                cwd=tmp_path,
+                env=env,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                start_new_session=True,
+            )
+        finally:
+            os.close(slave)
+        terminal = _PtyOutput(master)
+        terminal.expect(b"\x1b]133;B\x07", timeout=30)
+
+        os.write(master, b"\x1bOS3")  # Stream F4 and Tasks
+        terminal.expect(b"No background work or queued inputs")
+        os.write(master, b"\x0f")
+        terminal.expect(b"\x1b[?1049h")
+        terminal.expect(b"No background work or queued inputs")
+
+        os.write(master, b"4")  # The inherited inspector is focused in Workbench.
+        terminal.expect(b"no delegated subagents yet")
+        os.write(master, b"\x0f")
+        terminal.expect(b"\x1b[?1049l")
+        terminal.expect(b"no delegated subagents yet")
         os.write(master, b"/exit\r")
         assert process.wait(timeout=10) == 0
     finally:

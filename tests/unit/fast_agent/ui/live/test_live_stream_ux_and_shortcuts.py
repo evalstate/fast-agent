@@ -299,7 +299,7 @@ async def test_inline_menu_soft_wrap_and_steering_pop_up() -> None:
         await input_q.put(b"wait use pytest instead\r")
         await asyncio.sleep(0.03)
         assert len(store.queued_inputs) == 1
-        assert "┋ wait use pytest instead" in "\n".join(vt.non_empty_lines())
+        assert "┋ you: wait use pytest instead" in "\n".join(vt.non_empty_lines())
 
         # Press Up on empty composer -> pops queued steering back into buffer!
         await input_q.put(b"\x1b[A")

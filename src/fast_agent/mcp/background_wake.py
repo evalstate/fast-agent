@@ -8,7 +8,9 @@ with one ``BackgroundWake`` instance instead of source-specific protocols.
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass
+from html import unescape
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from mcp_types import TextContent
@@ -320,25 +322,79 @@ def mcp_wake_heading(message: PromptMessageExtended) -> str | None:
     return events_heading if events_heading is not None else tasks_heading
 
 
-def mcp_wake_summary_text(message: PromptMessageExtended) -> str:
-    """Extract clean display body text from an MCP events or MCP tasks wake message."""
+_WAKE_ENVELOPE = re.compile(
+    r"^<(?P<tag>mcp-(?:event(?:-gap|-terminated)?|task))(?: [^>]*)?>"
+    r"(?P<body>.*?)</(?P=tag)>",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def _wake_item_label(item: object, *, include_source: bool) -> str:
+    if not isinstance(item, dict):
+        return ""
+
+    def field(name: str) -> str:
+        value = item.get(name)
+        return " ".join(value.split()) if isinstance(value, str) else ""
+
+    source = "/".join(filter(None, (field("server"), field("name") or field("tool"))))
+    if not include_source:
+        source = ""  # Already in the single-item wake heading.
+    if task_id := field("taskId"):
+        return " · ".join(filter(None, (task_id, source, field("status").replace("_", " "))))
+    subscription = field("subscription")
+    kind = field("kind")
+    return " · ".join(
+        filter(
+            None,
+            (
+                source,
+                f"subscription {subscription}" if subscription else "",
+                kind if kind and kind != "event" else "",
+            ),
+        )
+    )
+
+
+def _strip_wake_envelopes(text: str, metadata: object, *, batch: bool) -> str:
+    # The generated envelopes contain model-facing context; the metadata
+    # carries the UI labels in the same order. Don't parse the untrusted body
+    # as XML (event data is JSON and task status text can contain anything).
+    items = metadata.get("items") if isinstance(metadata, dict) else None
+    item_iter = iter(items) if isinstance(items, list) else iter(())
+    batch = batch or (isinstance(items, list) and len(items) > 1)
+
+    def format_item(match: re.Match[str]) -> str:
+        label = _wake_item_label(next(item_iter, None), include_source=batch)
+        body = match["body"].strip("\n")
+        if match["tag"] in ("mcp-event-gap", "mcp-event-terminated"):
+            body = unescape(body)
+        # In a single event, show useful data before its technical subscription handle.
+        parts = (body, label) if not batch and match["tag"] == "mcp-event" else (label, body)
+        return "\n".join(filter(None, parts))
+
+    return _WAKE_ENVELOPE.sub(format_item, text)
+
+
+def mcp_wake_summary_text(message: PromptMessageExtended, *, strip_envelopes: bool = False) -> str:
+    """Extract display text, optionally replacing model-facing envelopes with item labels."""
     parts: list[str] = []
     for content in message.content:
         if not isinstance(content, TextContent):
             continue
         meta = content.meta or {}
         if MCP_EVENTS_BLOCK_META in meta:
-            text = content.text
-            if text.startswith(EVENT_MESSAGE_PREAMBLE):
-                stripped = text[len(EVENT_MESSAGE_PREAMBLE) :].lstrip("\n")
-                text = stripped or text
-            if text:
-                parts.append(text)
+            meta_key, preamble = MCP_EVENTS_BLOCK_META, EVENT_MESSAGE_PREAMBLE
         elif MCP_TASKS_BLOCK_META in meta:
-            text = content.text
-            if text.startswith(TASK_MESSAGE_PREAMBLE):
-                stripped = text[len(TASK_MESSAGE_PREAMBLE) :].lstrip("\n")
-                text = stripped or text
-            if text:
-                parts.append(text)
+            meta_key, preamble = MCP_TASKS_BLOCK_META, TASK_MESSAGE_PREAMBLE
+        else:
+            continue
+        text = content.text
+        if text.startswith(preamble):
+            stripped = text[len(preamble) :].lstrip("\n")
+            text = stripped or text
+        if strip_envelopes:
+            text = _strip_wake_envelopes(text, meta[meta_key], batch=len(message.content) > 1)
+        if text:
+            parts.append(text)
     return "\n\n".join(parts)
