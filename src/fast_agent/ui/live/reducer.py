@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from rich.text import Text
 
     from fast_agent.event_progress import ProgressEvent
+    from fast_agent.session.subagent_runs import HcChildLedgerSnapshot
 
 
 _MODEL_DISPLAY_SUFFIX_RE = re.compile(r"(?:\s+(?:[↔↗]+|\(\d+(?:\.\d+)?%\+?\)))+\s*$")
@@ -1038,6 +1039,7 @@ class ActivityReducer:
         self.shell_exit_revision = 0
         self._last_hop_by_agent_model: dict[tuple[str, str], RequestInferenceMetrics] = {}
         self._pending_turn_summary: Any | None = None
+        self._session_manager: Any | None = None
         self._turn_image_digests: set[str] = set()
         self._file_touched_listeners: list[Callable[[str], None]] = []
         self._file_mutated_listeners: list[Callable[[str], None]] = []
@@ -2040,6 +2042,7 @@ class ActivityReducer:
 
     def clear_transcript(self, *, notify: bool = True) -> None:
         self.store.clear_transcript_data()
+        self._reset_usage_projection()
         self._sandbox_by_tool_use_id.clear()
         self._sandbox_code_decoders.clear()
         self._child_calls_by_id.clear()
@@ -2182,11 +2185,7 @@ class ActivityReducer:
                 )
             else:
                 cost_status = "unpriced"
-            cost_is_approx = bool(turn.hops) and all(
-                h.provider.casefold() in ("copilot", "codexresponses")
-                for h in turn.hops
-                if h.provider
-            )
+            cost_is_approx = any(h.cost_is_approx for h in turn.hops)
             world = self.store.world
             sess_usd = (
                 world.total_cost_usd
@@ -3728,6 +3727,7 @@ class ActivityReducer:
         output_tokens: int = 0,
         reasoning_tokens: int = 0,
         cost_usd: float | None = None,
+        cost_is_approx: bool = False,
         service_tier: str | None = None,
         tool_calls_triggered: list[str] | None = None,
     ) -> RequestInferenceMetrics:
@@ -3765,6 +3765,7 @@ class ActivityReducer:
             cache_hit_pct=cache_hit_pct,
             cache_busted=cache_busted,
             cost_usd=cost_usd,
+            cost_is_approx=cost_is_approx,
             service_tier=service_tier,
             tool_calls_triggered=list(tool_calls_triggered or ()),
         )
@@ -3775,8 +3776,15 @@ class ActivityReducer:
         world.total_input_tokens += input_tokens
         world.total_cached_tokens += cached_input_tokens
         world.total_output_tokens += output_tokens
-        if cost_usd is not None:
+        if cost_usd is None:
+            world.unpriced_calls += 1
+        else:
             world.total_cost_usd += cost_usd
+            world.total_cost_is_approx |= cost_is_approx
+        if world.total_cost_usd > 0:
+            world.total_cost_status = "partial" if world.unpriced_calls else "priced"
+        else:
+            world.total_cost_status = "unpriced" if world.unpriced_calls else "free"
         if provider:
             world.provider = provider
         normalized_model = _normalize_display_model_name(model)
@@ -3792,6 +3800,87 @@ class ActivityReducer:
     # World sync & History hydration
     # ------------------------------------------------------------------
 
+    def sync_context_usage(self, usage: Any) -> None:
+        """Refresh the context gauge without a full session and child-ledger scan."""
+        world = self.store.world
+        ctx_pct = getattr(usage, "context_usage_percentage", None)
+        if ctx_pct is not None:
+            world.context_used_pct = float(ctx_pct)
+        ctx_win = getattr(usage, "context_window_size", None)
+        if ctx_win is not None:
+            world.context_window_max = int(ctx_win)
+        ctx_used = getattr(usage, "current_context_tokens", None)
+        if ctx_used is not None:
+            world.context_tokens_used = int(ctx_used)
+
+    def _reset_usage_projection(self) -> None:
+        world = self.store.world
+        world.total_input_tokens = 0
+        world.total_cached_tokens = 0
+        world.total_output_tokens = 0
+        world.total_cost_usd = 0.0
+        world.total_cost_status = "unpriced"
+        world.total_cost_is_approx = False
+        world.unpriced_calls = 0
+        self._last_hop_by_agent_model.clear()
+
+    def _sync_session_usage(
+        self,
+        agent: Any,
+        usage: Any,
+        agent_name: str,
+        session_manager: Any | None,
+    ) -> tuple[HcChildLedgerSnapshot, ...]:
+        from fast_agent.llm.pricing import aggregate_priced_attempts
+        from fast_agent.session.subagent_runs import collect_hc_child_ledger_snapshots
+
+        children = collect_hc_child_ledger_snapshots(session_manager, parent_agent_name=agent_name)
+        subagent_usage = getattr(agent, "subagent_usage_accumulator", None)
+        attempts = [
+            *getattr(usage, "turns", ()),
+            *getattr(subagent_usage, "turns", ()),
+            *(attempt for child in children for attempt in child.attempts),
+        ]
+        price = aggregate_priced_attempts(attempts)
+        world = self.store.world
+        world.total_input_tokens = sum(attempt.prompt.total or 0 for attempt in attempts)
+        world.total_cached_tokens = sum(attempt.prompt.cache_read or 0 for attempt in attempts)
+        world.total_output_tokens = sum(attempt.completion.total or 0 for attempt in attempts)
+        world.total_cost_usd = price.cost_usd or 0.0
+        world.total_cost_status = price.status
+        world.total_cost_is_approx = price.is_approx
+        world.unpriced_calls = price.unpriced_calls
+        return children
+
+    def sync_cache_warmer(self, warmer: Any) -> None:
+        """Refresh the idle cache countdown without reconciling session spend."""
+        self._project_cache_warmer(warmer)
+        self.store.notify()
+
+    def _project_cache_warmer(self, warmer: Any) -> None:
+        world = self.store.world
+        logger = get_logger(__name__)
+        if isinstance(warmer, _CacheWarmerBoundary):
+            try:
+                st = warmer.status()
+                st_state = str(getattr(st, "state", "off") or "off")
+                world.cache_warm_state = (
+                    st_state if st_state in ("off", "active", "failed") else "off"
+                )
+                world.cache_warm_lapses_at = getattr(st, "lapses_at", None)
+                world.cache_warm_next_ping_at = getattr(st, "next_ping_at", None)
+                world.cache_warm_until = getattr(st, "until", None)
+                pings = getattr(st, "pings", ()) or ()
+                world.cache_warm_pings_total = len(pings)
+                world.cache_warm_pings_ok = sum(
+                    1 for p in pings if getattr(p, "error", None) is None
+                )
+                world.cache_warm_last_outcome = (
+                    str(getattr(pings[-1], "outcome", "") or "") or None if pings else None
+                )
+            except Exception:
+                logger.debug("Failed to read cache warmer status", exc_info=True)
+
     def sync_world_from_provider(
         self,
         prompt_provider: Any,
@@ -3800,8 +3889,16 @@ class ActivityReducer:
         session_id: str | None = None,
         session_title: str | None = None,
         session_manager: Any | None = None,
-    ) -> None:
-        """Safely mirror active agent, LLM, usage, PTC, and MCP health into ``store.world``."""
+    ) -> tuple[HcChildLedgerSnapshot, ...]:
+        """Refresh the live world and return the same child ledgers for turn sealing."""
+        if session_manager is not None:
+            self._session_manager = session_manager
+        elif self._session_manager is not None:
+            # Callers such as model/skill commands omit this optional dependency.
+            # Read the manager's *current* session, not a cached accounting result.
+            current = self._session_manager.current_session
+            if session_id is None or session_id == getattr(current, "session_id", None):
+                session_manager = self._session_manager
         world = self.store.world
         world.agent_name = current_agent_name
         if session_id is not None:
@@ -3856,7 +3953,7 @@ class ActivityReducer:
 
         if agent is None:
             self.store.notify()
-            return
+            return ()
 
         try:
             from fast_agent.core.agent_capabilities import (
@@ -3992,52 +4089,17 @@ class ActivityReducer:
         except Exception:
             logger.debug("Failed to resolve history TDV alert flags", exc_info=True)
 
-        # Usage accumulator & full session cost rollup
+        # Context uses only the main request. Session accounting uses all attempts.
         usage = getattr(agent, "usage_accumulator", None)
         if usage is None and llm is not None:
             usage = getattr(llm, "usage_accumulator", None)
-        if usage is not None:
-            try:
-                ctx_pct = getattr(usage, "context_usage_percentage", None)
-                if ctx_pct is not None:
-                    world.context_used_pct = float(ctx_pct)
-                ctx_win = getattr(usage, "context_window_size", None)
-                if ctx_win is not None:
-                    world.context_window_max = int(ctx_win)
-                ctx_used = getattr(usage, "current_context_tokens", None)
-                if ctx_used is not None:
-                    world.context_tokens_used = int(ctx_used)
-                usage_summary = getattr(usage, "summary", None)
-                if usage_summary is not None:
-                    prompt_sum = getattr(usage_summary, "prompt", None)
-                    comp_sum = getattr(usage_summary, "completion", None)
-                    if prompt_sum is not None:
-                        world.total_input_tokens = int(getattr(prompt_sum, "total", 0) or 0)
-                        world.total_cached_tokens = int(getattr(prompt_sum, "cache_read", 0) or 0)
-                    if comp_sum is not None:
-                        world.total_output_tokens = int(getattr(comp_sum, "total", 0) or 0)
-                from fast_agent.llm.pricing import aggregate_priced_attempts
-                from fast_agent.session.subagent_runs import collect_hc_child_ledger_snapshots
-
-                main_turns = list(getattr(usage, "turns", ()) or ())
-                sub_acc = getattr(agent, "subagent_usage_accumulator", None)
-                sub_turns = list(getattr(sub_acc, "turns", ()) or ()) if sub_acc is not None else []
-                hc_turns: list[Any] = []
-                if session_manager is not None:
-                    for child in collect_hc_child_ledger_snapshots(
-                        session_manager,
-                        parent_agent_name=current_agent_name,
-                    ):
-                        hc_turns.extend(child.attempts)
-                all_turns = [*main_turns, *sub_turns, *hc_turns]
-                if all_turns:
-                    priced_sess = aggregate_priced_attempts(all_turns)
-                    world.total_cost_status = priced_sess.status
-                    world.total_cost_is_approx = priced_sess.is_approx
-                    if priced_sess.cost_usd is not None:
-                        world.total_cost_usd = float(priced_sess.cost_usd)
-            except Exception:
-                logger.debug("Failed to coerce usage accumulator fields", exc_info=True)
+        children: tuple[HcChildLedgerSnapshot, ...] = ()
+        try:
+            if usage is not None:
+                self.sync_context_usage(usage)
+            children = self._sync_session_usage(agent, usage, current_agent_name, session_manager)
+        except Exception:
+            logger.debug("Failed to reconcile session usage", exc_info=True)
 
         # Fallback to persisted session snapshot context_state for instant first paint on --resume
         snap_ctx_state: Any = None
@@ -4097,28 +4159,7 @@ class ActivityReducer:
         ):
             world.compaction_trigger_tokens = int(snap_ctx_state.compaction_trigger_tokens)
 
-        # Prompt-cache warmth & keep-warm status (`CacheWarmer`)
-        warmer = getattr(agent, "cache_warmer", None)
-        if isinstance(warmer, _CacheWarmerBoundary):
-            try:
-                st = warmer.status()
-                st_state = str(getattr(st, "state", "off") or "off")
-                world.cache_warm_state = (
-                    st_state if st_state in ("off", "active", "failed") else "off"
-                )
-                world.cache_warm_lapses_at = getattr(st, "lapses_at", None)
-                world.cache_warm_next_ping_at = getattr(st, "next_ping_at", None)
-                world.cache_warm_until = getattr(st, "until", None)
-                pings = getattr(st, "pings", ()) or ()
-                world.cache_warm_pings_total = len(pings)
-                world.cache_warm_pings_ok = sum(
-                    1 for p in pings if getattr(p, "error", None) is None
-                )
-                world.cache_warm_last_outcome = (
-                    str(getattr(pings[-1], "outcome", "") or "") or None if pings else None
-                )
-            except Exception:
-                logger.debug("Failed to read cache warmer status", exc_info=True)
+        self._project_cache_warmer(getattr(agent, "cache_warmer", None))
 
         # PTC coordinator & SandboxStore keys
         ptc = getattr(agent, "_ptc_coordinator", None) or getattr(agent, "ptc_coordinator", None)
@@ -4150,6 +4191,7 @@ class ActivityReducer:
                 logger.debug("Failed to read MCP aggregator server names", exc_info=True)
 
         self.store.notify()
+        return children
 
     def hydrate_from_history(
         self,
@@ -4159,6 +4201,7 @@ class ActivityReducer:
         allow_non_tty_remote_images: bool = False,
     ) -> None:
         """Hydrate ``TurnRecord``s from ``PromptMessageExtended`` history on ``--resume``."""
+        self._reset_usage_projection()
         logger = get_logger(__name__)
         if self._item_seq > 0:
             self._turn_epoch += 1
@@ -4177,9 +4220,10 @@ class ActivityReducer:
             FAST_AGENT_TIMING,
             FAST_AGENT_TOOL_LOOP_MESSAGE,
             FAST_AGENT_TOOL_TIMING,
-            FAST_AGENT_USAGE,
             REASONING,
         )
+        from fast_agent.llm.pricing import price_turn_usage
+        from fast_agent.mcp.prompts.prompt_load import usage_reports_from_message
         from fast_agent.mcp.tool_result_metadata import get_tool_result_media_preview
         from fast_agent.ptc.context_blocks import user_authored_text
         from fast_agent.ui.terminal_images import extract_image_render_items
@@ -4255,7 +4299,8 @@ class ActivityReducer:
                                 out[str(cid)] = float(ms)
             return out
 
-        def _restore_hop_metrics(channels: Any, tool_names: list[str]) -> None:
+        def _restore_hop_metrics(message: Any, tool_names: list[str]) -> None:
+            channels = getattr(message, "channels", None)
             if not isinstance(channels, dict):
                 return
             duration_s = 0.0
@@ -4272,63 +4317,57 @@ class ActivityReducer:
                         duration_s = float(dms) / 1000.0
                     if isinstance(tms, (int, float)):
                         ttft_s = float(tms) / 1000.0
-            in_tok = cached_tok = cache_write_tok = out_tok = reason_tok = 0
-            provider = ""
-            model = ""
-            hop_cost_usd: float | None = None
-            for raw_txt in _extract_text_blocks(channels.get(FAST_AGENT_USAGE)):
-                try:
-                    udata = json.loads(raw_txt)
-                except json.JSONDecodeError:
-                    continue
-                attempts = udata.get("provider_attempts") if isinstance(udata, dict) else None
-                if isinstance(attempts, list) and attempts:
-                    att = attempts[-1]
-                    if isinstance(att, dict):
-                        provider = str(att.get("provider") or "")
-                        model = str(att.get("model") or "")
-                        prompt_u = att.get("prompt") or {}
-                        comp_u = att.get("completion") or {}
-                        if isinstance(prompt_u, dict):
-                            in_tok = int(prompt_u.get("total") or 0)
-                            cached_tok = int(prompt_u.get("cache_read") or 0)
-                            cache_write_tok = int(prompt_u.get("cache_write") or 0)
-                        if isinstance(comp_u, dict):
-                            out_tok = int(comp_u.get("total") or 0)
-                            reason_tok = int(comp_u.get("reasoning") or 0)
-                        raw_cost = att.get("cost_usd")
-                        if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
-                            hop_cost_usd = float(raw_cost)
-                        else:
-                            try:
-                                from fast_agent.llm.pricing import price_turn_usage
-                                from fast_agent.llm.usage_tracking import TurnUsage
+            attempts = (
+                [
+                    attempt
+                    for report in usage_reports_from_message(message)
+                    for attempt in report.provider_attempts
+                ]
+                if isinstance(message, PromptMessageExtended)
+                else []
+            )
 
-                                parsed_tu = TurnUsage.model_validate(att)
-                                hop_cost_usd = price_turn_usage(parsed_tu).cost_usd
-                            except Exception:
-                                hop_cost_usd = None
-            if duration_s > 0 or in_tok > 0 or out_tok > 0:
-                tps: float | None = None
-                if out_tok > 0 and duration_s > 0:
-                    gen_w = duration_s - (ttft_s or 0.0)
-                    if gen_w <= 0.02:
-                        gen_w = duration_s
-                    tps = out_tok / gen_w
+            if not attempts and duration_s > 0:
                 self.record_hop_metrics(
                     agent_name=agent_name,
-                    provider=provider,
-                    model=model,
                     duration_s=duration_s,
                     ttft_s=ttft_s,
-                    output_tok_per_s=tps,
-                    input_tokens=in_tok,
-                    cached_input_tokens=cached_tok,
-                    cache_write_tokens=cache_write_tok,
-                    output_tokens=out_tok,
-                    reasoning_tokens=reason_tok,
-                    cost_usd=hop_cost_usd,
                     tool_calls_triggered=tool_names,
+                )
+                return
+
+            for idx, attempt in enumerate(attempts):
+                # Channel timing and tools describe the outward response, not
+                # each retry. Do not manufacture latency for earlier attempts.
+                final = idx == len(attempts) - 1
+                timing = attempt.timing
+                elapsed = timing.duration_ms / 1000.0 if timing else (duration_s if final else 0.0)
+                ttft = (
+                    timing.ttft_ms / 1000.0
+                    if timing and timing.ttft_ms is not None
+                    else (ttft_s if final else None)
+                )
+                output = attempt.completion.total or 0
+                generation = elapsed - (ttft or 0.0)
+                if generation <= 0.02:
+                    generation = elapsed
+                price = price_turn_usage(attempt)
+                self.record_hop_metrics(
+                    agent_name=agent_name,
+                    provider=_enum_or_str(attempt.provider),
+                    model=attempt.model,
+                    duration_s=elapsed,
+                    ttft_s=ttft,
+                    output_tok_per_s=output / generation if output and generation > 0 else None,
+                    input_tokens=attempt.prompt.total or 0,
+                    cached_input_tokens=attempt.prompt.cache_read or 0,
+                    cache_write_tokens=attempt.prompt.cache_write or 0,
+                    output_tokens=output,
+                    reasoning_tokens=attempt.completion.reasoning or 0,
+                    cost_usd=price.cost_usd,
+                    cost_is_approx=price.is_approx,
+                    service_tier=attempt.service_tier,
+                    tool_calls_triggered=tool_names if final else None,
                 )
 
         for msg_idx, msg in enumerate(messages):
@@ -4549,7 +4588,7 @@ class ActivityReducer:
                                 from_history=True,
                             )
 
-                _restore_hop_metrics(channels, triggered_tools)
+                _restore_hop_metrics(msg, triggered_tools)
 
         try:
             from fast_agent.ui.prompt.status_bar.alert_flags import (

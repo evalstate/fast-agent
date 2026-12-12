@@ -25,6 +25,9 @@ if TYPE_CHECKING:
     import asyncio
     from collections.abc import Callable, Sequence
 
+    from rich.text import Text
+
+    from fast_agent.llm.response_telemetry import RequestTimingCapture
     from fast_agent.mcp.background_wake import BackgroundWake
     from fast_agent.ui.live.keymap_spec import InspectorTab
 
@@ -402,6 +405,7 @@ class RequestInferenceMetrics:
     cache_hit_pct: float | None = None
     cache_busted: bool = False
     cost_usd: float | None = None
+    cost_is_approx: bool = False
     service_tier: str | None = None
     tool_calls_triggered: list[str] = field(default_factory=list)
 
@@ -437,6 +441,8 @@ class DelegatedReceiptEntry:
     output_tokens: int = 0
     running: bool = False
     count: int = 1
+    calls: int = 0
+    cached_input_tokens: int = 0
 
 
 @dataclass(slots=True)
@@ -526,6 +532,7 @@ class TurnRecord:
     ended_at: float | None = None
     items: list[TranscriptItem] = field(default_factory=list)
     hops: list[RequestInferenceMetrics] = field(default_factory=list)
+    active_request: RequestTimingCapture | None = None
     phases_seen: list[LivePhase] = field(default_factory=list)
     receipt: TurnReceiptItem | None = None
     exit_code: int = 0
@@ -675,6 +682,7 @@ class WorldStateSnapshot:
     total_cost_usd: float = 0.0
     total_cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
     total_cost_is_approx: bool = False
+    unpriced_calls: int = 0
     cache_warm_remaining_s: float | None = None
     cache_warm_state: Literal["off", "active", "failed"] = "off"
     cache_warm_lapses_at: float | None = None
@@ -714,6 +722,8 @@ class SessionActivityStore:
         self.active_elicitation: ElicitationSheetRequest | None = None
         self.inspector_open: bool = False
         self.inspector_tab: InspectorTab = "inference"
+        self.inference_turn_id: str | None = None  # None follows the newest turn.
+        self.inference_rows: dict[str, tuple[int, bool, list[Text]]] = {}
         self.discovered_tools: set[str] = set()
         self.recent_models: list[str] = []
         self.next_sandbox_number: int = 1
@@ -799,6 +809,8 @@ class SessionActivityStore:
 
     def clear_transcript_data(self) -> None:
         self.turns.clear()
+        self.inference_turn_id = None
+        self.inference_rows.clear()
         self.pre_turn_notices.clear()
         self._items_by_id.clear()
 

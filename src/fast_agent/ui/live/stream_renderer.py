@@ -1313,7 +1313,9 @@ class PrimaryStreamRenderer:
         self._inspector_offset = offset
         return offset
 
-    def render_inspector_tail(self, store: SessionActivityStore) -> list[TailLine]:
+    def render_inspector_tail(
+        self, store: SessionActivityStore, *, focused: bool
+    ) -> list[TailLine]:
         """Render the selected F4 page as mutable tail lines, with both controls pinned."""
         cols = max(1, self._last_cols - 1)  # Match the cap in _render_chrome.
         header, *body = render_inspector_lines(
@@ -1327,7 +1329,19 @@ class PrimaryStreamRenderer:
         max_offset = max(0, len(body) - body_rows)
         start = self._apply_inspector_scroll(body_rows=body_rows, max_offset=max_offset)
         stop = min(len(body), start + body_rows)
-        hint = inspector_key_hint(cols)
+        if focused:
+            hint = inspector_key_hint(cols, inference=store.inspector_tab == "inference")
+        else:
+            hint = next(
+                hint
+                for hint in (
+                    "Composer focused · F4 close/reopen inspector",
+                    "F4 close/reopen inspector",
+                    "F4 close/reopen",
+                    "F4",
+                )
+                if len(hint) <= max(2, cols)
+            )
         if body_rows and max_offset:
             position = f"  {start + 1}-{stop}/{len(body)}"
             if len(hint) + len(position) <= cols:

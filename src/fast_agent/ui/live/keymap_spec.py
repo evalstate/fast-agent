@@ -136,12 +136,13 @@ class CtrlXSpec:
 
 
 # Inspector keys are contextual: digits still type normally in the composer.
-type InspectorTab = Literal["inference", "mcp", "tasks", "agents"]
+type InspectorTab = Literal["inference", "mcp", "tasks", "agents", "cost"]
 INSPECTOR_TAB_KEYS: dict[str, InspectorTab] = {
     "1": "inference",
-    "2": "mcp",
+    "2": "cost",
     "3": "tasks",
     "4": "agents",
+    "5": "mcp",
 }
 INSPECTOR_SCROLL_KEYS = frozenset({"up", "down", "pageup", "pagedown", "home", "end"})
 

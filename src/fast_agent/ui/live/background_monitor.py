@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -19,11 +19,37 @@ from fast_agent.integrations.herdr_lifecycle import report_session_attached, rep
 from fast_agent.ui.live.reducer import ActivityReducer, _resolve_provider_agent
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from fast_agent.core.cache_warmer import WarmReason
 
 logger = get_logger(__name__)
+
+
+class IdleCacheWarming:
+    """Hand off one live session between its idle monitor and its foreground turn."""
+
+    def __init__(self) -> None:
+        self._lease = asyncio.Lock()
+        self._stop_idle: asyncio.Event | None = None
+
+    @asynccontextmanager
+    async def idle(self, stop: asyncio.Event) -> AsyncGenerator[None]:
+        async with self._lease:
+            self._stop_idle = stop
+            try:
+                yield
+            finally:
+                self._stop_idle = None
+
+    @asynccontextmanager
+    async def foreground(self) -> AsyncGenerator[None]:
+        if self._stop_idle is not None:
+            self._stop_idle.set()
+        # The idle scope joins its in-flight ping before handing us the lease.
+        # This is independent of the foreground turn's own tool-phase warming.
+        async with self._lease:
+            yield
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +146,7 @@ async def idle_cache_and_wake_status_pump(
     reducer: ActivityReducer,
     get_agent_name: Callable[[], str],
     is_idle: Callable[[], bool],
+    idle_cache_warming: IdleCacheWarming | None = None,
 ) -> None:
     """Run the inventory continuously, but hold a cache lease only while idle.
 
@@ -128,6 +155,7 @@ async def idle_cache_and_wake_status_pump(
     """
     from fast_agent.ui.live.background_processes import reconcile_processes
 
+    warming = idle_cache_warming or IdleCacheWarming()
     world = reducer.store.world
     desired: _WarmPlan | None = None
     transition = asyncio.Event()
@@ -175,43 +203,69 @@ async def idle_cache_and_wake_status_pump(
             transition.set()
 
     async def warm() -> None:
-        transition.clear()
-        plan = desired
-        if plan is None:
+        if desired is None:
+            transition.clear()
             await transition.wait()
             return
-        owner = _resolve_provider_agent(prompt_provider, plan.agent_name)
-        if id(owner) != plan.agent_id or not is_idle() or get_agent_name() != plan.agent_name:
-            await asyncio.sleep(0.25)
-            return
+        async with warming.idle(transition):
+            # Foreground (or a previous ping) may have delayed us. Re-read the
+            # plan and host state only after acquiring the lease.
+            transition.clear()
+            plan = desired
+            if plan is None:
+                return
+            if is_idle() and get_agent_name() == plan.agent_name:
+                owner = _resolve_provider_agent(prompt_provider, plan.agent_name)
+                if id(owner) == plan.agent_id:
+                    await warm_scope(plan, owner)
+                    return
+        await asyncio.sleep(0.25)
+
+    async def warm_scope(plan: _WarmPlan, owner: Any) -> None:
         warmer = getattr(owner, "cache_warmer", None)
 
         def report(line: str | None = None) -> None:
-            if desired is not plan or plan.agent_name != get_agent_name():
+            if (
+                plan.agent_name != get_agent_name()
+                or _resolve_provider_agent(prompt_provider, plan.agent_name) is not owner
+            ):
                 return
-            if warmer is not None:
-                status = warmer.status()
+            status = warmer.status() if warmer is not None else None
+            if line and status is not None and status.state == "failed":
+                reducer.add_notice("warning", line)
+            if line is None:
+                reducer.sync_cache_warmer(warmer)
+            if transition.is_set() or desired is not plan:
+                # The finishing ping may fail, but it no longer owns idle
+                # status or session accounting. Foreground will sync on entry.
+                return
+            if status is not None:
                 report_session_warm(format_status_summary(status))
-                if line and status.state == "failed":
-                    reducer.add_notice("warning", line)
-            reducer.sync_world_from_provider(prompt_provider, plan.agent_name)
+            if line is not None:
+                reducer.sync_world_from_provider(prompt_provider, plan.agent_name)
 
         armed = plan.armed_until is not None
         scope = (
-            warmer.keep_warm(plan.reason, automatic=plan.automatic, armed=armed, report=report)
+            warmer.keep_warm(
+                plan.reason, automatic=plan.automatic, armed=armed, stop=transition, report=report
+            )
             if warmer is not None and (armed or plan.automatic)
             else nullcontext()
         )
         async with scope:
-            while not transition.is_set():
-                report()
-                expiry = world.cache_warm_lapses_at
-                remaining = expiry - time.time() if expiry else 0
-                delay = min(5.0, remaining) if 0 < remaining < 600 else 15.0
-                try:
-                    await asyncio.wait_for(transition.wait(), timeout=delay)
-                except TimeoutError:
-                    pass
+            try:
+                while not transition.is_set():
+                    report()
+                    expiry = world.cache_warm_lapses_at
+                    remaining = expiry - time.time() if expiry else 0
+                    delay = min(5.0, remaining) if 0 < remaining < 600 else 15.0
+                    try:
+                        await asyncio.wait_for(transition.wait(), timeout=delay)
+                    except TimeoutError:
+                        pass
+            finally:
+                transition.set()
+                report_session_warm(None)
 
     async def processes() -> None:
         await reconcile_processes(current_agent, reducer)

@@ -26,6 +26,7 @@ from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.interfaces import BackgroundWakeCapable
 from fast_agent.mcp.background_wake import is_mcp_wake_message
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.ui.live.background_monitor import IdleCacheWarming
 from fast_agent.ui.live.background_monitor import (
     idle_cache_and_wake_status_pump as idle_cache_and_wake_status_pump,
 )
@@ -406,6 +407,7 @@ async def background_wake_pump(
     is_idle: Callable[[], bool],
     dispatch_wake_payload: Callable[[Any], None],
     reducer: ActivityReducer | None = None,
+    idle_cache_warming: IdleCacheWarming | None = None,
 ) -> None:
     """Watch ``BackgroundWakeCapable`` agents while idle and trigger wake turns automatically."""
     warm_task = (
@@ -415,6 +417,7 @@ async def background_wake_pump(
                 reducer=reducer,
                 get_agent_name=get_agent_name,
                 is_idle=is_idle,
+                idle_cache_warming=idle_cache_warming,
             )
         )
         if reducer is not None
@@ -493,6 +496,7 @@ class LiveSessionController:
         self.prompt_provider = prompt_provider
         self.send_func = send_func
         self.quiet_send_func = quiet_send_func
+        self.idle_cache_warming = IdleCacheWarming()
         self.session_manager = session_manager
         self.harness_session = harness_session
         self.current_agent: str = current_agent
@@ -913,22 +917,26 @@ class LiveSessionController:
         is_turn_active: bool = False,
         is_turn_active_fn: Callable[[], bool] | None = None,
     ) -> LiveSlashOutcome:
-        return await dispatch_live_slash_command(
-            raw_cmd,
-            prompt_provider=self.prompt_provider,
-            current_agent=self.current_agent,
-            available_agents=self.available_agents,
-            io=command_io,
-            session_manager=self.session_manager,
-            store=self.store,
-            reducer=self.reducer,
-            quiet_send_func=self.quiet_send_func,
-            is_turn_active=is_turn_active,
-            is_turn_active_fn=is_turn_active_fn,
-            mode=mode,
-            review_rules=self.review_rules,
-            plugin_keymap=self.plugin_keymap,
-        )
+        # Idle slash commands can also request inference (e.g. /warm ping).
+        # Immediate mid-turn controls must not wait on their own turn's lease.
+        scope = nullcontext() if is_turn_active else self.idle_cache_warming.foreground()
+        async with scope:
+            return await dispatch_live_slash_command(
+                raw_cmd,
+                prompt_provider=self.prompt_provider,
+                current_agent=self.current_agent,
+                available_agents=self.available_agents,
+                io=command_io,
+                session_manager=self.session_manager,
+                store=self.store,
+                reducer=self.reducer,
+                quiet_send_func=self.quiet_send_func,
+                is_turn_active=is_turn_active,
+                is_turn_active_fn=is_turn_active_fn,
+                mode=mode,
+                review_rules=self.review_rules,
+                plugin_keymap=self.plugin_keymap,
+            )
 
     async def dispatch_slash(
         self,
@@ -1121,11 +1129,14 @@ class LiveSessionController:
                     else nullcontext()
                 )
                 sig = inspect.signature(self.send_func)
-                with input_source:
-                    if len(sig.parameters) >= 2:
-                        res = await self.send_func(send_payload, target_agent_name)
-                    else:
-                        res = await self.send_func(send_payload)
+                # Drain idle warming before the runner reads usage offsets or
+                # installs the foreground request and stream observers.
+                async with self.idle_cache_warming.foreground():
+                    with input_source:
+                        if len(sig.parameters) >= 2:
+                            res = await self.send_func(send_payload, target_agent_name)
+                        else:
+                            res = await self.send_func(send_payload)
                 if isinstance(res, str) and res.startswith("▲ **System Error:**"):
                     error_summary = _extract_legacy_system_error_detail(res)
                     exit_code = 1

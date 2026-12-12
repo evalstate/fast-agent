@@ -2083,14 +2083,26 @@ def _refresh_live_agents(
 def _clear_transcript(
     store: SessionActivityStore | None,
     reducer: Any | None,
+    *,
+    prompt_provider: Any | None = None,
+    agent_name: str | None = None,
 ) -> None:
+    if (
+        isinstance(reducer, ActivityReducer)
+        and prompt_provider is not None
+        and agent_name is not None
+    ):
+        # The history reset has already updated the accumulators. The current
+        # session may still own paid child attempts, even with no visible rows.
+        reducer.clear_transcript(notify=False)
+        reducer.sync_world_from_provider(prompt_provider, agent_name)
+        return
     if reducer is not None and hasattr(reducer, "clear_transcript"):
         reducer.clear_transcript()
         return
     if store is None:
         return
-    store.turns.clear()
-    store.pre_turn_notices.clear()
+    store.clear_transcript_data()
     store.notify()
 
 
@@ -3543,7 +3555,9 @@ async def _live_model_switch(
         on_history_mutated=lambda agent_name: _rehydrate_store_from_agent(
             args.prompt_provider, agent_name, args.store, args.reducer
         ),
-        on_history_cleared_all=lambda _agent_name: _clear_transcript(args.store, args.reducer),
+        on_history_cleared_all=lambda agent_name: _clear_transcript(
+            args.store, args.reducer, prompt_provider=args.prompt_provider, agent_name=agent_name
+        ),
     )
     if out is not None and not any(m.channel == "error" for m in out.messages):
         switched_spec = (effective_payload.value or "").strip()
@@ -3713,7 +3727,9 @@ async def _execute_payload(
         on_history_mutated=lambda agent_name: _rehydrate_store_from_agent(
             prompt_provider, agent_name, store, reducer
         ),
-        on_history_cleared_all=lambda _agent_name: _clear_transcript(store, reducer),
+        on_history_cleared_all=lambda agent_name: _clear_transcript(
+            store, reducer, prompt_provider=prompt_provider, agent_name=agent_name
+        ),
     )
     if outcome is not None:
         return outcome

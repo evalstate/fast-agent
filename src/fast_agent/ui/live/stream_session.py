@@ -62,6 +62,7 @@ from fast_agent.ui.live.host_services import (
 from fast_agent.ui.live.host_services import (
     classify_hc_paste as _classify_hc_paste,
 )
+from fast_agent.ui.live.inspector_view import step_inference_turn
 from fast_agent.ui.live.keymap_spec import (
     INSPECTOR_SCROLL_KEYS,
     INSPECTOR_TAB_KEYS,
@@ -605,6 +606,7 @@ class StreamSession:
         self._menu_dismissed_buf: str | None = None
         self._force_path_menu: bool = False
         self._help_open: bool = False
+        self._inspector_focused: bool = self.store.inspector_open
         self._toast_expires_at: float = 0.0
         self._seen_compaction_pct: tuple[int, int] | None = self.store.world.last_compaction_pct
         self._history: list[str] = list(initial_history)
@@ -709,6 +711,8 @@ class StreamSession:
         if value == self._buffer_text:
             return
         self._buffer_text = value
+        # Any draft edit (including a prefill on host handoff) belongs to the composer.
+        self._inspector_focused = False
         if self._draft_effects_ready:
             self._sync_draft_effects()
 
@@ -855,7 +859,16 @@ class StreamSession:
         self._handle_copy_latest()
 
     def toggle_inspector(self) -> None:
-        self._handle_toggle_inspector()
+        # The slash command has already toggled visibility in the store.
+        self._inspector_focused = self.store.inspector_open
+        if not self.store.inspector_open:
+            self._flash_toast(None)
+        self._redraw()
+
+    def _focus_composer(self) -> None:
+        if self._inspector_focused:
+            self._inspector_focused = False
+            self._redraw()
 
     def request_exit(self) -> None:
         self._exit_reason = "command_exit"
@@ -1446,7 +1459,7 @@ class StreamSession:
     def _build_inspector_lines(self) -> list[TailLine] | None:
         if not self.store.inspector_open or self._active_sheet is not None:
             return None
-        return self.renderer.render_inspector_tail(self.store)
+        return self.renderer.render_inspector_tail(self.store, focused=self._inspector_focused)
 
     def _build_overlay_lines(
         self,
@@ -1981,6 +1994,7 @@ class StreamSession:
             self._force_path_menu = False
 
     async def _handle_external_editor(self) -> None:
+        self._focus_composer()
         loop = self._loop or asyncio.get_running_loop()
         if self._editor_fn is not None:
             result = self._editor_fn(self._buffer)
@@ -2173,9 +2187,7 @@ class StreamSession:
             self.reducer.toggle_inspector()
         else:
             self.store.inspector_open = not self.store.inspector_open
-        if not self.store.inspector_open:
-            self._flash_toast(None)
-        self._redraw()
+        self.toggle_inspector()
 
     # ------------------------------------------------------------------
     # Queueing & turn lifecycle
@@ -2734,20 +2746,31 @@ class StreamSession:
             return True
         if not self.store.inspector_open:
             return False
+        if isinstance(event, KeyEvent) and event.name == "escape":
+            self._handle_toggle_inspector()
+            return True
+        if not self._inspector_focused:
+            return False
         if isinstance(event, TextEvent):
-            # The byte parser groups adjacent printable keys into one event.
-            if not event.text or not all(key in INSPECTOR_TAB_KEYS for key in event.text):
-                return False
-            tab = INSPECTOR_TAB_KEYS[event.text[-1]]
-            if self.store.inspector_tab != tab:
-                self.store.inspector_tab = tab
-                self.renderer.scroll_inspector("home")
+            # Validate the whole burst before consuming anything from the draft.
+            tab = self.store.inspector_tab
+            for key in event.text:
+                if key in INSPECTOR_TAB_KEYS:
+                    tab = INSPECTOR_TAB_KEYS[key]
+                elif tab != "inference" or key not in "[]":
+                    return False
+            for key in event.text:
+                if key in "[]":
+                    step_inference_turn(self.store, 1 if key == "[" else -1)
+                    self.renderer.scroll_inspector("home")
+                elif self.store.inspector_tab != INSPECTOR_TAB_KEYS[key]:
+                    self.store.inspector_tab = INSPECTOR_TAB_KEYS[key]
+                    self.renderer.scroll_inspector("home")
         elif isinstance(event, KeyEvent):
-            if event.name == "escape" and not self._help_open:
-                self._handle_toggle_inspector()
-                return True
             if event.name not in INSPECTOR_SCROLL_KEYS:
                 return False
+            if event.name == "home" and self.store.inspector_tab == "inference":
+                self.store.inference_turn_id = None
             self.renderer.scroll_inspector(event.name)
         else:
             return False
@@ -3238,6 +3261,18 @@ class StreamSession:
                     self._flush_dirty_after_event()
                     return
 
+        if isinstance(event, KeyEvent):
+            if event.name == "escape" and self._help_open:
+                self._help_open = False
+                self._redraw()
+                return
+            menu_candidates, _ = self._query_completions()
+            if self._handle_completion_key(event.name, menu_candidates):
+                if event.name != "escape":
+                    self._focus_composer()
+                self._flush_dirty_after_event()
+                return
+
         if self._handle_inspector_event(event):
             self._flush_dirty_after_event()
             return
@@ -3254,17 +3289,8 @@ class StreamSession:
             return
 
         name = event.name
-        menu_candidates, _ = self._query_completions()
-        if name == "escape" and self._help_open:
-            self._help_open = False
-            self._redraw()
-            return
-
-        if self._handle_completion_key(name, menu_candidates):
-            self._flush_dirty_after_event()
-            return
-
         if self._handle_composer_key(name):
+            self._focus_composer()
             if self._buffer:
                 self._last_composer_input_at = time.monotonic()
             self._flush_dirty_after_event()

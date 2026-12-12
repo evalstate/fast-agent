@@ -317,6 +317,7 @@ class CacheWarmer:
         automatic: bool,
         armed: bool = False,
         mid_turn: bool = False,
+        stop: asyncio.Event | None = None,
         request_params: RequestParams | None = None,
         tools: list[Tool] | None = None,
         report: Callable[[str | None], None] | None = None,
@@ -326,7 +327,8 @@ class CacheWarmer:
         ``automatic`` warms for ``max_minutes`` after the agent's last request;
         ``armed`` honours a ``/warm`` window. ``mid_turn`` says the last response's
         tool calls are still running. ``report`` is called whenever the status
-        changes, with a line for scrollback when there is one.
+        changes, with a line for scrollback when there is one. The caller may
+        set ``stop`` to prevent another ping before it exits and joins the scope.
         """
         llm = self._agent.llm
         interval = self.interval_seconds
@@ -340,7 +342,8 @@ class CacheWarmer:
         ):
             yield
             return
-        stop = asyncio.Event()
+        if stop is None:
+            stop = asyncio.Event()
         task = asyncio.create_task(
             self._run(reason, interval, until, stop, request_params, tools, report)
         )

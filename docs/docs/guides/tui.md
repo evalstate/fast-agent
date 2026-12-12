@@ -39,6 +39,35 @@ of the stdin interpreter. This includes direct interpreters such as
 TypeScript executed with `pnpm exec tsx -` (including `pnpm -C <dir> exec`).
 Highlighting is applied while the heredoc is still streaming.
 
+## Live inference and cost
+
+In `--live` fullscreen or scrollback mode, press **F4** and then **1** for
+Inference. The first line shows the current request’s elapsed time and time to
+first token (TTFT). Between requests it shows the last completed request.
+Each completed call updates the token counts, cache usage and cost, even if
+the agent is still running tools. Counts are not estimated from streamed text.
+
+Requests appear newest first, grouped by turn with a subtotal. Use **[** and
+**]** to step to an older or newer turn, or **Home** to follow the latest.
+Press **2** for Cost, **3** for Tasks & Queue, **4** for Agents or **5** for MCP & PTC.
+
+The Cost tab shows the active agent’s session total, including its workers
+and subagents. Turns appear newest first. When a turn finishes, its total
+includes the main agent, each named `hc` worker and in-process subagents
+grouped together. Indented rows break down that total; don't add them again.
+Workers that span turns contribute only their new calls to each turn.
+
+Pricing works offline without a plugin. Fast-agent uses positive costs
+reported by the provider or looks up rates in its bundled pricing catalog.
+`≈` marks a list-price estimate for a subscription, not a bill.
+Calls with no known price show `unpriced`; `≥` means the total covers
+only the priced calls.
+
+Use **PgUp/PgDn** to scroll and **F4** or **Esc** to close the inspector.
+In scrollback mode, editing the draft leaves the inspector visible but returns
+navigation keys to the composer. Close and reopen it with **F4** to use its
+shortcuts again.
+
 ## Compact tool activity
 
 In the compact transcript, sandbox `search_tools()` shows the query first,

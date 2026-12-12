@@ -636,6 +636,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._pending_bottom_scroll: bool = True
         self._tick: int = 0
         self._last_wake_refresh_sec: int = -1
+        self._request_clock: tuple[int, float | None] | None = None
         # Unbind Textual's inherited App.BINDINGS ctrl+q -> quit so it never kills the app.
         self._bindings.key_to_bindings.pop("ctrl+q", None)
         self._toast_text: str = ""
@@ -956,7 +957,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
             comp.set_history(self.saved_history)
         if self.initial_draft:
             comp.set_text(self.initial_draft)
-        if self.store.inspector_open:
+        # A draft carried across Ctrl+O is still being edited, even with F4 visible.
+        if self.store.inspector_open and not self.initial_draft:
             inspector.focus()
         else:
             comp.focus_input()
@@ -1268,6 +1270,14 @@ class WorkbenchApp(FullscreenApp[str | None]):
                     return
         self._tick = current_spinner_tick()
         self._sync_compaction_toast()
+        if self.store.inspector_open and self.store.inspector_tab == "inference":
+            turn = self.store.active_turn
+            if turn is not None and (request := turn.active_request) is not None:
+                # No store events while waiting for the first token.
+                clock = (int(time.perf_counter() - request.start_time), request.ttft_ms)
+                if clock != self._request_clock:
+                    self._request_clock = clock
+                    self.query_one("#inspector-panel", InspectorPanel).refresh_view()
         if self._toast_text and time.monotonic() >= self._toast_expires_at:
             self._toast_text = ""
             self._refresh_header_and_phase()

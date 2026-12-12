@@ -265,38 +265,40 @@ def _restore_usage_state(agent: AgentProtocol, snapshot: UsageAccumulator | None
     usage_accumulator.set_context_window_size(snapshot.context_window_size)
 
 
-def _extract_usage_reports(messages: list[PromptMessageExtended]) -> list[UsageReport]:
+def usage_reports_from_message(message: PromptMessageExtended) -> list[UsageReport]:
+    """Decode persisted usage, using the message time for undated attempts."""
+    channels = message.channels
+    if not isinstance(channels, dict):
+        return []
+    usage_blocks = channels.get(FAST_AGENT_USAGE)
+    if not isinstance(usage_blocks, list):
+        return []
+
     reports: list[UsageReport] = []
-    for message in messages:
-        channels = message.channels
-        if not isinstance(channels, dict):
+    for block in usage_blocks:
+        block_text = get_text(block)
+        if not block_text:
             continue
-
-        usage_blocks = channels.get(FAST_AGENT_USAGE)
-        if not isinstance(usage_blocks, list):
+        try:
+            payload = json.loads(block_text)
+        except json.JSONDecodeError:
             continue
-
-        for block in usage_blocks:
-            block_text = get_text(block)
-            if not block_text:
-                continue
-            try:
-                payload = json.loads(block_text)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(payload, dict):
-                continue
-            report = _usage_report_from_payload(payload)
-            if report is None:
-                continue
-            # TurnUsage defaults to the current time for live observations. Never
-            # let loading a transcript count as a fresh request to the provider.
-            for attempt in report.provider_attempts:
-                if "timestamp" not in attempt.model_fields_set or attempt.timestamp is None:
-                    attempt.timestamp = message.timestamp.timestamp() if message.timestamp else None
-            reports.append(report)
-
+        if not isinstance(payload, dict):
+            continue
+        report = _usage_report_from_payload(payload)
+        if report is None:
+            continue
+        # TurnUsage defaults to the current time for live observations. Never
+        # let loading a transcript count as a fresh request to the provider.
+        for attempt in report.provider_attempts:
+            if "timestamp" not in attempt.model_fields_set or attempt.timestamp is None:
+                attempt.timestamp = message.timestamp.timestamp() if message.timestamp else None
+        reports.append(report)
     return reports
+
+
+def _extract_usage_reports(messages: list[PromptMessageExtended]) -> list[UsageReport]:
+    return [report for message in messages for report in usage_reports_from_message(message)]
 
 
 def _usage_report_from_payload(payload: dict[str, Any]) -> UsageReport | None:

@@ -118,6 +118,29 @@ async def test_armed_prompt_refreshes_a_lapsing_cache_and_reports_the_hit() -> N
 
 
 @pytest.mark.asyncio
+async def test_caller_can_revoke_the_scope_before_a_due_ping_starts() -> None:
+    agent = _Agent()
+    warmer = _warmer(agent)
+    warmer.arm(600)
+    stop = asyncio.Event()
+    scheduled: list[float] = []
+
+    def report(_line: str | None) -> None:
+        if (due := warmer.status().next_ping_at) is not None:
+            scheduled.append(due)
+
+    async with warmer.keep_warm("/warm", automatic=False, armed=True, stop=stop, report=report):
+        # Foreground can signal the stop before the newly spawned scheduler runs.
+        stop.set()
+        ran = asyncio.Event()
+        asyncio.get_running_loop().call_soon(ran.set)
+        await ran.wait()
+        assert not scheduled
+
+    assert agent.requests == 0
+
+
+@pytest.mark.asyncio
 async def test_nothing_is_sent_without_a_reason_to_warm() -> None:
     agent = _Agent()
     warmer = _warmer(agent)

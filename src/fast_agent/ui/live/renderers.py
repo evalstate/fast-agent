@@ -41,7 +41,12 @@ from fast_agent.ui.live.animation import (
 from fast_agent.ui.live.animation import (
     render_diffuse_cloud_frame as render_diffuse_cloud_frame,
 )
-from fast_agent.ui.live.inspector_view import inspector_tab_bar
+from fast_agent.ui.live.cost_inspector import format_cost, render_cost, turn_cost
+from fast_agent.ui.live.inspector_view import (
+    inference_turns,
+    inspector_tab_bar,
+    selected_turn_index,
+)
 from fast_agent.ui.live.markdown import (
     IncrementalMarkdownProseRenderer,
 )
@@ -367,6 +372,7 @@ if TYPE_CHECKING:
     from rich.style import Style
 
     from fast_agent.ui.live.keymap_spec import InspectorTab
+    from fast_agent.ui.live.model import RequestInferenceMetrics
 
 
 @dataclass(slots=True)
@@ -2080,6 +2086,93 @@ def render_plugin_post_turn_lines(
 # ----------------------------------------------------------------------
 
 
+def _inference_status(
+    turn: TurnRecord | None, last: RequestInferenceMetrics | None, glyphs: GlyphSet, cols: int
+) -> str:
+    """Always occupy one line, including during tools and before the first token."""
+    if turn is not None and (request := turn.active_request) is not None:
+        number = len(turn.hops) + 1
+        elapsed = _fmt_live_seconds(time.perf_counter() - request.start_time)
+        ttft_ms = request.ttft_ms
+        first = _fmt_duration(ttft_ms / 1000) if ttft_ms is not None else "-"
+        state = "waiting" if ttft_ms is None else "streaming"
+        if cols >= 42:
+            return f"{glyphs.running} req {number} · {state:<9} {elapsed:>5} · TTFT {first}"
+    elif last is not None:
+        number = last.hop_index
+        elapsed = _fmt_duration(last.duration_s)
+        first = _fmt_duration(last.ttft_s) or "-"
+        state = "last"
+        if cols >= 38:
+            return f"{glyphs.done} last req {number} · {elapsed} · TTFT {first}"
+    else:
+        return "No inference requests yet"
+
+    if cols >= 31:
+        return f"#{number} {state:<9} {elapsed} TTFT {first}"
+    return f"#{number} {state} {elapsed}"
+
+
+def _inference_group(turn: TurnRecord, *, cols: int, no_color: bool) -> list[Text]:
+    """One heading and one aligned table per turn. Request numbers restart at 1."""
+    muted = resolve_style("muted", no_color=no_color)
+    focus = resolve_style("focus", no_color=no_color)
+    normal = resolve_style("text", no_color=no_color)
+    warn = resolve_style("state.attention", no_color=no_color)
+    count = len(turn.hops)
+    title = Text(f"Turn {turn.turn_number}", style=focus)
+    if cols >= 38:
+        title.append(f"  ·  {count} request{'s' if count != 1 else ''}", style=muted)
+    if cols >= 55:
+        output = sum(h.output_tokens for h in turn.hops)
+        title.append(f"  ·  {_fmt_tokens(output)} out", style=muted)
+    cost = Text(turn_cost(turn), style=focus)
+    if turn.receipt and turn.receipt.delegated:
+        cost = Text("incl. workers " if cols >= 65 else "+workers ", style=muted) + cost
+    lines = [Text(), _join_left_right(title, cost, cols=cols)]
+    if not count:
+        return lines
+
+    # Use the same widths for headings and values, including 100% cache hits.
+    widths = {"req": 3, "input": 6, "cache": 5, "out": 5}
+    if cols >= 41 and any(h.reasoning_tokens for h in turn.hops):
+        widths["think"] = 5
+    widths.update({"ttft": 6, "tok/s": 5})
+    if cols >= 82 and any(h.stop_reason for h in turn.hops):
+        widths["stop"] = 10
+    available = cols - sum(widths.values())
+    show_cost = available >= len(widths) + 10
+    gap_count = len(widths) if show_cost else len(widths) - 1
+    gap = " " * min(4, max(1, (available - (10 if show_cost else 0)) // gap_count))
+
+    def row(values: dict[str, str], style: Style) -> Text:
+        text = Text(
+            gap.join(values[key].rjust(width) for key, width in widths.items()), style=style
+        )
+        if show_cost:
+            # A long provider stop reason must never push the price off screen.
+            return _join_left_right(text, Text(values["cost"], style=style), cols=cols)
+        return _fit_line(text, cols)
+
+    lines.append(row({key: key for key in (*widths, "cost")}, muted))
+    for h in reversed(turn.hops):
+        values = {
+            "req": str(h.hop_index),
+            "input": _fmt_tokens(h.input_tokens),
+            "cache": f"{h.cache_hit_pct:.0f}%" if h.cache_hit_pct is not None else "-",
+            "out": _fmt_tokens(h.output_tokens),
+            "think": _fmt_tokens(h.reasoning_tokens),
+            "ttft": _fmt_duration(h.ttft_s) or "-",
+            "tok/s": f"{h.output_tok_per_s:.0f}" if h.output_tok_per_s is not None else "-",
+            "stop": h.stop_reason or "-",
+            "cost": format_cost(h.cost_usd, approx=h.cost_is_approx),
+        }
+        if h.cache_busted:
+            values["cache"] = "!" + values["cache"]
+        lines.append(row(values, warn if h.cache_busted else normal))
+    return lines
+
+
 def render_inspector_lines(
     store: SessionActivityStore,
     *,
@@ -2088,7 +2181,7 @@ def render_inspector_lines(
     glyphs: GlyphSet | None = None,
     no_color: bool | None = None,
 ) -> list[Text]:
-    """Render the F4 Inference, MCP, Tasks, and Agents inspector tab, strictly fitting ``cols``."""
+    """Render the selected F4 inspector tab, strictly fitting ``cols``."""
     is_no_color = no_color_enabled() if no_color is None else no_color
     g = glyphs or resolve_glyph_set()
     strong = resolve_style("strong", no_color=is_no_color)
@@ -2100,11 +2193,23 @@ def render_inspector_lines(
     world = store.world
 
     if tab == "inference":
-        hdr_parts = [world.agent_name or "fast-agent"]
-        if world.model:
-            hdr_parts.append(_short_model_name(world.model))
-        if world.provider:
-            hdr_parts.append(world.provider)
+        turns = inference_turns(store)
+        selected = selected_turn_index(store, turns)
+        turn = turns[selected] if turns else None
+        last = turn.hops[-1] if turn and turn.hops else None
+        status = _inference_status(turn, last, g, cols)
+        active = turn is not None and turn.active_request is not None
+        if selected and turn is not None:
+            status = f"Turn {turn.turn_number} · history · Home for latest"
+        lines.append(_fit_line(Text(status, style=strong if active or selected else muted), cols))
+
+        hdr_parts = [turn.agent_name if turn else world.agent_name or "fast-agent"]
+        model = last.model if last and last.model else world.model
+        provider = last.provider if last and last.provider else world.provider
+        if model:
+            hdr_parts.append(_short_model_name(model))
+        if provider:
+            hdr_parts.append(provider)
         lines.append(_fit_line(Text(" · ".join(hdr_parts), style=muted), cols))
 
         cache_pct = (
@@ -2112,13 +2217,19 @@ def render_inspector_lines(
             if world.total_input_tokens > 0
             else 0.0
         )
-        totals = Text(
-            f"session · in {_fmt_tokens(world.total_input_tokens)} "
-            f"({cache_pct:.0f}% cached) · out {_fmt_tokens(world.total_output_tokens)} "
-            f"· ${world.total_cost_usd:.3f}",
-            style=resolve_style("text", no_color=is_no_color),
+        cost = format_cost(
+            world.total_cost_usd, world.total_cost_status, world.total_cost_is_approx
         )
-        lines.append(_fit_line(totals, cols))
+        incoming = _fmt_tokens(world.total_input_tokens)
+        outgoing = _fmt_tokens(world.total_output_tokens)
+        totals = f"session · in {incoming} ({cache_pct:.0f}% cached) · out {outgoing} · {cost}"
+        if len(totals) > cols:
+            totals = f"{incoming} in · {cache_pct:.0f}% cached · {outgoing} out · {cost}"
+        if len(totals) > cols:
+            totals = f"{incoming} in · {outgoing} out · {cost}"
+        lines.append(
+            _fit_line(Text(totals, style=resolve_style("text", no_color=is_no_color)), cols)
+        )
 
         if world.context_used_pct is not None:
             gauge = render_context_gauge(
@@ -2139,29 +2250,20 @@ def render_inspector_lines(
                 )
             lines.append(_fit_line(ctx_line, cols))
 
-        hops = [h for t in store.turns for h in t.hops]
-        if hops:
-            has_think = any(h.reasoning_tokens > 0 for h in hops[-8:])
-            if has_think:
-                hdr_tbl = "req  in/cache%   out   think  ttft   tok/s  stop"
-            else:
-                hdr_tbl = "req  in/cache%   out   ttft   tok/s  stop"
-            lines.append(_fit_line(Text(hdr_tbl, style=muted), cols))
-            for h in hops[-8:]:
-                c_str = f"{h.cache_hit_pct:.0f}%" if h.cache_hit_pct is not None else "-"
-                ttft_s = _fmt_duration(h.ttft_s) if h.ttft_s is not None else "-"
-                tps_s = f"{h.output_tok_per_s:.0f}" if h.output_tok_per_s is not None else "-"
-                think_col = f"{_fmt_tokens(h.reasoning_tokens):<6} " if has_think else ""
-                row = Text(
-                    f" {h.hop_index:<3} {_fmt_tokens(h.input_tokens)}/{c_str:<4} "
-                    f"{_fmt_tokens(h.output_tokens):<5} {think_col}{ttft_s:<6} {tps_s:<6} {h.stop_reason or '-'}",
-                    style=warn if h.cache_busted else resolve_style("text", no_color=is_no_color),
-                )
-                if h.cache_busted:
-                    row.append(" ⚠ miss", style=warn)
-                lines.append(_fit_line(row, cols))
-        else:
-            lines.append(_fit_line(Text("no inference requests recorded yet", style=muted), cols))
+        for group in turns[selected:]:
+            # Sealed turns don't change while the live timer ticks. Retain only
+            # their most recent layout so resizing doesn't accumulate variants.
+            cached = store.inference_rows.get(group.turn_id)
+            if cached and cached[:2] == (cols, is_no_color):
+                lines.extend(cached[2])
+                continue
+            rows = _inference_group(group, cols=cols, no_color=is_no_color)
+            if group.ended_at is not None:
+                store.inference_rows[group.turn_id] = (cols, is_no_color, rows)
+            lines.extend(rows)
+
+    elif tab == "cost":
+        lines.extend(render_cost(store, cols=cols, glyphs=g, no_color=is_no_color))
 
     elif tab == "mcp":
         if world.mcp_servers:

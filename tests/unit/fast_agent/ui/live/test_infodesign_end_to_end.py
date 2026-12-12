@@ -41,10 +41,11 @@ from fast_agent.session import (
 )
 from fast_agent.session.session_manager import Session, SessionManager
 from fast_agent.session.snapshot import SessionAgentContextSnapshot
+from fast_agent.ui.live.command_io import LiveCommandIO, dispatch_live_slash_command
 from fast_agent.ui.live.display_adapter import LiveDisplay
 from fast_agent.ui.live.model import PluginPostTurnItem, SessionActivityStore
 from fast_agent.ui.live.reducer import ActivityReducer
-from fast_agent.ui.live.renderers import render_turn_receipt_lines
+from fast_agent.ui.live.renderers import render_inspector_lines, render_turn_receipt_lines
 from fast_agent.ui.live.runner import _finalize_turn_telemetry, _record_turn_usage_hops
 from fast_agent.ui.live.status_bar import render_status_bar
 from fast_agent.ui.live.styles import render_conduit_context_gauge
@@ -160,6 +161,18 @@ class _FakeAgent:
             resolved_model=None,
         )
         self.message_history: list[PromptMessageExtended] = []
+
+    def clear(self, *, clear_prompts: bool = False) -> None:
+        self.message_history.clear()
+        self.usage_accumulator.reset()
+        self.subagent_usage_accumulator.reset()
+
+    def load_message_history(self, messages: list[PromptMessageExtended] | None) -> None:
+        self.message_history = list(messages or ())
+        rehydrate_usage_from_history(cast("Any", self), self.message_history)
+
+    def pop_last_message(self) -> PromptMessageExtended | None:
+        return self.message_history.pop() if self.message_history else None
 
 
 class _FakeProvider:
@@ -291,7 +304,7 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
     )
     await app._show_plugin_post_user_turn("lead", start_indices, session_id=parent.session_id)
     _record_turn_usage_hops(reducer, agent, agent_name="lead", start_offset=0)
-    reducer.sync_world_from_provider(
+    hc_children = reducer.sync_world_from_provider(
         provider,
         "lead",
         session_id=parent.session_id,
@@ -301,7 +314,7 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
         reducer=reducer,
         store=store,
         agent_after=agent,
-        target_agent="lead",
+        hc_children=hc_children,
         turns_before=0,
         sub_turns_before=0,
         turn_wall_s=3.2,
@@ -339,6 +352,16 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
 
     detail_lines = [ln.plain for ln in render_turn_receipt_lines(r1, cols=120, disclosure="detail")]
     assert any("cache " in ln and "hit" in ln and "miss" in ln for ln in detail_lines)
+
+    # Command refreshes without an explicit manager still include the real child's
+    # disk ledger and the in-process delegate, without re-adding the visible rows.
+    for _ in range(3):
+        reducer.sync_world_from_provider(provider, "lead")
+        assert store.world.total_cost_usd == pytest.approx(r1.cost_usd)
+        assert store.world.total_input_tokens == 240_000
+        assert store.world.total_cached_tokens == 190_000
+        assert store.world.total_output_tokens == 850
+        assert store.world.total_cost_is_approx
 
     # Verify watermark persisted to parent session.json
     persisted_after_t1 = parent.load_snapshot_unlocked()
@@ -390,7 +413,7 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
         ]
     )
     _record_turn_usage_hops(reducer, agent, agent_name="lead", start_offset=1)
-    reducer.sync_world_from_provider(
+    hc_children = reducer.sync_world_from_provider(
         provider,
         "lead",
         session_id=resumed_parent.session_id,
@@ -400,7 +423,7 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
         reducer=reducer,
         store=store,
         agent_after=agent,
-        target_agent="lead",
+        hc_children=hc_children,
         turns_before=1,
         sub_turns_before=1,
         turn_wall_s=1.8,
@@ -419,6 +442,90 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
     ]
     assert "of ≈$" in r2_min_lines[0]
     assert not r2_min_lines[0].rstrip().endswith("+")
+
+    for _ in range(3):
+        reducer.sync_world_from_provider(provider, "lead")
+        assert store.world.total_input_tokens == 470_000
+        assert store.world.total_cached_tokens == 390_000
+        assert store.world.total_output_tokens == 1650
+        assert store.world.total_cost_usd == pytest.approx(r2.session_cost_usd)
+    fresh_manager.close()
+
+
+@pytest.mark.asyncio
+async def test_session_accounting_after_clear_and_scope_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    manager = SessionManager(
+        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+    )
+    parent = manager.create_session()
+    child = manager.create_child_session(
+        parent,
+        SessionChildLinkSnapshot(
+            parent_session_id=parent.session_id,
+            parent_agent_name="lead",
+            tool_name="hc",
+            hc_name="reviewer",
+        ),
+    )
+    paid = _make_turn_usage(prompt_total=100, cache_read=20, cache_write=0)
+    paid.cost_usd = 0.625
+    unknown = _make_turn_usage(model="unknown-model", prompt_total=500, cache_read=0, cache_write=0)
+    _write_hc_child_state(child, [paid, unknown], status="completed")
+    lead = _FakeAgent("lead")
+    other = _FakeAgent("other")
+    lead.usage_accumulator.add_turn(paid)
+    other.usage_accumulator.add_turn(paid)
+    provider = _FakeProvider(lead)
+    provider._agents[other.name] = other
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.sync_world_from_provider(provider, "lead", session_manager=manager)
+    world = store.world
+    assert world.total_cost_usd == pytest.approx(1.25)
+    assert world.total_cost_status == "partial"
+    assert world.unpriced_calls == 1
+    assert world.total_input_tokens == 700
+
+    # Agent changes stop charging the lead's child ledger, even without a manager arg.
+    reducer.sync_world_from_provider(provider, "other")
+    assert world.total_cost_usd == pytest.approx(0.625)
+    assert world.total_cost_status == "priced"
+    assert world.unpriced_calls == 0
+    assert world.total_input_tokens == 100
+    reducer.sync_world_from_provider(provider, "lead")
+    assert world.total_cost_usd == pytest.approx(1.25)
+
+    # /history clear removes the lead's accumulator and visible rows, not the paid child.
+    outcome = await dispatch_live_slash_command(
+        "/history clear",
+        prompt_provider=provider,
+        current_agent="lead",
+        available_agents=["lead", "other"],
+        io=LiveCommandIO(store=store, reducer=reducer, agent_name="lead"),
+        store=store,
+        reducer=reducer,
+        session_manager=manager,
+    )
+    assert outcome.handled
+    assert not lead.usage_accumulator.turns
+    assert world.total_cost_usd == pytest.approx(0.625)
+    assert world.total_cost_status == "partial"
+    assert world.total_input_tokens == 600
+    assert any(
+        "≥$0.6250" in row.plain for row in render_inspector_lines(store, cols=78, tab="cost")
+    )
+
+    # Reusing the same agent name after /session new must not carry the old child's spend.
+    new_session = manager.create_session()
+    reducer.sync_world_from_provider(provider, "lead", session_id=new_session.session_id)
+    assert world.total_cost_usd == 0.0
+    assert world.total_cost_status == "unpriced"
+    assert world.unpriced_calls == 0
+    assert world.total_input_tokens == 0
+    manager.close()
 
 
 @pytest.mark.parametrize(
@@ -452,9 +559,23 @@ def test_end_to_end_resume_rehydrates_conduit_braille_gauge_and_warmth_rules(
         completion_total=600,
         current_context_tokens=90_000,
     )
+    # Some providers report zero when no per-request bill is available.
+    if expect_approx:
+        att.cost_usd = 0.0
+    # An earlier billed attempt may report no tokens and have no request timing.
+    # It still belongs in the ledger, without inheriting the successful retry's timing.
+    retry = _make_turn_usage(
+        provider=provider_enum,
+        model="previous-attempt",
+        prompt_total=0,
+        cache_read=0,
+        cache_write=0,
+        completion_total=0,
+        tool_calls=0,
+    ).model_copy(update={"cost_usd": 0.125, "timing": None})
     saved_msgs = [
         PromptMessageExtended(role="user", content=[TextContent(type="text", text="hello")]),
-        _assistant_msg_with_usage("hi there", [att]),
+        _assistant_msg_with_usage("hi there", [retry, att]),
     ]
     hist_path = sess.directory / "history_lead.json"
     save_messages(saved_msgs, str(hist_path))
@@ -485,7 +606,7 @@ def test_end_to_end_resume_rehydrates_conduit_braille_gauge_and_warmth_rules(
     resumed_agent = _FakeAgent("lead", context_window=200_000)
     resumed_agent.llm.provider = provider_enum
     rehydrate_usage_from_history(cast("Any", resumed_agent), rehydrated_msgs)
-    assert len(resumed_agent.usage_accumulator.turns) == 1
+    assert len(resumed_agent.usage_accumulator.turns) == 2
     assert resumed_agent.usage_accumulator.current_context_tokens == 90_000
     resumed_agent.message_history = rehydrated_msgs
     resumed_provider = _FakeProvider(resumed_agent)
@@ -508,6 +629,29 @@ def test_end_to_end_resume_rehydrates_conduit_braille_gauge_and_warmth_rules(
     assert world.compaction_trigger_tokens is not None and world.compaction_trigger_tokens > 0
     assert world.total_cost_usd > 0
     assert world.total_cost_is_approx is expect_approx
+    retry_hop, final_hop = store.turns[-1].hops
+    assert retry_hop.cost_usd == 0.125
+    assert not retry_hop.cost_is_approx
+    assert retry_hop.duration_s == 0.0
+    assert retry_hop.ttft_s is None
+    assert final_hop.duration_s == pytest.approx(2.4)
+    assert final_hop.ttft_s == pytest.approx(0.6)
+    assert final_hop.cost_usd is not None and final_hop.cost_usd > 0
+    assert final_hop.cost_is_approx is expect_approx
+    expected_total = 0.125 + final_hop.cost_usd
+    for _ in range(2):
+        reducer.sync_world_from_provider(resumed_provider, "lead")
+        assert world.total_cost_usd == pytest.approx(expected_total)
+    expected_price = f"${expected_total:.4f}"
+    for tab in ("inference", "cost"):
+        rows = render_inspector_lines(store, cols=78, tab=tab)
+        # Session header and completed turn account for both attempts.
+        prices = [row.plain for row in rows if expected_price in row.plain]
+        assert len(prices) == 2
+        assert all(("≈" in row) == expect_approx for row in prices)
+        if tab == "inference":
+            assert any("$0.1250" in ln.plain for ln in rows)
+    resumed_manager.close()
 
     # Cold/expired cache (`cache_warm_remaining_s <= 0`) must NOT show "cache cold"
     world.phase = "idle"

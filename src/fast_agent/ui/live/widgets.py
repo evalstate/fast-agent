@@ -31,7 +31,12 @@ from fast_agent.ui.live.command_io import (
     scan_draft_tokens,
 )
 from fast_agent.ui.live.host_services import text_cache_key as _text_cache_key
-from fast_agent.ui.live.inspector_view import inspector_key_hint
+from fast_agent.ui.live.inspector_view import (
+    inference_turns,
+    inspector_key_hint,
+    selected_turn_index,
+    step_inference_turn,
+)
 from fast_agent.ui.live.keymap_spec import INSPECTOR_SCROLL_KEYS, INSPECTOR_TAB_KEYS
 from fast_agent.ui.live.markdown import (
     _append_inline_md,
@@ -3780,7 +3785,6 @@ class InspectorPanel(Widget):
     def __init__(self, store: SessionActivityStore, *, id: str | None = None) -> None:
         super().__init__(id=id or "inspector-panel")
         self.store = store
-        self._turn_offset: int = 0
 
     @property
     def active_tab(self) -> int:
@@ -3815,6 +3819,9 @@ class InspectorPanel(Widget):
     def scroll_body(self, key: str) -> None:
         scroll = self.query_one("#inspector-scroll", VerticalScroll)
         if key == "home":
+            if self.store.inspector_tab == "inference" and self.store.inference_turn_id:
+                self.store.inference_turn_id = None
+                self.refresh_view()
             scroll.scroll_home(animate=False, immediate=True)
         elif key == "end":
             scroll.scroll_end(animate=False, immediate=True)
@@ -3824,11 +3831,11 @@ class InspectorPanel(Widget):
             scroll.scroll_relative(y=delta, animate=False, immediate=True)
 
     def step_turn(self, delta: int) -> None:
-        if not self.store.turns:
-            return
-        max_offset = max(0, len(self.store.turns) - 1)
-        self._turn_offset = max(0, min(max_offset, self._turn_offset + delta))
+        step_inference_turn(self.store, delta)
         self.refresh_view()
+        self.query_one("#inspector-scroll", VerticalScroll).scroll_home(
+            animate=False, immediate=True
+        )
 
     def refresh_view(self) -> None:
         if not _widget_ready(self, "#inspector-tabs"):
@@ -3845,17 +3852,13 @@ class InspectorPanel(Widget):
         self.query_one("#inspector-footer", ChromeStatic).update(self._render_footer())
 
     def _selected_turn(self) -> TurnRecord | None:
-        if not self.store.turns:
-            return None
-        idx = max(0, len(self.store.turns) - 1 - self._turn_offset)
-        return self.store.turns[idx]
+        turns = inference_turns(self.store)
+        return turns[selected_turn_index(self.store, turns)] if turns else None
 
     def _render_footer(self) -> Text:
-        hint = inspector_key_hint(self._chrome_cols)
-        if self.store.inspector_tab == "inference" and self._chrome_cols >= 22:
-            details = "[ ] turn · c copy JSON"
-            sep = "  ·  " if len(hint) + len(details) + 5 <= self._chrome_cols else "\n"
-            hint = f"{hint}{sep}{details}"
+        hint = inspector_key_hint(
+            self._chrome_cols, inference=self.store.inspector_tab == "inference", copy=True
+        )
         return Text(hint, style=resolve_style("muted"))
 
     def on_key(self, event: events.Key) -> None:
@@ -3866,6 +3869,8 @@ class InspectorPanel(Widget):
             self.scroll_body(event.key)
             event.prevent_default()
             event.stop()
+        elif self.store.inspector_tab != "inference":
+            return
         elif event.key in ("[", "left_square_bracket"):
             self.step_turn(1)
             event.stop()
@@ -3875,8 +3880,9 @@ class InspectorPanel(Widget):
         elif event.key == "c":
             turn = self._selected_turn()
             payload: dict[str, Any] = {
-                "agent": self.store.world.agent_name,
-                "model": self.store.world.model,
+                "agent": turn.agent_name if turn else self.store.world.agent_name,
+                "model": (turn.hops[-1].model if turn and turn.hops else "")
+                or self.store.world.model,
                 "turn": turn.turn_number if turn else None,
                 "hops": [
                     {
