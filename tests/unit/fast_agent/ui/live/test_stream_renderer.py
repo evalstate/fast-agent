@@ -779,6 +779,29 @@ def test_input_parser_handles_chunked_utf8_and_paste() -> None:
 
 
 @pytest.mark.asyncio
+async def test_stream_first_prompt_uses_current_pty_not_previous_viewer() -> None:
+    master, slave = pty.openpty()
+    try:
+        termios.tcsetwinsize(slave, (18, 45))
+        stream = RecordingStream()
+        renderer = PrimaryStreamRenderer(stream, cols=132, rows=44)
+        session = StreamSession(
+            SessionActivityStore(), renderer=renderer, output_stream=stream, input_fd=slave
+        )
+        task = asyncio.create_task(session.run())
+        try:
+            await asyncio.sleep(0)  # first prompt, before a key or resize notification
+            assert (renderer.cols, renderer.rows) == (45, 18)
+            assert "\x1b[?1016l" in stream.getvalue()
+        finally:
+            os.write(master, b"\x04")
+            await asyncio.wait_for(task, timeout=2)
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+@pytest.mark.asyncio
 async def test_real_pty_return_clears_icrnl_and_submits() -> None:
     """P0-1: Real POSIX PTY writing b'hello\\r' must arrive as KeyEvent('enter') and submit."""
     import pty

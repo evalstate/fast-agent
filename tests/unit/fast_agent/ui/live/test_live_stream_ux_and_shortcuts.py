@@ -392,6 +392,7 @@ async def test_live_image_paste_end_to_end_and_mouse_focus_quietness(
     from textual import events
 
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+    from fast_agent.ui.live.fullscreen import _build_hangup_safe_linux_driver_class
     from fast_agent.ui.live.runner import resolve_live_turn_input
     from fast_agent.ui.live.stream_session import (
         KeyEvent,
@@ -400,10 +401,7 @@ async def test_live_image_paste_end_to_end_and_mouse_focus_quietness(
         TerminalInputParser,
     )
     from fast_agent.ui.live.widgets import LiveComposer, UserPromptWidget
-    from fast_agent.ui.live.workbench_app import (
-        WorkbenchApp,
-        _build_hangup_safe_linux_driver_class,
-    )
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
     from fast_agent.ui.prompt import clipboard_image as clip_mod
     from fast_agent.ui.prompt.clipboard_image import PastedClipboardImage
 

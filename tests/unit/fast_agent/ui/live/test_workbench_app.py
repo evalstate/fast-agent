@@ -2377,7 +2377,7 @@ async def test_hangup_safe_driver_disables_mode_2048_and_resize_avoids_raw_clear
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """_HangupSafeLinuxDriver never negotiates Mode 2048, and resize never emits raw ESC[2J."""
-    from fast_agent.ui.live.workbench_app import _HANGUP_SAFE_LINUX_DRIVER_CLS
+    from fast_agent.ui.live.fullscreen import _HANGUP_SAFE_LINUX_DRIVER_CLS
 
     if _HANGUP_SAFE_LINUX_DRIVER_CLS is not None:
         drv = _HANGUP_SAFE_LINUX_DRIVER_CLS.__new__(_HANGUP_SAFE_LINUX_DRIVER_CLS)
@@ -2385,7 +2385,7 @@ async def test_hangup_safe_driver_disables_mode_2048_and_resize_avoids_raw_clear
         drv.write = lambda data: written.append(data)
         drv._query_in_band_window_resize()  # ty: ignore[missing-attribute]
         drv._enable_in_band_window_resize()  # ty: ignore[missing-attribute]
-        assert written == []
+        assert written == ["\x1b[?2048l"]  # Disable inherited reporting; never query or enable.
 
     # WorkbenchApp must not hook on_resize before App._on_resize, and _after_screen_resized
     # must not write raw ESC[2J outside Textual synchronized output.
@@ -3073,7 +3073,7 @@ def test_hangup_safe_driver_disables_focus_reporting_only_in_herdr(
     """_HangupSafeLinuxDriver emits ESC[?1004l on start/resume when HC_TERMINAL_ID is set, and skips it when unset."""
     from textual.drivers.linux_driver import LinuxDriver
 
-    from fast_agent.ui.live.workbench_app import _HANGUP_SAFE_LINUX_DRIVER_CLS
+    from fast_agent.ui.live.fullscreen import _HANGUP_SAFE_LINUX_DRIVER_CLS
 
     if _HANGUP_SAFE_LINUX_DRIVER_CLS is None:
         pytest.skip("_HangupSafeLinuxDriver is unavailable on this platform")

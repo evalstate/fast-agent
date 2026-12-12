@@ -67,22 +67,28 @@ When upgrading any dependency listed below:
 
 ## `textual`
 
-- **Live workbench alt-screen resize, sticky scroll & PTY-hangup driver (`src/fast_agent/ui/live/workbench_app.py`)**
+- **Fullscreen terminal driver and Workbench sticky scroll (`src/fast_agent/ui/live/fullscreen.py`, `workbench_app.py`)**
+  - `StartupModelPickerApp`, `WorkbenchApp` and `SplashPlayground` share `FullscreenApp` so the picker
+    uses the same cell-coordinate taps and PTY size as the session it launches.
+    Recheck with an attached mobile viewer and stale desktop `$COLUMNS`/`$LINES`;
+    Textual headless tests bypass this driver.
   - `_HangupSafeLinuxDriver` subclasses `textual.drivers.linux_driver.LinuxDriver`
     (using `XTermParser`, `ParseError`, `parser._timeout_time`, `self.fileno`,
     `self.exit_event`, `self._writer_thread`, and `self._app._post_message`) so:
     1. stdin EOF (`b""` on `/dev/null` or revoked PTY) and `OSError` (`EIO` on closed
-       PTY master) exit the input thread immediately and shut down `WorkbenchApp`
+       PTY master) exit the input thread immediately and shut down the active app
        instead of spinning `LinuxDriver.run_input_thread` at 100% CPU or blocking on
        a dead `WriterThread` queue, while using a dynamic `selector.select()` timeout
        from `parser._timeout_time` and a carry-over buffer to drop split `\x1b_G`
        Kitty APC acks;
-    2. `_query_in_band_window_resize()` / `_enable_in_band_window_resize()` are no-ops
-       (DEC Mode 2048 disabled) and `_get_terminal_size()` reads
+    2. `_query_in_band_window_resize()` disables DEC Mode 2048 instead of querying it,
+       `_enable_in_band_window_resize()` is a no-op and `_get_terminal_size()` reads
        `os.get_terminal_size(self.fileno)` (`TIOCGWINSZ`) directly before falling back
        to `shutil.get_terminal_size()`, with `SIGWINCH` / `on_app_focus` reconciling
-       PTY dimensions and any residual `\x1b[48;...t` sequences filtered so
-       multi-screen multiplexer viewers (`herdr`, `tmux`) do not ping-pong sizes; and
+       PTY dimensions. Drop late `\x1b[48;...t` resize events from the input parser
+       and reset `XTermParser.mouse_pixels` before consuming the next token. On
+       upgrade, check that the parser still yields the resize before decoding any
+       subsequent mouse event in the same read; and
     3. `_enable_mouse_support()` emits `?1000h`, `?1002h`, `?1006h` alongside
        `?1003l`, `?1015l`, `?1016l` (cell-coordinate SGR click/wheel/drag without
        free-motion or pixel mouse traffic), and `start_application_mode()` /

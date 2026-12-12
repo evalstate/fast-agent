@@ -10,11 +10,11 @@ from typing import TYPE_CHECKING, Any
 
 from rich.cells import cell_len
 from rich.text import Text
-from textual.app import App, ComposeResult
 from textual.widgets import Static
 
 from fast_agent.core.keyring_utils import maybe_print_keyring_access_notice
 from fast_agent.llm.provider_types import Provider
+from fast_agent.ui.live.fullscreen import FullscreenApp
 from fast_agent.ui.live.model_picker_sheet import ModelPickerOutcome, ModelPickerSheet
 from fast_agent.ui.live.sheet_host import InputEvent, KeyEvent, SheetHost, SheetStep
 from fast_agent.ui.live.sheets import WorkbenchSheetWidget
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from textual import events
+    from textual.app import ComposeResult
 
 
 type StartupChoice = ModelPickerOutcome | StartupSession | None
@@ -121,7 +122,7 @@ class _StartupSheet:
         return self.models.handle(event)
 
 
-class StartupModelPickerApp(App[StartupChoice]):
+class StartupModelPickerApp(FullscreenApp[StartupChoice]):
     """Display the same picker as Ctrl+X m, without the workbench or composer."""
 
     ansi_color: Any = True

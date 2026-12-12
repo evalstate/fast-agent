@@ -1735,6 +1735,11 @@ class PrimaryStreamRenderer:
         if to_commit or self._tail_line_count > 0 or self._last_tail_lines or self._cursor_hidden:
             self._write_frame(to_commit, [], hide_cursor=False, force=True)
 
+    def set_viewport(self, cols: int, rows: int) -> None:
+        """Set the dimensions for the next layout without emitting a frame."""
+        self._last_cols = max(1, cols)
+        self._last_rows = max(2, rows)
+
     def on_resize(
         self,
         cols: int,
@@ -1748,8 +1753,7 @@ class PrimaryStreamRenderer:
         status_lines: Sequence[TailLine] | None = None,
     ) -> None:
         """Recompute mutable tail geometry for ``(cols, rows)`` and redraw cleanly."""
-        self._last_cols = max(1, cols)
-        self._last_rows = max(2, rows)
+        self.set_viewport(cols, rows)
         # Retain the distance to the old tail's origin until it is erased. Clamping it
         # to the new height would leave old inspector rows behind after a shrink.
         target_store = store if store is not None else self._last_store

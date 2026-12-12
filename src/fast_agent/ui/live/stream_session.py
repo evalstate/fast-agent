@@ -149,7 +149,7 @@ FOCUS_EVENTS_ON = "\x1b[?1004h"
 FOCUS_EVENTS_OFF = "\x1b[?1004l"
 IN_BAND_RESIZE_ON = "\x1b[?2048h"
 IN_BAND_RESIZE_OFF = "\x1b[?2048l"
-MOUSE_TRACKING_OFF = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1006l\x1b[?1007l"
+MOUSE_TRACKING_OFF = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1016l\x1b[?1006l\x1b[?1007l"
 CURSOR_SHOW = "\x1b[?25h"
 AUTOWRAP_ON = "\x1b[?7h"
 ESU = "\x1b[?2026l"
@@ -897,13 +897,17 @@ class StreamSession:
         for candidate_fd in (self._active_tty_fd, self._resolve_tty_fd()):
             if candidate_fd is not None:
                 with suppress(OSError, ValueError):
-                    return os.get_terminal_size(candidate_fd)
+                    size = os.get_terminal_size(candidate_fd)
+                    if size.columns > 0 and size.lines > 0:
+                        return size
         out_fileno = getattr(self._output_stream, "fileno", None)
         if callable(out_fileno):
             with suppress(OSError, ValueError):
                 fd = out_fileno()
                 if os.isatty(fd):
-                    return os.get_terminal_size(fd)
+                    size = os.get_terminal_size(fd)
+                    if size.columns > 0 and size.lines > 0:
+                        return size
         return None
 
     def _query_terminal_size(self) -> os.terminal_size:
@@ -1103,13 +1107,10 @@ class StreamSession:
         safe_rows = max(2, rows)
         if (safe_cols, safe_rows) == (self.renderer.cols, self.renderer.rows):
             return
+        self.renderer.set_viewport(safe_cols, safe_rows)
         if self._input_chunk_depth > 0:
-            self.renderer._last_cols = safe_cols
-            self.renderer._last_rows = safe_rows
             self._redraw(force=True)
             return
-        self.renderer._last_cols = safe_cols
-        self.renderer._last_rows = safe_rows
         started_at = time.monotonic()
         if self._active_sheet is not None:
             self._active_sheet.set_viewport(self.renderer.cols, self.renderer.rows)
@@ -2113,8 +2114,7 @@ class StreamSession:
             self.renderer._has_committed_anything = True
             self.renderer._tail_line_count = 0
             self.renderer._last_tail_lines = []
-            self.renderer._last_cols = max(1, size.columns)
-            self.renderer._last_rows = max(2, size.lines)
+            self.renderer.set_viewport(size.columns, size.lines)
             self._set_world_phase("idle", "")
             self._suspended_for_overlay = False
             if not self._tty_hung_up and not self._should_exit:
@@ -3459,6 +3459,10 @@ class StreamSession:
 
         try:
             self._enter_raw_mode(loop)
+            # A reused renderer may still have the other viewer's dimensions.
+            # Size it before committing any scrollback, without a premature redraw.
+            if (live := self._query_live_tty_size()) is not None:
+                self.renderer.set_viewport(live.columns, live.lines)
             self._render_idle_prompt()
             self._turn_owner.drain_if_idle()
             while not self._should_exit:

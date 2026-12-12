@@ -248,3 +248,59 @@ def test_inspector_tab_survives_live_mode_switches(plugin_home: Path, tmp_path: 
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=10)
+
+
+def test_startup_picker_accepts_cell_taps_with_stale_desktop_size(tmp_path: Path) -> None:
+    """Run the actual driver: Textual's headless Pilot skips terminal negotiation."""
+    import fcntl
+    import termios
+
+    script = """
+from fast_agent.llm.model_selection import CatalogModelEntry
+from fast_agent.llm.provider_types import Provider
+from fast_agent.ui.live.startup_model_picker import StartupModelPickerApp
+from fast_agent.ui.model_picker_common import ModelPickerSnapshot, ProviderOption
+from fast_agent.ui.model_picker_state import ModelPickerController
+
+entries = (CatalogModelEntry("alpha", "openai.alpha"), CatalogModelEntry("beta", "openai.beta"))
+snapshot = ModelPickerSnapshot((ProviderOption(Provider.OPENAI, True, entries),), {})
+controller = ModelPickerController(snapshot, initial_provider="openai", initial_model_spec="openai.alpha")
+result = StartupModelPickerApp(controller).run()
+print("PICKED:", result.resolved_model)
+"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("FAST_AGENT_", "TEXTUAL_"))}
+    env.update(HOME=str(tmp_path), TERM="xterm-256color", COLUMNS="132", LINES="44")
+    master, slave = os.openpty()
+    process = None
+    try:
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 45, 0, 0))
+            process = subprocess.Popen(
+                [sys.executable, "-c", script],
+                cwd=tmp_path,
+                env=env,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                start_new_session=True,
+            )
+        finally:
+            os.close(slave)
+        terminal = _PtyOutput(master)
+        terminal.expect(b"enter select", timeout=30)
+        # An attached phone sends cell coordinates. Do not negotiate pixel input.
+        assert b"\x1b[?2048$p" not in terminal.transcript
+        assert b"\x1b[?1006h" in terminal.transcript
+        # A delayed, extended desktop resize from the previous owner must neither
+        # resize the picker nor reinterpret the following taps as pixel coordinates.
+        os.write(master, b"\x1b[48;44:0;132:0;836;1188t")
+        for column in (20, 40):  # Down, then Select on the bottom row.
+            os.write(master, f"\x1b[<0;{column};18M\x1b[<0;{column};18m".encode())
+        terminal.expect(b"PICKED: openai.beta")
+        assert process.wait(timeout=10) == 0
+    finally:
+        os.close(master)
+        if process is not None:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
