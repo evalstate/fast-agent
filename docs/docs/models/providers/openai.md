@@ -52,11 +52,11 @@ For the complete generated capability reference, see [Models Reference](../model
 | --- | --- | --- |
 | Codex subscription (OAuth) | `astra` or `codexplan` → `codexresponses.gpt-6.3-astra` | `high` |
 | OpenAI API key | `gpt63astra` or `gpt-6.3-astra` → `responses.gpt-6.3-astra` | `medium` |
+| [GitHub Copilot](copilot.md#gpt-63-astra) | `copilot.astra` → `copilot.gpt-6.3-astra` | `medium` |
 
 Codex 6.3 needs a current client identity: `0.177.1` worked against the live
 ChatGPT backend where `0.177.0` returned `model_not_in_accessible_catalog` on
-the same account. If a current client still lacks access, use `astra62`. `copilot.astra` also stays on 6.2: GitHub's Copilot
-catalog did not list 6.3 on December 11, 2026.
+the same account. If a current client still lacks access, use `astra62`.
 
 The explicit Chat Completions route is `openai.gpt-6.3-astra`. It rejects function tools
 with reasoning effort, so PTC defaults to off there. Use `responses.gpt-6.3-astra`
@@ -67,16 +67,17 @@ for tool-enabled agents. OpenRouter lists
 For a fixed effort, use `low`, `medium`, `high`, `xhigh`, or `max`; `none` is not
 supported. If migrating a GPT-6.2 Responses configuration that requests
 `service_tier=ultrafast`, change it to `fast` or omit it: GPT-6.3 Astra supports
-Fast mode, not Ultrafast. On Responses and Codex it uses the freeform shell and defaults to
+Fast mode, not Ultrafast. Copilot rejects service tiers entirely.
+On Responses, Codex and Copilot it uses the freeform shell and defaults to
 programmatic tool calling (PTC) on supported local POSIX systems.
 See [Responses prompt caching](../../guides/responses-caching.md) for how to
 change effort without rewriting earlier turns.
 
-On Responses and Codex, attach audio as embedded WAV, MP3, M4A, WebM audio, or
+On Responses, Codex and Copilot, attach audio as embedded WAV, MP3, M4A, WebM audio, or
 Ogg audio, not a remote URL. Astra's hosted video tool and Persistent reasoning
 beta are separate API features, not fast-agent attachment or effort settings.
 
-Astra starts with a 272,000-token context budget on both routes.
+Astra starts with a 272,000-token context budget on all three routes.
 With `?long_context=true`, the budget rises to 872,000 on Codex and
 1,050,000 on the Responses API (922,000 maximum input, 128,000 maximum output).
 
@@ -89,7 +90,8 @@ uses about 600 context tokens per minute but is billed at 1,200 input tokens per
 
 ### GPT-6.2 Astra and Sol
 
-To stay on GPT-6.2 Astra, use `astra62` on Codex or `gpt62astra` on Responses.
+To stay on GPT-6.2 Astra, use `astra62` on Codex, `gpt62astra` on Responses,
+or `copilot.gpt-6.2-astra` on Copilot.
 Explicit versioned model IDs are unchanged. `sol` still selects
 `codexresponses.gpt-6.2-sol` at `high` reasoning; `gpt62sol` selects
 `responses.gpt-6.2-sol` at `medium`.

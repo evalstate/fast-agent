@@ -9,9 +9,25 @@ from fast_agent.core.exceptions import ProviderKeyError
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.model_picker_common import (
     build_snapshot,
+    model_capabilities,
     model_options_for_provider,
     provider_credential_summary,
 )
+
+
+def test_astra_picker_uses_gateway_capabilities() -> None:
+    astra = model_capabilities("copilot.astra")
+    assert astra.default_reasoning == "effort=medium"
+    assert astra.context_window == 272_000
+    assert not astra.supports_long_context
+    assert astra.web_search_supported
+
+
+def test_copilot_picker_offers_search_only_on_verified_routes() -> None:
+    assert model_capabilities("copilot.gpt-6.2-astra").web_search_supported
+    assert model_capabilities("copilot.sol").web_search_supported
+    assert not model_capabilities("copilot.sonnet").web_search_supported
+    assert not model_capabilities("copilot.gemini-4-neon").web_search_supported
 
 
 @pytest.mark.parametrize("source", ["curated", "all"])
@@ -19,6 +35,7 @@ def test_picker_contract(source):
     snapshot = build_snapshot(config_payload={})
     options = model_options_for_provider(snapshot, Provider.COPILOT, source=source)
     specs = [option.spec for option in options]
+    assert "copilot.gpt-6.3-astra" in specs
     assert {
         "copilot.claude-fable-5.1",
         "copilot.claude-opus-4-8",

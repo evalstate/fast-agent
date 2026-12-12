@@ -1,6 +1,6 @@
 {
   "schema": "fast-agent.pricing/v1",
-  "catalog_version": "2026-12-11.1",
+  "catalog_version": "2026-12-12.1",
   "currency": "USD",
   "unit": "usd_per_million_tokens",
   "rules": [
@@ -344,7 +344,8 @@
         "providers": [
           "openai",
           "responses",
-          "codexresponses"
+          "codexresponses",
+          "copilot"
         ],
         "service_tiers": [
           "standard"
@@ -373,7 +374,8 @@
         "providers": [
           "openai",
           "responses",
-          "codexresponses"
+          "codexresponses",
+          "copilot"
         ],
         "service_tiers": [
           "standard"

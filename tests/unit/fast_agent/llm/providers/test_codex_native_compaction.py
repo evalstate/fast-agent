@@ -362,6 +362,7 @@ def test_other_providers_receive_the_checkpoint_text_not_the_encrypted_item(
     ("model", "metadata", "resent"),
     [
         ("gpt-6-astra", None, "medium"),
+        ("gpt-6.3-astra", None, "medium"),
         # The request's own effort wins over the configured default.
         ("gpt-6-astra", {"reasoning": {"effort": "high"}}, "high"),
         ("gpt-6-sol", None, None),

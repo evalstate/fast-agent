@@ -11,7 +11,7 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "gpt56-sol": "responses.gpt-5.6-sol",
     "gpt56-terra": "responses.gpt-5.6-terra",
     "gpt56-luna": "responses.gpt-5.6-luna",
-    "copilot.astra": "copilot.gpt-6.2-astra",
+    "copilot.astra": "copilot.gpt-6.3-astra",
     "copilot.sol": "copilot.gpt-6.2-sol",
     "gpt63astra": "responses.gpt-6.3-astra?reasoning=medium",
     "gpt62astra": "responses.gpt-6.2-astra?reasoning=medium",
