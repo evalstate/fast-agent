@@ -94,6 +94,8 @@ class SheetFrame:
     preview_share: float = 0.33
     min_rows: int = 0
     fill_height: bool = False
+    compact_controls: bool = False  # Full-row targets and tappable navigation / action bars
+    compact_actions: Sequence[SheetHint] = ()
 
 
 __all__ = [

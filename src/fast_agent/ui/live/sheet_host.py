@@ -91,6 +91,7 @@ def normalize_sheet_key(name: str) -> str:
 @dataclass(frozen=True, slots=True)
 class KeyEvent:
     name: str
+    row_index: int | None = None  # Absolute target for a pointer-driven row focus.
 
     def __post_init__(self) -> None:
         normalized = normalize_sheet_key(self.name)
@@ -535,6 +536,38 @@ def _fit_meta_segments(
     return ""
 
 
+def _control_bar(
+    controls: Sequence[tuple[str, str]],
+    width: int,
+    *,
+    glyphs: GlyphSet,
+    no_color: bool,
+) -> Text:
+    """Spread the hit areas across the entire line, including button padding."""
+    out = Text()
+    space = width - len(controls) + 1
+    # Prefer equal targets; reserve enough room for longer labels when possible.
+    sizes = [cell_len(label) for _, label in controls]
+    if sum(sizes) + 2 * len(sizes) <= space:
+        sizes = [size + 2 for size in sizes]
+    elif sum(sizes) > space:
+        sizes = [0] * len(controls)
+    for _ in range(space - sum(sizes)):
+        sizes[sizes.index(min(sizes))] += 1
+    for (key, label), size in zip(controls, sizes, strict=True):
+        if out:
+            out.append(
+                "|" if glyphs.rail == "|" else "│", style=resolve_style("muted", no_color=no_color)
+            )
+        style = resolve_style("strong" if key else "tab.active", no_color=no_color)
+        button = truncate_text_cells(Text(label, style=style), size, ellipsis=glyphs.ellipsis)
+        button.align("center", size)
+        if key:
+            button.apply_meta({"sheet_key": key})
+        out.append_text(button)
+    return out
+
+
 def _render_tabs_strip(
     tabs: Sequence[SheetTab],
     active_tab: int,
@@ -737,6 +770,8 @@ def _layout_list_body(
     else:
         list_budget = height
 
+    # When the whole list fits twice, spend the spare lines on taller tap targets.
+    roomy = frame.compact_controls and total * 2 <= height
     shown = frame.rows[lo : hi + 1]
     meta_col = _compute_meta_col(shown)
     for abs_idx in range(lo, hi + 1):
@@ -751,7 +786,7 @@ def _layout_list_body(
                 body_lines.append((Text(w_ln, style=st_style if w_i == 0 else muted_s), False))
         else:
             formatted_row = _format_sheet_row(
-                r,
+                replace(r, meta="") if roomy else r,
                 selected=is_sel,
                 meta_col=meta_col,
                 cols=width,
@@ -759,7 +794,16 @@ def _layout_list_body(
                 no_color=no_color,
                 right_pad=right_pad,
             )
+            if frame.compact_controls:
+                formatted_row.pad_right(width - formatted_row.cell_len)
+                formatted_row.apply_meta({"sheet_row": abs_idx})
             body_lines.append((formatted_row, CARET_SENTINEL in formatted_row.plain))
+            if roomy:
+                style = resolve_style("row.cursor", no_color=no_color) if is_sel else muted_s
+                sub = Text(f"  {r.meta}", style=style)
+                sub.truncate(width, overflow="ellipsis", pad=True)
+                sub.apply_meta({"sheet_row": abs_idx})
+                body_lines.append((sub, False))
     if has_more and len(body_lines) < height:
         above = lo
         below = max(0, total - (hi + 1))
@@ -941,7 +985,13 @@ def layout_frame(
             )
         )
 
-    if frame.tabs:
+    if frame.tabs and frame.compact_controls:
+        tab = frame.tabs[frame.active_tab]
+        label = f"{tab.label} {tab.badge}".strip()
+        prev = "<" if g.rail == "|" else "←"
+        controls = [("left", f"{prev} prev"), ("", label), ("right", f"next {g.arrow_right}")]
+        tab_lines.append((_control_bar(controls, safe_cols, glyphs=g, no_color=no_color), False))
+    elif frame.tabs:
         tab_line = Text("  ")
         tab_line.append_text(
             _render_tabs_strip(
@@ -1039,7 +1089,26 @@ def layout_frame(
         for st_ln in wrapped_st[:3]:
             status_lines.append((Text(st_ln, style=st_style), False))
 
-    if frame.hints:
+    if frame.hints and frame.compact_controls:
+        key_names = {"esc": "escape", "?": "f1", "↑": "up", "↓": "down"}
+        for bar in (frame.compact_actions if budget >= 10 else (), frame.hints):
+            if not bar:
+                continue
+            labels = [f"{_format_hint_key(h.key, g)} {h.verb}".strip() for h in bar]
+            if sum(cell_len(label) + 2 for label in labels) > safe_cols:
+                labels = [
+                    _format_hint_key(h.key, g)
+                    if h.key in ("?", "f1", "esc")
+                    else h.verb or _format_hint_key(h.key, g)
+                    for h in bar
+                ]
+            controls = [
+                (key_names.get(h.key, h.key), label) for h, label in zip(bar, labels, strict=True)
+            ]
+            hint_lines.append(
+                (_control_bar(controls, safe_cols, glyphs=g, no_color=no_color), False)
+            )
+    elif frame.hints:
         hint_line = Text("  ")
         hint_line.append_text(
             _render_hints(
@@ -1363,8 +1432,11 @@ class SheetHost(Generic[T]):
     def closed(self) -> bool:
         return self._closed
 
-    def set_viewport_cols(self, cols: int) -> None:
+    def set_viewport(self, cols: int, rows: int) -> None:
         self._viewport_cols = cols
+        resize = getattr(self.sheet, "set_viewport", None)
+        if resize is not None:
+            resize(cols, rows)
 
     def note_rendered_rows(self, count: int, *, cols: int, max_rows: int) -> None:
         self._viewport_cols = cols

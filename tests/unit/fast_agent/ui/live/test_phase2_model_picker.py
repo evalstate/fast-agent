@@ -1003,6 +1003,93 @@ async def test_startup_picker_stays_at_bottom_on_resize() -> None:
 
 
 @pytest.mark.asyncio
+async def test_mobile_picker_taps_focus_before_accepting() -> None:
+    controller = ModelPickerController(
+        _make_snapshot(copilot_active=True),
+        initial_provider="anthropic",
+        initial_model_spec="anthropic.claude-haiku-4-5",
+    )
+    app = StartupModelPickerApp(controller, load_session=_last_session)
+    async with app.run_test(size=(48, 18)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        def target(label: str) -> tuple[int, int]:
+            for y, strip in enumerate(app.screen._compositor.render_strips()):
+                if label in strip.text:
+                    return strip.text.index(label), y
+            pytest.fail(f"{label!r} missing from mobile picker")
+
+        assert app.sheet.frame().detail is None
+        await pilot.click(offset=target("next"))
+        assert controller.active_tab.key != "anthropic"
+        await pilot.click(offset=target("prev"))
+        assert controller.active_tab.key == "anthropic"
+
+        # The empty space to the right of a model's second line is also tappable.
+        _, y = target("anthropic.claude-opus")
+        await pilot.click(offset=(44, y))
+        assert app.sheet.frame().echo == "--model anthropic.claude-opus-4-6"
+        assert not app.host.closed
+        await pilot.click(offset=target("? detail"))
+        assert app.sheet.frame().detail is not None
+        await pilot.click(offset=target("? list"))
+        assert app.sheet.frame().detail is None
+        await pilot.click(offset=target("Resume"))
+        assert app.sheet.resume_focused and not app.host.closed
+        await pilot.click(offset=target("sonnet"))
+        assert not app.sheet.resume_focused
+        await pilot.click(offset=target("enter select"))
+
+    assert isinstance(app.return_value, ModelPickerOutcome)
+    assert app.return_value.resolved_model == "anthropic.claude-sonnet-4-5"
+
+
+@pytest.mark.asyncio
+async def test_mobile_picker_tapped_select_respects_inactive_confirmation() -> None:
+    controller = ModelPickerController(
+        _make_snapshot(copilot_active=True), initial_provider="google"
+    )
+    app = StartupModelPickerApp(controller)
+    async with app.run_test(size=(48, 18)) as pilot:
+        await pilot.click(offset=(42, 17))
+        assert not app.host.closed
+        assert "press enter again" in app.sheet.frame().status
+        await pilot.click(offset=(42, 17))
+
+    assert isinstance(app.return_value, ModelPickerOutcome)
+    assert app.return_value.resolved_model == "google.gemini-2.5-pro"
+
+
+@pytest.mark.asyncio
+async def test_live_picker_height_resize_and_small_screen_detail() -> None:
+    from fast_agent.ui.live.model import SessionActivityStore
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    controller = ModelPickerController(_make_snapshot(), initial_provider="anthropic")
+    sheet = ModelPickerSheet(controller)
+    app = WorkbenchApp(store=SessionActivityStore(), default_agent="dev")
+    async with app.run_test(size=(72, 28)) as pilot:
+        task = asyncio.create_task(app.run_sheet(sheet))
+        await pilot.pause()
+        assert sheet.frame().detail is not None
+        await pilot.resize_terminal(72, 18)
+        await pilot.pause()
+        assert sheet.frame().detail is None
+        await pilot.resize_terminal(40, 16)
+        await pilot.press("question_mark")
+        assert sheet.frame().detail is not None
+        assert not sheet.frame().rows
+        await pilot.press("escape")
+        assert sheet.frame().rows and sheet.frame().detail is None
+        await pilot.resize_terminal(120, 28)
+        await pilot.pause()
+        assert sheet.frame().detail is not None
+        await pilot.press("escape")
+        assert await asyncio.wait_for(task, timeout=2) is None
+
+
+@pytest.mark.asyncio
 async def test_startup_picker_narrow_escape_and_custom_entry() -> None:
     controller = ModelPickerController(_make_snapshot(copilot_active=True))
     app = StartupModelPickerApp(controller)

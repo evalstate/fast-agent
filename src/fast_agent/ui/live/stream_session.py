@@ -1066,7 +1066,7 @@ class StreamSession:
 
     def _should_hide_cursor(self, *, sheet_frame: SheetFrame | None = None) -> bool:
         if self._active_sheet is not None:
-            self._active_sheet.set_viewport_cols(self.renderer.cols)
+            self._active_sheet.set_viewport(self.renderer.cols, self.renderer.rows)
             fr = sheet_frame if sheet_frame is not None else self._active_sheet.frame()
             return fr.query is None and fr.input_value is None
         return bool(self._is_turn_running() and not self._buffer)
@@ -1112,7 +1112,7 @@ class StreamSession:
         self.renderer._last_rows = safe_rows
         started_at = time.monotonic()
         if self._active_sheet is not None:
-            self._active_sheet.set_viewport_cols(self.renderer.cols)
+            self._active_sheet.set_viewport(self.renderer.cols, self.renderer.rows)
             sheet_frame: SheetFrame | None = self._active_sheet.frame()
         else:
             sheet_frame = None
@@ -1491,7 +1491,7 @@ class StreamSession:
         host = self._active_sheet
         if host is None:
             return None
-        host.set_viewport_cols(self.renderer.cols)
+        host.set_viewport(self.renderer.cols, self.renderer.rows)
         resolved_frame = frame if frame is not None else host.frame()
         insp_count = (
             inspector_line_count
@@ -1559,7 +1559,7 @@ class StreamSession:
             return
         started_at = time.monotonic()
         if self._active_sheet is not None:
-            self._active_sheet.set_viewport_cols(self.renderer.cols)
+            self._active_sheet.set_viewport(self.renderer.cols, self.renderer.rows)
             sheet_frame: SheetFrame | None = self._active_sheet.frame()
         else:
             sheet_frame = None

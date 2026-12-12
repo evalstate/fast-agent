@@ -1330,6 +1330,9 @@ class WorkbenchApp(App[str | None]):
             return
         self._apply_inspector_layout()
         self._sync_startup_screen()
+        # A height-only resize need not resize the docked widget itself.
+        if sheet := self._open_sheet():
+            sheet.refresh_sheet()
         self._refresh_header_and_phase()
         self.call_after_refresh(self._scroll_to_bottom_if_sticky)
 
