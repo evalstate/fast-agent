@@ -3574,6 +3574,7 @@ class ActivityReducer:
         *,
         agent_name: str = "agent",
         footer_chips: Sequence[str] | None = None,
+        streamed_prose_ids: set[str] | None = None,
     ) -> AssistantProseItem | None:
         clean_full = (
             sanitize_display_text(full_text, preserve_newlines=True)
@@ -3586,15 +3587,24 @@ class ActivityReducer:
                 return None
             turn = self._ensure_active_turn(agent_name=agent_name)
 
-        last_tool_idx = -1
-        for idx, candidate in enumerate(turn.items):
-            if isinstance(candidate, (SandboxCellItem, ToolRowItem, SubagentGroupItem)):
-                last_tool_idx = idx
-        hop_prose = [
-            candidate
-            for candidate in turn.items[last_tool_idx + 1 :]
-            if isinstance(candidate, AssistantProseItem) and candidate.rich_text is None
-        ]
+        if streamed_prose_ids is not None:
+            # A streamed sandbox can seal prose before its own response finishes.
+            # Preserve the original positions, even across multiple tool rows.
+            hop_prose = [
+                item
+                for item in turn.items
+                if isinstance(item, AssistantProseItem) and item.item_id in streamed_prose_ids
+            ]
+        else:
+            last_tool_idx = -1
+            for idx, candidate in enumerate(turn.items):
+                if isinstance(candidate, (SandboxCellItem, ToolRowItem, SubagentGroupItem)):
+                    last_tool_idx = idx
+            hop_prose = [
+                candidate
+                for candidate in turn.items[last_tool_idx + 1 :]
+                if isinstance(candidate, AssistantProseItem) and candidate.rich_text is None
+            ]
 
         if not hop_prose:
             if not clean_full or not clean_full.strip():

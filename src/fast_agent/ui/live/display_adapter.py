@@ -262,6 +262,7 @@ class LiveStreamingHandle:
         self._closed = False
         self._last_tool_use_id: str | None = None
         self._tool_names_by_id: dict[str, str] = {}
+        self._prose_ids: set[str] = set()
         if model:
             self._reducer.set_model(model, notify=False)
 
@@ -271,7 +272,13 @@ class LiveStreamingHandle:
     def update(self, chunk: str) -> None:
         if self._closed or not chunk:
             return
-        self._reducer.append_prose(chunk, agent_name=self._agent_name)
+        self._write_prose(chunk)
+
+    def _write_prose(self, text: str, *, replace: bool = False) -> None:
+        write = self._reducer.replace_prose if replace else self._reducer.append_prose
+        item = write(text, agent_name=self._agent_name)
+        if item is not None:
+            self._prose_ids.add(item.item_id)
 
     def update_chunk(self, chunk: StreamChunk) -> None:
         if self._closed:
@@ -283,19 +290,19 @@ class LiveStreamingHandle:
             if chunk.is_reasoning:
                 self._reducer.replace_reasoning(text, agent_name=self._agent_name)
             else:
-                self._reducer.replace_prose(text, agent_name=self._agent_name)
+                self._write_prose(text, replace=True)
             return
         if event == "rollback":
             if chunk.is_reasoning:
                 self._reducer.replace_reasoning("", agent_name=self._agent_name)
             else:
-                self._reducer.replace_prose("", agent_name=self._agent_name)
+                self._write_prose("", replace=True)
             return
         if chunk.is_reasoning:
             if chunk.text:
                 self._reducer.append_reasoning(chunk.text, agent_name=self._agent_name)
         elif chunk.text:
-            self._reducer.append_prose(chunk.text, agent_name=self._agent_name)
+            self._write_prose(chunk.text)
 
     def handle_tool_event(self, event_type: str, info: dict[str, Any] | None = None) -> None:
         if self._closed:
@@ -339,11 +346,11 @@ class LiveStreamingHandle:
             return
         self._reducer.seal_reasoning()
         _record_message_images(self._reducer, message, agent_name=self._agent_name)
-        text = _extract_message_text(message)
-        if text:
-            self._reducer.finalize_prose(text, agent_name=self._agent_name)
-        else:
-            self._reducer.finalize_prose(None, agent_name=self._agent_name)
+        self._reducer.finalize_prose(
+            _extract_message_text(message) or None,
+            agent_name=self._agent_name,
+            streamed_prose_ids=self._prose_ids,
+        )
 
     def close(self) -> None:
         if self._closed:
