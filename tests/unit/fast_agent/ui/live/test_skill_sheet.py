@@ -499,11 +499,13 @@ async def test_skill_sheet_remove_confirmation_updates_install_and_registries(
     assert chk_step.effect is not None
     await chk_step.effect()
     f_checked = sheet.frame()
-    row_by_key = {r.key: r for r in f_checked.rows if r.folded is None}
-    assert "update" in row_by_key["skill:.fast-agent/skills:pdf-reader"].badge
-    assert row_by_key["skill:.fast-agent/skills:pdf-reader"].badge_slot == "state.attention"
-    assert row_by_key["skill:.fast-agent/skills:local-linter"].badge == "dirty"
-    assert row_by_key["skill:.fast-agent/skills:local-linter"].badge_slot == "state.warn_dim"
+    # The managed group is first; it shares the pdf-reader name with an external skill.
+    managed_rows = f_checked.rows[1 : 1 + len(managed_entries)]
+    row_by_name = {r.label: r for r in managed_rows}
+    assert "update" in row_by_name["pdf-reader"].badge
+    assert row_by_name["pdf-reader"].badge_slot == "state.attention"
+    assert row_by_name["local-linter"].badge == "dirty"
+    assert row_by_name["local-linter"].badge_slot == "state.warn_dim"
 
     # Move to local-linter (dirty): `u` warns to press `F`, `F` force-updates!
     linter_idx = next(i for i, r in enumerate(f_checked.rows) if r.label == "local-linter")
@@ -707,10 +709,10 @@ async def test_fold_detail_scroll_mcp_badge_local_modifications_and_reload(
         reload_fn=_reload_fn,
         is_turn_active=lambda: turn_busy,
     )
-    rows0 = {r.key: r for r in sheet.frame().rows}
-    assert rows0[f"skill:{first_grp.key}:{dirty_entry.name}"].badge == "dirty"
-    assert rows0[f"skill:{first_grp.key}:mcp-browser"].badge == "mcp"
-    assert rows0[f"skill:{first_grp.key}:mcp-browser"].badge_slot == "role.peer"
+    rows0 = {r.label: r for r in sheet.frame().rows if r.folded is None}
+    assert rows0[dirty_entry.name].badge == "dirty"
+    assert rows0["mcp-browser"].badge == "mcp"
+    assert rows0["mcp-browser"].badge_slot == "role.peer"
 
     # Toggle detail pane with `?` and scroll detail with Alt+Down / Alt+Up
     sheet.handle(TextEvent("?"))

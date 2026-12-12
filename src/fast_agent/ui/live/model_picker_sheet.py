@@ -37,6 +37,7 @@ from fast_agent.ui.live.sheet_host import (
     SheetStep,
     TextEvent,
     apply_single_line_edit_key,
+    compact_viewport,
     detail_scroll_delta,
     step_list_cursor,
     step_tab_index,
@@ -67,6 +68,7 @@ from fast_agent.ui.sheet_hints import (
     action_hint,
     enter_hint,
     esc_hint,
+    esc_step_hint,
     list_hints,
 )
 from fast_agent.ui.sheet_primitives import SheetDetail, SheetFrame, SheetHint, SheetRow, SheetTab
@@ -279,6 +281,8 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         self._startup = startup
         self._agent_name = agent_name
         self._mode: _SheetMode = "browse"
+        self._compact = False
+        self._compact_detail = False
         self._show_detail = show_detail
         self._detail_scroll = 0
         self._status = initial_status
@@ -331,9 +335,29 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
     def mode(self) -> _SheetMode:
         return self._mode
 
+    def set_viewport(self, cols: int, rows: int) -> None:
+        # A stacked inspector crowds the list on phones and short landscape screens.
+        self._compact = compact_viewport(cols, rows)
+        if not self._compact:
+            self._compact_detail = False
+
+    @property
+    def inspecting(self) -> bool:
+        """The compact inspector replaces the list, rather than sharing it."""
+        return self._compact_detail
+
     @property
     def show_detail(self) -> bool:
-        return self._show_detail
+        return self._compact_detail if self._compact else self._show_detail
+
+    def _toggle_detail(self) -> None:
+        if self._compact:
+            self._compact_detail = (
+                not self._compact_detail and self.controller.selected_row() is not None
+            )
+        else:
+            self._show_detail = not self._show_detail
+        self._detail_scroll = 0
 
     def apply_copilot_status(
         self,
@@ -381,7 +405,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
 
         selected = self.controller.selected_row()
         detail = (
-            self._build_detail(selected) if (self._show_detail and selected is not None) else None
+            self._build_detail(selected) if (self.show_detail and selected is not None) else None
         )
 
         turn_active = self._turn_active()
@@ -417,28 +441,52 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             actions.append(action_hint("alt+c", "context", priority=PRIO_ACTION))
         actions.append(action_hint("alt+a", "all"))
 
-        return SheetFrame(
-            title="model",
-            summary=summary,
-            rows=tuple(sheet_rows),
-            cursor=self.controller.cursor if sheet_rows else -1,
-            query=self.controller.query,
-            query_placeholder="type to filter models…  ·  ←→ providers",
-            status=status,
-            status_kind=status_kind,
-            hints=list_hints(
+        inspecting = self.inspecting and detail is not None
+        if self._compact:
+            hints = (
+                esc_step_hint(
+                    has_query=bool(self.controller.query) and not inspecting,
+                    in_subview=inspecting,
+                    blocking=self._startup,
+                ),
+                action_hint("↑", ""),
+                action_hint("↓", ""),
+                action_hint(
+                    "f1" if self.controller.query else "?", "list" if inspecting else "detail"
+                ),
+                enter_hint("queue" if turn_active else "select"),
+            )
+        else:
+            hints = list_hints(
                 enter="queue for next turn" if turn_active else "select",
                 actions=actions,
                 detail=True,
-                show_scroll=self._show_detail,
+                show_scroll=self.show_detail,
                 has_query=bool(self.controller.query),
                 blocking=self._startup,
-            ),
-            empty_message="(no matching models — press ctrl+g to enter a custom spec)",
+            )
+        return SheetFrame(
+            title="model",
+            compact_controls=self._compact,
+            show_header=not self._compact,
+            compact_actions=tuple(actions) if self._compact else (),
+            summary=summary,
+            rows=() if inspecting else tuple(sheet_rows),
+            cursor=self.controller.cursor if sheet_rows else -1,
+            query=None if inspecting else self.controller.query,
+            query_placeholder="type to filter…"
+            if self._compact
+            else "type to filter models…  ·  ←→ providers",
+            status=status,
+            status_kind=status_kind,
+            hints=hints,
+            empty_message=""
+            if inspecting
+            else "(no matching models — press ctrl+g to enter a custom spec)",
             tabs=tabs,
             active_tab=self.controller.active_tab_index,
             detail=detail,
-            echo=echo,
+            echo=None if inspecting else echo,
             echo_label="→",
             tall=True,
             fill_height=True,
@@ -463,7 +511,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         # Drop row meta when detail pane is visible (detail pane already displays spec)
         # or when auto-widen already places provider_label in trail.
         spec = self.controller.display_spec(row)
-        if self._show_detail:
+        if self.show_detail:
             meta = ""
         elif spec == row.option.label:
             meta = ""
@@ -674,11 +722,24 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         if not is_enter:
             self._armed_inactive_spec = None
 
+        if isinstance(event, KeyEvent) and event.row_index is not None:
+            self.controller.set_cursor(event.row_index)
+            self._detail_scroll = 0
+            return SheetStep()
+
+        if self.inspecting and isinstance(event, KeyEvent):
+            if event.name == "escape":
+                self._toggle_detail()
+                return SheetStep()
+            if event.name in ("up", "down", "pageup", "pagedown"):
+                event = KeyEvent(f"shift_{event.name}")
+
         if isinstance(event, TextEvent):
             for ch in event.text:
                 if ch == "?" and not self.controller.query:
-                    self._show_detail = not self._show_detail
+                    self._toggle_detail()
                 elif ch.isprintable() and ch not in ("\r", "\n"):
+                    self._compact_detail = False
                     self.controller.append_query(ch)
                     self._detail_scroll = 0
             return SheetStep()
@@ -686,6 +747,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         if isinstance(event, PasteEvent):
             cleaned = event.text.replace("\r", " ").replace("\n", " ").strip()
             if cleaned:
+                self._compact_detail = False
                 self.controller.append_query(cleaned)
                 self._detail_scroll = 0
             return SheetStep()
@@ -705,7 +767,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                     return SheetStep()
                 return SheetStep(done=True, result=None)
             if name == "f1":
-                self._show_detail = not self._show_detail
+                self._toggle_detail()
                 return SheetStep()
             if name == "alt_c":
                 self.controller.toggle_long_context()
@@ -713,6 +775,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                 return SheetStep()
             if name in ("ctrl_l", "alt_a"):
                 self.controller.toggle_catalog_source()
+                self._compact_detail = False
                 self._detail_scroll = 0
                 return SheetStep()
             if name == "ctrl_g":
@@ -724,6 +787,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                 )
             ) is not None:
                 self.controller.select_tab(next_tab)
+                self._compact_detail = False
                 self._detail_scroll = 0
                 return SheetStep()
             new_cursor = step_list_cursor(
@@ -741,14 +805,17 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
                 self._detail_scroll = max(0, self._detail_scroll + scroll_delta)
                 return SheetStep()
             if name == "backspace":
+                self._compact_detail = False
                 self.controller.backspace_query()
                 self._detail_scroll = 0
                 return SheetStep()
             if name == "ctrl_u":
+                self._compact_detail = False
                 self.controller.clear_query()
                 self._detail_scroll = 0
                 return SheetStep()
             if name == "ctrl_w":
+                self._compact_detail = False
                 self.controller.delete_query_word()
                 self._detail_scroll = 0
                 return SheetStep()
@@ -853,6 +920,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         return validate_custom_model_spec(normalized)
 
     def _enter_custom_spec_mode(self, *, initial_text: str) -> None:
+        self._compact_detail = False
         self._mode = "custom_spec"
         self._custom_text = initial_text
         self._custom_caret = len(initial_text)
@@ -897,13 +965,14 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         custom_hints.append(esc_hint("back"))
         return SheetFrame(
             title="model · custom spec",
+            compact_controls=self._compact,
             summary=summary,
             input_value=(self._custom_text, self._custom_caret),
             status=status,
             status_kind=status_kind,
             echo=echo,
             echo_label="→",
-            hints=tuple(custom_hints),
+            hints=tuple(reversed(custom_hints)) if self._compact else tuple(custom_hints),
             tall=True,
             fill_height=True,
         )
@@ -1147,8 +1216,17 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
             has_query=bool(self._llamacpp_query),
             in_subview=True,
         )
+        if self._compact:
+            llamacpp_hints = (
+                esc_hint("clear" if self._llamacpp_query else "back"),
+                action_hint("↑", ""),
+                action_hint("↓", ""),
+                action_hint("ctrl+r", "probe"),
+                enter_hint("queue" if turn_active else "confirm"),
+            )
         return SheetFrame(
             title="model · llama.cpp",
+            compact_controls=self._compact,
             summary=summary,
             rows=tuple(rows),
             cursor=self._llamacpp_cursor if rows else -1,
@@ -1169,6 +1247,9 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         )
 
     def _handle_llamacpp(self, event: InputEvent) -> SheetStep[ModelPickerOutcome | None] | None:
+        if isinstance(event, KeyEvent) and event.row_index is not None:
+            self._llamacpp_cursor = event.row_index
+            return SheetStep()
         self._status = ""
 
         if isinstance(event, TextEvent):

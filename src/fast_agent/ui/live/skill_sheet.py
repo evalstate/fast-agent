@@ -12,6 +12,7 @@ from rich.text import Text
 from fast_agent.marketplace.update_status import COMMON_UPDATE_STATUS_LABELS
 from fast_agent.skills.source_resolver import MCP_REGISTRY_PREFIX
 from fast_agent.ui.live.clipboard import copy_text_with_fallback_file
+from fast_agent.ui.live.markdown import _wrap_cell_text
 from fast_agent.ui.live.sheet_host import (
     FilterListNav,
     FilterListNavMixin,
@@ -26,6 +27,7 @@ from fast_agent.ui.live.sheet_host import (
     SheetTab,
     TextEvent,
     apply_single_line_edit_key,
+    compact_viewport,
     detail_scroll_delta,
     is_space_event,
     step_tab_index,
@@ -225,6 +227,7 @@ class SkillCapabilitySheet(FilterListNavMixin):
         self._show_detail = True
         self._reader_entry: InstalledSkillEntry | None = None
         self._reader_scroll = 0
+        self._reader_width: int | None = None
 
         self._folded_groups: set[str] = set()
         self._confirm_remove: str | None = None
@@ -259,6 +262,9 @@ class SkillCapabilitySheet(FilterListNavMixin):
     @property
     def in_custom_registry_input(self) -> bool:
         return self._custom_input_active
+
+    def set_viewport(self, cols: int, rows: int) -> None:
+        self._reader_width = max(1, cols - 3) if compact_viewport(cols, rows) else None
 
     def _turn_active(self) -> bool:
         return bool(self._is_turn_active()) if self._is_turn_active is not None else False
@@ -383,7 +389,7 @@ class SkillCapabilitySheet(FilterListNavMixin):
                 for entry in matched:
                     nodes.append(
                         _SkillRowNode(
-                            row_id=f"skill:{grp.key}:{entry.name}",
+                            row_id=f"skill:{grp_id}:{entry.remote_uri or entry.manifest_path}",
                             group_id=grp_id,
                             is_group=False,
                             installed_group=grp,
@@ -401,9 +407,10 @@ class SkillCapabilitySheet(FilterListNavMixin):
             if not matched:
                 continue
             grp_id = f"available:{grp.key}"
+            source = self._model.active_registry_url
             nodes.append(
                 _SkillRowNode(
-                    row_id=f"group:{grp_id}",
+                    row_id=f"group:{source}:{grp_id}",
                     group_id=grp_id,
                     is_group=True,
                     catalog_group=grp,
@@ -414,7 +421,7 @@ class SkillCapabilitySheet(FilterListNavMixin):
                 for entry in matched:
                     nodes.append(
                         _SkillRowNode(
-                            row_id=f"catalog:{grp.key}:{entry.name}",
+                            row_id=f"catalog:{source}:{grp.key}:{entry.repo_subdir}:{entry.name}",
                             group_id=grp_id,
                             is_group=False,
                             catalog_group=grp,
@@ -882,7 +889,7 @@ class SkillCapabilitySheet(FilterListNavMixin):
         if entry.resource_dirs:
             lines.append(_kv_line("resources", " · ".join(entry.resource_dirs)))
         lines.append(Text(""))
-        lines.append(Text(rule_ch * 48, style=edge_s))
+        lines.append(Text(rule_ch * min(48, self._reader_width or 48), style=edge_s))
 
         if entry.is_live_mcp:
             cached_body = self._live_mcp_body(entry)
@@ -906,6 +913,8 @@ class SkillCapabilitySheet(FilterListNavMixin):
             else:
                 for ln in md_lines:
                     lines.append(Text(ln, style=text_s))
+        if self._reader_width is not None:
+            return [part for line in lines for part in _wrap_cell_text(line, self._reader_width)]
         return lines
 
     def _build_summary(self, glyphs: GlyphSet) -> str:
@@ -1017,6 +1026,7 @@ class SkillCapabilitySheet(FilterListNavMixin):
             entry = self._reader_entry
             reader_lines = self._build_reader_lines(entry, g)
             clamped = max(0, min(max(0, len(reader_lines) - 1), self._reader_scroll))
+            self._reader_scroll = clamped
             return SheetFrame(
                 title=f"skills · {entry.name} · SKILL.md",
                 summary=f"{entry.group_key} · {len(reader_lines)} lines",
@@ -1635,6 +1645,9 @@ class SkillCapabilitySheet(FilterListNavMixin):
 
         # Handle armed remove confirmation before normal dispatch
         if self._confirm_remove is not None:
+            if isinstance(event, KeyEvent) and event.name == "focus_row":
+                # Leave the selected skill and confirmation tied to the same target.
+                return SheetStep()
             target = self._confirm_remove_entry
             self._confirm_remove = None
             self._confirm_remove_entry = None
@@ -1741,7 +1754,7 @@ class SkillCapabilitySheet(FilterListNavMixin):
             self._handle_space_action(cur)
             return SheetStep()
 
-        if self._nav.handle_nav_key(name, len(nodes)):
+        if self._nav.handle_nav_key(name, len(nodes), row_index=event.row_index):
             return SheetStep()
 
         handled, mutated = self._nav.handle_filter_key(name)

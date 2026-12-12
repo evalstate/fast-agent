@@ -59,7 +59,7 @@ def tokenizes_support_mime(
     ):
         return False
     if (
-        provider in {Provider.RESPONSES, Provider.CODEX_RESPONSES}
+        provider in {Provider.RESPONSES, Provider.CODEX_RESPONSES, Provider.COPILOT}
         and resource_source == "link"
         and candidate.startswith("audio/")
     ):

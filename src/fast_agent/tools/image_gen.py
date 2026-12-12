@@ -551,6 +551,7 @@ def _resolve_backend_endpoint(
 IMAGE_GEN_AUTO_SPEC: Final = "auto"
 KNOWN_IMAGE_GEN_MODELS: Final[tuple[str, ...]] = (
     f"codexresponses.{DEFAULT_OPENAI_IMAGE_MODEL}",
+    "codexresponses.gpt-image-2.6-sunburst",
     f"openai.{DEFAULT_OPENAI_IMAGE_MODEL}",
     "openai.gpt-image-2.6-sunburst",
     f"xai.{DEFAULT_XAI_IMAGE_MODEL}",

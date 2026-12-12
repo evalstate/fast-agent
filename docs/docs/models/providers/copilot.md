@@ -88,8 +88,8 @@ configuration too.
 
 ## Exact model names
 
-`copilot.astra` selects GPT-6.2 Astra. The authenticated Copilot model catalog
-checked on December 11, 2026 listed 6.2, not 6.3; see [GitHub’s supported models](https://docs.github.com/en/copilot/reference/ai-models/supported-models).
+`copilot.astra` selects GPT-6.3 Astra. To stay on 6.2, use `copilot.gpt-6.2-astra`.
+Availability depends on your [Copilot plan and policy](https://docs.github.com/en/copilot/reference/ai-models/supported-models).
 
 Use these provider-qualified names; `copilot.opus` and `copilot.opus55` select
 Opus 5.5. Unknown IDs
@@ -111,7 +111,8 @@ not canonical and has no alias; use `copilot.claude-opus-5`.
 | `copilot.gpt-5.6-luna` | Responses |
 | `copilot.gpt-5.6-terra` | Responses |
 | `copilot.gpt-5.6-sol` | Responses |
-| `copilot.gpt-6.2-astra` (`copilot.astra`) | Responses |
+| `copilot.gpt-6.3-astra` (`copilot.astra`) | Responses |
+| `copilot.gpt-6.2-astra` | Responses |
 | `copilot.gpt-6.2-sol` (`copilot.sol`) | Responses |
 | `copilot.gpt-6-astra` | Responses |
 | `copilot.gpt-6.1-sol` | Responses |
@@ -126,6 +127,37 @@ not canonical and has no alias; use `copilot.claude-opus-5`.
 Provider identity stays Copilot regardless of wire API; Anthropic/OpenAI API
 keys are not used for these models. The status bar prefixes Copilot model labels
 with `(cp)`; this does not change the model name used in configuration.
+
+## Web search
+
+Provider-hosted web search is **opt-in**. Add `?web_search=on` to a supported
+model, for example `copilot.gpt-6.2-astra?web_search=on` or `copilot.sol?web_search=on`.
+
+Live checks on December 12, 2026 confirmed completed `web_search_call` events
+on all active GPT and Grok Responses routes in the fast-agent Copilot registry.
+Copilot rejected the search tool on Claude Messages. Gemini 4 Chat Completions
+accepted search options but returned no search calls or grounding metadata,
+so search remains disabled there. Copilot reported `gpt-5.6-terra` and
+`claude-opus-4-8` as deprecated and unavailable.
+
+## GPT-6.3 Astra
+
+```bash
+fast-agent go --model 'copilot.astra?reasoning=high&web_search=on'
+```
+
+Reasoning defaults to `medium`. Supported levels are `low`, `medium`, `high`,
+`xhigh`, and `max`. Omit `service_tier`: Copilot rejects it, including Fast.
+The default context budget is 272,000 tokens with up to 128,000 output tokens.
+Copilot lists a 1,050,000-token extended window, but fast-agent does not enable
+`long_context` on this route. Copilot rejects `previous_response_id`, so
+fast-agent replays the full history with a stable prompt cache key.
+
+Live checks on December 12, 2026 verified Responses over WebSockets and SSE,
+web search, native compaction and replay, function and freeform tools, and JSON
+schema output with and without tools. Audio works inline (tested with WAV);
+use embedded audio rather than remote URLs. Multiple inline images also worked
+despite the single-image limit listed in the catalog.
 
 ## Gemini 4 Chat Completions
 
@@ -239,8 +271,8 @@ contract, poll settings, structured-output policy and tokenizer support as
   acceptance is checked only by actual inference.
 - `response_service_tiers`: cleared; Copilot rejects service-tier selection.
 - `codex_responses_lite`: off; this is a Codex-only request contract.
-- `long_context_window`: cleared; extended-context tiers are an upstream
-  billing feature the gateway does not expose.
+- `long_context_window`: cleared; fast-agent does not inherit extended
+  context budgets from direct providers.
 - `anthropic_web_search_version`, `anthropic_web_fetch_version`,
   `anthropic_required_betas`: cleared; the gateway exposes no Anthropic
   server-side web tools, and forwards only the beta headers fast-agent has
@@ -278,24 +310,27 @@ aside for these models, so the two never compete.
 - Set `compaction.strategy: client` to use fast-agent's summary instead, or
   `compaction.auto: false` to turn automatic compaction off.
 
-GPT models use OpenAI
+GPT models, including GPT-6.3 Astra, use OpenAI
 [provider-native checkpoints](../../guides/compaction.md#openai-provider-native-checkpoints)
-by default (`copilot.native_compaction`, or `?compaction=client` per model). Add
-`?compaction=client` to a Claude model string to use fast-agent's summary instead of
-threshold compaction.
+by default (`copilot.native_compaction`, or `?compaction=client` per model).
+GPT-6.3 Astra requires at least 20,000 `max_output_tokens` if a limit is set
+on a checkpoint request. GPT-6.2 Astra and Sol use client compaction instead.
+
+Add `?compaction=client` to a Claude model string to use fast-agent's summary
+instead of threshold compaction.
 
 ## Transport and compatibility
 
-GPT models, including GPT-6.2 Astra and Sol, default to **WebSockets**, using
-static curated capability metadata; no remote catalog is required. GPT-6.2 Astra
-and Sol still use append-only history like OpenAI Responses: the system prompt
+GPT models default to **WebSockets**, using static curated capability metadata;
+no remote catalog is required. GPT-6.3 Astra, GPT-6.2 Astra and GPT-6.2 Sol
+use append-only history like OpenAI Responses: the system prompt
 leads the input, and effort and structured-output changes are sent as
 `configuration_update` items (see
 [Responses prompt caching](../../guides/responses-caching.md)).
 Select HTTP/SSE explicitly if needed:
 
 ```bash
-fast-agent --model 'copilot.gpt-6-astra?transport=sse'
+fast-agent --model 'copilot.astra?transport=sse'
 ```
 
 The default (and explicit `?transport=websocket`) has **no SSE fallback**.

@@ -285,7 +285,10 @@ def test_live_slash_completion_and_ghost_hint() -> None:
         assert spec in sub_texts
 
     filtered = list(completer.get_completions(Document("/image-gen sunburst"), CompleteEvent()))
-    assert [c.text for c in filtered] == ["openai.gpt-image-2.6-sunburst"]
+    assert [c.text for c in filtered] == [
+        "codexresponses.gpt-image-2.6-sunburst",
+        "openai.gpt-image-2.6-sunburst",
+    ]
 
     alias_filtered = list(completer.get_completions(Document("/imagegen grok"), CompleteEvent()))
     assert [c.text for c in alias_filtered] == ["xai.grok-imagine-image-2.0"]
@@ -332,7 +335,8 @@ def test_sheet_rows_title_detail_and_enter_available_vs_unavailable() -> None:
     assert frame.rows[0].trail == "Codex OAuth"
     assert all(r.marked is False for r in frame.rows)
 
-    # Move down to unavailable openai.gpt-image-2.6-flare row (index 2)
+    # Move past both Codex models to the unavailable OpenAI Flare row.
+    sheet.handle(KeyEvent("down"))
     sheet.handle(KeyEvent("down"))
     sheet.handle(KeyEvent("down"))
     unavail_frame = sheet.frame()
@@ -355,15 +359,15 @@ def test_sheet_rows_title_detail_and_enter_available_vs_unavailable() -> None:
     assert agent.set_calls == []
     assert "OPENAI_API_KEY" in sheet.frame().status
 
-    # Move up to available codexresponses.gpt-image-2.6-flare (index 1) and press Enter
+    # Move up to Sunburst and select it using only Codex OAuth.
     sheet.handle(KeyEvent("up"))
     step_ok = sheet.handle(KeyEvent("enter"))
     assert step_ok is not None and step_ok.done is True
-    assert agent.set_calls == ["codexresponses.gpt-image-2.6-flare"]
+    assert agent.set_calls == ["codexresponses.gpt-image-2.6-sunburst"]
     assert isinstance(step_ok.result, ImageGenSheetResult)
     assert step_ok.result == ImageGenSheetResult(
         changed=True,
-        spec="codexresponses.gpt-image-2.6-flare",
+        spec="codexresponses.gpt-image-2.6-sunburst",
         credential="Codex OAuth",
     )
 

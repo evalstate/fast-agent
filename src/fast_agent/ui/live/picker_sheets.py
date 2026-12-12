@@ -33,6 +33,7 @@ from fast_agent.ui.live.sheet_host import (
     SheetTab,
     TextEvent,
     apply_single_line_edit_key,
+    compact_viewport,
     detail_scroll_delta,
     is_space_event,
     step_list_cursor,
@@ -428,7 +429,7 @@ class ToolCapabilitySheet(FilterListNavMixin):
         marked: bool | None = (entry.python_name in self._staged) if entry.stageable else None
 
         return SheetRow(
-            key=f"entry:{entry.tier}:{label}",
+            key=f"entry:{item.group.kind}:{item.group.key}:{entry.tier}:{label}",
             label=label,
             meta="",
             badge=badge,
@@ -628,13 +629,16 @@ class ToolCapabilitySheet(FilterListNavMixin):
         )
         return preview or None
 
-    def _build_hints(self, cur: _DisplayRow | None) -> tuple[SheetHint, ...]:
-        on_group = cur is not None and cur.entry is None
-        non_stageable_explore = (
+    def _enter_inspects(self, cur: _DisplayRow | None) -> bool:
+        return (
             self._intent == "explore"
             and self._staged == self._initial_staged
             and (cur is None or (cur.entry is not None and not cur.entry.stageable))
         )
+
+    def _build_hints(self, cur: _DisplayRow | None) -> tuple[SheetHint, ...]:
+        on_group = cur is not None and cur.entry is None
+        non_stageable_explore = self._enter_inspects(cur)
         turn_active = self._turn_active()
 
         if on_group:
@@ -698,6 +702,7 @@ class ToolCapabilitySheet(FilterListNavMixin):
             status=self._status,
             status_kind=self._status_kind,
             hints=self._build_hints(cur),
+            enter_inspects=self._enter_inspects(cur),
             empty_message="no matching tools",
             tabs=tabs,
             active_tab=active_tab,
@@ -818,7 +823,7 @@ class ToolCapabilitySheet(FilterListNavMixin):
             return SheetStep()
 
         visible = self._visible_rows()
-        if self._nav.handle_nav_key(name, len(visible)):
+        if self._nav.handle_nav_key(name, len(visible), row_index=event.row_index):
             return SheetStep()
 
         handled, mutated = self._nav.handle_filter_key(name)
@@ -945,12 +950,16 @@ class EventsPickerSheet:
         )
         self.state = self.controller.state
         self._show_preview = False
+        self._compact = False
         self._focus: Literal["filter", "list"] = "list"
         self._is_turn_active = is_turn_active
         self._finish_callback: Callable[[EventsPickerResult | None], None] | None = None
 
     def _turn_active(self) -> bool:
         return bool(self._is_turn_active()) if self._is_turn_active is not None else False
+
+    def set_viewport(self, cols: int, rows: int) -> None:
+        self._compact = compact_viewport(cols, rows)
 
     def _guard_mutation(self) -> bool:
         if self._turn_active():
@@ -1042,7 +1051,7 @@ class EventsPickerSheet:
         active_tab = st.group_index % len(st.groups) if st.groups else 0
         visible = st.visible
         rows: list[SheetRow] = []
-        for idx, item in enumerate(visible):
+        for item in visible:
             is_sub = st.is_item_subscribed(item)
             if item.kind == "subscribed" and item.subscription is not None:
                 sub = item.subscription
@@ -1050,7 +1059,7 @@ class EventsPickerSheet:
                 meta = f"{mode} · {sub.delivered} delivered · {sub.status}"
                 rows.append(
                     SheetRow(
-                        key=f"sub:{sub.key}:{idx}",
+                        key=f"sub:{sub.key}",
                         label=f"{item.server_name}/{item.name}",
                         folded=None,
                         marked=item.is_active,
@@ -1066,7 +1075,7 @@ class EventsPickerSheet:
                 meta_parts = [p for p in (req_txt, delivery, desc) if p]
                 rows.append(
                     SheetRow(
-                        key=f"avail:{item.server_name}:{item.name}:{idx}",
+                        key=f"avail:{item.server_name}:{item.name}",
                         label=f"{item.server_name}/{item.name}",
                         folded=None,
                         marked=is_sub,
@@ -1076,14 +1085,18 @@ class EventsPickerSheet:
                 )
 
         preview: tuple[Text, ...] = ()
-        if self._show_preview and st.current is not None:
+        detail = None
+        if (self._compact or self._show_preview) and st.current is not None:
             muted_s = resolve_style("muted")
             detail_lines = [
                 Text(ln.rstrip(), style=muted_s)
                 for ln in format_event_detail_text(st.current).splitlines()
                 if ln.strip()
             ]
-            preview = tuple(detail_lines[:6])
+            if self._compact:
+                detail = SheetDetail(lines=detail_lines)
+            else:
+                preview = tuple(detail_lines[:6])
 
         empty_msg = (
             "no subscriptions yet — press tab to browse server events"
@@ -1100,6 +1113,7 @@ class EventsPickerSheet:
             rows=tuple(rows),
             cursor=st.cursor,
             preview=preview,
+            detail=detail,
             status=st.status_message,
             status_kind=_events_status_kind(st.status_message),
             hints=self._build_hints(),
@@ -1231,7 +1245,9 @@ class EventsPickerSheet:
             st.cursor = 0
             self._focus = "list"
             return SheetStep()
-        new_cursor = step_list_cursor(st.cursor, len(st.visible), name, page_step=_PAGE_STEP)
+        new_cursor = step_list_cursor(
+            st.cursor, len(st.visible), name, page_step=_PAGE_STEP, row_index=event.row_index
+        )
         if new_cursor is not None:
             st.move_to(new_cursor)
             self._focus = "list"
@@ -1433,6 +1449,7 @@ class McpServerSheet:
         self._resources_loading: set[str] = set()
         self._resources_error: dict[str, str] = {}
         self._last_cols = 120
+        self._compact = False
         self._status_msg = ""
         self._status_kind: Literal["info", "warning", "error"] = "info"
 
@@ -1799,6 +1816,9 @@ class McpServerSheet:
         self._status_msg = f"Action failed: {exc}"
         self._status_kind = "error"
 
+    def set_viewport(self, cols: int, rows: int) -> None:
+        self._compact = compact_viewport(cols, rows)
+
     def frame(self, *, cols: int = 120) -> SheetFrame:
         self._last_cols = cols
         g = resolve_glyph_set()
@@ -1902,9 +1922,10 @@ class McpServerSheet:
                     size_str = _format_byte_size(entry.size)
                     if size_str:
                         meta_parts.append(size_str)
+                    kind = "template" if entry.is_template else "resource"
                     res_rows.append(
                         SheetRow(
-                            key=f"res:{cur_srv}:{entry.uri}",
+                            key=f"{kind}:{cur_srv}:{entry.uri}",
                             label=label,
                             badge="tmpl" if entry.is_template else "",
                             badge_slot="muted",
@@ -1958,7 +1979,7 @@ class McpServerSheet:
 
             view_lines = self._current_view_lines(cur_srv, cols=cols, glyphs=g)
             clamped_scroll = max(0, min(max(0, len(view_lines) - 1), self._detail_scroll))
-            can_scroll = len(view_lines) > 16 or clamped_scroll > 0
+            can_scroll = len(view_lines) > (1 if self._compact else 16) or clamped_scroll > 0
             detail_hints = (
                 *((scroll_hint(full_pane=True, priority=PRIO_NAV),) if can_scroll else ()),
                 *((action_hint("[ ]", "server"),) if len(names) > 1 else ()),
@@ -2230,7 +2251,11 @@ class McpServerSheet:
                             count = len(self._prompts_cache.get(cur_srv, ()))
                             if (
                                 new_c := step_list_cursor(
-                                    self._prompt_cursor, count, name, page_step=_PAGE_STEP
+                                    self._prompt_cursor,
+                                    count,
+                                    name,
+                                    page_step=_PAGE_STEP,
+                                    row_index=event.row_index,
                                 )
                             ) is not None:
                                 self._prompt_cursor = new_c
@@ -2239,7 +2264,11 @@ class McpServerSheet:
                             count = len(self._resources_cache.get(cur_srv, ()))
                             if (
                                 new_c := step_list_cursor(
-                                    self._resource_cursor, count, name, page_step=_PAGE_STEP
+                                    self._resource_cursor,
+                                    count,
+                                    name,
+                                    page_step=_PAGE_STEP,
+                                    row_index=event.row_index,
                                 )
                             ) is not None:
                                 self._resource_cursor = new_c
@@ -2316,7 +2345,11 @@ class McpServerSheet:
                 return SheetStep(done=True, result=None)
             if (
                 new_cursor := step_list_cursor(
-                    self._cursor, len(self._server_names()), name, page_step=_PAGE_STEP
+                    self._cursor,
+                    len(self._server_names()),
+                    name,
+                    page_step=_PAGE_STEP,
+                    row_index=event.row_index,
                 )
             ) is not None:
                 self._move_cursor(new_cursor)

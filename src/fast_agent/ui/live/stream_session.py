@@ -23,7 +23,7 @@ import uuid
 from collections import deque
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TextIO
+from typing import TYPE_CHECKING, Any, Literal, TextIO, cast
 
 from rich.text import Text
 
@@ -52,15 +52,19 @@ from fast_agent.ui.live.find_file_sheet import FindFileResult, FindFileSheet
 from fast_agent.ui.live.frame_scheduler import FrameScheduler
 from fast_agent.ui.live.host_services import (
     LiveHostServices,
+    classify_queued_input,
     dispatch_plugin_shortcut,
     flush_expired_chord,
     invoke_editor_callable,
+    make_wake_queued_input,
     normalize_editor_outcome,
 )
 from fast_agent.ui.live.host_services import (
     classify_hc_paste as _classify_hc_paste,
 )
 from fast_agent.ui.live.keymap_spec import (
+    INSPECTOR_SCROLL_KEYS,
+    INSPECTOR_TAB_KEYS,
     format_ctrl_x_strip,
     lookup_ctrl_x_spec,
     normalize_ctrl_x_second_key,
@@ -84,6 +88,7 @@ from fast_agent.ui.live.plugin_keymap import (
     format_chord_pending,
     lookup_ctrl_x_plugin_binding,
 )
+from fast_agent.ui.live.queue_state import pop_queued_delivery
 from fast_agent.ui.live.renderers import render_shortcuts_card, render_status_bar
 from fast_agent.ui.live.sheet_host import (
     CARET_SENTINEL,
@@ -123,7 +128,7 @@ from fast_agent.ui.prompt.completion_adapter import (
     completion_frame,
 )
 from fast_agent.ui.prompt_marks import emit_prompt_mark
-from fast_agent.ui.terminal_streams import ensure_blocking_tty_outputs
+from fast_agent.ui.terminal_streams import ensure_blocking_tty_outputs, unwrap_tty_stream
 
 try:
     import termios
@@ -144,7 +149,7 @@ FOCUS_EVENTS_ON = "\x1b[?1004h"
 FOCUS_EVENTS_OFF = "\x1b[?1004l"
 IN_BAND_RESIZE_ON = "\x1b[?2048h"
 IN_BAND_RESIZE_OFF = "\x1b[?2048l"
-MOUSE_TRACKING_OFF = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1006l\x1b[?1007l"
+MOUSE_TRACKING_OFF = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1016l\x1b[?1006l\x1b[?1007l"
 CURSOR_SHOW = "\x1b[?25h"
 AUTOWRAP_ON = "\x1b[?7h"
 ESU = "\x1b[?2026l"
@@ -522,7 +527,9 @@ class StreamSession:
         self.store = store
         self.reducer = reducer
         self._submit_turn = submit_turn
-        self._output_stream: TextIO = sys.stdout if output_stream is None else output_stream
+        stream = sys.stdout if output_stream is None else output_stream
+        # Raw mode control sequences must bypass the same proxy as frame writes.
+        self._output_stream = cast("TextIO", unwrap_tty_stream(stream) or stream)
         self._no_color = no_color_enabled() if no_color is None else no_color
         self._glyphs = resolve_glyph_set(glyph_mode)
         self.renderer = (
@@ -881,7 +888,8 @@ class StreamSession:
         if self._stopping:
             return
         if self._is_turn_running():
-            self._enqueue_input(raw_text, source="user", sender=None)
+            source, sender = classify_queued_input(raw_text)
+            self._enqueue_input(raw_text, source=source, sender=sender)
         else:
             self._start_turn(raw_text)
 
@@ -889,13 +897,17 @@ class StreamSession:
         for candidate_fd in (self._active_tty_fd, self._resolve_tty_fd()):
             if candidate_fd is not None:
                 with suppress(OSError, ValueError):
-                    return os.get_terminal_size(candidate_fd)
+                    size = os.get_terminal_size(candidate_fd)
+                    if size.columns > 0 and size.lines > 0:
+                        return size
         out_fileno = getattr(self._output_stream, "fileno", None)
         if callable(out_fileno):
             with suppress(OSError, ValueError):
                 fd = out_fileno()
                 if os.isatty(fd):
-                    return os.get_terminal_size(fd)
+                    size = os.get_terminal_size(fd)
+                    if size.columns > 0 and size.lines > 0:
+                        return size
         return None
 
     def _query_terminal_size(self) -> os.terminal_size:
@@ -1058,7 +1070,7 @@ class StreamSession:
 
     def _should_hide_cursor(self, *, sheet_frame: SheetFrame | None = None) -> bool:
         if self._active_sheet is not None:
-            self._active_sheet.set_viewport_cols(self.renderer.cols)
+            self._active_sheet.set_viewport(self.renderer.cols, self.renderer.rows)
             fr = sheet_frame if sheet_frame is not None else self._active_sheet.frame()
             return fr.query is None and fr.input_value is None
         return bool(self._is_turn_running() and not self._buffer)
@@ -1095,19 +1107,13 @@ class StreamSession:
         safe_rows = max(2, rows)
         if (safe_cols, safe_rows) == (self.renderer.cols, self.renderer.rows):
             return
+        self.renderer.set_viewport(safe_cols, safe_rows)
         if self._input_chunk_depth > 0:
-            self.renderer._last_cols = safe_cols
-            self.renderer._last_rows = safe_rows
-            self.renderer._cursor_row_offset = min(
-                self.renderer._cursor_row_offset, max(0, safe_rows - 1)
-            )
             self._redraw(force=True)
             return
-        self.renderer._last_cols = safe_cols
-        self.renderer._last_rows = safe_rows
         started_at = time.monotonic()
         if self._active_sheet is not None:
-            self._active_sheet.set_viewport_cols(self.renderer.cols)
+            self._active_sheet.set_viewport(self.renderer.cols, self.renderer.rows)
             sheet_frame: SheetFrame | None = self._active_sheet.frame()
         else:
             sheet_frame = None
@@ -1124,7 +1130,7 @@ class StreamSession:
                 inspector_line_count=len(inspector_lines or ()),
                 completions=completions,
             ),
-            inspector_lines=inspector_lines,
+            inspector_lines=inspector_lines or [],
             status_lines=self._build_status_and_menu_lines(),
         )
         self._frame_scheduler.note_rendered(time.monotonic() - started_at)
@@ -1438,9 +1444,9 @@ class StreamSession:
         return out
 
     def _build_inspector_lines(self) -> list[TailLine] | None:
-        if not self.store.inspector_open:
+        if not self.store.inspector_open or self._active_sheet is not None:
             return None
-        return self.renderer.render_inspector_tail(self.store, tab="inference")
+        return self.renderer.render_inspector_tail(self.store)
 
     def _build_overlay_lines(
         self,
@@ -1486,7 +1492,7 @@ class StreamSession:
         host = self._active_sheet
         if host is None:
             return None
-        host.set_viewport_cols(self.renderer.cols)
+        host.set_viewport(self.renderer.cols, self.renderer.rows)
         resolved_frame = frame if frame is not None else host.frame()
         insp_count = (
             inspector_line_count
@@ -1494,7 +1500,7 @@ class StreamSession:
             else len(self._build_inspector_lines() or ())
         )
         ribbon_count = 1 if self.store.world.phase != "idle" else 0
-        queued_count = len(self.store.queued_inputs)
+        queued_count = min(3, len(self.store.queue_rail_items))
         cap = 26 if resolved_frame.tall else 18
         budget = max(5, min(cap, self.renderer.rows - 3 - insp_count - ribbon_count - queued_count))
         rendered = layout_frame(
@@ -1554,7 +1560,7 @@ class StreamSession:
             return
         started_at = time.monotonic()
         if self._active_sheet is not None:
-            self._active_sheet.set_viewport_cols(self.renderer.cols)
+            self._active_sheet.set_viewport(self.renderer.cols, self.renderer.rows)
             sheet_frame: SheetFrame | None = self._active_sheet.frame()
         else:
             sheet_frame = None
@@ -2108,8 +2114,7 @@ class StreamSession:
             self.renderer._has_committed_anything = True
             self.renderer._tail_line_count = 0
             self.renderer._last_tail_lines = []
-            self.renderer._last_cols = max(1, size.columns)
-            self.renderer._last_rows = max(2, size.lines)
+            self.renderer.set_viewport(size.columns, size.lines)
             self._set_world_phase("idle", "")
             self._suspended_for_overlay = False
             if not self._tty_hung_up and not self._should_exit:
@@ -2182,51 +2187,41 @@ class StreamSession:
         *,
         source: Literal["user", "hc_peer", "hc_notice"],
         sender: str | None,
-        payload: Any = None,
     ) -> QueuedInputMessage:
         msg = QueuedInputMessage(
             queue_id=uuid.uuid4().hex[:10],
             source=source,
             sender=sender,
             text=text,
-            payload=payload,
         )
+        self._queue_message(msg)
+        return msg
+
+    def _queue_message(self, message: QueuedInputMessage) -> None:
         if self.reducer is not None:
-            self.reducer.enqueue_input(msg)
+            self.reducer.enqueue_input(message)
         else:
-            self.store.queued_inputs.append(msg)
+            self.store.queued_inputs.append(message)
             report_queued_input(len(self.store.queued_inputs))
             self.store.notify()
         self._redraw()
-        return msg
 
     def _pop_next_queued_input(self) -> Any:
         if not self.store.queued_inputs:
             return None
         if self.reducer is not None:
             return self.reducer.pop_next_queued_input()
-        next_msg = self.store.queued_inputs.pop(0)
+        delivery = pop_queued_delivery(self.store.queued_inputs)
         report_queued_input(len(self.store.queued_inputs))
         self.store.notify()
-        return next_msg.payload if next_msg.payload is not None else next_msg.text
+        return delivery
 
     def dispatch_wake_payload(self, payload: Any) -> None:
         """Start a background-wake turn, or enqueue the full payload if busy or not ready."""
         if self._should_exit or self._stopping or self._tty_hung_up:
             return
         if self.is_turn_active or not self._running:
-            if isinstance(payload, str):
-                display_text = payload
-            elif hasattr(payload, "all_text"):
-                display_text = payload.all_text() or "[background wake]"
-            else:
-                display_text = str(payload)
-            self._enqueue_input(
-                display_text,
-                source="hc_notice",
-                sender=None,
-                payload=payload,
-            )
+            self._queue_message(make_wake_queued_input(uuid.uuid4().hex[:10], payload))
             return
         self._start_turn(payload)
 
@@ -2733,14 +2728,31 @@ class StreamSession:
 
         return False
 
-    def _handle_inspector_key(self, name: str) -> bool:
-        if name == "f4":
+    def _handle_inspector_event(self, event: InputEvent) -> bool:
+        if isinstance(event, KeyEvent) and event.name == "f4":
             self._handle_toggle_inspector()
             return True
-        if name == "escape" and self.store.inspector_open:
-            self._handle_toggle_inspector()
-            return True
-        return False
+        if not self.store.inspector_open:
+            return False
+        if isinstance(event, TextEvent):
+            # The byte parser groups adjacent printable keys into one event.
+            if not event.text or not all(key in INSPECTOR_TAB_KEYS for key in event.text):
+                return False
+            tab = INSPECTOR_TAB_KEYS[event.text[-1]]
+            if self.store.inspector_tab != tab:
+                self.store.inspector_tab = tab
+                self.renderer.scroll_inspector("home")
+        elif isinstance(event, KeyEvent):
+            if event.name == "escape" and not self._help_open:
+                self._handle_toggle_inspector()
+                return True
+            if event.name not in INSPECTOR_SCROLL_KEYS:
+                return False
+            self.renderer.scroll_inspector(event.name)
+        else:
+            return False
+        self._redraw()
+        return True
 
     def _handle_composer_key(self, name: str) -> bool:
         if name == "enter":
@@ -3226,6 +3238,10 @@ class StreamSession:
                     self._flush_dirty_after_event()
                     return
 
+        if self._handle_inspector_event(event):
+            self._flush_dirty_after_event()
+            return
+
         if isinstance(event, PasteEvent):
             await self._handle_paste_event(event)
             self._flush_dirty_after_event()
@@ -3245,10 +3261,6 @@ class StreamSession:
             return
 
         if self._handle_completion_key(name, menu_candidates):
-            self._flush_dirty_after_event()
-            return
-
-        if self._handle_inspector_key(name):
             self._flush_dirty_after_event()
             return
 
@@ -3447,6 +3459,10 @@ class StreamSession:
 
         try:
             self._enter_raw_mode(loop)
+            # A reused renderer may still have the other viewer's dimensions.
+            # Size it before committing any scrollback, without a premature redraw.
+            if (live := self._query_live_tty_size()) is not None:
+                self.renderer.set_viewport(live.columns, live.lines)
             self._render_idle_prompt()
             self._turn_owner.drain_if_idle()
             while not self._should_exit:

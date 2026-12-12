@@ -15,16 +15,16 @@ and drops it at the next user turn. Copilot returns no turn-state token.
 The key is retained in assistant history channels, including saved sessions.
 Resuming that history restores the latest key; clearing the conversation creates a new
 one. Independent LLM instances start with different keys. Copilot sends the key, and
-the configuration updates below, for `gpt-6.2-astra` and `gpt-6.2-sol`. Other providers
-keep their existing behavior, including xAI Responses.
+the configuration updates below, for `gpt-6.3-astra`, `gpt-6.2-astra` and
+`gpt-6.2-sol`. Other providers keep their existing behavior, including xAI Responses.
 
 ## System prompt placement (GPT-6.2 and later)
 
 From GPT-6.2, top-level `instructions` are turn-scoped: the API appends them after
-`input` and bills them at the uncached rate on every request. On Responses and
-Codex Responses, fast-agent sends the system prompt as the first `developer`
-input message for GPT-6.3 Astra, GPT-6.2 Astra, and GPT-6.2 Sol. This keeps it
-in the cached prefix. Copilot does the same for its GPT-6.2 models.
+`input` and bills them at the uncached rate on every request. On Responses,
+Codex Responses and Copilot, fast-agent sends the system prompt as the first
+`developer` input message for GPT-6.3 Astra, GPT-6.2 Astra, and GPT-6.2 Sol.
+This keeps it in the cached prefix.
 Older models keep top-level `instructions`. Refreshing the system prompt rewrites
 that message, which changes the prefix (as does changing tools).
 
@@ -32,8 +32,9 @@ See OpenAI's [Keep the prefix unchanged](https://developers.openai.com/api/docs/
 
 ## Changing reasoning effort
 
-For **GPT-6, 6.2, and 6.3 Astra and GPT-6.2 Sol on Responses/Codex in standard,
-single-agent mode only**, changing effort preserves the original request-level
+For **GPT-6.3 Astra and GPT-6.2 Astra/Sol on Responses, Codex and Copilot**,
+and **GPT-6 Astra on Responses and Codex**, in standard single-agent mode,
+changing effort preserves the original request-level
 `reasoning.effort`. Before the next user message, fast-agent inserts:
 
 ```json

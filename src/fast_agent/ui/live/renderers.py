@@ -41,6 +41,7 @@ from fast_agent.ui.live.animation import (
 from fast_agent.ui.live.animation import (
     render_diffuse_cloud_frame as render_diffuse_cloud_frame,
 )
+from fast_agent.ui.live.inspector_view import inspector_tab_bar
 from fast_agent.ui.live.markdown import (
     IncrementalMarkdownProseRenderer,
 )
@@ -364,6 +365,8 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
 
     from rich.style import Style
+
+    from fast_agent.ui.live.keymap_spec import InspectorTab
 
 
 @dataclass(slots=True)
@@ -2081,7 +2084,7 @@ def render_inspector_lines(
     store: SessionActivityStore,
     *,
     cols: int,
-    tab: Literal["inference", "mcp", "tasks", "agents"] = "inference",
+    tab: InspectorTab = "inference",
     glyphs: GlyphSet | None = None,
     no_color: bool | None = None,
 ) -> list[Text]:
@@ -2093,16 +2096,8 @@ def render_inspector_lines(
     warn = resolve_style("state.attention", no_color=is_no_color)
     fail = resolve_style("state.fail", no_color=is_no_color)
 
-    lines: list[Text] = []
+    lines = [_fit_line(inspector_tab_bar(tab, cols, no_color=is_no_color), cols)]
     world = store.world
-
-    # Tab bar
-    bar = Text()
-    for name in ("inference", "mcp", "tasks", "agents"):
-        if bar.plain:
-            bar.append("  ")
-        bar.append(f"[{name}]" if name == tab else name, style=strong if name == tab else muted)
-    lines.append(_fit_line(bar, cols))
 
     if tab == "inference":
         hdr_parts = [world.agent_name or "fast-agent"]
@@ -2202,30 +2197,9 @@ def render_inspector_lines(
         )
 
     elif tab == "tasks":
-        if world.background_tasks:
-            for task in world.background_tasks.values():
-                t_style = (
-                    resolve_style("state.running", no_color=is_no_color)
-                    if task.state == "running"
-                    else (fail if task.state == "failed" else muted)
-                )
-                row = Text(
-                    f"{g.background} [{task.kind}] {task.label} · {task.state} · {_fmt_duration(task.elapsed_s)}",
-                    style=t_style,
-                )
-                if task.progress_text:
-                    row.append(f" · {task.progress_text}", style=muted)
-                lines.append(_fit_line(row, cols))
-        else:
-            lines.append(_fit_line(Text("no active background tasks", style=muted), cols))
+        from fast_agent.ui.live.tasks_inspector import render_tasks
 
-        if store.queued_inputs:
-            lines.append(
-                _fit_line(
-                    Text(f"{g.queued} {len(store.queued_inputs)} queued input(s)", style=muted),
-                    cols,
-                )
-            )
+        lines.extend(render_tasks(store, cols=cols, glyphs=g, no_color=is_no_color))
 
     elif tab == "agents":
         all_rows: list[SubagentRow] = []

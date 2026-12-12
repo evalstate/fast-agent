@@ -16,9 +16,9 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from rich.console import Group
 from rich.text import Text
-from textual.app import App, ComposeResult
 from textual.widgets import Static
 
+from fast_agent.ui.live.fullscreen import FullscreenApp
 from fast_agent.ui.live.splash.core import (
     COMMON_KNOBS,
     Knob,
@@ -33,6 +33,7 @@ from fast_agent.ui.live.splash.variants import load_variants
 
 if TYPE_CHECKING:
     from textual import events
+    from textual.app import ComposeResult
 
 DEFAULT_SAVE = Path.home() / ".cache" / "fast-agent" / "splash-playground.json"
 
@@ -49,7 +50,7 @@ CHROME_ROWS = 4  # mock composer (3) + keybar (1), to judge the splash against r
 CONTROL_ROWS = 3
 
 
-class SplashPlayground(App[None]):
+class SplashPlayground(FullscreenApp[None]):
     """One full-screen surface: splash frame, optional mock chrome, control strip."""
 
     ansi_color: Any = True

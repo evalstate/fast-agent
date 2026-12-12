@@ -764,7 +764,7 @@ class ModelDatabase:
 
     # GPT-6.3 Astra supports Fast, but not Ultrafast.
     OPENAI_GPT_63_ASTRA = _model_variant(OPENAI_GPT_62_ASTRA, response_service_tiers=("fast",))
-    # Both first-party Responses routes accept inline audio; don't advertise it to Chat Completions
+    # Verified Responses routes accept inline audio; don't advertise it to Chat Completions
     # or other providers that share the base model lookup but not our audio serializer.
     OPENAI_GPT_63_ASTRA_RESPONSES = _model_variant(
         OPENAI_GPT_63_ASTRA,
@@ -2491,8 +2491,7 @@ ModelDatabase._PROVIDER_MODEL_OVERRIDES.update(
 #     Copilot model spec (the gateway decides which transports are offered).
 #   response_service_tiers: Copilot rejects service_tier selection.
 #   codex_responses_lite: Codex-specific request contract; not part of the Copilot gateway.
-#   long_context_window: extended-context tiers are an upstream billing feature that the
-#     gateway does not expose.
+#   long_context_window: don't inherit another route's extended context budget.
 #   anthropic_web_search_version / anthropic_web_fetch_version / anthropic_required_betas:
 #     the gateway exposes no Anthropic server-side web tools or beta headers.
 # Unknown models stay unknown.
@@ -2510,6 +2509,9 @@ def _copilot_route_overrides(spec: CopilotModelSpec) -> dict[str, object]:
         "anthropic_web_fetch_version": None,
         "anthropic_required_betas": None,
     }
+    if spec.model_id == GPT_63_ASTRA_MODEL:
+        # Inline audio works on Copilot Responses despite its absence from /models.
+        overrides["tokenizes"] = ModelDatabase.OPENAI_GPT_63_ASTRA_RESPONSES.tokenizes
     if spec.wire_api == "chat_completions":
         # Copilot /models, 2026-11-17: Gemini uses an OpenAI-compatible gateway,
         # not native Google's thinking, grounding, service tiers or media APIs.

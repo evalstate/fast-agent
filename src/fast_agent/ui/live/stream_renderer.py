@@ -17,6 +17,7 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
 
+from fast_agent.ui.live.inspector_view import inspector_key_hint
 from fast_agent.ui.live.markdown import (
     _FENCE_OPEN_RE,
     _REF_DEF_RE,
@@ -39,6 +40,7 @@ from fast_agent.ui.live.model import (
     TurnRecord,
     UserPromptItem,
 )
+from fast_agent.ui.live.queue_preview import queue_rail_previews
 from fast_agent.ui.live.renderers import (
     IncrementalProseTailCache,
     current_spinner_tick,
@@ -62,6 +64,7 @@ from fast_agent.ui.live.styles import (
     sanitize_display_text,
     truncate_text_cells,
 )
+from fast_agent.ui.terminal_streams import unwrap_tty_stream
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -196,7 +199,8 @@ class PrimaryStreamRenderer:
         no_color: bool | None = None,
         disclosure: DisclosureLevel = "minimal",
     ) -> None:
-        self._stream = stream
+        # Rich's stdout proxy treats ANSI frame bytes as printable console output.
+        self._stream = unwrap_tty_stream(stream) or stream
         size = shutil.get_terminal_size((100, 30))
         self._last_cols: int = max(1, cols if cols is not None else size.columns)
         self._last_rows: int = max(2, rows if rows is not None else size.lines)
@@ -240,6 +244,8 @@ class PrimaryStreamRenderer:
         self._last_composer_lines: list[TailLine] | None = None
         self._last_elicitation_lines: list[TailLine] | None = None
         self._last_inspector_lines: list[TailLine] | None = None
+        self._inspector_offset = 0
+        self._inspector_scroll_keys: list[str] = []
         self._last_status_lines: list[TailLine] | None = None
         self._status_toast: str | None = None
         self._multiline: bool = False
@@ -1268,48 +1274,66 @@ class PrimaryStreamRenderer:
         return self._render_chrome(rule)
 
     def _format_queued_lines(self, store: SessionActivityStore) -> list[TailLine]:
-        if not store.queued_inputs:
-            return []
         muted = resolve_style("muted", no_color=self._no_color)
         rail = self._glyphs.queued_rail
-        out: list[TailLine] = []
-        shown = store.queued_inputs[:2]
-        for q in shown:
-            raw_one = sanitize_display_text(q.text, preserve_newlines=False).strip()
-            if q.source == "hc_peer" and q.sender:
-                # Strip XML wrapper if present for clean preview
-                body = re.sub(r"</?hc[^>]*>", "", raw_one).strip() or raw_one
-                preview = f"{q.sender}: {body}"
-            elif q.source == "hc_notice":
-                body = re.sub(r"</?hc[^>]*>", "", raw_one).strip() or raw_one
-                preview = f"hc: {body}"
-            else:
-                preview = raw_one
-            row = Text(f"{rail} {preview}", style=muted)
-            out.append(self._render_chrome(row))
-        extra = len(store.queued_inputs) - len(shown)
-        if extra > 0:
-            out.append(self._render_chrome(Text(f"{rail} +{extra} more queued", style=muted)))
-        return out
+        return [
+            self._render_chrome(Text(f"{rail} {preview}", style=muted))
+            for preview in queue_rail_previews(store.queue_rail_items)
+        ]
 
-    def render_inspector_tail(
-        self,
-        store: SessionActivityStore,
-        *,
-        tab: Literal["inference", "mcp", "tasks", "agents"] = "inference",
-    ) -> list[TailLine]:
-        """Render the F4 Inspector as mutable tail lines (never sprayed into scrollback)."""
-        texts = render_inspector_lines(
+    @property
+    def _tail_row_budget(self) -> int:
+        return max(2, self._last_rows - 2)
+
+    @property
+    def _inspector_body_rows(self) -> int:
+        # Leave up to five rows for the underlying prompt chrome, but keep at least
+        # a single inspector body row whenever the terminal can display it.
+        return min(self._tail_row_budget, max(3, self._tail_row_budget - 5)) - 2
+
+    def scroll_inspector(self, key: str) -> None:
+        if key in ("home", "end"):
+            self._inspector_scroll_keys.clear()
+        self._inspector_scroll_keys.append(key)
+
+    def _apply_inspector_scroll(self, *, body_rows: int, max_offset: int) -> int:
+        # Resolve navigation against the active tab and current geometry: tab selection
+        # and paging can arrive together before the next coalesced frame is drawn.
+        offset = min(self._inspector_offset, max_offset)
+        for key in self._inspector_scroll_keys:
+            if key == "home":
+                offset = 0
+            elif key == "end":
+                offset = max_offset
+            else:
+                count = max(1, body_rows - 1) if key in ("pageup", "pagedown") else 1
+                delta = -count if key in ("up", "pageup") else count
+                offset = max(0, min(max_offset, offset + delta))
+        self._inspector_scroll_keys.clear()
+        self._inspector_offset = offset
+        return offset
+
+    def render_inspector_tail(self, store: SessionActivityStore) -> list[TailLine]:
+        """Render the selected F4 page as mutable tail lines, with both controls pinned."""
+        cols = max(1, self._last_cols - 1)  # Match the cap in _render_chrome.
+        header, *body = render_inspector_lines(
             store,
-            cols=self._last_cols,
-            tab=tab,
+            cols=cols,
+            tab=store.inspector_tab,
             glyphs=self._glyphs,
             no_color=self._no_color,
         )
-        out: list[TailLine] = [self._render_chrome(t) for t in texts]
-        hint = Text("F4 / esc close", style=resolve_style("muted", no_color=self._no_color))
-        out.append(self._render_chrome(hint))
-        return out
+        body_rows = self._inspector_body_rows
+        max_offset = max(0, len(body) - body_rows)
+        start = self._apply_inspector_scroll(body_rows=body_rows, max_offset=max_offset)
+        stop = min(len(body), start + body_rows)
+        hint = inspector_key_hint(cols)
+        if body_rows and max_offset:
+            position = f"  {start + 1}-{stop}/{len(body)}"
+            if len(hint) + len(position) <= cols:
+                hint += position
+        footer = Text(hint, style=resolve_style("muted", no_color=self._no_color))
+        return [self._render_chrome(line) for line in (header, *body[start:stop], footer)]
 
     # ------------------------------------------------------------------
     # Tail bounding & differential frame writer
@@ -1319,8 +1343,12 @@ class PrimaryStreamRenderer:
         self,
         body_tail: Sequence[TailLine | Text],
         pinned_bottom: list[TailLine],
+        *,
+        max_rows: int | None = None,
     ) -> list[TailLine]:
-        max_rows = max(2, self._last_rows - 2)
+        max_rows = self._tail_row_budget if max_rows is None else max_rows
+        if max_rows <= 0:
+            return []
         if len(pinned_bottom) >= max_rows:
             cur_idx = next(
                 (i for i, (ln, _) in enumerate(pinned_bottom) if CURSOR_MARKER in ln),
@@ -1669,8 +1697,6 @@ class PrimaryStreamRenderer:
         queued_rows = self._format_queued_lines(store)
         if queued_rows:
             pinned_bottom.extend(queued_rows)
-        if inspector_lines:
-            pinned_bottom.extend(inspector_lines)
         if composer_lines:
             if has_above_content and not pinned_bottom:
                 pinned_bottom.append(self._render_chrome(Text("")))
@@ -1684,6 +1710,11 @@ class PrimaryStreamRenderer:
         if status_lines:
             pinned_bottom.extend(status_lines)
 
+        if inspector_lines:
+            chrome_rows = self._tail_row_budget - len(inspector_lines)
+            if len(pinned_bottom) > chrome_rows:
+                pinned_bottom = self._cap_tail_lines((), pinned_bottom, max_rows=chrome_rows)
+            pinned_bottom = [*inspector_lines, *pinned_bottom]
         tail_lines = self._cap_tail_lines(effective_body_tail, pinned_bottom)
         return self._write_frame(to_commit, tail_lines, hide_cursor=hide_cursor, force=force)
 
@@ -1704,6 +1735,11 @@ class PrimaryStreamRenderer:
         if to_commit or self._tail_line_count > 0 or self._last_tail_lines or self._cursor_hidden:
             self._write_frame(to_commit, [], hide_cursor=False, force=True)
 
+    def set_viewport(self, cols: int, rows: int) -> None:
+        """Set the dimensions for the next layout without emitting a frame."""
+        self._last_cols = max(1, cols)
+        self._last_rows = max(2, rows)
+
     def on_resize(
         self,
         cols: int,
@@ -1717,10 +1753,9 @@ class PrimaryStreamRenderer:
         status_lines: Sequence[TailLine] | None = None,
     ) -> None:
         """Recompute mutable tail geometry for ``(cols, rows)`` and redraw cleanly."""
-        self._last_cols = max(1, cols)
-        self._last_rows = max(2, rows)
-        self._cursor_row_offset = min(self._cursor_row_offset, max(0, self._last_rows - 1))
-
+        self.set_viewport(cols, rows)
+        # Retain the distance to the old tail's origin until it is erased. Clamping it
+        # to the new height would leave old inspector rows behind after a shrink.
         target_store = store if store is not None else self._last_store
         target_startup = startup_lines if startup_lines is not None else self._last_startup_lines
         target_composer = (

@@ -1,7 +1,6 @@
 """Simplified, robust elicitation form dialog."""
 
 import re
-import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -282,17 +281,20 @@ class ElicitationForm:
                 )
             ]
         )
-        term_lines = shutil.get_terminal_size((80, 24)).lines
         header_lines = 1 + len(self.message.split("\n"))
-        # Reserve lines for frame borders, header, footer (status + buttons), and toolbar.
-        max_pane_height = max(4, term_lines - header_lines - 8)
-        natural_height = padded_scrollable_content.preferred_height(
-            width=64, max_available_height=max_pane_height
-        ).preferred
-        pane_height = max(1, min(natural_height, max_pane_height))
+
+        def pane_height() -> Dimension:
+            # Measure on each layout, not once from the launching shell's LINES.
+            size = self.app.output.get_size()
+            limit = max(4, size.rows - header_lines - 8)
+            natural = padded_scrollable_content.preferred_height(
+                width=max(1, min(64, size.columns - 4)), max_available_height=limit
+            ).preferred
+            return Dimension(min=1, preferred=max(1, min(natural, limit)), max=limit)
+
         return ScrollablePane(
             content=padded_scrollable_content,
-            height=Dimension(min=1, preferred=pane_height, max=max_pane_height),
+            height=pane_height,
             show_scrollbar=False,
             display_arrows=False,
             keep_cursor_visible=True,

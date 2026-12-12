@@ -551,15 +551,26 @@ class ShellRuntime:
             return
         self._build_minimal_profile_tools(shell_name=self.runtime_info().name)
 
-    async def process_snapshots(self) -> tuple[ManagedProcessSnapshot, ...]:
-        """Return retained process state for interactive status displays."""
-        async with self._processes_lock:
-            processes = tuple(self._managed_processes.values())
-            attached_durable_ids = self._durable_bridge.attached_process_ids()
+    async def process_snapshots(
+        self, *, active_background_only: bool = False
+    ) -> tuple[ManagedProcessSnapshot, ...]:
+        """Read retained state without waiting for processes or consuming their output."""
+        attached_durable_ids = self._durable_bridge.attached_process_ids(
+            active_only=active_background_only
+        )
+        attached = await self._durable_bridge.snapshots_for_ids(attached_durable_ids)
+        # The in-memory registry is owned by this event loop. Sample it without yielding
+        # or taking the launch lock, which can be held across durable process startup.
         now = time.monotonic()
-        snapshots = [self._process_snapshot(process, now=now) for process in processes]
-        snapshots.extend(await self._durable_bridge.snapshots_for_ids(attached_durable_ids))
-        return tuple(snapshots)
+        local = tuple(
+            self._process_snapshot(process, now=now)
+            for process in self._managed_processes.values()
+            if not active_background_only or process.run_mode == "background"
+        )
+        snapshots = (*local, *attached)
+        if active_background_only:
+            return tuple(s for s in snapshots if s.status == "running")
+        return snapshots
 
     async def discover_durable_processes(
         self, *, active_only: bool = False
@@ -1156,6 +1167,7 @@ class ShellRuntime:
                 task=task,
                 request=request,
                 lifecycle=parsed.lifecycle,
+                run_mode="background" if parsed.background else "foreground",
                 intentional_persistent_background=(
                     parsed.background and parsed.lifecycle == "persistent"
                 ),
@@ -1703,6 +1715,7 @@ class ShellRuntime:
                 show_tool_call_id=show_tool_call_id,
                 defer_display_to_tool_result=defer_display_to_tool_result,
                 streams=streams,
+                keep_foreground=check and not parsed.background,
             )
             if not programmatic:
                 return result
@@ -1845,6 +1858,9 @@ class ShellRuntime:
         command = process_metadata.get("command_summary")
         wait_sec = process_metadata.get("wait_sec")
         has_observed_output = process_metadata.get("has_observed_output")
+        known_status = process_metadata.get("process_status")
+        process = self._managed_processes.get(process_id) if isinstance(process_id, str) else None
+        foreground = process is not None and process.run_mode == "foreground"
         self._progress.emit(
             action=ProgressAction.CALLING_TOOL,
             tool_use_id=tool_use_id,
@@ -1853,7 +1869,11 @@ class ShellRuntime:
             details=start_details,
             process_elapsed_seconds=_optional_float(process_metadata.get("elapsed_seconds")),
             process_command=command if isinstance(command, str) else None,
-            process_id=str(process_metadata.get("process_id") or "process"),
+            process_id=process_metadata.get("process_id"),
+            process_status=(
+                "foreground" if known_status == "running" and foreground else known_status
+            )
+            or "unknown",
             process_wait_seconds=(
                 wait_sec if name == POLL_PROCESS_TOOL_NAME and type(wait_sec) is int else None
             ),
@@ -1887,7 +1907,9 @@ class ShellRuntime:
             details=details or ("failed" if result.is_error else "completed"),
             tool_state="failed" if result.is_error else "completed",
             tool_terminal=True,
-            process_id=str(process_id) if process_id else None,
+            process_id=process_metadata.get("process_id"),
+            process_status=("foreground" if status == "running" and foreground else status)
+            or "unknown",
             process_yield_reason=yield_reason,
         )
         return result
@@ -2047,6 +2069,8 @@ class ShellRuntime:
             tool_state="failed" if status in {"failed", "unavailable"} else "completed",
             tool_terminal=True,
             process_id=settled.spec.process_id,
+            process_status=status,
+            process_total_output_bytes=settled.output_total_bytes,
             process_command=summarize_command(parsed.command),
             process_yield_reason="background",
         )
@@ -2098,6 +2122,7 @@ class ShellRuntime:
             tool_state="failed",
             tool_terminal=True,
             process_id=process.process_id,
+            process_status="timed_out",
         )
         return result
 
@@ -2120,6 +2145,7 @@ class ShellRuntime:
         show_tool_call_id: bool,
         defer_display_to_tool_result: bool,
         streams: ShellStreamCapture | None = None,
+        keep_foreground: bool = False,
     ) -> CallToolResult:
         idle_yield_seconds = (
             self._idle_yield_seconds
@@ -2204,6 +2230,7 @@ class ShellRuntime:
                             process_elapsed_seconds=max(time.monotonic() - process.started_at, 0.0),
                             process_command=summarize_command(process.command),
                             process_id=process.process_id,
+                            process_status="foreground",
                             process_wait_seconds=math.ceil(remaining_auto_await_seconds),
                             process_yield_reason=initial_yield_reason,
                             log_message="Foreground process auto-await",
@@ -2244,6 +2271,13 @@ class ShellRuntime:
 
                 metadata = process_result_metadata(result)
                 process_status = metadata["process_status"] if metadata is not None else "failed"
+                if process_status == "running" and not keep_foreground:
+                    process.run_mode = "background"
+                reported_status = (
+                    "foreground"
+                    if keep_foreground and process_status == "running"
+                    else process_status
+                )
                 self._progress.emit(
                     action=ProgressAction.TOOL_PROGRESS,
                     tool_use_id=tool_use_id,
@@ -2251,6 +2285,11 @@ class ShellRuntime:
                     tool_state="failed" if result.is_error else "completed",
                     tool_terminal=True,
                     process_id=process.process_id,
+                    process_status=reported_status,
+                    process_elapsed_seconds=(
+                        metadata.get("process_elapsed_seconds") if metadata is not None else None
+                    ),
+                    process_total_output_bytes=process.output_state.lifetime_output_bytes,
                     process_command=summarize_command(process.command),
                     process_yield_reason=(
                         metadata.get("process_yield_reason") if metadata is not None else None
@@ -2259,8 +2298,13 @@ class ShellRuntime:
                 return result
 
             except asyncio.CancelledError:
-                if process is not None and process.lifecycle == "session":
-                    await self._terminate_managed_process_task(process)
+                process_status = "cancelled"
+                if process is not None:
+                    if process.lifecycle == "session":
+                        await self._terminate_managed_process_task(process)
+                    elif not process.task.done():
+                        process.run_mode = "background"
+                        process_status = "running"
                 self._progress.emit(
                     action=ProgressAction.TOOL_PROGRESS,
                     tool_use_id=tool_use_id,
@@ -2268,6 +2312,7 @@ class ShellRuntime:
                     tool_state="failed",
                     tool_terminal=True,
                     process_id=process.process_id if process is not None else None,
+                    process_status=process_status,
                 )
                 raise
             except Exception as exc:
@@ -2279,5 +2324,6 @@ class ShellRuntime:
                     tool_state="failed",
                     tool_terminal=True,
                     process_id=process.process_id if process is not None else None,
+                    process_status="failed",
                 )
                 return text_result(f"Command execution failed: {exc}", is_error=True)

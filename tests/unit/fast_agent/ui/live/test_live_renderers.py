@@ -741,7 +741,7 @@ def test_status_bar_waiting_count_elapsed_and_revert() -> None:
     """Idle waiting shows a right-zone `⧗ <summary> · <elapsed>` chip and reverts cleanly when done."""
     import time
 
-    from fast_agent.ui.live.controller import _project_external_wake
+    from fast_agent.ui.live.background_monitor import _project_external_wake
     from fast_agent.ui.live.model import SessionActivityStore, WorldStateSnapshot
     from fast_agent.ui.live.reducer import ActivityReducer
     from fast_agent.ui.live.renderers import render_status_bar

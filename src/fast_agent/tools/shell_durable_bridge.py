@@ -65,6 +65,7 @@ class _DurableProcessCursor:
     last_output_time: float | None = None
     sandbox_offsets: dict[DurableProcessStream, int] = field(default_factory=dict)
     sandbox_dropped_bytes: int = 0
+    finished: bool = False
 
 
 def durable_status(snapshot: DurableProcessSnapshot) -> str:
@@ -194,8 +195,10 @@ class DurableProcessBridge:
     def is_attached(self, process_id: str) -> bool:
         return process_id in self._cursors
 
-    def attached_process_ids(self) -> tuple[str, ...]:
-        return tuple(self._cursors)
+    def attached_process_ids(self, *, active_only: bool = False) -> tuple[str, ...]:
+        return tuple(
+            pid for pid, cursor in self._cursors.items() if not active_only or not cursor.finished
+        )
 
     def poll_lock(self, process_id: str) -> asyncio.Lock | None:
         cursor = self._cursors.get(process_id)
@@ -297,10 +300,16 @@ class DurableProcessBridge:
         self,
         process_ids: Sequence[str],
     ) -> list[ManagedProcessSnapshot]:
-        return [
+        snapshots = [
             durable_managed_snapshot(snapshot)
             for snapshot in await self._load_snapshots(process_ids)
         ]
+        # Stop periodic reads of terminal records, but retain them for explicit polls.
+        for snapshot in snapshots:
+            if snapshot.status in ("completed", "terminated", "failed"):
+                if cursor := self._cursors.get(snapshot.process_id):
+                    cursor.finished = True
+        return snapshots
 
     async def running_attached_snapshots(self) -> list[DurableProcessSnapshot]:
         return [

@@ -10,11 +10,11 @@ from typing import TYPE_CHECKING, Any
 
 from rich.cells import cell_len
 from rich.text import Text
-from textual.app import App, ComposeResult
 from textual.widgets import Static
 
 from fast_agent.core.keyring_utils import maybe_print_keyring_access_notice
 from fast_agent.llm.provider_types import Provider
+from fast_agent.ui.live.fullscreen import FullscreenApp
 from fast_agent.ui.live.model_picker_sheet import ModelPickerOutcome, ModelPickerSheet
 from fast_agent.ui.live.sheet_host import InputEvent, KeyEvent, SheetHost, SheetStep
 from fast_agent.ui.live.sheets import WorkbenchSheetWidget
@@ -29,6 +29,9 @@ from fast_agent.utils.time import format_duration
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    from textual import events
+    from textual.app import ComposeResult
 
 
 type StartupChoice = ModelPickerOutcome | StartupSession | None
@@ -53,6 +56,7 @@ def _resume_line(session: StartupSession, cols: int, *, focused: bool) -> Text:
     line.append(trail, style=resolve_style("muted"))
     if focused:
         line = Text(line.plain, style=resolve_style("row.cursor"))
+    line.apply_meta({"resume": True})
     return line
 
 
@@ -64,6 +68,9 @@ class _StartupSheet:
         self.models = ModelPickerSheet(controller, startup=True)
         self.session: StartupSession | None = None
         self.resume_focused = False
+
+    def set_viewport(self, cols: int, rows: int) -> None:
+        self.models.set_viewport(cols, rows)
 
     def frame(self) -> SheetFrame:
         frame = self.models.frame()
@@ -84,9 +91,14 @@ class _StartupSheet:
         return replace(
             frame,
             cursor=-1,
+            compact_actions=(),
             detail=detail if self.models.show_detail else None,
             echo=f"--resume {session.session_id}",
-            hints=(enter_hint("resume"), action_hint("↓", "models"), esc_hint("back")),
+            hints=(
+                (esc_hint("back"), action_hint("↓", "models"), enter_hint("resume"))
+                if frame.compact_controls
+                else (enter_hint("resume"), action_hint("↓", "models"), esc_hint("back"))
+            ),
         )
 
     def handle(self, event: InputEvent) -> SheetStep[StartupChoice] | None:
@@ -105,12 +117,12 @@ class _StartupSheet:
             # Provider navigation and typing continue in the model picker.
         elif key in ("up", "ctrl_p"):
             controller = self.models.controller
-            if controller.cursor == 0 and not controller.query:
+            if controller.cursor == 0 and not controller.query and not self.models.inspecting:
                 self.resume_focused = True
         return self.models.handle(event)
 
 
-class StartupModelPickerApp(App[StartupChoice]):
+class StartupModelPickerApp(FullscreenApp[StartupChoice]):
     """Display the same picker as Ctrl+X m, without the workbench or composer."""
 
     ansi_color: Any = True
@@ -157,6 +169,12 @@ class StartupModelPickerApp(App[StartupChoice]):
         yield self.startup
         self.picker = WorkbenchSheetWidget(self.host, reserved_rows=3)
         yield self.picker
+
+    def on_click(self, event: events.Click) -> None:
+        if event.button == 1 and event.style.meta.get("resume"):
+            self.sheet.resume_focused = True
+            self._refresh_layout()
+            self.picker.focus()
 
     def on_resize(self) -> None:
         # Textual updates App.size after dispatching the resize event.

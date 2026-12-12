@@ -1018,43 +1018,14 @@ def create_queue_sheet(
     reducer: ActivityReducer | None = None,
 ) -> QueueSheet:
     """Construct a live-safe ``QueueSheet`` keyed by ``queue_id``."""
-    from fast_agent.integrations.herdr_lifecycle import report_queued_input
     from fast_agent.ui.live.composer_sheets import QueueSheet
 
-    if reducer is not None and hasattr(reducer, "remove_queued_input_by_id"):
-        return QueueSheet(
-            lambda: store.queued_inputs,
-            on_pop_by_id=lambda qid: reducer.remove_queued_input_by_id(qid, require_user=True),
-            on_reorder_by_id=reducer.reorder_queued_input_by_id,
-        )
-
-    def _fallback_pop_by_id(qid: str) -> Any:
-        for idx, item in enumerate(store.queued_inputs):
-            if item.queue_id == qid:
-                if item.source != "user":
-                    return None
-                removed = store.queued_inputs.pop(idx)
-                report_queued_input(len(store.queued_inputs))
-                store.notify()
-                return removed
-        return None
-
-    def _fallback_reorder_by_id(qid: str, delta: int) -> bool:
-        queued = store.queued_inputs
-        for idx, item in enumerate(queued):
-            if item.queue_id == qid:
-                target = idx + delta
-                if target < 0 or target >= len(queued):
-                    return False
-                queued[idx], queued[target] = queued[target], queued[idx]
-                store.notify()
-                return True
-        return False
-
+    editor = reducer if reducer is not None else ActivityReducer(store)
     return QueueSheet(
         lambda: store.queued_inputs,
-        on_pop_by_id=_fallback_pop_by_id,
-        on_reorder_by_id=_fallback_reorder_by_id,
+        on_pop_by_id=editor.remove_queued_input_by_id,
+        on_reorder_by_id=editor.reorder_queued_input_by_id,
+        on_restore=editor.insert_queued_input,
     )
 
 

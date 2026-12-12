@@ -737,6 +737,7 @@ def model_options_for_provider(
 
 def model_capabilities(model_spec: str) -> ModelCapabilities:
     from fast_agent.llm.model_factory import ModelFactory
+    from fast_agent.llm.provider.copilot.models import get_copilot_model
 
     resolved = ModelFactory.resolve_model_spec(model_spec)
     parsed = resolved.model_config
@@ -755,6 +756,10 @@ def model_capabilities(model_spec: str) -> ModelCapabilities:
         default_reasoning=default_reasoning,
         web_search_supported=(
             parsed.provider in {Provider.RESPONSES, Provider.CODEX_RESPONSES, Provider.XAI}
+            or (
+                parsed.provider == Provider.COPILOT
+                and get_copilot_model(parsed.model_name).supports_web_search
+            )
             or (
                 parsed.provider == Provider.ANTHROPIC
                 and resolved.anthropic_web_search_version is not None

@@ -299,7 +299,7 @@ async def test_inline_menu_soft_wrap_and_steering_pop_up() -> None:
         await input_q.put(b"wait use pytest instead\r")
         await asyncio.sleep(0.03)
         assert len(store.queued_inputs) == 1
-        assert "┋ wait use pytest instead" in "\n".join(vt.non_empty_lines())
+        assert "┋ you: wait use pytest instead" in "\n".join(vt.non_empty_lines())
 
         # Press Up on empty composer -> pops queued steering back into buffer!
         await input_q.put(b"\x1b[A")
@@ -392,6 +392,7 @@ async def test_live_image_paste_end_to_end_and_mouse_focus_quietness(
     from textual import events
 
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+    from fast_agent.ui.live.fullscreen import _build_hangup_safe_linux_driver_class
     from fast_agent.ui.live.runner import resolve_live_turn_input
     from fast_agent.ui.live.stream_session import (
         KeyEvent,
@@ -400,10 +401,7 @@ async def test_live_image_paste_end_to_end_and_mouse_focus_quietness(
         TerminalInputParser,
     )
     from fast_agent.ui.live.widgets import LiveComposer, UserPromptWidget
-    from fast_agent.ui.live.workbench_app import (
-        WorkbenchApp,
-        _build_hangup_safe_linux_driver_class,
-    )
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
     from fast_agent.ui.prompt import clipboard_image as clip_mod
     from fast_agent.ui.prompt.clipboard_image import PastedClipboardImage
 

@@ -32,6 +32,7 @@ PUBLIC_IDS = {
     "gpt-5.6-luna",
     "gpt-5.6-terra",
     "gpt-5.6-sol",
+    "gpt-6.3-astra",
     "gpt-6.2-astra",
     "gpt-6.2-sol",
     "gpt-6-astra",
@@ -83,12 +84,12 @@ def test_model_resolution_and_transport(model_id):
     assert ModelDatabase.get_response_transports(public_id) == spec.transports
 
 
-@pytest.mark.parametrize("variant", ["astra", "sol"])
-def test_copilot_gpt62_alias_dispatches_to_responses(variant):
+@pytest.mark.parametrize(("variant", "model"), [("astra", "gpt-6.3-astra"), ("sol", "gpt-6.2-sol")])
+def test_copilot_gpt_alias_dispatches_to_responses(variant: str, model: str) -> None:
     alias = f"copilot.{variant}"
     resolved = ModelFactory.resolve_model_spec(alias)
     assert resolved.provider is Provider.COPILOT
-    assert resolved.wire_model_name == f"gpt-6.2-{variant}"
+    assert resolved.wire_model_name == model
     assert resolved.model_config.transport == "websocket"
     assert get_copilot_model(resolved.wire_model_name).wire_api == "responses"
     assert ModelFactory.resolve_model_spec(variant).provider is Provider.CODEX_RESPONSES
@@ -241,7 +242,7 @@ def test_obsolete_environment_settings_are_rejected(
 @pytest.mark.parametrize("tier", ["fast", "flex"])
 def test_copilot_factory_rejects_service_tiers(tier: str) -> None:
     with pytest.raises(ModelConfigError, match="service_tier"):
-        ModelFactory.create_factory(f"copilot.{min(PUBLIC_IDS)}?service_tier={tier}")
+        ModelFactory.create_factory(f"copilot.astra?service_tier={tier}")
 
 
 @pytest.mark.parametrize("mode", ["off", "prompt", "auto"])
