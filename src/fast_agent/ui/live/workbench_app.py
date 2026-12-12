@@ -273,6 +273,22 @@ _EXPANDABLE_WIDGET_TYPES = (
 class _TranscriptScroll(VerticalScroll):
     """Transcript scroll container that unsticks auto-scroll immediately on upward wheel scroll."""
 
+    def nav_items_in_view(self) -> set[Widget]:
+        """Use Textual's cached layout, including a wheel step of overscan on both edges."""
+        viewport = self.scrollable_content_region.at_offset(self.scroll_offset)
+        window = viewport.grow((4, 0, 4, 0))
+        items: set[Widget] = set()
+        for placement in self.arrange(viewport.size).get_visible_placements(window):
+            widget = placement.widget
+            if isinstance(widget, TranscriptTurnContainer):
+                # A single turn may span many screens. Its children use turn-local coordinates.
+                local = window - placement.region.offset
+                turn = widget.arrange(placement.region.size)
+                items.update(child.widget for child in turn.get_visible_placements(local))
+            else:
+                items.add(widget)
+        return items
+
     def _on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         if not event.ctrl and not event.shift:
             app = self.app
@@ -647,6 +663,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._ctrl_x_pending: bool = False
         self._migration_toasts_shown: set[str] = set()
         self._was_sticky_before_nav: bool = False
+        self._nav_dimmed: set[Widget] = set()
         self._live_badge_baseline_count: int = 0
         self._last_live_badge_label: str = "↓ live · End"
         self._sync_scheduler = FrameScheduler(self._flush_store_sync, interval_s=0.033)
@@ -932,6 +949,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
         inspector.display = self.store.inspector_open
         self._apply_inspector_layout()
 
+        # Scrolling, resizing and expanding cards can expose rows without changing focus.
+        self.screen.screen_layout_refresh_signal.subscribe(
+            self, lambda _: self._sync_nav_lowlight(), immediate=True
+        )
         self._unsubscribe_store = self.store.subscribe(self._on_store_changed)
         self.set_interval(0.10, self._on_tick)
         if self._initial_adopted_turn_task is not None:
@@ -1013,6 +1034,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._sync_scheduler.set_context(None)
         self._app_context = None
         self._ui_mounted = False
+        self._nav_dimmed.clear()
         self._w_keybar = None
         self._w_phase_ribbon = None
         self._w_composer = None
@@ -2381,32 +2403,30 @@ class WorkbenchApp(FullscreenApp[str | None]):
             )
         )
 
-    def _sync_nav_lowlight(self, nav_active: bool) -> None:
-        with suppress(NoMatches, Exception):
-            scroll = self.query_one("#transcript-scroll", VerticalScroll)
-            focused = self.focused
-            for top in scroll.children:
-                if isinstance(top, TranscriptTurnContainer):
-                    for child in top.children:
-                        if nav_active and child is not focused:
-                            child.add_class("nav-dimmed")
-                        else:
-                            child.remove_class("nav-dimmed")
-                elif nav_active and top is not focused:
-                    top.add_class("nav-dimmed")
-                else:
-                    top.remove_class("nav-dimmed")
+    def _transcript_nav_active(self) -> bool:
+        return self._open_sheet() is None and isinstance(self.focused, _EXPANDABLE_WIDGET_TYPES)
+
+    def _sync_nav_lowlight(self) -> None:
+        dimmed: set[Widget] = set()
+        if self._ui_mounted and self._transcript_nav_active():
+            scroll = self.query_one("#transcript-scroll", _TranscriptScroll)
+            dimmed = scroll.nav_items_in_view()
+            if self.focused is not None:
+                dimmed.discard(self.focused)
+
+        for widget in self._nav_dimmed - dimmed:
+            widget.remove_class("nav-dimmed")
+        for widget in dimmed - self._nav_dimmed:
+            widget.add_class("nav-dimmed")
+        self._nav_dimmed = dimmed
 
     def _sync_composer_nav_visuals(self) -> None:
         if not self._ui_mounted:
             return
-        nav_active = self._open_sheet() is None and isinstance(
-            self.focused, _EXPANDABLE_WIDGET_TYPES
-        )
         with suppress(NoMatches, Exception):
             composer = self.query_one("#live-composer", LiveComposer)
-            composer.set_transcript_navigation_active(nav_active)
-        self._sync_nav_lowlight(nav_active)
+            composer.set_transcript_navigation_active(self._transcript_nav_active())
+        self._sync_nav_lowlight()
         self._refresh_header_and_phase()
 
     def on_descendant_focus(self, _event: events.DescendantFocus) -> None:

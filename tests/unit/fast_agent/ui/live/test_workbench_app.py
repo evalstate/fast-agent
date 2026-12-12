@@ -3732,6 +3732,59 @@ async def test_ctrl_y_copies_assistant_message_not_post_turn_plugin_text() -> No
 
 
 @pytest.mark.asyncio
+async def test_nav_lowlight_tracks_viewport_without_moving_focus() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    turn = reducer.begin_turn("Inspect files", agent_name="dev")
+    for i in range(50):
+        store.register_item(
+            turn,
+            ToolRowItem(
+                item_id=f"t-{i}",
+                turn_id=turn.turn_id,
+                tool_name="read",
+                verb="read",
+                subject=f"{i}.py",
+                state="completed",
+                result_text="ok",
+            ),
+        )
+    reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    app.disclosure = "calm"
+    async with app.run_test(size=(100, 18)) as pilot:
+        await pilot.pause()
+        cards = list(app.query(ToolRowWidget))
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is cards[-1]
+        assert not cards[-1].has_class("nav-dimmed")
+        assert cards[-2].has_class("nav-dimmed")
+        assert not cards[0].has_class("nav-dimmed")
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        above = next(card for card in reversed(cards) if card.region.bottom <= scroll.region.y)
+        assert above.has_class("nav-dimmed")  # ready for the next wheel step
+
+        # Scroll within one long turn, without a focus event to refresh the dimming.
+        app.action_scroll_transcript_top()
+        await pilot.pause()
+        assert app.focused is cards[-1]
+        assert cards[0].has_class("nav-dimmed")
+        assert not cards[-2].has_class("nav-dimmed")
+
+        farther_down = next(card for card in cards if not card.has_class("nav-dimmed"))
+        await pilot.resize_terminal(100, 34)
+        await pilot.pause()
+        assert scroll.region.overlaps(farther_down.region)
+        assert farther_down.has_class("nav-dimmed")
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not app.query(".nav-dimmed")
+
+
+@pytest.mark.asyncio
 async def test_nav_lowlight_and_multiline_prompt_glyph() -> None:
     """NAV focus dims unfocused transcript siblings; multiline mode switches prompt glyph to bold vertical line."""
     from fast_agent.ui.live.model import SessionActivityStore
