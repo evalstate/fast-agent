@@ -211,6 +211,9 @@ def test_local_provider_is_free(monkeypatch: pytest.MonkeyPatch) -> None:
     ("fields", "model", "expected"),
     [
         ({"service_tier": "batch"}, "paid-model", 1.5),
+        ({"timestamp": None}, "paid-model", 3.0),
+        ({"timestamp": None}, "clock-model", None),
+        ({"timestamp": None}, "old-model", None),
         ({}, "clock-model", None),  # Wednesday; rule is weekend-only
         ({"timestamp": _T0 + 3 * 86_400}, "clock-model", 3.0),  # Saturday
         ({}, "old-model", None),  # after effective.until
@@ -510,6 +513,7 @@ def test_turn_perf_falls_back_to_usage_timing_without_messages() -> None:
             timing=InferenceTiming(duration_ms=3000, ttft_ms=1000),
         ),
         _attempt(completion=10, timestamp=60.0),  # failed retry: untimed
+        _attempt(timestamp=None, timing=InferenceTiming(duration_ms=2000)),  # undated history
     ]
 
     perf = compute_turn_perf(turn_usage=attempts)

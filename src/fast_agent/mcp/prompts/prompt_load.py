@@ -265,8 +265,8 @@ def _restore_usage_state(agent: AgentProtocol, snapshot: UsageAccumulator | None
     usage_accumulator.set_context_window_size(snapshot.context_window_size)
 
 
-def _extract_usage_payloads(messages: list[PromptMessageExtended]) -> list[dict[str, Any]]:
-    payloads: list[dict[str, Any]] = []
+def _extract_usage_reports(messages: list[PromptMessageExtended]) -> list[UsageReport]:
+    reports: list[UsageReport] = []
     for message in messages:
         channels = message.channels
         if not isinstance(channels, dict):
@@ -284,10 +284,19 @@ def _extract_usage_payloads(messages: list[PromptMessageExtended]) -> list[dict[
                 payload = json.loads(block_text)
             except json.JSONDecodeError:
                 continue
-            if isinstance(payload, dict):
-                payloads.append(payload)
+            if not isinstance(payload, dict):
+                continue
+            report = _usage_report_from_payload(payload)
+            if report is None:
+                continue
+            # TurnUsage defaults to the current time for live observations. Never
+            # let loading a transcript count as a fresh request to the provider.
+            for attempt in report.provider_attempts:
+                if "timestamp" not in attempt.model_fields_set or attempt.timestamp is None:
+                    attempt.timestamp = message.timestamp.timestamp() if message.timestamp else None
+            reports.append(report)
 
-    return payloads
+    return reports
 
 
 def _usage_report_from_payload(payload: dict[str, Any]) -> UsageReport | None:
@@ -360,21 +369,13 @@ def _rehydrate_usage(
     if llm is None:
         return None
 
-    payloads = _extract_usage_payloads(messages)
     usage_accumulator = llm.usage_accumulator
     if usage_accumulator is None:
         return None
 
     usage_accumulator.reset()
 
-    if not payloads:
-        return None
-
-    reports = [
-        report
-        for payload in payloads
-        if (report := _usage_report_from_payload(payload)) is not None
-    ]
+    reports = _extract_usage_reports(messages)
     if not reports:
         return None
 

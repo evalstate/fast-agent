@@ -123,8 +123,10 @@ def _clock(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp).strftime("%H:%M:%S")
 
 
-def _request_started_at(turn: TurnUsage) -> float:
+def _request_started_at(turn: TurnUsage) -> float | None:
     """Cache lifetimes run from the start of a request, not from its completion."""
+    if turn.timestamp is None:
+        return None
     duration_ms = turn.timing.duration_ms if turn.timing is not None else 0.0
     return turn.timestamp - (duration_ms or 0.0) / 1000
 
@@ -292,9 +294,10 @@ class CacheWarmer:
         if not turns:
             self._activity_at = None
             return None
+        started_at = _request_started_at(turns[-1])
         if turns[-1] is not self._own_request:
-            self._activity_at = _request_started_at(turns[-1])
-        return _request_started_at(turns[-1])
+            self._activity_at = started_at
+        return started_at
 
     def _window_end(self, *, automatic: bool, armed: bool) -> float | None:
         self._last_request_started_at()
