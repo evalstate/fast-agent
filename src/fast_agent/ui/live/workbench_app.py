@@ -1249,7 +1249,13 @@ class WorkbenchApp(FullscreenApp[str | None]):
             self.sync_from_store()
 
     def _on_tick(self) -> None:
-        if not self._ui_mounted or self._stopping or self._suspended_for_shell:
+        # Textual can clear the screen stack before our unmount handler runs.
+        if (
+            not self.is_running
+            or not self._ui_mounted
+            or self._stopping
+            or self._suspended_for_shell
+        ):
             return
         if self._sync_scheduler.is_dirty:
             self._sync_scheduler.flush_if_dirty()

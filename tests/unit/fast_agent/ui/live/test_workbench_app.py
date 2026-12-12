@@ -2863,6 +2863,27 @@ async def test_keyboard_scrolling_remote_and_mobile_bindings() -> None:
 
 
 @pytest.mark.asyncio
+async def test_late_tick_during_active_turn_shutdown() -> None:
+    class LateTickWorkbench(WorkbenchApp):
+        late_tick_completed = False
+
+        def on_unmount(self) -> None:
+            # Deliver the tick after Textual drops the screen but before Workbench cleanup.
+            assert not self.screen_stack
+            self._on_tick()
+            self.late_tick_completed = True
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    app = LateTickWorkbench(store=store, reducer=reducer, default_agent="dev")
+    async with app.run_test() as pilot:
+        reducer.begin_turn("still running", agent_name="dev")
+        await pilot.pause()
+
+    assert app.late_tick_completed
+
+
+@pytest.mark.asyncio
 async def test_idle_external_wake_refreshes_at_1hz(monkeypatch: pytest.MonkeyPatch) -> None:
     """When idle with external_wake_active=True, _on_tick refreshes header/status bar at 1 Hz (not 10 Hz)."""
     import fast_agent.ui.live.workbench_app as wb_mod
