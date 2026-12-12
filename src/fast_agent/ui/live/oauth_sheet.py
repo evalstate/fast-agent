@@ -21,6 +21,7 @@ from fast_agent.ui.live.sheet_host import (
     SheetStep,
     TextEvent,
     apply_single_line_edit_key,
+    compact_viewport,
 )
 from fast_agent.ui.live.styles import make_link_style, resolve_glyph_set, resolve_style
 from fast_agent.ui.sheet_hints import SheetHint, action_hint, enter_hint, esc_hint
@@ -64,6 +65,10 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
         self._status_kind: Literal["info", "warning", "error"] = "info"
         self._opened_browser = False
         self._pending_mismatch_url: str | None = None
+        self._compact = False
+
+    def set_viewport(self, cols: int, rows: int) -> None:
+        self._compact = compact_viewport(cols, rows)
 
     def _default_info_status(self) -> str:
         if self.request.authorization_url:
@@ -79,8 +84,8 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
         summary = "oauth · paste callback URL"
 
         preview: list[Text] = []
+        safe_auth = parse_safe_http_url(self.request.authorization_url)
         if self.request.authorization_url:
-            safe_auth = parse_safe_http_url(self.request.authorization_url)
             g = resolve_glyph_set()
             url_line = Text()
             url_line.append(f"{g.ext_link} ", style=resolve_style("role.user"))
@@ -107,6 +112,23 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
             self._status_kind if self._status else "info"
         )
 
+        compact_actions: list[SheetHint] = []
+        if self._compact:
+            hints = [esc_hint("cancel"), action_hint("ctrl+u", "Clear"), enter_hint("Submit")]
+            if self.request.authorization_url:
+                compact_actions = [
+                    action_hint("ctrl+o", "Open link"),
+                    action_hint("ctrl+y", "Copy link"),
+                ]
+            if not self._status and safe_auth is not None:
+                status = f"Authorize at {safe_auth.display_host}\nThen paste the callback URL."
+            if self._pending_mismatch_url is not None:
+                status = f"Callback URL mismatch.\nExpected: {self.request.redirect_uri}"
+                # Move confirmation away from Submit so tapping twice in the
+                # same place can't accidentally accept a mismatched callback.
+                hints = [esc_hint("cancel"), enter_hint("Use anyway"), SheetHint("", "Mismatch")]
+                compact_actions.append(action_hint("ctrl+u", "Clear"))
+
         return SheetFrame(
             title=title,
             summary=summary,
@@ -117,6 +139,8 @@ class OAuthCallbackSheet(InteractiveSheet[str | None]):
             status=status,
             status_kind=status_kind,
             hints=tuple(hints),
+            compact_controls=self._compact,
+            compact_actions=tuple(compact_actions),
             preview_share=0.45,
             min_rows=5 + (2 if preview else 0),
         )

@@ -96,6 +96,7 @@ class SheetFrame:
     fill_height: bool = False
     compact_controls: bool = False  # Full-row targets and tappable navigation / action bars
     compact_actions: Sequence[SheetHint] = ()
+    enter_inspects: bool = False  # Enter opens the inspector instead of applying a change.
 
 
 __all__ = [

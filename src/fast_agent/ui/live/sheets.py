@@ -201,9 +201,25 @@ class WorkbenchSheetWidget(Widget):
             return
         meta = event.style.meta
         if "sheet_row" in meta:
-            self.host.handle_event(KeyEvent("focus_row", row_index=meta["sheet_row"]))
+            index = meta["sheet_row"]
+            # Async updates can replace/reorder rows between paint and tap.
+            rows = self.host.frame().rows
+            if 0 <= index < len(rows) and rows[index].key == meta["sheet_row_key"]:
+                self.host.handle_event(KeyEvent("focus_row", row_index=index))
         elif "sheet_key" in meta:
-            self.host.handle_event(KeyEvent(meta["sheet_key"]))
+            key = meta["sheet_key"]
+            aliases = {
+                "esc": "escape",
+                "?": "f1",
+                "↑": "up",
+                "↓": "down",
+                "←": "left",
+                "→": "right",
+                "shift+↑": "shift_up",
+                "shift+↓": "shift_down",
+            }
+            key = aliases.get(key, key)
+            self.host.handle_event(TextEvent(key) if len(key) == 1 else KeyEvent(key))
         else:
             return
         event.stop()

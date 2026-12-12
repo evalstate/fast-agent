@@ -202,7 +202,7 @@ class HistorySearchSheet(FilterListNavMixin):
                     self._detail_scroll = 0
                 return SheetStep()
 
-            if self._nav.handle_nav_key(name, len(filtered)):
+            if self._nav.handle_nav_key(name, len(filtered), row_index=event.row_index):
                 return SheetStep()
 
             scroll_delta = detail_scroll_delta(event)
@@ -621,12 +621,14 @@ class QueueSheet:
 
             selected = self._sync_selection(items)
 
-            new_cursor = step_list_cursor(self._cursor, len(items), name, page_step=_PAGE_STEP)
+            new_cursor = step_list_cursor(
+                self._cursor, len(items), name, row_index=event.row_index, page_step=_PAGE_STEP
+            )
             if new_cursor is not None:
                 if items:
                     self._cursor = new_cursor
                     self._selected_id = items[self._cursor].queue_id
-                    if name in ("up", "down", "ctrl_p", "ctrl_n"):
+                    if name in ("up", "down", "ctrl_p", "ctrl_n", "focus_row"):
                         self._status = ""
                 self._detail_scroll = 0
                 return SheetStep()

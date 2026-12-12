@@ -37,6 +37,7 @@ from fast_agent.ui.live.sheet_host import (
     SheetStep,
     TextEvent,
     apply_single_line_edit_key,
+    compact_viewport,
     detail_scroll_delta,
     step_list_cursor,
     step_tab_index,
@@ -336,7 +337,7 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
 
     def set_viewport(self, cols: int, rows: int) -> None:
         # A stacked inspector crowds the list on phones and short landscape screens.
-        self._compact = cols < 64 or (cols < 96 and rows < 22)
+        self._compact = compact_viewport(cols, rows)
         if not self._compact:
             self._compact_detail = False
 
