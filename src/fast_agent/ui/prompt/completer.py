@@ -37,12 +37,16 @@ from fast_agent.command_actions.models import (
 )
 from fast_agent.commands.command_catalog import get_command_spec
 from fast_agent.commands.handlers import history as history_handlers
-from fast_agent.commands.handlers import model as model_handlers
 from fast_agent.commands.history_summaries import collect_user_turns
 from fast_agent.commands.model_capabilities import (
+    model_supports_service_tier,
+    model_supports_web_fetch,
+    model_supports_web_search,
+    model_supports_x_search,
     resolve_reasoning_effort_spec,
     resolve_task_budget_supported,
     resolve_text_verbosity_spec,
+    service_tier_command_values,
 )
 from fast_agent.commands.renderers.tools_markdown import PTC_QUERY
 from fast_agent.config import get_settings
@@ -659,20 +663,20 @@ class AgentCompleter(Completer):
         return available_text_verbosity_values(resolve_text_verbosity_spec(llm)) if llm else []
 
     def _supports_web_search_setting(self) -> bool:
-        return self._llm_supports(model_handlers.model_supports_web_search)
+        return self._llm_supports(model_supports_web_search)
 
     def _supports_x_search_setting(self) -> bool:
-        return self._llm_supports(model_handlers.model_supports_x_search)
+        return self._llm_supports(model_supports_x_search)
 
     def _supports_service_tier_setting(self) -> bool:
-        return self._llm_supports(model_handlers.model_supports_service_tier)
+        return self._llm_supports(model_supports_service_tier)
 
     def _resolve_service_tier_values(self) -> list[str]:
         llm = self._current_agent_llm()
-        return list(model_handlers.service_tier_command_values(llm)) if llm is not None else []
+        return list(service_tier_command_values(llm)) if llm is not None else []
 
     def _supports_web_fetch_setting(self) -> bool:
-        return self._llm_supports(model_handlers.model_supports_web_fetch)
+        return self._llm_supports(model_supports_web_fetch)
 
     def _complete_history_rewind(self, partial: str):
         user_turns = self._iter_user_turns()

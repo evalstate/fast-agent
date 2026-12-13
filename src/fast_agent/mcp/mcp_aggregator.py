@@ -162,6 +162,7 @@ from fast_agent.skills.mcp_registry import (
 )
 from fast_agent.skills.mcp_runtime import McpSkillRuntimeManager
 from fast_agent.tools.tool_sources import FAST_AGENT_TOOL_SOURCE_META
+from fast_agent.ui.startup_screen import startup_screen_pending
 from fast_agent.ui.tool_call_ids import format_tool_call_id
 from fast_agent.utils.collections import unique_preserve_order
 from fast_agent.utils.env import env_flag
@@ -612,6 +613,7 @@ class MCPAggregator(ContextDependent):
         self._agent_sampling_target_resolver = agent_sampling_target_resolver
         self._persistent_connection_manager: MCPConnectionManager | None = None
         self._owns_connection_manager = False
+        self._startup_connections: dict[str, asyncio.Task[MCPClientCallbackRuntime]] = {}
         self._lifecycle_lock = Lock()
         self._owner_loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
@@ -934,6 +936,39 @@ class MCPAggregator(ContextDependent):
             await tasks.stop_for_server(server_name)
         await tasks.start_configured()
 
+    def _start_local_connections(self) -> None:
+        """Overlap stdio handshakes, never registry commits or interactive OAuth."""
+        if not self._owns_connection_manager or not startup_screen_pending():
+            return
+        local = {}
+        for name in self._configured_server_names:
+            config = self._server_config(name)
+            if config is not None and config.load_on_start and config.transport == "stdio":
+                local[name] = config
+        if len(local) < 2:
+            return
+
+        slots = asyncio.Semaphore(4)
+
+        async def connect(name: str, config: MCPServerSettings) -> MCPClientCallbackRuntime:
+            async with slots:
+                return await self._connect_persistent_server(name, config, MCPAttachOptions())
+
+        for name, config in local.items():
+            self._startup_connections[name] = asyncio.create_task(connect(name, config))
+
+    async def _discard_startup_connections(self) -> None:
+        # Tasks not yet adopted by attach_server are outside its rollback path.
+        pending = self._startup_connections
+        self._startup_connections = {}
+        for task in pending.values():
+            task.cancel()
+        await asyncio.gather(*pending.values(), return_exceptions=True)
+        manager = self._require_connection_manager()
+        for name in pending:
+            with suppress(Exception):
+                await manager.disconnect_server(name)
+
     async def _load_configured_servers(self, *, force_connect: bool) -> None:
         await self._reset_runtime_indexes()
 
@@ -943,6 +978,8 @@ class MCPAggregator(ContextDependent):
         servers_to_load = list(self._configured_server_names)
 
         try:
+            if not force_connect and len(servers_to_load) > 1:
+                self._start_local_connections()
             for server_name in servers_to_load:
                 # Check if server should be loaded on start
                 server_registry = self.context.server_registry if self.context else None
@@ -959,7 +996,13 @@ class MCPAggregator(ContextDependent):
                         options=MCPAttachOptions(),
                     )
                 )
+            # The registry can defer a server while earlier attachments await
+            # discovery. Reap any handshake that wasn't adopted by attach_server.
+            if self._startup_connections:
+                await self._discard_startup_connections()
         except BaseException:
+            if self._startup_connections:
+                await self._discard_startup_connections()
             for result in reversed(attached_results):
                 with suppress(Exception):
                     await self.detach_server(result.server_name)
@@ -1478,11 +1521,15 @@ class MCPAggregator(ContextDependent):
         try:
             await self._clear_capabilities_for_forced_reconnect(server_name, attach_options)
             if self.connection_persistence:
-                callback_runtime = await self._connect_persistent_server(
-                    server_name,
-                    resolved_config,
-                    attach_options,
-                )
+                startup = self._startup_connections.pop(server_name, None)
+                if startup is not None:
+                    callback_runtime = await startup
+                else:
+                    callback_runtime = await self._connect_persistent_server(
+                        server_name,
+                        resolved_config,
+                        attach_options,
+                    )
             discovery = await self._discover_server_attachment(
                 server_name,
                 allow_disk_hydration=not attach_options.force_reconnect,

@@ -580,7 +580,9 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
 
         auth_line = Text()
         auth_line.append("auth        ", style=muted_s)
-        if row.option.activation_action is not None:
+        if row.credential_pending:
+            auth_line.append("checking credentials…", style=muted_s)
+        elif row.option.activation_action is not None:
             auth_line.append(f"{row.glyph} sign in / activate on select", style=attn_s)
         elif row.provider_available:
             cred = (row.credential_label or "").strip()
@@ -682,6 +684,8 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         )
 
     def _enter_action_description(self, row: ModelPickerRow) -> str:
+        if row.credential_pending:
+            return f"Checking {row.provider_label} credentials…"
         if row.option.activation_action is not None:
             return f"Sign in / activate {row.provider_label}"
         if is_generic_custom_model(row.provider_key, row.option):
@@ -698,6 +702,8 @@ class ModelPickerSheet(InteractiveSheet[ModelPickerOutcome | None]):
         return f"Switch to {spec}"
 
     def _echo_for_row(self, row: ModelPickerRow) -> str:
+        if row.credential_pending:
+            return f"Checking {row.provider_label} credentials…"
         if row.option.activation_action is not None:
             return f"Sign in / activate {row.provider_label}"
         if is_generic_custom_model(row.provider_key, row.option):

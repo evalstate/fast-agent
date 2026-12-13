@@ -893,7 +893,7 @@ async def test_live_slash_skills_dispatch_sheet_json_guard_and_mcp_shortcut(
         return res
 
     monkeypatch.setattr(
-        "fast_agent.ui.live.command_io.dispatch_standard_command_payload",
+        "fast_agent.commands.payload_routes.dispatch_standard_command_payload",
         _fake_std_dispatch,
     )
     out_json = await dispatch_live_slash_command(

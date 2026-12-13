@@ -23,6 +23,19 @@ fast-agent --url https://huggingface.co/mcp
 fast-agent --npx @modelcontextprotocol/server-everything
 ```
 
+## Typing during startup
+
+In the fullscreen CLI, you can start typing while the agent loads and
+local stdio MCP servers connect. **Enter** queues your message. The workbench sends it only after
+the agent has loaded its tools and instructions and restored any requested
+session. You can keep editing your next draft while you wait.
+For remote MCP connections that may need a sign-in prompt, the composer
+opens after startup instead.
+
+If startup fails, queued messages aren't sent. The workbench stays open
+if you have text to recover. Copy it before exiting; startup drafts aren't
+saved to disk.
+
 ## Colours, Markdown Streaming and Scrollback
 
 **`fast-agent`** streams reasoning, assistant responses and tool calls to the console, rendering markdown while protecting the scrollback buffer.

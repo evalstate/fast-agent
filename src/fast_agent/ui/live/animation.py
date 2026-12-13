@@ -17,6 +17,27 @@ def current_spinner_tick(now: float | None = None) -> int:
     return int(ts / SPINNER_FRAME_SECONDS)
 
 
+def render_gathering_frame(*, tick: int, narrow: bool, ascii_mode: bool) -> str:
+    """Two pulses meet in the middle of the idle gauge and drift apart again."""
+    if ascii_mode:
+        frames = (". .", " : ", " * ") if narrow else (".   .", ":   :", " . . ", " : : ", "  *  ")
+    elif narrow:
+        frames = ("⠆  ⠰", "⠶  ⠶", "⠰⠆⠰⠆", " ⠶⠶ ", " ⢰⡆ ")
+    else:
+        frames = (
+            "⠆     ⠰",
+            "⠶     ⠶",
+            "⠰⠆   ⠰⠆",
+            " ⠶   ⠶ ",
+            " ⠰⠆ ⠰⠆ ",
+            "  ⠶ ⠶  ",
+            "  ⠰⠶⠆  ",
+            "   ⠿   ",
+        )
+    peak = len(frames) - 1
+    return frames[peak - abs(peak - tick % (2 * peak))]
+
+
 _BRAILLE_BASE = 0x2800
 _BRAILLE_DOT_BIT: tuple[tuple[int, int], ...] = (
     (0x01, 0x08),

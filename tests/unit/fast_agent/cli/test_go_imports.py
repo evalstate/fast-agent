@@ -45,3 +45,26 @@ assert not loaded, loaded
         timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_startup_composer_does_not_require_runtime_clients(tmp_path: Path) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import fast_agent.ui.live.startup_workbench
+import fast_agent.ui.live.workbench_app
+
+loaded = {"openai", "anthropic", "mcp", "fast_agent.commands.payload_routes"} & sys.modules.keys()
+assert not loaded, loaded
+""",
+        ],
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

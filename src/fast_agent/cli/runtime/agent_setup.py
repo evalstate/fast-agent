@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import time
 import uuid
 from contextlib import suppress
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
@@ -28,6 +30,7 @@ from fast_agent.mcp.connect_targets import redact_mcp_url
 from fast_agent.session.locking import SessionCheckpointBusyError
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.ui.interactive_diagnostics import write_interactive_trace
+from fast_agent.ui.startup_screen import restore_startup_screen, startup_screen
 from fast_agent.utils.commandline import join_commandline
 from fast_agent.utils.filename import sanitize_filename_suffix
 from fast_agent.utils.text import strip_casefold, strip_to_none
@@ -795,6 +798,7 @@ async def _run_cli_flow(
             else None
         )
     except ValueError as exc:
+        restore_startup_screen()
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
 
@@ -1172,6 +1176,23 @@ def _build_fast_agent(request: AgentRunRequest):
         no_home=request.no_home,
         isolated=request.isolated,
     )
+    # --resume and explicit models skip the picker. Resolve the display before
+    # Core.initialize starts Rich progress, using the instance's actual config.
+    screen = startup_screen.get()
+    if (
+        screen is not None
+        and request.mode == "interactive"
+        and request.is_repl
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+        and os.environ.get("TERM", "").lower() != "dumb"
+    ):
+        tui = fast.config["tui"]
+        live = request.live if request.live is not None else tui["live"]
+        screen.expecting_workbench = (
+            live and (request.live_mode or tui["live_mode"]) == "fullscreen"
+        )
+
     if request.execution_mode in {"one_shot_message", "one_shot_prompt_file"}:
         fast.set_prompt_context({"env:noninteractive": NONINTERACTIVE_ENVIRONMENT_INSTRUCTION})
     return fast
@@ -1624,8 +1645,60 @@ async def _run_initialized_agent_request(
             use_client_tools=request.acp_client_tools,
             managed_mcp_agent_names=request.managed_mcp_agent_names,
         )
+    elif status := _early_workbench_status(fast, request):
+        from fast_agent.ui.live.startup_workbench import startup_workbench
+
+        model = request.model
+        if not model and not request.agent_cards:
+            model = fast.config.get("default_model")
+        async with startup_workbench(
+            default_agent=fast.args.agent, status=status, model=model
+        ) as startup:
+            # The agent imports the MCP SDK even without configured servers. Keep
+            # cold imports off the input loop, but create clients in the owning task.
+            await asyncio.to_thread(import_module, "fast_agent.agents.mcp_agent")
+            startup.capture_prompts()
+            await cli_agent()
     else:
+        # Remote auth needs an unobstructed primary screen and ordinary stdin.
+        screen = startup_screen.get()
+        if screen is not None and screen.expecting_workbench:
+            screen.fallback()
         await cli_agent()
+
+
+def _early_workbench_status(fast: Any, request: AgentRunRequest) -> str | None:
+    """Show a composer before agent setup unless startup may need stdin.
+
+    HTTP/SSE may need a terminal prompt for authentication. Leave those
+    launches (including mixed configurations) on the normal startup path.
+    """
+    screen = startup_screen.get()
+    if screen is None or not screen.expecting_workbench:
+        return None
+
+    names = set(request.server_list or ())
+    for agent in fast.agents.values():
+        names.update(getattr(agent.get("config"), "servers", None) or ())
+    if not names:
+        return "Starting agent"
+
+    registry = _server_registry(fast)
+    configured = fast.config.get("mcp", {}).get("servers", {})
+    has_stdio = False
+    for name in names:
+        server = (request.startup_mcp_servers or {}).get(name)
+        if server is None and registry is not None:
+            server = registry.get_server_config(name)
+        config = server.model_dump() if server is not None else configured.get(name)
+        if config is None:
+            return None
+        if not config.get("load_on_start", True) or config.get("management") == "provider":
+            continue
+        if config.get("url") or config.get("transport", "stdio") != "stdio":
+            return None
+        has_stdio = True
+    return "Connecting tools" if has_stdio else "Starting agent"
 
 
 def _server_registry(fast: Any) -> ServerRegistry | None:
@@ -1736,9 +1809,6 @@ async def run_agent_request(request: AgentRunRequest) -> None:
     )
 
     if request.live is True:
-        import os
-        import sys
-
         if (
             not (sys.stdin.isatty() and sys.stdout.isatty())
             or os.environ.get("TERM", "").lower() == "dumb"
@@ -1762,6 +1832,7 @@ async def run_agent_request(request: AgentRunRequest) -> None:
     except PromptExitError as exc:
         raise SystemExit(0) from exc
     except SessionCheckpointBusyError as exc:
+        restore_startup_screen()
         typer.echo(str(exc), err=True)
         raise SystemExit(1) from exc
     serve_permissions_enabled = _serve_permissions_enabled(request)
@@ -1793,6 +1864,7 @@ async def run_agent_request(request: AgentRunRequest) -> None:
         await _rollback_cli_startup(fast, request)
         raise
     except BaseException as exc:
+        restore_startup_screen()
         failure = _classify_cli_mcp_failure(
             fast,
             request,

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import sys
+from typing import TYPE_CHECKING
 
 import pytest
 from rich.cells import cell_len
@@ -14,6 +16,9 @@ from fast_agent.ui.live.splash.variants.minimal import render_startup_lines
 from fast_agent.ui.live.stream_renderer import strip_ansi
 from fast_agent.ui.live.stream_session import StreamSession
 from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_render_startup_lines_wide_with_update_notice() -> None:
@@ -193,3 +198,92 @@ async def test_workbench_startup_screen_hidden_when_resuming_existing_turns() ->
         await pilot.pause()
         assert store.show_startup_screen is False
         assert list(app.query("#startup-screen")) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX Textual driver")
+@pytest.mark.parametrize("launch", ["picker", "missing_server", "resume"])
+def test_cli_to_workbench_uses_one_screen(tmp_path: Path, launch: str) -> None:
+    """Headless Textual tests bypass terminal ownership and cannot detect flashing."""
+    import os
+    import pty
+    import select
+    import subprocess
+    import termios
+    import time
+
+    (tmp_path / "fastagent.config.yaml").write_text("tui:\n  live: true\n")
+    env = {
+        "HOME": str(tmp_path),
+        "PATH": os.environ["PATH"],
+        "TERM": "xterm-256color",
+        "OPENAI_API_KEY": "test-only",
+        "FAST_AGENT_AUTH_FILE": str(tmp_path / "auth.json"),
+        "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
+    }
+    cli = [sys.executable, "-m", "fast_agent.cli", "--no-update-check"]
+    args = [*cli, "-x"]
+    if launch == "resume":
+        subprocess.run(
+            [*cli, "--model", "passthrough", "--message", "hello"],
+            cwd=tmp_path,
+            env=env,
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
+        args.append("--resume")
+    if launch == "missing_server":
+        args.extend(["--servers", "nonexistent"])
+    master, slave = pty.openpty()
+    termios.tcsetwinsize(slave, (32, 108))
+    output = bytearray()
+
+    def read_until(marker: bytes) -> None:
+        deadline = time.monotonic() + 15
+        while marker not in output:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                pytest.fail(f"Timed out waiting for {marker!r}: {output[-400:]!r}")
+            output.extend(os.read(master, 65536))
+
+    try:
+        proc = subprocess.Popen(
+            args,
+            cwd=tmp_path,
+            env=env,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            start_new_session=True,
+        )
+        try:
+            if launch != "resume":
+                read_until(b"Choose a model")
+                os.write(master, b"\r")
+            if launch == "missing_server":
+                read_until(b"Server Configuration Error")
+                assert b"Starting workbench" in output
+                assert output.index(b"\x1b[?1049l") < output.index(b"Server Configuration Error")
+                assert proc.wait(timeout=10) != 0
+                return
+            if launch == "resume":
+                read_until(b"passthrough")
+                assert b"Choose a model" not in output
+                assert b"\x1b[?25l" not in output.split(b"\x1b[?1049h")[0]
+            else:
+                read_until(b"ctrl+o scrollback")
+                assert b"Starting workbench" in output
+            assert output.count(b"\x1b[?1049h") == 1
+            assert b"\x1b[?1049l" not in output
+            assert b"\x1b[2J" not in output
+            assert b"Starting local" not in output
+            os.write(master, b"\x04")
+            read_until(b"\x1b[?1049l")
+            assert proc.wait(timeout=10) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    finally:
+        os.close(master)
+        os.close(slave)

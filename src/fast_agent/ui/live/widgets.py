@@ -3952,11 +3952,6 @@ class QueuedInputBar(ChromeStatic):
 class _ComposerTextArea(TextArea):
     """Multi-line TextArea where Enter submits, Shift+Enter/Ctrl+J inserts newline, and <hc> paste is intercepted."""
 
-    class SubmitRequested(Message):
-        def __init__(self, text: str) -> None:
-            super().__init__()
-            self.text = text
-
     class HcPasteIntercepted(Message):
         def __init__(self, raw_text: str) -> None:
             super().__init__()
@@ -4030,13 +4025,15 @@ class _ComposerTextArea(TextArea):
             if multiline:
                 self.insert("\n")
                 return
-            self.post_message(self.SubmitRequested(self.text))
+            if comp is not None:
+                comp.submit()
             return
         if event.key in ("shift+enter", "ctrl+j", "alt+enter"):
             event.prevent_default()
             event.stop()
             if multiline:
-                self.post_message(self.SubmitRequested(self.text))
+                if comp is not None:
+                    comp.submit()
             else:
                 self.insert("\n")
             return
@@ -4637,6 +4634,10 @@ class LiveComposer(Widget):
         if self._completion_adapter.context_gen != self._last_context_gen:
             self.invalidate_completions()
 
+    def set_completion_adapter(self, adapter: CompletionAdapter) -> None:
+        self._completion_adapter = adapter
+        self.invalidate_completions()
+
     def get_history(self) -> list[str]:
         return list(self._history)
 
@@ -5173,11 +5174,10 @@ class LiveComposer(Widget):
                 self._history_index = None
                 self.set_text(self._draft_before_history)
 
-    def on__composer_text_area_submit_requested(
-        self,
-        event: _ComposerTextArea.SubmitRequested,
-    ) -> None:
-        cleaned = event.text.strip()
+    def submit(self) -> None:
+        # Clear in the key handler, not a later message: the next draft may
+        # already be arriving in the same terminal read as the Enter key.
+        cleaned = self.text.strip()
         if not cleaned:
             return
         if not self._history or self._history[-1] != cleaned:

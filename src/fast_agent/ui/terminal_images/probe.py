@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, cast
 from textual_image import _terminal as terminal
 
 from fast_agent.ui.prompt.turn_input import suspend_turn_input
+from fast_agent.ui.startup_screen import startup_screen_pending
 
 _LIVE_STDIN_OWNERS = 0
 
@@ -88,6 +89,49 @@ _REPLY_SETTLE_SECONDS = 0.08
 _MAX_REPLY_CHARS = 8192
 
 
+_LIVE_REPLY = re.compile(rf"{_GRAPHICS_REPLY.pattern}|{_PRIMARY_DA.pattern}|{_CELL_REPLY.pattern}")
+# A read may end anywhere in a response, even between ESC and the final backslash.
+_LIVE_PARTIAL = re.compile(
+    r"\x1b(?:_(?:G[^\x1b]{0,508}\x1b?)?|\[(?:\?[0-9;]{0,64}|6(?:;[0-9;]{0,16})?)?)?\Z"
+)
+
+
+class LiveImageProbe:
+    """Use the fullscreen driver's sole input stream, never a second reader or a wait."""
+
+    def __init__(self) -> None:
+        self.query = terminal._tgp_support_query() + "\x1b[16t\x1b[c"
+        _populate_passive_probe_result()
+
+    @classmethod
+    def if_needed(cls) -> LiveImageProbe | None:
+        return None if hasattr(terminal.probe_terminal, "_result") else cls()
+
+    def _consume(self, match: re.Match[str]) -> str:
+        reply = match[0]
+        if len(reply) > 512:
+            return ""
+        sixel, tgp, width, height = terminal._parse_probe_response(reply)
+        probe = cast("Any", terminal.probe_terminal)
+        caps = probe._result
+        if width and height:
+            caps = caps._replace(cell_size=terminal.CellSize(width, height))
+        if sixel or tgp:
+            caps = caps._replace(sixel=caps.sixel or sixel, tgp=caps.tgp or tgp)
+        probe._result = caps
+        return ""
+
+    def filter_input(self, data: str) -> tuple[str, str]:
+        """Return keys for Textual now and a possible reply prefix for the next read."""
+        if "\x1b" not in data:
+            return data, ""
+        data = _LIVE_REPLY.sub(self._consume, data)
+        partial = _LIVE_PARTIAL.search(data)
+        if partial:
+            return data[: partial.start()], partial[0]
+        return data, ""
+
+
 def _has_incomplete_graphics_reply(sequence: str) -> bool:
     if sequence.endswith(("\x1b", "\x1b_")):
         return True
@@ -129,6 +173,10 @@ def _capture_replies(timeout: float | None = None) -> Generator[SimpleNamespace]
                 end = min(deadline, base + _REPLY_SETTLE_SECONDS)
             else:
                 end = da_deadline if da_deadline is not None else deadline
+            # Silent PTYs otherwise stall fullscreen workbench startup
+            # for two seconds. Once replies start, keep the full drain budget.
+            if last_rx is None and startup_screen_pending():
+                end = min(end, now + 0.5)
             remaining = end - now
             if remaining <= 0:
                 break

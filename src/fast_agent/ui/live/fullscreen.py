@@ -16,9 +16,13 @@ from typing import TYPE_CHECKING, Any
 
 from textual.app import App
 
+from fast_agent.ui.startup_screen import ENTER_SCREEN, LEAVE_SCREEN, startup_screen
+
 if TYPE_CHECKING:
     from textual.driver import Driver
     from textual.message import Message
+
+    from fast_agent.ui.terminal_images.probe import LiveImageProbe
 
 
 _KITTY_APC_ACK_RE = re.compile(r"\x1b_G[^\x1b]*\x1b\\")
@@ -41,6 +45,9 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
+            self._image_probe = (
+                self._app.image_probe if isinstance(self._app, FullscreenApp) else None
+            )
             self._hung_up: bool = False
             self._suspended: bool = False
             self._loop: asyncio.AbstractEventLoop | None = None
@@ -178,6 +185,18 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
             if wt is not None and not wt.is_alive():
                 self._trigger_hangup()
                 return
+            # Textual emits these modes as individual writes. Keep the last
+            # picker frame until the workbench paints over it, without retaining
+            # raw input, mouse reporting or the keyboard protocol between apps.
+            if data == LEAVE_SCREEN or data == ENTER_SCREEN:
+                screen = startup_screen.get()
+                if screen is not None and isinstance(self._app, FullscreenApp):
+                    if data == ENTER_SCREEN and self._app.accept_startup_screen and screen.take():
+                        return
+                    if data == LEAVE_SCREEN and (message := self._app.startup_message()):
+                        screen.stream = self._file
+                        width, height = self._get_terminal_size()
+                        data = f"\x1b[{height};1H\x1b[2K{message[:width]}"
             super().write(data)
 
         def stop_application_mode(self) -> None:
@@ -233,17 +252,28 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
                     return
                 self.process_message(event)
 
+            poll_interval = (
+                self._app.input_poll_interval if isinstance(self._app, FullscreenApp) else 0.1
+            )
             get_time = time.monotonic
             decode = getincrementaldecoder("utf-8")(errors="replace").decode
+            probe, self._image_probe = self._image_probe, None
             apc_carry = ""
 
             try:
+                if probe is not None:
+                    # Only query once, after raw mode is active, never on resume.
+                    self.write(probe.query)
+                    self.flush()
+                probe_deadline = get_time() + 2.0
                 while not self.exit_event.is_set():
                     timeout_time = parser._timeout_time
                     if timeout_time is not None:
-                        select_timeout = min(0.1, max(0.005, timeout_time - get_time()))
+                        select_timeout = min(poll_interval, max(0.005, timeout_time - get_time()))
                     else:
-                        select_timeout = 0.1
+                        select_timeout = poll_interval
+                    if apc_carry == "\x1b":
+                        select_timeout = min(select_timeout, 0.02)
                     try:
                         ready = selector.select(select_timeout)
                     except (OSError, ValueError):
@@ -268,8 +298,12 @@ def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
                                 self._trigger_hangup()
                                 return
                             unicode_data = apc_carry + decode(raw, final=False)
-                            apc_carry = ""
-                            if "\x1b_G" in unicode_data:
+                            if probe is not None and (apc_carry or get_time() < probe_deadline):
+                                unicode_data, apc_carry = probe.filter_input(unicode_data)
+                            else:
+                                apc_carry = ""
+                                probe = None
+                            if probe is None and "\x1b_G" in unicode_data:
                                 unicode_data = _KITTY_APC_ACK_RE.sub("", unicode_data)
                                 apc_idx = unicode_data.rfind("\x1b_G")
                                 if apc_idx != -1 and len(unicode_data) - apc_idx < 512:
@@ -298,6 +332,22 @@ _HANGUP_SAFE_LINUX_DRIVER_CLS = _build_hangup_safe_linux_driver_class()
 
 class FullscreenApp[ResultT](App[ResultT]):
     """Keep every fullscreen surface on the same PTY size and cell mouse protocol."""
+
+    image_probe: LiveImageProbe | None = None
+    accept_startup_screen = False
+    input_poll_interval = 0.1
+
+    def prepare_image_probe(self) -> bool:
+        """Only our own input driver can consume graphics replies during startup."""
+        if self.driver_class is not _HANGUP_SAFE_LINUX_DRIVER_CLS:
+            return False
+        from fast_agent.ui.terminal_images.probe import LiveImageProbe
+
+        self.image_probe = LiveImageProbe.if_needed()
+        return True
+
+    def startup_message(self) -> str | None:
+        return None
 
     def get_driver_class(self) -> type[Driver]:
         cls = super().get_driver_class()

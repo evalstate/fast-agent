@@ -202,6 +202,28 @@ def test_compaction_captions_preserve_animation_and_resume_streaming(
     assert "Compacting" not in display._description_spinner.render(task).plain
 
 
+@pytest.mark.parametrize("stopped", [False, True])
+def test_terminal_prompt_fallback_respects_progress_lifecycle(stopped: bool) -> None:
+    from fast_agent.ui.startup_screen import startup_screen, startup_screen_scope
+
+    with startup_screen_scope():
+        screen = startup_screen.get()
+        assert screen is not None
+        screen.expecting_workbench = True
+        display = _make_display()
+        try:
+            display.start()
+            display.update(_make_event())
+            assert not display._taskmap
+            if stopped:
+                display.stop()
+            screen.fallback()
+            display.update(_make_event())
+            assert bool(display._taskmap) is not stopped
+        finally:
+            display.stop()
+
+
 class TestStopPreventsResume:
     """Issue #4: stop() must permanently disable the display so resume() is a no-op."""
 

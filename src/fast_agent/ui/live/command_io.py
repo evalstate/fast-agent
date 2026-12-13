@@ -21,10 +21,6 @@ from rich.text import Text
 
 from fast_agent.command_actions.models import TerminalInteractionUnavailable
 from fast_agent.commands.context import AgentProvider, CommandContext, StaticAgentProvider
-from fast_agent.commands.handlers import events as events_handlers
-from fast_agent.commands.handlers import mcp_runtime as mcp_runtime_handlers
-from fast_agent.commands.handlers import tools as tools_handlers
-from fast_agent.commands.payload_routes import dispatch_standard_command_payload
 from fast_agent.commands.results import CommandMessage, CommandOutcome
 from fast_agent.config import get_settings
 from fast_agent.ui.command_payloads import (
@@ -58,7 +54,6 @@ from fast_agent.ui.command_payloads import (
     UnpinSessionCommand,
     WarmCommand,
 )
-from fast_agent.ui.enhanced_prompt import parse_special_input
 from fast_agent.ui.live.draft_tokens import (
     _DRAFT_TOKEN_RE as _DRAFT_TOKEN_RE,
 )
@@ -127,11 +122,13 @@ from fast_agent.ui.live.styles import (
     sanitize_display_text,
     sanitize_rich_text_ansi16,
 )
+from fast_agent.ui.prompt.parser import parse_special_input
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from contextlib import AbstractContextManager
 
+    from fast_agent.commands.handlers import events as events_handlers
     from fast_agent.llm.usage_tracking import UsageAccumulator
     from fast_agent.skills.models import SkillUpdateInfo
     from fast_agent.types import PromptMessageExtended
@@ -1129,6 +1126,8 @@ async def _handle_live_mcp_status(
     is_turn_active: Callable[[], bool] | bool = False,
     extra_meta: dict[str, Any] | None = None,
 ) -> CommandOutcome:
+    from fast_agent.commands.handlers import mcp_runtime as mcp_runtime_handlers
+
     turn_active_fn: Callable[[], bool] = (
         is_turn_active if callable(is_turn_active) else (lambda: bool(is_turn_active))
     )
@@ -1313,6 +1312,8 @@ async def _handle_live_mcp_connect(
     store: SessionActivityStore | None,
     reducer: Any | None = None,
 ) -> CommandOutcome:
+    from fast_agent.commands.handlers import mcp_runtime as mcp_runtime_handlers
+
     outcome = CommandOutcome()
     is_bare_connect = raw_input.strip().lower() in ("/connect", "/mcp connect")
     if (
@@ -2224,6 +2225,8 @@ async def _live_mcp_connect(payload: McpConnectCommand, args: _LiveDispatchArgs)
 
 
 async def _live_events(payload: EventsCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    from fast_agent.commands.handlers import events as events_handlers
+
     ev_arg = (payload.argument or "").strip()
     live_io = args.context.io if isinstance(args.context.io, LiveCommandIO) else None
     has_sheet = live_io is not None and live_io.has_sheet_host
@@ -2569,6 +2572,8 @@ async def build_live_tool_capability_sheet(
 
 
 async def _live_list_tools(payload: ListToolsCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    from fast_agent.commands.handlers import tools as tools_handlers
+
     arg = (payload.argument or "").strip().lower()
     if (
         arg in ("", "select", "browse", "explore")
@@ -2959,6 +2964,7 @@ async def _live_skills_command(
         parse_add_argument,
     )
     from fast_agent.commands.handlers._marketplace_common import is_help_flag
+    from fast_agent.commands.payload_routes import dispatch_standard_command_payload
     from fast_agent.skills.command_support import parse_skills_catalog_options
 
     raw_action = (payload.action or "list").strip()
@@ -3492,6 +3498,8 @@ async def _live_model_switch(
     payload: ModelSwitchCommand,
     args: _LiveDispatchArgs,
 ) -> CommandOutcome | None:
+    from fast_agent.commands.payload_routes import dispatch_standard_command_payload
+
     effective_payload = payload
     live_io = args.context.io if isinstance(args.context.io, LiveCommandIO) else None
 
@@ -3604,6 +3612,8 @@ async def _live_resume_or_switch_session(
     payload: ResumeSessionCommand | SwitchSessionCommand,
     args: _LiveDispatchArgs,
 ) -> CommandOutcome | None:
+    from fast_agent.commands.payload_routes import dispatch_standard_command_payload
+
     will_rehydrate = (
         args.store is not None
         and args.reducer is not None
@@ -3640,6 +3650,8 @@ async def _live_resume_or_switch_session(
 
 
 async def _live_warm(payload: WarmCommand, args: _LiveDispatchArgs) -> CommandOutcome | None:
+    from fast_agent.commands.payload_routes import dispatch_standard_command_payload
+
     out = await dispatch_standard_command_payload(
         payload,
         context=args.context,
@@ -3691,6 +3703,8 @@ async def _execute_payload(
     mode: Literal["fullscreen", "scrollback"] = "scrollback",
     extra_meta: dict[str, Any] | None = None,
 ) -> CommandOutcome | None:
+    from fast_agent.commands.payload_routes import dispatch_standard_command_payload
+
     meta = extra_meta if extra_meta is not None else {}
     live_active_fn = (
         is_turn_active_fn if is_turn_active_fn is not None else (lambda: is_turn_active)

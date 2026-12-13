@@ -96,6 +96,21 @@ def test_no_replies_has_a_total_deadline(monkeypatch) -> None:
     assert replies.now == 0.5
 
 
+def test_picker_handoff_bounds_silence_but_drains_late_replies(monkeypatch) -> None:
+    monkeypatch.setattr(probe, "startup_screen_pending", lambda: True)
+    silent = Replies([])
+    install_replies(monkeypatch, silent)
+    with probe._capture_replies(2):
+        pass
+    assert silent.now <= 0.5
+
+    late = Replies([(0.49, CELL + DA), (0.56, KITTY)])
+    install_replies(monkeypatch, late)
+    with probe._capture_replies(2) as response:
+        pass
+    assert KITTY in response.sequence
+
+
 def test_negative_kitty_reply_is_consumed_without_grace_wait(monkeypatch) -> None:
     replies = Replies([(0.001, CELL + DA), (0.002, "\x1b_Gi=42;ENOTSUP\x1b\\")])
     install_replies(monkeypatch, replies)
@@ -151,3 +166,21 @@ def test_redirected_output_does_not_probe(monkeypatch) -> None:
 
     monkeypatch.setattr(probe.terminal, "probe_terminal", fail)
     probe.prepare_terminal_image_probe()
+
+
+def test_live_probe_keeps_keys_and_combines_fragmented_reports(monkeypatch) -> None:
+    install_replies(monkeypatch, Replies([]))
+    live = probe.LiveImageProbe()
+    assert "\x1b[16t" in live.query
+    caps = probe.terminal.probe_terminal()
+    assert not caps.sixel
+    # Either order, duplicate Kitty acknowledgement, an actual navigation
+    # key, and a draft. Split at every byte, including the very first ESC.
+    keys = carry = ""
+    for char in "/he\x1b[?62;4c" + KITTY + "lp\r" + CELL + KITTY + "\x1b[Anew":
+        text, carry = live.filter_input(carry + char)
+        keys += text
+    assert (keys, carry) == ("/help\r\x1b[Anew", "")
+    caps = probe.terminal.probe_terminal()
+    assert caps.sixel and caps.tgp
+    assert caps.cell_size == (11, 25)

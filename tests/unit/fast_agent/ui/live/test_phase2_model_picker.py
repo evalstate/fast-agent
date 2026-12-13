@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -867,26 +868,17 @@ def test_model_picker_shared_chrome_hints_custom_tab_fix_and_llamacpp_plural() -
     assert sheet.frame().summary.startswith("2 models ·")
 
 
-def test_open_model_picker_shortcut_dispatches_slash_models() -> None:
+@pytest.mark.asyncio
+async def test_open_model_picker_shortcut_dispatches_slash_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from fast_agent.ui.live.workbench_app import WorkbenchApp
 
+    app = WorkbenchApp()
     dispatched: list[str] = []
-
-    class _StubApp:
-        _suspended_for_shell = False
-
-        def _open_sheet(self) -> None:
-            return None
-
-        async def _handle_slash_command(self, cmd: str) -> None:
-            dispatched.append(cmd)
-
-        def run_worker(self, coro: Any, *, exclusive: bool = False) -> None:
-            coro.send(None) if False else None
-            asyncio.run(coro)
-
-    stub: Any = _StubApp()
-    WorkbenchApp.action_open_model_picker(stub)
+    monkeypatch.setattr(app, "_enqueue_or_run", dispatched.append)
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+x", "m")
     assert dispatched == ["/models"]
 
 
@@ -1139,3 +1131,84 @@ def test_startup_local_rows_defer_to_cli_followup(provider: str) -> None:
     assert step is not None and step.done and step.result is not None
     assert step.result.provider == provider
     assert step.result.resolved_model is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("navigate", [False, True])
+async def test_startup_picker_accepts_input_while_keyring_is_blocked(
+    monkeypatch: pytest.MonkeyPatch, navigate: bool
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def status() -> dict[str, object]:
+        started.set()
+        assert release.wait(timeout=5)
+        return {"present": True, "expired": False, "source": "auth.json"}
+
+    async def no_copilot(_payload: object) -> bool:
+        return False
+
+    monkeypatch.setattr(
+        "fast_agent.ui.live.startup_model_picker._preflight_copilot_auth", no_copilot
+    )
+    monkeypatch.setattr("fast_agent.llm.provider.openai.codex_oauth.get_codex_token_status", status)
+    monkeypatch.setattr("fast_agent.llm.provider.openai.xai_oauth.get_xai_token_status", lambda: {})
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    spec = "codexresponses.gpt-5.4?reasoning=high"
+    controller = ModelPickerController.from_config(
+        config_payload={},
+        initial_provider="codexresponses",
+        initial_model_spec=spec,
+        defer_oauth=True,
+    )
+    assert not started.is_set()
+    app = StartupModelPickerApp(controller)
+    try:
+        async with app.run_test(size=(96, 24)) as pilot:
+            assert await asyncio.to_thread(started.wait, 2)
+            assert "Checking" in (app.sheet.frame().echo or "")
+            await pilot.press("enter")
+            assert not app.host.closed
+            if navigate:
+                await pilot.press("down")
+                selected = controller.selected_row()
+                assert selected is not None
+            release.set()
+            await app.workers.wait_for_complete()
+            if navigate:
+                assert not app.host.closed
+                current = controller.selected_row()
+                assert current is not None and current.option.spec == selected.option.spec
+                await pilot.press("escape")
+    finally:
+        release.set()
+    if not navigate:
+        assert isinstance(app.return_value, ModelPickerOutcome)
+        assert app.return_value.resolved_model == spec
+        assert app.return_value.activation_action is None
+
+
+def test_startup_xai_api_key_does_not_skip_fast_oauth_or_block_on_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_agent.ui.model_picker_common import ProviderCredentialSummary
+
+    def no_keyring() -> None:
+        pytest.fail("rendering or filtering the picker must not query OAuth")
+
+    monkeypatch.setattr("fast_agent.llm.provider.openai.xai_oauth.get_xai_token_status", no_keyring)
+    controller = ModelPickerController.from_config(
+        config_payload={"xai": {"api_key": "test"}}, initial_provider="xai", defer_oauth=True
+    )
+    rows = controller.visible_rows()
+    ordinary = next(r for r in rows if r.option.spec == "xai.grok-4.7")
+    assert not ordinary.credential_pending
+    assert ordinary.option.activation_action is None
+    fast = next(r for r in rows if r.option.spec == "xai.grok-4.7-build-fast")
+    assert fast.credential_pending
+    controller.set_cursor(rows.index(fast))
+    controller.apply_oauth_status(Provider.XAI, ProviderCredentialSummary(False))
+    selected = controller.selected_row()
+    assert selected is not None and not selected.credential_pending
+    assert selected.option.activation_action == ProviderActivation(Provider.XAI)

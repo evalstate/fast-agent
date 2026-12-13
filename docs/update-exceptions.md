@@ -95,6 +95,15 @@ When upgrading any dependency listed below:
        `resume_application_mode()` emit `?1004l` when `HC_TERMINAL_ID` is set so
        `herdr-core` does not forward per-viewer `\x1b[O` blurs while another viewer
        remains focused.
+  - During CLI startup, `write()` replaces the successful picker's standalone
+    `\x1b[?1049l` with a footer and skips the workbench's matching `\x1b[?1049h`.
+    Check on upgrade that LinuxDriver still sends these separately, restores input
+    independently, and the first workbench frame covers the entire screen without
+    an extra post-mount clear. Picker input polls at 20 ms to bound shutdown latency.
+    `App.run_async()` installs `asyncio.eager_task_factory` on the shared loop;
+    restore the previous factory when leaving the picker and before the mounted
+    workbench releases agent startup. Recheck on Textual upgrades so MCP tasks
+    keep the caller's scheduling semantics.
   - On hangup, `close()` avoids `WriterThread.stop()` (which can block enqueueing
     its sentinel to a dead writer) and polls the driver's `_file` and standard
     output/error descriptors for `POLLHUP` / `POLLERR`. Only disconnected outputs
@@ -160,7 +169,12 @@ When upgrading any dependency listed below:
     in `probe.py`; if a live Textual `active_app` (`textual._context.active_app`)
     or `StreamSession` already owns raw `stdin`, `probe.py` populates
     `probe_terminal._result` passively from `get_tiocgwinsz()` and terminal env
-    variables instead of racing `fd 0` for escape replies.
+    variables instead of racing `fd 0` for escape replies. The early fullscreen
+    workbench on Linux starts with this passive cache, sends `_tgp_support_query()`,
+    cell-size and primary DA queries through the driver and updates the cache via
+    `_parse_probe_response()` on incoming reports without waiting for a reply.
+    The synchronous fullscreen fallback waits at most 500 ms for the first byte
+    and keeps the library timeout for draining partial and duplicate replies.
   - Why: `textual-image 0.14.2` treats primary DA as an end marker during its
     batched probe and does not absorb duplicate Kitty graphics replies (which
     multiplexers such as `herdr-core` can emit), causing false negatives or

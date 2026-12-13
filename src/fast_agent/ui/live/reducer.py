@@ -1988,8 +1988,12 @@ class ActivityReducer:
         messages: list[str] = []
         consumed_count = 0
         for qmsg in self.store.queued_inputs:
-            if qmsg.source == "mcp_wake" or (
-                qmsg.payload is not None and not isinstance(qmsg.payload, str)
+            # A prompt queued before any turn started is not an interruption
+            # for the first tool loop: preserve its own turn and FIFO position.
+            if (
+                qmsg.new_turn_only
+                or qmsg.source == "mcp_wake"
+                or (qmsg.payload is not None and not isinstance(qmsg.payload, str))
             ):
                 break
             text = qmsg.text

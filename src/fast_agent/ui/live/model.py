@@ -610,6 +610,7 @@ class QueuedInputMessage:
     text: str
     timestamp: float = field(default_factory=time.time)
     payload: Any = None
+    new_turn_only: bool = False
 
 
 @dataclass(slots=True)

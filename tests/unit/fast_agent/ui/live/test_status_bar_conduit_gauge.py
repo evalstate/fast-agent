@@ -20,7 +20,11 @@ from fast_agent.ui.live.model import (
     WorldStateSnapshot,
 )
 from fast_agent.ui.live.reducer import ActivityReducer
-from fast_agent.ui.live.status_bar import render_shortcuts_card, render_status_bar
+from fast_agent.ui.live.status_bar import (
+    render_shortcuts_card,
+    render_startup_status_bar,
+    render_status_bar,
+)
 from fast_agent.ui.live.stream_session import StreamSession
 from fast_agent.ui.live.styles import (
     ASCII_GLYPHS,
@@ -197,6 +201,58 @@ def test_idle_conduit_keeps_gauge_during_elicitation() -> None:
     tight = _bar(world, cols=34, active_elicitation=request)
     assert "◆ github needs input" in tight.plain
     assert "claude-sonnet-4-6" not in tight.plain
+
+
+def test_startup_gathers_in_place_then_yields_to_the_gauge() -> None:
+    world = _world(45.0)
+
+    def loading(elapsed: float) -> Text:
+        return render_startup_status_bar(
+            world,
+            cols=100,
+            elapsed=elapsed,
+            status="Connecting tools",
+            glyphs=UNICODE_GLYPHS,
+            no_color=False,
+        )
+
+    first, peak, back = loading(0), loading(0.8), loading(1.55)
+    assert _conduit(first) == "⠆     ⠰"
+    assert _conduit(peak).strip() == "⠿"
+    assert _conduit(back) == _conduit(first)
+    assert "cyan" in _style_at(first, 1)
+    assert "connecting tools" not in loading(1.99).plain
+    slow = loading(2)
+    assert "connecting tools" in slow.plain
+    assert "yellow" not in _style_at(slow, slow.plain.index("connecting tools"))
+    assert first.plain.index("enter queue") == slow.plain.index("enter queue")
+    ready = _bar(world, cols=100)
+    assert first.plain.index(world.model) == ready.plain.index(world.model)
+    assert _conduit(first) != _conduit(ready)
+
+
+@pytest.mark.parametrize("cols", [24, 40, 80])
+@pytest.mark.parametrize("ascii_mode", [False, True])
+def test_startup_motion_and_queue_hint_survive_without_colour(cols: int, ascii_mode: bool) -> None:
+    glyphs = ASCII_GLYPHS if ascii_mode else UNICODE_GLYPHS
+    world = _world(None)
+    frames = [
+        render_startup_status_bar(
+            world, cols=cols, elapsed=t, status="Starting agent", glyphs=glyphs, no_color=True
+        )
+        for t in (0.0, 0.12, 2.1)
+    ]
+    assert frames[0].plain != frames[1].plain
+    ready = render_status_bar(world, cols=cols, glyphs=glyphs, no_color=True)
+    for frame in frames:
+        assert frame.cell_len <= cols
+        assert "enter queue" in frame.plain
+        assert "cyan" not in _style_at(frame, 1)
+        assert frame.plain.index(glyphs.conduit_border_right) == ready.plain.index(
+            glyphs.conduit_border_right
+        )
+        if ascii_mode:
+            assert frame.plain.isascii()
 
 
 def test_active_phase_conduit_keeps_animation() -> None:

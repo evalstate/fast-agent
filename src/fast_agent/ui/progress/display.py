@@ -43,6 +43,7 @@ from fast_agent.ui.prompt.turn_input import (
     queued_input_count,
 )
 from fast_agent.ui.prompt.turn_input_dock import render_turn_input_dock
+from fast_agent.ui.startup_screen import startup_screen, startup_screen_pending
 from fast_agent.ui.tool_call_ids import format_tool_call_id
 from fast_agent.utils.count_display import format_count
 from fast_agent.utils.text import collapse_whitespace
@@ -648,7 +649,13 @@ class RichProgressDisplay:
             output.print(renderable)
 
     def start(self) -> None:
-        """start"""
+        """Keep the event listener, but don't paint a Rich dock over the picker."""
+        screen = startup_screen.get()
+        if screen is not None and startup_screen_pending():
+            self.stop()
+            if screen.workbench is None:
+                screen.deferred_progress = self.start
+            return
         with self._lock:
             ensure_blocking_console()
             self._stopped = False
@@ -661,6 +668,9 @@ class RichProgressDisplay:
 
     def stop(self) -> None:
         """Stop and clear the progress display permanently."""
+        screen = startup_screen.get()
+        if screen is not None and screen.deferred_progress == self.start:
+            screen.deferred_progress = None
         with self._lock:
             ensure_blocking_console()
             # Mark as permanently stopped — resume() will be a no-op after this

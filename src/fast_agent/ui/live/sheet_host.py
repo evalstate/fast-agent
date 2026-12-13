@@ -23,7 +23,6 @@ from fast_agent.human_input.elicitation_validation import (
     FieldVerdict,
     validate_field,
 )
-from fast_agent.mcp.oauth_callback_parse import parse_safe_http_url
 from fast_agent.ui.live.compact_sheet import CompactSheet
 from fast_agent.ui.live.markdown import _wrap_cell_text
 from fast_agent.ui.live.model import (
@@ -55,6 +54,7 @@ from fast_agent.ui.sheet_primitives import SheetDetail, SheetFrame, SheetHint, S
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
+    from fast_agent.mcp.oauth_callback_parse import SafeHttpUrlInfo
     from fast_agent.ui.live.model import CopyArtifact
 
 CARET_SENTINEL = "\ufffe"
@@ -1904,7 +1904,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
 
         if request.mode == "url" and not request.fields:
             url_rows = (1 if request.message else 0) + (1 if request.url else 0)
-            prev_rows = 2 if (request.url and parse_safe_http_url(request.url) is not None) else 0
+            prev_rows = 2 if self._safe_url() is not None else 0
             self._min_rows = min(18, 3 + max(1, url_rows) + prev_rows)
         else:
             fld_rows = (
@@ -2263,7 +2263,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
                 else "url consent"
             )
             url = self.request.url
-            safe_url = parse_safe_http_url(url) if url else None
+            safe_url = self._safe_url()
             if self.request.message and not self._compact:
                 rows.append(SheetRow(key="message", label=self.request.message))
             if safe_url is not None:
@@ -2325,7 +2325,7 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             if self.request.message:
                 preview.append(Text(self.request.message))
             if self.request.mode == "url" and self.request.url:
-                safe_url = parse_safe_http_url(self.request.url)
+                safe_url = self._safe_url()
                 g = resolve_glyph_set()
                 url_line = Text()
                 url_line.append(f"{g.ext_link} ", style=resolve_style("role.user"))
@@ -2459,10 +2459,16 @@ class ElicitationInteractiveSheet(InteractiveSheet[ElicitationResponsePayload]):
             result=ElicitationResponsePayload(action="accept", data=data or {}),
         )
 
+    def _safe_url(self) -> SafeHttpUrlInfo | None:
+        # Don't load the MCP auth SDK just to open the startup model picker.
+        from fast_agent.mcp.oauth_callback_parse import parse_safe_http_url
+
+        return parse_safe_http_url(self.request.url)
+
     def _open_url(self) -> SheetStep[ElicitationResponsePayload]:
         if self.request.mode != "url" or not self.request.url:
             return SheetStep()
-        safe_url = parse_safe_http_url(self.request.url)
+        safe_url = self._safe_url()
         if safe_url is None:
             self._error = "Blocked URL: only http:// and https:// links can be opened."
             return SheetStep()

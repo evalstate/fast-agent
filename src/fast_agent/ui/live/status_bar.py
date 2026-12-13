@@ -13,7 +13,11 @@ from rich.cells import cell_len
 from rich.text import Text
 
 from fast_agent.ui.context_usage_display import resolve_context_severity
-from fast_agent.ui.live.animation import current_spinner_tick, render_diffuse_cloud_frame
+from fast_agent.ui.live.animation import (
+    current_spinner_tick,
+    render_diffuse_cloud_frame,
+    render_gathering_frame,
+)
 from fast_agent.ui.live.model import (
     AssistantProseItem,
     ReasoningItem,
@@ -1204,6 +1208,43 @@ def _render_idle_status_bar(
     if ctx.toast_token is not None:
         return _fit_line(Text(ctx.toast_token[0], style=ctx.toast_token[1]), ctx.cols)
     return _fit_line(left_options[-1], ctx.cols)
+
+
+def render_startup_status_bar(
+    world: WorldStateSnapshot,
+    *,
+    cols: int,
+    elapsed: float,
+    status: str,
+    toast: str | None = None,
+    glyphs: GlyphSet | None = None,
+    no_color: bool | None = None,
+) -> Text:
+    """Keep the normal gauge and model slots in place while input is queued."""
+    ctx = _build_status_bar_context(world, cols=cols, toast=toast, glyphs=glyphs, no_color=no_color)
+    pulse = render_gathering_frame(
+        tick=current_spinner_tick(elapsed), narrow=ctx.narrow, ascii_mode=ctx.ascii_mode
+    )
+    left = _build_conduit(ctx, pulse, resolve_style("state.loading", no_color=ctx.is_no_color))
+    left.append(" ")
+    left.append_text(_build_steady_model(ctx, inc_cap=False, inc_agent=True, inc_gauges=False))
+
+    # Keep the queue hint even on small terminals. Don't flash a progress
+    # label for fast launches; give longer waits a quiet explanation.
+    right = Text(toast or "enter queue", style=ctx.muted)
+    if not toast:
+        detail = ctx.sep + status.lower()
+        exit_hint = ctx.sep + "ctrl+c twice to exit"
+        spare = cols - left.cell_len - right.cell_len - 2
+        if spare >= cell_len(detail):
+            if elapsed >= 2.0:
+                left.append(detail, style=ctx.muted)
+            if spare >= cell_len(detail + exit_hint):
+                right.append(exit_hint)
+    right.truncate(max(0, cols - ctx.inner_w - 4))
+    if ctx.ascii_mode:
+        left.truncate(max(0, cols - right.cell_len - 1))
+    return _join_left_right(left, right, cols=cols)
 
 
 def render_status_bar(

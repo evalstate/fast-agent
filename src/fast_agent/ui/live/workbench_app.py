@@ -53,6 +53,7 @@ from fast_agent.ui.live.find_file_sheet import FindFileResult, FindFileSheet
 from fast_agent.ui.live.frame_scheduler import FrameScheduler
 from fast_agent.ui.live.fullscreen import FullscreenApp
 from fast_agent.ui.live.host_services import (
+    CompletionWarmupTracker,
     LiveHostServices,
     dispatch_plugin_shortcut,
     flush_expired_chord,
@@ -109,6 +110,7 @@ from fast_agent.ui.live.sheet_host import (
     make_selection_sheet,
 )
 from fast_agent.ui.live.sheets import WorkbenchSheetWidget
+from fast_agent.ui.live.status_bar import render_startup_status_bar
 from fast_agent.ui.live.styles import resolve_style
 from fast_agent.ui.live.terminal_interaction import terminal_app_session
 from fast_agent.ui.live.turn_supervisor import TurnOwner
@@ -143,6 +145,7 @@ if TYPE_CHECKING:
     from textual.widget import AwaitMount, Widget
 
     from fast_agent.ui.live.styles import DisclosureLevel
+    from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
 
 
 logger = logging.getLogger(__name__)
@@ -323,6 +326,7 @@ class _ShortcutsOverlay(Middle):
 class WorkbenchApp(FullscreenApp[str | None]):
     """Full-screen ANSI-16 Textual workbench with single-scroll transcript and zero-chrome copy."""
 
+    accept_startup_screen = True
     ansi_color: Any = True
     ENABLE_COMMAND_PALETTE = False
     AUTO_FOCUS = "#composer-input"
@@ -509,6 +513,11 @@ class WorkbenchApp(FullscreenApp[str | None]):
             return False
         if self._open_sheet() is not None and action in self._SHEET_BLOCKED_APP_ACTIONS:
             return False
+        if (
+            action in {"open_external_editor", "search_history", "find_file"}
+            and self._is_startup_blocked()
+        ):
+            return False
         if action == "stage_tools":
             if self._suspended_for_shell:
                 return False
@@ -550,9 +559,16 @@ class WorkbenchApp(FullscreenApp[str | None]):
         copy_fn: Callable[[str], bool] | None = None,
         plugin_keymap: PluginKeymap | None = None,
         on_plugin_shortcut: Callable[[PluginKeyBinding], Awaitable[None]] | None = None,
+        connecting: bool = False,
+        startup_status: str = "Connecting tools",
     ) -> None:
         super().__init__()
         self._app_context: contextvars.Context | None = None
+        self._turn_context: contextvars.Context | None = None
+        self._connecting: bool = connecting
+        self._startup_status = startup_status
+        self._startup_started_at = time.monotonic()
+        self._startup_failed: bool = False
         self._on_cycle_service_tier = on_cycle_service_tier
         self._on_cycle_agent_mode = on_cycle_agent_mode
         self._on_cycle_reasoning = on_cycle_reasoning
@@ -716,11 +732,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
             allow_sync_attachment_fallback=True,
         )
         if hasattr(self.reducer, "add_file_touched_listener"):
-            self.reducer.add_file_touched_listener(self.completion_adapter.record_agent_touched)
+            self.reducer.add_file_touched_listener(self._on_file_touched)
         if hasattr(self.reducer, "add_file_mutated_listener"):
-            self.reducer.add_file_mutated_listener(
-                lambda _p: self.completion_adapter.invalidate_paths()
-            )
+            self.reducer.add_file_mutated_listener(self._on_file_mutated)
         self.command_io = LiveCommandIO(
             store=self.store,
             prompt_text_callback=self._prompt_text_sheet,
@@ -827,8 +841,127 @@ class WorkbenchApp(FullscreenApp[str | None]):
     def _active_turn_task(self, task: asyncio.Task[Any] | None) -> None:
         self._turn_owner.active_task = task
 
+    @property
+    def is_connecting(self) -> bool:
+        return self._connecting
+
+    @property
+    def is_startup_failed(self) -> bool:
+        return self._startup_failed
+
+    def _is_startup_blocked(self) -> bool:
+        return self._connecting or self._startup_failed
+
+    def _notify_startup_blocked(self) -> None:
+        self.set_toast(
+            "startup failed" if self._startup_failed else f"{self._startup_status.lower()}...",
+            duration_s=1.5,
+        )
+
+    def _on_file_touched(self, path: str) -> None:
+        self.completion_adapter.record_agent_touched(path)
+
+    def _on_file_mutated(self, _path: str) -> None:
+        self.completion_adapter.invalidate_paths()
+
+    def startup_has_input(self) -> bool:
+        """Return True when the user has a non-empty draft or queued startup input."""
+        if not self._in_app_context() and self._app_context is not None:
+            return self._run_in_app_context(self.startup_has_input)
+        draft = self._w_composer.text if self._ui_mounted and self._w_composer else self.saved_draft
+        return bool(self.store.queued_inputs or draft.strip())
+
+    def show_startup_failure(self) -> None:
+        """Stop dispatch and allow the user to recover drafts before exiting."""
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.show_startup_failure)
+            return
+        self._connecting = False
+        self._startup_failed = True
+        self.store.startup_dismissed = True
+        self.reducer.add_notice(
+            "error",
+            "Startup failed. Nothing was sent. Copy your draft before exiting; "
+            "use ↑ in an empty composer to recover queued messages.",
+        )
+        self.sync_from_store()
+
+    def finish_startup(
+        self,
+        *,
+        controller: LiveSessionController,
+        completion_adapter: CompletionAdapter,
+        initial_prompt: str = "",
+    ) -> None:
+        """Bind the ready session in-place, then and only then let the turn owner drain."""
+        if self._stopping or not self._connecting:
+            return
+        if not self._in_app_context():
+            self._bind_startup_context()
+            self._run_in_app_context(
+                self.finish_startup,
+                controller=controller,
+                completion_adapter=completion_adapter,
+                initial_prompt=initial_prompt,
+            )
+            return
+        if controller.store is not self.store or controller.reducer is not self.reducer:
+            raise ValueError("finish_startup requires the same store and reducer")
+
+        self.controller.attach_view(None)
+        self.controller = controller
+        self.prompt_provider = controller.prompt_provider
+        self.send_func = controller.send_func
+        self.quiet_send_func = controller.quiet_send_func
+        self.session_manager = controller.session_manager
+        self.current_agent = controller.current_agent
+        self.available_agents = list(controller.available_agents)
+        self.command_io.agent_name = self.current_agent
+        self.allow_mode_switch = True
+        shortcuts = controller.build_shortcut_callbacks()
+        self._on_cycle_service_tier = shortcuts["on_cycle_service_tier"]
+        self._on_cycle_agent_mode = shortcuts["on_cycle_agent_mode"]
+        self._on_cycle_reasoning = shortcuts["on_cycle_reasoning"]
+        self._on_cycle_verbosity = shortcuts["on_cycle_verbosity"]
+        self._on_cycle_web_search = shortcuts["on_cycle_web_search"]
+        self._on_cycle_web_fetch = shortcuts["on_cycle_web_fetch"]
+
+        self.reducer.set_active_agent(
+            self.current_agent,
+            available_agents=self.available_agents,
+            notify=False,
+        )
+
+        self.controller.attach_view(self)
+        self.completion_adapter = completion_adapter
+        self._host_services.completion_adapter = completion_adapter
+        self._host_services.completion_warmup.invalidate()
+        self._host_services.completion_warmup = CompletionWarmupTracker(completion_adapter)
+
+        comp = self.query_one("#live-composer", LiveComposer)
+        comp.set_completion_adapter(completion_adapter)
+        comp.set_agents(self.available_agents, cwd=controller.resolve_active_cwd())
+        if comp.text:
+            self._schedule_draft_attachment_check(comp.text)
+        self._sync_composer_image_paste()
+
+        self._connecting = False
+        if initial_prompt.strip():
+            self._enqueue_or_run(initial_prompt)
+        else:
+            if self.store.queued_inputs:
+                self.store.startup_dismissed = True
+                self._request_bottom_scroll()
+            self._turn_owner.drain_if_idle()
+        self.sync_from_store()
+
     def _can_start_turn(self) -> bool:
-        return self._ui_mounted and self._app_context is not None and not self._stopping
+        return (
+            self._ui_mounted
+            and self._app_context is not None
+            and not self._stopping
+            and not self._is_startup_blocked()
+        )
 
     def _run_turn_owner_callback(self, fn: Callable[[], None]) -> None:
         if self._app_context is not None and not self._in_app_context():
@@ -836,8 +969,17 @@ class WorkbenchApp(FullscreenApp[str | None]):
             return
         fn()
 
+    def _bind_startup_context(self) -> None:
+        """Include the runner's live prompts in turns spawned by the already-running UI."""
+        assert self._app_context is not None
+        context = self._app_context.copy()
+        for var, value in contextvars.copy_context().items():
+            context.run(var.set, value)
+        self._turn_context = context
+
     def _create_turn_task(self, raw_input: Any) -> asyncio.Task[Any]:
-        return asyncio.create_task(self._execute_single_turn(raw_input))
+        context = self._turn_context.copy() if self._turn_context is not None else None
+        return asyncio.create_task(self._execute_single_turn(raw_input), context=context)
 
     def _create_adopt_task(self, external_task: asyncio.Task[Any]) -> asyncio.Task[Any]:
         async def _await_adopted() -> None:
@@ -959,12 +1101,13 @@ class WorkbenchApp(FullscreenApp[str | None]):
             adopted = self._initial_adopted_turn_task
             self._initial_adopted_turn_task = None
             self.adopt_turn_task(adopted)
-        if self._initial_prompt is not None:
-            first_prompt = self._initial_prompt
-            self._initial_prompt = None
-            self._enqueue_or_run(first_prompt)
-        else:
-            self._turn_owner.drain_if_idle()
+        if not self._is_startup_blocked():
+            if self._initial_prompt is not None:
+                first_prompt = self._initial_prompt
+                self._initial_prompt = None
+                self._enqueue_or_run(first_prompt)
+            else:
+                self._turn_owner.drain_if_idle()
         if self._turn_owner.is_busy:
             self._report_prompt_mark("C")
         else:
@@ -984,7 +1127,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         else:
             comp.focus_input()
         self._sync_composer_nav_visuals()
-        self.call_after_refresh(self._clear_and_repaint_alt_screen)
 
     def _begin_shutdown(self) -> None:
         self._stopping = True
@@ -1221,7 +1363,12 @@ class WorkbenchApp(FullscreenApp[str | None]):
                             self.query_one("#live-composer", LiveComposer).focus_input()
 
     async def _run_interactive_shell(self, payload: Any) -> Any:
-        if self.is_headless or self._stopping or self._suspended_for_shell:
+        if (
+            self.is_headless
+            or self._stopping
+            or self._suspended_for_shell
+            or self._is_startup_blocked()
+        ):
             return None
         driver = getattr(self, "_driver", None)
         if driver is None or not getattr(driver, "can_suspend", False):
@@ -1302,6 +1449,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
                     self.query_one("#inspector-panel", InspectorPanel).refresh_view()
         if self._toast_text and time.monotonic() >= self._toast_expires_at:
             self._toast_text = ""
+            self._refresh_header_and_phase()
+        elif self._connecting:
             self._refresh_header_and_phase()
         elif self.store.world.phase != "idle":
             self._refresh_header_and_phase()
@@ -1715,6 +1864,27 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 ascii_mode=ascii_mode,
             )
             return Text(strip, style=resolve_style("structure"))
+        if self._startup_failed:
+            from fast_agent.ui.live.styles import ASCII_GLYPHS, resolve_glyph_set
+
+            ascii_mode = resolve_glyph_set() is ASCII_GLYPHS
+            sep = " . " if ascii_mode else " · "
+            hint = "up edit queue" if ascii_mode else "↑ edit queue"
+            out = Text("Startup failed", style=resolve_style("state.fail"))
+            out.append(
+                sep + (self._toast_text or f"{hint}{sep}ctrl+c twice to exit"),
+                style=resolve_style("structure"),
+            )
+            out.truncate(cols)
+            return out
+        if self._connecting and self.store.active_elicitation is None:
+            return render_startup_status_bar(
+                self.store.world,
+                cols=cols,
+                elapsed=time.monotonic() - self._startup_started_at,
+                status=self._startup_status,
+                toast=self._toast_text or None,
+            )
         if not self._toast_text:
             nav_bar = self._render_nav_keybar(cols=cols)
             if nav_bar is not None:
@@ -1800,6 +1970,15 @@ class WorkbenchApp(FullscreenApp[str | None]):
             known_agents=self.available_agents,
             cwd=self.completion_adapter.path_index.cwd,
         )
+        if self._is_startup_blocked():
+            self._enqueue_or_run(text)
+            if self._connecting and (
+                text.startswith(("/", "!", "@"))
+                or (text.startswith("#") and not text.startswith("###") and not leading_file)
+            ):
+                cmd_head = text.split(None, 1)[0]
+                self.set_toast(f"queued {cmd_head} · runs after startup · ↑ edit")
+            return
         if self.is_turn_active:
             from fast_agent.ui.live.slash_policy import classify_live_slash_input
 
@@ -2020,14 +2199,16 @@ class WorkbenchApp(FullscreenApp[str | None]):
             return
         source, sender = _classify_queued_input(raw_text)
         if not self._can_start_turn():
+            notify = self._ui_mounted and self._is_startup_blocked()
             self.controller.enqueue_input(
                 QueuedInputMessage(
                     queue_id=f"q-{uuid.uuid4().hex[:8]}",
                     source=source,
                     sender=sender,
                     text=raw_text,
+                    new_turn_only=self._connecting,
                 ),
-                notify=False,
+                notify=notify,
             )
             return
         if not self._in_app_context():
@@ -2075,6 +2256,11 @@ class WorkbenchApp(FullscreenApp[str | None]):
         )
 
     async def _handle_slash_command(self, raw_line: str) -> None:
+        if self._startup_failed:
+            return
+        if self._connecting:
+            self._enqueue_or_run(raw_line)
+            return
         self.controller.current_agent = self.current_agent
         self.controller.available_agents = list(self.available_agents)
         outcome, forwarded = await self.controller.dispatch_slash(
@@ -2689,6 +2875,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 comp.focus_input()
 
     def action_stage_tools(self) -> None:
+        if self._is_startup_blocked():
+            self._notify_startup_blocked()
+            return
         if (
             self._open_sheet() is not None
             or self._suspended_for_shell
@@ -3054,6 +3243,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
         return False
 
     def _invoke_shortcut(self, cb: Callable[[], str | None] | None) -> None:
+        if self._is_startup_blocked():
+            self._notify_startup_blocked()
+            return
         if cb is None:
             return
         try:
@@ -3067,6 +3259,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self.sync_from_store()
 
     def action_cycle_agent(self) -> None:
+        if self._is_startup_blocked():
+            self._notify_startup_blocked()
+            return
         if self._on_cycle_agent_mode is not None:
             msg = self._on_cycle_agent_mode()
             if msg:
@@ -3104,6 +3299,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._invoke_shortcut(self._on_cycle_service_tier)
 
     def action_open_model_picker(self) -> None:
+        if self._is_startup_blocked():
+            self._notify_startup_blocked()
+            return
         if self._open_sheet() is not None or self._suspended_for_shell:
             return
         if not getattr(self, "is_turn_active", True):
@@ -3284,6 +3482,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
     async def _dispatch_plugin_shortcut(self, binding: PluginKeyBinding) -> None:
         """Dispatch a matched plugin shortcut without modifying the composer draft."""
+        if self._is_startup_blocked():
+            self._notify_startup_blocked()
+            return
 
         async def _run_idle(cmd: str) -> None:
             self._enqueue_or_run(cmd)
@@ -3330,6 +3531,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
                     return True
                 plugin_binding = lookup_ctrl_x_plugin_binding(self._plugin_keymap, second)
                 if plugin_binding is not None:
+                    if self._is_startup_blocked():
+                        self._notify_startup_blocked()
+                        return True
                     self.run_worker(self._dispatch_plugin_shortcut(plugin_binding), exclusive=False)
                     return True
             disp = second or event.key
@@ -3392,7 +3596,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
             if not self._replaying_chord and self._handle_ctrl_x_prefix_event(event):
                 return
             if (
-                self._chord_matcher is not None
+                not self._is_startup_blocked()
+                and self._chord_matcher is not None
                 and not self._replaying_chord
                 and not bypass_chord_matcher
             ):
@@ -3518,6 +3723,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
     def action_handle_ctrl_o(self) -> None:
         if self._offer_to_sheet("ctrl_o"):
+            return
+        if self._is_startup_blocked():
+            self._notify_startup_blocked()
             return
         if self.allow_mode_switch:
             if self.store.active_elicitation is not None or self._open_sheet() is not None:

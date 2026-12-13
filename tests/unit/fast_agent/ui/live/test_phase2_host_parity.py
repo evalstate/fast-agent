@@ -899,7 +899,7 @@ async def test_mid_turn_model_switch_commit_time_transition_runs_immediately(
         return out
 
     monkeypatch.setattr(
-        "fast_agent.ui.live.command_io.dispatch_standard_command_payload",
+        "fast_agent.commands.payload_routes.dispatch_standard_command_payload",
         _fake_dispatch_standard,
     )
 
