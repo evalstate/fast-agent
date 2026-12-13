@@ -3521,6 +3521,8 @@ async def test_live_badge_scroll_up_while_busy_causes_zero_reflows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A2: #live-badge text is static from compose(); scrolling up while busy causes 0 reflows."""
+    # The screen-wide layout counter also sees unrelated streaming cursor blinks.
+    monkeypatch.setattr(widgets, "_flashing_cursor_visible", lambda: True)
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
     for idx in range(12):

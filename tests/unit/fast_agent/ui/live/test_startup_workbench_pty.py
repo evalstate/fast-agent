@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from contextlib import suppress
+from importlib.metadata import version
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -294,9 +295,10 @@ main()
     with env:
         assert env.master is not None
         env.wait_for("enter queue")
+        # The keybar can reach the PTY a frame before the startup screen.
+        env.wait_for(f"fast-agent {version('fast-agent-mcp')}")
         assert "passthrough" in env.text()
         assert "Starting agent" not in env.text()
-        assert "fast-agent " in env.text()
         assert "fast-agent dev" not in env.text()
         # Reports can arrive interleaved with typing; neither may consume the other.
         os.write(env.master, b"/he\x1b[6;16;8t\x1b[?62;4c\x1b_Gi=42;OK\x1b\\lp\r")
