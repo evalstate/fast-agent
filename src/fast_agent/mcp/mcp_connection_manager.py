@@ -452,6 +452,12 @@ async def _server_lifecycle_task(server_conn: ServerConnection) -> None:
             if not server_conn._shutdown_event.is_set():
                 await _run_server_lifecycle(server_conn)
         finally:
+            # Shutdown can skip startup entirely or cancel __aenter__ without
+            # passing through an exception handler. Release startup waiters too.
+            if not server_conn.is_initialized():
+                server_conn._error_occurred = True
+                server_conn._error_message = "Shutdown requested before initialization"
+                server_conn._initialized_event.set()
             server_conn._lifecycle_cancel_scope = None
             server_conn._lifecycle_complete_event.set()
 
@@ -740,10 +746,6 @@ def _handle_shutdown_cleanup_error(
         f"{server_conn.server_name}: Exception during {cleanup_scope} cleanup "
         f"(expected during shutdown): {exc}"
     )
-    if not server_conn._initialized_event.is_set():
-        server_conn._error_occurred = True
-        server_conn._error_message = "Shutdown requested before initialization"
-        server_conn._initialized_event.set()
     return True
 
 

@@ -1155,6 +1155,53 @@ async def test_connection_manager_does_not_leak_cancel_scope_into_caller() -> No
 
 
 @pytest.mark.asyncio
+async def test_shutdown_before_lifecycle_start_completes_initialization() -> None:
+    connection = _make_server_connection()
+    connection.shutdown_lifecycle()
+    await _server_lifecycle_task(connection)
+
+    assert connection.is_initialized()
+    assert not connection.is_healthy()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_releases_get_server_during_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_agent.mcp_server_registry import ServerRegistry
+
+    registry = ServerRegistry()
+    registry.register_central("demo", MCPServerSettings(name="demo", command="demo"))
+    manager = MCPConnectionManager(server_registry=registry)
+    entering = asyncio.Event()
+
+    async def blocked_enter(client: "MCPClientConnection") -> "MCPClientConnection":
+        entering.set()
+        await asyncio.Event().wait()
+        return client
+
+    monkeypatch.setattr(
+        "fast_agent.mcp.client_connection.MCPClientConnection.__aenter__", blocked_enter
+    )
+    async with manager:
+        # No startup timeout: the disconnect itself must release the caller.
+        startup = asyncio.create_task(
+            manager.get_server("demo", callback_runtime=_callback_runtime())
+        )
+        try:
+            await asyncio.wait_for(entering.wait(), timeout=1)
+            await manager.disconnect_server("demo")
+            with pytest.raises(
+                ServerInitializationError, match="Shutdown requested before initialization"
+            ):
+                await asyncio.wait_for(startup, timeout=1)
+            assert "demo" not in manager.running_servers
+        finally:
+            startup.cancel()
+            await asyncio.gather(startup, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_disconnect_server_waits_for_lifecycle_cleanup() -> None:
     manager = MCPConnectionManager(server_registry=cast("Any", _DummyRegistry()))
     server_conn = _make_server_connection()
