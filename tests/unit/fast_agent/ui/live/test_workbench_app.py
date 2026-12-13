@@ -3647,6 +3647,72 @@ async def test_store_notifications_coalesce_via_frame_scheduler(
 
 
 @pytest.mark.asyncio
+async def test_window_sync_before_banner_mount_finishes() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    for idx in range(3):
+        reducer.begin_turn(f"Prompt {idx}")
+        reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test() as pilot:
+        # No yield between syncs: Textual has registered the banner but not mounted it yet.
+        app._dom_window_turns = 2
+        app.sync_from_store()
+        app._dom_window_turns = 1
+        store.notify()
+        app._on_tick()
+        await pilot.pause()
+
+        (banner,) = app.query(workbench_app.EarlierTurnsBanner)
+        assert banner.hidden_count == 2
+        assert len(app.query(widgets.TranscriptTurnContainer)) == 1
+
+
+@pytest.mark.asyncio
+async def test_window_shrink_expand_shrink_in_one_frame() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    for idx in range(3):
+        reducer.begin_turn(f"Prompt {idx}")
+        reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test() as pilot:
+        app._dom_window_turns = 1
+        app.sync_from_store()
+        app.action_load_earlier_turns()
+        app._dom_window_turns = 2
+        app.sync_from_store()
+        await pilot.pause()
+
+        (banner,) = app.query(workbench_app.EarlierTurnsBanner)
+        assert banner.hidden_count == 1
+        assert [c.turn for c in app.query(widgets.TranscriptTurnContainer)] == store.turns[1:]
+
+
+@pytest.mark.asyncio
+async def test_rapid_disclosure_changes_keep_one_rollup() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("Check")
+    reducer.start_tool_call("read", {"path": "example"}, tool_use_id="t-1")
+    reducer.finish_tool_call("t-1", result_text="ok")
+    reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test() as pilot:
+        assert len(app.query(widgets.MinimalRollupWidget)) == 1
+        app.set_disclosure("calm")
+        app.set_disclosure("minimal")
+        await pilot.pause()
+
+        (rollup,) = app.query(widgets.MinimalRollupWidget)
+        assert rollup.display
+        assert not app.query_one(ToolRowWidget).display
+
+
+@pytest.mark.asyncio
 async def test_dom_windowing_60_turns_banner_expand_and_copy() -> None:
     """Option 1: 60-turn session mounts windowed subset behind EarlierTurnsBanner, lossless store."""
     store = SessionActivityStore()

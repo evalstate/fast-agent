@@ -186,6 +186,24 @@ async def test_workbench_startup_screen_shows_initially_and_disappears_on_first_
 
 
 @pytest.mark.asyncio
+async def test_startup_screen_resync_and_dismiss_before_mount_finishes() -> None:
+    store = SessionActivityStore()
+    store.startup_dismissed = True
+    app = WorkbenchApp(store=store, reducer=ActivityReducer(store))
+    async with app.run_test() as pilot:
+        store.startup_dismissed = False
+        app.sync_from_store()
+        store.world.version = "0.10.70"
+        app.sync_from_store()
+        assert len(app.query("#startup-screen")) == 1
+        store.startup_dismissed = True
+        app.sync_from_store()
+        await pilot.pause()
+
+        assert not app.query("#startup-screen")
+
+
+@pytest.mark.asyncio
 async def test_workbench_startup_screen_hidden_when_resuming_existing_turns() -> None:
     store = SessionActivityStore()
     reducer = ActivityReducer(store)

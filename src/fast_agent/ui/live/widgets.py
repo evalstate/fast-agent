@@ -3232,28 +3232,27 @@ def build_item_widget(
     disclosure: DisclosureLevel = "calm",
 ) -> Widget:
     """Create the appropriate Textual widget for a ``TranscriptItem``."""
-    wid = f"item-{item.item_id}"
     if isinstance(item, UserPromptItem):
-        return UserPromptWidget(item, id=wid)
+        return UserPromptWidget(item)
     if isinstance(item, SandboxCellItem):
-        return SandboxCellWidget(item, disclosure=disclosure, id=wid)
+        return SandboxCellWidget(item, disclosure=disclosure)
     if isinstance(item, ToolRowItem):
-        return ToolRowWidget(item, disclosure=disclosure, id=wid)
+        return ToolRowWidget(item, disclosure=disclosure)
     if isinstance(item, ReasoningItem):
-        return ReasoningWidget(item, disclosure=disclosure, id=wid)
+        return ReasoningWidget(item, disclosure=disclosure)
     if isinstance(item, SubagentGroupItem):
-        return SubagentGroupWidget(item, disclosure=disclosure, id=wid)
+        return SubagentGroupWidget(item, disclosure=disclosure)
     if isinstance(item, AssistantProseItem):
         if item.source_count:
-            return SourcesWidget(item, disclosure=disclosure, id=wid)
-        return AssistantProseWidget(item, id=wid)
+            return SourcesWidget(item, disclosure=disclosure)
+        return AssistantProseWidget(item)
     if isinstance(item, ImageBlockItem):
-        return ImageBlockWidget(item, id=wid)
+        return ImageBlockWidget(item)
     if isinstance(item, PeerReportItem):
-        return PeerCardWidget(item, disclosure=disclosure, id=wid)
+        return PeerCardWidget(item, disclosure=disclosure)
     if isinstance(item, LifecycleNoticeItem):
-        return LifecycleWhisperWidget(item, disclosure=disclosure, id=wid)
-    return TurnReceiptWidget(item, disclosure=disclosure, id=wid)
+        return LifecycleWhisperWidget(item, disclosure=disclosure)
+    return TurnReceiptWidget(item, disclosure=disclosure)
 
 
 create_transcript_widget = build_item_widget
@@ -3421,10 +3420,12 @@ class TranscriptTurnContainer(Vertical):
         model_label: str | None = None,
         id: str | None = None,
     ) -> None:
-        super().__init__(id=id or f"turn-{turn.turn_id}")
+        super().__init__(id=id)
         self.turn = turn
         self.disclosure: DisclosureLevel = disclosure
         self.model_label: str | None = model_label
+        # Model keys can recur before Textual finishes pruning the old widget.
+        # Use these maps for identity rather than assigning the keys as DOM ids.
         self._widgets_by_id: dict[str, Widget] = {}
         self._rollup_widgets: dict[str, MinimalRollupWidget] = {}
         self._expanded_minimal_groups: set[str] = set()
@@ -3708,7 +3709,6 @@ class TranscriptTurnContainer(Vertical):
                         g_key,
                         grp,
                         expanded=is_expanded,
-                        id=f"rollup-{g_key}",
                     )
                     self._rollup_widgets[g_key] = rw
                     if anchor_w is not None and anchor_w.parent is self:

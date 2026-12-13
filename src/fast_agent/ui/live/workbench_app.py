@@ -655,6 +655,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
             run_in_host_context=self._run_turn_owner_callback,
         )
         self._unsubscribe_store: Callable[[], None] | None = None
+        # Key replaceable rows here, not by DOM id: their predecessors can still
+        # be awaiting Textual removal when a window change brings them back.
         self._notice_widgets: dict[str, LifecycleWhisperWidget] = {}
         self._turn_containers: dict[str, TranscriptTurnContainer] = {}
         self._sealed_synced_turn_ids: set[str] = set()
@@ -1229,13 +1231,22 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._refresh_header_and_phase()
         self.call_after_refresh(self._scroll_to_bottom_if_sticky)
 
+    def _mount_transcript_header(self, scroll: VerticalScroll, widget: Static) -> bool:
+        # mount() registers the ID immediately, before is_mounted. Keep the reference
+        # from then on. Conversely, remove() leaves the ID occupied until pruning
+        # finishes; if the header is needed again that soon, reconcile next frame.
+        if any(child.id == widget.id for child in scroll.children):
+            self._sync_scheduler.mark_dirty()
+            return False
+        scroll.mount(widget, before=0 if scroll.children else None)
+        return True
+
     def _sync_startup_screen(self, scroll: VerticalScroll | None = None) -> None:
         if not self._ui_mounted:
             return
         if not self.store.show_startup_screen:
             if self._startup_screen is not None:
-                if self._startup_screen.is_mounted:
-                    self._startup_screen.remove()
+                self._startup_screen.remove()
                 self._startup_screen = None
                 self._startup_screen_key = None
             return
@@ -1263,11 +1274,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             no_color,
             ascii_only,
         )
-        if (
-            self._startup_screen is not None
-            and self._startup_screen.is_mounted
-            and self._startup_screen_key == key
-        ):
+        if self._startup_screen is not None and self._startup_screen_key == key:
             return
 
         lines = render_startup_lines(
@@ -1280,12 +1287,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
             ascii_only=ascii_only,
         )
         content = Text("\n").join(lines)
-        if self._startup_screen is None or not self._startup_screen.is_mounted:
+        if self._startup_screen is None:
             widget = ChromeStatic(content, id="startup-screen")
-            if scroll.children:
-                scroll.mount(widget, before=0)
-            else:
-                scroll.mount(widget)
+            if not self._mount_transcript_header(scroll, widget):
+                return
             self._startup_screen = widget
         else:
             self._startup_screen.update(content)
@@ -1611,18 +1616,14 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 self._sealed_synced_turn_ids.discard(tid)
 
         if hidden_earlier_count > 0:
-            if self._earlier_banner is None or not self._earlier_banner.is_mounted:
-                banner = EarlierTurnsBanner(hidden_earlier_count, id="earlier-turns-banner")
-                if scroll.children:
-                    scroll.mount(banner, before=0)
-                else:
-                    scroll.mount(banner)
-                self._earlier_banner = banner
+            if self._earlier_banner is None:
+                banner = EarlierTurnsBanner(hidden_earlier_count)
+                if self._mount_transcript_header(scroll, banner):
+                    self._earlier_banner = banner
             else:
                 self._earlier_banner.set_hidden_count(hidden_earlier_count)
         elif self._earlier_banner is not None:
-            if self._earlier_banner.is_mounted:
-                self._earlier_banner.remove()
+            self._earlier_banner.remove()
             self._earlier_banner = None
 
         self._sync_startup_screen(scroll)
@@ -1640,7 +1641,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 widget = LifecycleWhisperWidget(
                     notice,
                     disclosure=self.disclosure,
-                    id=f"notice-{notice.item_id}",
                 )
                 self._notice_widgets[notice.item_id] = widget
                 if first_existing_turn is not None:
@@ -1668,7 +1668,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 turn,
                 disclosure=self.disclosure,
                 model_label=model_lbl,
-                id=f"turn-{turn.turn_id}",
             )
             self._turn_containers[turn.turn_id] = container
             if first_existing_turn is not None and not seen_existing:
