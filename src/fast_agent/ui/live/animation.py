@@ -58,7 +58,9 @@ def _render_braille_lit(cells: int, lit: set[tuple[int, int]]) -> str:
 
 
 TV_FRAME_SECONDS = 0.055
-TV_LINE_TICKS = 5 * 2  # Hold each flash / scanline frame for two snow frames.
+# Linger on the flash and full-width line, then snap inward at the original pace.
+_TV_LINE_FRAMES = (0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 4, 4)
+TV_LINE_TICKS = len(_TV_LINE_FRAMES)
 TV_SWITCH_OFF_TICKS = TV_LINE_TICKS + 3 + 3  # Phosphor dot, then darkness.
 
 
@@ -77,7 +79,7 @@ def render_tv_switch_off(cells: int, tick: int, *, ascii_mode: bool = False) -> 
     if tick >= TV_LINE_TICKS:
         return ".".center(cells) if ascii_mode else _render_braille_lit(cells, {(cells - 1, 2)})
 
-    frame = tick // 2
+    frame = _TV_LINE_FRAMES[tick]
     if frame == 0:
         return ("=" if ascii_mode else "⠶") * cells
     if ascii_mode:

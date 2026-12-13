@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from fast_agent.ui.live.animation import TV_SWITCH_OFF_TICKS
 from fast_agent.ui.live.model import (
     AssistantProseItem,
     BackgroundTaskSnapshot,
@@ -234,18 +235,18 @@ def test_startup_snow_changes_texture_without_pulsing_or_moving_the_model() -> N
     assert _conduit(first) != _conduit(ready)
 
 
-def test_ready_switches_off_at_half_speed_in_the_idle_gauge_only() -> None:
+def test_ready_holds_the_flash_then_contracts_in_the_idle_gauge_only() -> None:
     world = _world(45.0)
     ready = _bar(world)
-    frames = [_bar(world, startup_exit_tick=tick) for tick in range(16)]
+    frames = [_bar(world, startup_exit_tick=tick) for tick in range(TV_SWITCH_OFF_TICKS)]
     assert all(frame.plain[8:] == ready.plain[8:] for frame in frames)
     assert all("enter queue" not in frame.plain for frame in frames)
-    line = [_conduit(frame) for frame in frames[:10]]
-    assert line[0] == "⠶" * 7
-    assert line[::2] == line[1::2]
-    assert [len(row.strip()) for row in line[::2]] == [7, 7, 5, 3, 1]
-    assert _conduit(frames[10]) == "   ⠄   "
-    assert not _conduit(frames[-1]).strip()
+    slots = [_conduit(frame) for frame in frames]
+    assert slots[:3] == ["⠶" * 7] * 3
+    assert slots[3:6] == ["⠤" * 7] * 3
+    assert [len(row.strip()) for row in slots[6:-6]] == [5, 5, 3, 3, 1, 1]
+    assert slots[-6:-3] == ["   ⠄   "] * 3
+    assert slots[-3:] == [" " * 7] * 3
 
     world.phase = "responding"
     assert _bar(world, tick=0, startup_exit_tick=0) == _bar(world, tick=0)
