@@ -5215,7 +5215,7 @@ class LiveComposer(Widget):
         if self.has_open_completion_menu():
             self.accept_completion()
             return
-        # 2. Draft empty & menu closed -> enter transcript nav at newest card
+        # 2. Draft empty & menu closed -> enter transcript nav at the current viewport
         #    (if no cards exist, open completions so fresh sessions still discover `/` commands).
         if not ta.text.strip():
             focus_latest = getattr(self.app, "action_focus_or_toggle_latest", None)

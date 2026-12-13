@@ -3125,6 +3125,96 @@ def test_hangup_safe_driver_disables_focus_reporting_only_in_herdr(
 
 
 @pytest.mark.asyncio
+async def test_tab_keeps_short_live_transcript_in_place() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("Inspect file")
+    reducer.start_tool_call("read", {"path": "example.py"}, tool_use_id="call-1")
+    reducer.finish_tool_call("call-1", result_text="ok")
+    reducer.append_prose("Still working...")
+
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test(size=(100, 36)) as pilot:
+        await pilot.pause()
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        card = app.query_one(widgets.MinimalRollupWidget)
+        assert scroll.max_scroll_y == 0
+        row = card.region.y
+        assert row > scroll.region.y + scroll.region.height // 2
+
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is card
+        assert card.region.y == row
+        assert not app.query_one("#live-badge").display
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.focused is app.query_one("#composer-input")
+        assert card.region.y == row
+
+
+@pytest.mark.asyncio
+async def test_tab_enters_transcript_at_lowest_visible_card_after_scrolling() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    for i in range(10):
+        reducer.begin_turn(f"Inspect file {i}")
+        reducer.start_tool_call("read", {"path": f"{i}.py"}, tool_use_id=f"call-{i}")
+        reducer.finish_tool_call(f"call-{i}", result_text="ok")
+        reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer)
+    app.disclosure = "calm"
+    async with app.run_test(size=(100, 18)) as pilot:
+        await pilot.pause()
+        await pilot.press("pageup")
+        await pilot.pause()
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        cards = list(app.query(ToolRowWidget))
+        visible = [card for card in cards if scroll.region.overlaps(card.region)]
+        assert len(visible) >= 2 and visible[-1] is not cards[-1]
+        position = scroll.scroll_y
+
+        await pilot.press("tab")
+        assert app.focused is visible[-1]
+        assert scroll.scroll_y == position
+        await pilot.press("tab")
+        assert app.focused is visible[-2]
+        await pilot.press("escape")
+        assert scroll.scroll_y == position
+
+
+@pytest.mark.asyncio
+async def test_tab_in_scrolled_prose_finds_preceding_card() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    for i in range(2):
+        reducer.begin_turn(f"Check {i}")
+        reducer.start_tool_call("read", {"path": f"{i}.py"}, tool_use_id=f"call-{i}")
+        reducer.finish_tool_call(f"call-{i}", result_text="ok")
+        if i == 0:
+            reducer.append_prose("\n".join(f"Answer line {j}" for j in range(50)))
+            reducer.finalize_prose()
+        reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test(size=(100, 18)) as pilot:
+        await pilot.pause()
+        await pilot.press("pageup")
+        await pilot.pause()
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        earlier, later = app.query(widgets.MinimalRollupWidget)
+        assert earlier.region.bottom <= scroll.region.y
+        assert later.region.y >= scroll.region.bottom
+
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is earlier
+        assert scroll.region.overlaps(earlier.region)
+
+
+@pytest.mark.asyncio
 async def test_tab_from_composer_on_long_reply_releases_sticky_bottom_and_stays_scrolled_up() -> (
     None
 ):

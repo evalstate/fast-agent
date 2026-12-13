@@ -35,6 +35,7 @@ def test_render_startup_lines_wide_with_update_notice() -> None:
     assert "0.10.70 available" in plains[0]
     assert "uv tool install -U fast-agent-mcp" in plains[0]
     assert "enter" in joined
+    assert any("ctrl+j" in line and "new line" in line for line in plains)
     assert "F3" in joined
     assert "view mode" in joined
     assert "commands" in joined

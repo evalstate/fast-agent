@@ -1774,8 +1774,12 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
         total_items = self._count_transcript_items()
         new_items = max(0, total_items - self._live_badge_baseline_count)
-        show_badge = (not self._sticky_bottom) and (
-            self.store.world.phase != "idle" or new_items > 0
+        # When everything fits, adding a badge row would reset the transcript's
+        # bottom alignment on Tab, even though there's nothing to scroll to.
+        show_badge = (
+            not self._sticky_bottom
+            and (self.store.world.phase != "idle" or new_items > 0)
+            and self.query_one("#transcript-scroll", VerticalScroll).max_scroll_y > 0
         )
         if show_badge:
             badge_label = (
@@ -3273,9 +3277,21 @@ class WorkbenchApp(FullscreenApp[str | None]):
         if expandables:
             self._was_sticky_before_nav = self._sticky_bottom
             self._release_sticky_bottom()
-            latest = expandables[-1]
-            latest.focus()
-            latest.scroll_visible(animate=False)
+            target = expandables[-1]
+            scroll = self.query_one("#transcript-scroll", VerticalScroll)
+            if scroll.scroll_y < scroll.max_scroll_y:
+                # Walk back from the bottom edge. In a screenful of prose, this
+                # finds the preceding card rather than jumping to the live end.
+                bottom = scroll.scrollable_content_region.bottom
+                target = expandables[0]
+                for card in reversed(expandables):
+                    region = card.region
+                    if region and region.y < bottom:
+                        target = card
+                        break
+            target.focus(scroll_visible=False)
+            if not scroll.can_view_partial(target):
+                target.scroll_visible(animate=False)
             self._sync_composer_nav_visuals()
             return True
         return False
