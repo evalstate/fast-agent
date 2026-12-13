@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal
 from rich.cells import cell_len
 from rich.text import Text
 
+from fast_agent.llm.reasoning_effort import EFFORT_LEVELS
 from fast_agent.ui.context_usage_display import resolve_context_severity
 from fast_agent.ui.live.animation import (
     TV_FRAME_SECONDS,
@@ -181,16 +182,9 @@ def _join_left_right(left: Text, right: Text, *, cols: int) -> Text:
 
 
 _DEFAULT_AGENT_NAMES: frozenset[str] = frozenset({"", "agent", "default", "fast-agent"})
-_REASONING_GAUGE_MAP: dict[str, str] = {
-    "none": "⠀",
-    "minimal": "⣀",
-    "low": "⣀",
-    "medium": "⣤",
-    "high": "⣶",
-    "xhigh": "⣿",
-    "max": "⣿",
-    "adaptive": "⣿",
-}
+_DEFAULT_REASONING_LEVELS = tuple(level for level in EFFORT_LEVELS if level not in ("auto", "none"))
+# Index by enabled rank. The first cell leaves a half-cell gap against the model name.
+_REASONING_GAUGE_MAP = ("⠀", "⠰", "⠰⠆", "⠰⠶", "⠰⠶⠆", "⠰⠶⠶", "⠰⠶⠶⠆")
 _VERBOSITY_GAUGE_MAP: dict[str, str] = {
     "low": "▼",
     "medium": "▲",
@@ -506,6 +500,7 @@ class _StatusBarContext:
     narrow: bool
     inner_w: int
     model_label: str
+    reasoning_gauge: str
     ctx_alert: tuple[str, Style] | None
     warm_token: tuple[str, Style] | None
     gauge_tokens: list[tuple[str, Style]]
@@ -514,6 +509,23 @@ class _StatusBarContext:
     alert: tuple[str, Style] | None
     toast_token: tuple[str, Style] | None
     tdv_alert_str: str
+
+
+def _reasoning_gauge(world: WorldStateSnapshot) -> str:
+    """Count only the effort levels the current model actually offers."""
+    effort = (world.reasoning_effort or "").casefold()
+    if effort in ("off", "none"):
+        return _REASONING_GAUGE_MAP[0]
+    if effort == "on":
+        return _REASONING_GAUGE_MAP[1]
+    levels = _DEFAULT_REASONING_LEVELS
+    if world.reasoning_levels:
+        levels = tuple(level for level in levels if level in world.reasoning_levels)
+    if effort == "adaptive":
+        return _REASONING_GAUGE_MAP[len(levels)]
+    if effort not in levels:
+        return ""
+    return _REASONING_GAUGE_MAP[levels.index(effort) + 1]
 
 
 def _collect_gauge_tokens(
@@ -526,15 +538,12 @@ def _collect_gauge_tokens(
     """Collect model gauges; mode glyphs appear only when set to a non-default / enabled state."""
     gauge_tokens: list[tuple[str, Style]] = []
     if not ascii_mode:
-        r_glyph = _REASONING_GAUGE_MAP.get((world.reasoning_effort or "").casefold(), "")
         verbosity = (world.text_verbosity or "").casefold()
         v_glyph = (
             _VERBOSITY_GAUGE_MAP.get(verbosity, "")
             if verbosity not in ("", "medium", "default")
             else ""
         )
-        if r_glyph:
-            gauge_tokens.append((r_glyph, peer_s))
         if v_glyph:
             gauge_tokens.append((v_glyph, peer_s))
     st_val = (world.service_tier or "").casefold()
@@ -678,6 +687,7 @@ def _build_status_bar_context(
         narrow=narrow,
         inner_w=inner_w,
         model_label=model_label,
+        reasoning_gauge="" if ascii_mode else _reasoning_gauge(world),
         ctx_alert=ctx_alert,
         warm_token=warm_token,
         gauge_tokens=gauge_tokens,
@@ -720,7 +730,8 @@ def _build_steady_model(
         left.append(ctx.agent_prefix, style=ctx.muted)
         left.append(ctx.sep, style=ctx.muted)
     left.append(ctx.model_label, style=ctx.peer_s)
-    if inc_gauges and ctx.gauge_tokens:
+    if inc_gauges:
+        left.append(ctx.reasoning_gauge, style=ctx.peer_s)
         for tok, sty in ctx.gauge_tokens:
             left.append(" ")
             left.append(tok, style=sty)

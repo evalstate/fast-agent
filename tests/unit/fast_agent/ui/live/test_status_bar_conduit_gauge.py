@@ -346,7 +346,7 @@ def test_idle_bar_drops_mode_clutter() -> None:
     world.web_fetch_supported = True
     world.last_compaction_pct = (84, 22)
     quiet = _bar(world, disclosure="detail", view_mode="fullscreen").plain
-    assert "⣤" in quiet
+    assert f"{world.model}⠰⠶" in quiet
     for absent in ("▲", "▼", "»", "⊕", "⇣", "detail", "tab ↑ transcript", "compacted"):
         assert absent not in quiet
 
@@ -355,8 +355,10 @@ def test_idle_bar_drops_mode_clutter() -> None:
     world.web_search_enabled = True
     world.web_fetch_enabled = True
     loud = _bar(world).plain
-    for present in ("⣤", "▼", "»", "⊕", "⇣"):
-        assert present in loud
+    assert f"{world.model}⠰⠶ ▼ » ⊕ ⇣" in loud
+
+    world.reasoning_effort = "off"
+    assert f"{world.model}⠀ ▼ » ⊕ ⇣" in _bar(world).plain
 
 
 def _active_world(detail: str, *, phase: str = "running") -> WorldStateSnapshot:

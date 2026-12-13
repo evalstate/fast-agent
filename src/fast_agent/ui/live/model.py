@@ -646,6 +646,7 @@ class WorldStateSnapshot:
     provider: str = ""
     model: str = ""
     reasoning_effort: str | None = None
+    reasoning_levels: tuple[str, ...] = ()
     text_verbosity: str | None = None
     capabilities: str = ""
     cwd: str = ""

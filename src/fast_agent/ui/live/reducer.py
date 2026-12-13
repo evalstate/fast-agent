@@ -3974,6 +3974,7 @@ class ActivityReducer:
             logger.debug("Failed to resolve agent capability mode", exc_info=True)
 
         # LLM info & model capabilities
+        world.reasoning_levels = ()
         llm: Any = agent.llm if isinstance(agent, _AgentBoundary) else getattr(agent, "llm", None)
         if llm is not None:
             try:
@@ -3990,6 +3991,7 @@ class ActivityReducer:
                 try:
                     from fast_agent.commands.model_capabilities import (
                         resolve_reasoning_effort,
+                        resolve_reasoning_effort_spec,
                         resolve_service_tier,
                         resolve_service_tier_supported,
                         resolve_text_verbosity,
@@ -3999,6 +4001,9 @@ class ActivityReducer:
                         resolve_web_search_supported,
                     )
 
+                    spec = resolve_reasoning_effort_spec(llm)
+                    if spec is not None and spec.allowed_efforts:
+                        world.reasoning_levels = tuple(spec.allowed_efforts)
                     effort_setting = resolve_reasoning_effort(llm)
                     if effort_setting is not None:
                         if getattr(effort_setting, "kind", None) == "toggle":

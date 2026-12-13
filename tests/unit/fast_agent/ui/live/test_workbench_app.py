@@ -1185,21 +1185,13 @@ async def test_live_composer_rule_breaks_with_conduit_and_aligns_sandbox_and_tho
     store.world.reasoning_effort = "medium"
     store.world.text_verbosity = "medium"
 
-    # 2. Reasoning effort gauge for `medium` is symmetric even-height `⣤`
-    for effort, expected_glyph in (
-        ("minimal", "⣀"),
-        ("low", "⣀"),
-        ("medium", "⣤"),
-        ("high", "⣶"),
-        ("xhigh", "⣿"),
-        ("max", "⣿"),
-    ):
+    # 2. The attached gauge grows one two-dot column at a time, with a built-in gap.
+    for columns, effort in enumerate(("none", "minimal", "low", "medium", "high", "xhigh", "max")):
         store.world.reasoning_effort = effort
         bar_plain = render_status_bar(store.world, cols=100, no_color=True).plain
-        assert expected_glyph in bar_plain
-        assert "⣄" not in bar_plain
-        assert "⡀" not in bar_plain
-        assert "⣷" not in bar_plain
+        gauge = bar_plain.split(store.world.model, 1)[1].split(" ", 1)[0]
+        assert gauge.startswith("⠰" if columns else "⠀")
+        assert sum((ord(ch) - 0x2800).bit_count() for ch in gauge) == 2 * columns
     store.world.reasoning_effort = "medium"
 
     sbx = SandboxCellItem(
@@ -1574,7 +1566,7 @@ async def test_single_bar_startup_dim_shortcuts_mcp_alerts_and_live_keymap_card(
     startup_t = render_status_bar(
         store.world, cols=110, show_startup_hints=True, view_mode="scrollback", no_color=False
     )
-    assert "gemini-3-flash ⣤" in startup_t.plain
+    assert "gemini-3-flash⠰⠶" in startup_t.plain
     assert "? shortcuts · / commands · F3 view · F4 stats · ctrl+o fullscreen" in startup_t.plain
     assert "TVD" not in startup_t.plain
     assert "NRM" not in startup_t.plain
