@@ -319,6 +319,16 @@ def persist_model_picker_last_used_selection(
         cwd=Path.cwd(),
         override=request.home or settings.home,
     )
+    # Home configuration takes precedence over (rather than merging with)
+    # a discovered project file. Creating a last-used-only home file here
+    # would hide the project's tools and TUI settings on the very next load.
+    # Don't write to a project file without an explicit --config-path either.
+    if (
+        explicit_config_path is None
+        and settings._config_file
+        and Path(settings._config_file).parent.resolve() != home.resolve()
+    ):
+        return False
     write_target = "project" if explicit_config_path is not None else "env"
 
     try:
@@ -529,6 +539,10 @@ async def _select_model_from_picker(
     if live and mode == "fullscreen":
         from fast_agent.ui.live.startup_model_picker import run_startup_model_picker
 
+        # Keep the renderer chosen here even if persisting $system.last_used
+        # creates a new home config before the agent reloads its settings.
+        request.live = True
+        request.live_mode = "fullscreen"
         load_session = (
             partial(_startup_session, request.home)
             if request.allow_sessions and request.model_base_url is None

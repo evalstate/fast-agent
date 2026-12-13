@@ -239,6 +239,7 @@ class ManagedShellProcess:
     display_state: ShellDisplayState
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     poll_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    run_mode: Literal["foreground", "background"] = "foreground"
     completed_at: float | None = None
     terminated: bool = False
     buffered_result_recorded: bool = False

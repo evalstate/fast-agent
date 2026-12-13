@@ -422,7 +422,7 @@ async def test_workbench_mouse_scroll_up_survives_sync_from_store() -> None:
 
     # Also verify _HangupSafeLinuxDriver never enables ?1016h pixel mouse reporting
     # (which would deliver pixel coordinates when CSI 48;...t is suppressed).
-    from fast_agent.ui.live.workbench_app import _HANGUP_SAFE_LINUX_DRIVER_CLS
+    from fast_agent.ui.live.fullscreen import _HANGUP_SAFE_LINUX_DRIVER_CLS
 
     if _HANGUP_SAFE_LINUX_DRIVER_CLS is not None:
         writes: list[str] = []

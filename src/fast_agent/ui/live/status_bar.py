@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 import re
 import time
 from dataclasses import dataclass
@@ -12,8 +13,15 @@ from typing import TYPE_CHECKING, Literal
 from rich.cells import cell_len
 from rich.text import Text
 
+from fast_agent.llm.reasoning_effort import EFFORT_LEVELS
 from fast_agent.ui.context_usage_display import resolve_context_severity
-from fast_agent.ui.live.animation import current_spinner_tick, render_diffuse_cloud_frame
+from fast_agent.ui.live.animation import (
+    TV_FRAME_SECONDS,
+    current_spinner_tick,
+    render_diffuse_cloud_frame,
+    render_tv_static,
+    render_tv_switch_off,
+)
 from fast_agent.ui.live.model import (
     AssistantProseItem,
     ReasoningItem,
@@ -174,16 +182,9 @@ def _join_left_right(left: Text, right: Text, *, cols: int) -> Text:
 
 
 _DEFAULT_AGENT_NAMES: frozenset[str] = frozenset({"", "agent", "default", "fast-agent"})
-_REASONING_GAUGE_MAP: dict[str, str] = {
-    "none": "⠀",
-    "minimal": "⣀",
-    "low": "⣀",
-    "medium": "⣤",
-    "high": "⣶",
-    "xhigh": "⣿",
-    "max": "⣿",
-    "adaptive": "⣿",
-}
+_DEFAULT_REASONING_LEVELS = tuple(level for level in EFFORT_LEVELS if level not in ("auto", "none"))
+# Index by enabled rank. The first cell leaves a half-cell gap against the model name.
+_REASONING_GAUGE_MAP = ("⠀", "⠰", "⠰⠆", "⠰⠶", "⠰⠶⠆", "⠰⠶⠶", "⠰⠶⠶⠆")
 _VERBOSITY_GAUGE_MAP: dict[str, str] = {
     "low": "▼",
     "medium": "▲",
@@ -322,13 +323,18 @@ def _build_bar_alert(
     if blocked_tasks:
         t0 = blocked_tasks[0]
         extra = f" +{len(blocked_tasks) - 1}" if len(blocked_tasks) > 1 else ""
-        return (f"{glyphs.needs_you} {t0.label} needs input{extra}", warn_s)
+        label = t0.task_id if t0.kind == "mcp_task" else t0.label
+        return (f"{glyphs.needs_you} {label} needs input{extra} {arrow} F4", warn_s)
 
     failed_tasks = [t for t in world.background_tasks.values() if t.state == "failed"]
     if failed_tasks:
         t0 = failed_tasks[0]
         extra = f" +{len(failed_tasks) - 1}" if len(failed_tasks) > 1 else ""
-        return (f"{glyphs.fail} {t0.label} failed{extra}", fail_s)
+        label = t0.task_id if t0.kind == "mcp_task" else t0.label
+        return (f"{glyphs.fail} {label} failed{extra} {arrow} F4", fail_s)
+
+    if world.wake_paused:
+        return (f"MCP wake paused {arrow} F4", warn_s)
 
     return None
 
@@ -494,6 +500,7 @@ class _StatusBarContext:
     narrow: bool
     inner_w: int
     model_label: str
+    reasoning_gauge: str
     ctx_alert: tuple[str, Style] | None
     warm_token: tuple[str, Style] | None
     gauge_tokens: list[tuple[str, Style]]
@@ -502,6 +509,23 @@ class _StatusBarContext:
     alert: tuple[str, Style] | None
     toast_token: tuple[str, Style] | None
     tdv_alert_str: str
+
+
+def _reasoning_gauge(world: WorldStateSnapshot) -> str:
+    """Count only the effort levels the current model actually offers."""
+    effort = (world.reasoning_effort or "").casefold()
+    if effort in ("off", "none"):
+        return _REASONING_GAUGE_MAP[0]
+    if effort == "on":
+        return _REASONING_GAUGE_MAP[1]
+    levels = _DEFAULT_REASONING_LEVELS
+    if world.reasoning_levels:
+        levels = tuple(level for level in levels if level in world.reasoning_levels)
+    if effort == "adaptive":
+        return _REASONING_GAUGE_MAP[len(levels)]
+    if effort not in levels:
+        return ""
+    return _REASONING_GAUGE_MAP[levels.index(effort) + 1]
 
 
 def _collect_gauge_tokens(
@@ -514,15 +538,12 @@ def _collect_gauge_tokens(
     """Collect model gauges; mode glyphs appear only when set to a non-default / enabled state."""
     gauge_tokens: list[tuple[str, Style]] = []
     if not ascii_mode:
-        r_glyph = _REASONING_GAUGE_MAP.get((world.reasoning_effort or "").casefold(), "")
         verbosity = (world.text_verbosity or "").casefold()
         v_glyph = (
             _VERBOSITY_GAUGE_MAP.get(verbosity, "")
             if verbosity not in ("", "medium", "default")
             else ""
         )
-        if r_glyph:
-            gauge_tokens.append((r_glyph, peer_s))
         if v_glyph:
             gauge_tokens.append((v_glyph, peer_s))
     st_val = (world.service_tier or "").casefold()
@@ -666,6 +687,7 @@ def _build_status_bar_context(
         narrow=narrow,
         inner_w=inner_w,
         model_label=model_label,
+        reasoning_gauge="" if ascii_mode else _reasoning_gauge(world),
         ctx_alert=ctx_alert,
         warm_token=warm_token,
         gauge_tokens=gauge_tokens,
@@ -708,7 +730,8 @@ def _build_steady_model(
         left.append(ctx.agent_prefix, style=ctx.muted)
         left.append(ctx.sep, style=ctx.muted)
     left.append(ctx.model_label, style=ctx.peer_s)
-    if inc_gauges and ctx.gauge_tokens:
+    if inc_gauges:
+        left.append(ctx.reasoning_gauge, style=ctx.peer_s)
         for tok, sty in ctx.gauge_tokens:
             left.append(" ")
             left.append(tok, style=sty)
@@ -984,12 +1007,12 @@ def _build_idle_wake_tokens(
     These badges never enter the conduit: it is reserved for the context gauge while idle.
     """
     g = ctx.glyphs
-    running_bg = sum(1 for t in world.background_tasks.values() if t.state == "running")
+    processes = world.running_processes
+    bg_chip = (f"{g.background} {processes}", ctx.peer_s) if processes else None
     if not world.external_wake_active:
-        bg_chip = (f"{g.background} {running_bg}", ctx.peer_s) if running_bg > 0 else None
         return None, None, bg_chip
 
-    wait_count = world.external_wake_count if world.external_wake_count > 0 else running_bg
+    wait_count = world.external_wake_count
     summary = (world.external_wake_summary or "").strip().removeprefix(g.queued).strip()
     elapsed_wait = (
         _format_wait_elapsed(max(0.0, time.monotonic() - world.external_wake_since))
@@ -1001,7 +1024,7 @@ def _build_idle_wake_tokens(
     body = ctx.sep.join(part for part in parts if part)
     wake_label = f"{g.queued} {body}" if body else compact_label
     wake_compact = (compact_label, ctx.peer_s) if compact_label != wake_label else None
-    return (wake_label, ctx.peer_s), wake_compact, None
+    return (wake_label, ctx.peer_s), wake_compact, bg_chip
 
 
 def _render_idle_status_bar(
@@ -1009,9 +1032,16 @@ def _render_idle_status_bar(
     world: WorldStateSnapshot,
     *,
     show_startup_hints: bool,
+    startup_exit_tick: int | None,
     view_mode: Literal["scrollback", "fullscreen"],
 ) -> Text:
-    idle_conduit = _build_state_conduit(ctx, world, None, tick=None)
+    if startup_exit_tick is None:
+        idle_conduit = _build_state_conduit(ctx, world, None, tick=None)
+    else:
+        frame = render_tv_switch_off(ctx.inner_w, startup_exit_tick, ascii_mode=ctx.ascii_mode)
+        idle_conduit = _build_conduit(
+            ctx, frame, resolve_style("state.loading", no_color=ctx.is_no_color)
+        )
     wake_token, wake_compact, bg_chip = _build_idle_wake_tokens(ctx, world)
 
     ctrl_o_label = "ctrl+o scrollback" if view_mode == "fullscreen" else "ctrl+o fullscreen"
@@ -1021,7 +1051,7 @@ def _render_idle_status_bar(
             f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view{ctx.sep}ctrl+o",
             f"? shortcuts{ctx.sep}/ cmds",
         ]
-        if show_startup_hints and not ctx.toast_token and not ctx.alert
+        if show_startup_hints and not (ctx.toast_token or ctx.alert or wake_token or bg_chip)
         else []
     )
 
@@ -1201,6 +1231,43 @@ def _render_idle_status_bar(
     return _fit_line(left_options[-1], ctx.cols)
 
 
+def render_startup_status_bar(
+    world: WorldStateSnapshot,
+    *,
+    cols: int,
+    elapsed: float,
+    status: str,
+    toast: str | None = None,
+    glyphs: GlyphSet | None = None,
+    no_color: bool | None = None,
+) -> Text:
+    """Keep the normal gauge and model slots in place while input is queued."""
+    ctx = _build_status_bar_context(world, cols=cols, toast=toast, glyphs=glyphs, no_color=no_color)
+    # Repainting the same tick (e.g. while typing) must not change the snow.
+    rng = random.Random(int(elapsed / TV_FRAME_SECONDS))
+    pulse = render_tv_static(ctx.inner_w, rng, ascii_mode=ctx.ascii_mode)
+    left = _build_conduit(ctx, pulse, resolve_style("state.loading", no_color=ctx.is_no_color))
+    left.append(" ")
+    left.append_text(_build_steady_model(ctx, inc_cap=False, inc_agent=True, inc_gauges=False))
+
+    # Keep the queue hint even on small terminals. Don't flash a progress
+    # label for fast launches; give longer waits a quiet explanation.
+    right = Text(toast or "enter queue", style=ctx.muted)
+    if not toast:
+        detail = ctx.sep + status.lower()
+        exit_hint = ctx.sep + "ctrl+c twice to exit"
+        spare = cols - left.cell_len - right.cell_len - 2
+        if spare >= cell_len(detail):
+            if elapsed >= 2.0:
+                left.append(detail, style=ctx.muted)
+            if spare >= cell_len(detail + exit_hint):
+                right.append(exit_hint)
+    right.truncate(max(0, cols - ctx.inner_w - 4))
+    if ctx.ascii_mode:
+        left.truncate(max(0, cols - right.cell_len - 1))
+    return _join_left_right(left, right, cols=cols)
+
+
 def render_status_bar(
     world: WorldStateSnapshot,
     *,
@@ -1212,6 +1279,7 @@ def render_status_bar(
     disclosure: DisclosureLevel = "minimal",
     toast: str | None = None,
     show_startup_hints: bool = False,
+    startup_exit_tick: int | None = None,
     show_nav_hint: bool | None = None,
     view_mode: Literal["scrollback", "fullscreen"] = "scrollback",
     scrolled_up: bool = False,
@@ -1235,6 +1303,7 @@ def render_status_bar(
         ctx,
         world,
         show_startup_hints=show_startup_hints,
+        startup_exit_tick=startup_exit_tick,
         view_mode=view_mode,
     )
 

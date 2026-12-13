@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from rich.text import Text
-from textual.containers import Horizontal, Vertical, VerticalGroup
+from textual.containers import Horizontal, Vertical, VerticalGroup, VerticalScroll
 from textual.css.query import NoMatches
 from textual.message import Message
 from textual.widget import Widget
@@ -31,6 +31,13 @@ from fast_agent.ui.live.command_io import (
     scan_draft_tokens,
 )
 from fast_agent.ui.live.host_services import text_cache_key as _text_cache_key
+from fast_agent.ui.live.inspector_view import (
+    inference_turns,
+    inspector_key_hint,
+    selected_turn_index,
+    step_inference_turn,
+)
+from fast_agent.ui.live.keymap_spec import INSPECTOR_SCROLL_KEYS, INSPECTOR_TAB_KEYS
 from fast_agent.ui.live.markdown import (
     _append_inline_md,
     _wrap_cell_text,
@@ -56,10 +63,10 @@ from fast_agent.ui.live.model import (
     UserPromptItem,
     WorldStateSnapshot,
 )
+from fast_agent.ui.live.queue_preview import queue_rail_previews
 from fast_agent.ui.live.renderers import (
     _build_live_code_rule,
     _flashing_cursor_visible,
-    _normalize_link_target,
     _render_markdown_prose_text,
     _render_sandbox_batch_line,
     append_streaming_cursor,
@@ -70,6 +77,7 @@ from fast_agent.ui.live.renderers import (
     render_compaction_notice_lines,
     render_composer_rule,
     render_footer_chips_line,
+    render_image_caption,
     render_inspector_lines,
     render_item_parts,
     render_minimal_machinery_rollup,
@@ -81,14 +89,13 @@ from fast_agent.ui.live.renderers import (
     split_markdown_fences,
     tool_row_body_text,
 )
-from fast_agent.ui.live.rollup import _decorate_step_rows
+from fast_agent.ui.live.rollup import _decorate_step_rows, render_minimal_disclosure_header
 from fast_agent.ui.live.sheet_host import layout_frame, should_keep_completion_dir_drill
 from fast_agent.ui.live.styles import (
     DisclosureLevel,
     agent_identity_color,
     highlight_code_ansi16,
     highlight_python_ansi16,
-    make_link_style,
     no_color_enabled,
     render_context_gauge,
     resolve_glyph_set,
@@ -1838,15 +1845,17 @@ class AssistantProseWidget(Widget):
         super().__init__(id=id)
         self.item = item
         self._subdued: bool = subdued
+        self._hosted_steps: set[str] = set()
         self._last_state_key: tuple[Any, ...] | None = None
         self._segment_sig: list[tuple[str, str]] = []
         self._segment_keys: list[tuple[Any, ...]] = []
         self._segment_widgets: list[Static] = []
         self._segment_render_cache: dict[tuple[Any, ...], Text] = {}
 
-    def set_subdued(self, subdued: bool) -> None:
-        if self._subdued != subdued:
+    def set_prose_context(self, subdued: bool, hosted_steps: set[str]) -> None:
+        if self._subdued != subdued or self._hosted_steps != hosted_steps:
             self._subdued = subdued
+            self._hosted_steps = hosted_steps
             self.refresh_from_item(self.item, force=True)
 
     def _build_rendered_segments_with_keys(
@@ -1998,8 +2007,9 @@ class AssistantProseWidget(Widget):
             new_cache[seg_key] = t
             rendered.append((kind, lang, t, seg_key))
 
-        if item.footer_chips and not is_streaming:
-            chips = tuple(item.footer_chips)
+        # Minimal mode already shows provider tools in the step rollup.
+        chips = tuple(c for c in item.footer_chips if c.partition(" ")[0] not in self._hosted_steps)
+        if chips and not is_streaming:
             chips_key = (
                 "footer_chips",
                 "",
@@ -2013,9 +2023,7 @@ class AssistantProseWidget(Widget):
             )
             chips_t = old_cache.get(chips_key)
             if chips_t is None:
-                chips_t = render_footer_chips_line(
-                    item.footer_chips, cols=cols, glyphs=g, no_color=False
-                )
+                chips_t = render_footer_chips_line(chips, cols=cols, glyphs=g, no_color=False)
             new_cache[chips_key] = chips_t
             rendered.append(("footer_chips", "", chips_t, chips_key))
 
@@ -2177,6 +2185,95 @@ class AssistantProseWidget(Widget):
         self._segment_sig = new_sig
         self._segment_keys = new_keys
         self._segment_widgets = new_widgets
+
+
+class SourcesWidget(ExpandableCard):
+    """Disclosure for a sealed source list, leaving inline citations in the answer."""
+
+    _header_selector = "#sources-header"
+    _click_toggle_ids = ("sources-header",)
+
+    DEFAULT_CSS = """
+    SourcesWidget {
+        height: auto;
+        margin-top: 1;
+    }
+    SourcesWidget > #sources-header {
+        pointer: pointer;
+    }
+    """
+
+    def __init__(
+        self, item: AssistantProseItem, *, disclosure: DisclosureLevel, id: str | None = None
+    ) -> None:
+        super().__init__(id=id)
+        self.item = item
+        self.disclosure = disclosure
+
+    def _is_card_open(self) -> bool:
+        return self.item.expanded
+
+    def refresh_from_item(
+        self,
+        item: AssistantProseItem,
+        *,
+        disclosure: DisclosureLevel | None = None,
+        force: bool = False,
+    ) -> None:
+        if not force and self.disclosure == disclosure:
+            return
+        if disclosure is not None:
+            self.disclosure = disclosure
+        if _widget_ready(self, self._header_selector):
+            self.query_one(self._header_selector, ChromeStatic).update(self._render_header())
+
+    def _render_header(self, *, focused: bool | None = None) -> Text:
+        label = f"Sources ({self.item.source_count})"
+        is_focused = self.has_focus if focused is None else focused
+        active = self._hovered or is_focused
+        if self.disclosure == "minimal":
+            return render_minimal_disclosure_header(
+                label,
+                cols=self._effective_width(),
+                expanded=self.item.expanded,
+                active=active,
+                focused=is_focused,
+                glyphs=resolve_glyph_set(),
+                no_color=no_color_enabled(),
+            )
+        return build_expandable_pill(
+            label, expanded=self.item.expanded, active=active, no_color=no_color_enabled()
+        )
+
+    def compose(self) -> ComposeResult:
+        yield ChromeStatic(self._render_header(), id="sources-header")
+        # Replace the plain heading, keeping the numbered rows and their link spans.
+        text = self.item.rich_text
+        assert text is not None
+        body = PayloadStatic(text[text.plain.index("\n") + 1 :], id="sources-body")
+        body.display = self.item.expanded
+        yield body
+
+    def toggle_expanded(self) -> None:
+        self.item.expanded = not self.item.expanded
+        self.query_one("#sources-header", ChromeStatic).update(self._render_header())
+        self.query_one("#sources-body", PayloadStatic).display = self.item.expanded
+        if self.item.expanded:
+            self.scroll_visible(animate=False)
+
+    def _handle_card_extra_key(self, event: events.Key) -> None:
+        if event.key == "c":
+            self.post_message(
+                CopyArtifactRequested(
+                    CopyArtifact(
+                        item_id=self.item.item_id,
+                        kind="prose",
+                        label="sources",
+                        content=self.item.plain_text,
+                    )
+                )
+            )
+            event.stop()
 
 
 class PeerCardWidget(ExpandableCard):
@@ -2819,7 +2916,6 @@ class ImageBlockWidget(Widget):
             self.add_class("user-image")
 
     def compose(self) -> ComposeResult:
-        mounted_img = False
         try:
             initial_viewport = self._available_viewport()
             bundle = _create_live_image_bundle(self.item, viewport=initial_viewport)
@@ -2835,28 +2931,10 @@ class ImageBlockWidget(Widget):
                 self._last_viewport = initial_viewport
                 self._initial_layout_applied = self.content_region.width > 0
                 yield img_widget
-                mounted_img = True
         except Exception:
             logger.debug("Failed to mount live terminal image", exc_info=True)
-            mounted_img = False
 
-        g = resolve_glyph_set()
-        cap = Text()
-        icon = "▣" if g.turn_rule != "--" else "[img]"
-        cap.append(f"{icon} ", style=resolve_style("role.peer"))
-        title = self.item.caption or self.item.label or self.item.mime_type
-        link_uri = _normalize_link_target(self.item.uri) if self.item.uri else ""
-        if link_uri:
-            cap.append(title, style=make_link_style(link_uri))
-        else:
-            cap.append(title, style=resolve_style("muted" if mounted_img else "text"))
-        if self.item.uri and self.item.uri not in title:
-            cap.append(" · ", style=resolve_style("muted"))
-            if link_uri:
-                cap.append(self.item.uri, style=make_link_style(link_uri))
-            else:
-                cap.append(self.item.uri, style=resolve_style("muted"))
-        yield ChromeStatic(cap, classes="image-caption")
+        yield ChromeStatic(render_image_caption(self.item), classes="image-caption")
 
     def on_mount(self) -> None:
         if self._img_widget is None:
@@ -3166,6 +3244,8 @@ def build_item_widget(
     if isinstance(item, SubagentGroupItem):
         return SubagentGroupWidget(item, disclosure=disclosure, id=wid)
     if isinstance(item, AssistantProseItem):
+        if item.source_count:
+            return SourcesWidget(item, disclosure=disclosure, id=wid)
         return AssistantProseWidget(item, id=wid)
     if isinstance(item, ImageBlockItem):
         return ImageBlockWidget(item, id=wid)
@@ -3404,7 +3484,17 @@ class TranscriptTurnContainer(Vertical):
             no_color=False,
         )
 
+    def _minimal_hosted_steps(self) -> set[str]:
+        if self.disclosure != "minimal":
+            return set()
+        return {
+            item.tool_name
+            for item in self.turn.items
+            if isinstance(item, ToolRowItem) and item.provider_hosted
+        }
+
     def compose(self) -> ComposeResult:
+        hosted_steps = self._minimal_hosted_steps()
         target_id, after_mach, intermediate_ids = self._compute_answer_target(self.turn)
         for item in self.turn.items:
             if item.item_id == target_id:
@@ -3420,7 +3510,7 @@ class TranscriptTurnContainer(Vertical):
                 yield hdr_w
             widget = build_item_widget(item, disclosure=self.disclosure)
             if isinstance(widget, AssistantProseWidget):
-                widget.set_subdued(item.item_id in intermediate_ids)
+                widget.set_prose_context(item.item_id in intermediate_ids, hosted_steps)
                 if item.item_id == target_id and bool(
                     self._render_asst_hdr(after_machinery=after_mach).plain
                 ):
@@ -3438,9 +3528,10 @@ class TranscriptTurnContainer(Vertical):
         hdr_t = self._render_asst_hdr(after_machinery=after_mach) if target_id else Text()
         show_hdr = bool(target_id and hdr_t.plain)
 
+        hosted_steps = self._minimal_hosted_steps()
         for item_id, w in self._widgets_by_id.items():
             if isinstance(w, AssistantProseWidget):
-                w.set_subdued(item_id in intermediate_ids)
+                w.set_prose_context(item_id in intermediate_ids, hosted_steps)
                 w.set_class(show_hdr and item_id == target_id, "has-answer-lead")
 
         hdr_matches = self.query(f"#asst-hdr-{self.turn.turn_id}")
@@ -3690,7 +3781,7 @@ class TranscriptTurnContainer(Vertical):
             stale_w = self._widgets_by_id.pop(stale_id)
             stale_w.remove()
         target_id, after_mach, _ = self._compute_answer_target(turn)
-        for item in turn.items:
+        for index, item in enumerate(turn.items):
             existing = self._widgets_by_id.get(item.item_id)
             if existing is None:
                 if item.item_id == target_id and not self.query(f"#asst-hdr-{self.turn.turn_id}"):
@@ -3706,7 +3797,18 @@ class TranscriptTurnContainer(Vertical):
                     self.mount(hdr_w)
                 widget = build_item_widget(item, disclosure=self.disclosure)
                 self._widgets_by_id[item.item_id] = widget
-                self.mount(widget)
+                # Calls reported only at completion can precede an already mounted answer.
+                before = None
+                if isinstance(item, ToolRowItem) and item.provider_hosted:
+                    before = next(
+                        (
+                            self._widgets_by_id[it.item_id]
+                            for it in turn.items[index + 1 :]
+                            if it.item_id in self._widgets_by_id
+                        ),
+                        None,
+                    )
+                self.mount(widget, before=before)
             elif isinstance(
                 existing,
                 (
@@ -3732,7 +3834,7 @@ class TranscriptTurnContainer(Vertical):
 
 
 class InspectorPanel(Widget):
-    """F4 Inference & MCP Inspector (tabs 1 Inference, 2 MCP & PTC, 3 Tasks & Queue)."""
+    """F4 inspector with pinned controls and a separately scrollable body."""
 
     can_focus = True
 
@@ -3743,14 +3845,15 @@ class InspectorPanel(Widget):
         height: auto;
     }
     InspectorPanel.inspector-side {
-        width: 44;
+        width: 64%;
+        max-width: 112;
         height: 100%;
         border-left: solid ansi_bright_black;
     }
     InspectorPanel.inspector-drawer {
         dock: bottom;
         width: 100%;
-        height: 14;
+        height: 88%;
         border-top: solid ansi_bright_black;
     }
     InspectorPanel .inspector-tabs {
@@ -3758,14 +3861,16 @@ class InspectorPanel(Widget):
         height: 1;
         background: ansi_default;
     }
-    InspectorPanel .inspector-body {
+    InspectorPanel #inspector-scroll {
         width: 100%;
         height: 1fr;
+        min-height: 0;
+        overflow-x: hidden;
         background: ansi_default;
     }
     InspectorPanel .inspector-footer {
         width: 100%;
-        height: 1;
+        height: auto;
         background: ansi_default;
         color: ansi_bright_black;
     }
@@ -3774,98 +3879,92 @@ class InspectorPanel(Widget):
     def __init__(self, store: SessionActivityStore, *, id: str | None = None) -> None:
         super().__init__(id=id or "inspector-panel")
         self.store = store
-        self.active_tab: Literal[1, 2, 3, 4] = 1
-        self._turn_offset: int = 0
+
+    @property
+    def active_tab(self) -> int:
+        return tuple(INSPECTOR_TAB_KEYS.values()).index(self.store.inspector_tab) + 1
+
+    @property
+    def _chrome_cols(self) -> int:
+        return self.content_size.width or 64
 
     def compose(self) -> ComposeResult:
-        yield ChromeStatic(self._render_tabs(), id="inspector-tabs", classes="inspector-tabs")
-        yield ChromeStatic(
-            self._render_body(),
-            id="inspector-body",
-            classes="inspector-body multiline-chrome",
-        )
-        yield ChromeStatic(
-            Text(
-                "[1-4] tab · [ ] turn · c copy JSON · F4 close",
-                style=resolve_style("muted"),
-            ),
-            classes="inspector-footer",
-        )
+        yield ChromeStatic("", id="inspector-tabs", classes="inspector-tabs")
+        with VerticalScroll(id="inspector-scroll", can_focus=False):
+            yield ChromeStatic("", id="inspector-body")
+        yield ChromeStatic("", id="inspector-footer", classes="inspector-footer")
 
     def on_resize(self, _event: events.Resize) -> None:
         self.refresh_view()
 
-    def set_tab(self, tab: Literal[1, 2, 3, 4]) -> None:
-        self.active_tab = tab
-        self.refresh_view()
+    def select_tab_key(self, key: str) -> bool:
+        tab = INSPECTOR_TAB_KEYS.get(key)
+        if tab is None:
+            return False
+        if self.store.inspector_tab != tab:
+            self.store.inspector_tab = tab
+            self.store.notify()
+            self.refresh_view()
+            self.query_one("#inspector-scroll", VerticalScroll).scroll_home(
+                animate=False, immediate=True
+            )
+        return True
+
+    def scroll_body(self, key: str) -> None:
+        scroll = self.query_one("#inspector-scroll", VerticalScroll)
+        if key == "home":
+            if self.store.inspector_tab == "inference" and self.store.inference_turn_id:
+                self.store.inference_turn_id = None
+                self.refresh_view()
+            scroll.scroll_home(animate=False, immediate=True)
+        elif key == "end":
+            scroll.scroll_end(animate=False, immediate=True)
+        else:
+            step = max(1, scroll.size.height - 1) if key in ("pageup", "pagedown") else 1
+            delta = -step if key in ("up", "pageup") else step
+            scroll.scroll_relative(y=delta, animate=False, immediate=True)
 
     def step_turn(self, delta: int) -> None:
-        if not self.store.turns:
-            return
-        max_offset = max(0, len(self.store.turns) - 1)
-        self._turn_offset = max(0, min(max_offset, self._turn_offset + delta))
+        step_inference_turn(self.store, delta)
         self.refresh_view()
+        self.query_one("#inspector-scroll", VerticalScroll).scroll_home(
+            animate=False, immediate=True
+        )
 
     def refresh_view(self) -> None:
         if not _widget_ready(self, "#inspector-tabs"):
             return
-        self.query_one("#inspector-tabs", ChromeStatic).update(self._render_tabs())
-        self.query_one("#inspector-body", ChromeStatic).update(self._render_body())
-
-    def _selected_turn(self) -> TurnRecord | None:
-        if not self.store.turns:
-            return None
-        idx = max(0, len(self.store.turns) - 1 - self._turn_offset)
-        return self.store.turns[idx]
-
-    def _render_tabs(self) -> Text:
-        tabs = [(1, "1 Inference"), (2, "2 MCP & PTC"), (3, "3 Tasks & Queue"), (4, "4 Agents")]
-        out = Text()
-        for num, label in tabs:
-            if num > 1:
-                out.append("  ")
-            if num == self.active_tab:
-                out.append(f" {label} ", style=resolve_style("focus"))
-            else:
-                out.append(label, style=resolve_style("muted"))
-        return out
-
-    def _render_body(self) -> Text:
-        tab_map: dict[int, Literal["inference", "mcp", "tasks", "agents"]] = {
-            1: "inference",
-            2: "mcp",
-            3: "tasks",
-            4: "agents",
-        }
-        tab_name = tab_map.get(self.active_tab, "inference")
-        cols = max(32, (self.size.width - 2) if self.size.width > 4 else 60)
-        lines = render_inspector_lines(
+        # Reserve one column for the scrollbar so toggling overflow never reflows the body.
+        tabs, *body = render_inspector_lines(
             self.store,
-            cols=cols,
-            tab=tab_name,
+            cols=max(1, self._chrome_cols - 1),
+            tab=self.store.inspector_tab,
             glyphs=resolve_glyph_set(),
         )
-        body_lines = lines[1:] if len(lines) > 1 else lines
-        out = Text()
-        for idx, line in enumerate(body_lines):
-            if idx > 0:
-                out.append("\n")
-            out.append_text(line)
-        return out
+        self.query_one("#inspector-tabs", ChromeStatic).update(tabs)
+        self.query_one("#inspector-body", ChromeStatic).update(Text("\n").join(body))
+        self.query_one("#inspector-footer", ChromeStatic).update(self._render_footer())
+
+    def _selected_turn(self) -> TurnRecord | None:
+        turns = inference_turns(self.store)
+        return turns[selected_turn_index(self.store, turns)] if turns else None
+
+    def _render_footer(self) -> Text:
+        hint = inspector_key_hint(
+            self._chrome_cols, inference=self.store.inspector_tab == "inference", copy=True
+        )
+        return Text(hint, style=resolve_style("muted"))
 
     def on_key(self, event: events.Key) -> None:
-        if event.key == "1":
-            self.set_tab(1)
+        if self.select_tab_key(event.key):
+            event.prevent_default()
             event.stop()
-        elif event.key == "2":
-            self.set_tab(2)
+        elif event.key in INSPECTOR_SCROLL_KEYS:
+            self.scroll_body(event.key)
+            event.prevent_default()
             event.stop()
-        elif event.key == "3":
-            self.set_tab(3)
-            event.stop()
-        elif event.key == "4":
-            self.set_tab(4)
-            event.stop()
+        elif self.store.inspector_tab != "inference":
+            return
         elif event.key in ("[", "left_square_bracket"):
             self.step_turn(1)
             event.stop()
@@ -3875,8 +3974,9 @@ class InspectorPanel(Widget):
         elif event.key == "c":
             turn = self._selected_turn()
             payload: dict[str, Any] = {
-                "agent": self.store.world.agent_name,
-                "model": self.store.world.model,
+                "agent": turn.agent_name if turn else self.store.world.agent_name,
+                "model": (turn.hops[-1].model if turn and turn.hops else "")
+                or self.store.world.model,
                 "turn": turn.turn_number if turn else None,
                 "hops": [
                     {
@@ -3906,15 +4006,15 @@ class InspectorPanel(Widget):
 
 
 class QueuedInputBar(ChromeStatic):
-    """Displays ``⧗ queued (N): ...`` above the composer when inputs are queued."""
+    """Displays up to two queued inputs and an overflow count above the composer."""
 
-    _last_queue_sig: tuple[tuple[str | None, str], ...] | None = None
+    _last_queue_sig: tuple[str, ...] | None = None
 
     DEFAULT_CSS = """
     QueuedInputBar {
         display: none;
         width: 100%;
-        height: 1;
+        height: auto;
         padding: 0 1;
         background: ansi_default;
         color: ansi_bright_black;
@@ -3930,35 +4030,21 @@ class QueuedInputBar(ChromeStatic):
             _set_display(self, False)
             self.update("")
             return
-        sig = tuple((q.sender, q.text) for q in queued)
-        if sig == self._last_queue_sig and self.display:
+        previews = queue_rail_previews(queued)
+        if previews == self._last_queue_sig and self.display:
             return
-        self._last_queue_sig = sig
+        self._last_queue_sig = previews
         _set_display(self, True)
-        g = resolve_glyph_set()
-        out = Text()
-        for idx, qmsg in enumerate(queued[:2]):
-            if idx > 0:
-                out.append("\n")
-            prev_q = (
-                unwrap_hc_message(qmsg.text).splitlines()[0].strip()[:64]
-                if qmsg.text.strip()
-                else ""
+        rail = resolve_glyph_set().queued_rail
+        self.update(
+            Text(
+                "\n".join(f"{rail} {preview}" for preview in previews), style=resolve_style("muted")
             )
-            label = f"{qmsg.sender}: {prev_q}" if qmsg.sender else prev_q
-            out.append(f"{g.queued_rail} {label}", style=resolve_style("muted"))
-        if len(queued) > 2:
-            out.append(f"\n{g.queued_rail} +{len(queued) - 2} more", style=resolve_style("muted"))
-        self.update(out)
+        )
 
 
 class _ComposerTextArea(TextArea):
     """Multi-line TextArea where Enter submits, Shift+Enter/Ctrl+J inserts newline, and <hc> paste is intercepted."""
-
-    class SubmitRequested(Message):
-        def __init__(self, text: str) -> None:
-            super().__init__()
-            self.text = text
 
     class HcPasteIntercepted(Message):
         def __init__(self, raw_text: str) -> None:
@@ -4033,13 +4119,15 @@ class _ComposerTextArea(TextArea):
             if multiline:
                 self.insert("\n")
                 return
-            self.post_message(self.SubmitRequested(self.text))
+            if comp is not None:
+                comp.submit()
             return
         if event.key in ("shift+enter", "ctrl+j", "alt+enter"):
             event.prevent_default()
             event.stop()
             if multiline:
-                self.post_message(self.SubmitRequested(self.text))
+                if comp is not None:
+                    comp.submit()
             else:
                 self.insert("\n")
             return
@@ -4640,6 +4728,10 @@ class LiveComposer(Widget):
         if self._completion_adapter.context_gen != self._last_context_gen:
             self.invalidate_completions()
 
+    def set_completion_adapter(self, adapter: CompletionAdapter) -> None:
+        self._completion_adapter = adapter
+        self.invalidate_completions()
+
     def get_history(self) -> list[str]:
         return list(self._history)
 
@@ -5123,7 +5215,7 @@ class LiveComposer(Widget):
         if self.has_open_completion_menu():
             self.accept_completion()
             return
-        # 2. Draft empty & menu closed -> enter transcript nav at newest card
+        # 2. Draft empty & menu closed -> enter transcript nav at the current viewport
         #    (if no cards exist, open completions so fresh sessions still discover `/` commands).
         if not ta.text.strip():
             focus_latest = getattr(self.app, "action_focus_or_toggle_latest", None)
@@ -5176,11 +5268,10 @@ class LiveComposer(Widget):
                 self._history_index = None
                 self.set_text(self._draft_before_history)
 
-    def on__composer_text_area_submit_requested(
-        self,
-        event: _ComposerTextArea.SubmitRequested,
-    ) -> None:
-        cleaned = event.text.strip()
+    def submit(self) -> None:
+        # Clear in the key handler, not a later message: the next draft may
+        # already be arriving in the same terminal read as the Enter key.
+        cleaned = self.text.strip()
         if not cleaned:
             return
         if not self._history or self._history[-1] != cleaned:

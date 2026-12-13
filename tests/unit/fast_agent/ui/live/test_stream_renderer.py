@@ -663,7 +663,7 @@ async def test_keybindings_and_workbench_handoff() -> None:
     await input_q.put(b"\x1bOS")
     await asyncio.sleep(0.03)
     assert store.inspector_open is True
-    assert "[inference]" in strip_ansi(stream.getvalue())
+    assert "[1 Inference]" in strip_ansi(stream.getvalue())
     await input_q.put(b"\x1b")
     await asyncio.sleep(0.08)
     assert store.inspector_open is False
@@ -776,6 +776,29 @@ def test_input_parser_handles_chunked_utf8_and_paste() -> None:
     ev4 = parser.feed(b"~")
     assert len(ev4) == 1
     assert getattr(ev4[0], "text", None) == "hello ✓"
+
+
+@pytest.mark.asyncio
+async def test_stream_first_prompt_uses_current_pty_not_previous_viewer() -> None:
+    master, slave = pty.openpty()
+    try:
+        termios.tcsetwinsize(slave, (18, 45))
+        stream = RecordingStream()
+        renderer = PrimaryStreamRenderer(stream, cols=132, rows=44)
+        session = StreamSession(
+            SessionActivityStore(), renderer=renderer, output_stream=stream, input_fd=slave
+        )
+        task = asyncio.create_task(session.run())
+        try:
+            await asyncio.sleep(0)  # first prompt, before a key or resize notification
+            assert (renderer.cols, renderer.rows) == (45, 18)
+            assert "\x1b[?1016l" in stream.getvalue()
+        finally:
+            os.write(master, b"\x04")
+            await asyncio.wait_for(task, timeout=2)
+    finally:
+        os.close(master)
+        os.close(slave)
 
 
 @pytest.mark.asyncio

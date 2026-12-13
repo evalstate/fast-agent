@@ -177,6 +177,8 @@ class _ExecutionStats:
     completed: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     started: int = 0
+    media_function: str | None = None
+    media_staged: int = 0
     calls: list[dict[str, Any]] = field(default_factory=list)
     # Nested results are consumed in the sandbox, so URL elicitations must be carried to the
     # exec_sandbox result for the user to see them.
@@ -253,6 +255,12 @@ class _NestedCalls:
             record["timing_ms"] = round(max(0.0, (time.perf_counter() - call_started) * 1000), 2)
         record.update(_call_record(call_id, tool_name, result), status="completed")
         (stats.failed if result.is_error else stats.completed).append(function_name)
+        # The built-in emits this receipt only after enqueueing the block. Count it here,
+        # even if the script discards the value or a sibling in gather() raises.
+        if function_name == stats.media_function and not result.is_error:
+            receipt = (result.meta or {}).get(FAST_AGENT_PTC_VALUE)
+            if isinstance(receipt, Mapping) and receipt.get("staged") is True:
+                stats.media_staged += 1
         stats.track_process(arguments, result)
         stats.url_elicitations.extend(url_elicitation_required_payloads(result))
         return result
@@ -766,7 +774,7 @@ class ProgrammaticToolRuntime:
             catalog = self._catalog if catalog is None else catalog
             prelude = self._prelude(catalog)
             self._executions += 1
-            stats = _ExecutionStats()
+            stats = _ExecutionStats(media_function=catalog.attach_media_function)
             output = _PrintedOutput()
             started = time.perf_counter()
             calls = _NestedCalls(
@@ -1037,7 +1045,7 @@ class ProgrammaticToolRuntime:
             sections.append(f"Output:\n{printed}")
         if value is not None:
             sections.append(f"Result:\n{render_value(value)}")
-        if not printed and value is None and not stats.running:
+        if not printed and value is None and not stats.running and not stats.media_staged:
             sections.append("(no output; print() values or end with an expression)")
         if _UNAWAITED_CALL.search("\n".join(sections)):
             sections.append(
@@ -1380,7 +1388,14 @@ def _header(status: str, stats: _ExecutionStats, started: float) -> str:
     elapsed = time.perf_counter() - started
     calls = len(stats.completed) + len(stats.failed)
     failed = f", {len(stats.failed)} failed" if stats.failed else ""
-    return f"Script {status} in {elapsed:.2f}s ({calls} call{'' if calls == 1 else 's'}{failed})"
+    header = f"Script {status} in {elapsed:.2f}s ({calls} call{'' if calls == 1 else 's'}{failed})"
+    media_failed = stats.failed.count(stats.media_function) if stats.media_function else 0
+    if stats.media_staged or media_failed:
+        header += f"\nMedia: {stats.media_staged} staged for next turn"
+        if media_failed:
+            header += f"; {media_failed} failed"
+        header += "."
+    return header
 
 
 def _syntax_error_result(report: str) -> CallToolResult:

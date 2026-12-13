@@ -119,6 +119,16 @@ With local shell access, every model gets the same keyword-only functions:
 - `subagent`, `attach_media`, `get_resource`, `generate_image`, and `edit_image` keep their names when enabled.
   The code tool remains `exec_sandbox` (JSON `code` or freeform `input`).
 
+Inside `exec_sandbox`, `await attach_media(source="frame.png")` stages the file for the
+next model call immediately. Its return value is a receipt: printing, assigning or returning
+it doesn't affect staging. The script status reports staged and failed attachments even if
+the script later raises. A staged item isn't confirmation that the provider processed it.
+
+By contrast, a function that returns an image, audio or binary resource as tool output
+gives the script a `{"media_id": ...}` handle. Include the handle in the final expression
+to show that media; printing it only shows the handle. You can return a list of selected
+handles. Structured results carry handles in `content` alongside `structured_content`.
+
 Return values are unchanged.
 Local Python function tools annotated with a JSON type (`bool`, `int`, `float`, `None`,
 `list[...]`, `dict[str, ...]` and unions of those) give code the value itself (`-> int`

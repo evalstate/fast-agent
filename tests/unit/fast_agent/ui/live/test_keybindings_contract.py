@@ -24,6 +24,7 @@ from fast_agent.ui.live.model import (
     AssistantProseItem,
     QueuedInputMessage,
     ReasoningItem,
+    RequestInferenceMetrics,
     SessionActivityStore,
     SubagentGroupItem,
     SubagentRow,
@@ -500,25 +501,45 @@ async def test_ctrl_x_prefix_strip_actions_selection_cut_and_unknown_swallow() -
 
 
 @pytest.mark.asyncio
+async def test_workbench_handoff_keeps_editing_draft_with_inspector_visible() -> None:
+    store = SessionActivityStore()
+    store.inspector_open = True
+    app = WorkbenchApp(store=store, initial_draft="items")
+    async with app.run_test(size=(110, 35)) as pilot:
+        draft = app.query_one("#composer-input", _ComposerTextArea)
+        await pilot.press("left_square_bracket", "2", "right_square_bracket")
+        assert draft.text == "items[2]"
+        assert store.inspector_open and store.inspector_tab == "inference"
+
+        await pilot.press("f4", "f4", "2")
+        assert store.inspector_tab == "cost"
+        assert draft.text == "items[2]"
+
+
+@pytest.mark.asyncio
 async def test_inspector_bracket_keys_step_turns() -> None:
     """InspectorPanel matches left_square_bracket / right_square_bracket to step turns."""
-    app = WorkbenchApp(store=_make_store_with_cards())
+    store = _make_store_with_cards()
+    for turn in store.turns:
+        turn.hops.append(RequestInferenceMetrics(1, turn.turn_id, "dev", input_tokens=1234))
+    app = WorkbenchApp(store=store)
     async with app.run_test(size=(110, 35)) as pilot:
-        await pilot.pause()
         await pilot.press("f4")
-        await pilot.pause()
         inspector = app.query_one("#inspector-panel", InspectorPanel)
-        inspector.focus()
-        await pilot.pause()
 
-        assert inspector._turn_offset == 0
+        def screen() -> str:
+            return "\n".join(strip.text for strip in app.screen._compositor.render_strips())
+
+        assert screen().index("Turn 2") < screen().index("Turn 1")
         await pilot.press("left_square_bracket")
-        await pilot.pause()
-        assert inspector._turn_offset == 1
-
+        assert "Turn 1 · history" in screen()
+        assert "Turn 2" not in screen()
+        assert inspector._selected_turn() is store.turns[0]
         await pilot.press("right_square_bracket")
-        await pilot.pause()
-        assert inspector._turn_offset == 0
+        assert "Turn 2" in screen()
+        await pilot.press("left_square_bracket", "home")
+        assert "Turn 2" in screen()
+        assert "· history" not in screen()
 
 
 # ---------------------------------------------------------------------------

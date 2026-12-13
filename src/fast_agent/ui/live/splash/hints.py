@@ -72,7 +72,7 @@ def _registry() -> dict[tuple[str, str], str]:
 
 def _key_for(table: dict[tuple[str, str], str], row: str, label: str) -> str:
     key = table.get((row, label), "")
-    # Prefer the first alternative when the card lists several ("alt+enter/ctrl+j").
+    # Prefer the first alternative when the card lists several.
     if "/" in key and len(key) > 1:
         key = key.split("/", 1)[0]
     return key

@@ -211,6 +211,9 @@ def test_local_provider_is_free(monkeypatch: pytest.MonkeyPatch) -> None:
     ("fields", "model", "expected"),
     [
         ({"service_tier": "batch"}, "paid-model", 1.5),
+        ({"timestamp": None}, "paid-model", 3.0),
+        ({"timestamp": None}, "clock-model", None),
+        ({"timestamp": None}, "old-model", None),
         ({}, "clock-model", None),  # Wednesday; rule is weekend-only
         ({"timestamp": _T0 + 3 * 86_400}, "clock-model", 3.0),  # Saturday
         ({}, "old-model", None),  # after effective.until
@@ -290,16 +293,24 @@ def test_openai_twelve_hour_cache_writes_use_their_own_rate() -> None:
     assert priced("paid-model").status == "unpriced"
 
 
-@pytest.mark.parametrize(("tier", "factor"), [("standard", 1), ("batch", 0.5), ("fast", 2)])
+@pytest.mark.parametrize(
+    ("provider", "tier", "factor"),
+    [
+        (Provider.RESPONSES, "standard", 1),
+        (Provider.RESPONSES, "batch", 0.5),
+        (Provider.RESPONSES, "fast", 2),
+        (Provider.COPILOT, "standard", 1),
+    ],
+)
 @pytest.mark.parametrize(("prompt", "standard_cost"), [(272_000, 2.2688), (272_001, 4.517616)])
 def test_bundled_astra_63_prices_entire_request_at_context_tier(
-    tier: str, factor: float, prompt: int, standard_cost: float
+    provider: Provider, tier: str, factor: float, prompt: int, standard_cost: float
 ) -> None:
     # OpenAI's GPT-6.3 Astra model page: 2k reads, 4k short + 5k long writes,
     # 1k output, ordinary input for the rest. Crossing 272k reprices all buckets.
     attempt = _attempt(
         "gpt-6.3-astra",
-        provider=Provider.RESPONSES,
+        provider=provider,
         service_tier=tier,
         prompt=prompt,
         completion=1_000,
@@ -510,6 +521,7 @@ def test_turn_perf_falls_back_to_usage_timing_without_messages() -> None:
             timing=InferenceTiming(duration_ms=3000, ttft_ms=1000),
         ),
         _attempt(completion=10, timestamp=60.0),  # failed retry: untimed
+        _attempt(timestamp=None, timing=InferenceTiming(duration_ms=2000)),  # undated history
     ]
 
     perf = compute_turn_perf(turn_usage=attempts)

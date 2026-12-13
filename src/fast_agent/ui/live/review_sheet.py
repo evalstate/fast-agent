@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from itertools import accumulate
 from typing import TYPE_CHECKING, Literal
 
+from rich.cells import chop_cells
 from rich.text import Text
 
 from fast_agent.human_input.tool_review_prompt import (
@@ -25,6 +27,7 @@ from fast_agent.ui.live.sheet_host import (
     SheetStep,
     TextEvent,
     apply_single_line_edit_key,
+    compact_viewport,
     detail_scroll_delta,
 )
 from fast_agent.ui.live.styles import (
@@ -95,6 +98,7 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
         self._note_buf = ""
         self._note_caret = 0
         self._preview_scroll = 0
+        self._compact_cols: int | None = None
         self._status = ""
         self._status_kind: Literal["info", "warning", "error"] = "info"
         max_detail_lines = max(
@@ -115,6 +119,12 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
     @property
     def preview_scroll(self) -> int:
         return self._preview_scroll
+
+    def set_viewport(self, cols: int, rows: int) -> None:
+        compact_cols = cols if compact_viewport(cols, rows) else None
+        if compact_cols != self._compact_cols:
+            self._compact_cols = compact_cols
+            self._preview_scroll = 0
 
     def _focused_item(self) -> ToolReviewItem | None:
         if not self._items:
@@ -197,34 +207,48 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
     def _session_pattern_for(self, item: ToolReviewItem) -> str | None:
         return default_session_pattern(item, cwd=self._cwd)
 
-    def _build_detail(self, item: ToolReviewItem) -> SheetDetail:
+    def _build_detail(self, item: ToolReviewItem, pattern: str | None) -> SheetDetail:
         preview = self._previews[item.call.id]
         base_tool = self._base_tool_name(item)
         provenance = item.call.server_name or "local"
         detail_lines = self._build_detail_lines(item, preview)
-        max_scroll = max(0, len(detail_lines) - 1)
-        scroll = max(0, min(self._preview_scroll, max_scroll))
-        self._preview_scroll = scroll
-
-        if preview.shell_command is not None and preview.file_edit is not None:
-            meta = f"{provenance} · shell + patch ({preview.file_edit.summary})"
-        elif preview.file_edit is not None:
-            meta = f"{provenance} · {preview.file_edit.summary}"
+        if self._compact_cols is not None:
+            title, meta = base_tool, provenance
+            if pattern is not None:
+                detail_lines.append(Text(f"Session: {pattern}"))
+            # Leave room for the right margin and the drawer's indentation. Fold
+            # styled text instead of clipping the right edge of tool arguments.
+            width = max(8, self._compact_cols - 3)
+            wrapped: list[Text] = []
+            for line in detail_lines:
+                for part in line.split("\n", allow_blank=True):
+                    part.expand_tabs()
+                    chunks = chop_cells(part.plain, width)
+                    wrapped.extend(part.divide(accumulate(map(len, chunks[:-1]))))
+            detail_lines = wrapped
         else:
-            meta = f"{provenance} · json args"
+            title = (
+                f"{base_tool} · {preview.subject}" if preview.subject != base_tool else base_tool
+            )
+            if preview.shell_command is not None and preview.file_edit is not None:
+                meta = f"{provenance} · shell + patch ({preview.file_edit.summary})"
+            elif preview.file_edit is not None:
+                meta = f"{provenance} · {preview.file_edit.summary}"
+            else:
+                meta = f"{provenance} · json args"
 
-        if len(self._items) > 1:
-            pat = self._session_pattern_for(item)
-            if pat is not None:
-                pat_disp = pat if len(pat) <= 32 else f"{pat[:31]}{self._glyphs.elision}"
+            if len(self._items) > 1 and pattern is not None:
+                pat_disp = (
+                    pattern if len(pattern) <= 32 else f"{pattern[:31]}{self._glyphs.elision}"
+                )
                 meta = f"{meta} · always: {pat_disp}"
 
-        title = f"{base_tool} · {preview.subject}" if preview.subject != base_tool else base_tool
+        self._preview_scroll = max(0, min(self._preview_scroll, len(detail_lines) - 1))
         return SheetDetail(
             lines=tuple(detail_lines),
             title=title,
             meta=meta,
-            scroll=scroll,
+            scroll=self._preview_scroll,
             keep_at_narrow=True,
         )
 
@@ -311,7 +335,10 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
                 )
             )
 
-        detail = self._build_detail(focused) if focused is not None else None
+        pattern = self._session_pattern_for(focused) if focused is not None else None
+        detail = self._build_detail(focused, pattern) if focused is not None else None
+        compact = self._compact_cols is not None
+        compact_actions: list[SheetHint] = []
 
         input_value: tuple[str, int] | None = None
         status = self._status
@@ -321,41 +348,49 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
         if self._mode == "note" and focused is not None:
             input_value = (self._note_buf, self._note_caret)
             if not status:
-                status = f"Deny with note for {self._base_tool_name(focused)} (sent to model)"
+                status = (
+                    "Deny with note · sent to model"
+                    if compact
+                    else f"Deny with note for {self._base_tool_name(focused)} (sent to model)"
+                )
                 status_kind = "warning"
-            hint_items = [enter_hint("deny + note")]
-            if self._edit_fn is not None:
-                hint_items.append(action_hint("ctrl+e", "$EDITOR"))
-            hint_items.append(esc_hint("back"))
-        elif is_single and focused is not None:
-            pat = self._session_pattern_for(focused)
-            hint_items = [enter_hint("approve")]
-            if pat is not None:
-                pat_disp = pat if len(pat) <= 32 else f"{pat[:31]}{g.elision}"
-                hint_items.append(action_hint("a", f"always ({pat_disp})"))
-            hint_items.extend(
-                [
-                    action_hint("n", "deny"),
-                    action_hint("r", "note"),
-                    scroll_hint(),
-                    esc_hint("cancel"),
-                ]
-            )
+            if compact:
+                hint_items = [esc_hint("back")]
+                if self._edit_fn is not None:
+                    hint_items.append(action_hint("ctrl+e", "Editor"))
+                hint_items.append(enter_hint("Deny + note"))
+            else:
+                hint_items = [enter_hint("deny + note")]
+                if self._edit_fn is not None:
+                    hint_items.append(action_hint("ctrl+e", "$EDITOR"))
+                hint_items.append(esc_hint("back"))
+        elif compact:
+            hint_items = [esc_hint("cancel")]
+            if focused is not None:
+                hint_items.extend([action_hint("n", "Deny"), action_hint("r", "Note")])
+                if pattern is not None:
+                    hint_items.append(action_hint("a", "Allow session"))
+                hint_items.append(enter_hint("Approve"))
+                if not is_single:
+                    compact_actions.extend([action_hint("↑", "Prev"), action_hint("↓", "Next")])
         else:
-            pat = self._session_pattern_for(focused) if focused is not None else None
-            hint_items = [move_hint("call"), enter_hint("approve")]
-            if pat is not None:
-                hint_items.append(action_hint("a", "always"))
-            hint_items.extend(
-                [
-                    action_hint("n", "deny"),
-                    action_hint("r", "note"),
-                    action_hint("Y/N", "all"),
-                    scroll_hint(),
-                    esc_hint("cancel"),
-                ]
+            hint_items = (
+                [enter_hint("approve")] if is_single else [move_hint("call"), enter_hint("approve")]
             )
-        hints = tuple(hint_items)
+            if pattern is not None:
+                pat_disp = pattern if len(pattern) <= 32 else f"{pattern[:31]}{g.elision}"
+                hint_items.append(
+                    action_hint("a", f"always ({pat_disp})" if is_single else "always")
+                )
+            hint_items.extend([action_hint("n", "deny"), action_hint("r", "note")])
+            if not is_single:
+                hint_items.append(action_hint("Y/N", "all"))
+            hint_items.extend([scroll_hint(), esc_hint("cancel")])
+
+        if compact and detail is not None:
+            compact_actions.extend(
+                [action_hint("shift+↑", "Args ↑"), action_hint("shift+↓", "Args ↓")]
+            )
 
         return SheetFrame(
             title=title,
@@ -363,10 +398,13 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
             rows=tuple(rows),
             cursor=self._cursor if rows else -1,
             input_value=input_value,
+            input_placeholder="Optional denial note" if compact else "",
             detail=detail,
             status=status,
             status_kind=status_kind,
-            hints=hints,
+            hints=tuple(hint_items),
+            compact_controls=compact,
+            compact_actions=tuple(compact_actions),
             empty_message="(no tool calls to review)",
             tall=True,
             min_rows=self._min_rows,
@@ -475,6 +513,12 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
             return SheetStep()
 
         name = event.name
+        if self._compact_cols is not None:
+            scroll_delta = detail_scroll_delta(event, line_step=1)
+            if scroll_delta is not None:
+                self._scroll_detail(scroll_delta)
+                return SheetStep()
+
         if name == "escape":
             self._mode = "browse"
             self._status = ""
@@ -576,6 +620,11 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
             return SheetStep()
 
         name = event.name
+        if name == "focus_row":
+            index = event.row_index
+            if index is not None and 0 <= index < len(self._items) and index != self._cursor:
+                self._move_cursor(index - self._cursor)
+            return SheetStep()
         if name in ("up", "ctrl_p"):
             self._move_cursor(-1)
             return SheetStep()
@@ -599,7 +648,7 @@ class ToolReviewSheet(InteractiveSheet[ToolReviewOutcome]):
 
         scroll_delta = detail_scroll_delta(
             event,
-            line_step=_DETAIL_SCROLL_STEP,
+            line_step=1 if self._compact_cols is not None else _DETAIL_SCROLL_STEP,
             page_step=_DETAIL_PAGE_STEP,
         )
         if scroll_delta is not None:

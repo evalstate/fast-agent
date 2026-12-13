@@ -106,9 +106,40 @@ class _ConfigurableFakeLLM:
         self.web_fetch_enabled = bool(value)
 
 
+def test_reasoning_gauge_counts_only_the_active_models_supported_levels() -> None:
+    from fast_agent.llm.model_database import ModelDatabase
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    llm = _ConfigurableFakeLLM()
+    agent = SimpleNamespace(name="fast-agent", llm=llm, usage_accumulator=None)
+    provider = SimpleNamespace(_agent=lambda _n: agent)
+
+    def gauge() -> str:
+        reducer.sync_world_from_provider(provider, "fast-agent")
+        bar = render_status_bar(store.world, cols=100, glyphs=UNICODE_GLYPHS)
+        return bar.plain.split(store.world.model, 1)[1].split(" ", 1)[0]
+
+    llm.model_name = "gpt-6.3-astra"
+    params = ModelDatabase.get_model_params(llm.model_name)
+    assert params is not None and params.reasoning_effort_spec is not None
+    llm.reasoning_effort_spec = params.reasoning_effort_spec
+    llm.reasoning_effort = ReasoningEffortSetting(kind="effort", value="low")
+    assert gauge() == "⠰"
+
+    # Switching models can add a lower level and remove an intermediate one.
+    llm.model_name = "custom"
+    llm.reasoning_effort_spec = ReasoningEffortSpec(
+        kind="effort", allowed_efforts=["none", "minimal", "low", "high"], allow_auto=True
+    )
+    assert gauge() == "⠰⠆"
+    llm.reasoning_effort = ReasoningEffortSetting(kind="effort", value="high")
+    assert gauge() == "⠰⠶"
+
+
 @pytest.mark.asyncio
 async def test_model_shortcuts_shift_tab_f6_f7_f8_f9_ctrl_t_and_f10() -> None:
-    """Shift+Tab cycles service_tier (`»`), F6 reasoning (`⣿`), F7 verbosity (`▲`), F8/F9 web tools, Ctrl+T MLT, F10 attachments."""
+    """Shift+Tab cycles service_tier (`»`), F6 reasoning (`⠰⠶`), F7 verbosity (`▲`), F8/F9 web tools, Ctrl+T MLT, F10 attachments."""
     vt = VirtualVT(cols=110, rows=24)
     rec = RecordingStream(vt)
     store = SessionActivityStore()
@@ -299,7 +330,7 @@ async def test_inline_menu_soft_wrap_and_steering_pop_up() -> None:
         await input_q.put(b"wait use pytest instead\r")
         await asyncio.sleep(0.03)
         assert len(store.queued_inputs) == 1
-        assert "┋ wait use pytest instead" in "\n".join(vt.non_empty_lines())
+        assert "┋ you: wait use pytest instead" in "\n".join(vt.non_empty_lines())
 
         # Press Up on empty composer -> pops queued steering back into buffer!
         await input_q.put(b"\x1b[A")
@@ -392,6 +423,7 @@ async def test_live_image_paste_end_to_end_and_mouse_focus_quietness(
     from textual import events
 
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+    from fast_agent.ui.live.fullscreen import _build_hangup_safe_linux_driver_class
     from fast_agent.ui.live.runner import resolve_live_turn_input
     from fast_agent.ui.live.stream_session import (
         KeyEvent,
@@ -400,10 +432,7 @@ async def test_live_image_paste_end_to_end_and_mouse_focus_quietness(
         TerminalInputParser,
     )
     from fast_agent.ui.live.widgets import LiveComposer, UserPromptWidget
-    from fast_agent.ui.live.workbench_app import (
-        WorkbenchApp,
-        _build_hangup_safe_linux_driver_class,
-    )
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
     from fast_agent.ui.prompt import clipboard_image as clip_mod
     from fast_agent.ui.prompt.clipboard_image import PastedClipboardImage
 

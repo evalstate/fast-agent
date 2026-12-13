@@ -17,11 +17,10 @@ from fast_agent.command_actions.models import TerminalInteractionUnavailable
 from fast_agent.config import get_settings
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.logging.transport import AsyncEventBus
-from fast_agent.human_input.elicitation_handler import use_live_elicitation_prompt
 from fast_agent.human_input.tool_review_prompt import use_tool_review_prompt
 from fast_agent.integrations.herdr_lifecycle import release_agent
+from fast_agent.llm.response_telemetry import observe_requests
 from fast_agent.mcp.oauth_prompt import use_live_oauth_callback_prompt
-from fast_agent.mcp.tasks_manager import use_interactive_task_detach
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.ui.console import capture_console_for_live, ensure_blocking_console
 from fast_agent.ui.live.command_io import (
@@ -47,6 +46,7 @@ from fast_agent.ui.live.model import SessionActivityStore
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer
 from fast_agent.ui.progress_display import progress_display
+from fast_agent.ui.startup_screen import startup_screen
 from fast_agent.ui.terminal_streams import (
     ensure_blocking_tty_outputs,
     unwrap_tty_stream,
@@ -58,8 +58,12 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
     from fast_agent.agents.agent_types import AgentType
+    from fast_agent.config import Settings
+    from fast_agent.llm.response_telemetry import RequestTimingCapture
+    from fast_agent.session.subagent_runs import HcChildLedgerSnapshot
     from fast_agent.ui.live.stream_session import StreamSession
     from fast_agent.ui.live.styles import DisclosureLevel
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
 
 __all__ = [
     "ShortcutCallbacks",
@@ -304,11 +308,14 @@ def _record_turn_usage_hops(
         provider = str(getattr(provider_raw, "value", provider_raw) or "")
         model = str(getattr(turn_usage, "model", "") or "")
         cost_usd = getattr(turn_usage, "cost_usd", None)
-        if not isinstance(cost_usd, (int, float)) or isinstance(cost_usd, bool):
+        is_approx = False
+        if not isinstance(cost_usd, (int, float)) or isinstance(cost_usd, bool) or cost_usd == 0:
             try:
                 from fast_agent.llm.pricing import price_turn_usage
 
-                cost_usd = price_turn_usage(turn_usage).cost_usd
+                price = price_turn_usage(turn_usage)
+                cost_usd = price.cost_usd
+                is_approx = price.is_approx
             except Exception:
                 cost_usd = None
         service_tier = getattr(turn_usage, "service_tier", None)
@@ -326,6 +333,7 @@ def _record_turn_usage_hops(
             output_tokens=output_tokens,
             reasoning_tokens=reasoning_tokens,
             cost_usd=float(cost_usd) if cost_usd is not None else None,
+            cost_is_approx=is_approx,
             service_tier=str(service_tier) if service_tier else None,
         )
 
@@ -338,7 +346,7 @@ def _finalize_turn_telemetry(
     reducer: ActivityReducer,
     store: SessionActivityStore,
     agent_after: Any,
-    target_agent: str,
+    hc_children: tuple[HcChildLedgerSnapshot, ...],
     turns_before: int,
     sub_turns_before: int,
     turn_wall_s: float,
@@ -349,7 +357,6 @@ def _finalize_turn_telemetry(
     """Compute conservation ``TurnSummary`` across main + subagents + ``hc`` children and persist watermark."""
     from fast_agent.llm.turn_summary import ReceiptWatermark, build_turn_summary
     from fast_agent.session.snapshot import session_receipt_watermark
-    from fast_agent.session.subagent_runs import collect_hc_child_ledger_snapshots
     from fast_agent.types.conversation_summary import split_into_turns
 
     eff_sm = session_manager or (
@@ -401,12 +408,6 @@ def _finalize_turn_telemetry(
         all_sub_attempts[sub_turns_before:] if sub_turns_before < len(all_sub_attempts) else []
     )
 
-    hc_children = (
-        collect_hc_child_ledger_snapshots(eff_sm, parent_agent_name=target_agent)
-        if eff_sm is not None
-        else ()
-    )
-
     raw_history = getattr(agent_after, "message_history", None) if agent_after is not None else None
     msg_turns = (
         split_into_turns(list(raw_history))
@@ -435,10 +436,6 @@ def _finalize_turn_telemetry(
             cache_busted=cache_busted,
         )
         reducer.set_pending_turn_summary(summary)
-        if summary.session_cost.cost_usd is not None:
-            store.world.total_cost_usd = float(summary.session_cost.cost_usd)
-        store.world.total_cost_status = summary.session_cost.status
-        store.world.total_cost_is_approx = summary.session_cost.is_approx
         if cur_session is not None and hasattr(cur_session, "persist_receipt_watermark"):
             cur_session.persist_receipt_watermark(wm.to_dict())
 
@@ -457,6 +454,67 @@ class HostHandoff:
     handoff_turn_task: asyncio.Task[Any] | None = None
 
 
+def prepare_live_terminal(settings: Settings, workbench: WorkbenchApp | None = None) -> None:
+    """Prepare terminal output and probe images before the first live input reader starts."""
+    ensure_blocking_tty_outputs()
+    ensure_blocking_console()
+    # The fullscreen input driver can discover image capabilities as replies
+    # arrive. Other frontends must finish the probe before they take stdin.
+    with suppress(Exception):
+        from fast_agent.ui.terminal_images.probe import prepare_terminal_image_probe
+        from fast_agent.ui.terminal_images.renderer import _active_terminal_image_settings
+
+        if _active_terminal_image_settings(settings) is not None:
+            if workbench is None or not workbench.prepare_image_probe():
+                prepare_terminal_image_probe()
+
+
+async def run_workbench(app: WorkbenchApp, *, ready: asyncio.Event | None = None) -> str | None:
+    """Run the fullscreen driver, which owns stderr until Textual restores the terminal."""
+    from fast_agent.ui.live.stream_session import _LiveStderrCapture
+
+    loop = asyncio.get_running_loop()
+
+    # Textual installs a loop-wide eager factory. Don't let it change task
+    # ordering for agent initialization or persist past the fullscreen session.
+    task_factory = loop.get_task_factory()
+
+    async def mounted(_pilot: Any) -> None:
+        assert ready is not None
+        loop.set_task_factory(task_factory)
+        # Let the banner and editable composer paint before synchronous setup work.
+        app.call_after_refresh(ready.set)
+
+    def route_stderr(message: str) -> None:
+        if loop.is_running():
+            loop.call_soon_threadsafe(app.reducer.add_notice, "info", message)
+
+    stderr = sys.stderr
+    if stderr is not None and stderr.isatty() and not isinstance(stderr, _LiveStderrCapture):
+        sys.stderr = _LiveStderrCapture(stderr, route_stderr)
+    try:
+        if ready is None:
+            return await app.run_async()
+        return await app.run_async(auto_pilot=mounted)
+    finally:
+        if loop.get_task_factory() is asyncio.eager_task_factory:
+            loop.set_task_factory(task_factory)
+        if sys.stderr is not stderr and isinstance(sys.stderr, _LiveStderrCapture):
+            with suppress(Exception):
+                sys.stderr.flush()
+            sys.stderr = stderr
+
+
+def prepare_workbench_size() -> None:
+    """Don't let stale environment dimensions override the real TTY on frame zero."""
+    with suppress(OSError, ValueError):
+        if sys.stdout.isatty():
+            size = os.get_terminal_size(sys.stdout.fileno())
+            for key, value in (("LINES", size.lines), ("COLUMNS", size.columns)):
+                if key in os.environ and os.environ[key] != str(value):
+                    os.environ.pop(key)
+
+
 async def run_live_interactive(
     *,
     prompt_provider: Any,
@@ -472,21 +530,33 @@ async def run_live_interactive(
     live_mode: Literal["fullscreen", "scrollback"] = "fullscreen",
 ) -> str:
     """Run an interactive `--live` TUI session (`workbench` or `stream`)."""
+    from fast_agent.human_input.elicitation_handler import use_live_elicitation_prompt
+    from fast_agent.mcp.tasks_manager import use_interactive_task_detach
+
     del agent_types, pinned_agent
 
-    if unwrap_tty_stream(sys.stdout) is None or os.environ.get("TERM", "").lower() == "dumb":
+    screen = startup_screen.get()
+    startup = screen.workbench if screen is not None and live_mode == "fullscreen" else None
+    # Textual captures sys.stdout for the life of an already-mounted workbench.
+    # Use the original TTY for control sequences and subsequent Ctrl+O switches.
+    output = startup.stdout if startup is not None else sys.stdout
+    if unwrap_tty_stream(output) is None or os.environ.get("TERM", "").lower() == "dumb":
         raise ValueError("live interactive mode requires a non-dumb TTY stdout")
 
     settings = get_settings()
     tui_settings = settings.tui
 
-    store = SessionActivityStore()
+    if startup is None:
+        store = SessionActivityStore()
+        reducer = ActivityReducer(
+            store,
+            tools_expand=tui_settings.tools_expand,
+            reasoning_mode=tui_settings.reasoning,
+        )
+    else:
+        store = startup.app.store
+        reducer = startup.app.reducer
     store.world.herdr_terminal_id = os.environ.get("HC_TERMINAL_ID")
-    reducer = ActivityReducer(
-        store,
-        tools_expand=tui_settings.tools_expand,
-        reasoning_mode=tui_settings.reasoning,
-    )
     live_display = LiveDisplay(store, reducer, config=settings)
 
     eff_sm = session_manager or (
@@ -567,9 +637,30 @@ async def run_live_interactive(
             session_manager=eff_sm,
         )
         aggregator = getattr(agent, "aggregator", None) if agent is not None else None
+        # Keep the receipt's start offset fixed. Only the inspector advances per request.
+        recorded = turns_before
+        turn = store.active_turn
+
+        def request_changed(capture: RequestTimingCapture | None) -> None:
+            nonlocal recorded
+            if turn is None or store.active_turn is not turn:
+                return
+            turn.active_request = capture
+            if capture is None and usage_acc is not None and len(usage_acc.turns) > recorded:
+                reducer.sync_context_usage(usage_acc)
+                _record_turn_usage_hops(
+                    reducer, agent, agent_name=target_agent, start_offset=recorded
+                )
+                recorded = len(usage_acc.turns)
+            else:
+                store.notify()
+
         res = ""
         try:
-            with use_interactive_task_detach(aggregator):
+            with (
+                use_interactive_task_detach(aggregator),
+                observe_requests(getattr(agent, "llm", None), request_changed),
+            ):
                 res = await send_func(raw_message, target_agent)
         finally:
             turn_wall_s = max(0.001, time.perf_counter() - turn_started_mono)
@@ -578,10 +669,10 @@ async def run_live_interactive(
                 reducer,
                 agent_after,
                 agent_name=target_agent,
-                start_offset=turns_before,
+                start_offset=recorded,
             )
             sid2, stitle2 = _current_session_meta(session_manager, harness_session)
-            reducer.sync_world_from_provider(
+            hc_children = reducer.sync_world_from_provider(
                 prompt_provider,
                 target_agent,
                 session_id=sid2,
@@ -593,7 +684,7 @@ async def run_live_interactive(
                     reducer=reducer,
                     store=store,
                     agent_after=agent_after,
-                    target_agent=target_agent,
+                    hc_children=hc_children,
                     turns_before=turns_before,
                     sub_turns_before=sub_turns_before,
                     turn_wall_s=turn_wall_s,
@@ -674,19 +765,11 @@ async def run_live_interactive(
                     loop.call_soon_threadsafe(_deliver_subagent_progress, event)
 
         stack.enter_context(progress_display.observe(_on_progress_event))
-        ensure_blocking_tty_outputs()
-        ensure_blocking_console()
-        # Pre-warm terminal graphics capabilities (Kitty TGP / Sixel / cell size) BEFORE
-        # StreamSession or WorkbenchApp takes ownership of stdin so probe replies never
-        # race the live input reader or leak into the composer.
-        with suppress(Exception):
-            from fast_agent.ui.terminal_images.probe import prepare_terminal_image_probe
-            from fast_agent.ui.terminal_images.renderer import _active_terminal_image_settings
-
-            if _active_terminal_image_settings(settings) is not None:
-                prepare_terminal_image_probe()
-
-        stack.enter_context(use_tty_control_stream(sys.stdout))
+        if startup is None:
+            prepare_live_terminal(settings)
+        else:
+            startup.stop_capture()
+        stack.enter_context(use_tty_control_stream(output))
         stack.enter_context(
             capture_console_for_live(
                 lambda line, is_err: reducer.add_notice("warning" if is_err else "info", line)
@@ -721,7 +804,7 @@ async def run_live_interactive(
         pending_prompt = default_prompt
         handoff = HostHandoff(detail=tui_settings.detail)
         shared_stream_renderer = PrimaryStreamRenderer(
-            sys.stdout,
+            output,
             glyph_mode=tui_settings.glyphs,
             disclosure=tui_settings.detail,
         )
@@ -775,37 +858,37 @@ async def run_live_interactive(
                     )
                     break
                 else:
-                    from fast_agent.ui.live.stream_session import _LiveStderrCapture
                     from fast_agent.ui.live.workbench_app import WorkbenchApp
 
-                    # Prevent stale $LINES/$COLUMNS from lying to shutil.get_terminal_size() on Frame 0!
-                    with suppress(OSError, ValueError):
-                        if sys.stdout.isatty():
-                            real_sz = os.get_terminal_size(sys.stdout.fileno())
-                            if "LINES" in os.environ and os.environ.get("LINES") != str(
-                                real_sz.lines
-                            ):
-                                os.environ.pop("LINES", None)
-                            if "COLUMNS" in os.environ and os.environ.get("COLUMNS") != str(
-                                real_sz.columns
-                            ):
-                                os.environ.pop("COLUMNS", None)
-
-                    wb_shortcuts = controller.build_shortcut_callbacks()
                     first_p = pending_prompt if pending_prompt.strip() else ""
                     pending_prompt = ""
-                    app = WorkbenchApp(
-                        controller=controller,
-                        allow_mode_switch=True,
-                        initial_draft=handoff.draft,
-                        initial_prompt=first_p,
-                        initial_multiline=handoff.multiline,
-                        initial_history=handoff.history,
-                        adopted_turn_task=handoff.handoff_turn_task,
-                        completion_adapter=shared_completion_adapter,
-                        plugin_keymap=controller.plugin_keymap,
-                        **wb_shortcuts,
-                    )
+                    if startup is not None:
+                        # History, display overrides, live prompts and the target agent
+                        # are now bound. Only now may the first queued turn run.
+                        app = startup.app
+                        app.finish_startup(
+                            controller=controller,
+                            completion_adapter=shared_completion_adapter,
+                            initial_prompt=first_p,
+                        )
+                        startup.adopt()
+                        mounted_task = startup.task
+                        startup = None
+                    else:
+                        mounted_task = None
+                        prepare_workbench_size()
+                        app = WorkbenchApp(
+                            controller=controller,
+                            allow_mode_switch=True,
+                            initial_draft=handoff.draft,
+                            initial_prompt=first_p,
+                            initial_multiline=handoff.multiline,
+                            initial_history=handoff.history,
+                            adopted_turn_task=handoff.handoff_turn_task,
+                            completion_adapter=shared_completion_adapter,
+                            plugin_keymap=controller.plugin_keymap,
+                            **controller.build_shortcut_callbacks(),
+                        )
                     handoff.handoff_turn_task = None
                     app.disclosure = handoff.detail
 
@@ -813,6 +896,7 @@ async def run_live_interactive(
                         background_wake_pump(
                             prompt_provider=prompt_provider,
                             reducer=reducer,
+                            idle_cache_warming=controller.idle_cache_warming,
                             get_agent_name=lambda: controller.current_agent,
                             is_idle=lambda: (
                                 app._ui_mounted
@@ -827,26 +911,11 @@ async def run_live_interactive(
                         )
                     )
 
-                    saved_wb_stderr: Any = None
-                    if hasattr(sys.stderr, "isatty") and not isinstance(
-                        sys.stderr, _LiveStderrCapture
-                    ):
-                        with suppress(Exception):
-                            if sys.stderr.isatty():
-                                saved_wb_stderr = sys.stderr
-
-                                def _route_wb_stderr(msg: str) -> None:
-                                    if loop.is_running():
-                                        loop.call_soon_threadsafe(reducer.add_notice, "info", msg)
-
-                                sys.stderr = _LiveStderrCapture(saved_wb_stderr, _route_wb_stderr)
                     try:
-                        wb_res = await app.run_async()
+                        wb_res = await (
+                            mounted_task if mounted_task is not None else run_workbench(app)
+                        )
                     finally:
-                        if saved_wb_stderr is not None:
-                            with suppress(Exception):
-                                sys.stderr.flush()
-                            sys.stderr = saved_wb_stderr
                         wake_task.cancel()
                         with suppress(asyncio.CancelledError):
                             await wake_task
@@ -1054,6 +1123,7 @@ async def _run_stream_mode(
         background_wake_pump(
             prompt_provider=controller.prompt_provider,
             reducer=controller.reducer,
+            idle_cache_warming=controller.idle_cache_warming,
             get_agent_name=lambda: controller.current_agent,
             is_idle=lambda: (
                 stream_session._running

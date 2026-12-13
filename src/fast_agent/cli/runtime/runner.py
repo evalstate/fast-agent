@@ -15,6 +15,7 @@ from fast_agent.integrations.program_resume import (
     deactivate_program_resume,
 )
 from fast_agent.ui.interactive_diagnostics import write_interactive_trace
+from fast_agent.ui.startup_screen import startup_screen_scope
 from fast_agent.utils.async_utils import configure_uvloop, create_event_loop, ensure_event_loop
 
 if TYPE_CHECKING:
@@ -83,6 +84,7 @@ def _timeout_seconds_for_request(request: "AgentRunRequest") -> int | None:
     return request.timeout_seconds
 
 
+@startup_screen_scope()
 def run_request(request: AgentRunRequest) -> None:
     """Run an agent request with CLI-compatible loop lifecycle semantics."""
     from .agent_setup import run_agent_request

@@ -23,6 +23,19 @@ fast-agent --url https://huggingface.co/mcp
 fast-agent --npx @modelcontextprotocol/server-everything
 ```
 
+## Typing during startup
+
+In the fullscreen CLI, you can start typing while the agent loads and
+local stdio MCP servers connect. **Enter** queues your message. The workbench sends it only after
+the agent has loaded its tools and instructions and restored any requested
+session. You can keep editing your next draft while you wait.
+For remote MCP connections that may need a sign-in prompt, the composer
+opens after startup instead.
+
+If startup fails, queued messages aren't sent. The workbench stays open
+if you have text to recover. Copy it before exiting; startup drafts aren't
+saved to disk.
+
 ## Colours, Markdown Streaming and Scrollback
 
 **`fast-agent`** streams reasoning, assistant responses and tool calls to the console, rendering markdown while protecting the scrollback buffer.
@@ -38,6 +51,35 @@ of the stdin interpreter. This includes direct interpreters such as
 `python -`, repository-standard wrappers such as `uv run python -`, and
 TypeScript executed with `pnpm exec tsx -` (including `pnpm -C <dir> exec`).
 Highlighting is applied while the heredoc is still streaming.
+
+## Live inference and cost
+
+In `--live` fullscreen or scrollback mode, press **F4** and then **1** for
+Inference. The first line shows the current request’s elapsed time and time to
+first token (TTFT). Between requests it shows the last completed request.
+Each completed call updates the token counts, cache usage and cost, even if
+the agent is still running tools. Counts are not estimated from streamed text.
+
+Requests appear newest first, grouped by turn with a subtotal. Use **[** and
+**]** to step to an older or newer turn, or **Home** to follow the latest.
+Press **2** for Cost, **3** for Tasks & Queue, **4** for Agents or **5** for MCP & PTC.
+
+The Cost tab shows the active agent’s session total, including its workers
+and subagents. Turns appear newest first. When a turn finishes, its total
+includes the main agent, each named `hc` worker and in-process subagents
+grouped together. Indented rows break down that total; don't add them again.
+Workers that span turns contribute only their new calls to each turn.
+
+Pricing works offline without a plugin. Fast-agent uses positive costs
+reported by the provider or looks up rates in its bundled pricing catalog.
+`≈` marks a list-price estimate for a subscription, not a bill.
+Calls with no known price show `unpriced`; `≥` means the total covers
+only the priced calls.
+
+Use **PgUp/PgDn** to scroll and **F4** or **Esc** to close the inspector.
+In scrollback mode, editing the draft leaves the inspector visible but returns
+navigation keys to the composer. Close and reopen it with **F4** to use its
+shortcuts again.
 
 ## Compact tool activity
 

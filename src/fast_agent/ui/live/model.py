@@ -23,7 +23,13 @@ from fast_agent.ui.tool_previews import FileEditPreview as FileEditPreview  # no
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
+
+    from rich.text import Text
+
+    from fast_agent.llm.response_telemetry import RequestTimingCapture
+    from fast_agent.mcp.background_wake import BackgroundWake
+    from fast_agent.ui.live.keymap_spec import InspectorTab
 
 type TurnKind = Literal["user", "command", "wake", "peer"]
 
@@ -207,6 +213,7 @@ class ToolRowItem:
     progress_total: float | None = None
     progress_message: str | None = None
     expanded: bool = False
+    provider_hosted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,6 +300,8 @@ class AssistantProseItem:
     footer_chips: list[str] = field(default_factory=list)
     rich_text: Any | None = None
     copyable: bool = True
+    source_count: int = 0
+    expanded: bool = False
 
     def __init__(
         self,
@@ -307,6 +316,8 @@ class AssistantProseItem:
         footer_chips: list[str] | None = None,
         rich_text: Any | None = None,
         copyable: bool = True,
+        source_count: int = 0,
+        expanded: bool = False,
     ) -> None:
         self.item_id = item_id
         self.turn_id = turn_id
@@ -318,6 +329,8 @@ class AssistantProseItem:
         self.footer_chips = [] if footer_chips is None else footer_chips
         self.rich_text = rich_text
         self.copyable = copyable
+        self.source_count = source_count
+        self.expanded = expanded
 
     @property
     def plain_text(self) -> str:
@@ -399,6 +412,7 @@ class RequestInferenceMetrics:
     cache_hit_pct: float | None = None
     cache_busted: bool = False
     cost_usd: float | None = None
+    cost_is_approx: bool = False
     service_tier: str | None = None
     tool_calls_triggered: list[str] = field(default_factory=list)
 
@@ -434,6 +448,8 @@ class DelegatedReceiptEntry:
     output_tokens: int = 0
     running: bool = False
     count: int = 1
+    calls: int = 0
+    cached_input_tokens: int = 0
 
 
 @dataclass(slots=True)
@@ -523,6 +539,7 @@ class TurnRecord:
     ended_at: float | None = None
     items: list[TranscriptItem] = field(default_factory=list)
     hops: list[RequestInferenceMetrics] = field(default_factory=list)
+    active_request: RequestTimingCapture | None = None
     phases_seen: list[LivePhase] = field(default_factory=list)
     receipt: TurnReceiptItem | None = None
     exit_code: int = 0
@@ -553,23 +570,54 @@ class BackgroundTaskSnapshot:
     """SEP-2663 MCP task, background shell process, or attached Herdr worker."""
 
     task_id: str
-    kind: Literal["mcp_task", "shell_process", "hc_worker"]
+    kind: Literal["mcp_task", "shell_process", "hc_worker", "a2a_task"]
     label: str
     state: Literal["running", "idle", "completed", "failed", "blocked"] = "running"
     progress_text: str = ""
     elapsed_s: float = 0.0
+    wake: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BackgroundWatchSnapshot:
+    """A subscription, not a queued delivery or a running job."""
+
+    label: str
+    wake: bool
+    delivery: str = ""
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class BoundWakePayload:
+    """Background wake payload bound to the destination agent it was drained from."""
+
+    payload: Any
+    target_agent: str
+    source: BackgroundWake | None = None
+
+    def first_text(self) -> str | None:
+        fn = getattr(self.payload, "first_text", None)
+        return fn() if callable(fn) else (self.payload if isinstance(self.payload, str) else None)
+
+    def all_text(self) -> str:
+        fn = getattr(self.payload, "all_text", None)
+        if callable(fn):
+            return str(fn())
+        return self.payload if isinstance(self.payload, str) else str(self.payload)
 
 
 @dataclass(slots=True)
 class QueuedInputMessage:
-    """User message or ``<hc>`` wakeup queued while a turn is actively running."""
+    """Input awaiting delivery; structured wakes retain the original payload."""
 
     queue_id: str
-    source: Literal["user", "hc_peer", "hc_notice"]
+    source: Literal["user", "hc_peer", "hc_notice", "mcp_wake"]
     sender: str | None
     text: str
     timestamp: float = field(default_factory=time.time)
     payload: Any = None
+    new_turn_only: bool = False
 
 
 @dataclass(slots=True)
@@ -605,6 +653,7 @@ class WorldStateSnapshot:
     provider: str = ""
     model: str = ""
     reasoning_effort: str | None = None
+    reasoning_levels: tuple[str, ...] = ()
     text_verbosity: str | None = None
     capabilities: str = ""
     cwd: str = ""
@@ -627,6 +676,8 @@ class WorldStateSnapshot:
     phase_started_at: float = field(default_factory=time.monotonic)
     mcp_servers: dict[str, MCPServerHealth] = field(default_factory=dict)
     background_tasks: dict[str, BackgroundTaskSnapshot] = field(default_factory=dict)
+    background_watches: list[BackgroundWatchSnapshot] = field(default_factory=list)
+    wake_paused: bool = False
     ptc_enabled: bool = False
     sandbox_stored_keys: list[str] = field(default_factory=list)
     context_tokens_used: int = 0
@@ -640,6 +691,7 @@ class WorldStateSnapshot:
     total_cost_usd: float = 0.0
     total_cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
     total_cost_is_approx: bool = False
+    unpriced_calls: int = 0
     cache_warm_remaining_s: float | None = None
     cache_warm_state: Literal["off", "active", "failed"] = "off"
     cache_warm_lapses_at: float | None = None
@@ -660,6 +712,13 @@ class WorldStateSnapshot:
     draft_attachment_kinds: tuple[str, ...] = ()
     last_compaction_pct: tuple[int, int] | None = None
 
+    @property
+    def running_processes(self) -> int:
+        return sum(
+            task.kind == "shell_process" and task.state == "running"
+            for task in self.background_tasks.values()
+        )
+
 
 class SessionActivityStore:
     """Single source of truth shared by ``LiveDisplay``, ``WorkbenchApp``, and ``StreamSession``."""
@@ -671,6 +730,9 @@ class SessionActivityStore:
         self.queued_inputs: list[QueuedInputMessage] = []
         self.active_elicitation: ElicitationSheetRequest | None = None
         self.inspector_open: bool = False
+        self.inspector_tab: InspectorTab = "inference"
+        self.inference_turn_id: str | None = None  # None follows the newest turn.
+        self.inference_rows: dict[str, tuple[int, bool, list[Text]]] = {}
         self.discovered_tools: set[str] = set()
         self.recent_models: list[str] = []
         self.next_sandbox_number: int = 1
@@ -678,6 +740,13 @@ class SessionActivityStore:
         self.version: int = 0
         self._items_by_id: dict[str, TranscriptItem] = {}
         self._listeners: list[Callable[[int], None]] = []
+
+    @property
+    def queue_rail_items(self) -> Sequence[QueuedInputMessage]:
+        """The Tasks tab already presents the full queue above the composer."""
+        if self.inspector_open and self.inspector_tab == "tasks":
+            return ()
+        return self.queued_inputs
 
     def subscribe(self, listener: Callable[[int], None]) -> Callable[[], None]:
         self._listeners.append(listener)
@@ -749,11 +818,18 @@ class SessionActivityStore:
 
     def clear_transcript_data(self) -> None:
         self.turns.clear()
+        self.inference_turn_id = None
+        self.inference_rows.clear()
         self.pre_turn_notices.clear()
         self._items_by_id.clear()
 
-    def register_item(self, turn: TurnRecord, item: TranscriptItem) -> None:
-        turn.items.append(item)
+    def register_item(
+        self, turn: TurnRecord, item: TranscriptItem, *, before: TranscriptItem | None = None
+    ) -> None:
+        if before is None:
+            turn.items.append(item)
+        else:
+            turn.items.insert(turn.items.index(before), item)
         self._items_by_id[item.item_id] = item
 
     def remove_item(self, turn: TurnRecord, item: TranscriptItem) -> None:

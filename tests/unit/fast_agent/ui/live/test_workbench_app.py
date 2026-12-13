@@ -1185,21 +1185,13 @@ async def test_live_composer_rule_breaks_with_conduit_and_aligns_sandbox_and_tho
     store.world.reasoning_effort = "medium"
     store.world.text_verbosity = "medium"
 
-    # 2. Reasoning effort gauge for `medium` is symmetric even-height `⣤`
-    for effort, expected_glyph in (
-        ("minimal", "⣀"),
-        ("low", "⣀"),
-        ("medium", "⣤"),
-        ("high", "⣶"),
-        ("xhigh", "⣿"),
-        ("max", "⣿"),
-    ):
+    # 2. The attached gauge grows one two-dot column at a time, with a built-in gap.
+    for columns, effort in enumerate(("none", "minimal", "low", "medium", "high", "xhigh", "max")):
         store.world.reasoning_effort = effort
         bar_plain = render_status_bar(store.world, cols=100, no_color=True).plain
-        assert expected_glyph in bar_plain
-        assert "⣄" not in bar_plain
-        assert "⡀" not in bar_plain
-        assert "⣷" not in bar_plain
+        gauge = bar_plain.split(store.world.model, 1)[1].split(" ", 1)[0]
+        assert gauge.startswith("⠰" if columns else "⠀")
+        assert sum((ord(ch) - 0x2800).bit_count() for ch in gauge) == 2 * columns
     store.world.reasoning_effort = "medium"
 
     sbx = SandboxCellItem(
@@ -1574,7 +1566,7 @@ async def test_single_bar_startup_dim_shortcuts_mcp_alerts_and_live_keymap_card(
     startup_t = render_status_bar(
         store.world, cols=110, show_startup_hints=True, view_mode="scrollback", no_color=False
     )
-    assert "gemini-3-flash ⣤" in startup_t.plain
+    assert "gemini-3-flash⠰⠶" in startup_t.plain
     assert "? shortcuts · / commands · F3 view · F4 stats · ctrl+o fullscreen" in startup_t.plain
     assert "TVD" not in startup_t.plain
     assert "NRM" not in startup_t.plain
@@ -2377,7 +2369,7 @@ async def test_hangup_safe_driver_disables_mode_2048_and_resize_avoids_raw_clear
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """_HangupSafeLinuxDriver never negotiates Mode 2048, and resize never emits raw ESC[2J."""
-    from fast_agent.ui.live.workbench_app import _HANGUP_SAFE_LINUX_DRIVER_CLS
+    from fast_agent.ui.live.fullscreen import _HANGUP_SAFE_LINUX_DRIVER_CLS
 
     if _HANGUP_SAFE_LINUX_DRIVER_CLS is not None:
         drv = _HANGUP_SAFE_LINUX_DRIVER_CLS.__new__(_HANGUP_SAFE_LINUX_DRIVER_CLS)
@@ -2385,7 +2377,7 @@ async def test_hangup_safe_driver_disables_mode_2048_and_resize_avoids_raw_clear
         drv.write = lambda data: written.append(data)
         drv._query_in_band_window_resize()  # ty: ignore[missing-attribute]
         drv._enable_in_band_window_resize()  # ty: ignore[missing-attribute]
-        assert written == []
+        assert written == ["\x1b[?2048l"]  # Disable inherited reporting; never query or enable.
 
     # WorkbenchApp must not hook on_resize before App._on_resize, and _after_screen_resized
     # must not write raw ESC[2J outside Textual synchronized output.
@@ -2863,6 +2855,27 @@ async def test_keyboard_scrolling_remote_and_mobile_bindings() -> None:
 
 
 @pytest.mark.asyncio
+async def test_late_tick_during_active_turn_shutdown() -> None:
+    class LateTickWorkbench(WorkbenchApp):
+        late_tick_completed = False
+
+        def on_unmount(self) -> None:
+            # Deliver the tick after Textual drops the screen but before Workbench cleanup.
+            assert not self.screen_stack
+            self._on_tick()
+            self.late_tick_completed = True
+
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    app = LateTickWorkbench(store=store, reducer=reducer, default_agent="dev")
+    async with app.run_test() as pilot:
+        reducer.begin_turn("still running", agent_name="dev")
+        await pilot.pause()
+
+    assert app.late_tick_completed
+
+
+@pytest.mark.asyncio
 async def test_idle_external_wake_refreshes_at_1hz(monkeypatch: pytest.MonkeyPatch) -> None:
     """When idle with external_wake_active=True, _on_tick refreshes header/status bar at 1 Hz (not 10 Hz)."""
     import fast_agent.ui.live.workbench_app as wb_mod
@@ -3073,7 +3086,7 @@ def test_hangup_safe_driver_disables_focus_reporting_only_in_herdr(
     """_HangupSafeLinuxDriver emits ESC[?1004l on start/resume when HC_TERMINAL_ID is set, and skips it when unset."""
     from textual.drivers.linux_driver import LinuxDriver
 
-    from fast_agent.ui.live.workbench_app import _HANGUP_SAFE_LINUX_DRIVER_CLS
+    from fast_agent.ui.live.fullscreen import _HANGUP_SAFE_LINUX_DRIVER_CLS
 
     if _HANGUP_SAFE_LINUX_DRIVER_CLS is None:
         pytest.skip("_HangupSafeLinuxDriver is unavailable on this platform")
@@ -3109,6 +3122,96 @@ def test_hangup_safe_driver_disables_focus_reporting_only_in_herdr(
     assert "[?1004l" not in written_plain
     drv_plain.resume_application_mode()
     assert "[?1004l" not in written_plain
+
+
+@pytest.mark.asyncio
+async def test_tab_keeps_short_live_transcript_in_place() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.begin_turn("Inspect file")
+    reducer.start_tool_call("read", {"path": "example.py"}, tool_use_id="call-1")
+    reducer.finish_tool_call("call-1", result_text="ok")
+    reducer.append_prose("Still working...")
+
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test(size=(100, 36)) as pilot:
+        await pilot.pause()
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        card = app.query_one(widgets.MinimalRollupWidget)
+        assert scroll.max_scroll_y == 0
+        row = card.region.y
+        assert row > scroll.region.y + scroll.region.height // 2
+
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is card
+        assert card.region.y == row
+        assert not app.query_one("#live-badge").display
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.focused is app.query_one("#composer-input")
+        assert card.region.y == row
+
+
+@pytest.mark.asyncio
+async def test_tab_enters_transcript_at_lowest_visible_card_after_scrolling() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    for i in range(10):
+        reducer.begin_turn(f"Inspect file {i}")
+        reducer.start_tool_call("read", {"path": f"{i}.py"}, tool_use_id=f"call-{i}")
+        reducer.finish_tool_call(f"call-{i}", result_text="ok")
+        reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer)
+    app.disclosure = "calm"
+    async with app.run_test(size=(100, 18)) as pilot:
+        await pilot.pause()
+        await pilot.press("pageup")
+        await pilot.pause()
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        cards = list(app.query(ToolRowWidget))
+        visible = [card for card in cards if scroll.region.overlaps(card.region)]
+        assert len(visible) >= 2 and visible[-1] is not cards[-1]
+        position = scroll.scroll_y
+
+        await pilot.press("tab")
+        assert app.focused is visible[-1]
+        assert scroll.scroll_y == position
+        await pilot.press("tab")
+        assert app.focused is visible[-2]
+        await pilot.press("escape")
+        assert scroll.scroll_y == position
+
+
+@pytest.mark.asyncio
+async def test_tab_in_scrolled_prose_finds_preceding_card() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    for i in range(2):
+        reducer.begin_turn(f"Check {i}")
+        reducer.start_tool_call("read", {"path": f"{i}.py"}, tool_use_id=f"call-{i}")
+        reducer.finish_tool_call(f"call-{i}", result_text="ok")
+        if i == 0:
+            reducer.append_prose("\n".join(f"Answer line {j}" for j in range(50)))
+            reducer.finalize_prose()
+        reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test(size=(100, 18)) as pilot:
+        await pilot.pause()
+        await pilot.press("pageup")
+        await pilot.pause()
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        earlier, later = app.query(widgets.MinimalRollupWidget)
+        assert earlier.region.bottom <= scroll.region.y
+        assert later.region.y >= scroll.region.bottom
+
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is earlier
+        assert scroll.region.overlaps(earlier.region)
 
 
 @pytest.mark.asyncio
@@ -3708,6 +3811,59 @@ async def test_ctrl_y_copies_assistant_message_not_post_turn_plugin_text() -> No
     )
     session._handle_copy_latest()
     assert copied_stream == ["Here is the clean architecture summary."]
+
+
+@pytest.mark.asyncio
+async def test_nav_lowlight_tracks_viewport_without_moving_focus() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    turn = reducer.begin_turn("Inspect files", agent_name="dev")
+    for i in range(50):
+        store.register_item(
+            turn,
+            ToolRowItem(
+                item_id=f"t-{i}",
+                turn_id=turn.turn_id,
+                tool_name="read",
+                verb="read",
+                subject=f"{i}.py",
+                state="completed",
+                result_text="ok",
+            ),
+        )
+    reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="dev")
+    app.disclosure = "calm"
+    async with app.run_test(size=(100, 18)) as pilot:
+        await pilot.pause()
+        cards = list(app.query(ToolRowWidget))
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.focused is cards[-1]
+        assert not cards[-1].has_class("nav-dimmed")
+        assert cards[-2].has_class("nav-dimmed")
+        assert not cards[0].has_class("nav-dimmed")
+        scroll = app.query_one("#transcript-scroll", VerticalScroll)
+        above = next(card for card in reversed(cards) if card.region.bottom <= scroll.region.y)
+        assert above.has_class("nav-dimmed")  # ready for the next wheel step
+
+        # Scroll within one long turn, without a focus event to refresh the dimming.
+        app.action_scroll_transcript_top()
+        await pilot.pause()
+        assert app.focused is cards[-1]
+        assert cards[0].has_class("nav-dimmed")
+        assert not cards[-2].has_class("nav-dimmed")
+
+        farther_down = next(card for card in cards if not card.has_class("nav-dimmed"))
+        await pilot.resize_terminal(100, 34)
+        await pilot.pause()
+        assert scroll.region.overlaps(farther_down.region)
+        assert farther_down.has_class("nav-dimmed")
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not app.query(".nav-dimmed")
 
 
 @pytest.mark.asyncio

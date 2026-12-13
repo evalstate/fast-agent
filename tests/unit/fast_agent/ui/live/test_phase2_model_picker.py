@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -867,26 +868,17 @@ def test_model_picker_shared_chrome_hints_custom_tab_fix_and_llamacpp_plural() -
     assert sheet.frame().summary.startswith("2 models ·")
 
 
-def test_open_model_picker_shortcut_dispatches_slash_models() -> None:
+@pytest.mark.asyncio
+async def test_open_model_picker_shortcut_dispatches_slash_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from fast_agent.ui.live.workbench_app import WorkbenchApp
 
+    app = WorkbenchApp()
     dispatched: list[str] = []
-
-    class _StubApp:
-        _suspended_for_shell = False
-
-        def _open_sheet(self) -> None:
-            return None
-
-        async def _handle_slash_command(self, cmd: str) -> None:
-            dispatched.append(cmd)
-
-        def run_worker(self, coro: Any, *, exclusive: bool = False) -> None:
-            coro.send(None) if False else None
-            asyncio.run(coro)
-
-    stub: Any = _StubApp()
-    WorkbenchApp.action_open_model_picker(stub)
+    monkeypatch.setattr(app, "_enqueue_or_run", dispatched.append)
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+x", "m")
     assert dispatched == ["/models"]
 
 
@@ -1003,6 +995,93 @@ async def test_startup_picker_stays_at_bottom_on_resize() -> None:
 
 
 @pytest.mark.asyncio
+async def test_mobile_picker_taps_focus_before_accepting() -> None:
+    controller = ModelPickerController(
+        _make_snapshot(copilot_active=True),
+        initial_provider="anthropic",
+        initial_model_spec="anthropic.claude-haiku-4-5",
+    )
+    app = StartupModelPickerApp(controller, load_session=_last_session)
+    async with app.run_test(size=(48, 18)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        def target(label: str) -> tuple[int, int]:
+            for y, strip in enumerate(app.screen._compositor.render_strips()):
+                if label in strip.text:
+                    return strip.text.index(label), y
+            pytest.fail(f"{label!r} missing from mobile picker")
+
+        assert app.sheet.frame().detail is None
+        await pilot.click(offset=target("next"))
+        assert controller.active_tab.key != "anthropic"
+        await pilot.click(offset=target("prev"))
+        assert controller.active_tab.key == "anthropic"
+
+        # The empty space to the right of a model's second line is also tappable.
+        _, y = target("anthropic.claude-opus")
+        await pilot.click(offset=(44, y))
+        assert app.sheet.frame().echo == "--model anthropic.claude-opus-4-6"
+        assert not app.host.closed
+        await pilot.click(offset=target("? detail"))
+        assert app.sheet.frame().detail is not None
+        await pilot.click(offset=target("? list"))
+        assert app.sheet.frame().detail is None
+        await pilot.click(offset=target("Resume"))
+        assert app.sheet.resume_focused and not app.host.closed
+        await pilot.click(offset=target("sonnet"))
+        assert not app.sheet.resume_focused
+        await pilot.click(offset=target("enter select"))
+
+    assert isinstance(app.return_value, ModelPickerOutcome)
+    assert app.return_value.resolved_model == "anthropic.claude-sonnet-4-5"
+
+
+@pytest.mark.asyncio
+async def test_mobile_picker_tapped_select_respects_inactive_confirmation() -> None:
+    controller = ModelPickerController(
+        _make_snapshot(copilot_active=True), initial_provider="google"
+    )
+    app = StartupModelPickerApp(controller)
+    async with app.run_test(size=(48, 18)) as pilot:
+        await pilot.click(offset=(42, 17))
+        assert not app.host.closed
+        assert "press enter again" in app.sheet.frame().status
+        await pilot.click(offset=(42, 17))
+
+    assert isinstance(app.return_value, ModelPickerOutcome)
+    assert app.return_value.resolved_model == "google.gemini-2.5-pro"
+
+
+@pytest.mark.asyncio
+async def test_live_picker_height_resize_and_small_screen_detail() -> None:
+    from fast_agent.ui.live.model import SessionActivityStore
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    controller = ModelPickerController(_make_snapshot(), initial_provider="anthropic")
+    sheet = ModelPickerSheet(controller)
+    app = WorkbenchApp(store=SessionActivityStore(), default_agent="dev")
+    async with app.run_test(size=(72, 28)) as pilot:
+        task = asyncio.create_task(app.run_sheet(sheet))
+        await pilot.pause()
+        assert sheet.frame().detail is not None
+        await pilot.resize_terminal(72, 18)
+        await pilot.pause()
+        assert sheet.frame().detail is None
+        await pilot.resize_terminal(40, 16)
+        await pilot.press("question_mark")
+        assert sheet.frame().detail is not None
+        assert not sheet.frame().rows
+        await pilot.press("escape")
+        assert sheet.frame().rows and sheet.frame().detail is None
+        await pilot.resize_terminal(120, 28)
+        await pilot.pause()
+        assert sheet.frame().detail is not None
+        await pilot.press("escape")
+        assert await asyncio.wait_for(task, timeout=2) is None
+
+
+@pytest.mark.asyncio
 async def test_startup_picker_narrow_escape_and_custom_entry() -> None:
     controller = ModelPickerController(_make_snapshot(copilot_active=True))
     app = StartupModelPickerApp(controller)
@@ -1052,3 +1131,84 @@ def test_startup_local_rows_defer_to_cli_followup(provider: str) -> None:
     assert step is not None and step.done and step.result is not None
     assert step.result.provider == provider
     assert step.result.resolved_model is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("navigate", [False, True])
+async def test_startup_picker_accepts_input_while_keyring_is_blocked(
+    monkeypatch: pytest.MonkeyPatch, navigate: bool
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def status() -> dict[str, object]:
+        started.set()
+        assert release.wait(timeout=5)
+        return {"present": True, "expired": False, "source": "auth.json"}
+
+    async def no_copilot(_payload: object) -> bool:
+        return False
+
+    monkeypatch.setattr(
+        "fast_agent.ui.live.startup_model_picker._preflight_copilot_auth", no_copilot
+    )
+    monkeypatch.setattr("fast_agent.llm.provider.openai.codex_oauth.get_codex_token_status", status)
+    monkeypatch.setattr("fast_agent.llm.provider.openai.xai_oauth.get_xai_token_status", lambda: {})
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    spec = "codexresponses.gpt-5.4?reasoning=high"
+    controller = ModelPickerController.from_config(
+        config_payload={},
+        initial_provider="codexresponses",
+        initial_model_spec=spec,
+        defer_oauth=True,
+    )
+    assert not started.is_set()
+    app = StartupModelPickerApp(controller)
+    try:
+        async with app.run_test(size=(96, 24)) as pilot:
+            assert await asyncio.to_thread(started.wait, 2)
+            assert "Checking" in (app.sheet.frame().echo or "")
+            await pilot.press("enter")
+            assert not app.host.closed
+            if navigate:
+                await pilot.press("down")
+                selected = controller.selected_row()
+                assert selected is not None
+            release.set()
+            await app.workers.wait_for_complete()
+            if navigate:
+                assert not app.host.closed
+                current = controller.selected_row()
+                assert current is not None and current.option.spec == selected.option.spec
+                await pilot.press("escape")
+    finally:
+        release.set()
+    if not navigate:
+        assert isinstance(app.return_value, ModelPickerOutcome)
+        assert app.return_value.resolved_model == spec
+        assert app.return_value.activation_action is None
+
+
+def test_startup_xai_api_key_does_not_skip_fast_oauth_or_block_on_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_agent.ui.model_picker_common import ProviderCredentialSummary
+
+    def no_keyring() -> None:
+        pytest.fail("rendering or filtering the picker must not query OAuth")
+
+    monkeypatch.setattr("fast_agent.llm.provider.openai.xai_oauth.get_xai_token_status", no_keyring)
+    controller = ModelPickerController.from_config(
+        config_payload={"xai": {"api_key": "test"}}, initial_provider="xai", defer_oauth=True
+    )
+    rows = controller.visible_rows()
+    ordinary = next(r for r in rows if r.option.spec == "xai.grok-4.7")
+    assert not ordinary.credential_pending
+    assert ordinary.option.activation_action is None
+    fast = next(r for r in rows if r.option.spec == "xai.grok-4.7-build-fast")
+    assert fast.credential_pending
+    controller.set_cursor(rows.index(fast))
+    controller.apply_oauth_status(Provider.XAI, ProviderCredentialSummary(False))
+    selected = controller.selected_row()
+    assert selected is not None and not selected.credential_pending
+    assert selected.option.activation_action == ProviderActivation(Provider.XAI)

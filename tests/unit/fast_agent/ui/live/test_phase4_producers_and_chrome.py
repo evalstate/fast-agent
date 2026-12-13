@@ -325,6 +325,144 @@ async def test_progress_observe_when_stopped_and_subagent_group_receipts() -> No
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+async def test_hosted_web_search_is_a_live_step_between_preamble_and_answer() -> None:
+    from fast_agent.ui.live.widgets import AssistantProseWidget
+
+    store, reducer, display = _make_store_reducer_display()
+    reducer.begin_turn("news")
+    preamble = "I’ll check the headlines."
+    answer = "Here is the news."
+    calls = [
+        {"type": "server_tool_use", "name": "web_search", "id": f"ws_{i}", "queries": [f"news {i}"]}
+        for i in range(3)
+    ]
+    message = PromptMessageExtended(
+        role="assistant",
+        content=[TextContent(type="text", text=preamble + "\n" + answer)],
+        channels={
+            ANTHROPIC_SERVER_TOOLS_CHANNEL: [TextContent(type="text", text=json.dumps(calls))]
+        },
+    )
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test(size=(100, 30)) as pilot:
+        with display.streaming_assistant_message() as handle:
+            handle.update(preamble)
+            for call in calls:
+                event = {
+                    "tool_name": "web_search",
+                    "presentation_family": "web_search",
+                    "tool_use_id": call["id"],
+                }
+                handle.handle_tool_event("start", event)
+                await pilot.pause()
+                assert "searching the web" in app.query_one("#rollup-lines").render_line(0).text
+                handle.handle_tool_event("stop", event)
+            handle.update(answer)
+            handle.finalize(message)
+        display.attach_assistant_footer_chips(["web_search x3"])
+        reducer.end_turn(exit_code=0)
+        await pilot.pause()
+        steps = [it for it in store.all_items() if isinstance(it, ToolRowItem)]
+        assert [it.result_text for it in steps] == ["news 0", "news 1", "news 2"]
+        assert all(it.state == "completed" for it in steps)
+        before, after = app.query(AssistantProseWidget)
+        assert [before.item.plain_text, after.item.plain_text] == [preamble, answer]
+        step = app.query_one("#rollup-lines")
+        assert before.region.y < step.region.y < after.region.y
+        assert "searched the web ×3" in step.render_line(0).text
+        assert not after.query("ChromeStatic")
+        await pilot.click(step)
+        await pilot.pause()
+        assert "3 steps" in step.render_line(0).text
+        await pilot.click(app.query_one("#tool-header"))
+        await pilot.pause()
+        assert "news 0" in app.query_one("#tool-body").render_line(0).text
+
+
+@pytest.mark.asyncio
+async def test_metadata_only_web_search_precedes_already_streamed_answer() -> None:
+    from fast_agent.ui.live.widgets import AssistantProseWidget
+
+    store, reducer, display = _make_store_reducer_display()
+    reducer.begin_turn("news")
+    calls = [{"type": "server_tool_use", "name": "web_search", "input": {"query": "news"}}]
+    message = PromptMessageExtended(
+        role="assistant",
+        content=[TextContent(type="text", text="Headlines")],
+        channels={
+            ANTHROPIC_SERVER_TOOLS_CHANNEL: [TextContent(type="text", text=json.dumps(calls))]
+        },
+    )
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test(size=(100, 30)) as pilot:
+        with display.streaming_assistant_message() as handle:
+            handle.update("Headlines")
+            await pilot.pause()
+            handle.finalize(message)
+        reducer.end_turn(exit_code=0)
+        await pilot.pause()
+        answer = app.query_one(AssistantProseWidget)
+        assert app.query_one("#rollup-lines").region.y < answer.region.y
+        assert answer.item.plain_text == "Headlines"
+        assert not answer._subdued
+
+
+@pytest.mark.asyncio
+async def test_web_sources_fold_independently_and_keep_links(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_agent.ui.citation_display import render_sources_additional_text
+
+    store, reducer, display = _make_store_reducer_display()
+    reducer.begin_turn("news")
+    reducer.finalize_prose("Today's headlines [1].")
+    urls = [{"url": f"https://example.com/{i}"} for i in range(53)]
+    message = PromptMessageExtended(
+        role="assistant",
+        content=[],
+        channels={
+            ANTHROPIC_CITATIONS_CHANNEL: [
+                TextContent(type="text", text=json.dumps([*urls, urls[0]]))
+            ]
+        },
+    )
+    sources = render_sources_additional_text(message)
+    assert sources is not None
+    display.show_status_message(Text("Response truncated") + sources)
+    reducer.end_turn(exit_code=0)
+
+    app = WorkbenchApp(store=store, reducer=reducer)
+    opened: list[str] = []
+    monkeypatch.setattr(app, "open_url", opened.append)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        header = app.query_one("#sources-header")
+        body = app.query_one("#sources-body")
+        assert header.render_line(0).text.strip() == "▸ Sources (53)"
+        assert not any(style and style.reverse for _, style, _ in header.render_line(0))
+        assert not body.display
+        assert any(
+            "Response truncated" in widget.render_line(0).text
+            for widget in app.query("AssistantProseWidget PayloadStatic")
+        )
+        await pilot.click(header)
+        await pilot.pause()
+        assert body.display
+        assert "collapse" in header.render_line(0).text
+        assert "[1] Source 1" in body.render_line(0).text
+        assert "https://example.com/52" in body.render_line(52).text
+        await pilot.click(body, offset=(20, 0))
+        assert opened == ["https://example.com/0"]
+        assert body.display
+        await pilot.click(header)
+        assert not body.display
+        await pilot.press("escape", "shift+up", "enter")
+        assert body.display
+        await pilot.press("left")
+        assert not body.display
+
+
 def test_hydrate_citations_web_badges_and_web_status_notice() -> None:
     store, reducer, display = _make_store_reducer_display()
 
@@ -360,8 +498,12 @@ def test_hydrate_citations_web_badges_and_web_status_notice() -> None:
     assert len(prose_items) == 2
     answer_item = prose_items[0]
     sources_item = prose_items[1]
+    steps = [it for it in store.all_items() if isinstance(it, ToolRowItem)]
+    assert [it.tool_name for it in steps] == ["web_search", "web_search", "web_fetch"]
+    assert store.all_items().index(steps[-1]) < store.all_items().index(answer_item)
     assert answer_item.footer_chips == ["web_search x2", "web_fetch x1"]
     assert sources_item.rich_text is not None
+    assert sources_item.source_count == 1
     assert "MCP Elicitation Spec" in sources_item.plain_text
 
     # Web activity status message maps to kind="web"

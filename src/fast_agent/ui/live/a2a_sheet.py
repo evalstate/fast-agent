@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import shlex
-import textwrap
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -11,6 +10,7 @@ from rich.text import Text
 
 from fast_agent.a2a.connect import A2AConnectRequest, parse_a2a_connect_arguments
 from fast_agent.commands.handlers.a2a import A2AAgentSummary, default_a2a_agent_name
+from fast_agent.ui.live.markdown import _wrap_cell_text
 from fast_agent.ui.live.sheet_host import (
     CARET_SENTINEL,
     InputEvent,
@@ -24,6 +24,7 @@ from fast_agent.ui.live.sheet_host import (
     SheetTab,
     TextEvent,
     apply_single_line_edit_key,
+    compact_viewport,
     step_list_cursor,
     step_tab_index,
 )
@@ -158,19 +159,22 @@ def _agent_detail_lines(
     view: A2ADetailView,
     *,
     cols: int = 120,
+    wrap_all: bool = False,
 ) -> tuple[Text, ...]:
     """Render one A2A agent detail tab as styled full-pane lines."""
     muted_s = resolve_style("muted")
     text_s = resolve_style("text")
     label_w = 12
-    value_w = max(20, cols - 2 - label_w - 1)
+    # The sheet uses one cell of right margin and two cells of full-pane indentation.
+    value_w = max(1, cols - 3 - (label_w + 1)) if wrap_all else max(20, cols - 2 - (label_w + 1))
     lines: list[Text] = []
     for label, value, wrap in _agent_detail_facts(summary, view):
-        chunks = textwrap.wrap(value, width=value_w) if wrap and len(value) > value_w else [value]
-        for idx, chunk in enumerate(chunks or ["-"]):
+        text = Text(value or "-", style=text_s)
+        chunks = _wrap_cell_text(text, value_w) if wrap or wrap_all else [text]
+        for idx, chunk in enumerate(chunks):
             line = Text()
             line.append(f"{label:<{label_w}} " if idx == 0 else " " * (label_w + 1), style=muted_s)
-            line.append(chunk, style=text_s)
+            line.append_text(chunk)
             lines.append(line)
     return tuple(lines)
 
@@ -199,6 +203,7 @@ class A2AAgentSheet:
         self._active_tab = 0
         self._detail_scroll = 0
         self._last_cols = 120
+        self._compact = False
         self._status_msg = ""
         self._status_kind: Literal["info", "warning", "error"] = "info"
         self._armed_reset_agent: str | None = None
@@ -261,6 +266,17 @@ class A2AAgentSheet:
 
     def _turn_active(self) -> bool:
         return bool(self._is_turn_active()) if self._is_turn_active is not None else False
+
+    def set_viewport(self, cols: int, rows: int) -> None:
+        self._compact = compact_viewport(cols, rows)
+
+    def _detail_lines(self, summary: A2AAgentSummary) -> tuple[Text, ...]:
+        return _agent_detail_lines(
+            summary,
+            _DETAIL_TABS[self._active_tab],
+            cols=self._last_cols,
+            wrap_all=self._compact,
+        )
 
     def _browse_frame(self) -> SheetFrame:
         g = resolve_glyph_set()
@@ -334,15 +350,15 @@ class A2AAgentSheet:
             fill_height=True,
         )
 
-    def _detail_frame(self, *, cols: int = 120) -> SheetFrame:
+    def _detail_frame(self) -> SheetFrame:
         summary = self._current_summary()
         if summary is None:
             self._mode = "browse"
             return self._browse_frame()
 
-        detail_lines = _agent_detail_lines(summary, _DETAIL_TABS[self._active_tab], cols=cols)
+        detail_lines = self._detail_lines(summary)
         clamped_scroll = max(0, min(max(0, len(detail_lines) - 1), self._detail_scroll))
-        can_scroll = len(detail_lines) > 16 or clamped_scroll > 0
+        can_scroll = len(detail_lines) > (1 if self._compact else 16) or clamped_scroll > 0
 
         transport = (summary.active_transport or "auto").lower()
         state_txt = "ready" if summary.ready else "card unresolved"
@@ -455,7 +471,7 @@ class A2AAgentSheet:
         if self._mode == "connect":
             return self._connect_frame()
         if self._mode == "detail":
-            return self._detail_frame(cols=cols)
+            return self._detail_frame()
         return self._browse_frame()
 
     def _cycle_transport(self, step: int) -> None:
@@ -597,6 +613,10 @@ class A2AAgentSheet:
 
         if isinstance(event, KeyEvent):
             name = event.name
+            if name == "focus_row":
+                if event.row_index is not None and 0 <= event.row_index < len(_FORM_FIELDS):
+                    self._form_focus = event.row_index
+                return SheetStep()
             if name == "ctrl_c":
                 return SheetStep(done=True, result=None)
             if name == "ctrl_d":
@@ -657,9 +677,7 @@ class A2AAgentSheet:
                     self._cursor = (self._cursor + step) % len(self._summaries)
                     self._detail_scroll = 0
                 elif ch in ("j", "k") and (summary := self._current_summary()) is not None:
-                    lines = _agent_detail_lines(
-                        summary, _DETAIL_TABS[self._active_tab], cols=self._last_cols
-                    )
+                    lines = self._detail_lines(summary)
                     self._detail_scroll = max(
                         0,
                         min(max(0, len(lines) - 1), self._detail_scroll + (1 if ch == "j" else -1)),
@@ -701,9 +719,7 @@ class A2AAgentSheet:
                 return SheetStep()
             if in_detail:
                 if (summary := self._current_summary()) is not None:
-                    lines = _agent_detail_lines(
-                        summary, _DETAIL_TABS[self._active_tab], cols=self._last_cols
-                    )
+                    lines = self._detail_lines(summary)
                     new_scroll = step_list_cursor(
                         self._detail_scroll,
                         len(lines),
@@ -717,7 +733,11 @@ class A2AAgentSheet:
                 self._open_detail("overview")
                 return SheetStep()
             new_cursor = step_list_cursor(
-                self._cursor, len(self._summaries), name, page_step=_PAGE_STEP
+                self._cursor,
+                len(self._summaries),
+                name,
+                page_step=_PAGE_STEP,
+                row_index=event.row_index,
             )
             if new_cursor is not None:
                 self._cursor = new_cursor

@@ -61,12 +61,11 @@ COPILOT_PICKER_MODELS: Final = (
     _messages_model("claude-opus-5.5", False),
     _messages_model("claude-sonnet-5.5", False),
     _messages_model("claude-haiku-5.5", True),
-    # Base Responses route: WebSockets verified 2026-11-28;
-    # web search and native compaction remain unverified.
-    *(
-        _responses_model(model_id, web_search=False, native_compaction=False)
-        for model_id in ("gpt-6.2-astra", "gpt-6.2-sol")
-    ),
+    # Copilot Responses: web search and checkpoint replay verified 2026-12-12.
+    _responses_model("gpt-6.3-astra"),
+    # GPT-6.2 web search verified 2026-12-12; native compaction remains unverified.
+    _responses_model("gpt-6.2-astra", native_compaction=False),
+    _responses_model("gpt-6.2-sol", native_compaction=False),
     _responses_model("gpt-6-astra", max_prompt_images=50),
     *(
         _responses_model(model_id)

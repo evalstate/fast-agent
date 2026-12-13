@@ -713,7 +713,7 @@ def test_subagent_group_responsive_rendering_and_inspector_agents_tab() -> None:
     store.turns = [TurnRecord(turn_id="t1", turn_number=1, agent_name="agent", items=[grp])]
     insp_lines = render_inspector_lines(store, cols=100, tab="agents", no_color=True)
     insp_plain = "\n".join(ln.plain for ln in insp_lines)
-    assert "[agents]" in insp_plain
+    assert "[4 Agents]" in insp_plain
     assert "reviewer-a" in insp_plain
     assert "spec-check" in insp_plain
 

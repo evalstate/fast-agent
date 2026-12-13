@@ -219,6 +219,46 @@ def test_cache_bust_detection_and_turn_receipt() -> None:
     assert store.world.phase == "idle"
 
 
+def test_sandbox_commentary_is_finalized_once_before_the_tool() -> None:
+    store = SessionActivityStore()
+    display = LiveDisplay(store, ActivityReducer(store))
+    display.show_user_message("check startup")
+    text = "I’ll check startup."
+    with display.streaming_assistant_message() as handle:
+        handle.update_chunk(StreamChunk(text=text))
+        handle.handle_tool_event("start", {"tool_name": "exec_sandbox", "tool_use_id": "sb"})
+        handle.handle_tool_event("stop", {"tool_use_id": "sb"})
+        handle.finalize(text)
+
+    _, before, cell = store.all_items()
+    assert isinstance(before, AssistantProseItem) and before.markdown_text == text
+    assert isinstance(cell, SandboxCellItem)
+
+    # An independent response may legitimately repeat the same words.
+    display.show_tool_call("exec_sandbox", {"code": "1"}, tool_call_id="sb")
+    display.show_tool_result(
+        CallToolResult(content=[]), tool_name="exec_sandbox", tool_call_id="sb"
+    )
+    with display.streaming_assistant_message() as handle:
+        handle.finalize(text)
+    _, _, _, after = store.all_items()
+    assert isinstance(after, AssistantProseItem) and after.markdown_text == text
+
+
+def test_sandbox_final_text_completes_partial_commentary_in_place() -> None:
+    store = SessionActivityStore()
+    display = LiveDisplay(store, ActivityReducer(store))
+    display.show_user_message("check startup")
+    with display.streaming_assistant_message() as handle:
+        handle.update("I’ll check")
+        handle.handle_tool_event("start", {"tool_name": "exec_sandbox", "tool_use_id": "sb"})
+        handle.finalize("I’ll check startup.")
+
+    _, before, cell = store.all_items()
+    assert isinstance(before, AssistantProseItem) and before.markdown_text == "I’ll check startup."
+    assert isinstance(cell, SandboxCellItem)
+
+
 def test_live_display_end_to_end_ptc_no_duplicate_tools() -> None:
     store = SessionActivityStore()
     reducer = ActivityReducer(store)

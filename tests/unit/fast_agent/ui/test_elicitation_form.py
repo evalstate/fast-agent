@@ -2,7 +2,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.data_structures import Size
 from prompt_toolkit.document import Document
+from prompt_toolkit.layout import ScrollablePane
 from prompt_toolkit.validation import ValidationError
 from prompt_toolkit.widgets import Checkbox, RadioList
 
@@ -277,3 +279,18 @@ def test_elicitation_form_formats_singular_string_length_hints() -> None:
     form = ElicitationForm(schema, "Need input", "planner", "server-a")
 
     assert form._string_field_hints(schema["properties"]["summary"]) == ["min 1 char", "max 1 char"]
+
+
+def test_form_reflows_when_terminal_height_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    schema: "ElicitRequestedSchema" = {
+        "type": "object",
+        "properties": {f"field{i}": {"type": "string"} for i in range(12)},
+    }
+    form = ElicitationForm(schema, "Fill in", "planner", "server-a")
+    pane = next(node for node in form.app.layout.walk() if isinstance(node, ScrollablePane))
+    size = Size(rows=40, columns=80)
+    monkeypatch.setattr(form.app.output, "get_size", lambda: size)
+    desktop = pane.preferred_height(size.columns, size.rows).preferred
+    size = Size(rows=18, columns=57)
+    mobile = pane.preferred_height(size.columns, size.rows).preferred
+    assert 0 < mobile < size.rows and mobile < desktop

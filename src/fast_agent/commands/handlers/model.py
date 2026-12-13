@@ -55,7 +55,6 @@ from fast_agent.core.exceptions import (
     ModelConfigError,
     format_fast_agent_error,
 )
-from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
 from fast_agent.llm.reasoning_effort import (
     ReasoningEffortLevel,
     ReasoningEffortSetting,
@@ -424,6 +423,8 @@ def _set_reasoning_command_setting(
     setting: ReasoningEffortSetting,
     spec: ReasoningEffortSpec,
 ) -> None:
+    from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
+
     # HF owns route-specific disable normalization; budget providers own effort mapping.
     if isinstance(llm, HuggingFaceLLM) or (setting.kind == "effort" and spec.kind == "budget"):
         try:

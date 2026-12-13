@@ -435,6 +435,7 @@ class FindFileSheet(FilterListNavMixin):
         if self._nav.handle_nav_key(
             key,
             len(self._matches),
+            row_index=event.row_index,
             extra_up=("ctrl_k",),
             extra_down=("ctrl_j",),
         ):

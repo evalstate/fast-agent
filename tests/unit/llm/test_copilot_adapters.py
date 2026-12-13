@@ -930,9 +930,40 @@ async def test_responses_extra_body_matches_sse_and_websocket_wire_payload(
 
 
 @pytest.mark.asyncio
+async def test_copilot_astra_sends_audio_inline(
+    broker: FakeBroker, context: Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcp_types import AudioContent
+
+    requests = _record_sse_requests(monkeypatch, "responses")
+    llm = CopilotResponsesLLM(context=context, model="gpt-6.3-astra", transport="sse")
+    audio = AudioContent(type="audio", mime_type="audio/wav", data="UklGRg==")
+    try:
+        await llm.generate([PromptMessageExtended(role="user", content=[audio])])
+        [request] = requests
+        assert request.url.path == "/responses"
+        assert json.loads(request.content)["input"][-1]["content"] == [
+            {"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="}
+        ]
+    finally:
+        await llm.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model",
-    ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna", "gpt-5.6-sol"],
+    [
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6-astra",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-5.6-luna",
+        "gpt-5.6-sol",
+    ],
 )
 async def test_verified_web_search_toggle_and_websocket_payload(
     model: str, broker: FakeBroker, context: Context
@@ -1284,7 +1315,8 @@ def test_factory_opus48_high_reasoning(context: Context) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "model", ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.2-sol"]
+    "model",
+    ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"],
 )
 @pytest.mark.parametrize("copilot", [False, True], ids=["native", "copilot"])
 @pytest.mark.parametrize(
@@ -1767,9 +1799,12 @@ async def test_messages_threshold_compaction_wire_contract(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("model", "turn_scoped"), [("gpt-6.2-sol", True), ("gpt-6.1-sol", False)])
+@pytest.mark.parametrize(
+    ("model", "turn_scoped"),
+    [("gpt-6.3-astra", True), ("gpt-6.2-sol", True), ("gpt-6.1-sol", False)],
+)
 @pytest.mark.parametrize("copilot", [False, True], ids=["native", "copilot"])
-async def test_gpt62_system_prompt_leads_input_and_effort_is_appended(
+async def test_system_prompt_leads_input_and_effort_is_appended(
     model: str,
     turn_scoped: bool,
     copilot: bool,
@@ -1809,6 +1844,11 @@ async def test_gpt62_system_prompt_leads_input_and_effort_is_appended(
             # Effort changes are appended, so the request-level setting stays put.
             assert first["reasoning"]["effort"] == second["reasoning"]["effort"] == "low"
             assert second["input"][: len(first["input"])] == first["input"]
+            assert second["prompt_cache_key"] == first["prompt_cache_key"]
+            assert second["input"][-2] == {
+                "type": "configuration_update",
+                "reasoning": {"effort": "high"},
+            }
     finally:
         await llm.close()
 
@@ -1819,6 +1859,7 @@ async def test_gpt62_system_prompt_leads_input_and_effort_is_appended(
     [
         ("messages", "claude-opus-5.5", 300),
         ("responses", "gpt-6.2-sol", 1800),
+        ("responses", "gpt-6.3-astra", 1800),
     ],
 )
 async def test_warm_cache_sends_agent_initiator_header(

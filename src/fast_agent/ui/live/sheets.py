@@ -152,6 +152,7 @@ class WorkbenchSheetWidget(Widget):
         super().__init__(id=id or f"workbench-sheet-{next(_SHEET_WIDGET_SEQ)}")
         self.host = host
         self._reserved_rows = reserved_rows
+        self._compact_controls = False
 
     def compose(self) -> ComposeResult:
         yield _SheetBodyStatic(self._build_sheet_content(), classes="wb-sheet-body")
@@ -173,8 +174,9 @@ class WorkbenchSheetWidget(Widget):
             or 80,
         )
         app_h = (self.app.size.height if self.app else 30) or 30
-        self.host.set_viewport_cols(cols)
+        self.host.set_viewport(cols, app_h)
         frame = self.host.frame()
+        self._compact_controls = frame.compact_controls
         cap = 26 if frame.tall else 18
         max_rows = min(cap, max(5, app_h - self._reserved_rows))
         lines = layout_frame(frame, cols, max_rows)
@@ -193,6 +195,44 @@ class WorkbenchSheetWidget(Widget):
 
     def action_cancel(self) -> None:
         self.host.handle_event(KeyEvent("escape"))
+
+    def on_click(self, event: events.Click) -> None:
+        if event.button != 1:
+            return
+        meta = event.style.meta
+        if "sheet_row" in meta:
+            index = meta["sheet_row"]
+            # Async updates can replace/reorder rows between paint and tap.
+            rows = self.host.frame().rows
+            if 0 <= index < len(rows) and rows[index].key == meta["sheet_row_key"]:
+                self.host.handle_event(KeyEvent("focus_row", row_index=index))
+        elif "sheet_key" in meta:
+            key = meta["sheet_key"]
+            aliases = {
+                "esc": "escape",
+                "?": "f1",
+                "↑": "up",
+                "↓": "down",
+                "←": "left",
+                "→": "right",
+                "shift+↑": "shift_up",
+                "shift+↓": "shift_down",
+            }
+            key = aliases.get(key, key)
+            self.host.handle_event(TextEvent(key) if len(key) == 1 else KeyEvent(key))
+        else:
+            return
+        event.stop()
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        if self._compact_controls:
+            event.stop()
+            self.host.handle_event(KeyEvent("up"))
+
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        if self._compact_controls:
+            event.stop()
+            self.host.handle_event(KeyEvent("down"))
 
     def on_paste(self, event: events.Paste) -> None:
         if is_hc_message(event.text):

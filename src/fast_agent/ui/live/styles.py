@@ -62,6 +62,7 @@ LIVE_STYLES: dict[str, str] = {
     "role.system": "yellow",
     "state.running": "yellow",
     "state.pulse": "green",
+    "state.loading": "bold cyan",
     "state.cursor": "bold bright_green",
     "state.ok": "dim",
     "state.ok_dim": "dim green",

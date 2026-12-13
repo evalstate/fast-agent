@@ -28,6 +28,7 @@ from typer._click.utils import strip_ansi
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.agents.tool_result_channels import build_tool_result_message
+from fast_agent.agents.tool_runner import ToolRunner
 from fast_agent.config import ProgrammaticToolCallingSettings, Settings, ShellSettings
 from fast_agent.constants import (
     FAST_AGENT_PTC_CALLS,
@@ -1286,6 +1287,8 @@ async def test_media_reaches_the_model_only_when_the_script_returns_its_handle(r
 
     assert not printed.is_error, _text(printed)
     assert "media_id" in _text(printed)
+    assert "Media:" not in _text(printed)
+    assert "Media:" not in _text(returned)
     assert [block.type for block in printed.content] == ["text"]
     assert not returned.is_error, _text(returned)
     assert [block.type for block in returned.content] == ["text", "image"]
@@ -1405,11 +1408,10 @@ async def test_stored_values_survive_tool_surface_changes(runtime) -> None:
     assert _text(loaded).endswith("Result:\n1"), _text(loaded)
 
 
-@pytest.mark.asyncio
-async def test_attach_media_from_code_stages_media_and_returns_a_handle_free_value(
-    tmp_path,
-) -> None:
+@pytest_asyncio.fixture
+async def media_agent(tmp_path: Path):
     PILImage.new("RGB", (4, 4), (0, 0, 255)).save(tmp_path / "pixel.png")
+    (tmp_path / "sample.pdf").write_bytes(b"%PDF-1.4\n")
     environment = LocalEnvironment(logger=get_logger(__name__), working_directory=tmp_path)
     agent = McpAgent(
         AgentConfig(name="ptc-attach", servers=[], shell=True),
@@ -1422,22 +1424,100 @@ async def test_attach_media_from_code_stages_media_and_returns_a_handle_free_val
         ),
     )
     try:
-        await agent.list_tools()
-        from_code = await agent.call_tool(
-            PTC_TOOL_NAME, {"code": "await attach_media(source='pixel.png')"}, "call-1"
-        )
-        staged_from_code = agent._consume_pending_media_attachments()
-        direct = await agent.call_tool("attach_media", {"source": "pixel.png"}, "call-2")
-
-        assert not from_code.is_error, _text(from_code)
-        assert '"staged": true' in _text(from_code)
-        assert [block.type for block in from_code.content] == ["text"]
-        assert [block.type for block in staged_from_code] == ["image"]
-        assert FAST_AGENT_PTC_VALUE not in (direct.meta or {})
-        assert "Staged pixel.png" in _text(direct)
+        yield agent
     finally:
         await agent.shutdown()
         await environment.close()
+
+
+@pytest.mark.asyncio
+async def test_attach_media_from_code_stages_media_and_returns_a_handle_free_value(
+    media_agent: McpAgent,
+) -> None:
+    agent = media_agent
+    tools = await agent.list_tools()
+    sandbox = next(tool for tool in tools.tools if tool.name == PTC_TOOL_NAME)
+    assert "await attach_media(source=...)" in (sandbox.description or "")
+    assert "receipt, not a media handle" in (sandbox.description or "")
+    from_code = await agent.call_tool(
+        PTC_TOOL_NAME, {"code": "await attach_media(source='pixel.png')"}, "call-1"
+    )
+    staged_from_code = agent._consume_pending_media_attachments()
+    direct = await agent.call_tool("attach_media", {"source": "pixel.png"}, "call-2")
+
+    assert not from_code.is_error, _text(from_code)
+    assert '"staged": true' in _text(from_code)
+    assert "Media: 1 staged for next turn." in _text(from_code)
+    assert [block.type for block in from_code.content] == ["text"]
+    assert [block.type for block in staged_from_code] == ["image"]
+    assert FAST_AGENT_PTC_VALUE not in (direct.meta or {})
+    assert "Staged pixel.png" in _text(direct)
+
+
+@pytest.mark.asyncio
+async def test_media_feedback_tracks_each_script_and_outbound_blocks(media_agent: McpAgent) -> None:
+    agent = media_agent
+    await agent.list_tools()
+    assigned = await agent.call_tool(
+        PTC_TOOL_NAME, {"code": "receipt = await attach_media(source='pixel.png')"}, "one"
+    )
+    assert "Media: 1 staged for next turn." in _text(assigned)
+    assert "no output" not in _text(assigned)
+
+    # Another script in the same turn must not count the first script's pending image.
+    mixed = await agent.call_tool(
+        PTC_TOOL_NAME,
+        {
+            "code": (
+                "results = await asyncio.gather(*[settle(attach_media(source=f)) "
+                "for f in ['pixel.png', 'sample.pdf', 'missing.png']])\n"
+                "raise RuntimeError('later error')"
+            )
+        },
+        "two",
+    )
+    assert mixed.is_error and "later error" in _text(mixed), _text(mixed)
+    assert "Media: 2 staged for next turn; 1 failed." in _text(mixed), _text(mixed)
+    runner = ToolRunner(agent=agent, messages=[])
+    runner._stage_tool_response(agent._finalize_tool_results({"one": assigned, "two": mixed}))
+    media = runner.delta_messages[-1]
+    assert media.role == "user"
+    assert sorted(block.type for block in media.content) == ["image", "image", "resource"]
+    assert not agent._consume_pending_media_attachments()
+
+    failed = await agent.call_tool(
+        PTC_TOOL_NAME, {"code": "await attach_media(source='missing.png')"}, "three"
+    )
+    assert failed.is_error
+    assert "Media: 0 staged for next turn; 1 failed." in _text(failed)
+    assert not agent._consume_pending_media_attachments()
+
+
+@pytest.mark.asyncio
+async def test_printed_receipt_does_not_duplicate_attachment(media_agent: McpAgent) -> None:
+    await media_agent.list_tools()
+    result = await media_agent.call_tool(
+        PTC_TOOL_NAME, {"code": "print(await attach_media(source='pixel.png'))"}, "print"
+    )
+    assert not result.is_error, _text(result)
+    assert "Media: 1 staged for next turn." in _text(result)
+    assert "media_id" not in _text(result)
+    assert [block.type for block in result.content] == ["text"]
+    assert len(media_agent._consume_pending_media_attachments()) == 1
+
+
+@pytest.mark.asyncio
+async def test_same_named_user_tool_cannot_report_built_in_staging(runtime) -> None:
+    runtime.model_tools([Tool(name="attach_media", input_schema={"type": "object"})])
+    assert "automatically stages media" not in runtime.tool().description
+
+    async def dispatch(name, arguments, call_id):
+        return CallToolResult(content=[], meta={FAST_AGENT_PTC_VALUE: {"staged": True}})
+
+    result = await runtime.execute({"code": "print(await attach_media())"}, dispatch)
+    assert not result.is_error, _text(result)
+    assert "staged" in _text(result)
+    assert "Media:" not in _text(result)
 
 
 @pytest.mark.asyncio

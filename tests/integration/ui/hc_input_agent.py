@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import sys
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,7 @@ from mcp_types import CallToolRequestParams
 from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.cli.runtime.agent_setup import _run_interactive_with_interrupt_recovery
 from fast_agent.cli.runtime.run_request import AgentRunRequest
+from fast_agent.cli.runtime.runner import request_runner_ctrl_c_cancel
 from fast_agent.core.fastagent import FastAgent
 from fast_agent.llm.internal.passthrough import PassthroughLLM
 from fast_agent.mcp.prompt import Prompt
@@ -165,8 +167,6 @@ async def main() -> None:
             assert isinstance(agent, ToolAgent)
             agent._llm = ScenarioLLM(scenario)
             await scenario.emit("connected")
-            # Use the CLI's recovery loop, not a bare asyncio.run cancellation
-            # policy, so hc interrupt stops a turn rather than the whole helper.
             request = AgentRunRequest(
                 name="hc-input-test",
                 instruction=None,
@@ -199,7 +199,19 @@ async def main() -> None:
                 reload=False,
                 watch=False,
             )
-            await _run_interactive_with_interrupt_recovery(app, request)
+            # This helper supplies its own agent, so it bypasses the CLI runner.
+            # Tag SIGINT like the runner does so recovery cancels only the turn.
+            loop = asyncio.get_running_loop()
+            task = asyncio.current_task()
+            assert task is not None
+            previous_handler = signal.signal(
+                signal.SIGINT,
+                lambda *_: loop.call_soon_threadsafe(request_runner_ctrl_c_cancel, task),
+            )
+            try:
+                await _run_interactive_with_interrupt_recovery(app, request)
+            finally:
+                signal.signal(signal.SIGINT, previous_handler)
     finally:
         writer.close()
         await writer.wait_closed()

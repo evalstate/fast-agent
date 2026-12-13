@@ -24,7 +24,8 @@ from fast_agent.constants import (
     FAST_AGENT_USAGE,
 )
 from fast_agent.core.logging.logger import get_logger
-from fast_agent.core.queued_input import take_queued_messages
+from fast_agent.core.queued_input import report_background_wake_delivery, take_queued_messages
+from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.interfaces import (
     BackgroundWakeCapable,
     MessageHistoryAgentProtocol,
@@ -233,14 +234,19 @@ class ToolRunner:
         await self._ensure_tools_ready()
         # Only consume input on a continuation, after all tool results have been
         # staged. Never insert user messages between tool calls and their results.
-        if self._iteration > 0:
-            for text in take_queued_messages(self._agent):
-                self._append_input_message(text)
-        # MCP background wake messages (events, tasks) are drained and appended on every step.
+        queued_messages = take_queued_messages(self._agent) if self._iteration > 0 else []
+        for text in queued_messages:
+            self._append_input_message(text)
+
+        # Draining into an existing turn doesn't spend a wake turn.
         if isinstance(self._agent, BackgroundWakeCapable):
-            await self._agent.background_wake.start_configured()
-            for wake_message in self._agent.background_wake.take_wake_messages():
+            wake = self._agent.background_wake
+            if any(not is_hc_message(text) for text in queued_messages):
+                wake.reset_wake_budget()
+            await wake.start_configured()
+            for wake_message in wake.take_wake_messages():
                 self._append_input_message(wake_message)
+                report_background_wake_delivery(self._agent, wake_message)
 
         await self._run_before_llm_hook()
         assistant_message = await self._call_llm()

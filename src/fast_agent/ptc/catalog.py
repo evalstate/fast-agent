@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from fast_agent.mcp.common import McpDestination, get_server_name, is_namespaced_name
 from fast_agent.ptc.vocabulary import is_builtin_tool
+from fast_agent.tools.filesystem_tool_definitions import ATTACH_MEDIA_TOOL_NAME
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
@@ -281,6 +282,16 @@ class PtcCatalog:
         default_factory=dict, init=False, compare=False, repr=False
     )
     """``search_tools`` documents by Python name, built on this catalogue's first search."""
+
+    @cached_property
+    def attach_media_function(self) -> str | None:
+        """Sandbox name of the built-in staging function, not a same-named user tool."""
+        tool = self.tools.get(ATTACH_MEDIA_TOOL_NAME)
+        if tool is not None and is_builtin_tool(tool):
+            for name, function in self.functions.items():
+                if function.tool_name == tool.name:
+                    return name
+        return None
 
     @cached_property
     def mention_names(self) -> frozenset[str]:

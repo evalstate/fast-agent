@@ -187,7 +187,9 @@ def test_gpt_61_sol_uses_sol_layout_without_none_effort() -> None:
         assert routed.long_context_window == window
 
 
-@pytest.mark.parametrize("provider", [Provider.RESPONSES, Provider.CODEX_RESPONSES])
+@pytest.mark.parametrize(
+    "provider", [Provider.RESPONSES, Provider.CODEX_RESPONSES, Provider.COPILOT]
+)
 def test_gpt_63_astra_audio_requires_inline_content(provider: Provider) -> None:
     model = "gpt-6.3-astra"
     assert ModelDatabase.supports_mime(

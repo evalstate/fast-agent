@@ -272,7 +272,7 @@ def _calls_from_usage(attempts: Sequence[TurnUsage]) -> list[_Call]:
             tokens=attempt.completion.total,
         )
         for attempt in attempts
-        if attempt.timing is not None
+        if attempt.timing is not None and attempt.timestamp is not None
     ]
 
 

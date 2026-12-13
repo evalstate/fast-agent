@@ -23,6 +23,7 @@ from fast_agent.ui.model_picker_common import (
     ModelPickerSnapshot,
     ModelSource,
     ProviderActivation,
+    ProviderCredentialSummary,
     ProviderOption,
     build_snapshot,
     find_provider,
@@ -143,6 +144,11 @@ class ModelPickerRow:
     credential_label: str | None = None
     disabled_reason: str | None = None
     llamacpp_model: LocalLlamaCppModel | None = None
+    credential_pending: bool = False
+
+    @property
+    def selection_key(self) -> tuple[str, str | None]:
+        return self.option.spec, self.option.preset_token
 
     @property
     def selected_value(self) -> str:
@@ -396,7 +402,9 @@ class ModelPickerController:
         )
         self._llamacpp_models: tuple[LocalLlamaCppModel, ...] = ()
         self._capabilities_cache: dict[str, ModelCapabilities | None] = {}
-        self._selection_specs: dict[ModelOption, str] = {}
+        # Activation actions change as credential probes complete. They aren't
+        # part of a model's identity or its last-used query options.
+        self._selection_specs: dict[tuple[str, str | None], str] = {}
 
         # Precomputed row, haystack, and filtered-view caches for O(1) frame().
         self._tab_rows_cache: dict[tuple[str, ModelSource], tuple[ModelPickerRow, ...]] = {}
@@ -431,6 +439,7 @@ class ModelPickerController:
         default_model: str | None = None,
         recent_models: Sequence[str] = (),
         copilot_authenticated: bool = False,
+        defer_oauth: bool = False,
         source: ModelSource = "curated",
     ) -> ModelPickerController:
         """Build a snapshot from config and return an initialized controller."""
@@ -442,6 +451,7 @@ class ModelPickerController:
             config_payload=config_payload,
             start_path=start_path,
             copilot_authenticated=copilot_authenticated,
+            defer_oauth=defer_oauth,
         )
         return cls(
             snapshot,
@@ -660,6 +670,25 @@ class ModelPickerController:
         if not changed:
             return False
 
+        self._update_providers(updated_providers)
+        return True
+
+    def apply_oauth_status(self, provider: Provider, summary: ProviderCredentialSummary) -> None:
+        updated = [
+            replace(
+                option,
+                active=option.active or summary.active,
+                credential_label=option.credential_label or summary.label,
+                oauth_pending=False,
+                oauth_ready=summary.active,
+            )
+            if option.provider == provider
+            else option
+            for option in self.snapshot.providers
+        ]
+        self._update_providers(updated)
+
+    def _update_providers(self, updated_providers: list[ProviderOption]) -> None:
         # Keep overlays first, active providers before inactive, fast-agent last.
         overlay_groups = [o for o in updated_providers if o.overlay_group]
         provider_rows = [o for o in updated_providers if not o.overlay_group]
@@ -676,15 +705,14 @@ class ModelPickerController:
         self._invalidate_row_caches()
         self._rebuild_tabs(preferred_tab_key=current_tab_key)
         self._reconcile_cursor(preferred_spec=selected_spec)
-        return True
 
     def selection_spec(self, row: ModelPickerRow) -> str:
         """Keep edits separate from catalog identities, filters and cursor anchors."""
-        return self._selection_specs.get(row.option, row.selected_value)
+        return self._selection_specs.get(row.selection_key, row.selected_value)
 
     def display_spec(self, row: ModelPickerRow) -> str:
         """Show the expanded spec for an unedited overlay."""
-        return self._selection_specs.get(row.option, row.option.spec)
+        return self._selection_specs.get(row.selection_key, row.option.spec)
 
     def context_options(self, row: ModelPickerRow) -> ModelCapabilities | None:
         """Return capabilities only when this selection can switch context windows."""
@@ -705,7 +733,7 @@ class ModelPickerController:
         elif len(params) == len(pairs):
             # The preset itself opts in; removing the query would just re-enable it.
             params.append(("long_context", "false"))
-        self._selection_specs[row.option] = f"{base}?{urlencode(params)}" if params else base
+        self._selection_specs[row.selection_key] = f"{base}?{urlencode(params)}" if params else base
 
     def get_capabilities(self, model_spec: str) -> ModelCapabilities | None:
         """Lazily resolve and cache ``ModelCapabilities`` for ``model_spec``."""
@@ -979,7 +1007,7 @@ class ModelPickerController:
             # Identity matching ignores query options. Keep the current window and
             # other explicit settings when reopening a catalog row.
             if row.is_current and "?" in target:
-                self._selection_specs[row.option] = target
+                self._selection_specs[row.selection_key] = target
 
     def _reconcile_cursor(self, *, preferred_spec: str | None = None) -> None:
         rows = self.visible_rows()
@@ -1106,6 +1134,8 @@ class ModelPickerController:
                     refer_to_docs=refer_to_docs,
                     credential_label=option.credential_label,
                     disabled_reason=option.disabled_reason,
+                    credential_pending=option.oauth_pending
+                    and model_opt.activation_action is not None,
                 )
             )
         return rows

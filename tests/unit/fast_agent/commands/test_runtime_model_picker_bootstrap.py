@@ -959,6 +959,24 @@ def test_persist_model_picker_last_used_selection_updates_loaded_env_overlay_in_
     assert _read_saved_last_used(config_path) == "gpt-4.1-mini"
 
 
+def test_persist_model_picker_last_used_selection_with_symlink_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    home = tmp_path / "real-home"
+    home.mkdir()
+    link = tmp_path / "alias"
+    link.symlink_to(home, target_is_directory=True)
+    config = home / "fast-agent.yaml"
+    config.write_text("tui:\n  live: true\n", encoding="utf-8")
+    request = _make_request(home=link)
+    settings = _load_request_settings(request)
+    assert _persist_model_picker_last_used_selection(
+        request, settings=settings, model_spec="passthrough"
+    )
+    assert _read_saved_last_used(config) == "passthrough"
+
+
 def test_persist_model_picker_last_used_selection_writes_explicit_config_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

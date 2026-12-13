@@ -67,6 +67,7 @@ class ProgressEvent(BaseModel):
     process_elapsed_seconds: float | None = None
     process_command: str | None = None
     process_id: str | None = None
+    process_status: str | None = None
     process_wait_seconds: int | None = None
     process_yield_reason: str | None = None
     process_has_observed_output: bool | None = None

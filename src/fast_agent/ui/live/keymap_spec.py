@@ -135,6 +135,18 @@ class CtrlXSpec:
     card_visible: bool = True
 
 
+# Inspector keys are contextual: digits still type normally in the composer.
+type InspectorTab = Literal["inference", "mcp", "tasks", "agents", "cost"]
+INSPECTOR_TAB_KEYS: dict[str, InspectorTab] = {
+    "1": "inference",
+    "2": "cost",
+    "3": "tasks",
+    "4": "agents",
+    "5": "mcp",
+}
+INSPECTOR_SCROLL_KEYS = frozenset({"up", "down", "pageup", "pagedown", "home", "end"})
+
+
 # Direct WorkbenchApp bindings.
 # Note:
 # - ctrl+e, ctrl+y, ctrl+d are intentionally NOT in WorkbenchApp.BINDINGS so
@@ -163,7 +175,7 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         action="toggle_inspector",
         description="Inspector",
         card_row="view",
-        card_label="stats & mcp",
+        card_label="inspector",
         mac_hint="F4 (^X 4)",
     ),
     KeySpec(
@@ -601,7 +613,8 @@ def build_shortcuts_card_rows(
             "send",
             [
                 ("enter", "send", None),
-                ("alt+enter/ctrl+j", "newline", None),
+                # The splash uses the first shortcut; Herdr can bind Alt+Enter to split.
+                ("ctrl+j/alt+enter", "newline", None),
                 ("ctrl+t", "multiline", "on" if multiline else "off"),
                 ("^X e", "editor", None),
             ],

@@ -6,15 +6,11 @@ import asyncio
 import contextvars
 import logging
 import os
-import re
-import select
-import selectors
 import signal
 import sys
 import tempfile
 import time
 import uuid
-from codecs import getincrementaldecoder
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
@@ -22,7 +18,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 from rich.text import Text
 from textual import events
 from textual._context import active_app as _textual_active_app
-from textual.app import App, ComposeResult, SuspendNotSupported
+from textual.app import ComposeResult, SuspendNotSupported
 from textual.containers import Horizontal, Middle, VerticalScroll
 from textual.css.query import NoMatches
 from textual.errors import NoWidget
@@ -32,6 +28,7 @@ from fast_agent.command_actions.models import TerminalInteractionUnavailable
 from fast_agent.config import get_settings
 from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.integrations.herdr_lifecycle import report_prompt_mark
+from fast_agent.ui.live.animation import TV_FRAME_SECONDS, TV_SWITCH_OFF_TICKS
 from fast_agent.ui.live.clipboard import copy_text_pure, strip_copy_chrome
 from fast_agent.ui.live.command_io import (
     LIVE_EXTRA_COMMANDS,
@@ -55,11 +52,14 @@ from fast_agent.ui.live.controller import (
 )
 from fast_agent.ui.live.find_file_sheet import FindFileResult, FindFileSheet
 from fast_agent.ui.live.frame_scheduler import FrameScheduler
+from fast_agent.ui.live.fullscreen import FullscreenApp
 from fast_agent.ui.live.host_services import (
+    CompletionWarmupTracker,
     LiveHostServices,
     dispatch_plugin_shortcut,
     flush_expired_chord,
     invoke_editor_callable,
+    make_wake_queued_input,
     normalize_editor_outcome,
 )
 from fast_agent.ui.live.host_services import (
@@ -111,6 +111,7 @@ from fast_agent.ui.live.sheet_host import (
     make_selection_sheet,
 )
 from fast_agent.ui.live.sheets import WorkbenchSheetWidget
+from fast_agent.ui.live.status_bar import render_startup_status_bar
 from fast_agent.ui.live.styles import resolve_style
 from fast_agent.ui.live.terminal_interaction import terminal_app_session
 from fast_agent.ui.live.turn_supervisor import TurnOwner
@@ -125,6 +126,7 @@ from fast_agent.ui.live.widgets import (
     QueuedInputBar,
     ReasoningWidget,
     SandboxCellWidget,
+    SourcesWidget,
     SubagentGroupWidget,
     ToolRowWidget,
     TranscriptTurnContainer,
@@ -142,284 +144,14 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
 
     from textual.binding import Binding
-    from textual.driver import Driver
     from textual.widget import AwaitMount, Widget
 
     from fast_agent.ui.live.styles import DisclosureLevel
+    from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
 
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
-
-_KITTY_APC_ACK_RE = re.compile(r"\x1b_G[^\x1b]*\x1b\\")
-_IN_BAND_RESIZE_RE = re.compile(r"\x1b\[48;[0-9;]*t")
-
-
-def _build_hangup_safe_linux_driver_class() -> type[Driver] | None:
-    if sys.platform == "win32":
-        return None
-    try:
-        from textual import events as textual_events
-        from textual._parser import ParseError
-        from textual._xterm_parser import XTermParser
-        from textual.drivers.linux_driver import LinuxDriver
-        from textual.geometry import Size
-    except Exception:
-        return None
-
-    class _HangupSafeLinuxDriver(LinuxDriver):
-        """LinuxDriver subclass with PTY-hangup safety and reliable TIOCGWINSZ/SIGWINCH sync."""
-
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            self._hung_up: bool = False
-            self._suspended: bool = False
-            self._loop: asyncio.AbstractEventLoop | None = None
-            self._last_pty_size: tuple[int, int] | None = None
-
-        def _trigger_hangup(self) -> None:
-            if self._hung_up:
-                return
-            self._hung_up = True
-            self.exit_event.set()
-            notify_fn = getattr(self._app, "_on_terminal_hangup", None)
-            if callable(notify_fn):
-                with suppress(RuntimeError, Exception):
-                    self._app.call_from_thread(notify_fn)
-
-        def _get_terminal_size(self) -> tuple[int, int]:
-            # Query kernel TIOCGWINSZ on self.fileno directly first so stale $COLUMNS/$LINES
-            # environment variables never mask live PTY resizes across herdr/tmux viewers.
-            with suppress(OSError, ValueError):
-                sz = os.get_terminal_size(self.fileno)
-                if sz.columns > 0 and sz.lines > 0:
-                    return (sz.columns, sz.lines)
-            return super()._get_terminal_size()
-
-        def _sync_pty_size(self) -> bool:
-            if self._hung_up or self._suspended or self.exit_event.is_set():
-                return False
-            width, height = self._get_terminal_size()
-            app_size = getattr(self._app, "size", None)
-            app_dims = (int(app_size.width), int(app_size.height)) if app_size is not None else None
-            if self._last_pty_size == (width, height) and app_dims == (width, height):
-                return False
-            self._last_pty_size = (width, height)
-            if app_dims == (width, height):
-                return False
-            loop = self._loop
-            if loop is None or loop.is_closed():
-                return False
-            textual_size = Size(width, height)
-            resize_ev = textual_events.Resize(textual_size, textual_size)
-            with suppress(RuntimeError, Exception):
-                asyncio.run_coroutine_threadsafe(
-                    self._app._post_message(resize_ev),
-                    loop=loop,
-                )
-                return True
-            return False
-
-        def _enable_mouse_support(self) -> None:
-            """Enable cell-coordinate SGR click, wheel, and button-drag (`?1002h`) without `?1003h`, `?1015h`, or `?1016h`."""
-            if not self._mouse:
-                return
-            write = self.write
-            write("\x1b[?1003l")
-            write("\x1b[?1015l")
-            write("\x1b[?1016l")
-            write("\x1b[?1000h")
-            write("\x1b[?1002h")
-            write("\x1b[?1006h")
-            self.flush()
-
-        def _query_in_band_window_resize(self) -> None:
-            """Keep kernel TIOCGWINSZ + SIGWINCH as single source of truth (never query ?2048$p)."""
-
-        def _enable_in_band_window_resize(self) -> None:
-            """Keep kernel TIOCGWINSZ + SIGWINCH as single source of truth (never enable ?2048h)."""
-
-        def _enable_mouse_pixels(self) -> None:
-            """Keep SGR mouse reporting in cell coordinates.
-
-            DEC Mode 2048 (`CSI 48;...t`) in-band resize reporting is disabled so kernel
-            `TIOCGWINSZ` stays the single source of truth; enabling `?1016h` pixel mouse
-            reporting without `CSI 48;...t` leaves `terminal_pixel_size` unset and delivers
-            raw pixel coordinates as cells.
-            """
-            self._mouse_pixels = False
-
-        def _disable_mouse_support(self) -> None:
-            if not self._mouse:
-                return
-            write = self.write
-            write("\x1b[?1000l")
-            write("\x1b[?1002l")
-            write("\x1b[?1003l")
-            write("\x1b[?1015l")
-            write("\x1b[?1006l")
-            write("\x1b[?1016l")
-            self.flush()
-
-        def _disable_herdr_focus_reporting(self) -> None:
-            # Inside herdr-core, any non-observer viewer losing focus forwards ESC[O
-            # while dec_mode(1004) is enabled. Disable ?1004 so another active viewer
-            # does not get blurred; herdr-core still tracks viewer_focus and SIGWINCH.
-            if os.environ.get("HC_TERMINAL_ID"):
-                self.write("[?1004l")
-                self.flush()
-
-        def start_application_mode(self) -> None:
-            with suppress(RuntimeError):
-                self._loop = asyncio.get_running_loop()
-            super().start_application_mode()
-            self._disable_herdr_focus_reporting()
-            self._last_pty_size = self._get_terminal_size()
-            # LinuxDriver ignores SIGWINCH once DEC Mode 2048 (_in_band_window_resize) is
-            # negotiated, which drops TIOCSWINSZ-only resizes on multiplexer viewer switches.
-            if hasattr(signal, "SIGWINCH") and self._writer_thread is not None:
-
-                def _on_sigwinch(_signum: int, _frame: Any) -> None:
-                    self._sync_pty_size()
-
-                with suppress(OSError, ValueError):
-                    signal.signal(signal.SIGWINCH, _on_sigwinch)
-
-        def suspend_application_mode(self) -> None:
-            # Keep writes enabled until super().suspend_application_mode() finishes
-            # flushing terminal teardown sequences (Kitty keyboard protocol pop,
-            # alt-screen exit, mouse/paste/focus disable) and stops WriterThread.
-            try:
-                super().suspend_application_mode()
-            finally:
-                self._suspended = True
-
-        def resume_application_mode(self) -> None:
-            self._suspended = False
-            super().resume_application_mode()
-            self._disable_herdr_focus_reporting()
-            self._last_pty_size = None
-            self._sync_pty_size()
-
-        def write(self, data: str) -> None:
-            if self._hung_up or self._suspended:
-                return
-            wt = self._writer_thread
-            if wt is not None and not wt.is_alive():
-                self._trigger_hangup()
-                return
-            super().write(data)
-
-        def stop_application_mode(self) -> None:
-            wt = self._writer_thread
-            if self._hung_up or (wt is not None and not wt.is_alive()):
-                with suppress(Exception):
-                    self.disable_input()
-                return
-            super().stop_application_mode()
-
-        def close(self) -> None:
-            wt = self._writer_thread
-            if self._hung_up or (wt is not None and not wt.is_alive()):
-                # An empty buffer flushes successfully even on a revoked PTY.
-                # Late writer-thread or shutdown output still needs a usable fd.
-                outputs = select.poll()
-                for stream in (
-                    self._file,
-                    sys.stdout,
-                    sys.stderr,
-                    sys.__stdout__,
-                    sys.__stderr__,
-                ):
-                    if stream is not None:
-                        with suppress(AttributeError, OSError, ValueError):
-                            outputs.register(stream.fileno(), 0)
-                for fd, events in outputs.poll(0):
-                    if events & (select.POLLHUP | select.POLLERR):
-                        with open(os.devnull, "wb") as sink:
-                            os.dup2(sink.fileno(), fd)
-                return
-            super().close()
-
-        def run_input_thread(self) -> None:
-            selector = selectors.SelectSelector()
-            try:
-                selector.register(self.fileno, selectors.EVENT_READ)
-            except (OSError, ValueError):
-                selector.close()
-                self._trigger_hangup()
-                return
-
-            fileno = self.fileno
-            event_read = selectors.EVENT_READ
-            parser = XTermParser(self._debug)
-            feed = parser.feed
-            tick = parser.tick
-            get_time = time.monotonic
-            decode = getincrementaldecoder("utf-8")(errors="replace").decode
-            apc_carry = ""
-
-            try:
-                while not self.exit_event.is_set():
-                    timeout_time = parser._timeout_time
-                    if timeout_time is not None:
-                        select_timeout = min(0.1, max(0.005, timeout_time - get_time()))
-                    else:
-                        select_timeout = 0.1
-                    try:
-                        ready = selector.select(select_timeout)
-                    except (OSError, ValueError):
-                        self._trigger_hangup()
-                        return
-                    if not ready and apc_carry:
-                        carry = apc_carry
-                        apc_carry = ""
-                        for ev in feed(carry):
-                            self.process_message(ev)
-                    for _idx, (_key, mask) in enumerate(ready):
-                        if mask & event_read:
-                            try:
-                                raw = os.read(fileno, 4096)
-                            except (BlockingIOError, InterruptedError):
-                                continue
-                            except OSError:
-                                self._trigger_hangup()
-                                return
-                            if not raw:
-                                # EOF on stdin / deleted PTY / /dev/null — never spin!
-                                self._trigger_hangup()
-                                return
-                            unicode_data = apc_carry + decode(raw, final=False)
-                            apc_carry = ""
-                            if "\x1b_G" in unicode_data:
-                                unicode_data = _KITTY_APC_ACK_RE.sub("", unicode_data)
-                                apc_idx = unicode_data.rfind("\x1b_G")
-                                if apc_idx != -1 and len(unicode_data) - apc_idx < 512:
-                                    apc_carry = unicode_data[apc_idx:]
-                                    unicode_data = unicode_data[:apc_idx]
-                            if "\x1b[48;" in unicode_data:
-                                # Let kernel TIOCGWINSZ (`_sync_pty_size`) be the single source of truth
-                                # so dual-screen multiplexer viewers never ping-pong via DEC Mode 2048!
-                                unicode_data = _IN_BAND_RESIZE_RE.sub("", unicode_data)
-                            if unicode_data:
-                                for ev in feed(unicode_data):
-                                    self.process_message(ev)
-                    for ev in tick():
-                        self.process_message(ev)
-
-                with suppress(OSError, ValueError, KeyError):
-                    selector.unregister(fileno)
-            finally:
-                with suppress(Exception):
-                    selector.close()
-                with suppress(EOFError, ParseError, Exception):
-                    for _ in feed(""):
-                        pass
-
-    return _HangupSafeLinuxDriver
-
-
-_HANGUP_SAFE_LINUX_DRIVER_CLS = _build_hangup_safe_linux_driver_class()
 
 
 def _estimate_turn_dom_nodes(turn: TurnRecord) -> int:
@@ -535,6 +267,7 @@ _EXPANDABLE_WIDGET_TYPES = (
     EarlierTurnsBanner,
     MinimalRollupWidget,
     SandboxCellWidget,
+    SourcesWidget,
     ToolRowWidget,
     ReasoningWidget,
     LifecycleWhisperWidget,
@@ -545,6 +278,22 @@ _EXPANDABLE_WIDGET_TYPES = (
 
 class _TranscriptScroll(VerticalScroll):
     """Transcript scroll container that unsticks auto-scroll immediately on upward wheel scroll."""
+
+    def nav_items_in_view(self) -> set[Widget]:
+        """Use Textual's cached layout, including a wheel step of overscan on both edges."""
+        viewport = self.scrollable_content_region.at_offset(self.scroll_offset)
+        window = viewport.grow((4, 0, 4, 0))
+        items: set[Widget] = set()
+        for placement in self.arrange(viewport.size).get_visible_placements(window):
+            widget = placement.widget
+            if isinstance(widget, TranscriptTurnContainer):
+                # A single turn may span many screens. Its children use turn-local coordinates.
+                local = window - placement.region.offset
+                turn = widget.arrange(placement.region.size)
+                items.update(child.widget for child in turn.get_visible_placements(local))
+            else:
+                items.add(widget)
+        return items
 
     def _on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         if not event.ctrl and not event.shift:
@@ -577,9 +326,10 @@ class _ShortcutsOverlay(Middle):
         await super()._on_click(event)
 
 
-class WorkbenchApp(App[str | None]):
+class WorkbenchApp(FullscreenApp[str | None]):
     """Full-screen ANSI-16 Textual workbench with single-scroll transcript and zero-chrome copy."""
 
+    accept_startup_screen = True
     ansi_color: Any = True
     ENABLE_COMMAND_PALETTE = False
     AUTO_FOCUS = "#composer-input"
@@ -766,6 +516,11 @@ class WorkbenchApp(App[str | None]):
             return False
         if self._open_sheet() is not None and action in self._SHEET_BLOCKED_APP_ACTIONS:
             return False
+        if (
+            action in {"open_external_editor", "search_history", "find_file"}
+            and self._is_startup_blocked()
+        ):
+            return False
         if action == "stage_tools":
             if self._suspended_for_shell:
                 return False
@@ -807,9 +562,17 @@ class WorkbenchApp(App[str | None]):
         copy_fn: Callable[[str], bool] | None = None,
         plugin_keymap: PluginKeymap | None = None,
         on_plugin_shortcut: Callable[[PluginKeyBinding], Awaitable[None]] | None = None,
+        connecting: bool = False,
+        startup_status: str = "Connecting tools",
     ) -> None:
         super().__init__()
         self._app_context: contextvars.Context | None = None
+        self._turn_context: contextvars.Context | None = None
+        self._connecting: bool = connecting
+        self._startup_status = startup_status
+        self._startup_started_at = time.monotonic()
+        self._startup_failed: bool = False
+        self._startup_ready_at: float | None = None
         self._on_cycle_service_tier = on_cycle_service_tier
         self._on_cycle_agent_mode = on_cycle_agent_mode
         self._on_cycle_reasoning = on_cycle_reasoning
@@ -909,6 +672,7 @@ class WorkbenchApp(App[str | None]):
         self._pending_bottom_scroll: bool = True
         self._tick: int = 0
         self._last_wake_refresh_sec: int = -1
+        self._request_clock: tuple[int, float | None] | None = None
         # Unbind Textual's inherited App.BINDINGS ctrl+q -> quit so it never kills the app.
         self._bindings.key_to_bindings.pop("ctrl+q", None)
         self._toast_text: str = ""
@@ -919,6 +683,7 @@ class WorkbenchApp(App[str | None]):
         self._ctrl_x_pending: bool = False
         self._migration_toasts_shown: set[str] = set()
         self._was_sticky_before_nav: bool = False
+        self._nav_dimmed: set[Widget] = set()
         self._live_badge_baseline_count: int = 0
         self._last_live_badge_label: str = "↓ live · End"
         self._sync_scheduler = FrameScheduler(self._flush_store_sync, interval_s=0.033)
@@ -971,11 +736,9 @@ class WorkbenchApp(App[str | None]):
             allow_sync_attachment_fallback=True,
         )
         if hasattr(self.reducer, "add_file_touched_listener"):
-            self.reducer.add_file_touched_listener(self.completion_adapter.record_agent_touched)
+            self.reducer.add_file_touched_listener(self._on_file_touched)
         if hasattr(self.reducer, "add_file_mutated_listener"):
-            self.reducer.add_file_mutated_listener(
-                lambda _p: self.completion_adapter.invalidate_paths()
-            )
+            self.reducer.add_file_mutated_listener(self._on_file_mutated)
         self.command_io = LiveCommandIO(
             store=self.store,
             prompt_text_callback=self._prompt_text_sheet,
@@ -1006,7 +769,7 @@ class WorkbenchApp(App[str | None]):
         badge.display = False
         yield badge
         queued_bar = QueuedInputBar("", id="queued-bar")
-        queued_bar.display = bool(self.store.queued_inputs)
+        queued_bar.display = bool(self.store.queue_rail_items)
         yield queued_bar
         yield LiveComposer(
             available_agents=self.available_agents,
@@ -1082,8 +845,128 @@ class WorkbenchApp(App[str | None]):
     def _active_turn_task(self, task: asyncio.Task[Any] | None) -> None:
         self._turn_owner.active_task = task
 
+    @property
+    def is_connecting(self) -> bool:
+        return self._connecting
+
+    @property
+    def is_startup_failed(self) -> bool:
+        return self._startup_failed
+
+    def _is_startup_blocked(self) -> bool:
+        return self._connecting or self._startup_failed
+
+    def _notify_startup_blocked(self) -> None:
+        self.set_toast(
+            "startup failed" if self._startup_failed else f"{self._startup_status.lower()}...",
+            duration_s=1.5,
+        )
+
+    def _on_file_touched(self, path: str) -> None:
+        self.completion_adapter.record_agent_touched(path)
+
+    def _on_file_mutated(self, _path: str) -> None:
+        self.completion_adapter.invalidate_paths()
+
+    def startup_has_input(self) -> bool:
+        """Return True when the user has a non-empty draft or queued startup input."""
+        if not self._in_app_context() and self._app_context is not None:
+            return self._run_in_app_context(self.startup_has_input)
+        draft = self._w_composer.text if self._ui_mounted and self._w_composer else self.saved_draft
+        return bool(self.store.queued_inputs or draft.strip())
+
+    def show_startup_failure(self) -> None:
+        """Stop dispatch and allow the user to recover drafts before exiting."""
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.show_startup_failure)
+            return
+        self._connecting = False
+        self._startup_failed = True
+        self.store.startup_dismissed = True
+        self.reducer.add_notice(
+            "error",
+            "Startup failed. Nothing was sent. Copy your draft before exiting; "
+            "use ↑ in an empty composer to recover queued messages.",
+        )
+        self.sync_from_store()
+
+    def finish_startup(
+        self,
+        *,
+        controller: LiveSessionController,
+        completion_adapter: CompletionAdapter,
+        initial_prompt: str = "",
+    ) -> None:
+        """Bind the ready session in-place, then and only then let the turn owner drain."""
+        if self._stopping or not self._connecting:
+            return
+        if not self._in_app_context():
+            self._bind_startup_context()
+            self._run_in_app_context(
+                self.finish_startup,
+                controller=controller,
+                completion_adapter=completion_adapter,
+                initial_prompt=initial_prompt,
+            )
+            return
+        if controller.store is not self.store or controller.reducer is not self.reducer:
+            raise ValueError("finish_startup requires the same store and reducer")
+
+        self.controller.attach_view(None)
+        self.controller = controller
+        self.prompt_provider = controller.prompt_provider
+        self.send_func = controller.send_func
+        self.quiet_send_func = controller.quiet_send_func
+        self.session_manager = controller.session_manager
+        self.current_agent = controller.current_agent
+        self.available_agents = list(controller.available_agents)
+        self.command_io.agent_name = self.current_agent
+        self.allow_mode_switch = True
+        shortcuts = controller.build_shortcut_callbacks()
+        self._on_cycle_service_tier = shortcuts["on_cycle_service_tier"]
+        self._on_cycle_agent_mode = shortcuts["on_cycle_agent_mode"]
+        self._on_cycle_reasoning = shortcuts["on_cycle_reasoning"]
+        self._on_cycle_verbosity = shortcuts["on_cycle_verbosity"]
+        self._on_cycle_web_search = shortcuts["on_cycle_web_search"]
+        self._on_cycle_web_fetch = shortcuts["on_cycle_web_fetch"]
+
+        self.reducer.set_active_agent(
+            self.current_agent,
+            available_agents=self.available_agents,
+            notify=False,
+        )
+
+        self.controller.attach_view(self)
+        self.completion_adapter = completion_adapter
+        self._host_services.completion_adapter = completion_adapter
+        self._host_services.completion_warmup.invalidate()
+        self._host_services.completion_warmup = CompletionWarmupTracker(completion_adapter)
+
+        comp = self.query_one("#live-composer", LiveComposer)
+        comp.set_completion_adapter(completion_adapter)
+        comp.set_agents(self.available_agents, cwd=controller.resolve_active_cwd())
+        if comp.text:
+            self._schedule_draft_attachment_check(comp.text)
+        self._sync_composer_image_paste()
+
+        self._connecting = False
+        self._startup_ready_at = time.monotonic()
+        if initial_prompt.strip():
+            self._enqueue_or_run(initial_prompt)
+        else:
+            if self.store.queued_inputs:
+                self.store.startup_dismissed = True
+                self._request_bottom_scroll()
+            self._turn_owner.drain_if_idle()
+        self.sync_from_store()
+
     def _can_start_turn(self) -> bool:
-        return self._ui_mounted and self._app_context is not None and not self._stopping
+        return (
+            self._ui_mounted
+            and self._app_context is not None
+            and not self._stopping
+            and not self._is_startup_blocked()
+        )
 
     def _run_turn_owner_callback(self, fn: Callable[[], None]) -> None:
         if self._app_context is not None and not self._in_app_context():
@@ -1091,8 +974,17 @@ class WorkbenchApp(App[str | None]):
             return
         fn()
 
+    def _bind_startup_context(self) -> None:
+        """Include the runner's live prompts in turns spawned by the already-running UI."""
+        assert self._app_context is not None
+        context = self._app_context.copy()
+        for var, value in contextvars.copy_context().items():
+            context.run(var.set, value)
+        self._turn_context = context
+
     def _create_turn_task(self, raw_input: Any) -> asyncio.Task[Any]:
-        return asyncio.create_task(self._execute_single_turn(raw_input))
+        context = self._turn_context.copy() if self._turn_context is not None else None
+        return asyncio.create_task(self._execute_single_turn(raw_input), context=context)
 
     def _create_adopt_task(self, external_task: asyncio.Task[Any]) -> asyncio.Task[Any]:
         async def _await_adopted() -> None:
@@ -1154,12 +1046,6 @@ class WorkbenchApp(App[str | None]):
                 driver.write("\x1b[2J")
         self.refresh(repaint=True, layout=True)
 
-    def get_driver_class(self) -> type[Driver]:
-        cls = super().get_driver_class()
-        if _HANGUP_SAFE_LINUX_DRIVER_CLS is not None and cls.__name__ == "LinuxDriver":
-            return _HANGUP_SAFE_LINUX_DRIVER_CLS
-        return cls
-
     def _on_terminal_hangup(self) -> None:
         if self._stopping:
             return
@@ -1206,23 +1092,29 @@ class WorkbenchApp(App[str | None]):
         self._w_live_badge = self.query_one("#live-badge", ChromeStatic)
         self._w_phase_ribbon.display = False
         self._w_live_badge.display = False
-        self.query_one("#queued-bar", QueuedInputBar).display = bool(self.store.queued_inputs)
         inspector = self.query_one("#inspector-panel", InspectorPanel)
         inspector.display = self.store.inspector_open
         self._apply_inspector_layout()
 
+        # Scrolling, resizing and expanding cards can expose rows without changing focus.
+        self.screen.screen_layout_refresh_signal.subscribe(
+            self, lambda _: self._sync_nav_lowlight(), immediate=True
+        )
         self._unsubscribe_store = self.store.subscribe(self._on_store_changed)
         self.set_interval(0.10, self._on_tick)
+        if self._connecting:
+            self._animate_startup()
         if self._initial_adopted_turn_task is not None:
             adopted = self._initial_adopted_turn_task
             self._initial_adopted_turn_task = None
             self.adopt_turn_task(adopted)
-        if self._initial_prompt is not None:
-            first_prompt = self._initial_prompt
-            self._initial_prompt = None
-            self._enqueue_or_run(first_prompt)
-        else:
-            self._turn_owner.drain_if_idle()
+        if not self._is_startup_blocked():
+            if self._initial_prompt is not None:
+                first_prompt = self._initial_prompt
+                self._initial_prompt = None
+                self._enqueue_or_run(first_prompt)
+            else:
+                self._turn_owner.drain_if_idle()
         if self._turn_owner.is_busy:
             self._report_prompt_mark("C")
         else:
@@ -1236,9 +1128,12 @@ class WorkbenchApp(App[str | None]):
             comp.set_history(self.saved_history)
         if self.initial_draft:
             comp.set_text(self.initial_draft)
-        comp.focus_input()
+        # A draft carried across Ctrl+O is still being edited, even with F4 visible.
+        if self.store.inspector_open and not self.initial_draft:
+            inspector.focus()
+        else:
+            comp.focus_input()
         self._sync_composer_nav_visuals()
-        self.call_after_refresh(self._clear_and_repaint_alt_screen)
 
     def _begin_shutdown(self) -> None:
         self._stopping = True
@@ -1288,6 +1183,7 @@ class WorkbenchApp(App[str | None]):
         self._sync_scheduler.set_context(None)
         self._app_context = None
         self._ui_mounted = False
+        self._nav_dimmed.clear()
         self._w_keybar = None
         self._w_phase_ribbon = None
         self._w_composer = None
@@ -1327,6 +1223,9 @@ class WorkbenchApp(App[str | None]):
             return
         self._apply_inspector_layout()
         self._sync_startup_screen()
+        # A height-only resize need not resize the docked widget itself.
+        if sheet := self._open_sheet():
+            sheet.refresh_sheet()
         self._refresh_header_and_phase()
         self.call_after_refresh(self._scroll_to_bottom_if_sticky)
 
@@ -1471,7 +1370,12 @@ class WorkbenchApp(App[str | None]):
                             self.query_one("#live-composer", LiveComposer).focus_input()
 
     async def _run_interactive_shell(self, payload: Any) -> Any:
-        if self.is_headless or self._stopping or self._suspended_for_shell:
+        if (
+            self.is_headless
+            or self._stopping
+            or self._suspended_for_shell
+            or self._is_startup_blocked()
+        ):
             return None
         driver = getattr(self, "_driver", None)
         if driver is None or not getattr(driver, "can_suspend", False):
@@ -1523,7 +1427,13 @@ class WorkbenchApp(App[str | None]):
             self.sync_from_store()
 
     def _on_tick(self) -> None:
-        if not self._ui_mounted or self._stopping or self._suspended_for_shell:
+        # Textual can clear the screen stack before our unmount handler runs.
+        if (
+            not self.is_running
+            or not self._ui_mounted
+            or self._stopping
+            or self._suspended_for_shell
+        ):
             return
         if self._sync_scheduler.is_dirty:
             self._sync_scheduler.flush_if_dirty()
@@ -1536,6 +1446,14 @@ class WorkbenchApp(App[str | None]):
                     return
         self._tick = current_spinner_tick()
         self._sync_compaction_toast()
+        if self.store.inspector_open and self.store.inspector_tab == "inference":
+            turn = self.store.active_turn
+            if turn is not None and (request := turn.active_request) is not None:
+                # No store events while waiting for the first token.
+                clock = (int(time.perf_counter() - request.start_time), request.ttft_ms)
+                if clock != self._request_clock:
+                    self._request_clock = clock
+                    self.query_one("#inspector-panel", InspectorPanel).refresh_view()
         if self._toast_text and time.monotonic() >= self._toast_expires_at:
             self._toast_text = ""
             self._refresh_header_and_phase()
@@ -1775,7 +1693,7 @@ class WorkbenchApp(App[str | None]):
             scroll.scroll_end(animate=False, immediate=True)
             self._pending_bottom_scroll = False
 
-        self.query_one("#queued-bar", QueuedInputBar).update_queue(self.store.queued_inputs)
+        self.query_one("#queued-bar", QueuedInputBar).update_queue(self.store.queue_rail_items)
         inspector = self.query_one("#inspector-panel", InspectorPanel)
         inspector.display = self.store.inspector_open
         if inspector.display:
@@ -1856,8 +1774,12 @@ class WorkbenchApp(App[str | None]):
 
         total_items = self._count_transcript_items()
         new_items = max(0, total_items - self._live_badge_baseline_count)
-        show_badge = (not self._sticky_bottom) and (
-            self.store.world.phase != "idle" or new_items > 0
+        # When everything fits, adding a badge row would reset the transcript's
+        # bottom alignment on Tab, even though there's nothing to scroll to.
+        show_badge = (
+            not self._sticky_bottom
+            and (self.store.world.phase != "idle" or new_items > 0)
+            and self.query_one("#transcript-scroll", VerticalScroll).max_scroll_y > 0
         )
         if show_badge:
             badge_label = (
@@ -1877,6 +1799,34 @@ class WorkbenchApp(App[str | None]):
         if badge.display != show_badge:
             badge.display = show_badge
 
+        self._refresh_keybar(keybar_widget, cols=cols)
+
+    def _animate_startup(self) -> None:
+        """Only the keybar needs the faster snow cadence. Never hold up prompt dispatch."""
+
+        def advance() -> None:
+            if not self.is_running or self._stopping or self._w_keybar is None:
+                timer.stop()
+                return
+            if not self._connecting and (
+                self._startup_exit_tick() is None
+                or self.store.world.phase != "idle"
+                or self.store.active_elicitation is not None
+            ):
+                self._startup_ready_at = None
+                timer.stop()
+            if not self._suspended_for_shell:
+                self._refresh_keybar(self._w_keybar)
+
+        timer = self.set_interval(TV_FRAME_SECONDS, advance)
+
+    def _startup_exit_tick(self) -> int | None:
+        if self._startup_ready_at is None:
+            return None
+        tick = int((time.monotonic() - self._startup_ready_at) / TV_FRAME_SECONDS)
+        return tick if tick < TV_SWITCH_OFF_TICKS else None
+
+    def _refresh_keybar(self, keybar_widget: ChromeStatic, *, cols: int | None = None) -> None:
         keybar_text = self._render_keybar(cols=cols)
         keybar_key = _text_cache_key(keybar_text)
         if keybar_key != self._last_keybar_key:
@@ -1951,6 +1901,27 @@ class WorkbenchApp(App[str | None]):
                 ascii_mode=ascii_mode,
             )
             return Text(strip, style=resolve_style("structure"))
+        if self._startup_failed:
+            from fast_agent.ui.live.styles import ASCII_GLYPHS, resolve_glyph_set
+
+            ascii_mode = resolve_glyph_set() is ASCII_GLYPHS
+            sep = " . " if ascii_mode else " · "
+            hint = "up edit queue" if ascii_mode else "↑ edit queue"
+            out = Text("Startup failed", style=resolve_style("state.fail"))
+            out.append(
+                sep + (self._toast_text or f"{hint}{sep}ctrl+c twice to exit"),
+                style=resolve_style("structure"),
+            )
+            out.truncate(cols)
+            return out
+        if self._connecting and self.store.active_elicitation is None:
+            return render_startup_status_bar(
+                self.store.world,
+                cols=cols,
+                elapsed=time.monotonic() - self._startup_started_at,
+                status=self._startup_status,
+                toast=self._toast_text or None,
+            )
         if not self._toast_text:
             nav_bar = self._render_nav_keybar(cols=cols)
             if nav_bar is not None:
@@ -1969,6 +1940,7 @@ class WorkbenchApp(App[str | None]):
             disclosure=self.disclosure,
             toast=self._toast_text or None,
             show_startup_hints=show_startup,
+            startup_exit_tick=self._startup_exit_tick(),
             view_mode="fullscreen",
             scrolled_up=not self._sticky_bottom,
         )
@@ -2036,6 +2008,15 @@ class WorkbenchApp(App[str | None]):
             known_agents=self.available_agents,
             cwd=self.completion_adapter.path_index.cwd,
         )
+        if self._is_startup_blocked():
+            self._enqueue_or_run(text)
+            if self._connecting and (
+                text.startswith(("/", "!", "@"))
+                or (text.startswith("#") and not text.startswith("###") and not leading_file)
+            ):
+                cmd_head = text.split(None, 1)[0]
+                self.set_toast(f"queued {cmd_head} · runs after startup · ↑ edit")
+            return
         if self.is_turn_active:
             from fast_agent.ui.live.slash_policy import classify_live_slash_input
 
@@ -2227,23 +2208,7 @@ class WorkbenchApp(App[str | None]):
         self._request_exit("command_exit")
 
     def _make_wake_queued_message(self, payload: Any) -> QueuedInputMessage:
-        if isinstance(payload, str):
-            text = payload
-            source, sender = _classify_queued_input(payload)
-            if source == "user":
-                source = "hc_notice"
-        else:
-            first_text_fn = getattr(payload, "first_text", None)
-            extracted = first_text_fn() if callable(first_text_fn) else None
-            text = str(extracted) if extracted else "[background event]"
-            source, sender = ("hc_notice", None)
-        return QueuedInputMessage(
-            queue_id=f"q-{uuid.uuid4().hex[:8]}",
-            source=source,
-            sender=sender,
-            text=text,
-            payload=payload,
-        )
+        return make_wake_queued_input(f"q-{uuid.uuid4().hex[:8]}", payload)
 
     def dispatch_wake_payload(self, payload: Any) -> None:
         """Start (or queue) a background-wake turn synchronously inside the app's context."""
@@ -2272,14 +2237,16 @@ class WorkbenchApp(App[str | None]):
             return
         source, sender = _classify_queued_input(raw_text)
         if not self._can_start_turn():
+            notify = self._ui_mounted and self._is_startup_blocked()
             self.controller.enqueue_input(
                 QueuedInputMessage(
                     queue_id=f"q-{uuid.uuid4().hex[:8]}",
                     source=source,
                     sender=sender,
                     text=raw_text,
+                    new_turn_only=self._connecting,
                 ),
-                notify=False,
+                notify=notify,
             )
             return
         if not self._in_app_context():
@@ -2327,6 +2294,11 @@ class WorkbenchApp(App[str | None]):
         )
 
     async def _handle_slash_command(self, raw_line: str) -> None:
+        if self._startup_failed:
+            return
+        if self._connecting:
+            self._enqueue_or_run(raw_line)
+            return
         self.controller.current_agent = self.current_agent
         self.controller.available_agents = list(self.available_agents)
         outcome, forwarded = await self.controller.dispatch_slash(
@@ -2655,35 +2627,37 @@ class WorkbenchApp(App[str | None]):
             )
         )
 
-    def _sync_nav_lowlight(self, nav_active: bool) -> None:
-        with suppress(NoMatches, Exception):
-            scroll = self.query_one("#transcript-scroll", VerticalScroll)
-            focused = self.focused
-            for top in scroll.children:
-                if isinstance(top, TranscriptTurnContainer):
-                    for child in top.children:
-                        if nav_active and child is not focused:
-                            child.add_class("nav-dimmed")
-                        else:
-                            child.remove_class("nav-dimmed")
-                elif nav_active and top is not focused:
-                    top.add_class("nav-dimmed")
-                else:
-                    top.remove_class("nav-dimmed")
+    def _transcript_nav_active(self) -> bool:
+        return self._open_sheet() is None and isinstance(self.focused, _EXPANDABLE_WIDGET_TYPES)
+
+    def _sync_nav_lowlight(self) -> None:
+        dimmed: set[Widget] = set()
+        if self._ui_mounted and self._transcript_nav_active():
+            scroll = self.query_one("#transcript-scroll", _TranscriptScroll)
+            dimmed = scroll.nav_items_in_view()
+            if self.focused is not None:
+                dimmed.discard(self.focused)
+
+        for widget in self._nav_dimmed - dimmed:
+            widget.remove_class("nav-dimmed")
+        for widget in dimmed - self._nav_dimmed:
+            widget.add_class("nav-dimmed")
+        self._nav_dimmed = dimmed
 
     def _sync_composer_nav_visuals(self) -> None:
         if not self._ui_mounted:
             return
-        nav_active = self._open_sheet() is None and isinstance(
-            self.focused, _EXPANDABLE_WIDGET_TYPES
-        )
         with suppress(NoMatches, Exception):
             composer = self.query_one("#live-composer", LiveComposer)
-            composer.set_transcript_navigation_active(nav_active)
-        self._sync_nav_lowlight(nav_active)
+            composer.set_transcript_navigation_active(self._transcript_nav_active())
+        self._sync_nav_lowlight()
         self._refresh_header_and_phase()
 
     def on_descendant_focus(self, _event: events.DescendantFocus) -> None:
+        # Clicking a long source list should reveal its first link, not its last.
+        if isinstance(self.focused, SourcesWidget) and self._sticky_bottom:
+            self._was_sticky_before_nav = True
+            self._release_sticky_bottom()
         sheet = self._open_sheet()
         if sheet is not None:
             focused = self.focused
@@ -2781,12 +2755,11 @@ class WorkbenchApp(App[str | None]):
             event.stop()
             self.action_focus_or_toggle_latest()
             return
-        if self.store.inspector_open and event.key in ("1", "2", "3", "4"):
-            focused = self.focused
-            if focused is None or isinstance(focused, (InspectorPanel, VerticalScroll)):
-                inspector = self.query_one("#inspector-panel", InspectorPanel)
-                tab_map: dict[str, Literal[1, 2, 3, 4]] = {"1": 1, "2": 2, "3": 3, "4": 4}
-                inspector.set_tab(tab_map[event.key])
+        if self.store.inspector_open and self.focused is None:
+            inspector = self.query_one("#inspector-panel", InspectorPanel)
+            if inspector.select_tab_key(event.key):
+                inspector.focus()
+                event.prevent_default()
                 event.stop()
                 return
         # Type-anywhere auto-focus: never swallow typing when #transcript-scroll or Screen holds focus!
@@ -2795,12 +2768,6 @@ class WorkbenchApp(App[str | None]):
             inp = composer.query_one("#composer-input", TextArea)
             focused = self.focused
             is_expandable_focus = isinstance(focused, _EXPANDABLE_WIDGET_TYPES)
-            is_inspector_hotkey = (
-                self.store.inspector_open
-                and isinstance(focused, InspectorPanel)
-                and event.key
-                in ("1", "2", "3", "4", "c", "left_square_bracket", "right_square_bracket")
-            )
             is_expandable_hotkey = is_expandable_focus and event.key in (
                 "enter",
                 "space",
@@ -2821,7 +2788,7 @@ class WorkbenchApp(App[str | None]):
                 "home",
                 "end",
             )
-            if focused is not inp and not is_inspector_hotkey and not is_expandable_hotkey:
+            if focused is not inp and not is_expandable_hotkey:
                 if (event.character == "?" or event.key == "question_mark") and not composer.text:
                     event.prevent_default()
                     event.stop()
@@ -2899,8 +2866,7 @@ class WorkbenchApp(App[str | None]):
             if self._ui_mounted:
                 with suppress(NoMatches):
                     bar = self.query_one("#queued-bar", QueuedInputBar)
-                    bar.update_queue(self.store.queued_inputs)
-                    bar.display = bool(self.store.queued_inputs)
+                    bar.update_queue(self.store.queue_rail_items)
             self.store.notify()
         return popped
 
@@ -2951,6 +2917,9 @@ class WorkbenchApp(App[str | None]):
                 comp.focus_input()
 
     def action_stage_tools(self) -> None:
+        if self._is_startup_blocked():
+            self._notify_startup_blocked()
+            return
         if (
             self._open_sheet() is not None
             or self._suspended_for_shell
@@ -3079,8 +3048,7 @@ class WorkbenchApp(App[str | None]):
         if self._ui_mounted:
             with suppress(NoMatches):
                 bar = self.query_one("#queued-bar", QueuedInputBar)
-                bar.update_queue(self.store.queued_inputs)
-                bar.display = bool(self.store.queued_inputs)
+                bar.update_queue(self.store.queue_rail_items)
         if isinstance(res, QueueActionResult) and res.action == "edit" and self._ui_mounted:
             with suppress(NoMatches):
                 comp = self.query_one("#live-composer", LiveComposer)
@@ -3309,14 +3277,29 @@ class WorkbenchApp(App[str | None]):
         if expandables:
             self._was_sticky_before_nav = self._sticky_bottom
             self._release_sticky_bottom()
-            latest = expandables[-1]
-            latest.focus()
-            latest.scroll_visible(animate=False)
+            target = expandables[-1]
+            scroll = self.query_one("#transcript-scroll", VerticalScroll)
+            if scroll.scroll_y < scroll.max_scroll_y:
+                # Walk back from the bottom edge. In a screenful of prose, this
+                # finds the preceding card rather than jumping to the live end.
+                bottom = scroll.scrollable_content_region.bottom
+                target = expandables[0]
+                for card in reversed(expandables):
+                    region = card.region
+                    if region and region.y < bottom:
+                        target = card
+                        break
+            target.focus(scroll_visible=False)
+            if not scroll.can_view_partial(target):
+                target.scroll_visible(animate=False)
             self._sync_composer_nav_visuals()
             return True
         return False
 
     def _invoke_shortcut(self, cb: Callable[[], str | None] | None) -> None:
+        if self._is_startup_blocked():
+            self._notify_startup_blocked()
+            return
         if cb is None:
             return
         try:
@@ -3330,6 +3313,9 @@ class WorkbenchApp(App[str | None]):
         self.sync_from_store()
 
     def action_cycle_agent(self) -> None:
+        if self._is_startup_blocked():
+            self._notify_startup_blocked()
+            return
         if self._on_cycle_agent_mode is not None:
             msg = self._on_cycle_agent_mode()
             if msg:
@@ -3367,6 +3353,9 @@ class WorkbenchApp(App[str | None]):
         self._invoke_shortcut(self._on_cycle_service_tier)
 
     def action_open_model_picker(self) -> None:
+        if self._is_startup_blocked():
+            self._notify_startup_blocked()
+            return
         if self._open_sheet() is not None or self._suspended_for_shell:
             return
         if not getattr(self, "is_turn_active", True):
@@ -3428,6 +3417,9 @@ class WorkbenchApp(App[str | None]):
             sheet.refresh_sheet()
             return
 
+        if isinstance(self.focused, InspectorPanel):
+            self.focused.scroll_body("pageup" if direction < 0 else "pagedown")
+            return
         if not self._ui_mounted:
             return
         scroll = self.query_one("#transcript-scroll", VerticalScroll)
@@ -3544,6 +3536,9 @@ class WorkbenchApp(App[str | None]):
 
     async def _dispatch_plugin_shortcut(self, binding: PluginKeyBinding) -> None:
         """Dispatch a matched plugin shortcut without modifying the composer draft."""
+        if self._is_startup_blocked():
+            self._notify_startup_blocked()
+            return
 
         async def _run_idle(cmd: str) -> None:
             self._enqueue_or_run(cmd)
@@ -3590,6 +3585,9 @@ class WorkbenchApp(App[str | None]):
                     return True
                 plugin_binding = lookup_ctrl_x_plugin_binding(self._plugin_keymap, second)
                 if plugin_binding is not None:
+                    if self._is_startup_blocked():
+                        self._notify_startup_blocked()
+                        return True
                     self.run_worker(self._dispatch_plugin_shortcut(plugin_binding), exclusive=False)
                     return True
             disp = second or event.key
@@ -3652,7 +3650,8 @@ class WorkbenchApp(App[str | None]):
             if not self._replaying_chord and self._handle_ctrl_x_prefix_event(event):
                 return
             if (
-                self._chord_matcher is not None
+                not self._is_startup_blocked()
+                and self._chord_matcher is not None
                 and not self._replaying_chord
                 and not bypass_chord_matcher
             ):
@@ -3778,6 +3777,9 @@ class WorkbenchApp(App[str | None]):
 
     def action_handle_ctrl_o(self) -> None:
         if self._offer_to_sheet("ctrl_o"):
+            return
+        if self._is_startup_blocked():
+            self._notify_startup_blocked()
             return
         if self.allow_mode_switch:
             if self.store.active_elicitation is not None or self._open_sheet() is not None:

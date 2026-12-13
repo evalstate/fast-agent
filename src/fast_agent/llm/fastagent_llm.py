@@ -1252,10 +1252,10 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 prepared_request_params,
                 prepared_tools,
             )
+            self._record_request_timing(assistant_response, timing_capture, usage_start_index)
         finally:
             _mcp_metadata_var.reset(mcp_metadata_token)
             cleanup_timing_capture()
-        self._record_request_timing(assistant_response, timing_capture, usage_start_index)
 
         self.usage_accumulator.count_tools(len(assistant_response.tool_calls or {}))
         self._append_usage_channel(assistant_response, start_index=usage_start_index)
@@ -1450,19 +1450,18 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 final_request_params,
                 on_final_error=self._handle_retry_failure,
             )
+            if isinstance(result_or_response, PromptMessageExtended):
+                result, assistant_response = self._structured_from_multipart(
+                    result_or_response,
+                    model,
+                )
+            else:
+                result, assistant_response = result_or_response
+
+            self._record_request_timing(assistant_response, timing_capture, usage_start_index)
         finally:
             _mcp_metadata_var.reset(mcp_metadata_token)
             cleanup_timing_capture()
-
-        if isinstance(result_or_response, PromptMessageExtended):
-            result, assistant_response = self._structured_from_multipart(
-                result_or_response,
-                model,
-            )
-        else:
-            result, assistant_response = result_or_response
-
-        self._record_request_timing(assistant_response, timing_capture, usage_start_index)
 
         self.usage_accumulator.count_tools(len(assistant_response.tool_calls or {}))
         self._append_usage_channel(assistant_response, start_index=usage_start_index)

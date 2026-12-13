@@ -158,6 +158,14 @@ class _PricingRule:
             return False
         if self.prompt_max is not None and prompt_total > self.prompt_max:
             return False
+        if turn.timestamp is None:
+            # Only timeless rates can be applied to an undated historical request.
+            return (
+                self.effective_from is None
+                and self.effective_until is None
+                and self.utc_weekdays is None
+                and self.utc_time_ranges is None
+            )
         if self.effective_from is not None and turn.timestamp < self.effective_from:
             return False
         if self.effective_until is not None and turn.timestamp >= self.effective_until:

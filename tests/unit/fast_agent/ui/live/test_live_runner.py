@@ -288,6 +288,73 @@ async def test_stream_mode_runner_executes_ptc_and_elicitation_end_to_end(
 
 
 @pytest.mark.asyncio
+async def test_early_workbench_dispatch_waits_for_session_and_live_prompts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The app task predates the runner's display and prompt context, including on resume."""
+    from mcp_types import TextContent
+
+    from fast_agent.human_input.elicitation_handler import has_live_elicitation_prompt
+    from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+    from fast_agent.ui.live.runner import run_live_interactive
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+    from fast_agent.ui.startup_screen import startup_screen, startup_screen_scope
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+    agent = _make_fake_agent("resumed")
+    agent.message_history = [
+        PromptMessageExtended(role="user", content=[TextContent(type="text", text="before")]),
+        PromptMessageExtended(role="assistant", content=[TextContent(type="text", text="reply")]),
+    ]
+    provider = SimpleNamespace(
+        registered_agents=lambda: {"resumed": agent},
+        _agent=lambda n: agent,
+        visible_agent_names=lambda **_: ["resumed"],
+    )
+    app = WorkbenchApp(connecting=True)
+    submitted = asyncio.Event()
+    sent: asyncio.Queue[tuple[str, str, int, bool]] = asyncio.Queue()
+
+    async def send(message: str, name: str) -> str:
+        sent.put_nowait((message, name, len(app.store.turns), has_live_elicitation_prompt()))
+        return "ok"
+
+    async def drive() -> None:
+        async with app.run_test(size=(100, 28)) as pilot:
+            await pilot.press("a", "enter")
+            assert not app.store.turns
+            submitted.set()
+            first = await asyncio.wait_for(sent.get(), timeout=3)
+            await pilot.press("b", "enter")
+            second = await asyncio.wait_for(sent.get(), timeout=3)
+            assert first == ("a", "resumed", 2, True)
+            assert second == ("b", "resumed", 3, True)
+            assert sent.empty()
+
+    with startup_screen_scope():
+        screen = startup_screen.get()
+        assert screen is not None
+        tty = io.StringIO()
+        monkeypatch.setattr(tty, "isatty", lambda: True)
+        async with asyncio.TaskGroup() as group:
+            task = group.create_task(drive())
+            await asyncio.wait_for(submitted.wait(), timeout=3)
+            monkeypatch.setattr(
+                screen,
+                "workbench",
+                SimpleNamespace(
+                    app=app, task=task, stdout=tty, stop_capture=lambda: None, adopt=lambda: None
+                ),
+            )
+            await run_live_interactive(
+                prompt_provider=provider,
+                send_func=send,
+                default_agent="resumed",
+                available_agents=["resumed"],
+            )
+
+
+@pytest.mark.asyncio
 async def test_background_wake_capable_agent_clean_shutdown_in_stream_and_screen_modes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

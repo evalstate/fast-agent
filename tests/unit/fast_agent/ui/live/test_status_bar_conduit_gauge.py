@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from fast_agent.ui.live.animation import TV_SWITCH_OFF_TICKS
 from fast_agent.ui.live.model import (
     AssistantProseItem,
     BackgroundTaskSnapshot,
@@ -20,7 +21,11 @@ from fast_agent.ui.live.model import (
     WorldStateSnapshot,
 )
 from fast_agent.ui.live.reducer import ActivityReducer
-from fast_agent.ui.live.status_bar import render_shortcuts_card, render_status_bar
+from fast_agent.ui.live.status_bar import (
+    render_shortcuts_card,
+    render_startup_status_bar,
+    render_status_bar,
+)
 from fast_agent.ui.live.stream_session import StreamSession
 from fast_agent.ui.live.styles import (
     ASCII_GLYPHS,
@@ -199,6 +204,78 @@ def test_idle_conduit_keeps_gauge_during_elicitation() -> None:
     assert "claude-sonnet-4-6" not in tight.plain
 
 
+def test_startup_snow_changes_texture_without_pulsing_or_moving_the_model() -> None:
+    world = _world(45.0)
+
+    def loading(elapsed: float) -> Text:
+        return render_startup_status_bar(
+            world,
+            cols=100,
+            elapsed=elapsed,
+            status="Connecting tools",
+            glyphs=UNICODE_GLYPHS,
+            no_color=False,
+        )
+
+    first = loading(0)
+    assert _conduit(first) == _conduit(loading(0.04))
+    snow = {_conduit(loading(t)) for t in (0, 0.06, 0.12, 1.55, 3.0)}
+    assert len(snow) == 5
+    densities = {sum((ord(ch) - 0x2800).bit_count() for ch in frame if ch != " ") for frame in snow}
+    assert len(densities) == 1
+    assert 0.4 < densities.pop() / 56 < 0.5
+    assert "cyan" in _style_at(first, 1)
+    assert "connecting tools" not in loading(1.99).plain
+    slow = loading(2)
+    assert "connecting tools" in slow.plain
+    assert "yellow" not in _style_at(slow, slow.plain.index("connecting tools"))
+    assert first.plain.index("enter queue") == slow.plain.index("enter queue")
+    ready = _bar(world, cols=100)
+    assert first.plain.index(world.model) == ready.plain.index(world.model)
+    assert _conduit(first) != _conduit(ready)
+
+
+def test_ready_holds_the_flash_then_contracts_in_the_idle_gauge_only() -> None:
+    world = _world(45.0)
+    ready = _bar(world)
+    frames = [_bar(world, startup_exit_tick=tick) for tick in range(TV_SWITCH_OFF_TICKS)]
+    assert all(frame.plain[8:] == ready.plain[8:] for frame in frames)
+    assert all("enter queue" not in frame.plain for frame in frames)
+    slots = [_conduit(frame) for frame in frames]
+    assert slots[:3] == ["⠶" * 7] * 3
+    assert slots[3:6] == ["⠤" * 7] * 3
+    assert [len(row.strip()) for row in slots[6:-6]] == [5, 5, 3, 3, 1, 1]
+    assert slots[-6:-3] == ["   ⠄   "] * 3
+    assert slots[-3:] == [" " * 7] * 3
+
+    world.phase = "responding"
+    assert _bar(world, tick=0, startup_exit_tick=0) == _bar(world, tick=0)
+
+
+@pytest.mark.parametrize("cols", [24, 40, 80])
+@pytest.mark.parametrize("ascii_mode", [False, True])
+def test_startup_motion_and_queue_hint_survive_without_colour(cols: int, ascii_mode: bool) -> None:
+    glyphs = ASCII_GLYPHS if ascii_mode else UNICODE_GLYPHS
+    world = _world(None)
+    frames = [
+        render_startup_status_bar(
+            world, cols=cols, elapsed=t, status="Starting agent", glyphs=glyphs, no_color=True
+        )
+        for t in (0.0, 0.12, 2.1)
+    ]
+    assert frames[0].plain != frames[1].plain
+    ready = render_status_bar(world, cols=cols, glyphs=glyphs, no_color=True)
+    for frame in frames:
+        assert frame.cell_len <= cols
+        assert "enter queue" in frame.plain
+        assert "cyan" not in _style_at(frame, 1)
+        assert frame.plain.index(glyphs.conduit_border_right) == ready.plain.index(
+            glyphs.conduit_border_right
+        )
+        if ascii_mode:
+            assert frame.plain.isascii()
+
+
 def test_active_phase_conduit_keeps_animation() -> None:
     world = _world(45.0)
     world.phase = "thinking"
@@ -270,7 +347,7 @@ def test_idle_bar_drops_mode_clutter() -> None:
     world.web_fetch_supported = True
     world.last_compaction_pct = (84, 22)
     quiet = _bar(world, disclosure="detail", view_mode="fullscreen").plain
-    assert "⣤" in quiet
+    assert f"{world.model}⠰⠶" in quiet
     for absent in ("▲", "▼", "»", "⊕", "⇣", "detail", "tab ↑ transcript", "compacted"):
         assert absent not in quiet
 
@@ -279,8 +356,10 @@ def test_idle_bar_drops_mode_clutter() -> None:
     world.web_search_enabled = True
     world.web_fetch_enabled = True
     loud = _bar(world).plain
-    for present in ("⣤", "▼", "»", "⊕", "⇣"):
-        assert present in loud
+    assert f"{world.model}⠰⠶ ▼ » ⊕ ⇣" in loud
+
+    world.reasoning_effort = "off"
+    assert f"{world.model}⠀ ▼ » ⊕ ⇣" in _bar(world).plain
 
 
 def _active_world(detail: str, *, phase: str = "running") -> WorldStateSnapshot:

@@ -18,13 +18,13 @@ from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
 CACHE_STATE_CHANNEL = "fast-agent-responses-cache-state"
-# Copilot checkpoint replay remains limited to the previously verified Astra route.
+# Original Astra uses a separate checkpoint replay path on Copilot.
 ASTRA_MODEL = "gpt-6-astra"
 # Responses/Codex models supporting prefix-preserving configuration updates.
 # 6.3 Astra: verified on the Responses API; advertised by the Codex model catalog.
 EFFORT_UPDATE_MODELS = (ASTRA_MODEL, "gpt-6.2-astra", "gpt-6.2-sol", GPT_63_ASTRA_MODEL)
-# Copilot forwards (and validates) configuration updates for GPT-6.2, verified 2026-11-18.
-COPILOT_UPDATE_MODELS = ("gpt-6.2-astra", "gpt-6.2-sol")
+# Copilot forwards effort and format updates on GPT-6.2 Astra/Sol and GPT-6.3 Astra.
+COPILOT_UPDATE_MODELS = ("gpt-6.2-astra", "gpt-6.2-sol", GPT_63_ASTRA_MODEL)
 TEXT_FORMAT: dict[str, Any] = {"type": "text"}
 # Format updates accept only these; other formats stay request-level.
 _UPDATABLE_FORMATS = ("json_schema", "text")

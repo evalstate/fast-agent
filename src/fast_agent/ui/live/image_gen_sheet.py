@@ -660,7 +660,7 @@ class ImageGenSheet(FilterListNavMixin):
             return SheetStep()
 
         visible = self._visible_options()
-        if self._nav.handle_nav_key(name, len(visible)):
+        if self._nav.handle_nav_key(name, len(visible), row_index=event.row_index):
             return SheetStep()
 
         handled, mutated = self._nav.handle_filter_key(name)

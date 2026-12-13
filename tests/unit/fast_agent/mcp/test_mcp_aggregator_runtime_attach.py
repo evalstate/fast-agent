@@ -1131,3 +1131,83 @@ async def test_force_reconnect_stops_tasks_only_when_server_identity_changes() -
         assert entry.expired is True
     finally:
         await aggregator.tasks.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["ready", "failure", "cancel", "deferred"])
+async def test_fullscreen_stdio_startup_overlaps_handshakes_but_commits_in_order(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    monkeypatch.setattr("fast_agent.mcp.mcp_aggregator.startup_screen_pending", lambda: True)
+    configs = {
+        name: MCPServerSettings(
+            name=name, transport="stdio", command="echo", load_on_start=name != "lazy"
+        )
+        for name in ("alpha", "lazy", "beta")
+    }
+    second_started = asyncio.Event()
+    first_can_finish = asyncio.Event()
+    connected: list[str] = []
+    disconnected: list[str] = []
+    discovered: list[str] = []
+
+    class Manager:
+        async def disconnect_server(self, server_name: str) -> None:
+            disconnected.append(server_name)
+
+    class Servers(MCPAggregator):
+        async def _connect_persistent_server(self, server_name, server_config, attach_options):
+            connected.append(server_name)
+            if server_name == "alpha":
+                await first_can_finish.wait()
+                if outcome == "failure":
+                    raise RuntimeError("startup failed")
+            else:
+                second_started.set()
+                if outcome == "cancel":
+                    await asyncio.Event().wait()
+            return self._create_callback_runtime(server_name)
+
+        async def get_capabilities(self, server_name: str):
+            return ServerCapabilities.model_validate({"tools": {}})
+
+        async def _execute_on_server(
+            self, server_name, operation_type, operation_name, method_name, *args, **kwargs
+        ):
+            assert method_name == "list_tools"
+            discovered.append(server_name)
+            return ListToolsResult(tools=[])
+
+    agg = Servers(server_names=list(configs), context=_build_context(configs))
+    agg._persistent_connection_manager = cast("MCPConnectionManager", Manager())
+    agg._owns_connection_manager = True
+    task = asyncio.create_task(agg.load_servers())
+    try:
+        await asyncio.wait_for(second_started.wait(), timeout=2)
+        assert sorted(connected) == ["alpha", "beta"]
+        assert agg.list_attached_servers() == []
+        if outcome == "deferred":
+            # A registry change while alpha is attaching must not strand beta's connection.
+            beta = agg._require_server_registry().get_server_config("beta")
+            assert beta is not None
+            beta.load_on_start = False
+        if outcome == "cancel":
+            task.cancel()
+        else:
+            first_can_finish.set()
+        if outcome == "ready":
+            await task
+            assert discovered == ["alpha", "beta"]
+            assert agg.list_attached_servers() == ["alpha", "beta"]
+        elif outcome == "deferred":
+            await task
+            assert agg.list_attached_servers() == ["alpha"]
+            assert disconnected == ["beta"]
+        else:
+            with pytest.raises(asyncio.CancelledError if outcome == "cancel" else RuntimeError):
+                await task
+            assert sorted(disconnected) == ["alpha", "beta"]
+            assert agg.list_attached_servers() == []
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

@@ -112,7 +112,8 @@ class TurnUsage(BaseModel):
     requested_service_tier: str | None = None
     service_tier: str | None = None
     cost_usd: CostUsd | None = None
-    timestamp: float = Field(default_factory=time.time)
+    timestamp: float | None = Field(default_factory=time.time)
+    """Completion time; None for restored history with no recorded wall clock."""
     timing: InferenceTiming | None = None
     """Set on the final attempt of each request; failed retries leave it unset."""
     raw_usage: JsonValue = None

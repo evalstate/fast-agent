@@ -52,7 +52,7 @@ if TYPE_CHECKING:
     from fast_agent.core.logging.events import Event
     from fast_agent.llm.stream_types import StreamChunk
     from fast_agent.types import PromptMessageExtended
-    from fast_agent.ui.live.model import LivePhase, SessionActivityStore
+    from fast_agent.ui.live.model import LivePhase, SessionActivityStore, ToolRowItem
     from fast_agent.ui.live.reducer import ActivityReducer
     from fast_agent.ui.streaming import StreamContextBaseline, StreamingHandle
     from fast_agent.ui.tool_display import ToolCallDisplayRequest, ToolResultDisplayRequest
@@ -262,6 +262,8 @@ class LiveStreamingHandle:
         self._closed = False
         self._last_tool_use_id: str | None = None
         self._tool_names_by_id: dict[str, str] = {}
+        self._web_rows: dict[str, ToolRowItem] = {}
+        self._prose_ids: set[str] = set()
         if model:
             self._reducer.set_model(model, notify=False)
 
@@ -271,7 +273,13 @@ class LiveStreamingHandle:
     def update(self, chunk: str) -> None:
         if self._closed or not chunk:
             return
-        self._reducer.append_prose(chunk, agent_name=self._agent_name)
+        self._write_prose(chunk)
+
+    def _write_prose(self, text: str, *, replace: bool = False) -> None:
+        write = self._reducer.replace_prose if replace else self._reducer.append_prose
+        item = write(text, agent_name=self._agent_name)
+        if item is not None:
+            self._prose_ids.add(item.item_id)
 
     def update_chunk(self, chunk: StreamChunk) -> None:
         if self._closed:
@@ -283,19 +291,19 @@ class LiveStreamingHandle:
             if chunk.is_reasoning:
                 self._reducer.replace_reasoning(text, agent_name=self._agent_name)
             else:
-                self._reducer.replace_prose(text, agent_name=self._agent_name)
+                self._write_prose(text, replace=True)
             return
         if event == "rollback":
             if chunk.is_reasoning:
                 self._reducer.replace_reasoning("", agent_name=self._agent_name)
             else:
-                self._reducer.replace_prose("", agent_name=self._agent_name)
+                self._write_prose("", replace=True)
             return
         if chunk.is_reasoning:
             if chunk.text:
                 self._reducer.append_reasoning(chunk.text, agent_name=self._agent_name)
         elif chunk.text:
-            self._reducer.append_prose(chunk.text, agent_name=self._agent_name)
+            self._write_prose(chunk.text)
 
     def handle_tool_event(self, event_type: str, info: dict[str, Any] | None = None) -> None:
         if self._closed:
@@ -329,6 +337,31 @@ class LiveStreamingHandle:
                 self._reducer.set_phase("running", detail="exec_sandbox")
             return
 
+        # Hosted searches run inside generation and never reach show_tool_call.
+        if tool_use_id and tool_use_id in self._web_rows:
+            if event_type == "stop" and self._web_rows[tool_use_id].state == "running":
+                self._reducer.finish_tool_call(
+                    tool_use_id,
+                    is_error=payload.get("status") == "failed",
+                    cancelled=payload.get("status") == "cancelled",
+                )
+            return
+        if (
+            event_type == "start"
+            and tool_use_id
+            and payload.get("presentation_family") == "web_search"
+            and display_tools_enabled()
+        ):
+            row = self._reducer.start_tool_call(
+                "web_search",
+                tool_use_id=tool_use_id,
+                agent_name=self._agent_name,
+                provider_hosted=True,
+            )
+            assert row is not None
+            self._web_rows[tool_use_id] = row
+            return
+
         if event_type == "start":
             self._reducer.set_phase("running", detail=tool_name or "tool")
         elif event_type == "status" and chunk:
@@ -338,17 +371,28 @@ class LiveStreamingHandle:
         if self._closed:
             return
         self._reducer.seal_reasoning()
-        _record_message_images(self._reducer, message, agent_name=self._agent_name)
-        text = _extract_message_text(message)
-        if text:
-            self._reducer.finalize_prose(text, agent_name=self._agent_name)
+        if not isinstance(message, str) and display_tools_enabled():
+            self._reducer.record_web_tools(
+                message, agent_name=self._agent_name, streamed=self._web_rows
+            )
         else:
-            self._reducer.finalize_prose(None, agent_name=self._agent_name)
+            for row in self._web_rows.values():
+                if row.state == "running":
+                    self._reducer.finish_tool_call(row.tool_use_id)
+        _record_message_images(self._reducer, message, agent_name=self._agent_name)
+        self._reducer.finalize_prose(
+            _extract_message_text(message) or None,
+            agent_name=self._agent_name,
+            streamed_prose_ids=self._prose_ids,
+        )
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        for row in self._web_rows.values():
+            if row.state == "running":
+                self._reducer.finish_tool_call(row.tool_use_id, cancelled=True)
         self._reducer.seal_reasoning()
 
     def has_scrolled(self) -> bool:
@@ -874,6 +918,8 @@ class LiveDisplay(ConsoleDisplay):
             from fast_agent.ui.citation_display import web_tool_badges
 
             if isinstance(message_text, _PME):
+                if display_tools_enabled():
+                    self.reducer.record_web_tools(message_text, agent_name=target_agent)
                 for badge in web_tool_badges(message_text):
                     if badge not in web_chips:
                         web_chips.append(badge)
@@ -934,14 +980,14 @@ class LiveDisplay(ConsoleDisplay):
                 return
             if plain.startswith("Agents have shell (") and " | " in plain:
                 plain = plain.replace(" | ", " · ")
-                sanitized = Text(sanitized.plain.replace(" | ", " · "), style=sanitized.style)
+                content = Text(sanitized.plain.replace(" | ", " · "), style=sanitized.style)
             plain_lower = plain.lower()
             is_auto_compact = "auto-compact" in plain_lower
             has_links = any(
                 bool(s.style and getattr(s.style, "link", None)) for s in sanitized.spans
             )
             if "\n" in plain or has_links:
-                self.reducer.add_rich_block(sanitized, agent_name=self.store.world.agent_name)
+                self.reducer.add_rich_block(content, agent_name=self.store.world.agent_name)
                 if is_auto_compact:
                     if "compacting history" in plain_lower:
                         self.reducer.set_phase("compacting", "")
@@ -1237,50 +1283,75 @@ class LiveProgressBusListener(EventListener):
         if progress_event is None:
             return
 
+        raw_payload = event.data.get("data") if isinstance(event.data, dict) else None
         pid = (progress_event.process_id or "").strip()
         if pid:
-            if progress_event.process_command:
-                self.reducer.register_process_command(pid, progress_event.process_command)
-            details_lower = (progress_event.details or "").strip().lower()
-            is_still_running = details_lower.startswith("running") or details_lower.endswith(
-                ": running"
-            )
-            if progress_event.tool_terminal and not is_still_running:
-                self.reducer.remove_background_task(pid)
-            else:
-                total_bytes = progress_event.process_total_output_bytes
-                if total_bytes is not None and total_bytes > 0:
-                    progress_text = (
-                        f"{total_bytes // 1024}KB" if total_bytes >= 1024 else f"{total_bytes}B"
-                    )
+            world = self.store.world
+            if (
+                world.available_agents
+                and progress_event.agent_name
+                and progress_event.agent_name != world.agent_name
+            ):
+                return  # Managed process IDs are local to the active agent's runtime.
+            status = progress_event.process_status
+            if status is None:
+                # Older events report the process outcome only as a human-readable label.
+                details = (progress_event.details or "").strip().lower()
+                if details == "running" or details.startswith("running ("):
+                    status = "running"
+                elif details.startswith(f"{pid.lower()}: "):
+                    status = details.split(": ", 1)[1]
+                elif details.startswith("auto-awaiting "):
+                    status = "foreground"
                 else:
-                    progress_text = ""
-                known_cmd = (progress_event.process_command or "").strip() or (
-                    self.reducer.get_process_command(pid) or ""
-                )
-                self.reducer.upsert_background_task(
-                    pid,
-                    label=known_cmd or pid,
-                    kind="shell_process",
-                    state="running",
-                    elapsed_s=progress_event.process_elapsed_seconds or 0.0,
-                    progress_text=progress_text,
-                )
-                phase_detail_low = self.store.world.phase_detail.lower()
+                    status = "exited" if progress_event.tool_terminal else "unknown"
+
+            known_cmd = self.reducer.get_process_command(pid) or ""
+            command = (progress_event.process_command or "").strip()
+            if command and (not known_cmd or not command.endswith("…")):
+                self.reducer.register_process_command(pid, command)
+                known_cmd = command
+            if status in {
+                "exited",
+                "completed",
+                "failed",
+                "terminated",
+                "cancelled",
+                "timed_out",
+                "already_exited",
+                "not_found",
+                "unavailable",
+            }:
+                self.reducer.update_shell_process_task(pid, state="exited")
+            elif status in {"running", "stopping", "foreground"}:
+                if status != "foreground":
+                    self.reducer.update_shell_process_task(
+                        pid,
+                        state="running",
+                        command=known_cmd or None,
+                        elapsed_s=progress_event.process_elapsed_seconds,
+                        output_bytes=progress_event.process_total_output_bytes,
+                    )
+                task = world.background_tasks.get(pid)
+                progress_text = task.progress_text if task and task.kind == "shell_process" else ""
+                phase_detail_low = world.phase_detail.lower()
                 base_label = _format_process_wait_detail(pid, known_cmd)
                 base_label_low = base_label.lower()
                 pid_low = pid.lower()
+                has_process_id = re.search(
+                    rf"(?<![\w-]){re.escape(pid_low)}(?![\w-])", phase_detail_low
+                )
                 matches_active_wait = (
                     (
                         "process" in phase_detail_low
-                        and (pid_low in phase_detail_low or phase_detail_low == "process")
+                        and (has_process_id or phase_detail_low == "process")
                     )
                     or phase_detail_low == base_label_low
                     or phase_detail_low.startswith(f"{base_label_low} · ")
                     or phase_detail_low == f"wait {pid_low}"
                     or phase_detail_low.startswith(f"wait {pid_low} · ")
                 )
-                if self.store.world.phase == "running" and matches_active_wait:
+                if world.phase == "running" and matches_active_wait:
                     detail = base_label + (f" · {progress_text}" if progress_text else "")
                     self.reducer.set_phase("running", detail)
 
@@ -1288,7 +1359,6 @@ class LiveProgressBusListener(EventListener):
         if action == ProgressAction.TOOL_PROGRESS and not pid:
             call_id = (progress_event.correlation_id or "").strip()
             if call_id:
-                raw_payload = event.data.get("data") if isinstance(event.data, dict) else None
                 raw_details = raw_payload.get("details") if isinstance(raw_payload, dict) else None
                 raw_message = raw_details if isinstance(raw_details, str) else None
                 self.reducer.update_tool_progress(

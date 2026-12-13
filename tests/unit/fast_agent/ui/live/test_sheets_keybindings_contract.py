@@ -1,4 +1,4 @@
-"""Parametrized keybinding contract tests across all 12 live TUI interactive sheets.
+"""Parametrized keybinding contract tests across all live TUI interactive sheets.
 
 Covers:
 1. Boundary normalization (`textual_key_to_input_event`, `is_space_event`, `detail_scroll_delta`).
@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from mcp_types import Tool
+from rich.cells import cell_len
+from rich.console import Console
 
 from fast_agent.a2a.remote_agent import A2ADiagnostics
 from fast_agent.commands.handlers.a2a import A2AAgentSummary
@@ -61,12 +63,14 @@ from fast_agent.ui.live.sheet_host import (
     KeyEvent,
     ListItem,
     ListSheet,
+    SheetHost,
     SheetStep,
     TextEvent,
     TextSheet,
     apply_single_line_edit_key,
     detail_scroll_delta,
     is_space_event,
+    layout_frame,
 )
 from fast_agent.ui.live.sheets import textual_key_to_input_event
 from fast_agent.ui.live.skill_sheet import SkillCapabilitySheet
@@ -428,7 +432,7 @@ def _make_image_gen_sheet() -> ImageGenSheet:
     )
 
 
-def _all_12_sheets(tmp_path: Path) -> list[tuple[str, InteractiveSheet[Any]]]:
+def _all_sheets(tmp_path: Path) -> list[tuple[str, InteractiveSheet[Any]]]:
     return [
         ("ListSheet", _make_list_sheet()),
         ("TextSheet", _make_text_sheet()),
@@ -516,7 +520,7 @@ def test_apply_single_line_edit_key_ctrl_d_semantics() -> None:
 
 
 def test_ctrl_c_closes_every_sheet_immediately(tmp_path: Path) -> None:
-    for name, sheet in _all_12_sheets(tmp_path):
+    for name, sheet in _all_sheets(tmp_path):
         step = sheet.handle(KeyEvent("ctrl_c"))
         assert step is not None and step.done is True, f"{name} did not close on ctrl_c"
 
@@ -605,7 +609,7 @@ def test_ctrl_c_closes_from_every_sub_mode(tmp_path: Path) -> None:
 
 
 def test_ctrl_d_closes_every_sheet_when_empty(tmp_path: Path) -> None:
-    for name, sheet in _all_12_sheets(tmp_path):
+    for name, sheet in _all_sheets(tmp_path):
         step = sheet.handle(KeyEvent("ctrl_d"))
         assert step is not None and step.done is True, f"{name} did not close on empty ctrl_d"
         if name == "ElicitationInteractiveSheet":
@@ -853,7 +857,7 @@ def test_queue_sheet_question_mark_and_f1_both_toggle_preview() -> None:
 
 
 def test_unknown_keys_always_return_sheet_step_not_none(tmp_path: Path) -> None:
-    for name, sheet in _all_12_sheets(tmp_path):
+    for name, sheet in _all_sheets(tmp_path):
         step = sheet.handle(KeyEvent("f9"))
         assert isinstance(step, SheetStep) and step.done is False, (
             f"{name} returned {step!r} for unknown key f9 (expected SheetStep())"
@@ -909,7 +913,7 @@ def test_all_sheets_structured_hints_notation_and_tab_navigation_contract(tmp_pa
     a2a_connect.handle(TextEvent("n"))
 
     cases: list[tuple[str, InteractiveSheet[Any]]] = [
-        *_all_12_sheets(tmp_path),
+        *_all_sheets(tmp_path),
         ("McpServerSheet[detail]", mcp_detail),
         ("ModelPickerSheet[custom]", model_custom),
         ("A2AAgentSheet[detail]", a2a_detail),
@@ -946,3 +950,78 @@ def test_all_sheets_structured_hints_notation_and_tab_navigation_contract(tmp_pa
                 assert sheet.frame().active_tab == start, f"{name}: right wrap failed"
 
     assert tabbed_checked >= 4, f"expected >=4 tabbed sheets checked, got {tabbed_checked}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cols", "height"), [(40, 16), (45, 18), (48, 18)])
+async def test_compact_sheets_fit_and_expose_touch_targets(
+    tmp_path: Path, cols: int, height: int
+) -> None:
+    console = Console(width=cols)
+    for name, sheet in _all_sheets(tmp_path):
+        host = SheetHost(sheet)
+        host.set_viewport(cols, height)
+        frame = host.frame()
+        lines = layout_frame(frame, cols, height - 6)
+        assert len(lines) <= height - 6, name
+        assert all(cell_len(text.plain) <= cols for text, _ in lines), name
+        targets = [
+            segment.style.meta
+            for text, _ in lines
+            for segment in text.render(console)
+            if segment.style and segment.style.meta
+        ]
+        assert any(target.get("sheet_key") == "esc" for target in targets), name
+        if frame.rows and frame.cursor >= 0:
+            assert any(target.get("sheet_row") == frame.cursor for target in targets), name
+        host.finish(None)
+
+
+@pytest.mark.asyncio
+async def test_compact_tool_inspection_enter_does_not_stage_or_hide_detail() -> None:
+    host = SheetHost(_make_tool_capability_sheet())
+    host.set_viewport(45, 18)
+    frame = host.frame()
+    assert frame.rows and frame.detail is None
+    host.handle_event(KeyEvent("enter"))
+    assert host.frame().detail is not None and not host.closed
+    host.handle_event(KeyEvent("escape"))
+    assert host.frame().cursor == frame.cursor and not host.closed
+    host.finish(None)
+
+
+@pytest.mark.asyncio
+async def test_compact_event_inspection_can_read_past_inline_preview() -> None:
+    event = EventDescriptor(
+        name="review", description="\n".join(f"note {i}" for i in range(24)), delivery=("push",)
+    )
+    sheet = EventsPickerSheet(
+        manager=_DummyEventsManager(), descriptors_by_server={"demo": [event]}
+    )
+    host = SheetHost(sheet)
+    host.set_viewport(45, 18)
+    assert host.frame().detail is None
+    host.handle_event(KeyEvent("f1"))
+    rows = layout_frame(host.frame(), 45, 12)
+    host.note_rendered_rows(len(rows), cols=45, max_rows=12)
+    host.handle_event(KeyEvent("end"))
+    assert any("note 23" in text.plain for text, _ in layout_frame(host.frame(), 45, 12))
+    host.handle_event(KeyEvent("escape"))
+    assert host.frame().rows and not host.closed
+    host.finish(None)
+
+
+@pytest.mark.asyncio
+async def test_file_and_image_model_taps_focus_without_committing(tmp_path: Path) -> None:
+    for sheet in (_make_find_file_sheet(tmp_path), _make_image_gen_sheet()):
+        host = SheetHost(sheet)
+        host.set_viewport(45, 18)
+        frame = host.frame()
+        target = (frame.cursor + 1) % len(frame.rows)
+        host.handle_event(KeyEvent("focus_row", row_index=target))
+        assert host.frame().cursor == target and not host.closed
+        host.handle_event(KeyEvent("f1"))
+        assert host.frame().detail is not None
+        host.handle_event(KeyEvent("escape"))
+        assert host.frame().cursor == target and not host.closed
+        host.finish(None)

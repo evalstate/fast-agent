@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 
 import pytest
 from mcp_types import TextContent
@@ -509,3 +510,58 @@ def test_rehydrate_usage_restores_every_provider_and_prices_missing_cost(
         assert attempt.cost_usd is None
     else:
         assert attempt.cost_usd is not None and attempt.cost_usd > 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("clock", ["attempt", "message", "unknown"])
+def test_resume_uses_saved_time_not_load_time_for_cache_warmth(tmp_path, clock, legacy) -> None:
+    model = "gpt-6.2-sol"
+    agent = LlmAgent(AgentConfig("resumed"))
+    llm = CodexResponsesLLM(provider=Provider.CODEX_RESPONSES, model=model)
+    agent._llm = llm
+    retention = llm.cache_retention_seconds
+    assert retention is not None
+    completed = 1_750_000_000.0
+    message = Prompt.assistant("saved")
+    if clock != "unknown":
+        message.timestamp = datetime.fromtimestamp(completed + 5, UTC)
+
+    if legacy:
+        payload = _legacy_usage_payload(
+            model=model, input_tokens=100, output_tokens=10, provider="codexresponses"
+        )
+        attempt = payload["turn"]
+    else:
+        payload = _usage_payload(
+            model=model, input_tokens=100, output_tokens=10, provider="codexresponses"
+        )
+        attempts = payload["provider_attempts"]
+        assert isinstance(attempts, list)
+        attempt = attempts[0]
+    assert isinstance(attempt, dict)
+    if clock == "attempt":
+        attempt["timestamp"] = completed
+    else:
+        attempt.pop("timestamp", None)
+    if not legacy:
+        attempt["timing"] = {"duration_ms": 2000}
+    message.channels = {FAST_AGENT_USAGE: [TextContent(type="text", text=json.dumps(payload))]}
+    history_path = tmp_path / "history.json"
+    save_messages([Prompt.user("hello"), message], str(history_path))
+
+    for _ in range(2):
+        assert _load_history_for_rehydration_test(agent, history_path) is None
+        assert llm.usage_accumulator.summary.total == 110
+        expiry = agent.cache_warmer.status().lapses_at
+        if clock == "unknown":
+            assert expiry is None
+        else:
+            timestamp = completed if clock == "attempt" else completed + 5
+            assert expiry == timestamp + retention - (0 if legacy else 2)
+
+    # Fresh usage still starts a new window after an undated session.
+    live = _seed_turn(model)
+    llm.usage_accumulator.add_turn(live)
+    assert live.timestamp is not None
+    assert agent.cache_warmer.status().lapses_at == live.timestamp + retention

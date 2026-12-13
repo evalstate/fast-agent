@@ -277,6 +277,7 @@ class _MinimalRollupState:
     rows: list[Text] = field(default_factory=list)
     exp_files: list[str] = field(default_factory=list)
     exp_searches: int = 0
+    exp_web: bool = False
     exp_steps: int = 0
     exp_recovered: int = 0
     exp_dur_s: float = 0.0
@@ -399,7 +400,10 @@ def _flush_rollup_explore(st: _MinimalRollupState) -> None:
             row.append(f"{st.sep}{st.exp_searches} {s_word}", style=st.muted)
     elif st.exp_searches:
         verb_w = "searching" if st.exp_running else "searched"
-        suffix_n = f" ×{st.exp_searches}" if st.exp_searches > 1 else ""
+        if st.exp_web:
+            verb_w += " the web"
+        times = "x" if st.ascii_mode else "×"
+        suffix_n = f" {times}{st.exp_searches}" if st.exp_searches > 1 else ""
         row.append(f"{verb_w}{suffix_n}", style=st.muted)
     elif st.exp_running:
         row.append(st.exp_running, style=st.muted)
@@ -432,6 +436,7 @@ def _flush_rollup_explore(st: _MinimalRollupState) -> None:
 
     st.exp_files = []
     st.exp_searches = 0
+    st.exp_web = False
     st.exp_steps = 0
     st.exp_recovered = 0
     st.exp_dur_s = 0.0
@@ -1270,6 +1275,14 @@ def _process_rollup_tool_row(st: _MinimalRollupState, item: ToolRowItem) -> None
                 st.pending_tool_shells.append(fake_call)
         return
     _flush_rollup_tool_shells(st)
+    if item.provider_hosted and item.verb == "fetch":
+        _emit_rollup_external_call(
+            st,
+            "fetching web page" if is_run else "fetched web page",
+            running=is_run,
+            dur_s=item.duration_s,
+        )
+        return
     if t_low in _PROCESS_LIFE_TOOL_NAMES:
         fake_proc = SandboxChildCall(
             call_id=item.tool_use_id or item.item_id,
@@ -1377,6 +1390,9 @@ def _process_rollup_tool_row(st: _MinimalRollupState, item: ToolRowItem) -> None
     elif item.verb in ("search", "fetch") or t_low in _SEARCH_TOOL_NAMES:
         _flush_rollup_edits(st)
         _flush_rollup_hc(st)
+        if st.exp_web != item.provider_hosted:
+            _flush_rollup_explore(st)
+        st.exp_web = item.provider_hosted
         st.exp_searches += max(1, len(item.grouped_subjects))
         st.exp_dur_s += item.duration_s or 0.0
         if is_run:
@@ -1614,6 +1630,8 @@ def render_minimal_machinery_rollup(
 
     thought_streaming_summary: str | None = None
     for item in items:
+        if st.exp_web and not (isinstance(item, ToolRowItem) and item.provider_hosted):
+            _flush_rollup_explore(st)
         if isinstance(item, ReasoningItem):
             if item.streaming:
                 clean_sum = item.summary_line.replace("**", "").strip() if item.summary_line else ""
@@ -1703,20 +1721,39 @@ def render_minimal_rollup_expanded_header(
         f"{step_label}{sep}{_fmt_rollup_duration(total_dur)}" if total_dur >= 0.05 else step_label
     )
 
-    chev_style = resolve_style(
-        "focus" if focused else ("role.peer_strong" if active else "role.peer"),
+    return render_minimal_disclosure_header(
+        summary,
+        cols=cols,
+        expanded=True,
+        active=active,
+        focused=focused,
+        glyphs=g,
         no_color=is_no_color,
     )
-    label_style = resolve_style("role.peer_strong" if active else "role.peer", no_color=is_no_color)
-    rule_style = resolve_style("structure", no_color=is_no_color)
-    action_style = resolve_style("link" if active else "muted", no_color=is_no_color)
 
+
+def render_minimal_disclosure_header(
+    summary: str,
+    *,
+    cols: int,
+    expanded: bool,
+    active: bool,
+    focused: bool,
+    glyphs: GlyphSet,
+    no_color: bool,
+) -> Text:
+    """Inline rollup handle shared by step groups and the sources list."""
+    label = resolve_style("role.peer_strong" if active else "role.peer", no_color=no_color)
+    chevron = resolve_style("focus", no_color=no_color) if focused else label
     out = Text()
-    out.append(g.expand_open, style=chev_style)
+    out.append(glyphs.expand_open if expanded else glyphs.expand_closed, style=chevron)
     out.append(" ")
-    out.append(summary, style=label_style)
-    out.append(f" {g.turn_rule} ", style=rule_style)
-    out.append("collapse", style=action_style)
+    out.append(summary, style=label)
+    if expanded:
+        out.append(f" {glyphs.turn_rule} ", style=resolve_style("structure", no_color=no_color))
+        out.append(
+            "collapse", style=resolve_style("link" if active else "muted", no_color=no_color)
+        )
     return _fit_line(out, cols)
 
 

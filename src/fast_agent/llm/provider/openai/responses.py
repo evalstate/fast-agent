@@ -1079,7 +1079,7 @@ class ResponsesLLM(
         )
 
     def _supports_native_audio(self, model: object = None) -> bool:
-        if self.provider not in {Provider.RESPONSES, Provider.CODEX_RESPONSES}:
+        if self.provider not in {Provider.RESPONSES, Provider.CODEX_RESPONSES, Provider.COPILOT}:
             return False
         params = (
             self._get_model_params(model)

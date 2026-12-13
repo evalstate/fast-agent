@@ -1,4 +1,4 @@
-"""Spinner cadence and Gaussian braille cloud animation helpers."""
+"""Spinner cadence and braille animations for the live UI."""
 
 from __future__ import annotations
 
@@ -55,6 +55,38 @@ def _render_braille_lit(cells: int, lit: set[tuple[int, int]]) -> str:
                 mask |= _BRAILLE_DOT_BIT[y][1]
         chars.append(" " if mask == 0 else chr(_BRAILLE_BASE + mask))
     return "".join(chars)
+
+
+TV_FRAME_SECONDS = 0.055
+# Linger on the flash and full-width line, then snap inward at the original pace.
+_TV_LINE_FRAMES = (0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 4, 4)
+TV_LINE_TICKS = len(_TV_LINE_FRAMES)
+TV_SWITCH_OFF_TICKS = TV_LINE_TICKS + 3 + 3  # Phosphor dot, then darkness.
+
+
+def render_tv_static(cells: int, rng: random.Random, *, ascii_mode: bool = False) -> str:
+    """Randomize the texture without pulsing the overall brightness."""
+    if ascii_mode:
+        return "".join(rng.choices(".:;*+", k=cells))
+    dots = rng.sample(range(cells * 8), round(cells * 8 * 0.45))
+    return _render_braille_lit(cells, {divmod(dot, 4) for dot in dots})
+
+
+def render_tv_switch_off(cells: int, tick: int, *, ascii_mode: bool = False) -> str:
+    """Collapse the raster to a line, pull both ends in, then let the last dot fade."""
+    if tick >= TV_LINE_TICKS + 3:
+        return " " * cells
+    if tick >= TV_LINE_TICKS:
+        return ".".center(cells) if ascii_mode else _render_braille_lit(cells, {(cells - 1, 2)})
+
+    frame = _TV_LINE_FRAMES[tick]
+    if frame == 0:
+        return ("=" if ascii_mode else "⠶") * cells
+    if ascii_mode:
+        width = 1 + 2 * round((cells // 2) * (4 - frame) / 3)
+        return ("-" * width).center(cells)
+    radius = 1 + round((cells - 1) * (4 - frame) / 3)
+    return _render_braille_lit(cells, {(x, 2) for x in range(cells - radius, cells + radius)})
 
 
 @functools.lru_cache(maxsize=16)
