@@ -52,7 +52,7 @@ if TYPE_CHECKING:
     from fast_agent.core.logging.events import Event
     from fast_agent.llm.stream_types import StreamChunk
     from fast_agent.types import PromptMessageExtended
-    from fast_agent.ui.live.model import LivePhase, SessionActivityStore
+    from fast_agent.ui.live.model import LivePhase, SessionActivityStore, ToolRowItem
     from fast_agent.ui.live.reducer import ActivityReducer
     from fast_agent.ui.streaming import StreamContextBaseline, StreamingHandle
     from fast_agent.ui.tool_display import ToolCallDisplayRequest, ToolResultDisplayRequest
@@ -262,6 +262,7 @@ class LiveStreamingHandle:
         self._closed = False
         self._last_tool_use_id: str | None = None
         self._tool_names_by_id: dict[str, str] = {}
+        self._web_rows: dict[str, ToolRowItem] = {}
         self._prose_ids: set[str] = set()
         if model:
             self._reducer.set_model(model, notify=False)
@@ -336,6 +337,31 @@ class LiveStreamingHandle:
                 self._reducer.set_phase("running", detail="exec_sandbox")
             return
 
+        # Hosted searches run inside generation and never reach show_tool_call.
+        if tool_use_id and tool_use_id in self._web_rows:
+            if event_type == "stop" and self._web_rows[tool_use_id].state == "running":
+                self._reducer.finish_tool_call(
+                    tool_use_id,
+                    is_error=payload.get("status") == "failed",
+                    cancelled=payload.get("status") == "cancelled",
+                )
+            return
+        if (
+            event_type == "start"
+            and tool_use_id
+            and payload.get("presentation_family") == "web_search"
+            and display_tools_enabled()
+        ):
+            row = self._reducer.start_tool_call(
+                "web_search",
+                tool_use_id=tool_use_id,
+                agent_name=self._agent_name,
+                provider_hosted=True,
+            )
+            assert row is not None
+            self._web_rows[tool_use_id] = row
+            return
+
         if event_type == "start":
             self._reducer.set_phase("running", detail=tool_name or "tool")
         elif event_type == "status" and chunk:
@@ -345,6 +371,14 @@ class LiveStreamingHandle:
         if self._closed:
             return
         self._reducer.seal_reasoning()
+        if not isinstance(message, str) and display_tools_enabled():
+            self._reducer.record_web_tools(
+                message, agent_name=self._agent_name, streamed=self._web_rows
+            )
+        else:
+            for row in self._web_rows.values():
+                if row.state == "running":
+                    self._reducer.finish_tool_call(row.tool_use_id)
         _record_message_images(self._reducer, message, agent_name=self._agent_name)
         self._reducer.finalize_prose(
             _extract_message_text(message) or None,
@@ -356,6 +390,9 @@ class LiveStreamingHandle:
         if self._closed:
             return
         self._closed = True
+        for row in self._web_rows.values():
+            if row.state == "running":
+                self._reducer.finish_tool_call(row.tool_use_id, cancelled=True)
         self._reducer.seal_reasoning()
 
     def has_scrolled(self) -> bool:
@@ -881,6 +918,8 @@ class LiveDisplay(ConsoleDisplay):
             from fast_agent.ui.citation_display import web_tool_badges
 
             if isinstance(message_text, _PME):
+                if display_tools_enabled():
+                    self.reducer.record_web_tools(message_text, agent_name=target_agent)
                 for badge in web_tool_badges(message_text):
                     if badge not in web_chips:
                         web_chips.append(badge)
@@ -941,14 +980,14 @@ class LiveDisplay(ConsoleDisplay):
                 return
             if plain.startswith("Agents have shell (") and " | " in plain:
                 plain = plain.replace(" | ", " · ")
-                sanitized = Text(sanitized.plain.replace(" | ", " · "), style=sanitized.style)
+                content = Text(sanitized.plain.replace(" | ", " · "), style=sanitized.style)
             plain_lower = plain.lower()
             is_auto_compact = "auto-compact" in plain_lower
             has_links = any(
                 bool(s.style and getattr(s.style, "link", None)) for s in sanitized.spans
             )
             if "\n" in plain or has_links:
-                self.reducer.add_rich_block(sanitized, agent_name=self.store.world.agent_name)
+                self.reducer.add_rich_block(content, agent_name=self.store.world.agent_name)
                 if is_auto_compact:
                     if "compacting history" in plain_lower:
                         self.reducer.set_phase("compacting", "")

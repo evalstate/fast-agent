@@ -351,6 +351,7 @@ from fast_agent.ui.live.styles import (
     render_trusted_markup_ansi16,
     resolve_glyph_set,
     resolve_style,
+    sanitize_display_text,
     sanitize_rich_text_ansi16,
     step_done_style,
     truncate_text_cells,
@@ -365,6 +366,7 @@ from fast_agent.ui.turn_usage_display import (
     receipt_cost_groups,
     receipt_money_segments,
 )
+from fast_agent.utils.count_display import format_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -1051,6 +1053,42 @@ def render_footer_chips_line(
     return out
 
 
+def render_image_caption(
+    item: ImageBlockItem,
+    *,
+    glyphs: GlyphSet | None = None,
+    no_color: bool | None = None,
+) -> Text:
+    """Render the same attachment line in fullscreen and permanent scrollback."""
+    ascii_mode = (glyphs or resolve_glyph_set()) is ASCII_GLYPHS
+    sep = " . " if ascii_mode else " · "
+    muted = resolve_style("muted", no_color=no_color)
+    title = item.caption or item.label
+    # Only unwrap the terminal renderer's generated labels, not producer captions.
+    numbered = re.fullmatch(r"\[IMAGE (\d+): image/[^,]+, \d+ bytes(?:, .*)?\]", title)
+    named = re.fullmatch(r"\[IMAGE: (.+), image/[^,]+, \d+ bytes\]", title)
+    if numbered:
+        title = f"Image {numbered[1]}"
+    elif named:
+        title = named[1]
+
+    fmt = item.mime_type.partition(";")[0].removeprefix("image/").removesuffix("+xml")
+    fmt = sanitize_display_text(fmt, preserve_newlines=False).upper()
+    target = _normalize_link_target(item.uri) if item.uri else ""
+    link = make_link_style(target, no_color=no_color) if target else None
+    accent = resolve_style("role.peer", no_color=no_color)
+    cap = Text()
+    cap.append("[img] " if ascii_mode else "▣ ", style=accent)
+    cap.append(title or "Image", style=link or resolve_style("strong", no_color=no_color))
+    cap.append(sep, style=muted)
+    cap.append(fmt, style=accent)
+    cap.append(f"{sep}{format_bytes(len(item.data))}", style=muted)
+    if item.uri and item.uri not in title:
+        cap.append(sep, style=muted)
+        cap.append(item.uri, style=link or muted)
+    return cap
+
+
 def _indent_rich_text(text: Text, spaces: int = 3) -> Text:
     if spaces <= 0:
         return text
@@ -1648,21 +1686,8 @@ def render_item_parts(
         return parts
 
     if isinstance(item, ImageBlockItem):
-        cap = Text()
-        icon = "[img]" if g is ASCII_GLYPHS else "▣"
-        cap.append(f"  {icon} ", style=resolve_style("role.peer", no_color=is_no_color))
-        title = item.caption or item.label or item.mime_type
-        link_uri = _normalize_link_target(item.uri) if item.uri else ""
-        if link_uri:
-            cap.append(title, style=make_link_style(link_uri, no_color=is_no_color))
-        else:
-            cap.append(title, style=muted)
-        if item.uri and item.uri not in title:
-            cap.append(" · ", style=muted)
-            if link_uri:
-                cap.append(item.uri, style=make_link_style(link_uri, no_color=is_no_color))
-            else:
-                cap.append(item.uri, style=muted)
+        cap = Text("  ")
+        cap.append_text(render_image_caption(item, glyphs=g, no_color=is_no_color))
         return [RenderedBlockPart(kind="chrome", text=_fit_line(cap, cols))]
 
     if isinstance(item, TurnReceiptItem):

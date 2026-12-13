@@ -67,7 +67,6 @@ from fast_agent.ui.live.queue_preview import queue_rail_previews
 from fast_agent.ui.live.renderers import (
     _build_live_code_rule,
     _flashing_cursor_visible,
-    _normalize_link_target,
     _render_markdown_prose_text,
     _render_sandbox_batch_line,
     append_streaming_cursor,
@@ -78,6 +77,7 @@ from fast_agent.ui.live.renderers import (
     render_compaction_notice_lines,
     render_composer_rule,
     render_footer_chips_line,
+    render_image_caption,
     render_inspector_lines,
     render_item_parts,
     render_minimal_machinery_rollup,
@@ -89,14 +89,13 @@ from fast_agent.ui.live.renderers import (
     split_markdown_fences,
     tool_row_body_text,
 )
-from fast_agent.ui.live.rollup import _decorate_step_rows
+from fast_agent.ui.live.rollup import _decorate_step_rows, render_minimal_disclosure_header
 from fast_agent.ui.live.sheet_host import layout_frame, should_keep_completion_dir_drill
 from fast_agent.ui.live.styles import (
     DisclosureLevel,
     agent_identity_color,
     highlight_code_ansi16,
     highlight_python_ansi16,
-    make_link_style,
     no_color_enabled,
     render_context_gauge,
     resolve_glyph_set,
@@ -1846,15 +1845,17 @@ class AssistantProseWidget(Widget):
         super().__init__(id=id)
         self.item = item
         self._subdued: bool = subdued
+        self._hosted_steps: set[str] = set()
         self._last_state_key: tuple[Any, ...] | None = None
         self._segment_sig: list[tuple[str, str]] = []
         self._segment_keys: list[tuple[Any, ...]] = []
         self._segment_widgets: list[Static] = []
         self._segment_render_cache: dict[tuple[Any, ...], Text] = {}
 
-    def set_subdued(self, subdued: bool) -> None:
-        if self._subdued != subdued:
+    def set_prose_context(self, subdued: bool, hosted_steps: set[str]) -> None:
+        if self._subdued != subdued or self._hosted_steps != hosted_steps:
             self._subdued = subdued
+            self._hosted_steps = hosted_steps
             self.refresh_from_item(self.item, force=True)
 
     def _build_rendered_segments_with_keys(
@@ -2006,8 +2007,9 @@ class AssistantProseWidget(Widget):
             new_cache[seg_key] = t
             rendered.append((kind, lang, t, seg_key))
 
-        if item.footer_chips and not is_streaming:
-            chips = tuple(item.footer_chips)
+        # Minimal mode already shows provider tools in the step rollup.
+        chips = tuple(c for c in item.footer_chips if c.partition(" ")[0] not in self._hosted_steps)
+        if chips and not is_streaming:
             chips_key = (
                 "footer_chips",
                 "",
@@ -2021,9 +2023,7 @@ class AssistantProseWidget(Widget):
             )
             chips_t = old_cache.get(chips_key)
             if chips_t is None:
-                chips_t = render_footer_chips_line(
-                    item.footer_chips, cols=cols, glyphs=g, no_color=False
-                )
+                chips_t = render_footer_chips_line(chips, cols=cols, glyphs=g, no_color=False)
             new_cache[chips_key] = chips_t
             rendered.append(("footer_chips", "", chips_t, chips_key))
 
@@ -2185,6 +2185,95 @@ class AssistantProseWidget(Widget):
         self._segment_sig = new_sig
         self._segment_keys = new_keys
         self._segment_widgets = new_widgets
+
+
+class SourcesWidget(ExpandableCard):
+    """Disclosure for a sealed source list, leaving inline citations in the answer."""
+
+    _header_selector = "#sources-header"
+    _click_toggle_ids = ("sources-header",)
+
+    DEFAULT_CSS = """
+    SourcesWidget {
+        height: auto;
+        margin-top: 1;
+    }
+    SourcesWidget > #sources-header {
+        pointer: pointer;
+    }
+    """
+
+    def __init__(
+        self, item: AssistantProseItem, *, disclosure: DisclosureLevel, id: str | None = None
+    ) -> None:
+        super().__init__(id=id)
+        self.item = item
+        self.disclosure = disclosure
+
+    def _is_card_open(self) -> bool:
+        return self.item.expanded
+
+    def refresh_from_item(
+        self,
+        item: AssistantProseItem,
+        *,
+        disclosure: DisclosureLevel | None = None,
+        force: bool = False,
+    ) -> None:
+        if not force and self.disclosure == disclosure:
+            return
+        if disclosure is not None:
+            self.disclosure = disclosure
+        if _widget_ready(self, self._header_selector):
+            self.query_one(self._header_selector, ChromeStatic).update(self._render_header())
+
+    def _render_header(self, *, focused: bool | None = None) -> Text:
+        label = f"Sources ({self.item.source_count})"
+        is_focused = self.has_focus if focused is None else focused
+        active = self._hovered or is_focused
+        if self.disclosure == "minimal":
+            return render_minimal_disclosure_header(
+                label,
+                cols=self._effective_width(),
+                expanded=self.item.expanded,
+                active=active,
+                focused=is_focused,
+                glyphs=resolve_glyph_set(),
+                no_color=no_color_enabled(),
+            )
+        return build_expandable_pill(
+            label, expanded=self.item.expanded, active=active, no_color=no_color_enabled()
+        )
+
+    def compose(self) -> ComposeResult:
+        yield ChromeStatic(self._render_header(), id="sources-header")
+        # Replace the plain heading, keeping the numbered rows and their link spans.
+        text = self.item.rich_text
+        assert text is not None
+        body = PayloadStatic(text[text.plain.index("\n") + 1 :], id="sources-body")
+        body.display = self.item.expanded
+        yield body
+
+    def toggle_expanded(self) -> None:
+        self.item.expanded = not self.item.expanded
+        self.query_one("#sources-header", ChromeStatic).update(self._render_header())
+        self.query_one("#sources-body", PayloadStatic).display = self.item.expanded
+        if self.item.expanded:
+            self.scroll_visible(animate=False)
+
+    def _handle_card_extra_key(self, event: events.Key) -> None:
+        if event.key == "c":
+            self.post_message(
+                CopyArtifactRequested(
+                    CopyArtifact(
+                        item_id=self.item.item_id,
+                        kind="prose",
+                        label="sources",
+                        content=self.item.plain_text,
+                    )
+                )
+            )
+            event.stop()
 
 
 class PeerCardWidget(ExpandableCard):
@@ -2827,7 +2916,6 @@ class ImageBlockWidget(Widget):
             self.add_class("user-image")
 
     def compose(self) -> ComposeResult:
-        mounted_img = False
         try:
             initial_viewport = self._available_viewport()
             bundle = _create_live_image_bundle(self.item, viewport=initial_viewport)
@@ -2843,28 +2931,10 @@ class ImageBlockWidget(Widget):
                 self._last_viewport = initial_viewport
                 self._initial_layout_applied = self.content_region.width > 0
                 yield img_widget
-                mounted_img = True
         except Exception:
             logger.debug("Failed to mount live terminal image", exc_info=True)
-            mounted_img = False
 
-        g = resolve_glyph_set()
-        cap = Text()
-        icon = "▣" if g.turn_rule != "--" else "[img]"
-        cap.append(f"{icon} ", style=resolve_style("role.peer"))
-        title = self.item.caption or self.item.label or self.item.mime_type
-        link_uri = _normalize_link_target(self.item.uri) if self.item.uri else ""
-        if link_uri:
-            cap.append(title, style=make_link_style(link_uri))
-        else:
-            cap.append(title, style=resolve_style("muted" if mounted_img else "text"))
-        if self.item.uri and self.item.uri not in title:
-            cap.append(" · ", style=resolve_style("muted"))
-            if link_uri:
-                cap.append(self.item.uri, style=make_link_style(link_uri))
-            else:
-                cap.append(self.item.uri, style=resolve_style("muted"))
-        yield ChromeStatic(cap, classes="image-caption")
+        yield ChromeStatic(render_image_caption(self.item), classes="image-caption")
 
     def on_mount(self) -> None:
         if self._img_widget is None:
@@ -3174,6 +3244,8 @@ def build_item_widget(
     if isinstance(item, SubagentGroupItem):
         return SubagentGroupWidget(item, disclosure=disclosure, id=wid)
     if isinstance(item, AssistantProseItem):
+        if item.source_count:
+            return SourcesWidget(item, disclosure=disclosure, id=wid)
         return AssistantProseWidget(item, id=wid)
     if isinstance(item, ImageBlockItem):
         return ImageBlockWidget(item, id=wid)
@@ -3412,7 +3484,17 @@ class TranscriptTurnContainer(Vertical):
             no_color=False,
         )
 
+    def _minimal_hosted_steps(self) -> set[str]:
+        if self.disclosure != "minimal":
+            return set()
+        return {
+            item.tool_name
+            for item in self.turn.items
+            if isinstance(item, ToolRowItem) and item.provider_hosted
+        }
+
     def compose(self) -> ComposeResult:
+        hosted_steps = self._minimal_hosted_steps()
         target_id, after_mach, intermediate_ids = self._compute_answer_target(self.turn)
         for item in self.turn.items:
             if item.item_id == target_id:
@@ -3428,7 +3510,7 @@ class TranscriptTurnContainer(Vertical):
                 yield hdr_w
             widget = build_item_widget(item, disclosure=self.disclosure)
             if isinstance(widget, AssistantProseWidget):
-                widget.set_subdued(item.item_id in intermediate_ids)
+                widget.set_prose_context(item.item_id in intermediate_ids, hosted_steps)
                 if item.item_id == target_id and bool(
                     self._render_asst_hdr(after_machinery=after_mach).plain
                 ):
@@ -3446,9 +3528,10 @@ class TranscriptTurnContainer(Vertical):
         hdr_t = self._render_asst_hdr(after_machinery=after_mach) if target_id else Text()
         show_hdr = bool(target_id and hdr_t.plain)
 
+        hosted_steps = self._minimal_hosted_steps()
         for item_id, w in self._widgets_by_id.items():
             if isinstance(w, AssistantProseWidget):
-                w.set_subdued(item_id in intermediate_ids)
+                w.set_prose_context(item_id in intermediate_ids, hosted_steps)
                 w.set_class(show_hdr and item_id == target_id, "has-answer-lead")
 
         hdr_matches = self.query(f"#asst-hdr-{self.turn.turn_id}")
@@ -3698,7 +3781,7 @@ class TranscriptTurnContainer(Vertical):
             stale_w = self._widgets_by_id.pop(stale_id)
             stale_w.remove()
         target_id, after_mach, _ = self._compute_answer_target(turn)
-        for item in turn.items:
+        for index, item in enumerate(turn.items):
             existing = self._widgets_by_id.get(item.item_id)
             if existing is None:
                 if item.item_id == target_id and not self.query(f"#asst-hdr-{self.turn.turn_id}"):
@@ -3714,7 +3797,18 @@ class TranscriptTurnContainer(Vertical):
                     self.mount(hdr_w)
                 widget = build_item_widget(item, disclosure=self.disclosure)
                 self._widgets_by_id[item.item_id] = widget
-                self.mount(widget)
+                # Calls reported only at completion can precede an already mounted answer.
+                before = None
+                if isinstance(item, ToolRowItem) and item.provider_hosted:
+                    before = next(
+                        (
+                            self._widgets_by_id[it.item_id]
+                            for it in turn.items[index + 1 :]
+                            if it.item_id in self._widgets_by_id
+                        ),
+                        None,
+                    )
+                self.mount(widget, before=before)
             elif isinstance(
                 existing,
                 (

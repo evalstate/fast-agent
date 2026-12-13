@@ -6,13 +6,14 @@ from json import JSONDecodeError
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
+from rich.style import Style
 from rich.text import Text
 
 from fast_agent.constants import ANTHROPIC_CITATIONS_CHANNEL, ANTHROPIC_SERVER_TOOLS_CHANNEL
 from fast_agent.utils.text import strip_casefold
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
     from fast_agent.types import PromptMessageExtended
 
@@ -199,7 +200,27 @@ def _render_sources_text(
             rendered.append(source.url, style="bright_blue underline")
         rendered.append("\n")
 
+    # Rich preserves this range when the display combines citations with other
+    # post-turn messages. Live views can fold just the list, without parsing prose.
+    rendered.stylize(Style(meta={"fast_agent.source_count": len(sources)}))
     return rendered
+
+
+def split_citation_blocks(text: Text) -> Iterator[tuple[Text, int]]:
+    """Yield display blocks with a source count of zero for ordinary text."""
+    start = 0
+    for span in text.spans:
+        if not isinstance(span.style, Style):
+            continue
+        count = span.style.meta.get("fast_agent.source_count")
+        if not isinstance(count, int) or count <= 0:
+            continue
+        if span.start > start:
+            yield text[start : span.start], 0
+        yield text[span.start : span.end], count
+        start = span.end
+    if start < len(text):
+        yield text[start:] if start else text, 0
 
 
 def render_sources_additional_text(message: "PromptMessageExtended") -> Text | None:
@@ -212,17 +233,34 @@ def render_sources_pre_content(message: "PromptMessageExtended") -> Text | None:
     return _render_sources_text(message, leading_breaks=0)
 
 
+@dataclass(frozen=True)
+class WebToolUse:
+    name: str
+    tool_use_id: str | None
+    status: str | None
+    detail: str
+
+
+def collect_web_tool_uses(message: "PromptMessageExtended") -> list[WebToolUse]:
+    """Provider-executed calls in transcript order, excluding result blocks."""
+    calls = []
+    for payload in _iter_channel_payloads(message.channels, ANTHROPIC_SERVER_TOOLS_CHANNEL):
+        name = _string_field(payload, "name")
+        if payload.get("type") != "server_tool_use" or name not in _WEB_TOOL_BADGE_ORDER:
+            continue
+        inputs = _json_object(payload.get("input")) or {}
+        queries = payload.get("queries")
+        detail = _string_field(inputs, "query") or _string_field(inputs, "url") or ""
+        if isinstance(queries, list):
+            detail = "\n".join(q for q in queries if isinstance(q, str)) or detail
+        calls.append(
+            WebToolUse(name, _string_field(payload, "id"), _string_field(payload, "status"), detail)
+        )
+    return calls
+
+
 def web_tool_badges(message: "PromptMessageExtended") -> list[str]:
-    payloads = _iter_channel_payloads(message.channels, ANTHROPIC_SERVER_TOOLS_CHANNEL)
-    if not payloads:
-        return []
-
     counts = dict.fromkeys(_WEB_TOOL_BADGE_ORDER, 0)
-    for payload in payloads:
-        tool_type = _string_field(payload, "type")
-        if tool_type == "server_tool_use":
-            name = _string_field(payload, "name")
-            if name in counts:
-                counts[name] += 1
-
+    for call in collect_web_tool_uses(message):
+        counts[call.name] += 1
     return [f"{name} x{counts[name]}" for name in _WEB_TOOL_BADGE_ORDER if counts[name]]

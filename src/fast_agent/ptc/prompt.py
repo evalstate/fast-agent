@@ -71,7 +71,7 @@ async def settle(awaitable):
 # checked against Monty: models act on it literally.
 _INSTRUCTIONS = """\
 Run a Python script in a sandbox: a restricted Python 3.14 interpreter (Monty), separate from \
-the machine's Python. Only `print()` output and the final expression value come back to you \
+the machine's Python. Use `print()` or the final expression for text output \
 (capped at about {output_limit}; longer output loses its middle): compute counts, sorts, \
 filters, and compact per-item summaries in code rather than printing raw dumps.
 {input_note}\
@@ -98,9 +98,10 @@ backticks (`` `...` ``); avoid nesting the same triple-quote delimiter inside a 
 {shared_note}\
 - Function results: structured content as a dict, JSON text parsed, other text as a str. A \
 failing call raises RuntimeError{shell_exit_note}.
-- Images, audio and binary resources arrive as `{{"media_id": ...}}` handles: return them in \
-the final expression to see them; printed handles are not attached. A structured result with \
-such blocks is `{{"structured_content": ..., "content": [...]}}`.
+{attach_media_note}\
+- If a function returns `{{"media_id": ...}}` handles for images, audio or binary resources, \
+include those handles in the final expression to see the media. Printing handles does not \
+attach them. A structured result with such blocks is `{{"structured_content": ..., "content": [...]}}`.
 - {store_note}{type_check_note}
 """
 
@@ -279,7 +280,15 @@ def render_instructions(
     upfront_names = {function.python_name for function in catalog.upfront}
     shared = ", ".join(f"`{name}`" for name in catalog.shared_functions if name in upfront_names)
     shell = catalog.shell_function
+    attach = catalog.attach_media_function
     return _INSTRUCTIONS.format(
+        attach_media_note=(
+            f"- Inside `{PTC_TOOL_NAME}`, `await {attach}(source=...)` automatically stages media "
+            "for your next turn. It returns a receipt, not a media handle. No need to print or "
+            "return it.\n"
+            if attach in upfront_names
+            else ""
+        ),
         output_limit=f"{max(1, round(result_byte_limit / 1000))} KB",
         shell_exit_note=_SHELL_EXIT_NOTE if shell else "",
         functions_note=_functions_note(catalog),

@@ -22,7 +22,11 @@ from fast_agent.ui.live.model import (
     SessionActivityStore,
 )
 from fast_agent.ui.live.reducer import ActivityReducer
-from fast_agent.ui.live.renderers import _render_markdown_prose_text, split_markdown_fences
+from fast_agent.ui.live.renderers import (
+    _render_markdown_prose_text,
+    render_item_parts,
+    split_markdown_fences,
+)
 from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer, render_text_ansi16
 from fast_agent.ui.live.styles import (
     highlight_code_ansi16,
@@ -66,9 +70,32 @@ async def test_image_block_widget_mounts_inline_image_without_swallowing_errors(
         assert view.styles.height is not None and view.styles.height.value > 0
         captions = list(app.query(".image-caption"))
         assert len(captions) == 1
-        cap_ansi = captions[0].render_line(0).render(app.console)
+        line = captions[0].render_line(0)
+        assert "Image 1 · PNG · " in line.text
+        assert "[IMAGE" not in line.text
+        cap_ansi = line.render(app.console)
         assert "\x1b]8;" in cap_ansi
         assert "https://example.com/kitten.png" in cap_ansi
+
+
+def test_image_caption_uses_attachment_size_and_keeps_custom_titles() -> None:
+    from fast_agent.ui.live.styles import ASCII_GLYPHS
+
+    uri = "https://example.com/photo.jpg"
+    image = ImageBlockItem(
+        item_id="photo",
+        turn_id="1",
+        data=bytes(1536),
+        mime_type="image/jpeg",
+        label=f"[IMAGE 2: image/jpeg, 1536 bytes, {uri}]",
+        uri=uri,
+    )
+    caption = render_item_parts(image, cols=90)[0].text
+    assert caption.plain.strip() == f"▣ Image 2 · JPEG · 1.5 KB · {uri}"
+    assert uri in render_text_ansi16(caption)
+    image.caption = "Sunrise"
+    ascii_caption = render_item_parts(image, cols=90, glyphs=ASCII_GLYPHS, no_color=True)[0].text
+    assert ascii_caption.plain.strip() == f"[img] Sunrise . JPEG . 1.5 KB . {uri}"
 
 
 @pytest.mark.asyncio

@@ -28,6 +28,7 @@ from fast_agent.tools.apply_patch_tool import (
     APPLY_PATCH_INPUT_FIELD as FREEFORM_TOOL_INPUT_FIELD,
 )
 from fast_agent.tools.invocation_context import outer_tool_call_id
+from fast_agent.ui.citation_display import collect_web_tool_uses, split_citation_blocks
 from fast_agent.ui.live.hc_parser import parse_hc_shell_commands
 from fast_agent.ui.live.model import (
     AssistantProseItem,
@@ -2967,6 +2968,52 @@ class ActivityReducer:
         self.store.register_item(turn, group)
         return group
 
+    def record_web_tools(
+        self,
+        message: PromptMessageExtended,
+        *,
+        agent_name: str,
+        streamed: Mapping[str, ToolRowItem] | None = None,
+    ) -> None:
+        """Reconcile provider metadata with this response's live steps, or replay them."""
+        calls = collect_web_tool_uses(message)
+        if not calls and not streamed:
+            return
+        unmatched = dict(streamed or {})
+        turn = self._ensure_active_turn(agent_name=agent_name)
+        tail = turn.items[-1] if turn.items else None
+        answer = tail if isinstance(tail, AssistantProseItem) and tail.streaming else None
+        for call in calls:
+            key = call.tool_use_id
+            if not key:
+                # Some providers record the call order but omit ids from history.
+                key = next((k for k, v in unmatched.items() if v.tool_name == call.name), None)
+            row = unmatched.pop(key, None) if key else None
+            if row is None:
+                # A metadata-only step has no measured duration or running phase.
+                row = ToolRowItem(
+                    item_id=self._next_id("tool"),
+                    turn_id=turn.turn_id,
+                    tool_use_id=call.tool_use_id,
+                    agent_name=agent_name,
+                    tool_name=call.name,
+                    verb="search" if call.name == "web_search" else "fetch",
+                    subject=call.name,
+                    provider_hosted=True,
+                    state="completed",
+                )
+                self.store.register_item(turn, row, before=answer)
+            elif row.state == "running":
+                self.finish_tool_call(row.tool_use_id)
+            if call.status in ("failed", "cancelled"):
+                row.state = call.status
+            if call.detail:
+                row.result_text = sanitize_display_text(call.detail)
+        for row in unmatched.values():
+            if row.state == "running":
+                self.finish_tool_call(row.tool_use_id)
+        self.store.notify()
+
     def start_tool_call(
         self,
         tool_name: str,
@@ -2979,6 +3026,7 @@ class ActivityReducer:
         skybridge_uri: str | None = None,
         skybridge_title: str | None = None,
         from_history: bool = False,
+        provider_hosted: bool = False,
     ) -> ToolRowItem | None:
         """Record a standalone tool call; PTC inner calls route to the active ``SandboxCellItem``."""
         if source_label == "PTC":
@@ -3052,7 +3100,9 @@ class ActivityReducer:
         if verb in ("read", "search") and turn.items and isinstance(turn.items[-1], ToolRowItem):
             prev = turn.items[-1]
             if (
-                prev.tool_name == tool_name
+                not provider_hosted
+                and not prev.provider_hosted
+                and prev.tool_name == tool_name
                 and prev.server_name == server_name
                 and prev.verb == verb
                 and prev.state == "completed"
@@ -3074,6 +3124,7 @@ class ActivityReducer:
             tool_name=tool_name,
             server_name=server_name,
             verb=verb,
+            provider_hosted=provider_hosted,
             subject=subject,
             args=dict(enriched_args or {}),
             state="running",
@@ -3601,6 +3652,10 @@ class ActivityReducer:
         else:
             last_tool_idx = -1
             for idx, candidate in enumerate(turn.items):
+                # A hosted search divides the streamed prose, not the model response.
+                # Its final text may contain both the preamble and the answer.
+                if isinstance(candidate, ToolRowItem) and candidate.provider_hosted:
+                    continue
                 if isinstance(candidate, (SandboxCellItem, ToolRowItem, SubagentGroupItem)):
                     last_tool_idx = idx
             hop_prose = [
@@ -3665,6 +3720,20 @@ class ActivityReducer:
         copyable: bool = False,
     ) -> AssistantProseItem | None:
         """Append a pre-styled Rich ``Text`` block (e.g. plugin output or citations) at column 0."""
+        last_item = None
+        for block, source_count in split_citation_blocks(text):
+            item = self._append_rich_block(
+                block, agent_name=agent_name, copyable=copyable, source_count=source_count
+            )
+            if item is not None:
+                last_item = item
+        if last_item is not None:
+            self.store.notify()
+        return last_item
+
+    def _append_rich_block(
+        self, text: Text, *, agent_name: str, copyable: bool, source_count: int
+    ) -> AssistantProseItem | None:
         sanitized = sanitize_rich_text_ansi16(text)
         plain = sanitized.plain.strip("\n")
         if not plain.strip():
@@ -3684,9 +3753,9 @@ class ActivityReducer:
             finalized=True,
             rich_text=sanitized,
             copyable=copyable,
+            source_count=source_count,
         )
         self.store.register_item(turn, item)
-        self.store.notify()
         return item
 
     def add_plugin_post_turn(
@@ -4534,6 +4603,8 @@ class ActivityReducer:
 
                 _record_blocks_images(getattr(msg, "content", None))
 
+                if channels:
+                    self.record_web_tools(msg, agent_name=agent_name)
                 prose_item: AssistantProseItem | None = None
                 if text.strip():
                     prose_item = self.finalize_prose(text, agent_name=agent_name)

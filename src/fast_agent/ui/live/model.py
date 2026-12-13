@@ -213,6 +213,7 @@ class ToolRowItem:
     progress_total: float | None = None
     progress_message: str | None = None
     expanded: bool = False
+    provider_hosted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,6 +300,8 @@ class AssistantProseItem:
     footer_chips: list[str] = field(default_factory=list)
     rich_text: Any | None = None
     copyable: bool = True
+    source_count: int = 0
+    expanded: bool = False
 
     def __init__(
         self,
@@ -313,6 +316,8 @@ class AssistantProseItem:
         footer_chips: list[str] | None = None,
         rich_text: Any | None = None,
         copyable: bool = True,
+        source_count: int = 0,
+        expanded: bool = False,
     ) -> None:
         self.item_id = item_id
         self.turn_id = turn_id
@@ -324,6 +329,8 @@ class AssistantProseItem:
         self.footer_chips = [] if footer_chips is None else footer_chips
         self.rich_text = rich_text
         self.copyable = copyable
+        self.source_count = source_count
+        self.expanded = expanded
 
     @property
     def plain_text(self) -> str:
@@ -816,8 +823,13 @@ class SessionActivityStore:
         self.pre_turn_notices.clear()
         self._items_by_id.clear()
 
-    def register_item(self, turn: TurnRecord, item: TranscriptItem) -> None:
-        turn.items.append(item)
+    def register_item(
+        self, turn: TurnRecord, item: TranscriptItem, *, before: TranscriptItem | None = None
+    ) -> None:
+        if before is None:
+            turn.items.append(item)
+        else:
+            turn.items.insert(turn.items.index(before), item)
         self._items_by_id[item.item_id] = item
 
     def remove_item(self, turn: TurnRecord, item: TranscriptItem) -> None:

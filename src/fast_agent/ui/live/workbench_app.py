@@ -126,6 +126,7 @@ from fast_agent.ui.live.widgets import (
     QueuedInputBar,
     ReasoningWidget,
     SandboxCellWidget,
+    SourcesWidget,
     SubagentGroupWidget,
     ToolRowWidget,
     TranscriptTurnContainer,
@@ -266,6 +267,7 @@ _EXPANDABLE_WIDGET_TYPES = (
     EarlierTurnsBanner,
     MinimalRollupWidget,
     SandboxCellWidget,
+    SourcesWidget,
     ToolRowWidget,
     ReasoningWidget,
     LifecycleWhisperWidget,
@@ -2648,6 +2650,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._refresh_header_and_phase()
 
     def on_descendant_focus(self, _event: events.DescendantFocus) -> None:
+        # Clicking a long source list should reveal its first link, not its last.
+        if isinstance(self.focused, SourcesWidget) and self._sticky_bottom:
+            self._was_sticky_before_nav = True
+            self._release_sticky_bottom()
         sheet = self._open_sheet()
         if sheet is not None:
             focused = self.focused
