@@ -14,6 +14,7 @@ from fast_agent.ui.live.model import SessionActivityStore
 from fast_agent.ui.live.plugin_keymap import PluginKeyBinding, PluginKeymap
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.widgets import (
+    ChromeStatic,
     LiveComposer,
     QueuedInputBar,
     _ComposerTextArea,
@@ -266,6 +267,34 @@ async def test_finish_startup_binds_in_place_preserves_draft_and_drains_sequenti
             "end:live-agent:queued two",
         ]
         assert list(store.queued_inputs) == []
+
+
+@pytest.mark.asyncio
+async def test_idle_startup_plays_switch_off_once_then_repaints_the_gauge(tmp_path: Path) -> None:
+    app = WorkbenchApp(connecting=True)
+    async with app.run_test(size=(100, 30)) as pilot:
+        bar = app.query_one("#keybar", ChromeStatic)
+        assert "enter queue" in str(bar.content)
+        app.finish_startup(
+            controller=LiveSessionController(
+                store=app.store,
+                reducer=app.reducer,
+                current_agent="agent",
+                available_agents=["agent"],
+            ),
+            completion_adapter=CompletionAdapter(
+                agents=["agent"], current_agent="agent", cwd=tmp_path
+            ),
+        )
+        assert not app.is_connecting
+        flash = _keybar_plain(app)
+        assert "enter queue" not in flash
+        assert "⠶" * 7 in flash or "=====" in flash
+
+        # No further store events or keystrokes should be needed to restore the idle gauge.
+        await pilot.pause(1.1)
+        assert str(bar.content) == _keybar_plain(app)
+        assert str(bar.content) != flash
 
 
 @pytest.mark.asyncio

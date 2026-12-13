@@ -28,6 +28,7 @@ from fast_agent.command_actions.models import TerminalInteractionUnavailable
 from fast_agent.config import get_settings
 from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.integrations.herdr_lifecycle import report_prompt_mark
+from fast_agent.ui.live.animation import TV_FRAME_SECONDS, TV_SWITCH_OFF_TICKS
 from fast_agent.ui.live.clipboard import copy_text_pure, strip_copy_chrome
 from fast_agent.ui.live.command_io import (
     LIVE_EXTRA_COMMANDS,
@@ -569,6 +570,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._startup_status = startup_status
         self._startup_started_at = time.monotonic()
         self._startup_failed: bool = False
+        self._startup_ready_at: float | None = None
         self._on_cycle_service_tier = on_cycle_service_tier
         self._on_cycle_agent_mode = on_cycle_agent_mode
         self._on_cycle_reasoning = on_cycle_reasoning
@@ -946,6 +948,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._sync_composer_image_paste()
 
         self._connecting = False
+        self._startup_ready_at = time.monotonic()
         if initial_prompt.strip():
             self._enqueue_or_run(initial_prompt)
         else:
@@ -1097,6 +1100,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
         )
         self._unsubscribe_store = self.store.subscribe(self._on_store_changed)
         self.set_interval(0.10, self._on_tick)
+        if self._connecting:
+            self._animate_startup()
         if self._initial_adopted_turn_task is not None:
             adopted = self._initial_adopted_turn_task
             self._initial_adopted_turn_task = None
@@ -1450,8 +1455,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         if self._toast_text and time.monotonic() >= self._toast_expires_at:
             self._toast_text = ""
             self._refresh_header_and_phase()
-        elif self._connecting:
-            self._refresh_header_and_phase()
         elif self.store.world.phase != "idle":
             self._refresh_header_and_phase()
             active = self.store.active_turn
@@ -1790,6 +1793,34 @@ class WorkbenchApp(FullscreenApp[str | None]):
         if badge.display != show_badge:
             badge.display = show_badge
 
+        self._refresh_keybar(keybar_widget, cols=cols)
+
+    def _animate_startup(self) -> None:
+        """Only the keybar needs the faster snow cadence. Never hold up prompt dispatch."""
+
+        def advance() -> None:
+            if not self.is_running or self._stopping or self._w_keybar is None:
+                timer.stop()
+                return
+            if not self._connecting and (
+                self._startup_exit_tick() is None
+                or self.store.world.phase != "idle"
+                or self.store.active_elicitation is not None
+            ):
+                self._startup_ready_at = None
+                timer.stop()
+            if not self._suspended_for_shell:
+                self._refresh_keybar(self._w_keybar)
+
+        timer = self.set_interval(TV_FRAME_SECONDS, advance)
+
+    def _startup_exit_tick(self) -> int | None:
+        if self._startup_ready_at is None:
+            return None
+        tick = int((time.monotonic() - self._startup_ready_at) / TV_FRAME_SECONDS)
+        return tick if tick < TV_SWITCH_OFF_TICKS else None
+
+    def _refresh_keybar(self, keybar_widget: ChromeStatic, *, cols: int | None = None) -> None:
         keybar_text = self._render_keybar(cols=cols)
         keybar_key = _text_cache_key(keybar_text)
         if keybar_key != self._last_keybar_key:
@@ -1903,6 +1934,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             disclosure=self.disclosure,
             toast=self._toast_text or None,
             show_startup_hints=show_startup,
+            startup_exit_tick=self._startup_exit_tick(),
             view_mode="fullscreen",
             scrolled_up=not self._sticky_bottom,
         )

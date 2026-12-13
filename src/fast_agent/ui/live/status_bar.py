@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 import re
 import time
 from dataclasses import dataclass
@@ -14,9 +15,11 @@ from rich.text import Text
 
 from fast_agent.ui.context_usage_display import resolve_context_severity
 from fast_agent.ui.live.animation import (
+    TV_FRAME_SECONDS,
     current_spinner_tick,
     render_diffuse_cloud_frame,
-    render_gathering_frame,
+    render_tv_static,
+    render_tv_switch_off,
 )
 from fast_agent.ui.live.model import (
     AssistantProseItem,
@@ -1018,9 +1021,16 @@ def _render_idle_status_bar(
     world: WorldStateSnapshot,
     *,
     show_startup_hints: bool,
+    startup_exit_tick: int | None,
     view_mode: Literal["scrollback", "fullscreen"],
 ) -> Text:
-    idle_conduit = _build_state_conduit(ctx, world, None, tick=None)
+    if startup_exit_tick is None:
+        idle_conduit = _build_state_conduit(ctx, world, None, tick=None)
+    else:
+        frame = render_tv_switch_off(ctx.inner_w, startup_exit_tick, ascii_mode=ctx.ascii_mode)
+        idle_conduit = _build_conduit(
+            ctx, frame, resolve_style("state.loading", no_color=ctx.is_no_color)
+        )
     wake_token, wake_compact, bg_chip = _build_idle_wake_tokens(ctx, world)
 
     ctrl_o_label = "ctrl+o scrollback" if view_mode == "fullscreen" else "ctrl+o fullscreen"
@@ -1222,9 +1232,9 @@ def render_startup_status_bar(
 ) -> Text:
     """Keep the normal gauge and model slots in place while input is queued."""
     ctx = _build_status_bar_context(world, cols=cols, toast=toast, glyphs=glyphs, no_color=no_color)
-    pulse = render_gathering_frame(
-        tick=current_spinner_tick(elapsed), narrow=ctx.narrow, ascii_mode=ctx.ascii_mode
-    )
+    # Repainting the same tick (e.g. while typing) must not change the snow.
+    rng = random.Random(int(elapsed / TV_FRAME_SECONDS))
+    pulse = render_tv_static(ctx.inner_w, rng, ascii_mode=ctx.ascii_mode)
     left = _build_conduit(ctx, pulse, resolve_style("state.loading", no_color=ctx.is_no_color))
     left.append(" ")
     left.append_text(_build_steady_model(ctx, inc_cap=False, inc_agent=True, inc_gauges=False))
@@ -1258,6 +1268,7 @@ def render_status_bar(
     disclosure: DisclosureLevel = "minimal",
     toast: str | None = None,
     show_startup_hints: bool = False,
+    startup_exit_tick: int | None = None,
     show_nav_hint: bool | None = None,
     view_mode: Literal["scrollback", "fullscreen"] = "scrollback",
     scrolled_up: bool = False,
@@ -1281,6 +1292,7 @@ def render_status_bar(
         ctx,
         world,
         show_startup_hints=show_startup_hints,
+        startup_exit_tick=startup_exit_tick,
         view_mode=view_mode,
     )
 

@@ -203,7 +203,7 @@ def test_idle_conduit_keeps_gauge_during_elicitation() -> None:
     assert "claude-sonnet-4-6" not in tight.plain
 
 
-def test_startup_gathers_in_place_then_yields_to_the_gauge() -> None:
+def test_startup_snow_changes_texture_without_pulsing_or_moving_the_model() -> None:
     world = _world(45.0)
 
     def loading(elapsed: float) -> Text:
@@ -216,10 +216,13 @@ def test_startup_gathers_in_place_then_yields_to_the_gauge() -> None:
             no_color=False,
         )
 
-    first, peak, back = loading(0), loading(0.8), loading(1.55)
-    assert _conduit(first) == "⠆     ⠰"
-    assert _conduit(peak).strip() == "⠿"
-    assert _conduit(back) == _conduit(first)
+    first = loading(0)
+    assert _conduit(first) == _conduit(loading(0.04))
+    snow = {_conduit(loading(t)) for t in (0, 0.06, 0.12, 1.55, 3.0)}
+    assert len(snow) == 5
+    densities = {sum((ord(ch) - 0x2800).bit_count() for ch in frame if ch != " ") for frame in snow}
+    assert len(densities) == 1
+    assert 0.4 < densities.pop() / 56 < 0.5
     assert "cyan" in _style_at(first, 1)
     assert "connecting tools" not in loading(1.99).plain
     slow = loading(2)
@@ -229,6 +232,23 @@ def test_startup_gathers_in_place_then_yields_to_the_gauge() -> None:
     ready = _bar(world, cols=100)
     assert first.plain.index(world.model) == ready.plain.index(world.model)
     assert _conduit(first) != _conduit(ready)
+
+
+def test_ready_switches_off_at_half_speed_in_the_idle_gauge_only() -> None:
+    world = _world(45.0)
+    ready = _bar(world)
+    frames = [_bar(world, startup_exit_tick=tick) for tick in range(16)]
+    assert all(frame.plain[8:] == ready.plain[8:] for frame in frames)
+    assert all("enter queue" not in frame.plain for frame in frames)
+    line = [_conduit(frame) for frame in frames[:10]]
+    assert line[0] == "⠶" * 7
+    assert line[::2] == line[1::2]
+    assert [len(row.strip()) for row in line[::2]] == [7, 7, 5, 3, 1]
+    assert _conduit(frames[10]) == "   ⠄   "
+    assert not _conduit(frames[-1]).strip()
+
+    world.phase = "responding"
+    assert _bar(world, tick=0, startup_exit_tick=0) == _bar(world, tick=0)
 
 
 @pytest.mark.parametrize("cols", [24, 40, 80])
