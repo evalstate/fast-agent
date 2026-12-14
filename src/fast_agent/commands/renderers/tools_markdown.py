@@ -12,17 +12,20 @@ from fast_agent.commands.renderers.markdown_blocks import (
 )
 from fast_agent.commands.summary_utils import optional_string
 from fast_agent.commands.tool_summaries import (
+    TOOL_ACTIVITY_HELP,
     code_tool_description,
     format_token_estimate,
+    format_tool_calls,
     provider_tool_status_label,
     ptc_settings_label,
+    tool_activity_badges,
 )
 from fast_agent.ptc.mentions import tool_mention_token
 from fast_agent.tools.tool_surface import LARGE_STUB_TOKENS, ToolExposure
 from fast_agent.utils.markdown import escape_markdown_text, markdown_code_span
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from mcp_types import Tool
 
@@ -104,14 +107,21 @@ def render_ptc_description_markdown(surface: "ToolSurface") -> str | None:
     return "\n\n".join(sections)
 
 
-def render_tool_query_markdown(name: str, surface: "ToolSurface") -> str | None:
+def render_tool_query_markdown(
+    name: str, surface: ToolSurface, *, call_counts: Mapping[str, int] | None = None
+) -> str | None:
     """Render ``/tools <name>``: one tool, or the full PTC description for ``ptc``."""
     surface_tool = surface.find(name)
-    if surface_tool is not None:
-        return render_tool_detail_markdown(surface_tool, surface)
-    if name.casefold() == PTC_QUERY:
-        return render_ptc_description_markdown(surface)
-    return None
+    if surface_tool is None and name.casefold() == PTC_QUERY and surface.programmatic is not None:
+        surface_tool = surface.find(surface.programmatic.tool_name)
+    if surface_tool is None:
+        return None
+
+    detail = render_tool_detail_markdown(surface_tool, surface)
+    if call_counts is not None:
+        count = call_counts.get(surface_tool.tool.name, 0)
+        detail += f"\n\n{format_tool_calls(count)} in retained history."
+    return detail
 
 
 def render_tool_detail_markdown(surface_tool: "SurfaceTool", surface: "ToolSurface") -> str:
@@ -152,6 +162,11 @@ def render_tool_detail_markdown(surface_tool: "SurfaceTool", surface: "ToolSurfa
             note += f" {_large_stub_note()}"
         preamble.append(f"## Python stub\n\n```python\n{surface_tool.stub or ''}\n```")
         epilogue.append(note)
+        if surface_tool.changed:
+            epilogue.append("Definition changed since it was shown to the model.")
+        elif surface_tool.deferred or surface_tool.late:
+            seen = "seen" if surface_tool.seen else "not seen"
+            epilogue.append(f"Signature: {seen} in context.")
     elif ptc is not None and surface_tool.direct_reason is not None:
         epilogue.append(
             f"Sent to the model directly alongside {markdown_code_span(ptc.tool_name)} "
@@ -190,7 +205,10 @@ def _format_header(*, index: int, summary: "ToolSummary") -> str:
     if title is not None:
         header = f"{header} — {escape_markdown_text(title)}"
 
-    return header + _format_context(summary)
+    activity = tool_activity_badges(
+        seen=summary.seen, call_count=summary.call_count, changed=summary.changed
+    )
+    return header + _format_context(summary) + (f" · {activity}" if activity else "")
 
 
 def _format_function_header(*, index: int, summary: "ToolSummary") -> str:
@@ -198,7 +216,10 @@ def _format_function_header(*, index: int, summary: "ToolSummary") -> str:
     suffix = optional_string(summary.suffix)
     if suffix is not None:
         header = f"{header} _{escape_markdown_text(suffix)}_"
-    return header + _format_context(summary)
+    activity = tool_activity_badges(
+        seen=summary.seen, call_count=summary.call_count, changed=summary.changed
+    )
+    return header + _format_context(summary) + (f" · {activity}" if activity else "")
 
 
 def _format_provider_tool(summary: "ProviderToolSummary") -> str:
@@ -266,9 +287,14 @@ def _function_lines(summaries: "list[ToolSummary]", *, start: int) -> list[str]:
 def _function_group_lines(groups: "list[tuple[str, list[ToolSummary]]]") -> list[str]:
     lines: list[str] = []
     for group, summaries in groups:
-        names = ", ".join(
-            markdown_code_span(summary.python_name or summary.name) for summary in summaries
-        )
+        labels: list[str] = []
+        for summary in summaries:
+            label = markdown_code_span(summary.python_name or summary.name)
+            activity = tool_activity_badges(
+                seen=summary.seen, call_count=summary.call_count, changed=summary.changed
+            )
+            labels.append(f"{label} ({activity})" if activity else label)
+        names = ", ".join(labels)
         lines.append(f"- **{escape_markdown_text(group)}** ({len(summaries)}): {names}")
     return [*lines, ""] if lines else lines
 
@@ -336,6 +362,8 @@ def render_tools_markdown(
     show_all: bool = False,
 ) -> str:
     lines = [markdown_heading(heading), ""]
+    if listing.model or listing.programmatic:
+        lines.extend([TOOL_ACTIVITY_HELP, ""])
 
     if listing.ptc is not None:
         lines.extend([f"_{escape_markdown_text(ptc_settings_label(listing.ptc))}_", ""])

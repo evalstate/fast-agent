@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from rich.text import Text
 
 from fast_agent.commands.handlers.events import EventsPickerResult
+from fast_agent.commands.tool_summaries import format_tool_calls, tool_activity_badges
 from fast_agent.mcp.common import SEP
 from fast_agent.tools.tool_surface import LARGE_STUB_TOKENS
 from fast_agent.ui.events_picker import (
@@ -123,7 +124,7 @@ def _mcp_cache_badge(cache: ServerToolCacheState | None) -> str:
         return "◆ partial"
     if cache.fetched_at is not None:
         age = _cache_age_seconds(cache.fetched_at)
-        return f"warm {_format_age(age)}"
+        return f"catalog {_format_age(age)}"
     return cache.mode
 
 
@@ -418,13 +419,20 @@ class ToolCapabilitySheet(FilterListNavMixin):
             elif entry.in_draft:
                 badge = "in draft"
                 badge_slot = "focus"
-            elif entry.seen:
-                badge = "seen"
-                badge_slot = "muted"
             net = entry.net_tokens
             trail = f"+{net}"
             if net >= LARGE_STUB_TOKENS:
                 trail_slot = "state.attention"
+
+        activity = tool_activity_badges(
+            seen=entry.seen, call_count=entry.call_count, changed=entry.changed
+        )
+        if activity:
+            if badge and entry.tier == "sent":
+                # Direct-routing reasons can be long; keep the count visible before them.
+                badge = f"{activity} · {badge}"
+            else:
+                badge = f"{badge} · {activity}" if badge else activity
 
         marked: bool | None = (entry.python_name in self._staged) if entry.stageable else None
 
@@ -470,6 +478,20 @@ class ToolCapabilitySheet(FilterListNavMixin):
                 meta_parts.append("◂ found by search_tools")
 
             lines: list[Text] = []
+            if entry.tier != "provider" and entry.enabled:
+                lines.append(
+                    Text(
+                        f"{format_tool_calls(entry.call_count)} in retained history", style=muted_s
+                    )
+                )
+                if entry.changed:
+                    lines.append(
+                        Text("Definition changed since it was shown to the model", style=muted_s)
+                    )
+                elif entry.deferred or entry.late:
+                    signature = "seen" if entry.seen else "not seen"
+                    lines.append(Text(f"Signature: {signature} in context", style=muted_s))
+                lines.append(Text(""))
             if entry.python_name and entry.name != entry.python_name:
                 lines.append(Text(f"tool  {entry.name}", style=muted_s))
                 lines.append(Text(""))
@@ -545,7 +567,7 @@ class ToolCapabilitySheet(FilterListNavMixin):
                     lines.append(Text(f"list_tag   {cache.list_tag}", style=text_s))
                 if cache.fetched_at is not None:
                     age = _cache_age_seconds(cache.fetched_at)
-                    lines.append(Text(f"fetched    {_format_age(age)} ago", style=text_s))
+                    lines.append(Text(f"catalog    {_format_age(age)} old", style=text_s))
                 lines.append(
                     Text(
                         f"refreshes  {cache.refreshes} · stale rejections {cache.stale_rejections}",
@@ -569,6 +591,12 @@ class ToolCapabilitySheet(FilterListNavMixin):
                 style=text_s,
             )
         ]
+        if group.kind == "sent":
+            lines.append(Text(""))
+            lines.append(Text("Calls use the names recorded in retained history.", style=muted_s))
+            lines.append(
+                Text("Direct MCP aliases may not match the listed tool name.", style=muted_s)
+            )
         if group.kind == "builtin":
             lines.append(Text(""))
             lines.append(
@@ -2059,7 +2087,6 @@ class McpServerSheet:
                 meta_slot = "muted"
 
             transport = st.transport or "stdio"
-            total_calls = sum(st.call_counts.values()) if st.call_counts else 0
             err_text = (st.error_message or "").strip()
             wrap_meta = False
             if insp.failed:
@@ -2077,8 +2104,10 @@ class McpServerSheet:
                 row_meta = f"{lead_issue}{extra}"
             else:
                 meta_parts = [insp.health]
-                if total_calls > 0:
-                    meta_parts.append(f"{total_calls} call{'s' if total_calls != 1 else ''}")
+                if st.operation_count:
+                    from fast_agent.ui.mcp_display import format_mcp_activity
+
+                    meta_parts.append(format_mcp_activity(st.tool_call_count, st.operation_count))
                 if st.reconnect_count:
                     r_w = "reconnect" if st.reconnect_count == 1 else "reconnects"
                     meta_parts.append(f"{st.reconnect_count} {r_w}")

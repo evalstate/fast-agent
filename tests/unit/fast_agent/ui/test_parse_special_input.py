@@ -11,6 +11,7 @@ from fast_agent.ui.command_payloads import (
     HistoryWebClearCommand,
     LoadHistoryCommand,
     McpAttachCommand,
+    McpCacheCommand,
     McpConnectCommand,
     McpDisconnectCommand,
     McpListCommand,
@@ -291,6 +292,10 @@ def test_parse_warm_rejects_unusable_arguments(text: str) -> None:
         pytest.param("/mcp", ShowMcpStatusCommand(), id="default-status"),
         pytest.param("/mcpstatus", UnknownCommand(command="/mcpstatus"), id="mcpstatus-unknown"),
         pytest.param("/mcp list", McpListCommand(), id="list"),
+        pytest.param("/mcp CACHE", McpCacheCommand(), id="cache"),
+        pytest.param(
+            "/mcp cache refresh", CommandError(message="Usage: /mcp cache"), id="cache-read-only"
+        ),
         pytest.param("/MCP LIST", McpListCommand(), id="list-case-insensitive"),
         pytest.param("/mcp status", ShowMcpStatusCommand(), id="status"),
         pytest.param(

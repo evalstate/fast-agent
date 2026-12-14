@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from fast_agent.config import MCPServerSettings
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.app_integrations import AppServerConfig
+from fast_agent.mcp.definition_tags import ServerToolCacheState
 from fast_agent.mcp.events_extension import server_supports_mcp_events
 from fast_agent.mcp.events_subscriptions import EventServerSnapshot
 from fast_agent.mcp.mcp_connection_manager import ServerConnection
@@ -45,6 +46,47 @@ class ServerStats:
     def record_reconnect(self) -> None:
         """Record a successful reconnection."""
         self.reconnect_count += 1
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCacheSnapshot:
+    """Local diagnostics only: no raw tags, tool names or turn identity."""
+
+    policy: str
+    ttl_ms: int | None
+    scope: str | None
+    fetched_at: float | None
+    expires_at: float | None
+    invalidated: bool
+    partial: bool
+    tool_count: int
+    tagged_tools: int
+    model_reuses: int
+    refreshes: int
+    last_decision: str | None
+    tagged_calls: int
+    stale_rejections: int
+    stale_signals: int
+
+    @classmethod
+    def from_state(cls, state: ServerToolCacheState) -> "ToolCacheSnapshot":
+        return cls(
+            policy=state.policy_label,
+            ttl_ms=state.ttl_ms,
+            scope=state.cache_scope,
+            fetched_at=state.fetched_at,
+            expires_at=state.expires_at,
+            invalidated=state.invalidated,
+            partial=state.is_partial,
+            tool_count=state.tool_count,
+            tagged_tools=len(state.tool_tags),
+            model_reuses=state.model_reuses,
+            refreshes=state.refreshes,
+            last_decision=state.last_decision,
+            tagged_calls=state.tagged_calls,
+            stale_rejections=state.stale_rejections,
+            stale_signals=state.stale_signals,
+        )
 
 
 class ServerStatus(BaseModel):
@@ -83,6 +125,7 @@ class ServerStatus(BaseModel):
     app_integration_config: AppServerConfig | None = None
     tools_count: int | None = None
     tool_cache_mode: str | None = None
+    tool_cache: ToolCacheSnapshot | None = None
     prompts_count: int | None = None
     skills_count: int | None = None
     skills_policy: str | None = None
@@ -105,6 +148,24 @@ class ServerStatus(BaseModel):
     ping_activity_bucket_count: int | None = None
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    @property
+    def operation_count(self) -> int:
+        """Aggregator operations, including discovery and SDK cache hits."""
+        return sum(self.call_counts.values())
+
+    @property
+    def tool_call_count(self) -> int:
+        return self.call_counts.get("tools/call", 0)
+
+    @property
+    def discovery_count(self) -> int:
+        """Connection negotiation and catalogue listings, not tool invocations."""
+        return sum(
+            count
+            for method, count in self.call_counts.items()
+            if method in {"initialize", "discover"} or method.endswith("/list")
+        )
 
 
 async def notify_stdio_transport_activity(
@@ -188,6 +249,28 @@ async def get_server_instructions(
             active_logger.debug(f"Failed to get instructions from server {server_name}: {e}")
 
     return instructions
+
+
+def cached_server_status(aggregator: "MCPAggregator") -> dict[str, ServerStatus]:
+    """Snapshot local attachments on the owner loop without loading servers or timelines."""
+    now = datetime.now(timezone.utc)
+    manager = aggregator._persistent_connection_manager
+    statuses: dict[str, ServerStatus] = {}
+    for key in aggregator._attached_server_names:
+        status = server_status_from_stats(aggregator, key, now)
+        conn = manager.running_servers.get(key) if manager is not None else None
+        if conn is not None:
+            apply_connection_health(status, conn)
+            config = conn.server_config
+        else:
+            if aggregator.connection_persistence:
+                status.is_connected = False
+            config = server_config_for_status(aggregator, key)
+        if config is not None:
+            status.transport = config.transport
+            status.server_name = config.name or key
+        statuses[status.server_name] = status
+    return statuses
 
 
 async def collect_server_status(
@@ -287,6 +370,7 @@ def server_status_from_stats(
         app_integration_config=aggregator._app_integration_configs.get(server_name),
         tools_count=tools_count,
         tool_cache_mode=cache_state.mode if cache_state is not None else None,
+        tool_cache=ToolCacheSnapshot.from_state(cache_state) if cache_state is not None else None,
         prompts_count=prompts_count,
         skills_count=skills_count,
     )
@@ -323,6 +407,16 @@ async def collect_persistent_server_status(
     return server_cfg, server_conn
 
 
+def apply_connection_health(status: ServerStatus, server_conn: ServerConnection) -> None:
+    if server_conn._initialized_event.is_set():
+        status.is_connected = server_conn.is_healthy()
+    else:
+        status.is_connected = False
+        status.error_message = status.error_message or "initializing..."
+
+    status.error_message = status.error_message or server_conn._error_message
+
+
 def apply_connection_status(
     status: ServerStatus,
     server_conn: ServerConnection,
@@ -346,13 +440,7 @@ def apply_connection_status(
     status.client_info_name = client_info.name
     status.client_info_version = client_info.version
 
-    if server_conn._initialized_event.is_set():
-        status.is_connected = server_conn.is_healthy()
-    else:
-        status.is_connected = False
-        status.error_message = status.error_message or "initializing..."
-
-    status.error_message = status.error_message or server_conn._error_message
+    apply_connection_health(status, server_conn)
     status.instructions_available = server_conn.server_instructions_available
     status.instructions_enabled = server_conn.server_instructions_enabled
     status.instructions_included = bool(server_conn.server_instructions)

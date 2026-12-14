@@ -94,7 +94,7 @@ def test_render_commands_index_markdown_has_tree_actions() -> None:
     assert "- `/packs`" in rendered
     assert "- `/cards`" not in rendered
     assert "- `/models`" not in rendered
-    assert "  - list, available, search, add, remove, update, registry, help" in rendered
+    assert "  - list, available, search, discover, add, remove, update, registry, help" in rendered
 
 
 def test_render_mcp_action_detail_contains_executable_contract() -> None:
@@ -104,6 +104,15 @@ def test_render_mcp_action_detail_contains_executable_contract() -> None:
     assert "Usage: `/mcp attach <server-name>`" in rendered
     assert "`server_name` (`server-name`)" in rendered
     assert "Run /mcp list" in rendered
+
+
+def test_render_mcp_cache_detail_explains_read_only_view() -> None:
+    rendered = render_command_detail_markdown("mcp", "cache", model_facing=True)
+
+    assert rendered is not None
+    assert "Usage: `/mcp cache`" in rendered
+    assert "does not contact servers" in rendered
+    assert "/tools cache" in rendered
 
 
 def test_render_mcp_connect_detail_contains_model_restrictions() -> None:

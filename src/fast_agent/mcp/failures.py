@@ -227,6 +227,22 @@ def _is_github_copilot_url(value: str) -> bool:
     )
 
 
+def _website_discovery_hint(input_ref: str, cause: BaseException) -> str | None:
+    try:
+        url = urlsplit(input_ref)
+    except ValueError:
+        return None
+    if url.scheme not in {"http", "https"} or not url.hostname or url.path not in {"", "/"}:
+        return None
+    if isinstance(cause, httpx2.HTTPStatusError):
+        if cause.response.status_code not in {404, 405}:
+            return None
+    elif not re.search(r"text/html|\b(?:404|405)\b", str(cause), re.IGNORECASE):
+        return None
+    origin = f"{url.scheme}://{url.netloc.rpartition('@')[-1]}"
+    return f"Try `/discover {origin}` to find the site's MCP endpoint."
+
+
 def _failure_remediation(
     kind: MCPFailureKind,
     *,
@@ -237,6 +253,14 @@ def _failure_remediation(
     input_ref: str,
     explicit_auth: bool,
 ) -> str | None:
+    if (
+        origin == "session"
+        and surface in {"terminal_connect", "acp_connect"}
+        and kind not in {"unauthorized", "oauth_failed", "timeout", "cancelled"}
+    ):
+        hint = _website_discovery_hint(input_ref, selected)
+        if hint:
+            return hint
     if kind == "invalid_input":
         if surface in {"terminal_connect", "acp_connect"} and server_name:
             return (

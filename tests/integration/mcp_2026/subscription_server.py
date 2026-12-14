@@ -4,19 +4,11 @@ from mcp.server.mcpserver import Context, MCPServer
 
 
 class CachingMCPServer(MCPServer):
-    list_tools_calls = 0
-    read_resource_calls = 0
-
     async def _handle_list_tools(self, ctx, params):
-        self.list_tools_calls += 1
         result = await super()._handle_list_tools(ctx, params)
         result.ttl_ms = 60_000
         result.cache_scope = "private"
         return result
-
-    async def _handle_read_resource(self, ctx, params):
-        self.read_resource_calls += 1
-        return await super()._handle_read_resource(ctx, params)
 
 
 server = CachingMCPServer("modern-subscriptions")
@@ -53,11 +45,6 @@ async def add_dynamic_tool(ctx: Context) -> str:
 
 
 @server.tool()
-def list_tools_call_count() -> int:
-    return server.list_tools_calls
-
-
-@server.tool()
 async def add_dynamic_app(ctx: Context) -> str:
     if "ui://component/dynamic" not in {
         str(resource.uri) for resource in await ctx.mcp_server.list_resources()
@@ -89,11 +76,6 @@ async def update_dynamic_app(ctx: Context) -> str:
     resource_version += 1
     await ctx.notify_resource_updated("ui://component/dynamic")
     return "updated"
-
-
-@server.tool()
-def read_resource_call_count() -> int:
-    return server.read_resource_calls
 
 
 if __name__ == "__main__":

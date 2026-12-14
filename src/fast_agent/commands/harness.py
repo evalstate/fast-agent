@@ -232,8 +232,8 @@ async def _render_status(agent: ToolAgent) -> str:
         return "No MCP servers are attached."
 
     lines = [
-        "| Server | Connected | Transport | Calls | Error |",
-        "| --- | --- | --- | ---: | --- |",
+        "| Server | Connected | Transport | Tool calls | Ops | Error |",
+        "| --- | --- | --- | ---: | ---: | --- |",
     ]
     for name, status in sorted(statuses.items()):
         connected = (
@@ -244,7 +244,7 @@ async def _render_status(agent: ToolAgent) -> str:
         error = _markdown_table_cell(status.error_message or "")
         lines.append(
             f"| {server_name} | {connected} | "
-            f"{transport} | {sum(status.call_counts.values())} | {error} |"
+            f"{transport} | {status.tool_call_count} | {status.operation_count} | {error} |"
         )
     return "\n".join(lines)
 
@@ -255,6 +255,7 @@ def _mcp_usage_text() -> str:
             "Usage:",
             "- /mcp list",
             "- /mcp status",
+            "- /mcp cache",
             "- /mcp attach <server_name>",
             (
                 "- /mcp connect <target> [--name <server>] [--auth <token>] "
@@ -334,6 +335,12 @@ async def _execute_mcp_command(agent: ToolAgent, arguments: str) -> str:
         raise AgentConfigError("Unsupported /mcp command", _mcp_usage_text())
 
     context, io = _command_context(agent)
+    if subcommand == "cache":
+        if remainder:
+            raise AgentConfigError("Invalid /mcp cache arguments", "Usage: /mcp cache")
+        outcome = await tools_handlers.handle_mcp_cache(context, agent_name=agent.name)
+        return _render_outcome(outcome, heading="mcp cache", io=io)
+
     manager = _mcp_manager(agent)
 
     if subcommand == "connect":

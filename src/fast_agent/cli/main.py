@@ -58,6 +58,7 @@ LAZY_SUBCOMMANDS: dict[str, str] = {
     "quickstart": "fast_agent.cli.commands.quickstart:app",
     "bootstrap": "fast_agent.cli.commands.quickstart:app",
     "demo": "fast_agent.cli.commands.demo:app",
+    "discover": "fast_agent.cli.commands.discover:app",
     "export": "fast_agent.cli.commands.export:app",
 }
 
@@ -70,6 +71,7 @@ LAZY_SUBCOMMAND_HELP: dict[str, str] = {
     "check": "Check and diagnose FastAgent configuration",
     "config": "Configure fast-agent settings interactively.",
     "demo": "Demo commands for UI features.",
+    "discover": "Discover MCP servers, skills, docs, agents, and registries from a URL or ARD search.",
     "export": "Export persisted session traces.",
     "go": "Run an interactive agent directly from the command line without creating an agent.py file",
     "local": "Connect directly to a running local llama.cpp server (shorthand for 'go --local')",

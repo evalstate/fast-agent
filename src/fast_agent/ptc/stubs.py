@@ -298,12 +298,9 @@ def _build_function(tool: Tool, python_name: str, typed_dict_names: set[str]) ->
     shown = _Renderer(definitions, "display")
 
     parameters: list[PtcParameter] = []
-    used_names: set[str] = set()
+    parameter_names = _parameter_names(properties)
     for schema_name, property_schema in properties.items():
-        parameter_name = _parameter_identifier(str(schema_name))
-        while parameter_name in used_names:
-            parameter_name = f"{parameter_name}_"
-        used_names.add(parameter_name)
+        parameter_name = parameter_names[str(schema_name)]
         is_required = schema_name in required_names
         # Optional parameters keep their exact schema type; only nullable ones accept None.
         annotation = checked.annotation(property_schema, path=parameter_name)
@@ -629,6 +626,20 @@ def _identifier(name: str) -> str:
     if identifier[0].isdigit():
         identifier = f"_{identifier}"
     return identifier
+
+
+def _parameter_names(properties: Mapping[str, Any]) -> dict[str, str]:
+    # Definition versions ignore property order. Reserve exact names first, then
+    # allocate aliases in a stable order without changing the displayed order.
+    names = {str(key): _parameter_identifier(str(key)) for key in properties}
+    used = {name for name, candidate in names.items() if name == candidate}
+    for name in sorted(names.keys() - used):
+        candidate = names[name]
+        while candidate in used:
+            candidate += "_"
+        names[name] = candidate
+        used.add(candidate)
+    return names
 
 
 def _parameter_identifier(name: str) -> str:

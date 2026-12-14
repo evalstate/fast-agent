@@ -252,7 +252,7 @@ def test_render_channel_summary_shows_distinct_post_response_modes() -> None:
     assert "GET (SSE)" in output
     assert "not observed" in output
     assert "POST (JSON)" in output
-    assert strip_ansi(output).count("     6     0     0") == 1
+    assert strip_ansi(output).count("     6     -     0") == 1
     assert "HEALTH" not in output
 
 
@@ -362,7 +362,7 @@ def test_render_modern_listen_channel_shows_notifications_without_ping() -> None
 
     assert "LISTEN (SSE)" in output
     assert "◀ LISTEN (SSE)" in strip_ansi(output)
-    assert "    1     0     3" in strip_ansi(output)
+    assert "    1     -     3" in strip_ansi(output)
     assert "notification" in output
     assert "ping" not in output
 

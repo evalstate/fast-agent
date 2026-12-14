@@ -204,7 +204,7 @@ class InstalledSkillEntry:
     provenance_summary: str = ""
     installed_detail: str | None = None
     installed_revision: str | None = None
-    source_origin: Literal["remote", "local", "mcp"] | None = None
+    source_origin: Literal["remote", "local", "mcp", "web"] | None = None
     resource_dirs: tuple[str, ...] = ()
     update_status: str | None = None
     update_detail: str | None = None

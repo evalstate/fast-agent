@@ -52,15 +52,16 @@ def _build_rich_session() -> tuple[SessionActivityStore, ActivityReducer]:
         state="connected",
         transport="stdio",
         tool_count=12,
-        call_count=5,
-        avg_latency_ms=44.0,
+        tool_call_count=5,
+        operation_count=7,
     )
     store.world.mcp_servers["jira"] = MCPServerHealth(
         server_name="jira",
         state="degraded",
         transport="http",
         tool_count=4,
-        call_count=1,
+        tool_call_count=1,
+        operation_count=1,
     )
     store.world.background_tasks["proc-1"] = BackgroundTaskSnapshot(
         task_id="proc-1",

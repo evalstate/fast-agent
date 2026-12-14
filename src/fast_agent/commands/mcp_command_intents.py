@@ -7,16 +7,20 @@ from typing import Literal
 
 from fast_agent.utils.text import strip_to_none
 
-McpTopLevelAction = Literal["list", "status", "attach", "connect", "disconnect", "reconnect"]
+McpTopLevelAction = Literal[
+    "list", "status", "cache", "attach", "connect", "disconnect", "reconnect", "discover"
+]
 McpServerNameAction = Literal["attach", "disconnect", "reconnect"]
 
 MCP_TOP_LEVEL_ACTIONS: tuple[McpTopLevelAction, ...] = (
     "list",
     "status",
+    "cache",
     "attach",
     "connect",
     "disconnect",
     "reconnect",
+    "discover",
 )
 MCP_SERVER_NAME_ACTIONS: tuple[McpServerNameAction, ...] = (
     "attach",
@@ -26,10 +30,12 @@ MCP_SERVER_NAME_ACTIONS: tuple[McpServerNameAction, ...] = (
 MCP_TOP_LEVEL_ACTION_DESCRIPTIONS: dict[str, str] = {
     "list": "List configured and attached MCP servers",
     "status": "Show detailed MCP server status",
+    "cache": "Inspect local MCP tool catalog caches (read-only)",
     "attach": "Attach a configured MCP server",
     "connect": "Connect an ad-hoc MCP target",
     "disconnect": "Disconnect an attached MCP server",
     "reconnect": "Reconnect an attached MCP server",
+    "discover": "Discover remote MCP servers from websites and ARD registries",
 }
 
 

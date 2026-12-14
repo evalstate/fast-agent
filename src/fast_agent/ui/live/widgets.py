@@ -5310,7 +5310,9 @@ def render_header_line(
     if world.mcp_servers and tier in ("m", "l"):
         out.append(" · mcp ", style=resolve_style("muted"))
         for srv in list(world.mcp_servers.values())[:6]:
-            dot_slot = "role.assistant" if srv.state == "connected" else "state.attention"
+            dot_slot = (
+                "role.assistant" if srv.state in ("connected", "on-demand") else "state.attention"
+            )
             out.append(g.done_dot, style=resolve_style(dot_slot))
 
     if world.context_used_pct is not None and tier in ("m", "l"):

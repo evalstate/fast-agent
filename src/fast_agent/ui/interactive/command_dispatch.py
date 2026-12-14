@@ -22,6 +22,7 @@ from fast_agent.command_actions.config import normalize_plugin_command_name
 from fast_agent.commands.handlers import a2a as a2a_handlers
 from fast_agent.commands.handlers import agent_cards as agent_card_handlers
 from fast_agent.commands.handlers import compact as compact_handlers
+from fast_agent.commands.handlers import discover as discover_handlers
 from fast_agent.commands.handlers import history as history_handlers
 from fast_agent.commands.handlers import prompts as prompt_handlers
 from fast_agent.commands.handlers import session_export as session_export_handlers
@@ -54,6 +55,7 @@ from fast_agent.ui.command_payloads import (
     CommandPayload,
     CompactCommand,
     CreateSessionCommand,
+    DiscoverCommand,
     ExportSessionCommand,
     ForkSessionCommand,
     HashAgentCommand,
@@ -524,6 +526,30 @@ async def _dispatch_a2a_payload(
         )
         result.available_agents_set = set(result.available_agents)
     return result
+
+
+async def _dispatch_discover_payload(
+    payload: CommandPayload,
+    req: _DispatchRequest,
+) -> DispatchResult | None:
+    if not isinstance(payload, DiscoverCommand):
+        return None
+    if payload.error:
+        error_outcome = CommandOutcome()
+        error_outcome.add_message(payload.error, channel="error", right_info="discover")
+        await emit_command_outcome(req.command_context(), error_outcome)
+        return DispatchResult(handled=True)
+
+    handler = partial(
+        discover_handlers.handle_discover_command,
+        agent_name=req.agent,
+        argument=payload.argument,
+        preset_kind=payload.preset_kind,
+        authority="human_interactive",
+        manager=req.prompt_provider,
+    )
+    outcome = await req.run_handler(handler)
+    return DispatchResult(handled=True, buffer_prefill=outcome.buffer_prefill)
 
 
 async def _dispatch_image_gen_payload(
@@ -1437,6 +1463,7 @@ _PAYLOAD_DISPATCHERS: tuple[_PayloadDispatcher, ...] = (
     _dispatch_plugin_command_payload,
     _dispatch_local_ui_payload,
     _dispatch_prompt_payload,
+    _dispatch_discover_payload,
     _dispatch_catalog_payload,
     _dispatch_a2a_payload,
     _dispatch_image_gen_payload,

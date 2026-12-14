@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from fast_agent.mcp.definition_tags import ServerToolCacheState
 from fast_agent.mcp.events_subscriptions import EventDescriptor, EventSubscription
 from fast_agent.mcp.mcp_aggregator import ServerStatus
 from fast_agent.ui.live.command_io import LiveCommandIO, dispatch_live_slash_command
+from fast_agent.ui.live.mcp_cache_sheet import McpCacheSheet
 from fast_agent.ui.live.model import SessionActivityStore
 from fast_agent.ui.live.picker_sheets import EventsPickerSheet, McpServerSheet
-from fast_agent.ui.live.sheet_host import KeyEvent, TextEvent
+from fast_agent.ui.live.sheet_host import KeyEvent, TextEvent, layout_frame
 from fast_agent.ui.live.slash_policy import classify_live_slash_input
 from fast_agent.ui.sheet_hints import format_hints_plain
 
@@ -160,6 +163,7 @@ class _FakeProvider:
         "/tools ptc",
         "/tools cache",
         "/tools cache status",
+        "/mcp cache refresh",
         "/skills help",
         "/skills --help",
         "/skills -h",
@@ -192,6 +196,7 @@ def test_text_printing_commands_are_deferred_mid_turn(cmd: str) -> None:
         "/mcp",
         "/mcp status",
         "/mcp list",
+        "/mcp cache",
         "/events",
         "/events select",
         "/tools",
@@ -463,6 +468,56 @@ async def test_mcp_command_opens_sheet_mid_turn_instead_of_printing(cmd: str) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("turn_active", [False, True])
+async def test_mcp_cache_sheet_reads_local_snapshot_without_printing(turn_active: bool) -> None:
+    state = ServerToolCacheState(
+        server_name="github",
+        tool_count=3,
+        last_decision="Reused the attached catalog for the first model step; no list required",
+        model_reuses=1,
+    )
+    opened: list[McpCacheSheet] = []
+
+    async def _run_sheet(sheet: McpCacheSheet) -> None:
+        opened.append(sheet)
+
+    agent = SimpleNamespace(aggregator=SimpleNamespace(get_tool_cache_states=lambda: [state]))
+    provider = _FakeProvider({"dev": agent})
+    store = SessionActivityStore()
+    io = LiveCommandIO(store=store, agent_name="dev", run_sheet_callback=_run_sheet)
+    res = await dispatch_live_slash_command(
+        "/mcp cache",
+        prompt_provider=provider,
+        current_agent="dev",
+        available_agents=["dev"],
+        io=io,
+        store=store,
+        is_turn_active=turn_active,
+    )
+
+    assert res.handled
+    assert io.emitted_messages == []
+    assert len(opened) == 1
+    sheet = opened[0]
+    assert isinstance(sheet, McpCacheSheet)
+
+    def rendered(*, rows: int) -> str:
+        return "\n".join(line.plain for line, _ in layout_frame(sheet.frame(cols=40), 40, rows))
+
+    report = rendered(rows=30)
+    assert "github" in report
+    assert "policy: per connection" in report
+    assert "model reuses: 1" in report
+    assert "no list required" in report  # The decision wraps rather than being cropped.
+    assert "/tools cache" in report
+    assert sheet.handle(KeyEvent("ctrl_r")) is None
+    sheet.handle(KeyEvent("end"))
+    assert "refreshes=0" in rendered(rows=6)
+    step = sheet.handle(KeyEvent("escape"))
+    assert step is not None and step.done
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cmd", ["/events", "/events select"])
 async def test_events_command_opens_sheet_mid_turn_instead_of_printing(cmd: str) -> None:
     store = SessionActivityStore()
@@ -505,6 +560,7 @@ async def test_events_command_opens_sheet_mid_turn_instead_of_printing(cmd: str)
     "cmd",
     [
         "/mcp",
+        "/mcp cache",
         "/events",
         "/tools",
         "/skills",

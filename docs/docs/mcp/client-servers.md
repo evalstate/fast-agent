@@ -169,6 +169,7 @@ not accept this setting.
 
 - `/mcp list` lists attached servers and configured servers that remain detached.
 - `/mcp status` shows detailed protocol, transport, health, activity, and capability status.
+- `/mcp cache` shows the local tool catalog policy, age, TTL, reuse counts and last decision per server. Opening it does not contact the servers.
 - `/mcp attach <name>` attaches the named configured registry entry.
 - `/mcp connect <target>` connects an ad-hoc target.
 - `/connect <name|target>` attaches a configured name or connects an ad-hoc target.
@@ -178,6 +179,98 @@ not accept this setting.
 In the terminal and ACP, bare `/mcp` is a shortcut for detailed status. Both
 surfaces expose `/mcp list` for inventory and top-level `/connect` for
 configured names and ad-hoc targets.
+
+### Tool catalog reuse
+
+By default, fast-agent calls `tools/list` once on connection and keeps the
+catalog across user turns. It still rebuilds the tools it presents to the
+model on each step so local changes, new attachments, and disconnects are visible.
+
+- **Per connection:** by default, fast-agent reuses complete listings with
+  no TTL or `ttlMs: 0` until the connection ends or the catalog is invalidated.
+  Replacing the MCP client triggers a fresh listing, even if the server name
+  stays the same. This policy doesn't reuse listings across temporary clients.
+  If a server changes its tools without sending notifications, use
+  `/tools cache refresh [server]` to pick up the changes.
+- **TTL:** a positive `ttlMs` allows reuse until expiry, even across turns.
+  Restoring a persisted listing doesn't restart the timer. Tags identify
+  definitions; they don't extend an explicit TTL.
+- **Every step:** partial listings, request-scoped authorization and cache
+  bypass always require fresh checks. A manually selected `ttl` mode with
+  no TTL also checks each step.
+- **Optimistic:** a complete legacy list-tagged snapshot without a TTL, or an
+  explicitly selected optimistic policy, can be reused across turns until
+  invalidated.
+
+Notifications, reconnection, stale-definition recovery and
+`/tools cache refresh [server]` can replace a catalog mid-turn. This affects
+future preparations, not the tags pinned to a call already awaiting approval.
+`/tools cache clear [server]` removes persisted entries, not the active catalog.
+`/mcp cache` shows local reuse, not the number of HTTP requests. Use `/mcp`
+activity for transport diagnostics.
+
+### Configuring zero-TTL tool checks
+
+For explicit `ttlMs: 0`, choose how often to fetch the tool list:
+
+- `connection` (default): list on connect and reuse across turns, like a
+  legacy server without TTL hints. Unannounced changes may go unnoticed
+  until you run `/tools cache refresh [server]` or reconnect.
+- `turn`: once at the start of each user turn, not after every tool call.
+- `step`: before each model step. Choose this for dynamic catalogs to follow
+  the server's immediate-staleness hint.
+
+Set the policy for a single server or under `mcp.defaults` for all servers:
+
+```yaml
+mcp:
+  defaults:
+    zero_ttl_policy: connection
+  servers:
+    dynamic:
+      target: "https://example.com/mcp"
+      zero_ttl_policy: step
+```
+
+These overrides only affect in-memory reuse of complete zero-TTL listings.
+They don't change positive TTLs, legacy servers without TTLs, request-scoped
+authorization or cache bypass. Notifications, manual refreshes and
+invalidation still take effect mid-turn.
+
+Use `/mcp` → **Connection** to check the effective policy alongside the
+server's original `ttlMs`. **Activity** shows tag coverage and stale-call
+counts.
+
+### When tools change during a conversation
+
+Direct tools use the new list on the next model request. With programmatic
+tool calling, fast-agent compares the latest catalog with the definitions
+already shown to the model. Opening `/tools` or refreshing a catalog doesn't
+itself show anything to the model.
+
+| In the model's context | Latest catalog | Next model step |
+| --- | --- | --- |
+| Never shown | New, changed or removed searchable function | No individual notice; the source roster may change |
+| Never shown | New non-searchable function | Include upfront or announce once as a late definition |
+| Current definition | Unchanged | Nothing |
+| Older definition | Changed | Supply the replacement Python stub |
+| Previously shown | Gone | Name the removed function |
+| Removal announced | Still gone | Nothing |
+| Removal announced | Back, even at the old version | Supply the available definition again |
+
+Updates and removals share a `<fastagent:tool-changes>` block on the next
+user or tool-result message. Earlier messages aren't edited. Only the latest
+state matters: changing a definition and reverting it before the next model
+step needs no notice. A `^tool:` mention or visible `search_tools()` result
+can supply a definition; a discarded search, a call count or an entry in
+`/tools` cannot. After compaction, only retained evidence and the current
+sandbox description count.
+
+The prototype checks the tool's local definition (including input and output
+schemas) and optional `Tool._meta["io.modelcontextprotocol/primitiveTag"]`.
+Changing that per-tool tag alone counts as a revision; changing a list tag
+doesn't. Tags don't extend a TTL. This extension is experimental, not a
+requirement for MCP servers.
 
 ## AgentCard runtime MCP connections (`mcp_connect`)
 

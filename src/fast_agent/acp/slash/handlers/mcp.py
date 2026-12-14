@@ -124,6 +124,7 @@ def _mcp_usage_text(heading: str) -> str:
         "Usage:\n"
         "- /mcp list\n"
         "- /mcp status\n"
+        "- /mcp cache\n"
         "- /mcp attach <server_name>\n"
         "- /mcp connect <target> [--name <server>] [--auth <token>] [--timeout <seconds>] "
         "[--protocol auto|modern|legacy] "
@@ -361,6 +362,24 @@ async def _handle_mcp_status_command(
     return f"{heading}\n\n```text\n{rendered}\n```"
 
 
+async def _handle_mcp_cache_command(
+    handler: "SlashCommandHandler",
+    *,
+    heading: str,
+    ctx,
+    io: "ACPCommandIO",
+    manager,
+    tokens: list[str],
+) -> str:
+    from fast_agent.commands.handlers.tools import handle_mcp_cache
+
+    intent = parse_mcp_no_args_tokens(tokens, usage="Usage: /mcp cache")
+    if intent.error:
+        return f"{heading}\n\n{intent.error}"
+    outcome = await handle_mcp_cache(ctx, agent_name=handler.current_agent_name)
+    return handler._format_outcome_as_markdown(outcome, "mcp cache", io=io)
+
+
 async def _handle_mcp_attach_command(
     handler: "SlashCommandHandler",
     *,
@@ -551,12 +570,45 @@ async def _handle_mcp_reconnect_command(
     return handler._format_outcome_as_markdown(outcome, heading, io=io)
 
 
+async def _handle_mcp_discover_command(
+    handler: "SlashCommandHandler",
+    *,
+    heading: str,
+    ctx,
+    io: "ACPCommandIO",
+    manager,
+    tokens: list[str],
+    remainder: str | None = None,
+) -> str:
+    from fast_agent.commands.handlers import discover as discover_handlers
+
+    arg_text = remainder if remainder is not None else " ".join(tokens[1:]).strip()
+    outcome = await discover_handlers.handle_discover_command(
+        ctx,
+        agent_name=handler.current_agent_name,
+        argument=arg_text or None,
+        preset_kind="mcp",
+        authority="configured_only",
+        manager=manager,
+    )
+    if outcome.buffer_prefill:
+        outcome.add_message(
+            f"Command produced draft text:\n\n```text\n{outcome.buffer_prefill}\n```",
+            render_markdown=True,
+        )
+    if outcome.requires_refresh and handler._acp_context is not None:
+        await handler._acp_context.send_available_commands_update()
+    return handler._format_outcome_as_markdown(outcome, heading, io=io)
+
+
 _MCP_COMMAND_HANDLERS: dict[str, "_McpCommandHandler"] = {
     "list": _handle_mcp_list_command,
     "status": _handle_mcp_status_command,
+    "cache": _handle_mcp_cache_command,
     "attach": _handle_mcp_attach_command,
     "disconnect": _handle_mcp_disconnect_command,
     "reconnect": _handle_mcp_reconnect_command,
+    "discover": _handle_mcp_discover_command,
 }
 if set(_MCP_COMMAND_HANDLERS) | {"connect"} != set(MCP_TOP_LEVEL_ACTIONS):
     raise RuntimeError("ACP MCP handlers do not match shared MCP actions")
@@ -583,6 +635,16 @@ async def handle_mcp(handler: "SlashCommandHandler", arguments: str | None = Non
             ctx=ctx,
             io=io,
             manager=manager,
+            remainder=remainder,
+        )
+    if subcmd == "discover":
+        return await _handle_mcp_discover_command(
+            handler,
+            heading=heading,
+            ctx=ctx,
+            io=io,
+            manager=manager,
+            tokens=["discover"],
             remainder=remainder,
         )
 

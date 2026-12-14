@@ -61,6 +61,10 @@ class SandboxStore:
     def __len__(self) -> int:
         return len(self._values)
 
+    def keys(self) -> tuple[str, ...]:
+        """Snapshot the stored names without reading or measuring their values."""
+        return tuple(self._values)
+
     def functions(self) -> dict[str, Any]:
         return {"store": self._store, "load": self._load, "stored": self._stored}
 

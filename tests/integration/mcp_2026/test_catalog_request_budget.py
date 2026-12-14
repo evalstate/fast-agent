@@ -1,0 +1,700 @@
+"""Count JSON-RPC requests after both fast-agent and SDK caching.
+
+The HTTP peer has one tool, no app resources and no subscriptions. A passthrough
+tool turn makes two model requests (call, then answer) and executes one tool.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections import Counter
+from functools import partial
+from typing import TYPE_CHECKING, Any, Literal
+
+import httpx2
+import pytest
+from mcp_types import LATEST_PROTOCOL_VERSION, CallToolRequest, CallToolRequestParams
+
+from fast_agent.agents.agent_types import AgentConfig
+from fast_agent.agents.mcp_agent import McpAgent
+from fast_agent.commands.harness import execute_harness_command
+from fast_agent.config import MCPServerSettings, MCPSettings, Settings
+from fast_agent.config.shell import ProgrammaticToolCallingSettings
+from fast_agent.context import Context
+from fast_agent.llm.internal.passthrough import PassthroughLLM
+from fast_agent.llm.internal.playback import PlaybackLLM
+from fast_agent.mcp.prompt import Prompt
+from fast_agent.mcp_server_registry import ServerRegistry
+from fast_agent.types import RequestParams
+from fast_agent.types.llm_stop_reason import LlmStopReason
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from fast_agent.mcp.server_declaration import ZeroTtlPolicy
+    from fast_agent.types import PromptMessageExtended
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+PING = "***CALL_TOOL demo__ping {}"
+PRIMITIVE_TAG = "io.modelcontextprotocol/primitiveTag"
+
+
+class CatalogPeer:
+    """Respond to serialized requests, without mocking the agent, aggregator or SDK."""
+
+    def __init__(self, home: Path) -> None:
+        self.home = home
+        self.ttl_ms: int | None = 60_000
+        self.tag: str | None = None
+        self.list_tag: str | None = None
+        self.tool_name = "ping"
+        self.tools: list[dict[str, Any]] | None = None
+        self.stale_behavior: Literal["accepted", "rejected", "ignore"] = "accepted"
+        self.fail_next_list = False
+        self.output_schema: dict[str, Any] | None = None
+        self.structured_content: dict[str, Any] | None = None
+        self.methods: list[str] = []
+        self.calls: list[dict[str, Any]] = []
+        self.call_headers: list[httpx2.Headers] = []
+
+    @property
+    def call_tags(self) -> list[str | None]:
+        return [p.get("_meta", {}).get(PRIMITIVE_TAG) for p in self.calls]
+
+    @property
+    def known_tags(self) -> list[dict[str, str] | None]:
+        return [p.get("_meta", {}).get("io.modelcontextprotocol/knownTags") for p in self.calls]
+
+    async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return httpx2.Response(405)
+        payload = json.loads(request.content)
+        method = payload["method"]
+        self.methods.append(method)
+        if method == "notifications/initialized":
+            return httpx2.Response(202)
+
+        envelope = {"jsonrpc": "2.0", "id": payload["id"]}
+        capabilities = {"tools": {}, "resources": {}}
+        result: dict[str, Any] = {}
+        if self.ttl_ms is not None:
+            result["resultType"] = "complete"
+            if method != "tools/call":
+                result.update(ttlMs=self.ttl_ms, cacheScope="private")
+
+        match method:
+            case "initialize":
+                result.update(
+                    protocolVersion="2025-11-25",
+                    serverInfo={"name": "catalog", "version": "1"},
+                    capabilities=capabilities,
+                )
+            case "server/discover":
+                result.update(
+                    supportedVersions=[LATEST_PROTOCOL_VERSION], capabilities=capabilities
+                )
+            case "resources/list":
+                result["resources"] = []
+            case "tools/list":
+                if self.fail_next_list:
+                    self.fail_next_list = False
+                    error = {"code": -32603, "message": "Catalog temporarily unavailable"}
+                    return httpx2.Response(200, json={**envelope, "error": error})
+                list_tag = self.list_tag or (f"list-{self.tag}" if self.tag else None)
+                if self.tools is not None:
+                    result["tools"] = [dict(t) for t in self.tools]
+                    if list_tag:
+                        result["_meta"] = {"io.modelcontextprotocol/tag": list_tag}
+                else:
+                    tool: dict[str, Any] = {
+                        "name": self.tool_name,
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"q": {"type": "string", "x-mcp-header": "Query"}},
+                        },
+                    }
+                    if self.output_schema:
+                        tool["outputSchema"] = self.output_schema
+                    if self.tag:
+                        # Current experimental list and primitive tags, not the proposed wire format.
+                        result["_meta"] = {"io.modelcontextprotocol/tag": list_tag}
+                        tool["_meta"] = {PRIMITIVE_TAG: self.tag}
+                    result["tools"] = [tool]
+            case "tools/call":
+                params = payload["params"]
+                if self.tools is not None:
+                    tool_by_name = {t["name"]: t for t in self.tools}
+                    assert params["name"] in tool_by_name
+                    expected_tag = tool_by_name[params["name"]].get("_meta", {}).get(PRIMITIVE_TAG)
+                else:
+                    assert params["name"] == self.tool_name
+                    expected_tag = self.tag
+                self.calls.append(params)
+                self.call_headers.append(request.headers)
+                tag = params.get("_meta", {}).get(PRIMITIVE_TAG)
+                list_tag = self.list_tag or (f"list-{self.tag}" if self.tag else None)
+                if tag != expected_tag and self.stale_behavior != "ignore":
+                    stale = {"tools/list": list_tag}
+                    if self.stale_behavior == "rejected":
+                        error = {
+                            "code": -32987,
+                            "message": "Stale definitions",
+                            "data": {"staleTags": stale},
+                        }
+                        return httpx2.Response(200, json={**envelope, "error": error})
+                    result["_meta"] = {"io.modelcontextprotocol/staleTags": stale}
+                result["content"] = [{"type": "text", "text": "pong"}]
+                if self.structured_content is not None:
+                    result["structuredContent"] = self.structured_content
+            case _:
+                pytest.fail(f"Unexpected MCP request: {method}")
+
+        return httpx2.Response(200, json={**envelope, "result": result})
+
+    def agent(
+        self,
+        *,
+        bypass: bool = False,
+        ptc: bool = False,
+        ptc_search_forced: bool = False,
+        zero_ttl_policy: ZeroTtlPolicy | None = None,
+    ) -> McpAgent:
+        server = MCPServerSettings(
+            transport="http",
+            url="https://catalog.invalid/mcp",
+            protocol_mode="legacy" if self.ttl_ms is None else "modern",
+            definition_cache=not bypass,
+        )
+        if zero_ttl_policy is not None:
+            server.zero_ttl_policy = zero_ttl_policy
+        settings = Settings(
+            home=str(self.home),
+            mcp=MCPSettings(servers={"demo": server}),
+            ptc=ProgrammaticToolCallingSettings(enabled=ptc),
+        )
+        context = Context(config=settings, server_registry=ServerRegistry(config=settings))
+        context.ptc_search_forced = ptc_search_forced
+        agent = McpAgent(AgentConfig("probe", servers=["demo"]), context=context)
+        agent._llm = PassthroughLLM()
+        return agent
+
+
+@pytest.fixture
+def peer(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> CatalogPeer:
+    peer = CatalogPeer(tmp_path)
+    client = partial(httpx2.AsyncClient, transport=httpx2.MockTransport(peer))
+    monkeypatch.setattr(httpx2, "AsyncClient", client)
+    return peer
+
+
+@pytest.mark.parametrize(
+    ("ttl_ms", "bypass", "tool_lists", "resource_lists"),
+    [
+        pytest.param(None, False, 1, 1, id="legacy-connection"),
+        pytest.param(60_000, False, 1, 1, id="within-ttl"),
+        pytest.param(0, False, 1, 1, id="zero-ttl"),
+        pytest.param(60_000, True, 5, 5, id="bypass"),
+    ],
+)
+async def test_two_tool_turns(
+    peer: CatalogPeer, ttl_ms: int | None, bypass: bool, tool_lists: int, resource_lists: int
+) -> None:
+    peer.ttl_ms = ttl_ms
+    negotiation = (
+        {"initialize": 1, "notifications/initialized": 1}
+        if ttl_ms is None
+        else {"server/discover": 1}
+    )
+    async with peer.agent(bypass=bypass) as agent:
+        assert Counter(peer.methods) == {**negotiation, "tools/list": 1, "resources/list": 1}
+        for _ in range(2):
+            assert await agent.send(PING) == "pong"
+        before = peer.methods.copy()
+        assert "demo" in await execute_harness_command(agent, "/mcp cache")
+        assert peer.methods == before
+    assert Counter(peer.methods) == {
+        **negotiation,
+        "tools/list": tool_lists,
+        "resources/list": resource_lists,
+        "tools/call": 2,
+    }
+
+
+@pytest.mark.skipif(os.name != "posix", reason="PTC requires POSIX")
+@pytest.mark.parametrize(
+    ("ttl_ms", "policy"), [(None, None), (0, None), (60_000, None), (0, "step")]
+)
+async def test_nested_ptc_calls_do_not_relist(
+    peer: CatalogPeer, ttl_ms: int | None, policy: ZeroTtlPolicy | None
+) -> None:
+    peer.ttl_ms = ttl_ms
+    async with peer.agent(ptc=True, zero_ttl_policy=policy) as agent:
+        peer.methods.clear()
+        code = "print(await demo__ping())\nprint(await demo__ping())"
+        answer = await agent.send("***CALL_TOOL exec_sandbox " + json.dumps({"code": code}))
+        assert answer.count("pong") == 2
+        if policy == "step":
+            assert peer.methods == [
+                "tools/list",
+                "resources/list",
+                "tools/call",
+                "tools/call",
+                "tools/list",
+            ]
+        else:
+            assert peer.methods == ["tools/call", "tools/call"]
+
+
+@pytest.mark.parametrize(
+    "ptc",
+    [
+        False,
+        pytest.param(
+            True, marks=pytest.mark.skipif(os.name != "posix", reason="PTC requires POSIX")
+        ),
+    ],
+    ids=["direct", "ptc"],
+)
+async def test_refresh_during_generation_keeps_advertised_tag(peer: CatalogPeer, ptc: bool) -> None:
+    peer.tag = "v1"
+    peer.stale_behavior = "ignore"  # This server still honors v1 calls.
+
+    class RefreshingModel(PassthroughLLM):
+        async def generate(self, *args: Any, **kwargs: Any) -> PromptMessageExtended:
+            reply = await super().generate(*args, **kwargs)
+            if reply.tool_calls:
+                # The call is already authored, but has not reached the tool runner.
+                peer.tag = "v2"
+                await execute_harness_command(agent, "/tools cache refresh demo")
+            return reply
+
+    async with peer.agent(ptc=ptc) as agent:
+        peer.methods.clear()
+        agent._llm = RefreshingModel()
+        command = (
+            """***CALL_TOOL exec_sandbox {"code":"await demo__ping(q='original')"}"""
+            if ptc
+            else '***CALL_TOOL demo__ping {"q":"original"}'
+        )
+        assert "pong" in await agent.send(command)
+        assert peer.methods == ["tools/list", "resources/list", "tools/call"]
+        assert peer.calls[0]["arguments"] == {"q": "original"}
+        assert peer.call_tags == ["v1"]
+        assert peer.known_tags == [{"tools/list": "list-v1"}]
+        assert agent.aggregator.get_tool_cache_states()[0].list_tag == "list-v2"
+        # The next model step gets the new definition, without rewriting the
+        # original call or waiting for another user turn. Direct tools are relisted.
+        result_message = next(m for m in agent.message_history if m.tool_results)
+        assert ("<fastagent:tool-changes>" in (result_message.all_text() or "")) is ptc
+        assert "<fastagent:tool-changes>" not in await agent.send("continue")
+        assert peer.methods == ["tools/list", "resources/list", "tools/call"]
+
+
+async def test_long_turn_and_standalone_execution_share_connection_catalog(
+    peer: CatalogPeer,
+) -> None:
+    peer.ttl_ms = None
+    # Reproduce 38 tool rounds plus the final response, not 39 direct list calls.
+    script = [
+        Prompt.assistant(
+            "ping",
+            stop_reason=LlmStopReason.TOOL_USE,
+            tool_calls={str(i): CallToolRequest(params=CallToolRequestParams(name="demo__ping"))},
+        )
+        for i in range(39)
+    ]
+    playback = PlaybackLLM()
+    await playback.generate(
+        [*script[:38], Prompt.assistant("done", stop_reason=LlmStopReason.END_TURN)]
+    )
+    async with peer.agent() as agent:
+        agent._llm = playback
+        assert await agent.send("start", request_params=RequestParams(max_iterations=40)) == "done"
+        assert Counter(peer.methods) == {
+            "initialize": 1,
+            "notifications/initialized": 1,
+            "tools/list": 1,
+            "resources/list": 1,
+            "tools/call": 38,
+        }
+        peer.methods.clear()
+        await agent.run_tools(script[-1])
+        assert peer.methods == ["tools/call"]
+
+
+async def test_explicit_refresh_replaces_the_connection_catalog_once(peer: CatalogPeer) -> None:
+    peer.ttl_ms = None
+    async with peer.agent() as agent:
+        peer.methods.clear()
+        peer.tool_name = "updated"
+        assert [t.name for t in (await agent.list_tools()).tools] == ["demo__ping"]
+        await execute_harness_command(agent, "/tools cache refresh demo")
+        assert [t.name for t in (await agent.list_tools()).tools] == ["demo__updated"]
+        for _ in range(2):
+            assert await agent.send("***CALL_TOOL demo__updated {}") == "pong"
+        assert peer.methods == ["tools/list", "resources/list", "tools/call", "tools/call"]
+
+
+@pytest.mark.parametrize(
+    ("ttl_ms", "tag", "bypass"),
+    [
+        pytest.param(0, "v1", False, id="zero-ttl-tagged"),
+        pytest.param(None, None, False, id="legacy-untagged"),
+        pytest.param(60_000, "v1", True, id="cache-disabled"),
+    ],
+)
+async def test_new_connection_requires_fresh_listing(
+    peer: CatalogPeer, ttl_ms: int | None, tag: str | None, bypass: bool
+) -> None:
+    peer.ttl_ms, peer.tag = ttl_ms, tag
+    for _ in range(2):
+        peer.methods.clear()
+        async with peer.agent(bypass=bypass):
+            assert peer.methods.count("tools/list") == 1
+    assert not (peer.home / "cache" / "mcp-tools").exists()
+
+
+@pytest.mark.parametrize("stale", ["unchanged", "accepted", "rejected"])
+async def test_persisted_catalog_on_fresh_connection(peer: CatalogPeer, stale: str) -> None:
+    peer.tag = "v1"
+    async with peer.agent() as cold:
+        assert await cold.send(PING) == "pong"
+        assert peer.methods == ["server/discover", "tools/list", "resources/list", "tools/call"]
+    peer.methods.clear()
+    if stale != "unchanged":
+        peer.tag = "v2"
+        peer.stale_behavior = "rejected" if stale == "rejected" else "accepted"
+
+    # New context, registry, agent, and SDK client. Only the cache directory survives.
+    async with peer.agent() as warm:
+        assert peer.methods == ["server/discover", "resources/list"]
+        peer.methods.clear()
+        first = await warm.send(PING)
+        if stale == "rejected":
+            assert "refreshed" in first.lower()
+        else:
+            assert first == "pong"
+        expected = ["tools/call"]
+        if stale != "unchanged":
+            expected.extend(["tools/list", "resources/list"])
+        assert peer.methods == expected
+        assert peer.call_tags == ["v1", "v1"]
+        assert peer.known_tags == [{"tools/list": "list-v1"}] * 2
+
+        # Only an explicit new user request should perform another invocation.
+        peer.methods.clear()
+        assert await warm.send(PING) == "pong"
+        assert peer.methods == ["tools/call"]
+        assert peer.call_tags[-1] == peer.tag
+
+    if stale != "unchanged":
+        # Verify the replacement reached disk, not just this agent's memory.
+        peer.methods.clear()
+        async with peer.agent() as next_agent:
+            assert await next_agent.send(PING) == "pong"
+            assert peer.methods == ["server/discover", "resources/list", "tools/call"]
+            assert peer.call_tags[-1] == "v2"
+            assert peer.known_tags[-1] == {"tools/list": "list-v2"}
+
+
+async def test_dropped_tags_remove_persisted_listing(peer: CatalogPeer) -> None:
+    peer.tag = "v1"
+    async with peer.agent():
+        pass
+    peer.methods.clear()
+    async with peer.agent() as agent:
+        assert "tools/list" not in peer.methods
+        peer.tag = None
+        await execute_harness_command(agent, "/tools cache refresh demo")
+        assert await agent.send(PING) == "pong"
+        assert peer.call_tags == [None]
+        assert not list((peer.home / "cache" / "mcp-tools").glob("*.json"))
+    peer.methods.clear()
+    async with peer.agent():
+        assert peer.methods == ["server/discover", "tools/list", "resources/list"]
+
+
+async def test_hydrated_schema_mirrors_headers_and_validates_output_without_relist(
+    peer: CatalogPeer,
+) -> None:
+    peer.tag = "v1"
+    peer.output_schema = {"type": "object", "required": ["count"]}
+    async with peer.agent():
+        pass
+    peer.methods.clear()
+    async with peer.agent() as warm:
+        peer.structured_content = {"count": 3}
+        assert not (await warm.call_tool("demo__ping", {"q": "demo"})).is_error
+        assert peer.call_headers[0]["Mcp-Param-Query"] == "demo"
+        peer.structured_content = {}
+        bad = await warm.call_tool("demo__ping", {})
+        assert bad.is_error
+        assert "count" in str(bad.content)
+        assert peer.methods == ["server/discover", "resources/list", "tools/call", "tools/call"]
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_failed_stale_refresh_retries_listing_not_invocation(
+    peer: CatalogPeer, rejected: bool
+) -> None:
+    peer.tag = "v1"
+    async with peer.agent() as agent:
+        peer.methods.clear()
+        peer.tag = "v2"
+        peer.stale_behavior = "rejected" if rejected else "accepted"
+        peer.fail_next_list = True
+        result = await agent.call_tool("demo__ping", {})
+        assert result.is_error == rejected
+        if rejected:
+            assert "failed" in str(result.content)
+            assert "have been refreshed" not in str(result.content)
+        assert agent.aggregator.get_tool_cache_states()[0].list_tag == "list-v1"
+        assert peer.methods == ["tools/call", "tools/list"]
+        peer.methods.clear()
+        assert await agent.send(PING) == "pong"
+        assert peer.methods == ["tools/list", "resources/list", "tools/call"]
+        assert peer.call_tags == ["v1", "v2"]
+
+
+def _tool_def(
+    name: str,
+    desc: str = "Original ping",
+    *,
+    param: str = "q",
+    ptype: str = "string",
+    req: bool = False,
+    tag: str | None = None,
+) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "object", "properties": {param: {"type": ptype}}}
+    if req:
+        schema["required"] = [param]
+    meta = {"_meta": {PRIMITIVE_TAG: tag}} if tag is not None else {}
+    return {"name": name, "description": desc, "inputSchema": schema, **meta}
+
+
+def _sandbox_cmd(code: str) -> str:
+    return "***CALL_TOOL exec_sandbox " + json.dumps({"code": code})
+
+
+def _changes_block(agent: McpAgent, reply: str) -> str | None:
+    pattern = r"<fastagent:tool-changes>.*?</fastagent:tool-changes>"
+    m_reply = re.search(pattern, reply, flags=re.DOTALL)
+    last_user = [m for m in agent.message_history if m.role == "user"][-1].all_text()
+    m_hist = re.search(pattern, last_user, flags=re.DOTALL)
+    block = m_reply.group(0) if m_reply else None
+    assert block == (m_hist.group(0) if m_hist else None)
+    return block
+
+
+async def _surface_state(agent: McpAgent) -> dict[str, tuple[bool, bool, str | None]]:
+    surface = await agent.cached_tool_surface()
+    return {
+        tool.python_name: (tool.seen, tool.changed, tool.stub)
+        for tool in surface.programmatic_functions()
+        if tool.python_name is not None
+    }
+
+
+@pytest.mark.skipif(os.name != "posix", reason="PTC requires POSIX")
+@pytest.mark.parametrize(
+    ("ttl_ms", "updated_ping", "expect_notice", "call_code"),
+    [
+        pytest.param(60_000, _tool_def("ping", tag="p2"), True, "demo__ping(q='a')", id="tag-only"),
+        pytest.param(
+            60_000,
+            _tool_def("ping", "Revised", tag="p1"),
+            True,
+            "demo__ping(q='a')",
+            id="reused-tag",
+        ),
+        pytest.param(
+            None, _tool_def("ping", "Clarified"), True, "demo__ping(q='a')", id="untagged-desc"
+        ),
+        pytest.param(
+            None,
+            _tool_def("ping", param="n", ptype="integer", req=True),
+            True,
+            "demo__ping(n=2)",
+            id="untagged-sig",
+        ),
+        pytest.param(
+            60_000, _tool_def("ping", tag="p1"), False, "demo__ping(q='a')", id="list-tag-churn"
+        ),
+    ],
+)
+async def test_ptc_seen_tool_change_notice(
+    peer: CatalogPeer,
+    ttl_ms: int | None,
+    updated_ping: dict[str, Any],
+    expect_notice: bool,
+    call_code: str,
+) -> None:
+    peer.ttl_ms = ttl_ms
+    tagged = ttl_ms is not None
+    peer.list_tag = "list-v1" if tagged else None
+    peer.tools = [
+        _tool_def("ping", tag="p1" if tagged else None),
+        _tool_def("hidden", "Never searched", tag="h1" if tagged else None),
+    ]
+    async with peer.agent(ptc=True, ptc_search_forced=True) as agent:
+        startup = ["server/discover"] if tagged else ["initialize", "notifications/initialized"]
+        assert peer.methods == [*startup, "tools/list", "resources/list"]
+        peer.methods.clear()
+
+        await agent.send(_sandbox_cmd("print(await search_tools(query='ping'))"))
+        assert peer.methods == []
+        state = await _surface_state(agent)
+        assert {k: v[:2] for k, v in state.items()} == {
+            "demo__ping": (True, False),
+            "demo__hidden": (False, False),
+        }
+
+        peer.list_tag = "list-v2" if tagged else None
+        peer.tools = [
+            updated_ping,
+            _tool_def("hidden", "Changed unseen", tag="h2" if tagged else None),
+        ]
+        await execute_harness_command(agent, "/tools cache refresh demo")
+        assert peer.methods == ["tools/list", "resources/list"]
+        peer.methods.clear()
+
+        before = await _surface_state(agent)
+        assert before["demo__ping"][:2] == ((False, True) if expect_notice else (True, False))
+        assert before["demo__hidden"][:2] == (False, False)
+
+        block = _changes_block(agent, await agent.send("continue"))
+        assert peer.methods == []
+        if expect_notice:
+            stub = before["demo__ping"][2]
+            assert block is not None and stub and stub in block
+            assert "Updated" in block and "Removed" not in block and "demo__hidden" not in block
+            assert "p2" not in block and "list-v2" not in block
+            assert (await _surface_state(agent))["demo__ping"][:2] == (True, False)
+            assert _changes_block(agent, await agent.send("again")) is None
+            assert peer.methods == []
+        else:
+            assert block is None
+
+        assert "pong" in await agent.send(_sandbox_cmd(f"print(await {call_code})"))
+        assert peer.methods == ["tools/call"]
+        assert peer.call_tags == [updated_ping.get("_meta", {}).get(PRIMITIVE_TAG)]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="PTC requires POSIX")
+async def test_ptc_seen_removal_and_combined_update_dedup(peer: CatalogPeer) -> None:
+    peer.list_tag = "list-v1"
+    peer.tools = [
+        _tool_def("ping", tag="p1"),
+        _tool_def("drop", "Removable tool", tag="d1"),
+        _tool_def("hidden", "Never searched", tag="h1"),
+    ]
+    async with peer.agent(ptc=True, ptc_search_forced=True) as agent:
+        assert peer.methods == ["server/discover", "tools/list", "resources/list"]
+        peer.methods.clear()
+
+        code = "print(await search_tools(query='ping'))\nprint(await search_tools(query='drop'))"
+        await agent.send(_sandbox_cmd(code))
+        assert peer.methods == []
+        assert {k: v[:2] for k, v in (await _surface_state(agent)).items()} == {
+            "demo__ping": (True, False),
+            "demo__drop": (True, False),
+            "demo__hidden": (False, False),
+        }
+
+        peer.list_tag = "list-v2"
+        peer.tools = [
+            _tool_def("ping", "Updated ping", param="n", ptype="integer", req=True, tag="p2")
+        ]
+        await execute_harness_command(agent, "/tools cache refresh demo")
+        assert peer.methods == ["tools/list", "resources/list"]
+        peer.methods.clear()
+
+        before = await _surface_state(agent)
+        assert before["demo__ping"][:2] == (False, True)
+        assert "demo__drop" not in before and "demo__hidden" not in before
+
+        block = _changes_block(agent, await agent.send("after removal"))
+        assert peer.methods == []
+        stub = before["demo__ping"][2]
+        assert block is not None and stub and stub in block
+        assert "Updated" in block and "Removed" in block and "demo__drop" in block
+        assert "demo__hidden" not in block
+        assert (await _surface_state(agent))["demo__ping"][:2] == (True, False)
+        assert _changes_block(agent, await agent.send("still gone")) is None
+        assert peer.methods == []
+
+
+@pytest.mark.parametrize("bypass", [False, True])
+async def test_zero_ttl_turn_policy_checks_again_next_turn(peer: CatalogPeer, bypass: bool) -> None:
+    peer.ttl_ms = 0
+    peer.tag = "v1"
+    async with peer.agent(zero_ttl_policy="turn", bypass=bypass) as agent:
+        assert peer.methods.count("tools/list") == 1
+        for tag in ("v1", "v2"):
+            peer.tag = tag
+            peer.methods.clear()
+            assert await agent.send(PING) == "pong"
+            assert peer.methods == ["tools/list", "resources/list", "tools/call"] + (
+                ["tools/list", "resources/list"] if bypass else []
+            )
+            assert peer.call_tags[-1] == tag
+        report = await execute_harness_command(agent, "/mcp cache")
+        assert "ttlMs: 0ms" in report
+        assert ("policy: every step" if bypass else "policy: per turn") in report
+        # Standalone reads do not share a turn, and no zero-TTL snapshot is persisted.
+        peer.methods.clear()
+        await agent.list_tools()
+        await agent.list_tools()
+        assert peer.methods.count("tools/list") == 2
+    peer.methods.clear()
+    async with peer.agent(zero_ttl_policy="turn"):
+        assert peer.methods.count("tools/list") == 1
+
+
+@pytest.mark.parametrize("ttl_ms", [None, 0, 60_000])
+async def test_catalog_follows_transparent_client_replacement(
+    peer: CatalogPeer, ttl_ms: int | None
+) -> None:
+    peer.ttl_ms = ttl_ms
+    async with peer.agent() as agent:
+        assert [t.name for t in (await agent.list_tools()).tools] == ["demo__ping"]
+        # Drop only the runtime. The next capabilities request opens a new
+        # client under the same logical attachment, without explicit reattach.
+        manager = agent.aggregator._require_connection_manager()
+        await manager.disconnect_server("demo")
+        peer.tool_name = "updated"
+        peer.methods.clear()
+        assert await agent.aggregator.get_capabilities("demo") is not None
+        for _ in range(2):
+            assert [t.name for t in (await agent.list_tools()).tools] == ["demo__updated"]
+        assert peer.methods.count("tools/list") == 1
+
+
+async def test_zero_ttl_default_lists_once_until_refresh_or_reconnect(
+    peer: CatalogPeer,
+) -> None:
+    peer.ttl_ms = 0
+    peer.tag = "v1"
+    async with peer.agent() as agent:
+        assert peer.methods.count("tools/list") == 1
+        peer.methods.clear()
+        for _ in range(3):
+            assert await agent.send(PING) == "pong"
+            await agent.list_tools()
+        report = await execute_harness_command(agent, "/mcp cache")
+        assert "ttlMs: 0ms" in report and "policy: per connection" in report
+        assert peer.methods == ["tools/call"] * 3
+
+        peer.tag = "v2"
+        await execute_harness_command(agent, "/tools cache refresh demo")
+        assert await agent.send(PING) == "pong"
+        assert peer.methods[3:] == ["tools/list", "resources/list", "tools/call"]
+        assert peer.call_tags == ["v1", "v1", "v1", "v2"]
+
+    peer.methods.clear()
+    async with peer.agent() as fresh:
+        assert await fresh.send(PING) == "pong"
+        assert peer.methods.count("tools/list") == 1

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from fast_agent.marketplace import formatting as marketplace_formatting
 from fast_agent.marketplace import provenance_io as marketplace_provenance_io
@@ -49,7 +50,7 @@ def read_installed_skill_source(
     )
 
 
-def write_installed_skill_source(skill_dir: Path, source: InstalledSkillSource) -> None:
+def _installed_skill_source_extra_payload(source: InstalledSkillSource) -> dict[str, Any]:
     extra_payload: dict[str, Any] = {}
     if source.mcp_server_name is not None:
         extra_payload["mcp_server_name"] = source.mcp_server_name
@@ -64,7 +65,25 @@ def write_installed_skill_source(skill_dir: Path, source: InstalledSkillSource) 
             }
             for resource in source.mcp_resources
         ]
+    if source.artifact_url is not None:
+        extra_payload["artifact_url"] = source.artifact_url
+    if source.artifact_digest is not None:
+        extra_payload["artifact_digest"] = source.artifact_digest
+    if source.artifact_version is not None:
+        extra_payload["artifact_version"] = source.artifact_version
+    return extra_payload
 
+
+def serialize_installed_skill_source_payload(source: InstalledSkillSource) -> dict[str, Any]:
+    payload = marketplace_provenance_io.installed_source_payload(source)
+    extra = _installed_skill_source_extra_payload(source)
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def write_installed_skill_source(skill_dir: Path, source: InstalledSkillSource) -> None:
+    extra_payload = _installed_skill_source_extra_payload(source)
     marketplace_provenance_io.write_installed_source_file(
         get_skill_source_sidecar_path(skill_dir),
         source,
@@ -125,19 +144,41 @@ def format_skill_provenance_details(skill_dir: Path) -> tuple[str, str | None]:
             source.installed_at,
             source.installed_revision,
         )
+    elif source.source_origin == "web":
+        artifact_url = source.artifact_url or source.source_url or source.repo_url
+        version = f"@{source.artifact_version}" if source.artifact_version else ""
+        integrity = (
+            f" • digest: {format_revision_short(source.artifact_digest)}"
+            if source.artifact_digest
+            else ""
+        )
+        provenance_value = f"web {artifact_url}{version}{integrity}"
+        installed_value = marketplace_formatting.format_installed_revision_display(
+            source.installed_at,
+            source.installed_revision,
+        )
     return provenance_value, installed_value
+
+
+def _web_source_host(url: str) -> str:
+    parsed = urlsplit(url)
+    return parsed.netloc or url
 
 
 def _source_location(source: InstalledSkillSource) -> str:
     if source.source_origin == "mcp":
         version = f"@{source.mcp_server_version}" if source.mcp_server_version else ""
         return f"mcp-server {source.mcp_server_name or source.repo_url}{version}"
+    if source.source_origin == "web":
+        return _web_source_host(source.artifact_url or source.source_url or source.repo_url)
     return marketplace_formatting.format_source_location(source.repo_url, source.repo_ref)
 
 
 def _source_summary(source: InstalledSkillSource) -> str:
     if source.source_origin == "mcp":
         source_label = "mcp"
+    elif source.source_origin == "web":
+        source_label = "web"
     elif source.source_origin == "remote":
         source_label = "marketplace"
     else:
@@ -149,6 +190,8 @@ def parse_installed_skill_source_payload(payload: dict[str, Any]) -> InstalledSk
     installed_via = payload.get("installed_via")
     if installed_via == "mcp":
         return _parse_mcp_installed_skill_source_payload(payload)
+    if installed_via == "web":
+        return _parse_web_installed_skill_source_payload(payload)
 
     parsed = marketplace_provenance_io.parse_installed_source_fields(
         payload,
@@ -224,6 +267,96 @@ def _parse_mcp_installed_skill_source_payload(payload: dict[str, Any]) -> Instal
         mcp_server_name=server_name,
         mcp_server_version=server_version,
         mcp_resources=_parse_mcp_resources(payload.get("mcp_resources")),
+    )
+
+
+def _parse_web_installed_skill_source_payload(payload: dict[str, Any]) -> InstalledSkillSource:
+    schema_version = payload.get("schema_version")
+    if schema_version != SKILL_SOURCE_SCHEMA_VERSION:
+        raise ValueError(f"unsupported schema_version: {schema_version}")
+
+    source_origin = payload.get("source_origin")
+    if source_origin != "web":
+        raise ValueError("source_origin must be 'web'")
+
+    repo_url = marketplace_provenance_io.required_installed_source_string(payload, "repo_url")
+    repo_path = marketplace_provenance_io.required_installed_source_string(payload, "repo_path")
+    source_url = payload.get("source_url")
+    if source_url is not None and not isinstance(source_url, str):
+        raise ValueError("source_url must be a string or null")
+    installed_revision = marketplace_provenance_io.required_installed_source_string(
+        payload, "installed_revision"
+    )
+    installed_at = marketplace_provenance_io.required_installed_source_string(
+        payload, "installed_at"
+    )
+
+    content_fingerprint = payload.get("content_fingerprint")
+    if not isinstance(content_fingerprint, str) or not content_fingerprint.startswith("sha256:"):
+        raise ValueError("content_fingerprint must be a sha256 fingerprint")
+
+    artifact_url = marketplace_provenance_io.required_installed_source_string(
+        payload, "artifact_url"
+    )
+    artifact_digest = marketplace_provenance_io.optional_installed_source_string(
+        payload, "artifact_digest"
+    )
+    artifact_version = marketplace_provenance_io.optional_installed_source_string(
+        payload, "artifact_version"
+    )
+
+    return InstalledSkillSource(
+        schema_version=SKILL_SOURCE_SCHEMA_VERSION,
+        installed_via="web",
+        source_origin="web",
+        repo_url=repo_url,
+        repo_ref=None,
+        repo_path=repo_path,
+        source_url=source_url.strip() if isinstance(source_url, str) else artifact_url,
+        installed_commit=None,
+        installed_path_oid=None,
+        installed_revision=installed_revision,
+        installed_at=installed_at,
+        content_fingerprint=content_fingerprint,
+        artifact_url=artifact_url,
+        artifact_digest=artifact_digest,
+        artifact_version=artifact_version,
+    )
+
+
+def build_web_installed_skill_source(
+    *,
+    artifact_url: str,
+    installed_at: str,
+    content_fingerprint: str,
+    artifact_digest: str | None = None,
+    artifact_version: str | None = None,
+    repo_path: str | None = None,
+) -> InstalledSkillSource:
+    cleaned_url = artifact_url.strip()
+    parsed = urlsplit(cleaned_url)
+    derived_repo_path = (
+        repo_path.strip()
+        if isinstance(repo_path, str) and repo_path.strip()
+        else (parsed.path.lstrip("/") or "SKILL.md")
+    )
+    revision = artifact_version or artifact_digest or cleaned_url
+    return InstalledSkillSource(
+        schema_version=SKILL_SOURCE_SCHEMA_VERSION,
+        installed_via="web",
+        source_origin="web",
+        repo_url=cleaned_url,
+        repo_ref=None,
+        repo_path=derived_repo_path,
+        source_url=cleaned_url,
+        installed_commit=None,
+        installed_path_oid=None,
+        installed_revision=revision,
+        installed_at=installed_at,
+        content_fingerprint=content_fingerprint,
+        artifact_url=cleaned_url,
+        artifact_digest=artifact_digest,
+        artifact_version=artifact_version,
     )
 
 
@@ -304,6 +437,7 @@ def _parse_mcp_resources(value: object) -> tuple[McpSkillResource, ...] | None:
 __all__ = [
     "build_installed_skill_source",
     "build_mcp_installed_skill_source",
+    "build_web_installed_skill_source",
     "compute_skill_content_fingerprint",
     "format_installed_at_display",
     "format_revision_short",
@@ -312,5 +446,6 @@ __all__ = [
     "get_skill_source_sidecar_path",
     "parse_installed_skill_source_payload",
     "read_installed_skill_source",
+    "serialize_installed_skill_source_payload",
     "write_installed_skill_source",
 ]

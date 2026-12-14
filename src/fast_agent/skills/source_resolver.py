@@ -10,16 +10,52 @@ from urllib.parse import urlsplit
 from fast_agent.skills.configuration import get_marketplace_url
 from fast_agent.skills.marketplace_source import MarketplaceSkillSource
 from fast_agent.skills.mcp_source import McpSkillSource, UnavailableMcpSkillSource
+from fast_agent.skills.models import SkillUpdateInfo
+from fast_agent.skills.sources import NonCatalogSkillSource, SkillSourceRef
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from fast_agent.commands.context import CommandContext
     from fast_agent.skills.mcp_registry import McpSkillInstallClient, McpSkillRegistry
-    from fast_agent.skills.models import SkillUpdateInfo
     from fast_agent.skills.sources import SkillInstallSource
 
 MCP_REGISTRY_PREFIX = "mcp://"
+WEB_ARTIFACT_UPDATE_UNSUPPORTED_DETAIL = (
+    "Installed from a web artifact URL; automatic updates are not yet supported"
+)
+
+
+class WebArtifactSkillSource(NonCatalogSkillSource):
+    """Read-only skill source placeholder for web-installed skills during update checks."""
+
+    def __init__(self, *, detail: str = WEB_ARTIFACT_UPDATE_UNSUPPORTED_DETAIL) -> None:
+        super().__init__(detail=detail)
+
+    @property
+    def ref(self) -> SkillSourceRef:
+        return SkillSourceRef(
+            kind="web",
+            display_name="web artifact",
+        )
+
+    def _unsupported_update(self, update: SkillUpdateInfo) -> SkillUpdateInfo:
+        source = update.managed_source
+        revision = source.installed_revision if source is not None else update.current_revision
+        return SkillUpdateInfo(
+            index=update.index,
+            name=update.name,
+            skill_dir=update.skill_dir,
+            status="unknown_revision",
+            detail=self._detail,
+            current_revision=revision,
+            available_revision=revision,
+            managed_source=source,
+        )
+
+    def list_heading(self, *, query: str | None = None) -> str:
+        del query
+        return "Web artifact skills:"
 
 
 @runtime_checkable
@@ -137,11 +173,15 @@ class SkillSourceResolver:
 
         settings = self._ctx.resolve_settings()
         marketplace_updates: list[SkillUpdateInfo] = []
+        web_updates: list[SkillUpdateInfo] = []
         mcp_updates_by_server: dict[str, list[SkillUpdateInfo]] = {}
         unavailable_mcp_updates: list[SkillUpdateInfo] = []
 
         for update in updates:
             managed_source = update.managed_source
+            if managed_source is not None and managed_source.source_origin == "web":
+                web_updates.append(update)
+                continue
             if managed_source is None or managed_source.source_origin != "mcp":
                 marketplace_updates.append(update)
                 continue
@@ -156,6 +196,14 @@ class SkillSourceResolver:
                 SkillUpdateSourceGroup(
                     source=MarketplaceSkillSource(get_marketplace_url(settings)),
                     updates=marketplace_updates,
+                )
+            )
+
+        if web_updates:
+            groups.append(
+                SkillUpdateSourceGroup(
+                    source=WebArtifactSkillSource(),
+                    updates=web_updates,
                 )
             )
 

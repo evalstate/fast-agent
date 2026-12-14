@@ -71,7 +71,9 @@ class SurfaceTool:
     """Source group of a programmatic function: an MCP server name, ``card``, ``agents``,
     ``local`` or ``builtin``."""
     seen: bool = False
-    """Whether this deferred or late function's signature is in the retained conversation."""
+    """Whether this deferred or late function's current definition is in the retained conversation."""
+    changed: bool = False
+    """Whether a previously shown PTC definition is no longer current (implies ``seen=False``)."""
 
     @property
     def large(self) -> bool:

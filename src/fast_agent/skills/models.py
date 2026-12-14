@@ -33,7 +33,7 @@ SKILL_MANIFEST_FILENAME_LOWER = strip_casefold(SKILL_MANIFEST_FILENAME)
 SKILL_SOURCE_SCHEMA_VERSION = 1
 SKILL_NAME_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
 
-SkillSourceOrigin = Literal["remote", "local", "mcp"]
+SkillSourceOrigin = Literal["remote", "local", "mcp", "web"]
 SkillUpdateStatus = CommonMarketplaceUpdateStatus | Literal["invalid_local_skill"]
 SkillManagementSource = Literal["override", "settings", "default"]
 
@@ -55,6 +55,9 @@ class InstalledSkillSource:
     mcp_server_name: str | None = None
     mcp_server_version: str | None = None
     mcp_resources: tuple["McpSkillResource", ...] | None = None
+    artifact_url: str | None = None
+    artifact_digest: str | None = None
+    artifact_version: str | None = None
 
 
 @dataclass(frozen=True)

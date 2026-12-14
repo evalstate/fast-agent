@@ -199,7 +199,9 @@ async def test_workbench_layout_reflow_narrow_and_wide() -> None:
     store = SessionActivityStore()
     store.world.model = "claude-sonnet-4-5"
     store.world.context_used_pct = 42.0
-    store.world.mcp_servers["docs"] = MCPServerHealth(server_name="docs", tool_count=4)
+    store.world.mcp_servers["docs"] = MCPServerHealth(
+        server_name="docs", state="connected", tool_count=4
+    )
 
     app_narrow = WorkbenchApp(store=store, default_agent="dev")
     async with app_narrow.run_test(size=(68, 24)) as pilot:

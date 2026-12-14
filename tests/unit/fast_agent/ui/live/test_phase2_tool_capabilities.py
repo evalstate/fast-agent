@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import ast
 import time
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from mcp_types import Tool
+from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, Tool
 from rich.cells import cell_len
 
 from fast_agent.command_actions.runtime import PluginToolsState
@@ -15,8 +17,12 @@ from fast_agent.commands.tool_summaries import (
     ProviderToolSummary,
     ToolsListing,
     ToolSummary,
+    build_tools_listing,
 )
+from fast_agent.constants import FAST_AGENT_PTC_CALLS
 from fast_agent.mcp.definition_tags import ServerToolCacheState
+from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.mcp.prompt_serialization import load_messages, save_messages
 from fast_agent.tools.tool_surface import (
     LARGE_STUB_TOKENS,
     ProgrammaticSurface,
@@ -24,6 +30,7 @@ from fast_agent.tools.tool_surface import (
     ToolExposure,
     ToolSurface,
 )
+from fast_agent.ui.live.command_io import build_live_tool_capability_sheet
 from fast_agent.ui.live.picker_sheets import ToolCapabilitySheet
 from fast_agent.ui.live.sheet_host import (
     CARET_SENTINEL,
@@ -295,6 +302,73 @@ def _make_sample_model(
         cache_states=caches,
         plugin_states=plugins,
     )
+
+
+@pytest.mark.asyncio
+async def test_live_tools_separate_signatures_and_calls_in_restored_history(tmp_path: Path) -> None:
+    _, surface = _make_sample_surface_and_listing()
+    path = str(tmp_path / "history.json")
+    save_messages(
+        [
+            PromptMessageExtended(
+                role="assistant",
+                content=[],
+                tool_calls={
+                    "direct": CallToolRequest(params=CallToolRequestParams(name="search_tools")),
+                    "cell": CallToolRequest(params=CallToolRequestParams(name="exec_sandbox")),
+                },
+            ),
+            PromptMessageExtended(
+                role="user",
+                content=[],
+                tool_results={
+                    "direct": CallToolResult(content=[]),
+                    "cell": CallToolResult(
+                        content=[],
+                        meta={
+                            FAST_AGENT_PTC_CALLS: [
+                                {
+                                    "id": "cell::ptc-1",
+                                    "tool": "hf__get_repo_file",
+                                    "function": "get_repo_file",
+                                },
+                                {
+                                    "id": "cell::ptc-2",
+                                    "tool": "hf__get_repo_file",
+                                    "function": "get_repo_file",
+                                    "is_error": True,
+                                },
+                            ]
+                        },
+                    ),
+                },
+            ),
+        ],
+        path,
+    )
+    provider = SimpleNamespace(
+        _agent=lambda _name: SimpleNamespace(message_history=load_messages(path))
+    )
+
+    for name, badge, detail_lines in (
+        ("search_tools", "1 call · search", ("1 call in retained history",)),
+        (
+            "get_repo_file",
+            "2 calls",
+            ("2 calls in retained history", "Signature: not seen in context"),
+        ),
+        ("repo_files_diff", "seen", ("0 calls in retained history", "Signature: seen in context")),
+    ):
+        sheet = await build_live_tool_capability_sheet(provider, "main", surface_override=surface)
+        assert sheet is not None
+        sheet.handle(TextEvent(name))
+        frame = sheet.frame()
+        assert frame.rows[frame.cursor].label == name
+        assert frame.rows[frame.cursor].badge == badge
+        assert frame.detail is not None
+        assert set(detail_lines) <= {line.plain for line in frame.detail.lines}
+        rows = layout_frame(frame, 96, max_rows=20, glyphs=resolve_glyph_set(), no_color=True)
+        assert any(name in line.plain and badge in line.plain for line, _ in rows)
 
 
 def test_tool_capabilities_module_is_toolkit_neutral() -> None:
@@ -813,3 +887,47 @@ def test_tool_capability_sheet_shared_chrome_hints_badges_and_explore_enter() ->
     tab_before = sheet.frame().active_tab
     sheet.handle(KeyEvent("right"))
     assert sheet.frame().active_tab != tab_before
+
+
+def test_changed_ptc_tool_shows_changed_badge_and_signature_in_live_sheet() -> None:
+    """SurfaceTool.changed propagates to ToolEntry and renders 'changed' in live sheet."""
+    _, base = _make_sample_surface_and_listing()
+    surface = ToolSurface(
+        tools=tuple(
+            replace(st, seen=False, changed=True)
+            if st.python_name in ("get_repo_file", "repo_files_diff", "read_text")
+            else st
+            for st in base.tools
+        ),
+        programmatic=base.programmatic,
+    )
+    listing = build_tools_listing(SimpleNamespace(message_history=[]), surface)
+    for summary in listing.programmatic:
+        if summary.python_name == "get_repo_file":
+            summary.call_count = 2
+
+    # Propagation works from both listing+surface and surface-only paths.
+    model_from_listing = build_tool_capability_model(listing, surface)
+    model_from_surface = build_tool_capability_model(None, surface)
+    for model in (model_from_listing, model_from_surface):
+        by_py = {e.python_name: e for e in model.entries if e.python_name}
+        assert by_py["get_repo_file"].changed is True
+        assert by_py["repo_files_diff"].changed is True
+        assert by_py["read_text"].changed is True
+        assert by_py["list_repo_files"].changed is False
+
+    for name, expected_badge in (
+        ("get_repo_file", "changed · 2 calls"),
+        ("repo_files_diff", "changed"),
+        ("read_text", "changed"),
+    ):
+        sheet = ToolCapabilitySheet(model_from_listing)
+        sheet.handle(TextEvent(name))
+        frame = sheet.frame()
+        assert frame.rows[frame.cursor].label == name
+        assert frame.rows[frame.cursor].badge == expected_badge
+        assert frame.detail is not None
+        detail_lines = {line.plain for line in frame.detail.lines}
+        assert "Definition changed since it was shown to the model" in detail_lines
+        assert "Signature: not seen in context" not in detail_lines
+        assert "Signature: seen in context" not in detail_lines

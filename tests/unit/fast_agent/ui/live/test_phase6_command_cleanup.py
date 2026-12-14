@@ -144,6 +144,7 @@ def test_live_completion_hides_mcp_status_list_and_events_select() -> None:
     mcp_cands, _ = adapter.query(CompletionQuery(text_before_cursor="/mcp ", inserted=True))
     mcp_texts = {c.text.strip() for c in mcp_cands}
     assert "connect" in mcp_texts
+    assert "cache" in mcp_texts
     assert "status" not in mcp_texts
     assert "list" not in mcp_texts
 
@@ -158,6 +159,7 @@ def test_live_completion_hides_mcp_status_list_and_events_select() -> None:
     help_md = _live_help_markdown("scrollback")
     assert "/mcp list" not in help_md
     assert "/mcp status" not in help_md
+    assert "/mcp cache" in help_md
 
     # Non-live completer retains legacy subcommands
     from prompt_toolkit.completion import CompleteEvent
@@ -165,7 +167,7 @@ def test_live_completion_hides_mcp_status_list_and_events_select() -> None:
 
     non_live = AgentCompleter(agents=["dev"], current_agent="dev", live_mode=False)
     non_live_mcp = {c.text for c in non_live.get_completions(Document("/mcp "), CompleteEvent())}
-    assert {"status", "list", "connect"}.issubset(non_live_mcp)
+    assert {"status", "list", "cache", "connect"}.issubset(non_live_mcp)
     non_live_events = {
         c.text for c in non_live.get_completions(Document("/events "), CompleteEvent())
     }

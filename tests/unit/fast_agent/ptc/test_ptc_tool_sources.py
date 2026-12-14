@@ -397,9 +397,10 @@ async def test_mid_turn_connect_delivers_roster_skills_and_instructions_once(
     tool_result_text = get_text(next(iter(tool_msg.tool_results.values())).content[0]) or ""
     assert tool_result_text == "# mcp\n\nhf connected · 2 tools via search · 1 skill"
 
-    meta_keys = [set((block.meta or {}).keys()) for block in tool_msg.content]
-    assert {TOOL_SOURCES_FINGERPRINT_META} in meta_keys
-    assert {MCP_SKILLS_FINGERPRINT_META} in meta_keys
+    # A roster may also carry versions of functions previously listed upfront.
+    for key in (TOOL_SOURCES_FINGERPRINT_META, MCP_SKILLS_FINGERPRINT_META):
+        assert sum(key in (block.meta or {}) for block in tool_msg.content) == 1
+    assert "tool-changes" not in (tool_msg.all_text() or "")
     assert all("Use hf tools carefully." not in (get_text(b) or "") for b in tool_msg.content)
 
     # Next real user prompt does not repeat either block.
@@ -826,8 +827,12 @@ async def test_seen_functions_follow_signatures_in_the_active_conversation(harne
 
     assert await seen() == set()
 
+    # Echoing an exact signature from ordinary data is not a catalog exposure.
+    copied = (await agent.tool_surface()).find("github__op_3")
+    assert copied and copied.signature
     code = "\n".join(
         [
+            f'print("async def {copied.signature}:")',
             'ignored = await search_tools(query="github__op_0", limit=1)',
             'print(await search_tools(query="github__op_1", limit=1))',
         ]

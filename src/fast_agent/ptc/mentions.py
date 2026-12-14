@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
 from mcp_types import TextContent
 
+from fast_agent.ptc.definitions import DEFINITION_VERSIONS_META, definition_version
 from fast_agent.tools.tool_surface import (
     CachedToolSurfaceProvider,
     SurfaceTool,
@@ -21,7 +22,7 @@ from fast_agent.tools.tool_surface import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
     from fast_agent.ptc.stubs import PtcFunction
@@ -258,6 +259,7 @@ def render_tool_definitions(
     *,
     tool_name: str = "exec_sandbox",
     late: bool = False,
+    versions: Mapping[str, str] | None = None,
 ) -> TextContent:
     """Render function stubs as one context block for a user or tool-result message."""
     stubs = "\n\n".join(_definition_stub(function) for function in functions)
@@ -270,7 +272,14 @@ def render_tool_definitions(
         f"<{TOOL_DEFINITIONS_TAG}>\n{heading}\n```python\n{stubs}\n```\n</{TOOL_DEFINITIONS_TAG}>"
     )
     meta: dict[str, object] = {
-        TOOL_DEFINITIONS_META: [function.python_name for function in functions]
+        TOOL_DEFINITIONS_META: [function.python_name for function in functions],
+        DEFINITION_VERSIONS_META: versions
+        if versions is not None
+        else {
+            function.python_name: definition_version(function.tool)
+            for function in functions
+            if isinstance(function, SurfaceTool)
+        },
     }
     if late:
         meta[LATE_TOOL_DEFINITIONS_META] = True

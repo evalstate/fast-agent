@@ -32,6 +32,7 @@ from fast_agent.ui.command_payloads import (
     CommandPayload,
     CompactCommand,
     CreateSessionCommand,
+    DiscoverCommand,
     EventsCommand,
     ForkSessionCommand,
     HashAgentCommand,
@@ -39,6 +40,7 @@ from fast_agent.ui.command_payloads import (
     InterruptCommand,
     ListSkillsCommand,
     ListToolsCommand,
+    McpCacheCommand,
     McpConnectCommand,
     McpListCommand,
     ModelSwitchCommand,
@@ -1034,7 +1036,7 @@ def _live_help_markdown(
     common_cmds = (
         "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/minimal` / `/calm` / `/detail` or `F3` disclosure · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
         "- Composer & search: `Alt+T` stage `^tool:` functions · `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
-        "- MCP: `/mcp` servers · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"
+        "- MCP: `/mcp` servers · `/mcp cache` tool catalog cache · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"
         "- Standard commands: `/model` / `/model switch`, `/image-gen`, `/tools` / `/tools select`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins` (`/plugins review`), `/reload`, `/attach`, `!` / `!cmd` / `!!` / `!!!cmd`\n"
         "- Model shortcuts: `Shift+Tab` service tier · `F5` agent mode · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch\n"
     )
@@ -2212,6 +2214,23 @@ async def _live_show_mcp_status(
     )
 
 
+async def _live_mcp_cache(_payload: McpCacheCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    from fast_agent.commands.handlers.tools import handle_mcp_cache
+
+    io = args.context.io
+    has_sheet = isinstance(io, LiveCommandIO) and io.has_sheet_host
+    if not has_sheet and args.is_turn_active_fn():
+        return _defer_active_turn_outcome()
+
+    outcome = await handle_mcp_cache(args.context, agent_name=args.current_agent)
+    if isinstance(io, LiveCommandIO) and io.has_sheet_host:
+        from fast_agent.ui.live.mcp_cache_sheet import McpCacheSheet
+
+        await io.run_sheet(McpCacheSheet(outcome.messages[0].text))
+        return CommandOutcome()
+    return outcome
+
+
 async def _live_mcp_connect(payload: McpConnectCommand, args: _LiveDispatchArgs) -> CommandOutcome:
     return await _handle_live_mcp_connect(
         payload,
@@ -3336,6 +3355,48 @@ async def _live_a2a(payload: A2ACommand, args: _LiveDispatchArgs) -> CommandOutc
     return out
 
 
+async def _live_discover(payload: DiscoverCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    from fast_agent.commands.handlers import discover as discover_handlers
+
+    if payload.error:
+        outcome = CommandOutcome()
+        outcome.add_message(payload.error, channel="error", right_info="discover")
+        return outcome
+
+    provider = (
+        args.prompt_provider if args.prompt_provider is not None else args.context.agent_provider
+    )
+    outcome = await discover_handlers.handle_discover_command(
+        args.context,
+        agent_name=args.current_agent,
+        argument=payload.argument,
+        preset_kind=payload.preset_kind,
+        authority="human_interactive",
+        manager=provider,
+        is_turn_active_fn=args.is_turn_active_fn,
+    )
+    if (
+        outcome.requires_refresh
+        and args.reducer is not None
+        and hasattr(args.reducer, "sync_world_from_provider")
+    ):
+        args.reducer.sync_world_from_provider(args.prompt_provider, args.current_agent)
+
+    if any(m.metadata and m.metadata.get("open_mcp_inspector") for m in outcome.messages):
+        mcp_outcome = await _handle_live_mcp_status(
+            args.context,
+            prompt_provider=args.prompt_provider,
+            agent_name=args.current_agent,
+            is_turn_active=args.is_turn_active_fn,
+            extra_meta=args.meta,
+        )
+        outcome.messages.extend(mcp_outcome.messages)
+        if mcp_outcome.requires_refresh:
+            outcome.requires_refresh = True
+
+    return outcome
+
+
 async def _live_image_gen(payload: ImageGenCommand, args: _LiveDispatchArgs) -> CommandOutcome:
     from fast_agent.core.exceptions import AgentConfigError, ProviderKeyError
     from fast_agent.tools.image_gen import IMAGE_GEN_AUTO_SPEC
@@ -3669,6 +3730,7 @@ _LIVE_PAYLOAD_OVERRIDES: dict[type[CommandPayload], _LivePayloadHandler] = {
     ShellCommand: _live_shell_command,
     ShowMcpStatusCommand: _live_show_mcp_status,
     McpListCommand: _live_show_mcp_status,
+    McpCacheCommand: _live_mcp_cache,
     McpConnectCommand: _live_mcp_connect,
     EventsCommand: _live_events,
     ListSkillsCommand: _live_list_skills,
@@ -3678,6 +3740,7 @@ _LIVE_PAYLOAD_OVERRIDES: dict[type[CommandPayload], _LivePayloadHandler] = {
     AttachCommand: _live_attach,
     A2ACommand: _live_a2a,
     ImageGenCommand: _live_image_gen,
+    DiscoverCommand: _live_discover,
     UnknownCommand: _live_unknown_command,
     CommandError: _live_command_error,
     InterruptCommand: _live_interrupt,

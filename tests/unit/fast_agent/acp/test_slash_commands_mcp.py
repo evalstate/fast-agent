@@ -12,9 +12,10 @@ from fast_agent.commands.mcp_command_intents import MCP_TOP_LEVEL_ACTIONS
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.config import MCPServerSettings, MCPSettings, Settings
 from fast_agent.mcp.connect_targets import parse_connect_command_text
+from fast_agent.mcp.definition_tags import ServerToolCacheState
 from fast_agent.mcp.mcp_aggregator import MCPAttachResult, MCPDetachResult
 from fast_agent.mcp.oauth_client import OAuthEvent
-from tests.support.acp_slash import make_slash_handler
+from tests.support.acp_slash import make_provider_slash_handler, make_slash_handler
 
 if TYPE_CHECKING:
     from fast_agent.acp.acp_context import ACPContext
@@ -268,6 +269,23 @@ async def test_slash_command_mcp_inventory_status_attach_connect_reconnect_disco
 
     disconnected = await handler.execute_command("mcp", "DISCONNECT demo")
     assert "Disconnected MCP server 'demo'" in disconnected
+
+
+@pytest.mark.asyncio
+async def test_slash_command_mcp_cache_reads_only_local_state() -> None:
+    state = ServerToolCacheState(
+        server_name="docs", tool_count=2, last_decision="Reused this turn", model_reuses=3
+    )
+    agent = SimpleNamespace(aggregator=SimpleNamespace(get_tool_cache_states=lambda: [state]))
+    handler = make_provider_slash_handler({"main": agent}, "main")
+
+    report = await handler.execute_command("mcp", "cache")
+    assert "docs" in report
+    assert "last model decision: Reused this turn" in report
+    assert "/tools cache refresh|clear|mode" in report
+
+    invalid = await handler.execute_command("mcp", "cache refresh docs")
+    assert "Usage: /mcp cache" in invalid
 
 
 @pytest.mark.asyncio

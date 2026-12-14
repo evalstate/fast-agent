@@ -64,6 +64,15 @@ Requests appear newest first, grouped by turn with a subtotal. Use **[** and
 **]** to step to an older or newer turn, or **Home** to follow the latest.
 Press **2** for Cost, **3** for Tasks & Queue, **4** for Agents or **5** for MCP & PTC.
 
+**MCP & PTC** shows the active agent’s attached MCP servers and the keys it has
+saved with `store()`. A **tool call** is an MCP `tools/call`. The larger **ops**
+count includes all MCP operations, including negotiation and catalog discovery
+(`tools/list`, `resources/list`, etc.). `/mcp` → **activity** breaks these down
+by method. The channel timeline counts transport messages, not operations: a
+cached listing can count as an operation without sending an HTTP request.
+For HTTP POST JSON, `resp` counts JSON-RPC replies, including errors. A dash
+means unavailable or unmeasured, for example on SSE streams.
+
 The Cost tab shows the active agent’s session total, including its workers
 and subagents. Turns appear newest first. When a turn finishes, its total
 includes the main agent, each named `hc` worker and in-process subagents
@@ -289,6 +298,19 @@ and `/tools ptc` shows the verbatim code tool description sent to the model):
 /tools
 /tools hf__hf_whoami
 ```
+
+For on-demand and late functions, `seen` means the current definition is in
+the model’s context. `changed` means an older definition is in context and
+the next model step will receive the update. Neither badge means the tool ran.
+Invocation counts come from the
+agent’s retained history, including calls inside `exec_sandbox`. For example,
+searching for `hf_job_run` and then running `hf jobs run` via `shell()` counts
+as a search and a shell call, not an MCP tool call. `catalog 15m` shows the age
+of the local catalog snapshot, not a guarantee that the next listing is cached.
+In `/mcp`, select a server and press **i** for the [effective cache policy](../mcp/client-servers.md#tool-catalog-reuse),
+TTL, remaining lifetime, catalog age, reuses, refreshes and last decision.
+Press **a** for tool tag coverage, tagged calls, stale signals and rejections.
+`/mcp cache` shows a read-only overview across servers, even mid-turn.
 
 The recording connects to the Hugging Face MCP server as `hf` and inspects its
 `hf_whoami` declaration.

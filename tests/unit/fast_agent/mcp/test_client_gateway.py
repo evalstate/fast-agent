@@ -1,9 +1,15 @@
+import gzip
 import json
 import sys
+from collections.abc import AsyncIterator
 from pathlib import Path
 
+import anyio
 import httpx2
 import pytest
+from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.message import SessionMessage
+from mcp_types import JSONRPCError, JSONRPCRequest, JSONRPCResponse
 
 from fast_agent.config import MCPServerSettings
 from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
@@ -60,6 +66,9 @@ async def test_http_diagnostic_hooks_track_post_get_and_resumption() -> None:
             return httpx2.Response(
                 200,
                 headers={"content-type": content_type},
+                json={"jsonrpc": "2.0", "id": payload["id"], "result": {}}
+                if payload["method"] == "tools/list"
+                else None,
                 request=request,
             )
         return httpx2.Response(
@@ -114,6 +123,7 @@ async def test_http_diagnostic_hooks_track_post_get_and_resumption() -> None:
     snapshot = metrics.snapshot()
     assert snapshot.post_json is not None
     assert snapshot.post_json.request_count == 1
+    assert snapshot.post_json.response_count == 1
     assert snapshot.post_json.state == "error"
     assert snapshot.post_json.last_error == "HTTP 400"
     assert snapshot.post_sse is not None
@@ -125,6 +135,195 @@ async def test_http_diagnostic_hooks_track_post_get_and_resumption() -> None:
     assert snapshot.resumption is not None
     assert snapshot.resumption.request_count == 1
     assert snapshot.resumption.last_message_summary == "event-7"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "response_count"),
+    [
+        (200, b'{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}', 1),
+        (200, b'{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown"}}', 1),
+        (200, b'{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"invalid"}}', 0),
+        (400, b'{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"invalid"}}', 1),
+        (401, b'{"error":"unauthorized"}', 0),
+        (502, b"", 0),
+        (200, b"{", 0),
+        (200, b'{"jsonrpc":"2.0","id":9,"result":{}}', 0),
+        (200, b'{"jsonrpc":"2.0","method":"notifications/message"}', 0),
+        (202, b'{"jsonrpc":"2.0","id":1,"result":{}}', 0),
+        (204, b"", 0),
+    ],
+)
+async def test_http_post_counts_only_real_jsonrpc_replies_after_read(
+    status: int,
+    body: bytes,
+    response_count: int,
+) -> None:
+    metrics = TransportChannelMetrics()
+    hooks = _http_diagnostic_hooks("docs", MCPClientHooks(transport_metrics=metrics))
+    assert hooks is not None
+    started = False
+
+    class ResponseStream(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            nonlocal started
+            started = True
+            encoded = gzip.compress(body)
+            yield encoded[:7]
+            yield encoded[7:]
+
+    async def server(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            status,
+            headers={"content-type": "application/json; charset=utf-8", "content-encoding": "gzip"},
+            stream=ResponseStream(),
+        )
+
+    async with (
+        httpx2.AsyncClient(
+            transport=httpx2.MockTransport(server),
+            event_hooks=hooks,
+        ) as client,
+        client.stream(
+            "POST",
+            "https://example.com/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        ) as response,
+    ):
+        assert not started
+        before = metrics.snapshot().post_json
+        assert before is not None
+        assert (before.request_count, before.response_count) == (1, 0)
+
+        assert await response.aread() == body
+        assert await response.aread() == body  # Re-reading the cached bytes isn't a new reply.
+
+    snapshot = metrics.snapshot()
+    assert snapshot.post_json is not None
+    assert (snapshot.post_json.request_count, snapshot.post_json.response_count) == (
+        1,
+        response_count,
+    )
+    assert snapshot.post is not None
+    assert snapshot.post.response_count == response_count
+    assert snapshot.post_json.last_error == (f"HTTP {status}" if status >= 400 else None)
+
+
+@pytest.mark.asyncio
+async def test_http_diagnostics_preserves_read_errors() -> None:
+    metrics = TransportChannelMetrics()
+    hooks = _http_diagnostic_hooks("docs", MCPClientHooks(transport_metrics=metrics))
+    assert hooks is not None
+
+    class TruncatedStream(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'{"jsonrpc":"2.0","id":1,"result":'
+            raise httpx2.ReadError("connection dropped")
+
+    async def server(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, headers={"content-type": "application/json"}, stream=TruncatedStream()
+        )
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(server), event_hooks=hooks
+    ) as client:
+        with pytest.raises(httpx2.ReadError, match="connection dropped"):
+            await client.post(
+                "https://example.com/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            )
+
+    channel = metrics.snapshot().post_json
+    assert channel is not None
+    assert (channel.request_count, channel.response_count) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_http_diagnostics_counts_wire_replies_not_sdk_generated_errors() -> None:
+    metrics = TransportChannelMetrics()
+    hooks = _http_diagnostic_hooks("docs", MCPClientHooks(transport_metrics=metrics))
+    assert hooks is not None
+
+    class WireReply(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'
+
+    async def server(request: httpx2.Request) -> httpx2.Response:
+        if json.loads(request.content)["id"] == 1:
+            return httpx2.Response(
+                200, headers={"content-type": "application/json"}, stream=WireReply()
+            )
+        return httpx2.Response(202)
+
+    async with (
+        httpx2.AsyncClient(transport=httpx2.MockTransport(server), event_hooks=hooks) as client,
+        streamable_http_client("https://example.com/mcp", http_client=client) as (
+            incoming,
+            outgoing,
+        ),
+    ):
+        with anyio.fail_after(2):
+            await outgoing.send(
+                SessionMessage(JSONRPCRequest(jsonrpc="2.0", id=1, method="tools/list"))
+            )
+            reply = await incoming.receive()
+            assert isinstance(reply, SessionMessage)
+            assert isinstance(reply.message, JSONRPCResponse)
+            assert reply.message.result == {"tools": []}
+            await outgoing.send(
+                SessionMessage(JSONRPCRequest(jsonrpc="2.0", id=2, method="tools/list"))
+            )
+            error = await incoming.receive()
+            assert isinstance(error, SessionMessage)
+            assert isinstance(error.message, JSONRPCError)
+            assert error.message.id == 2
+
+    channel = metrics.snapshot().post_json
+    assert channel is not None
+    assert (channel.request_count, channel.response_count) == (2, 1)
+
+
+@pytest.mark.asyncio
+async def test_http_diagnostics_does_not_drain_sse() -> None:
+    metrics = TransportChannelMetrics()
+    hooks = _http_diagnostic_hooks("docs", MCPClientHooks(transport_metrics=metrics))
+    assert hooks is not None
+    started = False
+
+    class EventStream(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            nonlocal started
+            started = True
+            yield b'data: {"jsonrpc":"2.0","id":1,"result":{}}\n\n'
+            pytest.fail("The caller stopped after the first event")
+
+    async def server(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=EventStream()
+        )
+
+    async with (
+        httpx2.AsyncClient(
+            transport=httpx2.MockTransport(server),
+            event_hooks=hooks,
+        ) as client,
+        client.stream(
+            "POST",
+            "https://example.com/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call"},
+        ) as response,
+    ):
+        assert not started
+        async for event in httpx2.EventSource(response):
+            assert json.loads(event.data)["result"] == {}
+            break
+        else:
+            pytest.fail("Expected an SSE event")
+
+    channel = metrics.snapshot().post_sse
+    assert channel is not None
+    assert channel.request_count == 1
 
 
 @pytest.mark.asyncio

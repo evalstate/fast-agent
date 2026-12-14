@@ -6,7 +6,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 import pytest
-from mcp_types import Tool
+from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, Tool
 from rich.text import Text
 
 from fast_agent.acp.slash_commands import SlashCommandHandler
@@ -18,10 +18,15 @@ from fast_agent.commands.handlers.tools import (
     handle_list_tools,
     parse_tools_query,
 )
-from fast_agent.commands.renderers.tools_markdown import render_tools_markdown
-from fast_agent.commands.tool_summaries import build_tools_listing
+from fast_agent.commands.renderers.tools_markdown import (
+    render_tool_detail_markdown,
+    render_tools_markdown,
+)
+from fast_agent.commands.tool_summaries import build_tools_listing, tool_activity_badges
 from fast_agent.config import Settings
+from fast_agent.constants import FAST_AGENT_PTC_CALLS
 from fast_agent.core.fastagent import AgentInstance
+from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.tools.tool_surface import (
     ProgrammaticSurface,
     SurfaceTool,
@@ -326,6 +331,60 @@ class _AcpApp:
 
 
 @pytest.mark.asyncio
+async def test_acp_tools_reports_nested_calls_separately_from_seen_signatures() -> None:
+    surface = _surface()
+    surface = replace(
+        surface,
+        tools=tuple(
+            replace(tool, seen=True) if tool.python_name == "list_issues" else tool
+            for tool in surface.tools
+        ),
+    )
+    agent = _SurfaceAgent(surface)
+    agent.message_history = [
+        PromptMessageExtended(
+            role="assistant",
+            content=[],
+            tool_calls={"cell": CallToolRequest(params=CallToolRequestParams(name="exec_sandbox"))},
+        ),
+        PromptMessageExtended(
+            role="user",
+            content=[],
+            tool_results={
+                "cell": CallToolResult(
+                    content=[],
+                    meta={
+                        FAST_AGENT_PTC_CALLS: [
+                            {
+                                "id": "cell::ptc-1",
+                                "tool": "github__list_issues",
+                                "function": "list_issues",
+                            }
+                        ]
+                    },
+                )
+            },
+        ),
+    ]
+    handler = SlashCommandHandler(
+        session_id="s1",
+        instance=AgentInstance(
+            app=cast("AgentApp", _AcpApp(agent)),
+            agents={"main": cast("AgentProtocol", agent)},
+            registry_version=0,
+        ),
+        primary_agent_name="main",
+    )
+
+    listing = await handler.execute_command("tools", "")
+    detail = await handler.execute_command("tools", "view list_issues")
+
+    assert "`list_issues` (seen · 1 call)" in listing
+    assert "Signature: seen in context." in detail
+    assert "1 call in retained history." in detail
+
+
+@pytest.mark.asyncio
 async def test_acp_tools_add_shows_draft_text_and_select_suggests_add() -> None:
     agent = _SurfaceAgent(_surface())
     handler = SlashCommandHandler(
@@ -346,3 +405,81 @@ async def test_acp_tools_add_shows_draft_text_and_select_suggests_add() -> None:
     advertised_names = {cmd.name for cmd in handler.get_available_commands()}
     assert "tools" in advertised_names
     assert "tool" not in advertised_names
+
+
+@pytest.mark.asyncio
+async def test_changed_ptc_definition_renders_changed_across_cli_and_markdown() -> None:
+    assert tool_activity_badges(seen=False, call_count=0) == ""
+    assert tool_activity_badges(seen=True, call_count=0) == "seen"
+    assert tool_activity_badges(seen=False, call_count=2) == "2 calls"
+    assert tool_activity_badges(seen=False, call_count=0, changed=True) == "changed"
+    assert tool_activity_badges(seen=False, call_count=1, changed=True) == "changed · 1 call"
+
+    surface = _surface()
+    surface = replace(
+        surface,
+        tools=tuple(
+            replace(tool, seen=False, changed=True)
+            if tool.python_name in ("list_issues", "read_file")
+            else tool
+            for tool in surface.tools
+        ),
+    )
+    agent = _SurfaceAgent(surface)
+    agent.message_history = [
+        PromptMessageExtended(
+            role="assistant",
+            content=[],
+            tool_calls={"cell": CallToolRequest(params=CallToolRequestParams(name="exec_sandbox"))},
+        ),
+        PromptMessageExtended(
+            role="user",
+            content=[],
+            tool_results={
+                "cell": CallToolResult(
+                    content=[],
+                    meta={
+                        FAST_AGENT_PTC_CALLS: [
+                            {
+                                "id": "cell::ptc-1",
+                                "tool": "github__list_issues",
+                                "function": "list_issues",
+                            }
+                        ]
+                    },
+                )
+            },
+        ),
+    ]
+    listing = build_tools_listing(agent, surface)
+
+    md_grouped = render_tools_markdown(listing, heading="Tools", show_all=False)
+    assert "`list_issues` (changed · 1 call)" in md_grouped
+    assert "`read_file` (changed)" in md_grouped
+
+    md_all = render_tools_markdown(listing, heading="Tools", show_all=True)
+    assert "on demand · changed · 1 call" in md_all
+    assert "· changed" in md_all
+
+    deferred_tool = surface.find("list_issues")
+    upfront_tool = surface.find("read_file")
+    assert deferred_tool is not None and upfront_tool is not None
+    deferred_detail = render_tool_detail_markdown(deferred_tool, surface)
+    upfront_detail = render_tool_detail_markdown(upfront_tool, surface)
+    assert "Definition changed since it was shown to the model." in deferred_detail
+    assert "Signature: not seen in context." not in deferred_detail
+    assert "Definition changed since it was shown to the model." in upfront_detail
+
+    ctx = CommandContext(
+        agent_provider=_Provider(agent),
+        current_agent_name="main",
+        io=NonInteractiveCommandIOBase(),
+        settings=Settings(),
+    )
+    cli_grouped_text = _rendered(await handle_list_tools(ctx, agent_name="main"))
+    assert "list_issues (changed · 1 call)" in cli_grouped_text
+    assert "read_file (changed)" in cli_grouped_text
+
+    cli_all_text = _rendered(await handle_list_tools(ctx, agent_name="main", argument="--all"))
+    assert "on demand · changed · 1 call" in cli_all_text
+    assert "· changed" in cli_all_text

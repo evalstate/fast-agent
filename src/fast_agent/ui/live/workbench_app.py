@@ -960,6 +960,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 self.store.startup_dismissed = True
                 self._request_bottom_scroll()
             self._turn_owner.drain_if_idle()
+        # The runner has now restored TTY control output under Textual capture.
+        # Report readiness only after initial or queued input has claimed its turn.
+        self._report_prompt_mark("C" if self._turn_owner.is_busy else "A")
         self.sync_from_store()
 
     def _can_start_turn(self) -> bool:
@@ -1117,10 +1120,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 self._enqueue_or_run(first_prompt)
             else:
                 self._turn_owner.drain_if_idle()
-        if self._turn_owner.is_busy:
-            self._report_prompt_mark("C")
-        else:
-            self._report_prompt_mark("A")
+            self._report_prompt_mark("C" if self._turn_owner.is_busy else "A")
         self._request_bottom_scroll()
         self.sync_from_store()
         self.call_later(self._request_bottom_scroll)

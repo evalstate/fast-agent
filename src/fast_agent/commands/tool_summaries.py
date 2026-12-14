@@ -15,6 +15,7 @@ from fast_agent.commands.model_capabilities import (
     resolve_x_search_supported,
 )
 from fast_agent.commands.summary_utils import JsonObject, json_object, optional_string
+from fast_agent.history.tool_activities import tool_invocation_counts
 from fast_agent.interfaces import (
     AgentBackedToolProvider,
     CardToolProvider,
@@ -40,8 +41,14 @@ from fast_agent.utils.text import strip_to_none
 PROVIDER_HOSTED_SUFFIX = "provider-hosted"
 PROVIDER_MANAGED_CONNECTOR_SUFFIX = "provider-managed connector"
 PROVIDER_MANAGED_MCP_SUFFIX = "provider-managed MCP"
+TOOL_ACTIVITY_HELP = (
+    "Calls are counted from retained agent history. Seen means the signature is in context. "
+    "Direct MCP aliases may not match the listed tool name."
+)
 
 if TYPE_CHECKING:
+    from collections import Counter
+
     from mcp_types import Tool
 
     from fast_agent.interfaces import FastAgentLLMProtocol
@@ -74,6 +81,9 @@ class ToolSummary:
     """A PTC function added after the code tool description was first sent."""
     stub_tokens: int = 0
     source: str | None = None
+    seen: bool = False
+    changed: bool = False
+    call_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -446,6 +456,7 @@ def _summarize_surface_tool(
     tool_name_sets: _ToolNameSets,
     *,
     code_tool_name: str | None,
+    call_count: int,
 ) -> ToolSummary:
     summary = _summarize_tool(surface_tool.tool, tool_name_sets)
     if surface_tool.tool.name == code_tool_name:
@@ -461,16 +472,43 @@ def _summarize_surface_tool(
     summary.late = surface_tool.late
     summary.stub_tokens = surface_tool.stub_tokens
     summary.source = surface_tool.source
+    summary.seen = surface_tool.seen
+    summary.changed = surface_tool.changed
+    summary.call_count = call_count
     return summary
+
+
+def agent_tool_invocation_counts(agent: object) -> Counter[str]:
+    """Read the active agent's retained history, including any restored messages."""
+    return tool_invocation_counts(getattr(agent, "message_history", None) or ())
+
+
+def format_tool_calls(count: int) -> str:
+    return f"{count:,} {'call' if count == 1 else 'calls'}"
+
+
+def tool_activity_badges(*, seen: bool, call_count: int, changed: bool = False) -> str:
+    """Compact independent indicators; zero calls are only shown in tool details."""
+    state = "changed" if changed else ("seen" if seen else "")
+    if not call_count:
+        return state
+    calls = format_tool_calls(call_count)
+    return f"{state} · {calls}" if state else calls
 
 
 def build_tools_listing(agent: object, surface: ToolSurface) -> ToolsListing:
     tool_name_sets = _collect_tool_name_sets(agent)
     code_tool_name = surface.programmatic.tool_name if surface.programmatic else None
+    call_counts = agent_tool_invocation_counts(agent)
 
     def summaries(exposure: ToolExposure) -> list[ToolSummary]:
         built = [
-            _summarize_surface_tool(tool, tool_name_sets, code_tool_name=code_tool_name)
+            _summarize_surface_tool(
+                tool,
+                tool_name_sets,
+                code_tool_name=code_tool_name,
+                call_count=call_counts[tool.tool.name],
+            )
             for tool in surface.exposed(exposure)
         ]
         return sorted(built, key=lambda summary: summary.is_mcp)

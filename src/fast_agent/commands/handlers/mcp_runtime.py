@@ -29,7 +29,7 @@ from fast_agent.mcp.failures import (
     render_mcp_failure,
 )
 from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
-from fast_agent.tools.tool_surface import ToolSurfaceProvider
+from fast_agent.tools.tool_surface import CachedToolSurfaceProvider, ToolSurfaceProvider
 from fast_agent.utils.commandline import join_commandline
 from fast_agent.utils.count_display import format_count_parts
 from fast_agent.utils.numeric import nonnegative_int_or_none
@@ -304,9 +304,14 @@ async def _server_tools_via_search(
 ) -> bool:
     """Return True when the attached server's functions are deferred behind PTC tool search."""
     agent = ctx.agent_provider._agent(agent_name)
-    if not isinstance(agent, ToolSurfaceProvider):
+    if isinstance(agent, CachedToolSurfaceProvider):
+        # The attachment already populated the catalog. Reporting it must not
+        # refresh unrelated servers, or turn their failures into attach failures.
+        surface = await agent.cached_tool_surface()
+    elif isinstance(agent, ToolSurfaceProvider):
+        surface = await agent.tool_surface()
+    else:
         return False
-    surface = await agent.tool_surface()
     if surface.programmatic is None:
         return False
     return any(tool.source == server_name for tool in surface.programmatic_functions(deferred=True))
@@ -509,6 +514,7 @@ def _connect_server_config(
     settings = ctx.resolve_settings()
     if settings.mcp is not None:
         overrides["definition_cache"] = settings.mcp.defaults.definition_cache
+        overrides["zero_ttl_policy"] = settings.mcp.defaults.zero_ttl_policy
     if parsed.options.protocol_mode is not None:
         overrides["protocol_mode"] = parsed.options.protocol_mode
     built_config = build_server_config_from_target(
@@ -524,8 +530,6 @@ def _build_connect_plan(
     ctx: "CommandContext",
     parsed: ParsedMcpConnectRequest,
     resolve_configured_name: bool,
-    oauth_event_handler: Callable[[OAuthEvent], Awaitable[None]] | None,
-    allow_oauth_paste_fallback: bool,
 ) -> _McpConnectPlan:
     configured_server = _configured_connect_server(
         ctx,
@@ -553,8 +557,6 @@ def _build_connect_plan(
         trigger_oauth=parsed.options.trigger_oauth,
         force_reconnect=parsed.options.force_reconnect,
         reconnect_on_disconnect=parsed.options.reconnect_on_disconnect,
-        oauth_event_handler=oauth_event_handler,
-        allow_oauth_paste_fallback=allow_oauth_paste_fallback,
     )
     return _McpConnectPlan(
         mode=mode,
@@ -570,15 +572,12 @@ async def _add_connect_success_messages(
     ctx: CommandContext,
     *,
     result: MCPAttachResult,
-    parsed: ParsedMcpConnectRequest,
-    mode: _McpConnectRuntimeMode,
+    force_reconnect: bool,
     server_name: str,
-    configured: bool,
     agent_name: str,
     on_progress: Callable[[str], Awaitable[None]] | None,
 ) -> None:
-    del mode, configured
-    if result.already_attached and not parsed.options.force_reconnect:
+    if result.already_attached and not force_reconnect:
         message_text = (
             f"MCP server '{server_name}' is already attached. "
             "Use --reconnect to force reconnect and refresh tools."
@@ -599,7 +598,7 @@ async def _add_connect_success_messages(
         )
         return
 
-    reconnected = result.already_attached and parsed.options.force_reconnect
+    reconnected = result.already_attached and force_reconnect
     verb = "reconnected" if reconnected else "connected"
     tools_via_search = await _server_tools_via_search(
         ctx, agent_name=agent_name, server_name=result.server_name
@@ -639,27 +638,12 @@ async def handle_mcp_connect(
     outcome = CommandOutcome()
     await _emit_connect_progress(on_progress, "Preparing MCP connection…")
 
-    oauth_progress_state = _OAuthProgressState(links_seen=set(), links_ordered=[])
-    oauth_paste_fallback_enabled = on_progress is None and on_oauth_event is None
-
-    async def emit_oauth_event(event: OAuthEvent) -> None:
-        await _emit_connect_oauth_event(
-            event,
-            on_progress=on_progress,
-            on_oauth_event=on_oauth_event,
-            progress_state=oauth_progress_state,
-        )
-
     try:
         parsed = _resolve_request_auth(request)
         plan = _build_connect_plan(
             ctx=ctx,
             parsed=parsed,
             resolve_configured_name=resolve_configured_name,
-            oauth_event_handler=emit_oauth_event
-            if (on_progress is not None or on_oauth_event is not None)
-            else None,
-            allow_oauth_paste_fallback=oauth_paste_fallback_enabled,
         )
     except ValueError as exc:
         failure = classify_mcp_failure(
@@ -681,6 +665,84 @@ async def handle_mcp_connect(
             metadata={"mcp_failure": failure},
         )
         return outcome
+    return await _execute_connect_plan(
+        ctx,
+        manager=manager,
+        agent_name=agent_name,
+        plan=plan,
+        parsed=parsed,
+        surface=surface,
+        on_progress=on_progress,
+        on_oauth_event=on_oauth_event,
+    )
+
+
+async def handle_mcp_connect_settings(
+    ctx: CommandContext,
+    *,
+    manager: McpRuntimeManager,
+    agent_name: str,
+    server_name: str,
+    server_config: MCPServerSettings,
+    attach_options: MCPAttachOptions | None = None,
+    surface: MCPFailureSurface = "terminal_connect",
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
+    on_oauth_event: Callable[[OAuthEvent], Awaitable[None]] | None = None,
+) -> CommandOutcome:
+    """Attach prevalidated settings without reparsing an advertised URL as CLI input."""
+    await _emit_connect_progress(on_progress, "Preparing MCP connection…")
+    mode = "url" if server_config.url else "stdio"
+    plan = _McpConnectPlan(
+        mode=mode,
+        server_name=server_name,
+        config=server_config,
+        configured=False,
+        attach_options=attach_options
+        or MCPAttachOptions(
+            startup_timeout_seconds=_default_connect_timeout_seconds(mode=mode, trigger_oauth=None)
+        ),
+    )
+    return await _execute_connect_plan(
+        ctx,
+        manager=manager,
+        agent_name=agent_name,
+        plan=plan,
+        parsed=None,
+        surface=surface,
+        on_progress=on_progress,
+        on_oauth_event=on_oauth_event,
+    )
+
+
+async def _execute_connect_plan(
+    ctx: CommandContext,
+    *,
+    manager: McpRuntimeManager,
+    agent_name: str,
+    plan: _McpConnectPlan,
+    parsed: ParsedMcpConnectRequest | None,
+    surface: MCPFailureSurface,
+    on_progress: Callable[[str], Awaitable[None]] | None,
+    on_oauth_event: Callable[[OAuthEvent], Awaitable[None]] | None,
+) -> CommandOutcome:
+    outcome = CommandOutcome()
+    oauth_progress_state = _OAuthProgressState(links_seen=set(), links_ordered=[])
+
+    async def emit_oauth_event(event: OAuthEvent) -> None:
+        if plan.attach_options.oauth_event_handler:
+            await plan.attach_options.oauth_event_handler(event)
+        await _emit_connect_oauth_event(
+            event,
+            on_progress=on_progress,
+            on_oauth_event=on_oauth_event,
+            progress_state=oauth_progress_state,
+        )
+
+    options = plan.attach_options
+    if on_progress is not None or on_oauth_event is not None:
+        options = replace(
+            options, oauth_event_handler=emit_oauth_event, allow_oauth_paste_fallback=False
+        )
     progress_message = (
         f"Connecting configured MCP server '{plan.server_name}'…"
         if plan.configured
@@ -693,24 +755,31 @@ async def handle_mcp_connect(
             agent_name,
             plan.server_name,
             server_config=plan.config,
-            options=plan.attach_options,
+            options=options,
         )
     except Exception as exc:
         await _emit_connect_progress(
             on_progress, f"Failed to connect MCP server '{plan.server_name}'."
         )
+        if plan.configured:
+            input_ref = _resolve_configured_source_from_context(ctx, plan.server_name)
+        elif parsed is not None:
+            input_ref = parsed.target.input_url or render_normalized_target(parsed.target)
+        else:
+            assert plan.config is not None
+            input_ref = _describe_server_config_source(plan.config)
         failure = classify_mcp_failure(
             exc,
             server_name=plan.server_name,
             origin="central" if plan.configured else "session",
             surface=surface,
-            input_ref=(
-                _resolve_configured_source_from_context(ctx, plan.server_name) or plan.server_name
-                if plan.configured
-                else render_normalized_target(parsed.target)
-            ),
+            input_ref=input_ref or plan.server_name,
             stage="initialize",
-            explicit_auth=parsed.options.auth_token is not None,
+            explicit_auth=(
+                parsed.options.auth_token is not None
+                if parsed is not None
+                else bool(plan.config and plan.config.access_token)
+            ),
         )
         outcome.add_message(
             render_mcp_failure(
@@ -729,15 +798,14 @@ async def handle_mcp_connect(
         outcome,
         ctx,
         result=result,
-        parsed=parsed,
-        mode=plan.mode,
+        force_reconnect=options.force_reconnect,
         server_name=plan.server_name,
-        configured=plan.configured,
         agent_name=agent_name,
         on_progress=on_progress,
     )
     if (
-        parsed.target.mode == "url"
+        parsed is not None
+        and parsed.target.mode == "url"
         and parsed.target.input_url is not None
         and parsed.target.url != parsed.target.input_url
     ):

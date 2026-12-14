@@ -9,7 +9,7 @@ from fast_agent.commands.renderers.tools_markdown import (
     render_tool_query_markdown,
     render_tools_markdown,
 )
-from fast_agent.commands.tool_summaries import build_tools_listing
+from fast_agent.commands.tool_summaries import agent_tool_invocation_counts, build_tools_listing
 from fast_agent.interfaces import AgentProtocol
 from fast_agent.tools.tool_surface import resolve_tool_surface
 
@@ -68,7 +68,9 @@ async def handle_tools(handler: "SlashCommandHandler", arguments: str | None = N
                     "Code mode is off for this agent (enable with --ptc or shell.ptc.enabled).",
                 ]
             )
-        detail = render_tool_query_markdown(query.tool_name, surface)
+        detail = render_tool_query_markdown(
+            query.tool_name, surface, call_counts=agent_tool_invocation_counts(agent)
+        )
         if detail is None:
             return "\n".join([f"# {heading}", "", f"Tool not found: {query.tool_name}"])
         return detail

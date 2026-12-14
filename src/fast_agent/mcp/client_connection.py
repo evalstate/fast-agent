@@ -188,6 +188,8 @@ class MCPClientConnection:
         cache: bool = True,
         protocol_mode: Literal["auto", "modern", "legacy"] = "auto",
     ) -> None:
+        # Identify this negotiated client, not the underlying HTTP socket.
+        self.connection_token = object()
         self.callbacks = callbacks
         self._event_streams = EventStreamRouter(
             on_notification=callbacks.transport_notification_handler,

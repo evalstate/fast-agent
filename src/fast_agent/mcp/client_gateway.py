@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
-import ipaddress
-import socket
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlsplit
 
 import httpx2
 from httpx2 import HTTPStatusError
@@ -17,7 +13,7 @@ from mcp.client.sse import sse_client
 from mcp.client.stdio import StdioServerParameters, get_default_environment
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
-from mcp_types import JSONRPCMessage, JSONRPCRequest
+from mcp_types import JSONRPCError, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse
 from pydantic import TypeAdapter, ValidationError
 
 from fast_agent.core.exceptions import walk_exception_chain
@@ -29,6 +25,8 @@ from fast_agent.mcp.logger_textio import get_stderr_handler
 from fast_agent.mcp.oauth_client import OAuthEventHandler, build_oauth_provider
 from fast_agent.mcp.stdio_tracking_simple import tracking_stdio_client
 from fast_agent.mcp.transport_tracking import ChannelEvent, ChannelName
+from fast_agent.net import SafeAsyncHTTPTransport as _SafeAsyncHTTPTransport
+from fast_agent.net import normalize_http_origin
 from fast_agent.utils.count_display import format_count
 from fast_agent.utils.text import strip_casefold
 from fast_agent.utils.transports import uses_mcp_remote_transport
@@ -40,6 +38,7 @@ if TYPE_CHECKING:
 
     from mcp.client import Transport
     from mcp.client.auth import OAuthClientProvider
+    from mcp_types import RequestId
 
     from fast_agent.config import MCPServerSettings
     from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
@@ -356,8 +355,10 @@ def _create_transport(
                     timeout=timeout,
                     auth=auth,
                     follow_redirects=True,
+                    trust_env=False,
                     transport=_SafeAsyncHTTPTransport(
                         allowed_local_origins=config.allowed_local_origins,
+                        allowed_private_origins=config.allowed_private_origins,
                     ),
                 )
 
@@ -382,8 +383,10 @@ def _create_transport(
         "event_hooks": _http_diagnostic_hooks(server_name, hooks),
     }
     if config.disallow_private_networks:
+        client_kwargs["trust_env"] = False
         client_kwargs["transport"] = _SafeAsyncHTTPTransport(
             allowed_local_origins=config.allowed_local_origins,
+            allowed_private_origins=config.allowed_private_origins,
         )
     http_client = httpx2.AsyncClient(**client_kwargs)
     return _managed_http_transport_context(
@@ -427,6 +430,56 @@ def _http_request_message(request: httpx2.Request) -> JSONRPCMessage | None:
     return _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
 
 
+def _observe_http_json_reply(
+    response: httpx2.Response,
+    request_id: RequestId,
+    channel: ChannelName,
+    record: Callable[[ChannelEvent], None],
+) -> None:
+    status = response.status_code
+    content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if content_type != "application/json" or status in (202, 204, 205):
+        return
+    if not (response.is_success or response.is_error):
+        return
+
+    def record_body(body: bytes) -> None:
+        try:
+            reply = _JSONRPC_MESSAGE_ADAPTER.validate_json(body, by_name=False)
+        except ValidationError:
+            return
+        if response.is_error and isinstance(reply, JSONRPCError) and reply.id is None:
+            # A server can reject the POST before parsing its request id.
+            reply = reply.model_copy(update={"id": request_id})
+        if not isinstance(reply, (JSONRPCError, JSONRPCResponse)) or reply.id != request_id:
+            return
+        if response.is_error and not isinstance(reply, JSONRPCError):
+            return
+        record(ChannelEvent(channel=channel, event_type="message", message=reply))
+
+    try:
+        body = response.content
+    except httpx2.ResponseNotRead:
+        read = response.aread
+
+        async def read_and_record() -> bytes:
+            try:
+                body = await read()
+            finally:
+                observing = response.aread is read_and_record
+                if observing:
+                    del response.aread
+            if observing:
+                record_body(body)
+            return body
+
+        # HTTPX fires the hook at headers. Observe decoded JSON only when the SDK
+        # reads it anyway; don't read the body here or touch SSE's byte iterator.
+        response.aread = read_and_record
+    else:
+        record_body(body)
+
+
 def _http_diagnostic_hooks(
     server_name: str,
     hooks: MCPClientHooks,
@@ -438,6 +491,12 @@ def _http_diagnostic_hooks(
 
     if metrics is None:
         return {"response": response_handlers} if response_handlers else None
+
+    def record_reply(event: ChannelEvent) -> None:
+        try:
+            metrics.record_event(event)
+        except Exception:
+            logger.debug(f"{server_name}: HTTP diagnostics hook failed", exc_info=True)
 
     async def capture_request(request: httpx2.Request) -> None:
         try:
@@ -511,6 +570,8 @@ def _http_diagnostic_hooks(
                         )
                 elif is_discovery:
                     metrics.record_discovery_response(response.status_code)
+                if isinstance(message, JSONRPCRequest):
+                    _observe_http_json_reply(response, message.id, channel, record_reply)
         except Exception:
             logger.debug(f"{server_name}: HTTP diagnostics hook failed", exc_info=True)
 
@@ -599,133 +660,8 @@ async def _managed_http_transport_context(
         yield streams
 
 
-def _is_loopback_hostname(hostname: str) -> bool:
-    lowered = hostname.strip().strip("[]").casefold()
-    if lowered == "localhost" or lowered.endswith(".localhost"):
-        return True
-    try:
-        return ipaddress.ip_address(lowered).is_loopback
-    except ValueError:
-        return False
-
-
 def _normalize_network_origin(scheme: str, host: str, port: int | None) -> str:
-    lowered_scheme = scheme.strip().casefold()
-    clean_host = host.strip().strip("[]").casefold()
-    formatted_host = f"[{clean_host}]" if ":" in clean_host else clean_host
-    default_port = 80 if lowered_scheme == "http" else (443 if lowered_scheme == "https" else None)
-    if port is None or port == default_port:
-        return f"{lowered_scheme}://{formatted_host}"
-    return f"{lowered_scheme}://{formatted_host}:{port}"
-
-
-def _normalize_allowed_local_origins(origins: Iterable[str] | None) -> frozenset[str]:
-    if not origins:
-        return frozenset()
-    normalized: set[str] = set()
-    for raw in origins:
-        if not isinstance(raw, str):
-            continue
-        item = raw.strip()
-        if not item:
-            continue
-        parsed = urlsplit(item)
-        if (
-            parsed.scheme in {"http", "https"}
-            and parsed.hostname
-            and _is_loopback_hostname(parsed.hostname)
-        ):
-            normalized.add(_normalize_network_origin(parsed.scheme, parsed.hostname, parsed.port))
-    return frozenset(normalized)
-
-
-def _is_origin_locally_allowed(
-    scheme: str,
-    host: str,
-    port: int | None,
-    allowed_local_origins: frozenset[str],
-) -> bool:
-    if not allowed_local_origins or not _is_loopback_hostname(host):
-        return False
-    return _normalize_network_origin(scheme, host, port) in allowed_local_origins
-
-
-class _SafeAsyncHTTPTransport(httpx2.AsyncBaseTransport):
-    """httpx2 transport enforcing public HTTPS and DNS-checked hosts on every request and redirect."""
-
-    def __init__(
-        self,
-        *,
-        allowed_local_origins: Iterable[str] | None = None,
-    ) -> None:
-        self._allowed_local_origins = _normalize_allowed_local_origins(allowed_local_origins)
-        self._transport = httpx2.AsyncHTTPTransport(trust_env=False)
-
-    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
-        scheme = request.url.scheme.casefold()
-        host = request.url.host
-        port = request.url.port
-        if scheme not in {"http", "https"} or not host:
-            raise RuntimeError(
-                "MCP server connection blocked: endpoint URL must use HTTP or HTTPS."
-            )
-        locally_allowed = _is_origin_locally_allowed(
-            scheme, host, port, self._allowed_local_origins
-        )
-        if _is_loopback_hostname(host) and not locally_allowed:
-            raise RuntimeError(
-                f"MCP server connection blocked: loopback origin '{_normalize_network_origin(scheme, host, port)}' is not allowed."
-            )
-        if not locally_allowed and scheme != "https":
-            raise RuntimeError(
-                "MCP server connection blocked: remote MCP endpoints must use HTTPS."
-            )
-
-        dial_host = request.url.raw_host.decode("ascii")
-        target_port = port or (443 if scheme == "https" else 80)
-        timeout_dict = request.extensions.get("timeout")
-        connect_timeout = (
-            timeout_dict.get("connect")
-            if isinstance(timeout_dict, dict)
-            and isinstance(timeout_dict.get("connect"), (int, float))
-            else None
-        )
-        loop = asyncio.get_running_loop()
-        try:
-            coro = loop.getaddrinfo(dial_host, target_port, type=socket.SOCK_STREAM)
-            infos = (
-                await asyncio.wait_for(coro, timeout=connect_timeout)
-                if connect_timeout is not None
-                else await coro
-            )
-        except TimeoutError as exc:
-            raise httpx2.ConnectTimeout(
-                f"MCP server connection timed out resolving '{host}:{target_port}'",
-                request=request,
-            ) from exc
-        except OSError as exc:
-            raise RuntimeError(
-                f"MCP server connection blocked: could not resolve host '{host}': {exc}"
-            ) from exc
-        if not infos:
-            raise RuntimeError(
-                f"MCP server connection blocked: host '{host}' resolved to no IP addresses."
-            )
-
-        for info in infos:
-            ip_str = str(info[4][0])
-            addr = ipaddress.ip_address(ip_str)
-            if locally_allowed:
-                if not addr.is_loopback:
-                    raise RuntimeError(
-                        f"MCP server connection blocked: loopback origin '{host}' resolved to non-loopback address '{ip_str}'."
-                    )
-            elif not (addr.is_global and not addr.is_multicast):
-                raise RuntimeError(
-                    f"MCP server connection blocked: host '{host}' resolved to private/non-global address '{ip_str}'."
-                )
-
-        return await self._transport.handle_async_request(request)
-
-    async def aclose(self) -> None:
-        await self._transport.aclose()
+    host = host.strip("[]")
+    authority = f"[{host}]" if ":" in host else host
+    port_suffix = f":{port}" if port is not None else ""
+    return normalize_http_origin(f"{scheme}://{authority}{port_suffix}")

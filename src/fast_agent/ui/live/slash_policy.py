@@ -23,7 +23,7 @@ _ALWAYS_IMMEDIATE_HEADS: frozenset[str] = frozenset(
 # Forms that fall back to text (e.g. pagination/output flags on /skills) are
 # deferred by their handler so nothing prints into the running stream.
 _IMMEDIATE_SUBCOMMANDS: dict[str, frozenset[str]] = {
-    "/mcp": frozenset({"", "status", "list"}),
+    "/mcp": frozenset({"", "status", "list", "cache", "discover"}),
     "/events": frozenset({"", "select"}),
     "/tools": frozenset({"", "select", "browse", "explore"}),
     "/skills": frozenset(
@@ -37,6 +37,7 @@ _IMMEDIATE_SUBCOMMANDS: dict[str, frozenset[str]] = {
             "find",
             "registry",
             "source",
+            "discover",
         }
     ),
     "/model": frozenset({"switch"}),
@@ -48,6 +49,9 @@ _IMMEDIATE_SUBCOMMANDS: dict[str, frozenset[str]] = {
 
 _SKILLS_BARE_ONLY_SUBS: frozenset[str] = frozenset({"", "list", "registry", "source"})
 _SKILLS_HELP_TOKENS: frozenset[str] = frozenset({"help", "--help", "-h", "?"})
+_DISCOVER_DEFERRED_SUBS: frozenset[str] = frozenset(
+    {"tools", "allow", "help", "--help", "-h", "?"}
+)
 
 
 def normalize_live_command_input(raw_text: str) -> str:
@@ -88,6 +92,10 @@ def classify_live_slash_input(
     if head in _ALWAYS_IMMEDIATE_HEADS:
         return "IMMEDIATE"
 
+    if head == "/discover":
+        sub = parts[1].lower() if len(parts) > 1 else ""
+        return "DEFER" if sub in _DISCOVER_DEFERRED_SUBS else "IMMEDIATE"
+
     allowed_subs = _IMMEDIATE_SUBCOMMANDS.get(head)
     if allowed_subs is None:
         return "DEFER"
@@ -105,6 +113,11 @@ def classify_live_slash_input(
             # Help and output/pagination flags print text instead of opening the sheet.
             if low in _SKILLS_HELP_TOKENS or (low.startswith("-") and not is_registry_flag):
                 return "DEFER"
+        return "IMMEDIATE"
+
+    if head == "/mcp" and sub == "discover":
+        if any(tok.lower() in _SKILLS_HELP_TOKENS for tok in parts[2:]):
+            return "DEFER"
         return "IMMEDIATE"
 
     if head == "/a2a" and sub in {"status", "tasks", "card", "transport"}:

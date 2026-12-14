@@ -136,6 +136,47 @@ def test_picker_marks_known_functions_without_disabling_selection() -> None:
     assert "[-] advertised" in fragment_list_to_text(picker._render_rows())
 
 
+def test_picker_shows_changed_instead_of_already_seen() -> None:
+    surface = replace(
+        SURFACE,
+        tools=(
+            replace(_function("changed_deferred", source="github", tokens=30), changed=True),
+            replace(_function("seen_before", source="github", tokens=35), seen=True),
+            replace(
+                _function("changed_upfront", source="github", tokens=50, deferred=False),
+                changed=True,
+            ),
+        ),
+    )
+    items = tool_picker_items(surface)
+    by_name = {item.name: item for item in items}
+    assert by_name["changed_deferred"].changed is True
+    assert by_name["seen_before"].changed is False
+    assert by_name["changed_upfront"].changed is True
+
+    picker = _ToolPicker(items, tool_name="exec_sandbox")
+    picker.state.cycle_source(1)
+
+    changed_def_row, seen_row, changed_up_row = fragment_list_to_text(
+        picker._render_rows()
+    ).splitlines()
+    assert "[ ] changed_deferred" in changed_def_row
+    assert "changed" in changed_def_row
+    assert "[-] seen_before" in seen_row
+    assert "changed" not in seen_row
+    assert "[ ] changed_upfront" in changed_up_row
+    assert "changed" in changed_up_row
+
+    deferred_preview = fragment_list_to_text(picker._render_preview())
+    assert "on demand · changed in this conversation" in deferred_preview
+    assert "seen in this conversation" not in deferred_preview
+
+    picker.state.move(2)
+    upfront_preview = fragment_list_to_text(picker._render_preview())
+    assert "· changed in this conversation" in upfront_preview
+    assert "already in the exec_sandbox description" not in upfront_preview
+
+
 def test_typing_filters_and_backspace_edits_the_query() -> None:
     state = _state()
 

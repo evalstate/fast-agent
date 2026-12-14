@@ -13,8 +13,9 @@ from mcp.types import (
 )
 from rich.cells import cell_len
 
-from fast_agent.mcp.aggregator_status import ServerStatus
+from fast_agent.mcp.aggregator_status import ServerStatus, ToolCacheSnapshot
 from fast_agent.mcp.app_integrations.models import AppServerConfig
+from fast_agent.mcp.definition_tags import ServerToolCacheState
 from fast_agent.mcp.events_subscriptions import EventServerSnapshot
 from fast_agent.mcp.skills_extension import SKILLS_EXTENSION
 from fast_agent.mcp.tasks_manager import TaskServerSnapshot
@@ -342,7 +343,7 @@ def test_mcp_server_sheet_responsive_widths_height_stability_and_ansi16_discipli
         "last",
         "405 not allowed",
         "· · ·",
-        "11 calls · last 4s ago",
+        "8 tool calls · 11 ops · 3 discovery · last 4s ago",
         "method",
         "share",
         "73%",
@@ -384,7 +385,7 @@ def test_mcp_server_sheet_responsive_widths_height_stability_and_ansi16_discipli
             "filesystem", statuses["filesystem"], tab="activity", cols=120
         )
     )
-    assert "19 calls" in stdio_act
+    assert "19 tool calls · 19 ops" in stdio_act
     assert "100%" in stdio_act
     assert "subsystem" not in stdio_act
 
@@ -393,8 +394,45 @@ def test_mcp_server_sheet_responsive_widths_height_stability_and_ansi16_discipli
         ln.plain
         for ln in build_mcp_view_lines("search", statuses["search"], tab="activity", cols=120)
     )
-    assert "0 calls · 3 reconnects" in offline_act
+    assert "0 tool calls · 0 ops · 3 reconnects" in offline_act
     assert "no RPC calls recorded yet" in offline_act
+
+
+def test_unmeasured_sse_replies_are_not_reported_as_zero() -> None:
+    status = ServerStatus(
+        server_name="hf",
+        transport="http",
+        protocol_era="modern",
+        transport_channels=TransportSnapshot(
+            post_sse=ChannelSnapshot(state="open", request_count=4),
+            post_json=ChannelSnapshot(state="open", request_count=2),
+        ),
+    )
+    lines = build_mcp_view_lines("hf", status, tab="activity", cols=120, glyphs=ASCII_GLYPHS)
+    sse = next(line.plain.split() for line in lines if "post sse" in line.plain)
+    json_post = next(line.plain.split() for line in lines if "post json" in line.plain)
+    assert sse[-4:-1] == ["4", "-", "0"]
+    assert json_post[-4:-1] == ["2", "0", "0"]
+
+
+def test_mcp_discovery_does_not_imply_tool_use() -> None:
+    status = ServerStatus(
+        server_name="hf",
+        is_connected=True,
+        transport="http",
+        call_counts={"discover": 1, "tools/list": 78, "resources/list": 78, "skills/list": 1},
+    )
+    for cols in (48, 120):
+        lines = build_mcp_view_lines("hf", status, tab="activity", cols=cols)
+        activity = "\n".join(line.plain for line in lines)
+        assert "0 tool calls · 158 ops" in activity
+        if cols == 120:
+            assert "158 discovery" in activity
+    assert "0 tool calls · 158 ops" in McpServerSheet({"hf": status}).frame().rows[0].meta
+
+    status.call_counts.update({"tools/call": 1, "resources/read": 2})
+    lines = build_mcp_view_lines("hf", status, tab="activity", cols=120)
+    assert "1 tool call · 161 ops · 158 discovery" in "\n".join(line.plain for line in lines)
 
 
 def test_mcp_inspector_ascii_no_color_distinct_bucket_glyphs_and_skills_directory_read() -> None:
@@ -469,7 +507,7 @@ async def test_mcp_server_sheet_flat_list_drill_in_tabs_navigation_copy_and_shor
     assert f0.tabs == ()
     assert [r.label for r in f0.rows] == ["github", "linear", "filesystem", "search"]
     assert all(r.folded is None and r.depth == 0 for r in f0.rows)
-    assert "11 calls" in f0.rows[0].meta
+    assert "8 tool calls · 11 ops" in f0.rows[0].meta
     assert f0.rows[0].wrap_meta is False
 
     # Offline/error server surfaces error text directly in list row meta (wrap_meta=True)
@@ -868,3 +906,73 @@ async def test_mcp_server_sheet_prompts_and_resources_error_and_empty_states() -
     f_empty = sheet.frame(cols=100)
     assert f_empty.empty_message == "no resources"
     assert f_empty.tabs[3].badge == "0"
+
+
+@pytest.mark.parametrize("cols", [48, 88, 120])
+def test_mcp_sheet_shows_catalog_policy_and_tag_activity(
+    monkeypatch: pytest.MonkeyPatch, cols: int
+) -> None:
+    state = ServerToolCacheState(
+        server_name="hf",
+        ttl_ms=300_000,
+        cache_scope="private",
+        fetched_at=100,
+        tool_count=4,
+        tool_tags={"search": "opaque"},
+        model_reuses=38,
+        refreshes=2,
+        tagged_calls=6,
+        stale_rejections=1,
+        stale_signals=2,
+        last_decision="reused: within server TTL",
+    )
+    status = ServerStatus(server_name="hf", tool_cache=ToolCacheSnapshot.from_state(state))
+    monkeypatch.setattr("fast_agent.ui.live.mcp_inspector.monotonic", lambda: 180)
+    sheet = McpServerSheet({"hf": status}, template_expected=False)
+
+    def details() -> str:
+        detail = sheet.frame(cols=cols).detail
+        assert detail is not None
+        assert all(cell_len(line.plain) <= cols for line in detail.lines)
+        return " ".join(" ".join(line.plain for line in detail.lines).split())
+
+    sheet.handle(TextEvent("i"))
+    connection = details()
+    for label in (
+        "TTL · private",
+        "300000ms",
+        "expires in 3m40s",
+        "age 1m20s",
+        "4 tools",
+        "38 model reuses",
+        "2 refreshes",
+        "reused: within server TTL",
+    ):
+        assert label in connection
+    monkeypatch.setattr("fast_agent.ui.live.mcp_inspector.monotonic", lambda: 401)
+    assert "expired" in details()
+    sheet.handle(KeyEvent("tab"))
+    activity = details()
+    for label in ("1/4 tools", "6 tagged calls", "1 rejection", "2 stale signals"):
+        assert label in activity
+    assert "opaque" not in activity
+    report = render_mcp_report_text({"hf": status}, template_expected=False)
+    assert "300000ms" in report and "1/4 tools" in report
+
+
+@pytest.mark.parametrize(
+    ("ttl", "policy", "label"),
+    [
+        (None, "per connection", "none"),
+        (0, "per connection", "0ms"),
+    ],
+)
+def test_mcp_sheet_distinguishes_absent_from_zero_ttl(
+    ttl: int | None, policy: str, label: str
+) -> None:
+    state = ServerToolCacheState(server_name="hf", ttl_ms=ttl, fetched_at=100)
+    status = ServerStatus(server_name="hf", tool_cache=ToolCacheSnapshot.from_state(state))
+    lines = build_mcp_view_lines("hf", status, tab="connection")
+    assert any("cache" in line.plain and policy in line.plain for line in lines)
+    assert any("ttlMs" in line.plain and label in line.plain for line in lines)
+    assert not any("expired" in line.plain for line in lines)

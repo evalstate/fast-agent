@@ -44,6 +44,7 @@ from fast_agent.mcp.url_elicitation_required import (
     URLElicitationRequiredDisplayPayload,
 )
 from fast_agent.ptc import PTC_TOOL_NAME, ProgrammaticToolRuntime
+from fast_agent.ptc.definitions import definition_version
 from fast_agent.ptc.runtime import _ExecutionStats, _NestedCalls
 from fast_agent.ptc.stubs import _MAX_RETURNS_CHARS, build_functions
 from fast_agent.ptc.values import MediaStore
@@ -321,6 +322,30 @@ async def test_runs_start_fresh_and_share_only_what_they_store(runtime) -> None:
     assert variable.is_error and "`rs` used when not defined" in _text(variable)
     assert not stored.is_error and "ptc-1-" in _text(stored)
     assert not rebound.is_error, _text(rebound)
+
+
+def test_reordered_properties_keep_the_same_version_and_keyword_bindings() -> None:
+    properties = {"a-b": {"type": "string"}, "a_b": {"type": "integer"}}
+    original = Tool(name="lookup", input_schema={"properties": properties})
+    reordered = Tool(name="lookup", input_schema={"properties": dict(reversed(properties.items()))})
+
+    assert definition_version(original) == definition_version(reordered)
+    for tool in (original, reordered):
+        function = build_functions([tool])["lookup"]
+        assert function.bind_arguments({"a_b": 42, "a_b_": "x"}) == {"a-b": "x", "a_b": 42}
+        assert [p.schema_name for p in function.parameters] == list(tool.input_schema["properties"])
+
+
+def test_colliding_aliases_preserve_existing_suffixed_keywords() -> None:
+    properties = {name: {"type": "string"} for name in ("a-b", "a+b", "a_b_")}
+    tool = Tool(name="lookup", input_schema={"properties": properties})
+
+    function = build_functions([tool])["lookup"]
+    assert function.bind_arguments({"a_b": "+", "a_b_": "_", "a_b__": "-"}) == {
+        "a+b": "+",
+        "a_b_": "_",
+        "a-b": "-",
+    }
 
 
 @pytest.mark.asyncio

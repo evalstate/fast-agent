@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from mcp_types import CallToolResult, ContentBlock, TextContent
 
-from fast_agent.constants import ANTHROPIC_ASSISTANT_RAW_CONTENT, ANTHROPIC_SERVER_TOOLS_CHANNEL
+from fast_agent.constants import (
+    ANTHROPIC_ASSISTANT_RAW_CONTENT,
+    ANTHROPIC_SERVER_TOOLS_CHANNEL,
+    FAST_AGENT_PTC_CALLS,
+)
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.tool_activity_presentation import (
     ToolActivityFamily,
@@ -114,6 +119,51 @@ def remote_tool_activities(message: "PromptMessageExtended") -> list[ToolActivit
             activities.append(activity)
 
     return activities
+
+
+def tool_invocation_counts(messages: Sequence[PromptMessageExtended]) -> Counter[str]:
+    """Count recorded requests and PTC invocations in retained non-template history.
+
+    Direct calls keep the requested name: history does not record the resolved MCP alias
+    destination. PTC calls use the dispatch name from the parent result's ledger.
+    """
+    counts: Counter[str] = Counter()
+    direct_ids: set[str] = set()
+    nested_ids_by_parent: dict[str, set[str]] = {}
+    for message in messages:
+        if message.is_template:
+            continue
+        if message.tool_calls or not message.tool_results or message.role == "assistant":
+            # IDs correlate requests and results within a batch, not across the whole
+            # conversation. Later requests can legitimately reuse them.
+            requests = message.tool_calls or {}
+            direct_ids = set(requests)
+            nested_ids_by_parent.clear()
+            counts.update(request.params.name for request in requests.values())
+
+        for parent_id, result in (message.tool_results or {}).items():
+            records = (result.meta or {}).get(FAST_AGENT_PTC_CALLS)
+            if not isinstance(records, list):
+                continue
+            # A parentless ledger can still survive in trimmed history. Deduplicate it
+            # internally, without assuming other results with the same ID are copies.
+            parent_in_batch = parent_id in direct_ids
+            seen_ids = (
+                nested_ids_by_parent.setdefault(parent_id, set()) if parent_in_batch else set()
+            )
+            for record in records:
+                if not isinstance(record, dict):
+                    continue
+                tool_name = record.get("tool")
+                if not isinstance(tool_name, str) or not tool_name:
+                    continue
+                call_id = record.get("id")
+                if isinstance(call_id, str) and call_id:
+                    if call_id in seen_ids or (parent_in_batch and call_id in direct_ids):
+                        continue
+                    seen_ids.add(call_id)
+                counts[tool_name] += 1
+    return counts
 
 
 def message_tool_call_count(message: "PromptMessageExtended") -> int:

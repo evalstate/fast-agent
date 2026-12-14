@@ -11,6 +11,7 @@ from fast_agent.commands.context import CommandContext
 from fast_agent.commands.handlers import agent_cards as agent_card_handlers
 from fast_agent.commands.handlers import cards_manager as cards_handlers
 from fast_agent.commands.handlers import compact as compact_handlers
+from fast_agent.commands.handlers import discover as discover_handlers
 from fast_agent.commands.handlers import display as display_handlers
 from fast_agent.commands.handlers import events as events_handlers
 from fast_agent.commands.handlers import history as history_handlers
@@ -38,6 +39,7 @@ from fast_agent.ui.command_payloads import (
     CommandsCommand,
     CompactCommand,
     CreateSessionCommand,
+    DiscoverCommand,
     EnvironmentCommand,
     EventsCommand,
     ExportSessionCommand,
@@ -54,6 +56,7 @@ from fast_agent.ui.command_payloads import (
     LoadHistoryCommand,
     LoadPromptCommand,
     McpAttachCommand,
+    McpCacheCommand,
     McpDisconnectCommand,
     McpListCommand,
     McpReconnectCommand,
@@ -96,6 +99,7 @@ CommandRouteKind = Literal[
     "agent_name",
     "argument",
     "catalog_action",
+    "discover",
     "mcp_list",
     "mcp_server",
     "process_view",
@@ -134,6 +138,12 @@ OUTCOME_ROUTES: tuple[CommandOutcomeRoute, ...] = (
         models_manager_handlers.handle_models_command,
     ),
     CommandOutcomeRoute(
+        DiscoverCommand,
+        "catalog",
+        "discover",
+        discover_handlers.handle_discover_command,
+    ),
+    CommandOutcomeRoute(
         ShowUsageCommand, "display", "agent_name", display_handlers.handle_show_usage
     ),
     CommandOutcomeRoute(
@@ -155,6 +165,7 @@ OUTCOME_ROUTES: tuple[CommandOutcomeRoute, ...] = (
     CommandOutcomeRoute(TasksCommand, "display", "argument", tasks_handlers.handle_tasks),
     CommandOutcomeRoute(CheckCommand, "display", "argument", display_handlers.handle_check),
     CommandOutcomeRoute(CommandsCommand, "display", "argument", display_handlers.handle_commands),
+    CommandOutcomeRoute(McpCacheCommand, "mcp", "agent_name", tools_handlers.handle_mcp_cache),
     CommandOutcomeRoute(McpListCommand, "mcp", "mcp_list", mcp_runtime_handlers.handle_mcp_list),
     CommandOutcomeRoute(
         McpAttachCommand, "mcp", "mcp_server", mcp_runtime_handlers.handle_mcp_attach
@@ -255,6 +266,24 @@ def build_route_handler(
             agent_name=agent,
             action=payload.action,
             argument=payload.argument,
+        )
+
+    if route.kind == "discover":
+        discover_payload = cast("DiscoverCommand", payload)
+        if discover_payload.error:
+            error_message = discover_payload.error
+
+            async def _discover_error_handler(_context: CommandContext) -> CommandOutcome:
+                return _error_outcome(error_message, right_info="discover")
+
+            return _discover_error_handler
+
+        return partial(
+            route.handler,
+            agent_name=agent,
+            argument=discover_payload.argument,
+            preset_kind=discover_payload.preset_kind,
+            manager=prompt_provider,
         )
 
     if route.kind == "mcp_list":

@@ -313,6 +313,16 @@ def _mcp_action_payloads() -> list[CommandIndexAction]:
             "examples": ["/mcp status"],
         },
         {
+            "name": "cache",
+            "summary": MCP_TOP_LEVEL_ACTION_DESCRIPTIONS["cache"],
+            "usage": "/mcp cache",
+            "examples": ["/mcp cache"],
+            "notes": [
+                "Read-only; does not contact servers.",
+                "Use /tools cache to refresh, clear, or change cache mode.",
+            ],
+        },
+        {
             "name": "attach",
             "summary": MCP_TOP_LEVEL_ACTION_DESCRIPTIONS["attach"],
             "usage": "/mcp attach <server-name>",
@@ -442,11 +452,12 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
         {
             "name": "mcp",
             "summary": "Runtime MCP control",
-            "usage": "/mcp [list|status|attach|connect|disconnect|reconnect] [args]",
+            "usage": "/mcp [list|status|cache|attach|connect|disconnect|reconnect] [args]",
             "actions": _mcp_action_payloads(),
             "examples": [
                 "/mcp list",
                 "/mcp status",
+                "/mcp cache",
                 "/mcp attach docs",
                 "/mcp connect <target>",
                 "/mcp disconnect <server>",

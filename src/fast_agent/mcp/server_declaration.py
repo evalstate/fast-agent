@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -10,6 +10,9 @@ from fast_agent.utils.text import strip_casefold
 
 if TYPE_CHECKING:
     from fast_agent.config import MCPServerSettings
+
+ZeroTtlPolicy = Literal["step", "turn", "connection"]
+DEFAULT_ZERO_TTL_POLICY: Final[ZeroTtlPolicy] = "connection"
 
 _SOURCE_FIELDS = frozenset({"transport", "url", "command", "args", "connector_id"})
 _SECRET_KEYS = frozenset(
@@ -85,6 +88,7 @@ class MCPServerDeclaration(BaseModel):
     auth: dict[str, Any] | None = None
     protocol_mode: Literal["auto", "modern", "legacy"] | None = None
     definition_cache: bool | None = None
+    zero_ttl_policy: ZeroTtlPolicy | None = None
     events: list[dict[str, Any]] | None = None
 
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
@@ -162,4 +166,9 @@ def effective_server_view(settings: Any, *, redact: bool = True) -> dict[str, An
     return _redact_mapping(payload) if redact else payload
 
 
-__all__ = ["MCPServerDeclaration", "effective_server_view"]
+__all__ = [
+    "DEFAULT_ZERO_TTL_POLICY",
+    "MCPServerDeclaration",
+    "ZeroTtlPolicy",
+    "effective_server_view",
+]

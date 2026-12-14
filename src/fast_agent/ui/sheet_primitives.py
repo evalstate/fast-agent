@@ -77,6 +77,7 @@ class SheetFrame:
     cursor: int = 0  # -1 means no row highlighted in inverse video
     query: str | None = None
     query_placeholder: str = "type to filter…"
+    query_label: str = "filter"
     input_value: tuple[str, int] | None = None
     input_placeholder: str = ""
     preview: Sequence[Text] = ()

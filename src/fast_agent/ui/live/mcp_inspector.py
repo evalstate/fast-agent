@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from time import monotonic
 from typing import TYPE_CHECKING, Literal
 
 from rich.cells import cell_len
@@ -30,7 +31,9 @@ from fast_agent.ui.mcp_display import (
     _instruction_capability_state,
     _template_expects_server_instructions,
     _truncate_middle,
+    format_mcp_activity,
 )
+from fast_agent.utils.count_display import format_count
 from fast_agent.utils.text import strip_casefold
 from fast_agent.utils.time import format_compact_duration, format_two_unit_duration
 
@@ -443,6 +446,80 @@ def _render_attention_section(
     return lines
 
 
+def _cache_lines(status: ServerStatus, *, no_color: bool, col_width: int) -> list[Text]:
+    cache = status.tool_cache
+    if cache is None:
+        if not status.tool_cache_mode:
+            return []
+        return _kv_wrapped("cache", status.tool_cache_mode, no_color=no_color, col_width=col_width)
+
+    now = monotonic()
+    policy = [cache.policy]
+    if status.tool_cache_mode == "bypass":
+        policy.append("bypass")
+    if cache.scope:
+        policy.append(cache.scope)
+    lifetime = ["none" if cache.ttl_ms is None else f"{cache.ttl_ms}ms"]
+    if cache.invalidated:
+        lifetime.append("invalidated")
+    elif cache.expires_at is not None:
+        remaining = cache.expires_at - now
+        lifetime.append(
+            f"expires in {format_compact_duration(remaining)}" if remaining > 0 else "expired"
+        )
+
+    catalog = [format_count(cache.tool_count, "tool") + (" (partial)" if cache.partial else "")]
+    if cache.fetched_at is not None:
+        catalog.append(f"age {format_compact_duration(max(0, now - cache.fetched_at))}")
+    reuse = [
+        format_count(cache.model_reuses, "model reuse"),
+        format_count(cache.refreshes, "refresh", "refreshes"),
+    ]
+    lines: list[Text] = []
+    for key, values in (
+        ("cache", policy),
+        ("ttlMs", lifetime),
+        ("catalog", catalog),
+        ("reuse", reuse),
+    ):
+        lines.extend(
+            _kv_parts(
+                key,
+                [(value, "text" if i == 0 else "muted") for i, value in enumerate(values)],
+                no_color=no_color,
+                col_width=col_width,
+            )
+        )
+    if cache.last_decision:
+        lines.extend(
+            _kv_wrapped("decision", cache.last_decision, no_color=no_color, col_width=col_width)
+        )
+    return lines
+
+
+def _tag_lines(status: ServerStatus, *, no_color: bool, col_width: int) -> list[Text]:
+    cache = status.tool_cache
+    if cache is None:
+        return []
+    return _kv_parts(
+        "tool tags",
+        [
+            (f"{cache.tagged_tools}/{cache.tool_count} tools", "text"),
+            (format_count(cache.tagged_calls, "tagged call"), "muted"),
+            (
+                format_count(cache.stale_rejections, "rejection"),
+                "state.warn_dim" if cache.stale_rejections else "muted",
+            ),
+            (
+                format_count(cache.stale_signals, "stale signal"),
+                "state.warn_dim" if cache.stale_signals else "muted",
+            ),
+        ],
+        no_color=no_color,
+        col_width=col_width,
+    )
+
+
 def _render_connection_section(
     server_name: str,
     status: ServerStatus,
@@ -561,6 +638,7 @@ def _render_connection_section(
             act_parts.append((f"{status.reconnect_count} {r_lbl}", "state.warn_dim"))
         lines.extend(_kv_parts("activity", act_parts, no_color=no_color, col_width=col_width))
 
+    lines.extend(_cache_lines(status, no_color=no_color, col_width=col_width))
     return lines
 
 
@@ -781,6 +859,7 @@ def _render_channels_section(
 
     for entry in entries:
         row = Text()
+        replies = entry.response_count
         arrow_ch, arrow_slot = _channel_arrow_and_slot(entry, sym=sym)
         short_lbl = _short_channel_name(entry.label)
         dead_reason = _short_dead_reason(entry)
@@ -814,7 +893,7 @@ def _render_channels_section(
         elif show_ping:
             ch = entry.channel
             rq = _compact_count(ch.request_count) if ch else "0"
-            rs = _compact_count(ch.response_count) if ch else "0"
+            rs = _compact_count(replies) if replies is not None else "-"
             nt = _compact_count(ch.notification_count) if ch else "0"
             pg = _compact_count(ch.ping_count) if (ch and ch.ping_count) else "-"
             if col_width >= 65:
@@ -829,7 +908,7 @@ def _render_channels_section(
         else:
             ch = entry.channel
             rq = _compact_count(ch.request_count) if ch else "0"
-            rs = _compact_count(ch.response_count) if ch else "0"
+            rs = _compact_count(replies) if replies is not None else "-"
             nt = _compact_count(ch.notification_count) if ch else "0"
             if col_width >= 60:
                 row.append(f"  {rq:>5}   {rs:>5}   {nt:>5}", style=text_s)
@@ -871,17 +950,16 @@ def _render_activity_section(
     muted_s = resolve_style("muted", no_color=no_color)
     text_s = resolve_style("text", no_color=no_color)
 
-    total_calls = sum(status.call_counts.values()) if status.call_counts else 0
+    summary = format_mcp_activity(status.tool_call_count, status.operation_count)
     if detailed and status.call_counts:
-        total_lbl = f"{total_calls} total"
-        call_hdr_parts: list[tuple[str, str]] = [(total_lbl, "strong")]
+        call_hdr_parts: list[tuple[str, str]] = [(summary, "strong")]
         stale_dur = format_compact_duration(status.staleness_seconds)
         if stale_dur:
             call_hdr_parts.append((f"last {stale_dur} ago", "muted"))
         if status.reconnect_count > 0:
             r_lbl = "reconnect" if status.reconnect_count == 1 else "reconnects"
             call_hdr_parts.append((f"{status.reconnect_count} {r_lbl}", "state.warn_dim"))
-        body.extend(_kv_parts("calls", call_hdr_parts, no_color=no_color, col_width=col_width))
+        body.extend(_kv_parts("operations", call_hdr_parts, no_color=no_color, col_width=col_width))
 
         ordered = sorted(status.call_counts.items(), key=lambda kv: (-kv[1], kv[0]))
         max_name_w = min(20, max(len(m) for m, _ in ordered))
@@ -897,7 +975,7 @@ def _render_activity_section(
             ln.append(f"{count:>4}", style=text_s)
             body.append(_clamp_w(ln, col_width))
     else:
-        call_parts: list[tuple[str, str]] = [(str(total_calls), "text" if total_calls else "muted")]
+        call_parts: list[tuple[str, str]] = [(summary, "text" if status.call_counts else "muted")]
         if status.call_counts:
             ordered = sorted(status.call_counts.items(), key=lambda kv: (-kv[1], kv[0]))
             for method_name, count in ordered:
@@ -909,7 +987,7 @@ def _render_activity_section(
             if status.reconnect_count > 0:
                 r_lbl = "reconnect" if status.reconnect_count == 1 else "reconnects"
                 call_parts.append((f"{status.reconnect_count} {r_lbl}", "state.warn_dim"))
-        body.extend(_kv_parts("calls", call_parts, no_color=no_color, col_width=col_width))
+        body.extend(_kv_parts("operations", call_parts, no_color=no_color, col_width=col_width))
 
     if detailed and status.protocol_era != "modern" and status.ping_interval_seconds is not None:
         interval = status.ping_interval_seconds
@@ -1032,6 +1110,7 @@ def _render_activity_section(
             )
         )
 
+    body.extend(_tag_lines(status, no_color=no_color, col_width=col_width))
     return [_section_rule("activity", sym=sym, no_color=no_color, col_width=col_width), *body]
 
 
@@ -1697,17 +1776,7 @@ def _render_connection_view_section(
         health_parts.append((f"{status.reconnect_count} {r_lbl}", "state.warn_dim"))
     right_kv.extend(_kv_parts("health", health_parts, no_color=no_color, col_width=right_w))
 
-    if status.tool_cache_mode:
-        cache_slot = "muted" if status.tool_cache_mode in {"off", "bypass"} else "text"
-        right_kv.extend(
-            _kv_wrapped(
-                "cache",
-                status.tool_cache_mode,
-                no_color=no_color,
-                value_slot=cache_slot,
-                col_width=right_w,
-            )
-        )
+    right_kv.extend(_cache_lines(status, no_color=no_color, col_width=right_w))
 
     if two_col:
         lines.extend(_side_by_side_columns(left_kv, right_kv, left_w=left_w, right_w=right_w))
@@ -1923,6 +1992,7 @@ def _render_channels_wide_section(
     for entry in entries:
         row = Text()
         ch = entry.channel
+        replies = entry.response_count
         arrow_ch, arrow_slot = _channel_arrow_and_slot(entry, sym=sym)
         short_lbl = _short_channel_name(entry.label)
         dead_reason = _short_dead_reason(entry)
@@ -1970,7 +2040,7 @@ def _render_channels_wide_section(
                 row.append(f"  {dash:>3}  {dash:>4}  {dash:>5}  {dash:>4}", style=muted_s)
             else:
                 rq = _compact_count(ch.request_count) if ch else "0"
-                rs = _compact_count(ch.response_count) if ch else "0"
+                rs = _compact_count(replies) if replies is not None else dash
                 nt = _compact_count(ch.notification_count) if ch else "0"
                 pg = _compact_count(ch.ping_count) if (ch and ch.ping_count) else dash
                 row.append(f"  {rq:>3}  {rs:>4}  {nt:>5}", style=text_s)
@@ -1980,7 +2050,7 @@ def _render_channels_wide_section(
                 row.append(f"  {dash:>4}  {dash:>5}  {dash:>5}", style=muted_s)
             else:
                 rq = _compact_count(ch.request_count) if ch else "0"
-                rs = _compact_count(ch.response_count) if ch else "0"
+                rs = _compact_count(replies) if replies is not None else dash
                 nt = _compact_count(ch.notification_count) if ch else "0"
                 row.append(f"  {rq:>4}  {rs:>5}  {nt:>5}", style=text_s)
 
@@ -2032,11 +2102,11 @@ def _render_method_subtable(
     hdr = Text()
     if show_bar:
         hdr.append(
-            f"{lead_indent}{'method':<{name_w}}  {'calls':>5}  {'share':>{5 + 2 + bar_w}}",
+            f"{lead_indent}{'method':<{name_w}}  {'count':>5}  {'share':>{5 + 2 + bar_w}}",
             style=muted_s,
         )
     else:
-        hdr.append(f"{lead_indent}{'method':<{name_w}}  {'calls':>5}  {'share':>5}", style=muted_s)
+        hdr.append(f"{lead_indent}{'method':<{name_w}}  {'count':>5}  {'share':>5}", style=muted_s)
     out: list[Text] = [_clamp_w(hdr, width)]
 
     for method_name, count, pct in rows:
@@ -2072,11 +2142,11 @@ def _render_activity_table_section(
     muted_s = resolve_style("muted", no_color=no_color)
     text_s = resolve_style("text", no_color=no_color)
 
-    total_calls = sum(status.call_counts.values()) if status.call_counts else 0
-    call_word = "call" if total_calls == 1 else "calls"
-    headline_parts: list[tuple[str, str]] = [
-        (f"{total_calls} {call_word}", "strong" if total_calls > 0 else "muted")
-    ]
+    total_ops = status.operation_count
+    summary = format_mcp_activity(status.tool_call_count, total_ops)
+    headline_parts: list[tuple[str, str]] = [(summary, "strong" if total_ops else "muted")]
+    if status.discovery_count and col_width >= 60:
+        headline_parts.append((f"{status.discovery_count} discovery", "muted"))
     stale_dur = format_compact_duration(status.staleness_seconds)
     if stale_dur:
         headline_parts.append((f"last {stale_dur} ago", "muted"))
@@ -2094,9 +2164,9 @@ def _render_activity_table_section(
         )
     ]
 
-    if status.call_counts and total_calls > 0:
+    if total_ops > 0:
         ordered = sorted(status.call_counts.items(), key=lambda kv: (-kv[1], kv[0]))
-        method_rows = [(m_name, cnt, round(cnt * 100 / total_calls)) for m_name, cnt in ordered]
+        method_rows = [(m_name, cnt, round(cnt * 100 / total_ops)) for m_name, cnt in ordered]
         if cols >= 88 and len(method_rows) >= 2:
             gutter = "      "
             usable = col_width - len(gutter)
@@ -2122,6 +2192,8 @@ def _render_activity_table_section(
             )
     else:
         lines.append(_clamp_w(Text("  no RPC calls recorded yet", style=muted_s), col_width))
+
+    lines.extend(_tag_lines(status, no_color=no_color, col_width=col_width))
 
     # Live subsystem table — only when runtime subsystems have active state
     sub_rows: list[

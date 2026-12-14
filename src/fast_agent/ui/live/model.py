@@ -554,14 +554,13 @@ class MCPServerHealth:
     """Per-server summary for header badge and F4 inspector."""
 
     server_name: str
-    state: Literal["connected", "degraded", "reconnecting", "auth_expired", "disconnected"] = (
-        "connected"
-    )
-    transport: str = "stdio"
-    tool_count: int = 0
-    call_count: int = 0
-    avg_latency_ms: float | None = None
-    ping_ms: float | None = None
+    state: Literal[
+        "connected", "degraded", "reconnecting", "auth_expired", "disconnected", "on-demand"
+    ]
+    transport: str | None = None
+    tool_count: int | None = None
+    tool_call_count: int = 0
+    operation_count: int = 0
     error_message: str | None = None
 
 

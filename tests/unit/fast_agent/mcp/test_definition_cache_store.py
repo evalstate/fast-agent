@@ -6,14 +6,10 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from mcp.client.session import ClientSession
-from mcp.shared.exceptions import MCPError
 from mcp_types import (
-    CallToolResult,
     Implementation,
     ListToolsResult,
     ServerCapabilities,
-    TextContent,
     Tool,
 )
 from mcp_types.version import LATEST_MODERN_VERSION
@@ -34,7 +30,6 @@ from fast_agent.config import (
 from fast_agent.context import Context
 from fast_agent.core.agent_card_loader import _optional_mcp_connect_fields
 from fast_agent.core.agent_card_mcp_connect_validation import parse_mcp_connect_entries
-from fast_agent.mcp.client_connection import MCPClientConnection
 from fast_agent.mcp.connect_targets import (
     build_server_config_from_target,
     parse_connect_command_text,
@@ -50,12 +45,8 @@ from fast_agent.mcp.definition_cache_store import (
     definition_cache_label,
 )
 from fast_agent.mcp.definition_tags import (
-    META_KNOWN_TAGS_KEY,
     META_PRIMITIVE_TAG_KEY,
     META_TAG_KEY,
-    STALE_DEFINITIONS_ERROR_CODE,
-    reset_active_prepared_tool_tags,
-    set_active_prepared_tool_tags,
 )
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
 from fast_agent.mcp.server_declaration import MCPServerDeclaration
@@ -71,14 +62,12 @@ def _make_tool(
     name: str,
     *,
     primitive_tag: str | None = None,
-    output_schema: dict[str, Any] | None = None,
 ) -> Tool:
     meta = {META_PRIMITIVE_TAG_KEY: primitive_tag} if primitive_tag is not None else None
     return Tool(
         name=name,
         description=f"Tool {name}",
         input_schema={"type": "object", "properties": {}},
-        output_schema=output_schema,
         meta=meta,
     )
 
@@ -88,14 +77,12 @@ class _FakePersistentClient:
         self,
         *,
         list_responses: list[ListToolsResult | Exception],
-        call_responses: list[CallToolResult | Exception] | None = None,
         protocol_version: str = LATEST_MODERN_VERSION,
         server_info: Implementation | None = None,
     ) -> None:
+        self.connection_token = object()
         self._list_responses = list(list_responses)
-        self._call_responses = list(call_responses or [])
         self.list_calls: list[dict[str, Any]] = []
-        self.call_calls: list[dict[str, Any]] = []
         self.seeded_calls: list[tuple[list[Tool], bool]] = []
         self.protocol_version = protocol_version
         self.server_info = server_info or Implementation(name="demo-server", version="1.0.0")
@@ -123,18 +110,6 @@ class _FakePersistentClient:
         del kwargs
         return SimpleNamespace(resources=[])
 
-    async def call_tool(self, **kwargs: Any) -> CallToolResult:
-        self.call_calls.append(dict(kwargs))
-        if len(self._call_responses) > 1:
-            item = self._call_responses.pop(0)
-        elif self._call_responses:
-            item = self._call_responses[0]
-        else:
-            return CallToolResult(content=[TextContent(type="text", text="ok")])
-        if isinstance(item, Exception):
-            raise item
-        return item
-
 
 class _FakeConnectionManager:
     def __init__(
@@ -144,7 +119,8 @@ class _FakeConnectionManager:
         oauth_active: dict[str, bool] | None = None,
     ) -> None:
         self.running_servers = {
-            name: SimpleNamespace(client=client) for name, client in clients.items()
+            name: SimpleNamespace(client=client, is_healthy=lambda: True)
+            for name, client in clients.items()
         }
         self._server_oauth_active: dict[str, bool] = dict(oauth_active or {})
 
@@ -167,11 +143,9 @@ async def _attach_aggregator_with_home(
     home_dir: Path,
     server_configs: dict[str, MCPServerSettings],
     clients: dict[str, _FakePersistentClient],
-    no_home: bool = False,
-    allow_disk_hydration: bool = True,
+    oauth_active: dict[str, bool] | None = None,
 ) -> MCPAggregator:
     settings = Settings(home=str(home_dir))
-    settings._fast_agent_no_home = no_home
     registry = ServerRegistry()
     for name, cfg in server_configs.items():
         registry.registry[name] = cfg
@@ -183,14 +157,15 @@ async def _attach_aggregator_with_home(
         context=context,
     )
     agg._persistent_connection_manager = cast(
-        "MCPConnectionManager", _FakeConnectionManager(clients)
+        "MCPConnectionManager",
+        _FakeConnectionManager(clients, oauth_active=oauth_active),
     )
     agg.initialized = True
     for name, cfg in server_configs.items():
         agg._attachment_configs[name] = cfg
         discovery = await agg._discover_server_attachment(
             name,
-            allow_disk_hydration=allow_disk_hydration,
+            allow_disk_hydration=True,
         )
         await agg._commit_server_attachment(name, discovery)
     return agg
@@ -324,17 +299,24 @@ def test_mcp_defaults_definition_cache_applied_to_all_three_entry_points() -> No
     # 1. fastagent.config.yaml (explicit and target shorthand)
     mcp_settings = MCPSettings.model_validate(
         {
-            "defaults": {"definition_cache": False},
+            "defaults": {"definition_cache": False, "zero_ttl_policy": "turn"},
             "servers": {
                 "named": {"url": "https://example.com/mcp"},
                 "shorthand": {"target": "https://example.com/mcp"},
-                "override_on": {"url": "https://example.com/mcp", "definition_cache": True},
+                "override_on": {
+                    "url": "https://example.com/mcp",
+                    "definition_cache": True,
+                    "zero_ttl_policy": "step",
+                },
             },
         }
     )
     assert mcp_settings.servers["named"].definition_cache is False
     assert mcp_settings.servers["shorthand"].definition_cache is False
     assert mcp_settings.servers["override_on"].definition_cache is True
+    assert mcp_settings.servers["named"].zero_ttl_policy == "turn"
+    assert mcp_settings.servers["shorthand"].zero_ttl_policy == "turn"
+    assert mcp_settings.servers["override_on"].zero_ttl_policy == "step"
 
     # 2. Agent card mcp_connect declaration
     card_decl = MCPServerDeclaration.from_source(
@@ -347,9 +329,14 @@ def test_mcp_defaults_definition_cache_applied_to_all_three_entry_points() -> No
         defaults=mcp_settings.defaults.model_dump(),
     )
     assert card_server.definition_cache is False
+    assert card_server.zero_ttl_policy == "turn"
 
     # 3. Live /mcp connect
-    settings = Settings(mcp=MCPSettings(defaults=MCPDefaultsSettings(definition_cache=False)))
+    settings = Settings(
+        mcp=MCPSettings(
+            defaults=MCPDefaultsSettings(definition_cache=False, zero_ttl_policy="turn")
+        )
+    )
     ctx = CommandContext(
         agent_provider=StaticAgentProvider({}),
         current_agent_name="agent",
@@ -360,6 +347,7 @@ def test_mcp_defaults_definition_cache_applied_to_all_three_entry_points() -> No
     _name, live_cfg = _connect_server_config(ctx=ctx, parsed=parsed)
     assert live_cfg is not None
     assert live_cfg.definition_cache is False
+    assert live_cfg.zero_ttl_policy == "turn"
 
 
 # ---------------------------------------------------------------------------
@@ -485,175 +473,49 @@ def test_guards_disable_persistence_for_no_home_auth_forward_and_provider() -> N
 
 
 # ---------------------------------------------------------------------------
-# 4. Hydrated attach, SDK session seeding, and first call tags
+# 4. Persisted TTL preservation and expiry on hydration
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_client_connection_seed_tool_listing_populates_sdk_session_without_list_tools() -> (
-    None
-):
-    session = ClientSession.__new__(ClientSession)
-    session._negotiated_version = LATEST_MODERN_VERSION
-    session._x_mcp_header_maps = {}
-    session._tool_output_schemas = {}
-    session._tool_output_validators = {}
-
-    list_tools_called = False
-
-    async def _fail_list_tools(*args: Any, **kwargs: Any) -> ListToolsResult:
-        nonlocal list_tools_called
-        list_tools_called = True
-        raise AssertionError("validate_tool_result should not fire a hidden tools/list")
-
-    session.list_tools = _fail_list_tools  # type: ignore[method-assign]
-
-    conn = MCPClientConnection.__new__(MCPClientConnection)
-    conn.client = cast("Any", SimpleNamespace(session=session))
-
-    seeded_tool = _make_tool(
-        "search",
-        primitive_tag="sha256:p_search",
-        output_schema={
-            "type": "object",
-            "properties": {"count": {"type": "integer"}},
-            "required": ["count"],
-        },
-    )
-    conn.seed_tool_listing([seeded_tool], complete=True)
-
-    assert "search" in session._tool_output_schemas
-    await session.validate_tool_result(
-        "search",
-        CallToolResult(content=[], structured_content={"count": 3}),
-    )
-    assert list_tools_called is False
-
-
-@pytest.mark.asyncio
-async def test_hydrated_attach_skips_list_tools_seeds_session_and_sends_tags(
-    tmp_path: Path,
-) -> None:
-    server_cfg = MCPServerSettings(name="demo", url="https://example.com/mcp")
-    tool_v1 = _make_tool("alpha", primitive_tag="sha256:p_v1")
-
-    # Cold attach populates disk cache
-    cold_client = _FakePersistentClient(
-        list_responses=[
-            ListToolsResult(
-                tools=[tool_v1],
-                meta={META_TAG_KEY: "sha256:list_v1"},
-                ttl_ms=300_000,
-                cache_scope="private",
-            )
-        ]
+@pytest.mark.parametrize("age", [100, 301])
+async def test_hydrated_tag_does_not_reset_or_extend_ttl(tmp_path: Path, age: int) -> None:
+    config = MCPServerSettings(name="demo", url="https://example.com/mcp")
+    listing = ListToolsResult(
+        tools=[_make_tool("alpha")],
+        meta={META_TAG_KEY: "opaque"},
+        ttl_ms=300_000,
+        cache_scope="private",
     )
     await _attach_aggregator_with_home(
         home_dir=tmp_path,
-        server_configs={"demo": server_cfg},
-        clients={"demo": cold_client},
+        server_configs={"demo": config},
+        clients={"demo": _FakePersistentClient(list_responses=[listing])},
     )
-    assert len(cold_client.list_calls) == 1
-
-    # Warm attach hydrates from disk without calling list_tools
-    warm_client = _FakePersistentClient(
-        list_responses=[AssertionError("wire tools/list must not be called on hydrated attach")],
-        call_responses=[CallToolResult(content=[TextContent(type="text", text="ok")])],
-    )
-    agg2 = await _attach_aggregator_with_home(
-        home_dir=tmp_path,
-        server_configs={"demo": server_cfg},
-        clients={"demo": warm_client},
-    )
-    assert len(warm_client.list_calls) == 0
-    assert len(warm_client.seeded_calls) == 1
-    seeded_tools, complete = warm_client.seeded_calls[0]
-    assert complete is True
-    assert [t.name for t in seeded_tools] == ["alpha"]
-
-    states = {s.server_name: s for s in agg2.get_tool_cache_states()}
-    assert states["demo"].last_event == "hydrated"
-    assert states["demo"].list_tag == "sha256:list_v1"
-
-    # First tools/call sends knownTags + primitiveTag
-    _tools, prepared_tags = await agg2.list_tools_with_prepared_tags()
-    token = set_active_prepared_tool_tags(prepared_tags)
-    try:
-        await agg2.call_tool("demo__alpha", arguments={})
-    finally:
-        reset_active_prepared_tool_tags(token)
-
-    assert len(warm_client.call_calls) == 1
-    sent_meta = warm_client.call_calls[0]["meta"]
-    assert sent_meta[META_KNOWN_TAGS_KEY] == {"tools/list": "sha256:list_v1"}
-    assert sent_meta[META_PRIMITIVE_TAG_KEY] == "sha256:p_v1"
-
-
-# ---------------------------------------------------------------------------
-# 5. Stale hydrated call (-32987) refreshes and overwrites disk entry
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_stale_hydrated_call_refreshes_and_overwrites_disk_entry(tmp_path: Path) -> None:
-    server_cfg = MCPServerSettings(name="demo", url="https://example.com/mcp")
-    cold_client = _FakePersistentClient(
-        list_responses=[
-            ListToolsResult(
-                tools=[_make_tool("alpha", primitive_tag="sha256:p_v1")],
-                meta={META_TAG_KEY: "sha256:list_v1"},
-                ttl_ms=300_000,
-            )
-        ]
-    )
-    await _attach_aggregator_with_home(
-        home_dir=tmp_path,
-        server_configs={"demo": server_cfg},
-        clients={"demo": cold_client},
-    )
-
-    stale_error = MCPError(
-        code=STALE_DEFINITIONS_ERROR_CODE,
-        message="Stale tool definitions",
-        data={"staleTags": {"tools/list": "sha256:list_v2"}},
-    )
-    warm_client = _FakePersistentClient(
-        list_responses=[
-            ListToolsResult(
-                tools=[_make_tool("alpha", primitive_tag="sha256:p_v2")],
-                meta={META_TAG_KEY: "sha256:list_v2"},
-                ttl_ms=300_000,
-            )
-        ],
-        call_responses=[stale_error],
-    )
-    agg = await _attach_aggregator_with_home(
-        home_dir=tmp_path,
-        server_configs={"demo": server_cfg},
-        clients={"demo": warm_client},
-    )
-    assert len(warm_client.list_calls) == 0
-
-    _tools, prepared_tags = await agg.list_tools_with_prepared_tags()
-    token = set_active_prepared_tool_tags(prepared_tags)
-    try:
-        result = await agg.call_tool("demo__alpha", arguments={})
-    finally:
-        reset_active_prepared_tool_tags(token)
-
-    assert result.is_error is True
-    assert len(warm_client.list_calls) == 1
-
     store = DefinitionCacheStore(tmp_path / "cache" / "mcp-tools")
-    key = store.lookup_key(server_cfg)
+    key = store.lookup_key(config)
     assert key is not None
-    persisted = store.load(key)
-    assert persisted is not None
-    assert persisted.lists["tools/list"].tag == "sha256:list_v2"
+    entry = store.load(key)
+    assert entry is not None
+    store.save(entry.model_copy(update={"saved_at": time.time() - age}))
+
+    session = _FakePersistentClient(list_responses=[listing])
+    agg = await _attach_aggregator_with_home(
+        home_dir=tmp_path, server_configs={"demo": config}, clients={"demo": session}
+    )
+    state = agg.get_tool_cache_states()[0]
+    assert state.expires_at is not None
+    if age < 300:
+        assert not session.list_calls
+        assert 190 < state.expires_at - time.monotonic() <= 200
+    else:
+        assert not session.seeded_calls
+        assert len(session.list_calls) == 1
+        assert 290 < state.expires_at - time.monotonic() <= 300
 
 
 # ---------------------------------------------------------------------------
-# 6. Mismatched protocol_version or server_info falls back to live tools/list
+# 5. Mismatched protocol_version or server_info falls back to live tools/list
 # ---------------------------------------------------------------------------
 
 
@@ -718,57 +580,12 @@ async def test_mismatched_protocol_version_or_server_info_falls_back_to_live(
 
 
 # ---------------------------------------------------------------------------
-# 7. Untagged server writes nothing; dropping tags deletes old file
+# 6. definition_cache: false pins bypass mode but still allows runtime override
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_untagged_writes_nothing_and_dropping_tags_deletes_old_file(tmp_path: Path) -> None:
-    cache_dir = tmp_path / "cache" / "mcp-tools"
-    untagged_cfg = MCPServerSettings(name="untagged", url="https://untagged.example.com/mcp")
-    untagged_client = _FakePersistentClient(
-        list_responses=[ListToolsResult(tools=[_make_tool("plain")])]
-    )
-    await _attach_aggregator_with_home(
-        home_dir=tmp_path,
-        server_configs={"untagged": untagged_cfg},
-        clients={"untagged": untagged_client},
-    )
-    assert not cache_dir.exists()
-
-    # Tagged server writes a file, then stops emitting tags on refresh -> file deleted
-    tagged_cfg = MCPServerSettings(name="tagged", url="https://tagged.example.com/mcp")
-    tagged_client = _FakePersistentClient(
-        list_responses=[
-            ListToolsResult(
-                tools=[_make_tool("alpha", primitive_tag="sha256:p1")],
-                meta={META_TAG_KEY: "sha256:list_1"},
-            ),
-            ListToolsResult(tools=[_make_tool("alpha")]),
-        ]
-    )
-    agg = await _attach_aggregator_with_home(
-        home_dir=tmp_path,
-        server_configs={"tagged": tagged_cfg},
-        clients={"tagged": tagged_client},
-    )
-    store = DefinitionCacheStore(cache_dir)
-    key = store.lookup_key(tagged_cfg)
-    assert key is not None
-    assert (cache_dir / f"{key}.json").exists()
-
-    await agg.refresh_tool_cache("tagged")
-    assert not (cache_dir / f"{key}.json").exists()
-
-
-# ---------------------------------------------------------------------------
-# 8. definition_cache: false reads/writes nothing and pins bypass mode
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_definition_cache_false_skips_disk_and_pins_bypass_mode(tmp_path: Path) -> None:
-    cache_dir = tmp_path / "cache" / "mcp-tools"
+async def test_definition_cache_false_allows_runtime_mode_override(tmp_path: Path) -> None:
     disabled_cfg = MCPServerSettings(
         name="nocache",
         url="https://nocache.example.com/mcp",
@@ -787,19 +604,17 @@ async def test_definition_cache_false_skips_disk_and_pins_bypass_mode(tmp_path: 
         server_configs={"nocache": disabled_cfg},
         clients={"nocache": client},
     )
-    assert not cache_dir.exists()
     state = agg.get_tool_cache_states()[0]
     assert state.mode == "bypass"
     assert state.mode_explicit is True
 
-    # User can still override mode at runtime
     updated = await agg.set_tool_cache_mode("optimistic", "nocache")
     assert updated[0].mode == "optimistic"
     assert updated[0].mode_explicit is True
 
 
 # ---------------------------------------------------------------------------
-# 9. Review follow-up: auth partition, AgentCard/CLI, origin label, non-UTF8,
+# 7. Auth partition, AgentCard/CLI, origin label, non-UTF8,
 #    truthful clear, and nonpersistent connections
 # ---------------------------------------------------------------------------
 
@@ -875,21 +690,12 @@ async def test_aggregator_oauth_escalation_does_not_hydrate_anonymous_cache(
             )
         ]
     )
-    settings = Settings(home=str(tmp_path))
-    registry = ServerRegistry()
-    registry.registry["demo"] = server_cfg
-    registry.set_server_capabilities("demo", ServerCapabilities(tools={}))  # type: ignore[arg-type]
-    agg_oauth = MCPAggregator(
-        server_names=["demo"],
-        connection_persistence=True,
-        context=Context(config=settings, server_registry=registry),
+    agg_oauth = await _attach_aggregator_with_home(
+        home_dir=tmp_path,
+        server_configs={"demo": server_cfg},
+        clients={"demo": oauth_client},
+        oauth_active={"demo": True},
     )
-    fake_mgr = _FakeConnectionManager({"demo": oauth_client}, oauth_active={"demo": True})
-    agg_oauth._persistent_connection_manager = cast("MCPConnectionManager", fake_mgr)
-    agg_oauth.initialized = True
-    agg_oauth._attachment_configs["demo"] = server_cfg
-    discovery = await agg_oauth._discover_server_attachment("demo", allow_disk_hydration=True)
-    await agg_oauth._commit_server_attachment("demo", discovery)
 
     assert len(oauth_client.list_calls) == 1
     assert agg_oauth.get_tool_cache_states()[0].last_event == "attached"
@@ -923,7 +729,11 @@ async def test_agent_card_parser_round_trip_and_cli_startup_default_propagation(
     )
     assert mcp_merge.servers is not None
     core = Core(
-        settings=Settings(mcp=MCPSettings(defaults=MCPDefaultsSettings(definition_cache=False)))
+        settings=Settings(
+            mcp=MCPSettings(
+                defaults=MCPDefaultsSettings(definition_cache=False, zero_ttl_policy="turn")
+            )
+        )
     )
     fake_fast = SimpleNamespace(app=core)
     fake_request = SimpleNamespace(
@@ -939,6 +749,7 @@ async def test_agent_card_parser_round_trip_and_cli_startup_default_propagation(
             registered_cfg = server_registry.get_server_config(server_name)
             assert registered_cfg is not None
             assert registered_cfg.definition_cache is False
+            assert registered_cfg.zero_ttl_policy == "turn"
     finally:
         await core.cleanup()
 

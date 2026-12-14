@@ -15,6 +15,7 @@ from fast_agent.ui.prompt.turn_input_commands import (
     [
         "/usage",
         "/mcp status",
+        "/mcp cache",
         "/tools",
         "/mcp",
         "/skills",

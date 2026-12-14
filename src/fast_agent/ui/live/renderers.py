@@ -357,6 +357,7 @@ from fast_agent.ui.live.styles import (
     truncate_text_cells,
     width_tier,
 )
+from fast_agent.ui.mcp_display import format_mcp_activity
 from fast_agent.ui.turn_usage_display import (
     ReceiptRole,
     ReceiptSegment,
@@ -2293,31 +2294,40 @@ def render_inspector_lines(
     elif tab == "mcp":
         if world.mcp_servers:
             for srv in world.mcp_servers.values():
-                if srv.state == "connected":
+                if srv.state in ("connected", "on-demand"):
                     glyph, s_style = g.done_dot, muted
                 elif srv.state in ("disconnected", "auth_expired"):
                     glyph, s_style = g.fail, fail
                 else:
                     glyph, s_style = g.running, warn
-                lat = f" · {srv.avg_latency_ms:.0f}ms" if srv.avg_latency_ms is not None else ""
                 row = Text()
                 row.append(f"{glyph} ", style=s_style)
                 row.append(
                     srv.server_name,
-                    style=strong if srv.state == "connected" else s_style,
+                    style=strong if srv.state in ("connected", "on-demand") else s_style,
                 )
-                row.append(
-                    f" · {srv.state} · {srv.transport} · {srv.tool_count} tools · {srv.call_count} calls{lat}",
-                    style=muted,
+                row.append(f" · {srv.state}", style=muted)
+                if srv.transport:
+                    row.append(f" · {srv.transport}", style=muted)
+                lines.extend(_wrap_cell_text(row, cols))
+                tools = (
+                    "tools unknown"
+                    if srv.tool_count is None
+                    else f"{srv.tool_count} tool{'s' if srv.tool_count != 1 else ''}"
                 )
-                lines.append(_fit_line(row, cols))
+                activity = format_mcp_activity(srv.tool_call_count, srv.operation_count)
+                lines.extend(_wrap_cell_text(Text(f"  {tools} · {activity}", style=muted), cols))
         else:
             lines.append(_fit_line(Text("no MCP servers attached", style=muted), cols))
 
         ptc_status = "enabled" if world.ptc_enabled else "disabled"
-        keys_str = ", ".join(world.sandbox_stored_keys[:8]) if world.sandbox_stored_keys else "none"
-        lines.append(
-            _fit_line(Text(f"ptc: {ptc_status} · stored(): {keys_str}", style=muted), cols)
+        keys_str = ", ".join(
+            sanitize_display_text(key, preserve_newlines=False) for key in world.sandbox_stored_keys
+        )
+        lines.extend(
+            _wrap_cell_text(
+                Text(f"ptc: {ptc_status} · stored(): {keys_str or 'none'}", style=muted), cols
+            )
         )
         lines.append(
             _fit_line(Text("/mcp for channels, timelines & capabilities", style=muted), cols)

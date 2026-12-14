@@ -12,6 +12,7 @@ import fnmatch
 import time
 from abc import ABC
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -78,6 +79,7 @@ from fast_agent.mcp.common import (
     is_namespaced_name,
     matches_server_filter,
 )
+from fast_agent.mcp.definition_tags import has_prepared_tool_catalog
 from fast_agent.mcp.mcp_aggregator import (
     MCPAggregator,
     MCPAttachOptions,
@@ -319,6 +321,8 @@ class McpAgent(ABC, ToolAgent):
         # without importing MCP types. This avoids circular imports and ensures the callback is ready.
         self._register_mcp_elicitation_adapter()
 
+        self._discovery_tools_override: bool | None = None
+        self._discovery_tools_cache: tuple[FunctionTool, ...] | None = None
         self._plugin_tools_override: tuple[PluginToolSpec, ...] | None = None
         self._plugin_config_override: dict[str, dict[str, Any]] | None = None
         self._plugin_tool_sources: dict[str, str] = {}
@@ -327,6 +331,7 @@ class McpAgent(ABC, ToolAgent):
         self._owned_plugin_specs: dict[str, PluginToolSpec] = {}
         self._plugin_tool_runtime: PluginRuntime = self._build_plugin_tool_runtime()
         self._sync_plugin_tools()
+        self._sync_discovery_tools()
 
     def _managed_mcp_setup(
         self,
@@ -627,6 +632,8 @@ class McpAgent(ABC, ToolAgent):
         for server_name in self.list_attached_mcp_servers():
             if server_name not in attached:
                 await mcp_clone.attach_mcp_server(server_name=server_name)
+        if self._discovery_tools_override is not None:
+            mcp_clone.set_discovery_tools_enabled(self._discovery_tools_override)
         mcp_clone.set_plugin_tools(
             self._active_plugin_tool_specs(),
             config=self._active_plugin_config(),
@@ -1744,6 +1751,15 @@ class McpAgent(ABC, ToolAgent):
         )
 
     async def _available_tool_names_for_run_tools(self) -> list[str]:
+        if (
+            has_prepared_tool_catalog(self)
+            and self._aggregator.initialized
+            and self._uses_default_mcp_tool_listing()
+        ):
+            # Listing for the model step already applied the refresh policy. Read
+            # current routes and local tools, not the potentially stale advertised
+            # schemas: tools can disappear, attach, or change via notifications.
+            return listed_tool_names(await self._list_cached_tools())
         return listed_tool_names(await self.list_tools())
 
     async def _run_tool_names(self) -> tuple[list[str], MCPToolCatalog, set[str]]:
@@ -2403,7 +2419,12 @@ class McpAgent(ABC, ToolAgent):
         refresh_tools: bool = False,
         prepared_tool_tags: Mapping[str, PreparedToolTagContext] | None = None,
     ) -> PromptMessageExtended:
-        with self._codex_web_search.turn(request_params):
+        with (
+            self._codex_web_search.turn(request_params),
+            self._aggregator.model_catalog_turn()
+            if tools is None or refresh_tools
+            else nullcontext(),
+        ):
             ptc_runtime = self._ptc.runtime()
             refresh_tools = refresh_tools or tools is None
             if ptc_runtime is not None and tools is None:
@@ -2485,6 +2506,14 @@ class McpAgent(ABC, ToolAgent):
         )
         return result
 
+    def _uses_default_mcp_tool_listing(self) -> bool:
+        return (
+            "_get_filtered_mcp_tools" not in self.__dict__
+            and type(self)._get_filtered_mcp_tools is McpAgent._get_filtered_mcp_tools
+            and "list_tools" not in self._aggregator.__dict__
+            and type(self._aggregator).list_tools is MCPAggregator.list_tools
+        )
+
     async def _list_tools_with_prepared_tags(
         self,
         *,
@@ -2493,12 +2522,7 @@ class McpAgent(ABC, ToolAgent):
     ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
         self._codex_web_search.sync()
         ptc_runtime = self._ptc.runtime()
-        use_aggregator_prepared_tags = (
-            "_get_filtered_mcp_tools" not in self.__dict__
-            and type(self)._get_filtered_mcp_tools is McpAgent._get_filtered_mcp_tools
-            and "list_tools" not in self._aggregator.__dict__
-            and type(self._aggregator).list_tools is MCPAggregator.list_tools
-        )
+        use_aggregator_prepared_tags = self._uses_default_mcp_tool_listing()
         if not refresh_mcp:
             if use_aggregator_prepared_tags:
                 (
@@ -2733,6 +2757,39 @@ class McpAgent(ABC, ToolAgent):
 
         return _factory
 
+    @property
+    def discovery_tools_enabled(self) -> bool:
+        from fast_agent.config.discovery import resolve_effective_discovery_settings
+
+        if self._discovery_tools_override is not None:
+            return self._discovery_tools_override
+        settings = self.context.config if self.context is not None else None
+        return settings is not None and resolve_effective_discovery_settings(settings).tools_enabled
+
+    def set_discovery_tools_enabled(self, enabled: bool) -> None:
+        self._discovery_tools_override = enabled
+        self._sync_plugin_tools()
+        self._sync_discovery_tools()
+
+    def _discovery_runtime_tools(self) -> tuple[FunctionTool, ...]:
+        if not self.discovery_tools_enabled:
+            return ()
+        if self._discovery_tools_cache is None:
+            from fast_agent.discovery import build_discovery_tools
+
+            self._discovery_tools_cache = build_discovery_tools(self)
+        return self._discovery_tools_cache
+
+    def _sync_discovery_tools(self) -> None:
+        # Use ToolAgent registration for both direct schemas and PTC dispatch.
+        enabled = self._discovery_runtime_tools()
+        for tool in self._discovery_tools_cache or ():
+            installed = self._execution_tools.get(tool.name)
+            if enabled and installed is None:
+                self.add_tool(tool, replace=False)
+            elif not enabled and installed is tool:
+                self.remove_tool(tool.name)
+
     def _reserved_runtime_tool_names(self) -> set[str]:
         names = {
             tool.name
@@ -2740,6 +2797,7 @@ class McpAgent(ABC, ToolAgent):
                 *self._terminal_runtime_tools(),
                 *self._filesystem_runtime_tools(),
                 *self._image_gen_runtime_tools(),
+                *self._discovery_runtime_tools(),
             )
         }
         skill_tool = self._skill_reader_fallback_tool()
@@ -2841,6 +2899,7 @@ class McpAgent(ABC, ToolAgent):
 
     async def _additional_runtime_tools(self) -> list[Tool]:
         self._sync_plugin_tools()
+        self._sync_discovery_tools()
         tools = list((await super().list_tools()).tools)
         tools.extend(self._terminal_runtime_tools())
         tools.extend(self._filesystem_runtime_tools())

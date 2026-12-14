@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import time
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -21,6 +20,7 @@ from fast_agent.commands.handlers.tools import (
     render_tool_cache_status,
 )
 from fast_agent.commands.harness import execute_harness_command
+from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.mcp.definition_tags import (
     ServerToolCacheMode,
     ServerToolCacheState,
@@ -64,7 +64,7 @@ def test_format_short_tag() -> None:
 
 
 def test_render_tool_cache_status_and_refresh() -> None:
-    now = time.monotonic()
+    now = 1000.0
     states = [
         ServerToolCacheState(
             server_name="github",
@@ -80,6 +80,8 @@ def test_render_tool_cache_status_and_refresh() -> None:
             stale_rejections=1,
             stale_signals=2,
             refreshes=3,
+            model_reuses=5,
+            last_decision="Reused catalog within TTL",
         )
     ]
     status_text = render_tool_cache_status(states, now=now)
@@ -90,7 +92,12 @@ def test_render_tool_cache_status_and_refresh() -> None:
     assert "sha256:abcd1234…" in plain
     assert "discover (diagnostic): sha256:99998888…" in plain
     assert "1/2" in plain
-    assert "60000ms" in plain
+    assert "policy: TTL" in plain
+    assert "age: 2.5s" in plain
+    assert "60000ms (expires in 57.5s)" in plain
+    assert "model reuses: 5" in plain
+    assert "last model decision: Reused catalog within TTL" in plain
+    assert "60000ms (expired)" in render_tool_cache_status(states, now=now + 60).plain
     assert "session" in plain
     assert "tagged calls=4" in plain
     assert "rejections=1" in plain
@@ -126,6 +133,14 @@ def test_render_tool_cache_status_and_refresh() -> None:
     assert "sha256:aaaa1111… -> sha256:cccc3333…" in refresh_text
     assert "unchanged" in refresh_text
     assert "timeout" in refresh_text
+
+
+def test_render_tool_cache_status_distinguishes_zero_ttl_from_an_expired_timer() -> None:
+    state = ServerToolCacheState(server_name="demo", ttl_ms=0, fetched_at=1000.0, list_tag="v1")
+    report = render_tool_cache_status([state], now=1001.0).plain
+    assert "policy: per connection" in report
+    assert "ttlMs: 0ms" in report
+    assert "expired" not in report
 
 
 class _StubAggregator:
@@ -290,6 +305,12 @@ async def test_execute_harness_command_tools_cache_status() -> None:
     rendered = await execute_harness_command(cast("Any", agent), "/tools cache status")
     assert "github" in rendered
     assert "sha256:abcd1234…" in rendered
+
+    mcp_rendered = await execute_harness_command(cast("Any", agent), "/mcp cache")
+    assert mcp_rendered.split("\n\n", 1)[1] == rendered.split("\n\n", 1)[1]
+    assert "/tools cache refresh|clear|mode" in mcp_rendered
+    with pytest.raises(AgentConfigError, match="Invalid /mcp cache arguments"):
+        await execute_harness_command(cast("Any", agent), "/mcp cache clear github")
 
     cleared_rendered = await execute_harness_command(
         cast("Any", agent), "/tools cache clear github"

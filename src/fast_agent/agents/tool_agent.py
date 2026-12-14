@@ -519,9 +519,7 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
                         },
                     )
 
-            resolved_prepared_tags: Mapping[str, PreparedToolTagContext] = (
-                prepared_tool_tags if prepared_tool_tags is not None else MappingProxyType({})
-            )
+            resolved_prepared_tags = prepared_tool_tags
             if tools is None:
                 refresh_tools = True
                 list_result, resolved_prepared_tags = await self.list_tools_with_prepared_tags()

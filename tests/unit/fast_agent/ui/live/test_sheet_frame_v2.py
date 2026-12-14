@@ -649,10 +649,10 @@ def test_tool_capability_sheet_stable_height_wrapped_description_and_monotonic_c
     sheet = ToolCapabilitySheet(model)
     max_rows = 24
 
-    # 1. Monotonic fetched_at renders as seconds ('warm 12s'), never wall-clock hours ('498998h')
+    # 1. Monotonic fetched_at renders as seconds ('catalog 12s'), never wall-clock hours ('498998h')
     f_all = sheet.frame()
     hf_hdr = next(r for r in f_all.rows if r.label == "huggingface_co")
-    assert "warm " in hf_hdr.meta
+    assert "catalog " in hf_hdr.meta
     assert "h" not in hf_hdr.meta
 
     # 2. Long description wraps cleanly across multiple lines in the detail pane

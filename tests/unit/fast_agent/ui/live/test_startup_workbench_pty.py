@@ -253,6 +253,26 @@ main()
         assert env.wait_exit() == 0
 
 
+@pytest.mark.parametrize("picker", [False, True], ids=["direct", "picker"])
+def test_first_prompt_reports_idle_only_after_startup(tmp_path: Path, picker: bool) -> None:
+    env = _PtyEnv(tmp_path, "barrier", picker=picker)
+    env.env.pop("FAST_AGENT_DISABLE_PROGRAM_STATUS")
+    idle = b"\x1b]7501;state=idle"
+    with env:
+        assert env.master is not None
+        if picker:
+            env.wait_for("Choose a model")
+            env.wait_for(b"\x1b]7501;state=blocked")
+            os.write(env.master, b"\r")
+            env.wait_for(b"\x1b]7501;state=working")
+        env.wait_connecting()
+        assert idle not in env.out
+        (env.ctl / "release").touch()
+        env.wait_for(idle)
+        os.write(env.master, b"\x04")
+        assert env.wait_exit() == 0
+
+
 def test_startup_question_uses_workbench_and_preserves_draft(tmp_path: Path) -> None:
     with _PtyEnv(tmp_path, "question") as env:
         assert env.master is not None

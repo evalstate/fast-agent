@@ -62,6 +62,9 @@ class ToolEntry:
     enabled: bool = True
     direct_reason: str = ""
     provider_status: str = ""
+    late: bool = False
+    call_count: int = 0
+    changed: bool = False
 
     @property
     def stageable(self) -> bool:
@@ -270,12 +273,13 @@ def build_tool_capability_model(
                 stub=_summary_sent_stub(s, st),
                 stub_tokens=0,
                 context_tokens=ctx_tok,
-                seen=True,
+                seen=False,
                 deferred=False,
                 discovered=False,
                 in_draft=False,
                 enabled=True,
                 direct_reason=(s.direct_reason or (st.direct_reason if st else "") or ""),
+                call_count=s.call_count,
             )
             _add("sent", "sent", entry)
             seen_entry_names.add(s.name)
@@ -312,8 +316,11 @@ def build_tool_capability_model(
                 stub=stub_txt,
                 stub_tokens=stub_tok,
                 context_tokens=ctx_tok,
-                seen=st.seen if st is not None else False,
+                seen=st.seen if st is not None else s.seen,
+                changed=st.changed if st is not None else s.changed,
                 deferred=is_deferred,
+                late=st.late if st is not None else s.late,
+                call_count=s.call_count,
                 discovered=_is_discovered(s.name, py_name),
                 in_draft=_is_in_draft(s.name, py_name),
                 enabled=True,
@@ -334,7 +341,7 @@ def build_tool_capability_model(
                     stub=f"{p.name} ({p.suffix}, {st_lbl})",
                     stub_tokens=0,
                     context_tokens=0,
-                    seen=True,
+                    seen=False,
                     deferred=False,
                     discovered=False,
                     in_draft=False,
@@ -361,7 +368,7 @@ def build_tool_capability_model(
                 stub=st.stub or st.signature or st.tool.name,
                 stub_tokens=0,
                 context_tokens=st.context_tokens,
-                seen=True,
+                seen=False,
                 deferred=False,
                 discovered=False,
                 in_draft=False,
@@ -396,7 +403,9 @@ def build_tool_capability_model(
                 stub_tokens=st.stub_tokens,
                 context_tokens=st.context_tokens,
                 seen=st.seen,
+                changed=st.changed,
                 deferred=st.deferred,
+                late=st.late,
                 discovered=_is_discovered(st.tool.name, py_name),
                 in_draft=_is_in_draft(st.tool.name, py_name),
                 enabled=True,
