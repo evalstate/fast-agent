@@ -21,6 +21,27 @@ def test_convert_stdio_session_mcp_server() -> None:
     assert settings.command == "/usr/bin/python"
     assert settings.args == ["server.py", "--stdio"]
     assert settings.env == {"API_KEY": "secret", "MODE": "test"}
+    assert settings.cwd is None
+
+
+def test_convert_stdio_session_mcp_server_preserves_session_cwd() -> None:
+    from fast_agent.acp.server.session_runtime import ACPServerSessionRuntime
+
+    stdio_server = McpServerStdio(
+        name="filesystem",
+        command="/usr/bin/python",
+        args=["server.py", "--stdio"],
+        env=[],
+    )
+    settings = convert_acp_mcp_server(stdio_server, cwd="/workspace/project")
+    assert settings.cwd == "/workspace/project"
+
+    requested = ACPServerSessionRuntime._copy_requested_mcp_servers(
+        [stdio_server],
+        cwd="/workspace/project",
+    )
+    assert requested["filesystem"].server_config is not None
+    assert requested["filesystem"].server_config.cwd == "/workspace/project"
 
 
 def test_convert_http_session_mcp_server() -> None:

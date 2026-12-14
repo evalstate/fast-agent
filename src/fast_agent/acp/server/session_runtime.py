@@ -180,11 +180,13 @@ class ACPServerSessionRuntime:
     @staticmethod
     def _copy_requested_mcp_servers(
         mcp_servers: Sequence[ACPConfiguredMCPServer],
+        *,
+        cwd: str | None = None,
     ) -> dict[str, SessionMCPServerState]:
         return {
             server.name: SessionMCPServerState(
                 server_name=server.name,
-                server_config=deepcopy(convert_acp_mcp_server(server)),
+                server_config=deepcopy(convert_acp_mcp_server(server, cwd=cwd)),
                 attached=True,
             )
             for server in mcp_servers
@@ -1153,7 +1155,7 @@ class ACPServerSessionRuntime:
         cwd: str,
         mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio],
     ) -> SessionStateInitialization:
-        requested_mcp_servers = self._copy_requested_mcp_servers(mcp_servers)
+        requested_mcp_servers = self._copy_requested_mcp_servers(mcp_servers, cwd=cwd)
 
         async with self._host._session_lock:
             initialization: _SessionInitialization | None = None
