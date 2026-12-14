@@ -81,6 +81,17 @@ def _pingable_client(client: object | None) -> PingableMCPClient | None:
     return client if isinstance(client, PingableMCPClient) else None
 
 
+@runtime_checkable
+class TransportClosingMCPClient(Protocol):
+    """High-level client capability that reports when its transport has ended."""
+
+    async def wait_for_transport_closed(self) -> None: ...
+
+
+def _transport_closing_client(client: object | None) -> TransportClosingMCPClient | None:
+    return client if isinstance(client, TransportClosingMCPClient) else None
+
+
 def _format_ping_shutdown_error(missed: int, exc: Exception) -> str:
     return f"Ping failed {format_count(missed, 'time')}; last error: {exc}"
 
@@ -384,6 +395,22 @@ async def _run_ping_loop(server_conn: ServerConnection) -> None:
                 break
 
 
+async def _watch_transport_closed(
+    server_conn: ServerConnection,
+    client: TransportClosingMCPClient,
+) -> None:
+    """Retire the runtime when its transport ends, e.g. a stdio server process exits."""
+    await client.wait_for_transport_closed()
+    if server_conn._shutdown_event.is_set():
+        return
+    logger.warning(f"{server_conn.server_name}: MCP server transport closed")
+    server_conn._error_occurred = True
+    server_conn._error_message = _append_stdio_stderr_details(
+        server_conn, "Transport closed: the MCP server connection ended."
+    )
+    server_conn.request_shutdown()
+
+
 def _format_stdio_startup_error(server_conn: ServerConnection, exc: OSError) -> str:
     config = server_conn.server_config
     command_parts = [config.command] if config.command else []
@@ -504,9 +531,19 @@ async def _wait_for_shutdown_with_optional_ping(server_conn: ServerConnection) -
         ping_task = None
     else:
         ping_task = asyncio.create_task(_run_ping_loop(server_conn))
+    closing_client = _transport_closing_client(server_conn.client)
+    transport_task = (
+        asyncio.create_task(_watch_transport_closed(server_conn, closing_client))
+        if closing_client is not None
+        else None
+    )
     try:
         await server_conn.wait_for_shutdown_request()
     finally:
+        if transport_task is not None:
+            transport_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await transport_task
         if ping_task is not None and not ping_task.done():
             ping_task.cancel()
         if subscription_task is not None and not subscription_task.done():

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import sys
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
@@ -14,7 +15,7 @@ from mcp.client.subscriptions import (
     SubscriptionLost,
 )
 from mcp.shared.exceptions import MCPError
-from mcp_types import DiscoverResult, SubscriptionFilter
+from mcp_types import DiscoverResult, SubscriptionFilter, TextContent
 
 from fast_agent.config import MCPServerAuthSettings, MCPServerSettings, Settings
 from fast_agent.context import Context
@@ -777,6 +778,73 @@ async def test_get_server_stdio_timeout_includes_recent_stderr(
     assert "Recent stderr from stdio server:" in details
     assert "npm notice downloading desktop-commander" in details
     assert "npm warn request took longer than expected" in details
+
+
+_EXITING_STDIO_SERVER = """
+import os
+
+from mcp.server.mcpserver import MCPServer
+from mcp.shared.exceptions import MCPError
+
+server = MCPServer("exiting")
+
+
+@server.tool()
+def echo(text: str) -> str:
+    return f"{os.getpid()}:{text}"
+
+
+@server.tool()
+def busy() -> str:
+    raise MCPError(code=-32000, message="Rate limit exceeded")
+
+
+@server.tool()
+def exit_server() -> str:
+    os._exit(1)
+
+
+server.run("stdio")
+"""
+
+
+@pytest.mark.asyncio
+async def test_stdio_server_exit_marks_runtime_disconnected_and_reconnects(tmp_path) -> None:
+    script = tmp_path / "exiting_server.py"
+    script.write_text(_EXITING_STDIO_SERVER)
+    config = MCPServerSettings(
+        name="demo", transport="stdio", command=sys.executable, args=[str(script)]
+    )
+    manager = MCPConnectionManager(server_registry=cast("Any", _DummyStdioRegistry(config)))
+
+    async def echo(server_conn: ServerConnection) -> str:
+        assert server_conn.client is not None
+        result = await server_conn.client.call_tool("echo", {"text": "hi"})
+        content = result.content[0]
+        assert isinstance(content, TextContent)
+        return content.text
+
+    async with manager:
+        first = await manager.get_server("demo", callback_runtime=_callback_runtime())
+        first_pid = (await echo(first)).split(":")[0]
+
+        # A healthy server may answer with the same -32000 code the SDK uses for a closed
+        # connection; that must not retire the runtime.
+        assert first.client is not None
+        with pytest.raises(MCPError) as busy_error:
+            await first.client.call_tool("busy", {})
+        assert busy_error.value.code == -32000
+        assert await manager.get_server("demo", callback_runtime=_callback_runtime()) is first
+        assert first.is_healthy()
+
+        with pytest.raises(MCPError, match="Connection closed"):
+            await first.client.call_tool("exit_server", {})
+        await asyncio.wait_for(_wait_until(lambda: not first.is_healthy()), timeout=5)
+        assert "Transport closed" in str(first._error_message)
+
+        second = await manager.get_server("demo", callback_runtime=_callback_runtime())
+        assert second is not first
+        assert (await echo(second)).split(":")[0] != first_pid
 
 
 @pytest.mark.asyncio

@@ -1,20 +1,25 @@
 import json
 import warnings
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Literal, cast
 
+import anyio
 import httpx2
 import pytest
 from anyio import Event, create_task_group, sleep_forever
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPDeprecationWarning, MCPError
+from mcp.shared.message import SessionMessage
 from mcp_types import (
     INVALID_REQUEST,
     LATEST_PROTOCOL_VERSION,
     METHOD_NOT_FOUND,
     BlobResourceContents,
     EmbeddedResource,
+    JSONRPCRequest,
+    JSONRPCResponse,
     PromptReference,
     TextContent,
     TextResourceContents,
@@ -1005,3 +1010,55 @@ async def test_sanitized_interactive_result_keeps_pending_url_elicitation(
     assert [(item.message, item.url, item.elicitation_id) for item in payload.elicitations] == [
         ("Authenticate to continue", "https://example.test/auth", "auth-1")
     ]
+
+
+@asynccontextmanager
+async def _exiting_legacy_server_transport(server_exited: Event):
+    """Stream transport to a scripted legacy server whose output ends once ``server_exited`` is set."""
+    to_client, client_read = anyio.create_memory_object_stream[SessionMessage | Exception](8)
+    client_write, from_client = anyio.create_memory_object_stream[SessionMessage](8)
+
+    async def serve() -> None:
+        async for session_message in from_client:
+            request = session_message.message
+            if isinstance(request, JSONRPCRequest) and request.method == "initialize":
+                result = {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "serverInfo": {"name": "scripted", "version": "1"},
+                }
+                response = JSONRPCResponse(jsonrpc="2.0", id=request.id, result=result)
+                await to_client.send(SessionMessage(response))
+
+    async def end_output_on_exit() -> None:
+        await server_exited.wait()
+        await to_client.aclose()
+
+    async with create_task_group() as task_group:
+        task_group.start_soon(serve)
+        task_group.start_soon(end_output_on_exit)
+        yield client_read, client_write
+        task_group.cancel_scope.cancel()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_transport_closed_returns_when_server_output_ends() -> None:
+    server_exited = Event()
+    callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+
+    async with MCPClientConnection(
+        _exiting_legacy_server_transport(server_exited),
+        callbacks,
+        protocol_mode="legacy",
+        cache=False,
+    ) as connection:
+        with anyio.move_on_after(0.1) as still_open:
+            await connection.wait_for_transport_closed()
+        assert still_open.cancelled_caught
+
+        server_exited.set()
+        with anyio.fail_after(5):
+            await connection.wait_for_transport_closed()
+
+        with pytest.raises(MCPError, match="Connection closed"):
+            await connection.list_tools()
