@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 from collections import Counter
@@ -84,6 +85,17 @@ def _assert_refresh_budget(requests, *, tool: str, reads: list[str], rotate: boo
     ) == Counter(reads * scans)
 
 
+async def _add_dynamic_tool_and_wait(agent) -> None:
+    await agent.call_tool("add_dynamic_tool", {})
+    async with asyncio.timeout(5):
+        while "dynamic_echo" not in agent.aggregator.tool_catalog().server_tool_names(
+            "modern_http"
+        ):
+            await asyncio.sleep(0.02)
+    listener = await _open_listener(agent)
+    assert listener.notification_count >= 1
+
+
 async def test_modern_tool_subscription_refreshes_cache(fast_agent, requests) -> None:
     @fast_agent.agent(name="probe", model="passthrough", servers=["modern_http"])
     async def run_probe() -> None:
@@ -103,14 +115,33 @@ async def test_modern_tool_subscription_refreshes_cache(fast_agent, requests) ->
             assert "modern_http__dynamic_echo" not in {tool.name for tool in before.tools}
             assert requests == []
 
-            await app.probe.call_tool("add_dynamic_tool", {})
-            async with asyncio.timeout(5):
-                while "dynamic_echo" not in aggregator.tool_catalog().server_tool_names(
-                    "modern_http"
-                ):
-                    await asyncio.sleep(0.02)
-            listener = await _open_listener(app.probe)
-            assert listener.notification_count >= 1
+            await _add_dynamic_tool_and_wait(app.probe)
+            _assert_refresh_budget(requests, tool="add_dynamic_tool", reads=[INITIAL])
+
+    await run_probe()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="PTC requires POSIX")
+async def test_notification_updates_only_previously_disclosed_tools(fast_agent, requests) -> None:
+    @fast_agent.agent(name="probe", model="passthrough?ptc=on", servers=["modern_http"])
+    async def run_probe() -> None:
+        async with fast_agent.run() as app:
+            agent = app.probe
+            agent.context.ptc_search_forced = True
+            await _open_listener(agent)
+            code = "print(await search_tools(query='echo', limit=1))"
+            original = await agent.send("***CALL_TOOL exec_sandbox " + json.dumps({"code": code}))
+            assert "async def modern_http__echo(" in original and "copies" not in original
+            requests.clear()
+
+            await _add_dynamic_tool_and_wait(agent)
+
+            # No manual refresh, inspection or search between the notification and delivery.
+            reply = await agent.send("continue")
+            assert reply.count("<fastagent:tool-changes>") == 1
+            assert reply.count("async def modern_http__echo(") == 1
+            assert "copies: int" in reply and "modern_http__dynamic_echo" not in reply
+            assert "tool-changes" not in await agent.send("again")
             _assert_refresh_budget(requests, tool="add_dynamic_tool", reads=[INITIAL])
 
     await run_probe()

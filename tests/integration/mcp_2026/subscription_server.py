@@ -33,8 +33,19 @@ def initial_app() -> str:
 
 
 @server.tool()
+def echo(message: str) -> str:
+    return message
+
+
+@server.tool()
 async def add_dynamic_tool(ctx: Context) -> str:
     if "dynamic_echo" not in {tool.name for tool in await ctx.mcp_server.list_tools()}:
+        # Revise one existing tool and add a sibling in a single notification.
+        ctx.mcp_server.remove_tool("echo")
+
+        @ctx.mcp_server.tool(name="echo")
+        def revised_echo(message: str, copies: int = 1) -> str:
+            return message * copies
 
         @ctx.mcp_server.tool(name="dynamic_echo")
         def dynamic_echo(message: str) -> str:

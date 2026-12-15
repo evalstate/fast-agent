@@ -481,11 +481,16 @@ def _sandbox_cmd(code: str) -> str:
 
 def _changes_block(agent: McpAgent, reply: str) -> str | None:
     pattern = r"<fastagent:tool-changes>.*?</fastagent:tool-changes>"
-    m_reply = re.search(pattern, reply, flags=re.DOTALL)
-    last_user = [m for m in agent.message_history if m.role == "user"][-1].all_text()
-    m_hist = re.search(pattern, last_user, flags=re.DOTALL)
-    block = m_reply.group(0) if m_reply else None
-    assert block == (m_hist.group(0) if m_hist else None)
+    last_user = [m for m in agent.message_history if m.role == "user"][-1].all_text() or ""
+    blocks = re.findall(pattern, reply, flags=re.DOTALL)
+    assert blocks == re.findall(pattern, last_user, flags=re.DOTALL)
+    assert reply.count("<fastagent:tool-changes>") == len(blocks) <= 1
+    if not blocks:
+        return None
+    (block,) = blocks
+    names = re.findall(r"^async def (\w+)\(|^- `(\w+)`$", block, flags=re.MULTILINE)
+    disclosed = [updated or removed for updated, removed in names]
+    assert len(disclosed) == len(set(disclosed)), disclosed
     return block
 
 
@@ -625,6 +630,109 @@ async def test_ptc_seen_removal_and_combined_update_dedup(peer: CatalogPeer) -> 
         assert (await _surface_state(agent))["demo__ping"][:2] == (True, False)
         assert _changes_block(agent, await agent.send("still gone")) is None
         assert peer.methods == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="PTC requires POSIX")
+async def test_progressive_disclosure_across_catalog_revisions(peer: CatalogPeer) -> None:
+    """Only the definitions actually shown to this model can become dirty."""
+
+    def tool(name: str, revision: int) -> dict[str, Any]:
+        return _tool_def(name, f"{name} edition {revision}", tag=f"{name}-{revision}")
+
+    alpha, beta, gamma, hidden = [tool(name, 1) for name in ("alpha", "beta", "gamma", "hidden")]
+    peer.tools = [alpha, beta, gamma, hidden]
+    peer.list_tag = "catalog-1"
+    async with peer.agent(ptc=True, ptc_search_forced=True) as agent:
+        peer.methods.clear()
+
+        async def publish(*tools: dict[str, Any]) -> None:
+            peer.tools = list(tools)
+            await execute_harness_command(agent, "/tools cache refresh demo")
+            assert peer.methods == ["tools/list", "resources/list"]
+            peer.methods.clear()
+
+        async def search(name: str, edition: int) -> None:
+            reply = await agent.send(
+                _sandbox_cmd(f"print(await search_tools(query='{name}', limit=1))")
+            )
+            assert re.findall(r"async def (\w+)\(", reply) == [f"demo__{name}"]
+            assert f"{name} edition {edition}" in reply
+            assert peer.methods == []
+
+        async def state(*, clean: str = "", dirty: str = "", unseen: str = "") -> None:
+            actual = await _surface_state(agent)
+            assert {name: flags[:2] for name, flags in actual.items()} == {
+                **{f"demo__{n}": (True, False) for n in clean.split()},
+                **{f"demo__{n}": (False, True) for n in dirty.split()},
+                **{f"demo__{n}": (False, False) for n in unseen.split()},
+            }
+
+        async def step(*, updated: str = "", removed: str = "") -> str:
+            reply = await agent.send("continue")
+            block = _changes_block(agent, reply)
+            assert (block is not None) == bool(updated or removed)
+            # Compare the complete turn, not just the first matching stub in a notice.
+            assert Counter(re.findall(r"async def demo__(\w+)\(", reply)) == Counter(
+                updated.split()
+            )
+            assert Counter(re.findall(r"^- `demo__(\w+)`$", reply, re.MULTILINE)) == Counter(
+                removed.split()
+            )
+            assert "demo__hidden" not in reply
+            assert peer.methods == []
+            return block or ""
+
+        await step()
+        await state(unseen="alpha beta gamma hidden")
+        await search("alpha", 1)
+        await state(clean="alpha", unseen="beta gamma hidden")
+        await search("beta", 1)
+        await state(clean="alpha beta", unseen="gamma hidden")
+
+        alpha, gamma = tool("alpha", 2), tool("gamma", 2)
+        await publish(alpha, beta, gamma, hidden)
+        await state(clean="beta", dirty="alpha", unseen="gamma hidden")
+        await execute_harness_command(agent, "/tools")
+        await state(clean="beta", dirty="alpha", unseen="gamma hidden")
+        assert "alpha edition 2" in await step(updated="alpha")
+        await state(clean="alpha beta", unseen="gamma hidden")
+        await search("gamma", 2)
+
+        # Rotate every tag without changing any description or signature.
+        peer.list_tag = "catalog-2"
+        alpha, beta, gamma, hidden = [
+            {**item, "_meta": {PRIMITIVE_TAG: f"rotated-{item['name']}"}}
+            for item in (alpha, beta, gamma, hidden)
+        ]
+        await publish(alpha, beta, gamma, hidden)
+        await state(dirty="alpha beta gamma", unseen="hidden")
+        block = await step(updated="alpha beta gamma")
+        for description in ("alpha edition 2", "beta edition 1", "gamma edition 2"):
+            assert block.count(description) == 1
+        await state(clean="alpha beta gamma", unseen="hidden")
+        await step()
+
+        # A different return shape matters even without a new tag or input signature.
+        alpha = {
+            **alpha,
+            "outputSchema": {"type": "object", "properties": {"net_total": {"type": "number"}}},
+        }
+        await publish(alpha, beta, gamma, hidden)
+        await state(dirty="alpha", clean="beta gamma", unseen="hidden")
+        assert "net_total" in await step(updated="alpha")
+        await step()
+
+        # Remove two known tools and one unknown, then restore the same versions.
+        await publish(alpha)
+        await state(clean="alpha")
+        await step(removed="beta gamma")
+        await step()
+        await publish(alpha, beta, gamma, hidden)
+        await state(clean="alpha", dirty="beta gamma", unseen="hidden")
+        restored = await step(updated="beta gamma")
+        assert "beta edition 1" in restored and "gamma edition 2" in restored
+        await state(clean="alpha beta gamma", unseen="hidden")
+        await step()
 
 
 @pytest.mark.parametrize("bypass", [False, True])
