@@ -1501,10 +1501,17 @@ def render_shortcuts_card(
     env_pieces: list[Text] = []
     if world.mcp_servers:
         mcp_piece = Text()
-        unhealthy = [s for s in world.mcp_servers.values() if s.state != "connected"]
+        unhealthy = [
+            s for s in world.mcp_servers.values() if s.state not in ("connected", "on-demand")
+        ]
         mcp_piece.append("mcp: ", style=muted)
         if not unhealthy:
-            mcp_piece.append(f"{len(world.mcp_servers)} healthy", style=ok_s)
+            on_demand = sum(s.state == "on-demand" for s in world.mcp_servers.values())
+            connected = len(world.mcp_servers) - on_demand
+            if connected:
+                mcp_piece.append(f"{connected} healthy", style=ok_s)
+            if on_demand:
+                mcp_piece.append(f"{' · ' if connected else ''}{on_demand} on-demand", style=muted)
         else:
             names = ", ".join(f"{s.server_name} ({s.state})" for s in unhealthy[:2])
             st = (
@@ -1656,7 +1663,7 @@ def render_header_bar(
         left.append(sep, style=muted)
         left.append("mcp ", style=muted)
         for srv in world.mcp_servers.values():
-            if srv.state == "connected":
+            if srv.state in ("connected", "on-demand"):
                 left.append(g.done_dot, style=muted)
             elif srv.state in ("disconnected", "auth_expired"):
                 left.append(g.fail, style=fail)

@@ -1024,7 +1024,7 @@ def layout_frame(
 
     if frame.query is not None:
         q_line = Text()
-        q_line.append("  filter: ", style=muted_s)
+        q_line.append(f"  {frame.query_label}: ", style=muted_s)
         if frame.query:
             q_line.append(
                 _left_elide_cells(frame.query, safe_cols - q_line.cell_len - 1, g.elision),
@@ -1434,16 +1434,22 @@ class SheetHost(Generic[T]):
         bind_finish = getattr(sheet, "set_finish_callback", None)
         if callable(bind_finish):
             bind_finish(self.finish)
+        bind_redraw = getattr(sheet, "set_redraw_callback", None)
+        if callable(bind_redraw):
+            bind_redraw(self._safe_redraw)
         init_effect_fn = getattr(sheet, "initial_effect", None)
         if callable(init_effect_fn):
             init_eff = init_effect_fn()
             if init_eff is not None:
                 self._spawn_effect(init_eff)
 
-    def _on_arm_expired(self) -> None:
-        self._arm_timer = None
+    def _safe_redraw(self) -> None:
         if not self._closed:
             self._on_redraw()
+
+    def _on_arm_expired(self) -> None:
+        self._arm_timer = None
+        self._safe_redraw()
 
     def is_armed(self) -> bool:
         """Return True once the type-ahead arming window has elapsed."""

@@ -55,6 +55,7 @@ from fast_agent.command_actions.accessors import (
 )
 from fast_agent.commands.command_catalog import command_action_names
 from fast_agent.commands.context import CommandContext, StaticAgentProvider
+from fast_agent.commands.handlers import discover as discover_handlers
 from fast_agent.commands.handlers import display as display_handlers
 from fast_agent.commands.handlers import model as model_handlers
 from fast_agent.commands.handlers import plugins as plugins_handlers
@@ -332,6 +333,12 @@ class SlashCommandHandler:
                 "[<command>] [--json]",
             ),
             _BuiltinSlashCommandSpec(
+                "discover",
+                "Discover MCP servers, skills, docs, agents, and registries from a URL or ARD search",
+                self._handle_discover,
+                "[url-or-domain] [query] [--kind ...] | tools [on|off|status] | allow [list|add|remove]",
+            ),
+            _BuiltinSlashCommandSpec(
                 "skills",
                 "List, browse, search, or manage local skills",
                 run(skills_slash_handlers, "handle_skills"),
@@ -423,7 +430,7 @@ class SlashCommandHandler:
                 "Manage runtime MCP servers and MCP data-layer sessions",
                 run(mcp_slash_handlers, "handle_mcp"),
                 (
-                    "list | status | attach <server> | "
+                    "list | status | cache | discover [url-or-query] | attach <server> | "
                     "connect <target> [--name <server>] [--auth <token>] "
                     "[--timeout <seconds>] [--oauth|--no-oauth] "
                     "[--reconnect|--no-reconnect] | session [list|jar|new|use|clear] | "
@@ -801,6 +808,14 @@ class SlashCommandHandler:
         original_command_name = command_name
         normalized_command_name = strip_casefold(command_name)
 
+        # Legacy card-level plugins can survive config migration. Never let
+        # those shadow the native route or bypass the session command policy.
+        if normalized_command_name == "discover":
+            builtin = self._get_allowed_session_commands().get("discover")
+            if builtin is not None:
+                return await builtin.handler(arguments)
+            return f"Unknown command: /{command_name}"
+
         # Exact-case agent/plugin commands win before case-folded built-ins.
         agent = self._get_current_agent()
         if isinstance(agent, ACPAwareProtocol):
@@ -973,6 +988,25 @@ class SlashCommandHandler:
 
     def _build_tool_call_id(self) -> str:
         return skills_slash_handlers.build_tool_call_id()
+
+    async def _handle_discover(self, arguments: str | None = None) -> str:
+        ctx = self._build_command_context()
+        manager = mcp_slash_handlers._AcpMcpRuntimeManager(self)
+        outcome = await discover_handlers.handle_discover_command(
+            ctx,
+            agent_name=self.current_agent_name,
+            argument=arguments,
+            authority="configured_only",
+            manager=manager,
+        )
+        if outcome.buffer_prefill:
+            outcome.add_message(
+                f"Command produced draft text:\n\n```text\n{outcome.buffer_prefill}\n```",
+                render_markdown=True,
+            )
+        if outcome.requires_refresh and self._acp_context is not None:
+            await self._acp_context.send_available_commands_update()
+        return self._format_outcome_as_markdown(outcome, "/discover")
 
     async def _handle_tasks(self, arguments: str | None = None) -> str:
         outcome = await tasks_handlers.handle_tasks(

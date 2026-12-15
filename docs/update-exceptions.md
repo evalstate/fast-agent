@@ -230,6 +230,27 @@ When upgrading any dependency listed below:
 
 ## `mcp`
 
+- **Intermediate stale markers (`src/fast_agent/mcp/client_connection.py`)**
+  - The SDK's `Client.call_tool()` returns only the final result. The fast-agent
+    subclass wraps `Client._drive_input_required` to retain a boolean stale
+    marker from any input round until the tool finishes. The SDK still owns
+    input dispatch, retries, limits and request state.
+  - Check on upgrade: prefer native primitive tags and stale handling or a
+    public per-round observer. Verify the driver and retry signatures, and
+    remove `_PrimitiveTagWriter` in `client_gateway.py` once the SDK mirrors
+    `Mcp-Primitive-Tag` itself.
+  - Tests: `tests/integration/mcp_2026/test_catalog_request_budget.py` and
+    `tests/unit/fast_agent/mcp/test_client_gateway.py`.
+
+- **Streamable HTTP JSON-RPC reply diagnostics (`src/fast_agent/mcp/client_gateway.py`)**
+  - The HTTPX response hook runs before the streamed body is read. Wrap the
+    response's public `aread()` for JSON POST replies so diagnostics see the
+    decoded bytes only when the MCP transport reads them. This distinguishes
+    actual wire replies from SDK-generated errors without touching SSE streams.
+  - Check on upgrade: verify that Streamable HTTP still uses `Response.aread()`
+    for JSON replies, or switch to a public wire-message observer if added.
+  - Tests: `tests/unit/fast_agent/mcp/test_client_gateway.py`.
+
 - **Wire-order Events/Tasks notification routing and caller-minted `request_id` (`src/fast_agent/mcp/client_connection.py`, `src/fast_agent/mcp/events_stream.py`, `src/fast_agent/mcp/tasks_manager.py`)**
   - `_FastAgentMcpClient._build_session()` chains `ClientSession._intercept_notification`
     to route `notifications/events/*` and `notifications/tasks` synchronously on the
@@ -279,8 +300,9 @@ When upgrading any dependency listed below:
     `tools/call` would trigger a hidden `tools/list` or miss `Mcp-Param-*` headers.
   - Check on upgrade: verify `ClientSession._absorb_tool_listing` signature and
     behavior, or migrate to a public session seeding API if `mcp` adds one.
-  - Tests: `tests/unit/fast_agent/mcp/test_definition_cache_store.py`,
-    `tests/unit/fast_agent/mcp/test_definition_tags_cache.py`.
+  - Tests: `tests/integration/mcp_2026/test_catalog_request_budget.py` checks
+    both header mirroring and output validation on a fresh client without an
+    extra listing. Disk-cache edge cases: `tests/unit/fast_agent/mcp/test_definition_cache_store.py`.
 
 ---
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -259,7 +259,7 @@ class TransportChannelMetrics:
             "stdio": self._handle_stdio_event,
         }
 
-        self._response_channel_by_id: dict[RequestId, ChannelName] = {}
+        self._response_channel_by_id: OrderedDict[RequestId, ChannelName] = OrderedDict()
         self._ping_request_ids: set[RequestId] = set()
         self._discovery_state: Literal["pending", "modern", "legacy-fallback", "failed"] | None = (
             None
@@ -448,6 +448,10 @@ class TransportChannelMetrics:
             and event.message.id is not None
         ):
             self._response_channel_by_id[event.message.id] = event.channel
+            self._response_channel_by_id.move_to_end(event.message.id)
+            # Channel attribution is transient; diagnostics may never look it up.
+            if len(self._response_channel_by_id) > 1024:
+                self._response_channel_by_id.popitem(last=False)
 
     def consume_response_channel(self, request_id: RequestId | None) -> ChannelName | None:
         if request_id is None:

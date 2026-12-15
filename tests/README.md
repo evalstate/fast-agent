@@ -29,3 +29,53 @@ Prefer observable behavior and independent inputs over reconstructing expected
 results from production tables. The catalog filtering test uses a small input
 with duplicates, a retired model, and a second provider, so it can detect broken
 filtering and ordering without copying the live catalog.
+
+## MCP catalog request budgets
+
+```sh
+uv run pytest -q tests/integration/mcp_2026/test_catalog_request_budget.py \
+  tests/integration/mcp_2026/test_modern_subscriptions.py \
+  tests/integration/api/test_tool_list_change.py
+```
+
+The catalog tests drive the real agent and SDK against an in-process HTTP peer.
+Assert on the JSON-RPC methods the peer receives, not calls to a Python listing
+helper: an SDK hit may not send a request. Count startup separately from turns.
+For persistence, create a fresh agent and SDK client sharing only the temporary
+cache directory. Check the tag on the first invocation as well as the absence
+of a list request. The peer uses the PR 81 prototype: per-tool
+`_meta["io.modelcontextprotocol/primitiveTag"]` in place of `Tool.tag`, a
+matching request pin and HTTP header, boolean `stale` on accepted calls and
+HTTP 409 / JSON-RPC `-32030` on rejection. No collection tags are needed.
+
+Use the real Streamable HTTP server for subscription and listener rotation
+budgets, and the stdio test for legacy notification handling. Observe local
+state while waiting for changes; polling with MCP calls can mask a missed
+notification or inflate the counts.
+
+### PTC definition transitions
+
+```sh
+uv run pytest -q tests/unit/fast_agent/ptc/test_ptc_{late_functions,tool_sources}.py \
+  tests/integration/mcp_2026/test_catalog_request_budget.py
+```
+
+`test_definition_transitions` replays one sequence of updates, reversions,
+removals and restoration from different starting exposures. Check the actual
+model input as well as the pre-step badge. The HTTP cases add visible search,
+tag rotation, unseen siblings, call preparation and request counts.
+
+For a local interop demo with the sibling HF server, run in separate terminals:
+
+```sh
+# From fast-agent. Use a local test instance only; the salt endpoint is for tests.
+DEFINITION_TAGS_TEST=true MCP_WORKERS=0 WEB_APP_PORT=38123 pnpm -C ../hf-mcp-server/packages/app dev
+uv run fast-agent go --ptc-search --url 'http://127.0.0.1:38123/mcp?anon&bouquet=search&gradio=none'
+```
+
+Use `^tool:` to send one function definition, leaving its siblings unseen.
+Rotate all tags with `curl -X POST 'http://127.0.0.1:38123/api/definition-tags/salt?value=v2'`
+(add the metrics password header if configured). Run `/tools cache refresh`,
+then `/tools`: only the exposed function should show `changed`. Send another
+message to deliver its update once. The prototype emits and echoes tags; HF
+does not reject calls based on the per-tool tag.

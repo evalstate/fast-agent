@@ -18,6 +18,11 @@ from fast_agent.constants import (
 from fast_agent.history.turns import is_user_prompt
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.ptc.catalog import TOOL_SOURCES_FINGERPRINT_META
+from fast_agent.ptc.definitions import (
+    DEFINITION_VERSIONS_META,
+    TOOL_CHANGES_META,
+    visible_signatures,
+)
 from fast_agent.ptc.mentions import ORIGINAL_TEXT_META, TOOL_DEFINITIONS_META
 from fast_agent.ptc.vocabulary import PTC_VOCABULARY_META
 
@@ -32,7 +37,6 @@ if TYPE_CHECKING:
 _CHECKPOINT_CHANNELS: Final = frozenset(
     {FAST_AGENT_COMPACTION_CHANNEL, FAST_AGENT_PROVIDER_CHECKPOINT, OPENAI_COMPACTION_ITEMS}
 )
-_SIGNATURE_PREFIX = "async def "
 
 
 def notice_target_index(
@@ -75,30 +79,48 @@ def recent_ptc_messages(
         yield message
 
 
-def seen_tool_signatures(messages: Sequence[PromptMessageExtended]) -> frozenset[str]:
-    """Read signatures from sent mentions and visible sandbox results, not nested call logs.
+def shown_definitions(messages: Sequence[PromptMessageExtended]) -> dict[str, str | None]:
+    """Latest visible exposure of each name, stopping at the active checkpoint.
 
-    A search whose result was discarded or truncated away does not reveal a signature.
+    Recheck the actual text: discarding a search or truncating its result is not an
+    exposure. Generated notices on a result message supersede the sandbox output.
     """
-    signatures: set[str] = set()
+    shown: dict[str, str | None] = {}
 
-    def collect(block: TextContent) -> None:
-        signatures.update(
-            line.removeprefix(_SIGNATURE_PREFIX).removesuffix(":")
-            for line in block.text.splitlines()
-            if line.startswith(_SIGNATURE_PREFIX)
-        )
+    def collect(text: str, meta: dict[str, object]) -> None:
+        versions = meta.get(DEFINITION_VERSIONS_META)
+        if versions == {}:
+            return
+        for name, signature in visible_signatures(text):
+            if versions is None:  # Pre-versioning history.
+                shown.setdefault(name, signature)
+            elif isinstance(versions, dict) and isinstance(version := versions.get(name), str):
+                shown.setdefault(name, version)
 
     for message in recent_ptc_messages(messages):
-        for block in message.content:
-            if isinstance(block, TextContent) and TOOL_DEFINITIONS_META in (block.meta or {}):
-                collect(block)
-        for result in (message.tool_results or {}).values():
+        for block in reversed(message.content):
+            if not isinstance(block, TextContent):
+                continue
+            meta = block.meta or {}
+            if TOOL_DEFINITIONS_META in meta or TOOL_CHANGES_META in meta:
+                collect(block.text, meta)
+                removed = meta.get(TOOL_CHANGES_META)
+                if isinstance(removed, list):
+                    for name in removed:
+                        if isinstance(name, str) and f"- `{name}`" in block.text:
+                            shown.setdefault(name, None)
+            elif TOOL_SOURCES_FINGERPRINT_META in meta:
+                carried = meta.get(DEFINITION_VERSIONS_META)
+                if isinstance(carried, dict):
+                    for name, version in carried.items():
+                        if isinstance(name, str) and isinstance(version, str):
+                            shown.setdefault(name, version)
+        for result in reversed((message.tool_results or {}).values()):
             if PTC_VOCABULARY_META in (result.meta or {}):
                 for block in result.content:
                     if isinstance(block, TextContent):
-                        collect(block)
-    return frozenset(signatures)
+                        collect(block.text, result.meta or {})
+    return shown
 
 
 def is_generated_ptc_context_block(block: ContentBlock) -> bool:
@@ -107,6 +129,7 @@ def is_generated_ptc_context_block(block: ContentBlock) -> bool:
     return bool(meta) and (
         TOOL_SOURCES_FINGERPRINT_META in meta
         or TOOL_DEFINITIONS_META in meta
+        or TOOL_CHANGES_META in meta
         or MCP_EVENTS_BLOCK_META in meta
         or MCP_TASKS_BLOCK_META in meta
         or MCP_SKILLS_FINGERPRINT_META in meta

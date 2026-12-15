@@ -43,6 +43,13 @@ from fast_agent.ptc.catalog import (
     function_source,
     unavailable_tool_message,
 )
+from fast_agent.ptc.definitions import (
+    DEFINITION_VERSIONS_META,
+    DefinitionChanges,
+    definition_version,
+    result_versions,
+    visible_signatures,
+)
 from fast_agent.ptc.output import (
     SHOW_HELPER,
     SLICE_FILE_HELPER,
@@ -292,8 +299,8 @@ class _PrintedOutput:
 class _DescriptionBaseline:
     """Upfront stubs captured when ``exec_sandbox`` was first sent in the conversation."""
 
-    stubs: Mapping[str, str]
-    signatures: Mapping[str, str]
+    description: str
+    versions: Mapping[str, str]
     search_active: bool
 
 
@@ -474,7 +481,7 @@ class ProgrammaticToolRuntime:
         )
         late = (
             frozenset(
-                name for name in functions if name not in deferred and name not in baseline.stubs
+                name for name in functions if name not in deferred and name not in baseline.versions
             )
             if baseline is not None
             else frozenset()
@@ -539,8 +546,19 @@ class ProgrammaticToolRuntime:
         )
         return BASE_PRELUDE + unavailable + "".join(helper.prelude for helper in active_helpers)
 
+    def description_versions(self, *, use_history: bool = True) -> Mapping[str, str]:
+        """Initial definitions, superseded by retained messages.
+
+        Even a stateless request gets the frozen description, except when a search-mode
+        switch rebuilds it. In that case only a continuing conversation saw the old one.
+        """
+        baseline = self._sent_baseline
+        if baseline and (use_history or baseline.search_active == self._catalog.search_active):
+            return baseline.versions
+        return {}
+
     def surface(
-        self, model_tools: Sequence[Tool], *, seen_signatures: frozenset[str] = frozenset()
+        self, model_tools: Sequence[Tool], *, changes: DefinitionChanges | None = None
     ) -> ToolSurface:
         """Describe ``model_tools`` (as returned by ``model_tools()``) and the sandbox functions."""
         exposed = [
@@ -572,7 +590,8 @@ class ProgrammaticToolRuntime:
                     late=late,
                     stub_tokens=tokens,
                     source=catalog.sources[name],
-                    seen=(deferred or late) and signature in seen_signatures,
+                    seen=(deferred or late) and changes is not None and name in changes.current,
+                    changed=changes is not None and name in changes.updated,
                 )
             )
         return ToolSurface(
@@ -670,26 +689,23 @@ class ProgrammaticToolRuntime:
             PTC_VOCABULARY_META: self.vocabulary,
         }
 
-    def _upfront_stub(self, function: PtcFunction) -> str:
-        baseline = self._sent_baseline
-        name = function.python_name
-        if (
-            baseline is not None
-            and baseline.search_active == self._catalog.search_active
-            and baseline.signatures.get(name) == function.signature()
-        ):
-            return baseline.stubs[name]
-        return function.stub()
-
-    def tool(self) -> Tool:
+    def _description(self) -> str:
+        # A delta is appended to the conversation instead of rewriting the prompt prefix.
+        # Execution, search and type checking always use the live catalog.
         catalog = self._catalog
+        baseline = self._sent_baseline
+        if baseline is not None and baseline.search_active == catalog.search_active:
+            return baseline.description
         stubs = "\n\n".join(
             [
-                *(self._upfront_stub(function) for function in catalog.upfront),
+                *(function.stub() for function in catalog.upfront),
                 *([SEARCH_STUBS.rstrip()] if catalog.search_active else []),
                 STORE_STUBS.rstrip(),
             ]
         )
+        return render_tool_description(self._instructions(), stubs=stubs)
+
+    def tool(self) -> Tool:
         freeform = self._tool_format == "freeform"
         code_arg = _FREEFORM_CODE_ARG if freeform else "code"
         meta = self.tool_meta()
@@ -701,7 +717,7 @@ class ProgrammaticToolRuntime:
             }
         return Tool(
             name=self.tool_name,
-            description=render_tool_description(self._instructions(), stubs=stubs),
+            description=self._description(),
             input_schema={
                 "type": "object",
                 "properties": {
@@ -734,15 +750,29 @@ class ProgrammaticToolRuntime:
         must be an absolute POSIX path. ``on_search`` observes ``search_tools`` calls, which
         the runtime answers itself rather than dispatching.
         """
+        catalog = self._catalog if catalog is None else catalog
+        searched: set[str] = set()
+
+        def observe(call_id: str, kwargs: dict[str, Any], match: ToolSearchResult) -> None:
+            searched.update(name for name, _ in visible_signatures(match.text))
+            if on_search is not None:
+                on_search(call_id, kwargs, match)
+
         result = await self._execute(
             arguments,
             dispatch,
             catalog=catalog,
             parent_call_id=parent_call_id,
             cwd=cwd,
-            on_search=on_search,
+            on_search=observe,
         )
-        result.meta = {**(result.meta or {}), PTC_VOCABULARY_META: self.vocabulary}
+        result.meta = {
+            **(result.meta or {}),
+            PTC_VOCABULARY_META: self.vocabulary,
+            DEFINITION_VERSIONS_META: result_versions(catalog, result.content, searched)
+            if searched
+            else {},
+        }
         return result
 
     async def _execute(
@@ -750,7 +780,7 @@ class ProgrammaticToolRuntime:
         arguments: Mapping[str, Any],
         dispatch: ToolDispatcher,
         *,
-        catalog: PtcCatalog | None,
+        catalog: PtcCatalog,
         parent_call_id: str | None,
         cwd: str | None,
         on_search: SearchObserver | None,
@@ -770,8 +800,6 @@ class ProgrammaticToolRuntime:
         )
 
         async with self._lock:
-            # One catalogue for the whole run: a tool list refresh applies from the next run.
-            catalog = self._catalog if catalog is None else catalog
             prelude = self._prelude(catalog)
             self._executions += 1
             stats = _ExecutionStats(media_function=catalog.attach_media_function)
@@ -900,8 +928,11 @@ class ProgrammaticToolRuntime:
         ):
             return
         self._sent_baseline = _DescriptionBaseline(
-            stubs={function.python_name: function.stub() for function in catalog.upfront},
-            signatures={function.python_name: function.signature() for function in catalog.upfront},
+            description=self._description(),
+            versions={
+                function.python_name: definition_version(catalog.tools[function.tool_name])
+                for function in catalog.upfront
+            },
             search_active=catalog.search_active,
         )
 

@@ -12,7 +12,10 @@ from fast_agent.commands.command_catalog import (
     CommandActionSpec,
     get_command_spec,
 )
-from fast_agent.commands.mcp_command_intents import MCP_TOP_LEVEL_ACTION_DESCRIPTIONS
+from fast_agent.commands.mcp_command_intents import (
+    MCP_CACHE_USAGE,
+    MCP_TOP_LEVEL_ACTION_DESCRIPTIONS,
+)
 from fast_agent.commands.metadata_labels import (
     metadata_argument_label,
     metadata_option_label,
@@ -313,6 +316,21 @@ def _mcp_action_payloads() -> list[CommandIndexAction]:
             "examples": ["/mcp status"],
         },
         {
+            "name": "cache",
+            "summary": MCP_TOP_LEVEL_ACTION_DESCRIPTIONS["cache"],
+            "usage": MCP_CACHE_USAGE,
+            "examples": [
+                "/mcp cache",
+                "/mcp cache refresh docs",
+                "/mcp cache clear docs",
+                "/mcp cache mode ttl docs",
+            ],
+            "notes": [
+                "Without arguments, the local view does not contact servers.",
+                "These controls alias /tools cache. Omit the server to target all attached servers.",
+            ],
+        },
+        {
             "name": "attach",
             "summary": MCP_TOP_LEVEL_ACTION_DESCRIPTIONS["attach"],
             "usage": "/mcp attach <server-name>",
@@ -442,11 +460,12 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
         {
             "name": "mcp",
             "summary": "Runtime MCP control",
-            "usage": "/mcp [list|status|attach|connect|disconnect|reconnect] [args]",
+            "usage": "/mcp [list|status|cache|attach|connect|disconnect|reconnect] [args]",
             "actions": _mcp_action_payloads(),
             "examples": [
                 "/mcp list",
                 "/mcp status",
+                "/mcp cache",
                 "/mcp attach docs",
                 "/mcp connect <target>",
                 "/mcp disconnect <server>",

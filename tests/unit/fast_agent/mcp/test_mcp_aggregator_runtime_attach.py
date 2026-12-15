@@ -20,6 +20,7 @@ from fast_agent.config import MCPServerSettings
 from fast_agent.context import Context
 from fast_agent.mcp.app_integrations import AppServerConfig
 from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
+from fast_agent.mcp.definition_tags import ServerToolCacheState
 from fast_agent.mcp.mcp_aggregator import (
     MCPAggregator,
     MCPAttachOptions,
@@ -224,25 +225,7 @@ async def test_fetch_server_tools_optimistic_fallback_when_capability_missing() 
             del server_name, feature
             return False
 
-        async def _execute_on_server(
-            self,
-            server_name: str,
-            operation_type: str,
-            operation_name: str,
-            method_name: str,
-            method_args=None,
-            error_factory=None,
-            progress_callback=None,
-        ):
-            del (
-                server_name,
-                operation_type,
-                operation_name,
-                method_name,
-                method_args,
-                error_factory,
-                progress_callback,
-            )
+        async def run_on_server(self, server_name, call, *, detail_label=None, **kwargs):
             return ListToolsResult(tools=[Tool(name="echo", input_schema={"type": "object"})])
 
     aggregator = _FallbackAggregator(
@@ -264,33 +247,16 @@ async def test_runtime_server_is_published_only_after_discovery() -> None:
             del server_name
             return ServerCapabilities.model_validate({"tools": {}, "prompts": {}})
 
-        async def _execute_on_server(
-            self,
-            server_name: str,
-            operation_type: str,
-            operation_name: str,
-            method_name: str,
-            method_args=None,
-            error_factory=None,
-            progress_callback=None,
-        ):
-            del (
-                server_name,
-                operation_type,
-                operation_name,
-                method_args,
-                error_factory,
-                progress_callback,
-            )
-            if method_name == "list_tools":
+        async def run_on_server(self, server_name, call, *, detail_label=None, **kwargs):
+            if detail_label == "list_tools":
                 assert context.server_registry is not None
                 assert context.server_registry.get_server_config("runtime") is None
                 return ListToolsResult(tools=[Tool(name="echo", input_schema={"type": "object"})])
-            if method_name == "list_prompts":
+            if detail_label == "list_prompts":
                 assert context.server_registry is not None
                 assert context.server_registry.get_server_config("runtime") is None
                 return SimpleNamespace(prompts=[SimpleNamespace(name="demo-prompt")])
-            raise AssertionError(f"Unexpected MCP method: {method_name}")
+            raise AssertionError(f"Unexpected MCP method: {detail_label}")
 
         async def _evaluate_app_integrations_for_server(
             self,
@@ -321,6 +287,7 @@ async def test_runtime_server_is_published_only_after_discovery() -> None:
     assert aggregator.server_names == ["runtime"]
     assert context.server_registry is not None
     assert context.server_registry.get_server_origin("runtime") == "runtime"
+    assert aggregator.cached_server_status()["runtime"].is_connected is None
 
 
 @pytest.mark.asyncio
@@ -345,31 +312,14 @@ async def test_attachment_discovery_failure_rolls_back_transaction(
             del server_name
             return ServerCapabilities.model_validate({"tools": {}, "prompts": {}})
 
-        async def _execute_on_server(
-            self,
-            server_name,
-            operation_type,
-            operation_name,
-            method_name,
-            method_args=None,
-            error_factory=None,
-            progress_callback=None,
-        ):
-            del (
-                server_name,
-                operation_type,
-                operation_name,
-                method_args,
-                error_factory,
-                progress_callback,
-            )
-            if method_name == "list_tools":
+        async def run_on_server(self, server_name, call, *, detail_label=None, **kwargs):
+            if detail_label == "list_tools":
                 return ListToolsResult(tools=[Tool(name="staged", input_schema={"type": "object"})])
-            if method_name == "list_prompts":
+            if detail_label == "list_prompts":
                 if failure == "cancel":
                     raise asyncio.CancelledError
                 raise RuntimeError("discovery failed")
-            raise AssertionError(method_name)
+            raise AssertionError(detail_label)
 
     aggregator = _FailingAggregator(
         server_names=[],
@@ -458,27 +408,10 @@ async def test_attachment_reconnect_override_is_local_and_not_published() -> Non
             assert config.reconnect_on_disconnect is True
             return ServerCapabilities()
 
-        async def _execute_on_server(
-            self,
-            server_name,
-            operation_type,
-            operation_name,
-            method_name,
-            method_args=None,
-            error_factory=None,
-            progress_callback=None,
-        ):
-            del (
-                server_name,
-                operation_type,
-                operation_name,
-                method_args,
-                error_factory,
-                progress_callback,
-            )
-            if method_name == "list_tools":
+        async def run_on_server(self, server_name, call, *, detail_label=None, **kwargs):
+            if detail_label == "list_tools":
                 return ListToolsResult(tools=[])
-            raise AssertionError(method_name)
+            raise AssertionError(detail_label)
 
     aggregator = _OverrideAggregator(
         server_names=[],
@@ -589,26 +522,10 @@ async def test_subscription_refresh_uses_public_refresh_mode_and_commits_canonic
                 }
             )
 
-        async def _execute_on_server(
-            self,
-            server_name: str,
-            operation_type: str,
-            operation_name: str,
-            method_name: str,
-            method_args=None,
-            error_factory=None,
-            progress_callback=None,
-        ):
-            del (
-                server_name,
-                operation_type,
-                operation_name,
-                error_factory,
-                progress_callback,
-            )
-            args = dict(method_args or {})
-            self.calls.append((method_name, args))
-            if method_name == "list_tools":
+        async def _execute_initial_server_operation(self, server_name, try_execute):
+
+            async def list_tools(**kwargs):
+                self.calls.append(("list_tools", kwargs))
                 tool = Tool.model_validate(
                     {
                         "name": "render",
@@ -622,9 +539,13 @@ async def test_subscription_refresh_uses_public_refresh_mode_and_commits_canonic
                     }
                 )
                 return ListToolsResult(tools=[tool])
-            if method_name == "list_prompts":
+
+            async def list_prompts(**kwargs):
+                self.calls.append(("list_prompts", kwargs))
                 return ListPromptsResult(prompts=[Prompt(name="draft")])
-            if method_name == "list_resources":
+
+            async def list_resources(**kwargs):
+                self.calls.append(("list_resources", kwargs))
                 if self.fail_resource_list:
                     raise RuntimeError("transient resource-list failure")
                 return ListResourcesResult(
@@ -632,7 +553,9 @@ async def test_subscription_refresh_uses_public_refresh_mode_and_commits_canonic
                         Resource(name="App", uri="ui://component/app"),
                     ]
                 )
-            if method_name == "read_resource":
+
+            async def read_resource(**kwargs):
+                self.calls.append(("read_resource", kwargs))
                 return ReadResourceResult(
                     contents=[
                         TextResourceContents(
@@ -642,7 +565,16 @@ async def test_subscription_refresh_uses_public_refresh_mode_and_commits_canonic
                         )
                     ]
                 )
-            raise AssertionError(method_name)
+
+            return await try_execute(
+                SimpleNamespace(
+                    connection_token=object(),
+                    list_tools=list_tools,
+                    list_prompts=list_prompts,
+                    list_resources=list_resources,
+                    read_resource=read_resource,
+                )
+            )
 
     aggregator = _RefreshContractAggregator(
         server_names=["alpha"],
@@ -694,7 +626,7 @@ async def test_card_tool_refresh_preserves_visible_namespace() -> None:
             del server_name
             return feature == "tools"
 
-        async def _execute_on_server(self, *args, **kwargs):
+        async def run_on_server(self, *args, **kwargs):
             del args, kwargs
             return ListToolsResult(
                 tools=[
@@ -901,25 +833,24 @@ async def test_refresh_attached_server_cache_discovers_mcp_skill_registry() -> N
             del server_name
             return feature in {"resources", "tools", "prompts"}
 
-        async def _execute_on_server(
-            self,
-            server_name: str,
-            operation_type: str,
-            operation_name: str,
-            method_name: str,
-            method_args=None,
-            error_factory=None,
-            progress_callback=None,
-        ):
-            del server_name, operation_type, operation_name, error_factory, progress_callback
-            if method_name == "list_tools":
+        async def _execute_initial_server_operation(self, server_name, try_execute):
+            async def list_tools(**kwargs):
                 return ListToolsResult(tools=[])
-            if method_name == "list_prompts":
+
+            async def list_prompts(**kwargs):
                 return SimpleNamespace(prompts=[])
-            if method_name == "list_skills":
-                assert method_args is None
+
+            async def list_skills():
                 return ListSkillsResult(skills=[entry])
-            raise AssertionError(f"Unexpected MCP method: {method_name}")
+
+            return await try_execute(
+                SimpleNamespace(
+                    connection_token=object(),
+                    list_tools=list_tools,
+                    list_prompts=list_prompts,
+                    list_skills=list_skills,
+                )
+            )
 
         async def _evaluate_app_integrations_for_server(
             self,
@@ -946,6 +877,64 @@ async def test_refresh_attached_server_cache_discovers_mcp_skill_registry() -> N
     assert registries[0].server_name == "runtime"
     assert [skill.name for skill in registries[0].skills] == ["demo"]
     assert await aggregator._mcp_skills_total("runtime") == 1
+
+
+@pytest.mark.asyncio
+async def test_cached_server_status_tracks_attached_health_without_discovery() -> None:
+    config = MCPServerSettings(name="hf", transport="http", url="https://example.org/mcp")
+    aggregator = MCPAggregator(
+        server_names=["internal"],
+        connection_persistence=True,
+        context=_build_context({"internal": config}),
+    )
+    assert aggregator.cached_server_status() == {}
+    ready = asyncio.Event()
+    ready.set()
+    conn = SimpleNamespace(
+        server_config=config,
+        _initialized_event=ready,
+        _error_message=None,
+        is_healthy=lambda: True,
+    )
+    connections = {"internal": conn}
+    aggregator._persistent_connection_manager = cast(
+        "MCPConnectionManager", SimpleNamespace(running_servers=connections)
+    )
+    aggregator._attached_server_names = ["internal"]
+    aggregator._server_to_tool_map["internal"] = [
+        NamespacedTool(
+            tool=Tool(name="run", input_schema={"type": "object"}),
+            server_name="internal",
+            namespaced_tool_name="hf__run",
+        )
+    ]
+    await aggregator._record_server_call("internal", "tools/list", True)
+    cache = ServerToolCacheState(
+        server_name="internal",
+        tool_count=1,
+        ttl_ms=300_000,
+        model_reuses=7,
+        tool_tags={"run": "private-tag"},
+        model_turn=object(),
+    )
+    aggregator._server_cache_states["internal"] = cache
+    before = aggregator.cached_server_status()["hf"]
+    assert before.tool_cache and before.tool_cache.tagged_tools == 1
+    assert before.tool_cache.ttl_ms == 300_000
+    assert "private-tag" not in before.model_dump_json()
+    cache.model_reuses += 1
+    assert before.is_connected and before.transport == "http"
+    assert before.tools_count == 1 and before.tool_call_count == 0
+
+    await aggregator._record_server_call("internal", "tools/call", False)
+    connections.clear()
+    after = aggregator.cached_server_status()["hf"]
+    assert after.tool_cache and after.tool_cache.model_reuses == 8
+    assert before.tool_cache.model_reuses == 7
+    assert after.is_connected is False and after.transport == "http"
+    assert after.tool_call_count == 1 and after.operation_count == 2
+    assert before.operation_count == 1
+    assert not aggregator.initialized
 
 
 @pytest.mark.asyncio
@@ -1171,10 +1160,8 @@ async def test_fullscreen_stdio_startup_overlaps_handshakes_but_commits_in_order
         async def get_capabilities(self, server_name: str):
             return ServerCapabilities.model_validate({"tools": {}})
 
-        async def _execute_on_server(
-            self, server_name, operation_type, operation_name, method_name, *args, **kwargs
-        ):
-            assert method_name == "list_tools"
+        async def run_on_server(self, server_name, call, *, detail_label=None, **kwargs):
+            assert detail_label == "list_tools"
             discovered.append(server_name)
             return ListToolsResult(tools=[])
 

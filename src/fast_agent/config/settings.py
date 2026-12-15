@@ -16,6 +16,7 @@ from fast_agent.plugins.models import (
 from fast_agent.tools.environment_config import EnvironmentSpec
 
 from ._validation import _normalize_provider_section_aliases
+from .discovery import DiscoverySettings
 from .logging import LoggerSettings, OpenTelemetrySettings, TUISettings
 from .mcp import MCPSettings, _migrate_legacy_mcp_settings_values
 from .providers import (
@@ -343,6 +344,9 @@ class Settings(BaseSettings):
 
     plugins: PluginsSettings = Field(default_factory=PluginsSettings)
     """Command plugin selection and marketplace settings."""
+
+    discovery: DiscoverySettings = Field(default_factory=DiscoverySettings)
+    """Native /discover registry, site, and network policy settings."""
 
     tui: TUISettings = Field(default_factory=TUISettings)
     """Interactive TUI settings."""

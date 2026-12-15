@@ -48,22 +48,13 @@ def _make_stub_aggregator(
     execute_result: object | None = None,
     execute_error: Exception | None = None,
 ) -> MCPAggregator:
-    """Create a stub aggregator with configurable _execute_on_server behavior."""
+    """Create a stub aggregator with configurable operation results."""
 
     class _Stub(MCPAggregator):
         async def server_supports_feature(self, server_name, feature):
             return supports_tools
 
-        async def _execute_on_server(
-            self,
-            server_name,
-            operation_type,
-            operation_name,
-            method_name,
-            method_args=None,
-            error_factory=None,
-            progress_callback=None,
-        ):
+        async def run_on_server(self, server_name, call, *, detail_label=None, **kwargs):
             if execute_error is not None:
                 raise execute_error
             return execute_result
@@ -670,19 +661,9 @@ async def test_attach_server_force_reconnect_refreshes_capabilities_cache(
     )
 
     class _ReconnectAwareAggregator(MCPAggregator):
-        async def _execute_on_server(
-            self,
-            server_name,
-            operation_type,
-            operation_name,
-            method_name,
-            method_args=None,
-            error_factory=None,
-            progress_callback=None,
-        ):
-            del operation_type, operation_name, method_args, error_factory, progress_callback
+        async def run_on_server(self, server_name, call, *, detail_label=None, **kwargs):
             capabilities = self._require_server_registry().get_server_capabilities(server_name)
-            if method_name == "list_tools":
+            if detail_label == "list_tools":
                 if capabilities and capabilities.tools:
                     return ListToolsResult(
                         tools=[Tool(name="echo", input_schema={"type": "object"})]
@@ -690,14 +671,14 @@ async def test_attach_server_force_reconnect_refreshes_capabilities_cache(
                 raise McpError.from_error_data(
                     ErrorData(code=METHOD_NOT_FOUND_ERROR_CODE, message="Method not found")
                 )
-            if method_name == "list_prompts":
+            if detail_label == "list_prompts":
                 prompts = (
                     [SimpleNamespace(name="new-prompt")]
                     if capabilities and capabilities.prompts
                     else []
                 )
                 return SimpleNamespace(prompts=prompts)
-            raise AssertionError(f"Unexpected MCP method: {method_name}")
+            raise AssertionError(f"Unexpected MCP method: {detail_label}")
 
         async def _evaluate_app_integrations_for_server(
             self,
@@ -750,6 +731,7 @@ async def test_list_prompts_does_not_cache_transient_list_failure() -> None:
             method_args=None,
             error_factory=None,
             progress_callback=None,
+            prepared_tags=None,
         ):
             del operation_type, operation_name, method_args, progress_callback
             assert server_name == "alpha"

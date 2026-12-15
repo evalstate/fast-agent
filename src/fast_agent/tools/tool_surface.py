@@ -28,6 +28,16 @@ LARGE_STUB_TOKENS = 1000
 """Programmatic function stubs at or above this estimate are flagged as large."""
 
 
+@dataclass(slots=True)
+class ToolContextCounts:
+    """Reachable definitions by disclosure state, not invocation count."""
+
+    current: int = 0
+    changed: int = 0
+    unseen: int = 0
+    upfront: int = 0
+
+
 class ToolExposure(StrEnum):
     MODEL = "model"
     """The tool definition is sent to the model with each request."""
@@ -71,7 +81,9 @@ class SurfaceTool:
     """Source group of a programmatic function: an MCP server name, ``card``, ``agents``,
     ``local`` or ``builtin``."""
     seen: bool = False
-    """Whether this deferred or late function's signature is in the retained conversation."""
+    """Whether this deferred or late function's current definition is in the retained conversation."""
+    changed: bool = False
+    """Whether a previously shown PTC definition is no longer current (implies ``seen=False``)."""
 
     @property
     def large(self) -> bool:

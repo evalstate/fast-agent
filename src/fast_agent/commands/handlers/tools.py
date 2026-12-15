@@ -6,23 +6,27 @@ import re
 import textwrap
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from rich.text import Text
 
 from fast_agent.commands.handlers._text_formatting import indexed_row
 from fast_agent.commands.handlers._text_utils import truncate_description
+from fast_agent.commands.mcp_command_intents import ToolsCacheQuery, parse_mcp_cache_tokens
 from fast_agent.commands.renderers.tools_markdown import render_tool_query_markdown
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.commands.tool_summaries import (
+    TOOL_ACTIVITY_HELP,
     ProviderToolSummary,
     ToolsListing,
     ToolSummary,
+    agent_tool_invocation_counts,
     build_tools_listing,
     code_tool_description,
     format_token_estimate,
     provider_tool_status_label,
     ptc_settings_label,
+    tool_activity_badges,
 )
 from fast_agent.interfaces import AgentProtocol
 from fast_agent.ptc.mentions import (
@@ -32,11 +36,12 @@ from fast_agent.ptc.mentions import (
     tool_mention_token,
 )
 from fast_agent.tools.tool_surface import LARGE_STUB_TOKENS, resolve_tool_surface
+from fast_agent.utils.commandline import split_commandline
 from fast_agent.utils.count_display import format_count
 from fast_agent.utils.text import strip_to_none
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from fast_agent.commands.context import CommandContext
     from fast_agent.mcp.definition_tags import (
@@ -59,10 +64,6 @@ SELECT_ACTIONS = ("select", "browse", "explore")
 CACHE_ACTION = "cache"
 TOOLS_SELECT_USAGE = "/tools select [<function>...]"
 TOOLS_ADD_USAGE = TOOLS_SELECT_USAGE
-TOOLS_CACHE_USAGE = (
-    "/tools cache [status|refresh [<server>]|clear [<server>]|"
-    "mode <optimistic|ttl|bypass> [<server>]]"
-)
 TOOLS_USAGE = (
     f"/tools [list [{SHOW_ALL_FLAG}]|view <tool-name>|select [<function>...]|"
     "cache [status|refresh|clear|mode]|ptc]"
@@ -92,22 +93,15 @@ class ToolsSelectQuery:
     """Pick PTC functions interactively, then add their ``^tool:`` mentions to the draft."""
 
 
-@dataclass(frozen=True, slots=True)
-class ToolsCacheQuery:
-    """Inspect, refresh, clear, or configure MCP tool list caches."""
-
-    subaction: Literal["status", "refresh", "clear", "mode"] = "status"
-    mode: ServerToolCacheMode | None = None
-    server_name: str | None = None
-
-
 type ToolsCommand = ToolsQuery | ToolsAddQuery | ToolsSelectQuery | ToolsCacheQuery
 
 
 @runtime_checkable
-class _ToolCacheAggregator(Protocol):
+class _ToolCacheReader(Protocol):
     def get_tool_cache_states(self) -> list[ServerToolCacheState]: ...
 
+
+class _ToolCacheAggregator(_ToolCacheReader, Protocol):
     async def set_tool_cache_mode(
         self,
         mode: ServerToolCacheMode,
@@ -126,12 +120,6 @@ class _ToolCacheAggregator(Protocol):
 
 
 @runtime_checkable
-class _HasToolCacheAggregator(Protocol):
-    @property
-    def aggregator(self) -> _ToolCacheAggregator: ...
-
-
-@runtime_checkable
 class ToolPickerIO(Protocol):
     """Command IO that can run the interactive PTC function picker."""
 
@@ -145,7 +133,7 @@ def parse_tools_query(argument: str | None) -> ToolsCommand:
 
     A leading ``--`` ends action parsing: ``/tools -- select`` inspects a tool named ``select``.
     """
-    tokens = (argument or "").split()
+    tokens = split_commandline(argument or "", syntax="posix")
     action = tokens[0].casefold() if tokens else ""
     if action == END_OF_ACTIONS:
         if len(tokens) != 2:
@@ -178,41 +166,7 @@ def parse_tools_query(argument: str | None) -> ToolsCommand:
             raise ValueError(f"Usage: {TOOLS_SELECT_USAGE}")
         return ToolsAddQuery(names=names)
     if action == CACHE_ACTION:
-        rest = tokens[1:]
-        if not rest or rest[0].casefold() == "status":
-            if len(rest) > 1:
-                raise ValueError(f"Usage: {TOOLS_CACHE_USAGE}")
-            return ToolsCacheQuery(subaction="status")
-        subaction = rest[0].casefold()
-        if subaction == "refresh":
-            if len(rest) > 2 or (len(rest) == 2 and rest[1].startswith("-")):
-                raise ValueError("Usage: /tools cache refresh [<server>]")
-            return ToolsCacheQuery(
-                subaction="refresh",
-                server_name=rest[1] if len(rest) == 2 else None,
-            )
-        if subaction == "clear":
-            if len(rest) > 2 or (len(rest) == 2 and rest[1].startswith("-")):
-                raise ValueError("Usage: /tools cache clear [<server>]")
-            return ToolsCacheQuery(
-                subaction="clear",
-                server_name=rest[1] if len(rest) == 2 else None,
-            )
-        if subaction == "mode":
-            if len(rest) < 2 or len(rest) > 3:
-                raise ValueError("Usage: /tools cache mode <optimistic|ttl|bypass> [<server>]")
-            mode_raw = rest[1].casefold()
-            if mode_raw not in ("optimistic", "ttl", "bypass"):
-                raise ValueError("Usage: /tools cache mode <optimistic|ttl|bypass> [<server>]")
-            server_name = rest[2] if len(rest) == 3 else None
-            if server_name is not None and server_name.startswith("-"):
-                raise ValueError("Usage: /tools cache mode <optimistic|ttl|bypass> [<server>]")
-            return ToolsCacheQuery(
-                subaction="mode",
-                mode=mode_raw,
-                server_name=server_name,
-            )
-        raise ValueError(f"Usage: {TOOLS_CACHE_USAGE}")
+        return parse_mcp_cache_tokens(tokens, command="tools")
 
     names = [token for token in tokens if token != SHOW_ALL_FLAG and token.casefold() != "summary"]
     if len(names) > 1 or any(name.startswith("-") for name in names):
@@ -259,14 +213,17 @@ def _append_suffix(line: Text, suffix: str) -> None:
 def _append_context(line: Text, summary: ToolSummary) -> None:
     if summary.deferred:
         line.append(f" {format_token_estimate(summary.stub_tokens)} on demand", style="dim")
-        return
-    if summary.late:
+    elif summary.late:
         line.append(f" {format_token_estimate(summary.stub_tokens)} late", style="dim")
-        return
-    if summary.context_tokens is not None:
+    elif summary.context_tokens is not None:
         line.append(f" {format_token_estimate(summary.context_tokens)}", style="dim")
-    if summary.large:
-        line.append(" large", style="bright_yellow")
+        if summary.large:
+            line.append(" large", style="bright_yellow")
+    activity = tool_activity_badges(
+        seen=summary.seen, call_count=summary.call_count, changed=summary.changed
+    )
+    if activity:
+        line.append(f" · {activity}", style="dim")
 
 
 def _format_tool_line(summary: ToolSummary) -> Text:
@@ -378,6 +335,11 @@ def _group_names(summaries: list[ToolSummary]) -> str:
     used = 0
     for summary in summaries:
         name = summary.python_name or summary.name
+        activity = tool_activity_badges(
+            seen=summary.seen, call_count=summary.call_count, changed=summary.changed
+        )
+        if activity:
+            name = f"{name} ({activity})"
         if names and used + len(name) > _GROUP_NAMES_WIDTH:
             return ", ".join(names) + f", +{len(summaries) - len(names)} more"
         names.append(name)
@@ -535,6 +497,8 @@ def render_tools_listing(agent_name: str, listing: ToolsListing, *, show_all: bo
         content.append("\n")
     content.append("\n")
 
+    if listing.model or listing.programmatic:
+        content.append(f"{TOOL_ACTIVITY_HELP}\n\n", style="dim")
     shown = _append_model_tools(content, listing) if listing.model else 0
     _append_programmatic_tools(content, listing, show_all=show_all, start=shown + 1)
     _append_provider_tool_section(content, listing.provider, programmatic=listing.ptc is not None)
@@ -606,24 +570,7 @@ async def _select_tool_mentions(
         _add_tool_mentions(outcome, surface, names, agent_name=agent_name)
 
 
-def format_short_tag(tag: str | None) -> str:
-    """Shorten a definition tag for compact terminal display."""
-    if not tag:
-        return "none"
-    if ":" in tag:
-        prefix, value = tag.split(":", 1)
-        if len(value) > 8:
-            return f"{prefix}:{value[:8]}…"
-        return tag
-    if len(tag) > 12:
-        return f"{tag[:12]}…"
-    return tag
-
-
-def _format_cache_age(fetched_at: float | None, now: float) -> str:
-    if fetched_at is None:
-        return "never"
-    elapsed = max(0.0, now - fetched_at)
+def _format_cache_duration(elapsed: float) -> str:
     if elapsed < 1.0:
         return f"{int(elapsed * 1000)}ms"
     if elapsed < 60.0:
@@ -637,18 +584,22 @@ def render_tool_cache_status(
     states: Sequence[ServerToolCacheState],
     *,
     now: float | None = None,
+    label: Callable[[str], str] = str,
 ) -> Text:
     """Render per-server MCP tool list cache status as Rich Text."""
     current_time = time.monotonic() if now is None else now
     content = Text()
+    content.append("MCP Tool List Caches", style="bold")
+    content.append("\nRead-only snapshot\nControls: /tools cache refresh|clear|mode", style="dim")
     if not states:
-        content.append("No MCP servers with tool cache state are attached.", style="dim")
+        content.append("\n\nNo MCP servers with tool cache state are attached.", style="dim")
         return content
 
-    content.append("MCP Tool List Caches", style="bold")
     for state in states:
         content.append("\n\n")
-        content.append(state.server_name, style="bright_blue bold")
+        content.append(label(state.server_name), style="bright_blue bold")
+        content.append("  policy: ", style="dim")
+        content.append(state.policy_label, style="default")
         content.append("  mode: ", style="dim")
         mode_style = (
             "bright_green"
@@ -659,31 +610,34 @@ def render_tool_cache_status(
         if state.mode_explicit:
             content.append(" (manual)", style="dim")
 
-        content.append("\n  list tag: ", style="dim")
-        content.append(format_short_tag(state.list_tag), style="default")
-        if state.discover_tag is not None:
-            content.append("  discover (diagnostic): ", style="dim")
-            content.append(format_short_tag(state.discover_tag), style="dim")
-
-        per_tool = f"{len(state.tool_tags)}/{state.tool_count}" if state.tool_tags else "none"
-        ttl_label = f"{state.ttl_ms}ms" if state.ttl_ms is not None else "none"
-        scope_label = state.cache_scope or "none"
-        age_label = _format_cache_age(state.fetched_at, current_time)
-        content.append("\n  tool tags: ", style="dim")
-        content.append(per_tool, style="default")
-        content.append("  ttlMs: ", style="dim")
-        content.append(ttl_label, style="default")
-        content.append("  cacheScope: ", style="dim")
-        content.append(scope_label, style="default")
-        content.append("  age: ", style="dim")
-        content.append(age_label, style="default")
-        if state.last_event:
-            content.append("  last: ", style="dim")
-            content.append(state.last_event, style="default")
-
-        content.append("\n  counters: ", style="dim")
+        age = (
+            "never"
+            if state.fetched_at is None
+            else _format_cache_duration(max(0.0, current_time - state.fetched_at))
+        )
+        catalog = f"{state.tool_count} tools"
+        if state.is_partial:
+            catalog += " (partial)"
+        content.append(f"\n  catalog: {catalog}  age: {age}", style="default")
+        ttl = f"{state.ttl_ms}ms" if state.ttl_ms is not None else "none"
+        if state.expires_at is not None:
+            remaining = state.expires_at - current_time
+            ttl += (
+                f" (expires in {_format_cache_duration(remaining)})"
+                if remaining > 0
+                else " (expired)"
+            )
         content.append(
-            f"tagged calls={state.tagged_calls}, "
+            f"\n  ttlMs: {ttl}  cacheScope: {state.cache_scope or 'none'}", style="default"
+        )
+        content.append(f"\n  model reuses: {state.model_reuses}", style="default")
+        decision = state.last_decision or "No model check recorded"
+        content.append(f"\n  last model decision: {decision}", style="default")
+        content.append(f"\n  tool tags: {len(state.tool_tags)}/{state.tool_count}", style="default")
+        if state.last_event:
+            content.append(f"\n  last: {state.last_event}", style="dim")
+        content.append(
+            f"\n  tagged calls={state.tagged_calls}, "
             f"rejections={state.stale_rejections}, "
             f"stale signals={state.stale_signals}, "
             f"refreshes={state.refreshes}",
@@ -692,7 +646,9 @@ def render_tool_cache_status(
     return content
 
 
-def render_tool_cache_refresh(results: Sequence[ToolCacheRefreshResult]) -> Text:
+def render_tool_cache_refresh(
+    results: Sequence[ToolCacheRefreshResult], *, label: Callable[[str], str] = str
+) -> Text:
     """Render `/tools cache refresh` results as Rich Text."""
     content = Text()
     if not results:
@@ -702,112 +658,91 @@ def render_tool_cache_refresh(results: Sequence[ToolCacheRefreshResult]) -> Text
     content.append("MCP Tool Cache Refresh", style="bold")
     for res in results:
         content.append("\n  ")
-        content.append(res.server_name, style="bright_blue bold")
+        content.append(label(res.server_name), style="bright_blue bold")
         content.append(": ", style="dim")
         if not res.ok:
             content.append(f"error ({res.error or 'refresh failed'})", style="red")
-        elif res.old_list_tag == res.new_list_tag:
-            content.append(
-                f"unchanged ({format_short_tag(res.new_list_tag)}, "
-                f"{format_count(res.tool_count, 'tool')})",
-                style="dim",
-            )
         else:
             content.append(
-                f"{format_short_tag(res.old_list_tag)} -> {format_short_tag(res.new_list_tag)} "
-                f"({format_count(res.tool_count, 'tool')})",
-                style="bright_green",
+                f"refreshed ({format_count(res.tool_count, 'tool')})", style="bright_green"
             )
     return content
 
 
-async def _handle_tools_cache(
-    outcome: CommandOutcome,
-    agent: object,
+async def apply_tool_cache_change(
+    aggregator: _ToolCacheAggregator,
     query: ToolsCacheQuery,
     *,
-    agent_name: str,
-) -> CommandOutcome:
-    if not isinstance(agent, _HasToolCacheAggregator):
-        outcome.add_message(
-            "This agent does not have an MCP tool cache.",
-            channel="warning",
-            right_info="tools",
-            agent_name=agent_name,
-        )
-        return outcome
-
-    aggregator = agent.aggregator
-    if query.subaction == "status":
-        states = aggregator.get_tool_cache_states()
-        outcome.add_message(
-            render_tool_cache_status(states),
-            right_info="tools",
-            agent_name=agent_name,
-        )
-        return outcome
-
+    compact: bool = False,
+    selected: bool = False,
+) -> Text | str:
+    """Run one cache mutation. Sheets need single-server feedback, not a full report."""
+    server = query.server_name
+    if compact and not server:
+        raise ValueError("Select a server to change its tool cache.")
+    selectors = getattr(aggregator, "tool_cache_selectors", None)
+    label = selectors.label if selectors is not None else str
+    if server is not None and selectors is not None:
+        server = selectors.resolve(server, selected=selected)
+    target = label(server) if server is not None else ""
     if query.subaction == "refresh":
-        try:
-            results = await aggregator.refresh_tool_cache(query.server_name)
-        except ValueError as exc:
-            outcome.add_message(
-                str(exc),
-                channel="warning",
-                right_info="tools",
-                agent_name=agent_name,
-            )
-            return outcome
-        outcome.add_message(
-            render_tool_cache_refresh(results),
-            right_info="tools",
-            agent_name=agent_name,
-        )
-        return outcome
+        results = await aggregator.refresh_tool_cache(server)
+        if not compact:
+            return render_tool_cache_refresh(results, label=label)
+        (result,) = results
+        if not result.ok:
+            raise RuntimeError(result.error or f"{target}: catalog refresh failed")
+        return f"{target}: catalog refreshed"
 
     if query.subaction == "clear":
-        try:
-            cleared = await aggregator.clear_tool_cache(query.server_name)
-        except (ValueError, OSError, RuntimeError) as exc:
-            outcome.add_message(
-                str(exc),
-                channel="warning",
-                right_info="tools",
-                agent_name=agent_name,
-            )
-            return outcome
+        cleared = await aggregator.clear_tool_cache(server)
         if not cleared:
-            outcome.add_message(
-                "No attached MCP servers to clear.",
-                channel="info",
-                right_info="tools",
-                agent_name=agent_name,
+            return (
+                f"{target}: no disk entry to clear"
+                if compact
+                else "No persisted tool cache entries to clear."
+            )
+        if compact:
+            return f"{target}: disk entry cleared; active catalog unchanged"
+        return f"Cleared persisted tool cache for: {', '.join(map(label, cleared))}. Active catalog unchanged."
+
+    assert query.subaction == "mode" and query.mode is not None
+    updated = await aggregator.set_tool_cache_mode(query.mode, server)
+    if compact:
+        return f"{target}: cache mode set to {query.mode}"
+    return render_tool_cache_status(updated, label=label)
+
+
+async def handle_mcp_cache(
+    ctx: CommandContext,
+    *,
+    agent_name: str,
+    argument: ToolsCacheQuery = ToolsCacheQuery(),
+    right_info: str = "mcp",
+) -> CommandOutcome:
+    """Dispatch /mcp cache and /tools cache without listing the agent's tools."""
+    outcome = CommandOutcome()
+    agent = ctx.agent_provider._agent(agent_name)
+    read_only = argument.subaction == "status"
+    try:
+        aggregator = getattr(agent, "aggregator", None)
+        if aggregator is None or (read_only and not isinstance(aggregator, _ToolCacheReader)):
+            raise ValueError("This agent does not have an MCP tool cache.")
+        if read_only:
+            selectors = getattr(aggregator, "tool_cache_selectors", None)
+            content = render_tool_cache_status(
+                aggregator.get_tool_cache_states(), label=selectors.label if selectors else str
             )
         else:
-            outcome.add_message(
-                f"Cleared persisted tool cache for: {', '.join(cleared)}.",
-                right_info="tools",
-                agent_name=agent_name,
-            )
-        return outcome
-
-    # query.subaction == "mode"
-    assert query.mode is not None
-    try:
-        updated = await aggregator.set_tool_cache_mode(query.mode, query.server_name)
-    except (ValueError, RuntimeError) as exc:
+            content = await apply_tool_cache_change(aggregator, argument)
+    except (ValueError, OSError, RuntimeError) as exc:
         outcome.add_message(
-            str(exc),
-            channel="warning",
-            right_info="tools",
-            agent_name=agent_name,
+            str(exc), channel="warning", right_info=right_info, agent_name=agent_name
         )
-        return outcome
-    outcome.add_message(
-        render_tool_cache_status(updated),
-        right_info="tools",
-        agent_name=agent_name,
-    )
+    else:
+        outcome.add_message(
+            content, right_info=right_info, agent_name=agent_name, verbatim=read_only
+        )
     return outcome
 
 
@@ -817,18 +752,26 @@ async def handle_list_tools(
     agent_name: str,
     argument: str | None = None,
 ) -> CommandOutcome:
-    outcome = CommandOutcome()
-
-    agent = ctx.agent_provider._agent(agent_name)
     try:
         query = parse_tools_query(argument)
     except ValueError as exc:
+        outcome = CommandOutcome()
         outcome.add_message(str(exc), channel="warning", right_info="tools", agent_name=agent_name)
         return outcome
+    return await handle_tools_query(ctx, agent_name=agent_name, query=query)
 
+
+async def handle_tools_query(
+    ctx: CommandContext, *, agent_name: str, query: ToolsCommand
+) -> CommandOutcome:
+    """Execute an already parsed request from the prompt, ACP or harness."""
     if isinstance(query, ToolsCacheQuery):
-        return await _handle_tools_cache(outcome, agent, query, agent_name=agent_name)
+        return await handle_mcp_cache(
+            ctx, agent_name=agent_name, argument=query, right_info="tools"
+        )
 
+    outcome = CommandOutcome()
+    agent = ctx.agent_provider._agent(agent_name)
     if not isinstance(agent, AgentProtocol):
         outcome.add_message(
             "This agent does not support tool listing.",
@@ -869,7 +812,9 @@ async def handle_list_tools(
                 agent_name=agent_name,
             )
             return outcome
-        detail = render_tool_query_markdown(query.tool_name, surface)
+        detail = render_tool_query_markdown(
+            query.tool_name, surface, call_counts=agent_tool_invocation_counts(agent)
+        )
         if detail is None:
             outcome.add_message(
                 f"Tool not found: {query.tool_name}",

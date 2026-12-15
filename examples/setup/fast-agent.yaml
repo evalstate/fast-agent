@@ -230,6 +230,7 @@ mcp:
     reconnect_on_disconnect: true
     include_instructions: true
     definition_cache: true
+    zero_ttl_policy: connection # connection (until invalidated), turn, or step
 
   client:
     auto_sampling: true

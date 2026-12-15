@@ -18,6 +18,7 @@ from mcp_types import (
     ContentBlock,
     DiscoverResult,
     GetPromptResult,
+    InputRequiredResult,
     ListPromptsResult,
     ListResourcesResult,
     ListResourceTemplatesResult,
@@ -33,6 +34,7 @@ from mcp_types.version import LATEST_MODERN_VERSION, MODERN_PROTOCOL_VERSIONS
 
 from fast_agent.core.exceptions import ServerSessionTerminatedError
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.mcp.definition_tags import META_STALE_KEY, is_stale_result
 from fast_agent.mcp.events_extension import (
     EventDescriptor,
     ListEventsRequest,
@@ -187,6 +189,30 @@ class _FastAgentMcpClient(Client):
         self._tasks_extension = tasks_extension
         super().__init__(*args, **kwargs)
 
+    async def _drive_input_required(
+        self,
+        first: T | InputRequiredResult,
+        retry: Callable[[InputResponses | None, str | None], Awaitable[T | InputRequiredResult]],
+    ) -> T:
+        """Carry a stale marker through the SDK's input loop without restarting the call."""
+        if not isinstance(first, InputRequiredResult):
+            return first
+        stale = is_stale_result(first.meta)
+
+        async def resume(
+            responses: InputResponses | None, state: str | None
+        ) -> T | InputRequiredResult:
+            nonlocal stale
+            step = await retry(responses, state)
+            if isinstance(step, InputRequiredResult) and is_stale_result(step.meta):
+                stale = True
+            return step
+
+        result = await super()._drive_input_required(first, resume)
+        if stale and isinstance(result, CallToolResult):
+            result.meta = {**(result.meta or {}), META_STALE_KEY: True}
+        return result
+
     async def _build_session(self, exit_stack: AsyncExitStack) -> ClientSession:
         session = await super()._build_session(exit_stack)
         orig_intercept = session._intercept_notification
@@ -244,6 +270,8 @@ class MCPClientConnection:
         cache: bool = True,
         protocol_mode: Literal["auto", "modern", "legacy"] = "auto",
     ) -> None:
+        # Identify this negotiated client, not the underlying HTTP socket.
+        self.connection_token = object()
         self.callbacks = callbacks
         self._event_streams = EventStreamRouter(
             on_notification=callbacks.transport_notification_handler,

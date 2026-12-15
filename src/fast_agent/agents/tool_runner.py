@@ -185,6 +185,7 @@ class ToolRunner:
             if prepared_tool_tags is not None
             else MappingProxyType({})
         )
+        self._listed_tools_for_step = prepared_tool_tags is not None
         # A slash command or tool may connect or disconnect tool sources mid-turn.
         self._refresh_tools = refresh_tools or tools is None
         self._hooks = hooks or ToolRunnerHooks()
@@ -721,7 +722,10 @@ class ToolRunner:
                     self._flush_deferred_hook_status_messages(_HOOK_STATUS_BUCKET_BEFORE_TOOL_CALL)
             hook_phase = "run_tools"
             async with self._cache_kept_warm(self._pending_tool_request):
-                tag_token = set_active_prepared_tool_tags(self._prepared_tool_tags)
+                tag_token = set_active_prepared_tool_tags(
+                    self._prepared_tool_tags,
+                    catalog_owner=self._agent if self._listed_tools_for_step else None,
+                )
                 try:
                     tool_message = await self._agent.run_tools(
                         self._pending_tool_request, request_params=self._request_params
@@ -1005,6 +1009,9 @@ class ToolRunner:
             else:
                 self._tools = (await self._agent.list_tools()).tools
                 self._prepared_tool_tags = MappingProxyType({})
+            self._listed_tools_for_step = True
+        elif self._iteration > 0:
+            self._listed_tools_for_step = False
 
     async def _ensure_tool_response_staged(self) -> None:
         if self._pending_tool_request is None:

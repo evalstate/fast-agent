@@ -23,6 +23,7 @@ from fast_agent.ui.command_payloads import (
     ListSessionsCommand,
     ListSkillsCommand,
     ListToolsCommand,
+    McpCacheCommand,
     McpListCommand,
     ModelStatusCommand,
     ProcessCommand,
@@ -67,7 +68,6 @@ def is_concurrent_safe_command(parsed: str | CommandPayload) -> bool:
             CheckCommand,
             ModelStatusCommand,
             ListPromptsCommand,
-            ListToolsCommand,
             ListSkillsCommand,
             ListSessionsCommand,
             HistoryViewCommand,
@@ -75,6 +75,18 @@ def is_concurrent_safe_command(parsed: str | CommandPayload) -> bool:
         ),
     ):
         return True
+
+    if isinstance(parsed, McpCacheCommand):
+        return parsed.argument.subaction == "status"
+
+    if isinstance(parsed, ListToolsCommand):
+        from fast_agent.commands.handlers.tools import ToolsCacheQuery, parse_tools_query
+
+        try:
+            query = parse_tools_query(parsed.argument)
+        except ValueError:
+            return False
+        return not isinstance(query, ToolsCacheQuery) or query.subaction == "status"
 
     if isinstance(parsed, SkillsCommand):
         return parsed.action == "list"

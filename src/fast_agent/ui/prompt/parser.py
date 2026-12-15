@@ -8,6 +8,7 @@ from pathlib import Path
 from fast_agent.commands.mcp_command_intents import (
     MCP_TOP_LEVEL_ACTIONS,
     is_mcp_server_name_action,
+    parse_mcp_cache_tokens,
     parse_mcp_no_args_tokens,
     parse_mcp_server_name_tokens,
 )
@@ -39,6 +40,7 @@ from fast_agent.ui.command_payloads import (
     CommandsCommand,
     CompactCommand,
     CreateSessionCommand,
+    DiscoverCommand,
     EnvironmentCommand,
     EventsCommand,
     ExportSessionCommand,
@@ -56,6 +58,7 @@ from fast_agent.ui.command_payloads import (
     LoadHistoryCommand,
     LoadPromptCommand,
     McpAttachCommand,
+    McpCacheCommand,
     McpConnectCommand,
     McpDisconnectCommand,
     McpListCommand,
@@ -160,13 +163,22 @@ def _parse_mcp_status_command(tokens: list[str], _remainder: str) -> CommandPayl
     return ShowMcpStatusCommand()
 
 
+def _parse_mcp_cache_command(tokens: list[str], _remainder: str) -> CommandPayload:
+    try:
+        argument = parse_mcp_cache_tokens(tokens)
+    except ValueError as exc:
+        return CommandError(str(exc))
+    return McpCacheCommand(argument=argument)
+
+
 _MCP_TOKEN_PARSERS: dict[str, _McpTokenParser] = {
+    "cache": _parse_mcp_cache_command,
     "list": _parse_mcp_list_command,
     "status": _parse_mcp_status_command,
     **dict.fromkeys(_MCP_SERVER_COMMAND_TYPES, _parse_mcp_server_name_command),
 }
 
-if set(_MCP_TOKEN_PARSERS) | {"connect"} != set(MCP_TOP_LEVEL_ACTIONS):
+if set(_MCP_TOKEN_PARSERS) | {"connect", "discover"} != set(MCP_TOP_LEVEL_ACTIONS):
     raise RuntimeError("TUI MCP parser table does not match shared MCP actions")
 
 _SLASH_ACTION_FACTORIES: dict[str, _ActionArgumentCommandFactory] = {
@@ -530,6 +542,11 @@ def _parse_mcp_command(remainder: str) -> CommandPayload:
                 "[--oauth|--no-oauth] [--reconnect|--no-reconnect]"
             ),
         )
+    if subcmd == "discover":
+        return DiscoverCommand(
+            argument=strip_to_none(sub_remainder),
+            preset_kind="mcp",
+        )
 
     try:
         tokens = split_commandline(remainder, syntax="posix")
@@ -705,6 +722,13 @@ def _parse_action_argument_command(
     stripped = remainder.strip()
     if not stripped:
         return factory("list", None)
+    if command_name == "skills":
+        subcmd, sub_remainder = split_subcommand_and_remainder(stripped)
+        if strip_casefold(subcmd) == "discover":
+            return DiscoverCommand(
+                argument=strip_to_none(sub_remainder),
+                preset_kind="skill",
+            )
     try:
         tokens = split_commandline(stripped, syntax="posix")
     except ValueError as exc:
@@ -811,6 +835,7 @@ _COMMAND_PARSERS: dict[str, _RemainderCommandParser] = {
     "a2a": _parse_a2a_command,
     "image-gen": _parse_image_gen_command,
     "imagegen": _parse_image_gen_command,
+    "discover": lambda remainder: DiscoverCommand(argument=strip_to_none(remainder)),
     "compact": _parse_compact_command,
     "warm": _parse_warm_command,
     "history": _parse_history_command,

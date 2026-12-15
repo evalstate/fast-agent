@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
+from fast_agent.mcp.aggregator_status import ToolCacheSnapshot
+from fast_agent.mcp.definition_tags import ServerToolCacheState
 from fast_agent.mcp.events_subscriptions import EventDescriptor, EventSubscription
 from fast_agent.mcp.mcp_aggregator import ServerStatus
 from fast_agent.ui.live.command_io import LiveCommandIO, dispatch_live_slash_command
+from fast_agent.ui.live.mcp_cache_sheet import McpCacheSheet
 from fast_agent.ui.live.model import SessionActivityStore
 from fast_agent.ui.live.picker_sheets import EventsPickerSheet, McpServerSheet
-from fast_agent.ui.live.sheet_host import KeyEvent, TextEvent
+from fast_agent.ui.live.sheet_host import KeyEvent, TextEvent, layout_frame
 from fast_agent.ui.live.slash_policy import classify_live_slash_input
 from fast_agent.ui.sheet_hints import format_hints_plain
 
@@ -160,6 +165,7 @@ class _FakeProvider:
         "/tools ptc",
         "/tools cache",
         "/tools cache status",
+        "/mcp cache refresh",
         "/skills help",
         "/skills --help",
         "/skills -h",
@@ -192,6 +198,7 @@ def test_text_printing_commands_are_deferred_mid_turn(cmd: str) -> None:
         "/mcp",
         "/mcp status",
         "/mcp list",
+        "/mcp cache",
         "/events",
         "/events select",
         "/tools",
@@ -463,6 +470,56 @@ async def test_mcp_command_opens_sheet_mid_turn_instead_of_printing(cmd: str) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("turn_active", [False, True])
+async def test_mcp_cache_sheet_reads_local_snapshot_without_printing(turn_active: bool) -> None:
+    state = ServerToolCacheState(
+        server_name="github",
+        tool_count=3,
+        last_decision="Reused the attached catalog for the first model step; no list required",
+        model_reuses=1,
+    )
+    opened: list[McpCacheSheet] = []
+
+    async def _run_sheet(sheet: McpCacheSheet) -> None:
+        opened.append(sheet)
+
+    agent = SimpleNamespace(aggregator=SimpleNamespace(get_tool_cache_states=lambda: [state]))
+    provider = _FakeProvider({"dev": agent})
+    store = SessionActivityStore()
+    io = LiveCommandIO(store=store, agent_name="dev", run_sheet_callback=_run_sheet)
+    res = await dispatch_live_slash_command(
+        "/mcp cache",
+        prompt_provider=provider,
+        current_agent="dev",
+        available_agents=["dev"],
+        io=io,
+        store=store,
+        is_turn_active=turn_active,
+    )
+
+    assert res.handled
+    assert io.emitted_messages == []
+    assert len(opened) == 1
+    sheet = opened[0]
+    assert isinstance(sheet, McpCacheSheet)
+
+    def rendered(*, rows: int) -> str:
+        return "\n".join(line.plain for line, _ in layout_frame(sheet.frame(cols=40), 40, rows))
+
+    report = rendered(rows=30)
+    assert "github" in report
+    assert "policy: per connection" in report
+    assert "model reuses: 1" in report
+    assert "no list required" in report  # The decision wraps rather than being cropped.
+    assert "/tools cache" in report
+    assert sheet.handle(KeyEvent("ctrl_r")) is None
+    sheet.handle(KeyEvent("end"))
+    assert "refreshes=0" in rendered(rows=6)
+    step = sheet.handle(KeyEvent("escape"))
+    assert step is not None and step.done
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cmd", ["/events", "/events select"])
 async def test_events_command_opens_sheet_mid_turn_instead_of_printing(cmd: str) -> None:
     store = SessionActivityStore()
@@ -505,6 +562,7 @@ async def test_events_command_opens_sheet_mid_turn_instead_of_printing(cmd: str)
     "cmd",
     [
         "/mcp",
+        "/mcp cache",
         "/events",
         "/tools",
         "/skills",
@@ -563,3 +621,117 @@ def test_skills_output_flags_are_queued_mid_turn_while_registry_flag_opens_sheet
     assert classify("/skills available --json") == "DEFER"
     assert classify("/skills search pdf --limit 5") == "DEFER"
     assert classify("/skills available --registry mcp:hf") == "IMMEDIATE"
+
+
+@pytest.mark.asyncio
+async def test_cache_actions_target_selected_server_and_recheck_active_turn() -> None:
+    active = False
+    actions: list[ToolsCacheQuery] = []
+
+    async def act(query: ToolsCacheQuery) -> str:
+        actions.append(query)
+        return "done"
+
+    statuses = {
+        name: ServerStatus(
+            server_name=name,
+            tool_cache=ToolCacheSnapshot.from_state(ServerToolCacheState(server_name=name)),
+        )
+        for name in ("one", "two")
+    }
+    sheet = McpServerSheet(statuses, cache_action=act, is_turn_active=lambda: active)
+    await sheet.open_cache()
+    sheet.handle(TextEvent("]"))
+    hints = format_hints_plain(sheet.frame().hints)
+    assert "ctrl+r refresh catalog" in hints and "ctrl+d clear disk" in hints
+    sheet.handle(TextEvent("m"))
+    assert "optimistic" in format_hints_plain(sheet.frame().hints)
+    sheet.handle(KeyEvent("escape"))
+    assert not actions
+    step = sheet.handle(KeyEvent("ctrl_r"))
+    assert step and step.effect
+    await step.effect()
+    assert actions == [ToolsCacheQuery("refresh", server_name="two")]
+
+    sheet.handle(TextEvent("m"))
+    active = True
+    for event in (TextEvent("b"), KeyEvent("ctrl_d"), KeyEvent("ctrl_r"), TextEvent("m")):
+        blocked = sheet.handle(event)
+        assert blocked and not blocked.effect and not blocked.done
+        assert "active turn" in sheet.frame().status
+    assert "ctrl+d" not in format_hints_plain(sheet.frame().hints)
+    assert actions == [ToolsCacheQuery("refresh", server_name="two")]
+
+
+@pytest.mark.asyncio
+async def test_mcp_cache_does_not_initialize_cold_servers_and_reports_refresh_failure() -> None:
+    opened: list[McpServerSheet] = []
+    state = ServerToolCacheState(server_name="github", tool_count=1)
+
+    async def capture(sheet: Any) -> None:
+        opened.append(sheet)
+
+    async def load_servers() -> None:
+        pytest.fail("cache inspection must not initialize servers")
+
+    async def local_status() -> dict[str, ServerStatus]:
+        return {
+            "github": ServerStatus(
+                server_name="github",
+                tool_cache=ToolCacheSnapshot.from_state(state, persisted=False),
+            ),
+        }
+
+    async def refresh(server: str) -> list[Any]:
+        assert server == "github"
+        state.invalidate("refresh failed")
+        return [SimpleNamespace(ok=False, error="offline")]
+
+    agent = SimpleNamespace(
+        aggregator=SimpleNamespace(refresh_tool_cache=refresh),
+        get_local_server_status=local_status,
+        get_server_status=load_servers,
+    )
+    store = SessionActivityStore()
+    io = LiveCommandIO(store=store, agent_name="dev", run_sheet_callback=capture)
+    await dispatch_live_slash_command(
+        "/mcp cache",
+        prompt_provider=_FakeProvider({"dev": agent}),
+        current_agent="dev",
+        available_agents=["dev"],
+        io=io,
+        store=store,
+    )
+    (sheet,) = opened
+    step = sheet.handle(KeyEvent("ctrl_r"))
+    assert step and step.effect
+    with pytest.raises(RuntimeError, match="offline") as exc:
+        await step.effect()
+    sheet.on_effect_error(exc.value)
+    frame = sheet.frame()
+    assert frame.status_kind == "error" and "offline" in frame.status
+    assert frame.detail and any("invalidated" in line.plain for line in frame.detail.lines)
+
+
+@pytest.mark.asyncio
+async def test_live_cache_command_executes_only_after_turn() -> None:
+    cleared: list[str] = []
+
+    async def clear(server: str) -> list[str]:
+        cleared.append(server)
+        return [server]
+
+    agent = SimpleNamespace(aggregator=SimpleNamespace(clear_tool_cache=clear))
+    store = SessionActivityStore()
+    io = LiveCommandIO(store=store, agent_name="dev")
+    for active in (True, False):
+        await dispatch_live_slash_command(
+            '/mcp cache clear "Docs Team"',
+            prompt_provider=_FakeProvider({"dev": agent}),
+            current_agent="dev",
+            available_agents=["dev"],
+            io=io,
+            store=store,
+            is_turn_active=active,
+        )
+        assert cleared == ([] if active else ["Docs Team"])

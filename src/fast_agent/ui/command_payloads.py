@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from typing import Literal, TypeGuard
 
+from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
 from fast_agent.mcp.connect_targets import (
     McpConnectMode,
     ParsedMcpConnectRequest,
@@ -74,6 +75,16 @@ class ImageGenCommand(CommandBase):
 
 
 @dataclass(frozen=True, slots=True)
+class DiscoverCommand(CommandBase):
+    argument: str | None = None
+    preset_kind: Literal["mcp", "skill", "doc", "a2a", "plugin", "catalog", "registry"] | None = (
+        None
+    )
+    error: str | None = None
+    kind: Literal["discover"] = "discover"
+
+
+@dataclass(frozen=True, slots=True)
 class CheckCommand(CommandBase):
     argument: str | None = None
     kind: Literal["check"] = "check"
@@ -88,6 +99,12 @@ class CommandsCommand(CommandBase):
 @dataclass(frozen=True, slots=True)
 class McpListCommand(CommandBase):
     kind: Literal["mcp_list"] = "mcp_list"
+
+
+@dataclass(frozen=True, slots=True)
+class McpCacheCommand(CommandBase):
+    argument: ToolsCacheQuery = ToolsCacheQuery()
+    kind: Literal["mcp_cache"] = "mcp_cache"
 
 
 @dataclass(frozen=True, slots=True)
@@ -530,9 +547,11 @@ CommandPayload = (
     | TasksCommand
     | A2ACommand
     | ImageGenCommand
+    | DiscoverCommand
     | CheckCommand
     | CommandsCommand
     | McpListCommand
+    | McpCacheCommand
     | McpAttachCommand
     | McpConnectCommand
     | McpDisconnectCommand

@@ -600,7 +600,7 @@ async def test_keybindings_and_workbench_handoff() -> None:
     store.world.provider = "anthropic"
     store.world.model = "claude-sonnet-4-6"
     store.world.mcp_servers["fs"] = MCPServerHealth(
-        server_name="fs", state="connected", tool_count=5, call_count=2, avg_latency_ms=18.0
+        server_name="fs", state="connected", tool_count=5, tool_call_count=2, operation_count=2
     )
     turn = TurnRecord(turn_id="t1", turn_number=1, ended_at=time.monotonic())
     store.turns.append(turn)

@@ -64,6 +64,15 @@ Requests appear newest first, grouped by turn with a subtotal. Use **[** and
 **]** to step to an older or newer turn, or **Home** to follow the latest.
 Press **2** for Cost, **3** for Tasks & Queue, **4** for Agents or **5** for MCP & PTC.
 
+**MCP & PTC** shows the active agent’s attached MCP servers and the keys it has
+saved with `store()`. A **tool call** is an MCP `tools/call`. The larger **ops**
+count includes all MCP operations, including negotiation and catalog discovery
+(`tools/list`, `resources/list`, etc.). `/mcp` → **activity** breaks these down
+by method. The channel timeline counts transport messages, not operations: a
+cached listing can count as an operation without sending an HTTP request.
+For HTTP POST JSON, `resp` counts JSON-RPC replies, including errors. A dash
+means unavailable or unmeasured, for example on SSE streams.
+
 The Cost tab shows the active agent’s session total, including its workers
 and subagents. Turns appear newest first. When a turn finishes, its total
 includes the main agent, each named `hc` worker and in-process subagents
@@ -289,6 +298,42 @@ and `/tools ptc` shows the verbatim code tool description sent to the model):
 /tools
 /tools hf__hf_whoami
 ```
+
+For on-demand and late functions, `seen` means the current definition is in
+the model’s context. `changed` means an older definition is in context and
+the next model step will receive the update. Neither badge means the tool ran.
+Invocation counts come from the
+agent’s retained history, including calls inside `exec_sandbox`. For example,
+searching for `hf_job_run` and then running `hf jobs run` via `shell()` counts
+as a search and a shell call, not an MCP tool call. `catalog 15m` shows the age
+of the local catalog snapshot, not a guarantee that the next listing is cached.
+The `stale` badge means the catalog has expired or been invalidated, not that
+a previous call reported a stale definition.
+
+To inspect one server, open `/mcp`, select the server and tab to **Tools**.
+This read-only list shows tools available to the agent from the local catalog.
+A **sent + code** badge means the model can call the tool both directly and
+from code. Use **[** and **]** to switch servers, **Enter** to toggle details,
+or **t** to open `/tools` at the selected tool. **Ctrl+R** rereads local state
+and keeps your selection; use **Cache** to refresh the catalog from the server.
+
+Open **`/mcp cache`** or select a server in `/mcp` and tab to **Cache**.
+Use **[** and **]** to switch servers. Opening the tab reads local state only.
+It shows the [effective policy](../mcp/client-servers.md#tool-catalog-reuse),
+catalog age and lifetime, disk entry, reuse counts and tag activity.
+
+**Model context** counts reachable tools. **Current** means the model has the
+current definition, **changed** means it has an older one, and **unseen** means
+the definition hasn't been disclosed in the retained conversation. **Upfront**
+tools are included automatically rather than loaded on demand.
+
+| Key in Cache | Action for the selected server |
+|---|---|
+| **Ctrl+R** | Fetch a fresh catalog. In Connection and Activity this only refreshes status. |
+| **Ctrl+D** | Clear the disk entry without changing the active catalog or model context. |
+| **m** | Choose **t** (TTL), **o** (optimistic), or **b** (bypass). **Esc** cancels. |
+
+During a turn, you can inspect the cache but not change it.
 
 The recording connects to the Hugging Face MCP server as `hf` and inspects its
 `hf_whoami` declaration.

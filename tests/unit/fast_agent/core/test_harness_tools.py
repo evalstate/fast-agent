@@ -19,6 +19,7 @@ from fast_agent.core.harness_tools import (
     harness_tools_enabled,
     set_harness_tools,
 )
+from fast_agent.mcp.aggregator_status import ServerStatus
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.mcp_aggregator import MCPAttachResult, MCPDetachResult
 from fast_agent.ptc import PTC_TOOL_NAME
@@ -114,6 +115,33 @@ class _SkillsCatalogAgent(ToolAgent):
     @property
     def aggregator(self) -> _SkillsCatalogAggregator:
         return _SkillsCatalogAggregator()
+
+
+@pytest.mark.asyncio
+async def test_mcp_harness_reports_attachment_without_relisting_and_separates_calls() -> None:
+    class ReportingAgent(_SimulatedMcpAgent):
+        async def tool_surface(self):
+            raise AssertionError("reporting a connected server should not refresh the catalog")
+
+        async def get_server_status(self) -> dict[str, ServerStatus]:
+            return {
+                "demo": ServerStatus(
+                    server_name="demo",
+                    is_connected=True,
+                    transport="http",
+                    call_counts={"tools/list": 3, "tools/call": 1},
+                )
+            }
+
+    agent = ReportingAgent()
+    set_harness_tools(agent, True)
+    result = await agent.call_tool(
+        SLASH_COMMAND_TOOL_NAME, {"command": "/mcp connect --name demo npx demo-server"}
+    )
+    assert not result.is_error
+    status = await agent.call_tool(SLASH_COMMAND_TOOL_NAME, {"command": "/mcp status"})
+    output = get_text(status.content[0])
+    assert output and "Tool calls | Ops" in output and "demo | yes | http | 1 | 4 |" in output
 
 
 @pytest.mark.asyncio
@@ -222,7 +250,10 @@ async def test_harness_tools_install_execute_and_disable() -> None:
     skills_help_text = get_text(skills_help.content[0])
     assert not skills_help.is_error
     assert skills_help_text is not None
-    assert "/skills \\[list|available|search|add|remove|update|registry|help\\]" in skills_help_text
+    assert (
+        "/skills \\[list|available|search|discover|add|remove|update|registry|help\\]"
+        in skills_help_text
+    )
 
     assert not set_harness_tools(agent, False)
     assert not harness_tools_enabled(agent)

@@ -13,7 +13,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import redirect_stderr, suppress
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -32,6 +32,7 @@ from fast_agent.ui.command_payloads import (
     CommandPayload,
     CompactCommand,
     CreateSessionCommand,
+    DiscoverCommand,
     EventsCommand,
     ForkSessionCommand,
     HashAgentCommand,
@@ -39,6 +40,7 @@ from fast_agent.ui.command_payloads import (
     InterruptCommand,
     ListSkillsCommand,
     ListToolsCommand,
+    McpCacheCommand,
     McpConnectCommand,
     McpListCommand,
     ModelSwitchCommand,
@@ -129,13 +131,14 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
     from fast_agent.commands.handlers import events as events_handlers
+    from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
     from fast_agent.llm.usage_tracking import UsageAccumulator
     from fast_agent.skills.models import SkillUpdateInfo
     from fast_agent.types import PromptMessageExtended
     from fast_agent.ui.live.composer_sheets import QueueSheet
     from fast_agent.ui.live.picker_sheets import ToolCapabilitySheet
     from fast_agent.ui.live.skill_sheet import SkillCapabilitySheet
-    from fast_agent.ui.tool_capabilities import ToolStagingResult
+    from fast_agent.ui.tool_capabilities import ToolEntry, ToolStagingResult
 
 
 def parse_elicitation_schema(
@@ -1034,7 +1037,7 @@ def _live_help_markdown(
     common_cmds = (
         "- `/clear` clear transcript · `/inspector` or `F4` toggle inspector · `/minimal` / `/calm` / `/detail` or `F3` disclosure · `/copy` or `Ctrl+Y` copy latest · `/queue` or `Alt+Q` mid-turn queue · `/exit` quit\n"
         "- Composer & search: `Alt+T` stage `^tool:` functions · `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
-        "- MCP: `/mcp` servers · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"
+        "- MCP: `/mcp` servers · `/mcp cache` tool catalog cache · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"
         "- Standard commands: `/model` / `/model switch`, `/image-gen`, `/tools` / `/tools select`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins` (`/plugins review`), `/reload`, `/attach`, `!` / `!cmd` / `!!` / `!!!cmd`\n"
         "- Model shortcuts: `Shift+Tab` service tier · `F5` agent mode · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch\n"
     )
@@ -1123,6 +1126,7 @@ async def _handle_live_mcp_status(
     *,
     prompt_provider: Any,
     agent_name: str,
+    open_cache: bool = False,
     is_turn_active: Callable[[], bool] | bool = False,
     extra_meta: dict[str, Any] | None = None,
 ) -> CommandOutcome:
@@ -1136,14 +1140,19 @@ async def _handle_live_mcp_status(
     with suppress(Exception):
         agent_obj = context.agent_provider._agent(agent_name)
 
+    # Cache inspection must never initialize a cold server. Agents without a
+    # local diagnostics reader can still show the metadata-only report.
+    status_method = "get_local_server_status" if open_cache else "get_server_status"
+    read_status = getattr(agent_obj, status_method, None)
     if (
-        agent_obj is not None
-        and isinstance(context.io, LiveCommandIO)
+        isinstance(context.io, LiveCommandIO)
         and context.io.has_sheet_host
-        and callable(getattr(agent_obj, "get_server_status", None))
+        and callable(read_status)
     ):
+        agg = getattr(agent_obj, "aggregator", None)
+
         with suppress(Exception):
-            statuses = await agent_obj.get_server_status()
+            statuses = await read_status()
             if isinstance(statuses, dict):
                 from fast_agent.ui.live.mcp_inspector import (
                     render_mcp_report_text,
@@ -1159,12 +1168,42 @@ async def _handle_live_mcp_status(
                         manager=prompt_provider,
                         agent_name=agent_name,
                         server_name=srv,
+                        attached_keys=getattr(agg, "attached_server_keys", None),
                     )
                     for m in rec_out.messages:
                         txt = m.plain_text().strip()
+                        if m.channel in ("warning", "error"):
+                            raise RuntimeError(txt)
                         if txt:
                             return txt
                     return f"reconnected {srv}"
+
+                has_surfaces = callable(getattr(agent_obj, "cached_mcp_tool_surfaces", None))
+                store = context.io.store
+
+                async def _read_tools(srv: str) -> tuple[ToolEntry, ...]:
+                    from fast_agent.commands.tool_summaries import build_tools_listing
+                    from fast_agent.ui.tool_capabilities import build_tool_capability_model
+
+                    surface = (await agent_obj.cached_mcp_tool_surfaces()).get(srv)
+                    if surface is None:
+                        return ()
+                    listing = build_tools_listing(agent_obj, surface)
+                    model = build_tool_capability_model(
+                        listing,
+                        surface,
+                        discovered=store.discovered_tools if store is not None else (),
+                    )
+                    # Keep the function signature and staging target for shared tools,
+                    # but also show why the model receives the direct tool.
+                    direct = {e.name: e for e in model.entries if e.tier == "sent"}
+                    functions = [e for e in model.entries if e.tier in ("callable", "searchable")]
+                    for index, entry in enumerate(functions):
+                        if sent := direct.pop(entry.name, None):
+                            functions[index] = replace(
+                                entry, direct_reason=sent.direct_reason or "sent to model"
+                            )
+                    return (*direct.values(), *functions)
 
                 list_prompts_fn: Callable[[str], Awaitable[Sequence[Any]]] | None = None
                 if callable(getattr(agent_obj, "list_prompts", None)):
@@ -1183,7 +1222,14 @@ async def _handle_live_mcp_status(
 
                     list_prompts_fn = _list_prompts
 
-                agg = getattr(agent_obj, "aggregator", None)
+                async def _cache_action(query: ToolsCacheQuery) -> str:
+                    from fast_agent.commands.handlers.tools import apply_tool_cache_change
+
+                    assert agg is not None
+                    return str(
+                        await apply_tool_cache_change(agg, query, compact=True, selected=True)
+                    )
+
                 has_agg_resources = agg is not None and callable(
                     getattr(agg, "server_supports_feature", None)
                 )
@@ -1225,22 +1271,37 @@ async def _handle_live_mcp_status(
 
                     list_resources_fn = _list_resources
 
-                followup = await context.io.run_sheet(
-                    McpServerSheet(
-                        statuses,
-                        refresh_status=agent_obj.get_server_status,
-                        reconnect_server=_reconnect,
-                        list_prompts=list_prompts_fn,
-                        list_resources=list_resources_fn,
-                        template_expected=tmpl_expected,
-                        is_turn_active=turn_active_fn,
-                    )
+                sheet = McpServerSheet(
+                    statuses,
+                    refresh_status=read_status,
+                    reconnect_server=_reconnect,
+                    cache_action=_cache_action if agg is not None else None,
+                    read_context=getattr(agent_obj, "cached_mcp_tool_context", None),
+                    read_tools=_read_tools if has_surfaces else None,
+                    list_prompts=list_prompts_fn,
+                    list_resources=list_resources_fn,
+                    template_expected=tmpl_expected,
+                    is_turn_active=turn_active_fn,
                 )
+                if open_cache:
+                    await sheet.open_cache()
+                followup = await context.io.run_sheet(sheet)
+                if (
+                    followup == "/tools"
+                    and extra_meta is not None
+                    and (tool := sheet.current_tool())
+                ):
+                    tools = await build_live_tool_capability_sheet(
+                        prompt_provider, agent_name, store=store, is_turn_active=turn_active_fn
+                    )
+                    if tools is not None:
+                        tools.focus_tool(tool)
+                        return await _run_live_tool_sheet(context.io, tools, extra_meta)
                 if isinstance(followup, str) and followup.startswith("@print:"):
                     if turn_active_fn():
                         return _defer_active_turn_outcome()
                     target_srv = followup[len("@print:") :].strip()
-                    latest_statuses = await agent_obj.get_server_status()
+                    latest_statuses = await read_status()
                     report = render_mcp_report_text(
                         latest_statuses if isinstance(latest_statuses, dict) else statuses,
                         template_expected=tmpl_expected,
@@ -1258,6 +1319,9 @@ async def _handle_live_mcp_status(
                 if isinstance(followup, str) and followup.strip() and extra_meta is not None:
                     extra_meta["followup_command"] = followup.strip()
                 return outcome
+
+    if open_cache:
+        return await _local_cache_report(context, agent_name, turn_active_fn())
 
     if turn_active_fn():
         return _defer_active_turn_outcome()
@@ -2201,15 +2265,43 @@ async def _live_shell_command(payload: ShellCommand, args: _LiveDispatchArgs) ->
 
 
 async def _live_show_mcp_status(
-    _payload: ShowMcpStatusCommand | McpListCommand, args: _LiveDispatchArgs
+    payload: ShowMcpStatusCommand | McpListCommand | McpCacheCommand, args: _LiveDispatchArgs
 ) -> CommandOutcome:
+    if isinstance(payload, McpCacheCommand) and payload.argument.subaction != "status":
+        from fast_agent.commands.handlers.tools import handle_mcp_cache
+
+        if args.is_turn_active_fn():
+            return _defer_active_turn_outcome()
+        return await handle_mcp_cache(
+            args.context, agent_name=args.current_agent, argument=payload.argument
+        )
     return await _handle_live_mcp_status(
         args.context,
+        open_cache=isinstance(payload, McpCacheCommand),
         prompt_provider=args.prompt_provider,
         agent_name=args.current_agent,
         is_turn_active=args.is_turn_active_fn,
         extra_meta=args.meta,
     )
+
+
+async def _local_cache_report(
+    context: CommandContext, agent_name: str, turn_active: bool
+) -> CommandOutcome:
+    from fast_agent.commands.handlers.tools import handle_mcp_cache
+
+    io = context.io
+    has_sheet = isinstance(io, LiveCommandIO) and io.has_sheet_host
+    if not has_sheet and turn_active:
+        return _defer_active_turn_outcome()
+
+    outcome = await handle_mcp_cache(context, agent_name=agent_name)
+    if has_sheet:
+        from fast_agent.ui.live.mcp_cache_sheet import McpCacheSheet
+
+        await io.run_sheet(McpCacheSheet(outcome.messages[0].text))
+        return CommandOutcome()
+    return outcome
 
 
 async def _live_mcp_connect(payload: McpConnectCommand, args: _LiveDispatchArgs) -> CommandOutcome:
@@ -2524,31 +2616,18 @@ async def build_live_tool_capability_sheet(
         return await _build_model(force_refresh=False)
 
     async def _on_refresh_mcp_cache(server_name: str) -> tuple[bool, Any, str]:
-        aggregator = getattr(agent_obj, "aggregator", None) if agent_obj is not None else None
-        refresh_fn = (
-            getattr(aggregator, "refresh_tool_cache", None) if aggregator is not None else None
-        )
-        if not callable(refresh_fn):
+        from fast_agent.commands.handlers.tools import apply_tool_cache_change
+        from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
+
+        aggregator = getattr(agent_obj, "aggregator", None)
+        if aggregator is None or not callable(getattr(aggregator, "refresh_tool_cache", None)):
             return (False, None, f"MCP cache refresh unavailable for '{server_name}'.")
         try:
-            results = await refresh_fn(server_name)
+            await apply_tool_cache_change(
+                aggregator, ToolsCacheQuery("refresh", server_name=server_name), compact=True
+            )
         except Exception as exc:
             return (False, None, f"MCP cache refresh failed for '{server_name}': {exc}")
-
-        items: list[Any]
-        if isinstance(results, (list, tuple)):
-            items = list(results)
-        elif results is not None:
-            items = [results]
-        else:
-            items = []
-
-        for item in items:
-            if getattr(item, "ok", True) is False:
-                err = (
-                    getattr(item, "error", None) or f"MCP cache refresh failed for '{server_name}'."
-                )
-                return (False, None, str(err))
 
         refreshed_model = await _build_model(force_refresh=False)
         return (True, refreshed_model, f"{server_name} tools refreshed")
@@ -2571,6 +2650,21 @@ async def build_live_tool_capability_sheet(
     return ToolCapabilitySheet(model, **sheet_kwargs)
 
 
+async def _run_live_tool_sheet(
+    io: LiveCommandIO, sheet: ToolCapabilitySheet, meta: dict[str, Any]
+) -> CommandOutcome:
+    from fast_agent.ui.tool_capabilities import ToolStagingResult
+
+    res = await io.run_sheet(sheet)
+    outcome = CommandOutcome()
+    if isinstance(res, ToolStagingResult) and (res.added or res.removed):
+        meta["tool_staging"] = res
+        toast = format_tool_staging_toast(res)
+        if toast:
+            outcome.add_message(toast, channel="info", right_info="tools")
+    return outcome
+
+
 async def _live_list_tools(payload: ListToolsCommand, args: _LiveDispatchArgs) -> CommandOutcome:
     from fast_agent.commands.handlers import tools as tools_handlers
 
@@ -2580,8 +2674,6 @@ async def _live_list_tools(payload: ListToolsCommand, args: _LiveDispatchArgs) -
         and isinstance(args.context.io, LiveCommandIO)
         and args.context.io.has_sheet_host
     ):
-        from fast_agent.ui.tool_capabilities import ToolStagingResult
-
         intent: Literal["explore", "stage"] = "stage" if arg == "select" else "explore"
         sheet = await build_live_tool_capability_sheet(
             args.prompt_provider,
@@ -2591,14 +2683,7 @@ async def _live_list_tools(payload: ListToolsCommand, args: _LiveDispatchArgs) -
             is_turn_active=args.is_turn_active_fn,
         )
         if sheet is not None:
-            res = await args.context.io.run_sheet(sheet)
-            outcome = CommandOutcome()
-            if isinstance(res, ToolStagingResult) and (res.added or res.removed):
-                args.meta["tool_staging"] = res
-                toast = format_tool_staging_toast(res)
-                if toast:
-                    outcome.add_message(toast, channel="info", right_info="tools")
-            return outcome
+            return await _run_live_tool_sheet(args.context.io, sheet, args.meta)
     if args.is_turn_active_fn():
         return _defer_active_turn_outcome()
     out = await tools_handlers.handle_list_tools(
@@ -3336,6 +3421,48 @@ async def _live_a2a(payload: A2ACommand, args: _LiveDispatchArgs) -> CommandOutc
     return out
 
 
+async def _live_discover(payload: DiscoverCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    from fast_agent.commands.handlers import discover as discover_handlers
+
+    if payload.error:
+        outcome = CommandOutcome()
+        outcome.add_message(payload.error, channel="error", right_info="discover")
+        return outcome
+
+    provider = (
+        args.prompt_provider if args.prompt_provider is not None else args.context.agent_provider
+    )
+    outcome = await discover_handlers.handle_discover_command(
+        args.context,
+        agent_name=args.current_agent,
+        argument=payload.argument,
+        preset_kind=payload.preset_kind,
+        authority="human_interactive",
+        manager=provider,
+        is_turn_active_fn=args.is_turn_active_fn,
+    )
+    if (
+        outcome.requires_refresh
+        and args.reducer is not None
+        and hasattr(args.reducer, "sync_world_from_provider")
+    ):
+        args.reducer.sync_world_from_provider(args.prompt_provider, args.current_agent)
+
+    if any(m.metadata and m.metadata.get("open_mcp_inspector") for m in outcome.messages):
+        mcp_outcome = await _handle_live_mcp_status(
+            args.context,
+            prompt_provider=args.prompt_provider,
+            agent_name=args.current_agent,
+            is_turn_active=args.is_turn_active_fn,
+            extra_meta=args.meta,
+        )
+        outcome.messages.extend(mcp_outcome.messages)
+        if mcp_outcome.requires_refresh:
+            outcome.requires_refresh = True
+
+    return outcome
+
+
 async def _live_image_gen(payload: ImageGenCommand, args: _LiveDispatchArgs) -> CommandOutcome:
     from fast_agent.core.exceptions import AgentConfigError, ProviderKeyError
     from fast_agent.tools.image_gen import IMAGE_GEN_AUTO_SPEC
@@ -3669,6 +3796,7 @@ _LIVE_PAYLOAD_OVERRIDES: dict[type[CommandPayload], _LivePayloadHandler] = {
     ShellCommand: _live_shell_command,
     ShowMcpStatusCommand: _live_show_mcp_status,
     McpListCommand: _live_show_mcp_status,
+    McpCacheCommand: _live_show_mcp_status,
     McpConnectCommand: _live_mcp_connect,
     EventsCommand: _live_events,
     ListSkillsCommand: _live_list_skills,
@@ -3678,6 +3806,7 @@ _LIVE_PAYLOAD_OVERRIDES: dict[type[CommandPayload], _LivePayloadHandler] = {
     AttachCommand: _live_attach,
     A2ACommand: _live_a2a,
     ImageGenCommand: _live_image_gen,
+    DiscoverCommand: _live_discover,
     UnknownCommand: _live_unknown_command,
     CommandError: _live_command_error,
     InterruptCommand: _live_interrupt,

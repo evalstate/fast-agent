@@ -397,9 +397,10 @@ async def test_mid_turn_connect_delivers_roster_skills_and_instructions_once(
     tool_result_text = get_text(next(iter(tool_msg.tool_results.values())).content[0]) or ""
     assert tool_result_text == "# mcp\n\nhf connected · 2 tools via search · 1 skill"
 
-    meta_keys = [set((block.meta or {}).keys()) for block in tool_msg.content]
-    assert {TOOL_SOURCES_FINGERPRINT_META} in meta_keys
-    assert {MCP_SKILLS_FINGERPRINT_META} in meta_keys
+    # A roster may also carry versions of functions previously listed upfront.
+    for key in (TOOL_SOURCES_FINGERPRINT_META, MCP_SKILLS_FINGERPRINT_META):
+        assert sum(key in (block.meta or {}) for block in tool_msg.content) == 1
+    assert "tool-changes" not in (tool_msg.all_text() or "")
     assert all("Use hf tools carefully." not in (get_text(b) or "") for b in tool_msg.content)
 
     # Next real user prompt does not repeat either block.
@@ -826,8 +827,12 @@ async def test_seen_functions_follow_signatures_in_the_active_conversation(harne
 
     assert await seen() == set()
 
+    # Echoing an exact signature from ordinary data is not a catalog exposure.
+    copied = (await agent.tool_surface()).find("github__op_3")
+    assert copied and copied.signature
     code = "\n".join(
         [
+            f'print("async def {copied.signature}:")',
             'ignored = await search_tools(query="github__op_0", limit=1)',
             'print(await search_tools(query="github__op_1", limit=1))',
         ]
@@ -849,6 +854,99 @@ async def test_seen_functions_follow_signatures_in_the_active_conversation(harne
     )
     agent.load_message_history([*agent.message_history, checkpoint])
     assert await seen() == set()
+
+
+@pytest.mark.asyncio
+async def test_truncated_search_does_not_create_a_pending_update(
+    harness: _Agent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = harness.agent
+    assert agent.context is not None
+    agent.context.ptc_search_forced = True
+    search = "print(await search_tools(query='github__op_0', limit=1))"
+    with monkeypatch.context() as patch:
+        patch.setattr("fast_agent.ptc.runtime._MAX_PRINT_CHARS", 128)
+        code = "print('x' * 128)\n" + search
+        reply = await agent.send("***CALL_TOOL exec_sandbox " + json.dumps({"code": code}))
+    assert "[Printed output truncated]" in reply and "github__op_0" not in reply
+
+    revised = harness.tools[0].model_copy(update={"description": "Latest edition"})
+    harness.tools = [revised, *harness.tools[1:]]
+    assert "tool-changes" not in await agent.send("continue")
+    item = (await agent.tool_surface()).find("github__op_0")
+    assert item and not item.seen and not item.changed
+    reply = await agent.send("***CALL_TOOL exec_sandbox " + json.dumps({"code": search}))
+    assert "async def github__op_0(" in reply and "Latest edition" in reply
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_model_delivery_keeps_update_pending(
+    harness: _Agent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = harness.agent
+    assert agent.context is not None
+    agent.context.ptc_search_forced = True
+    message = Prompt.user("Use ^tool:github__op_0")
+    expand_tool_mentions(await agent.tool_surface(), message)
+    await harness.send(message)
+    revised = harness.tools[0].model_copy(update={"description": "Retry edition"})
+    harness.tools = [revised, *harness.tools[1:]]
+
+    async def cancel(
+        messages: list[PromptMessageExtended], *args: object, **kwargs: object
+    ) -> PromptMessageExtended:
+        assert "Retry edition" in (messages[-1].all_text() or "")
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent.llm, "_apply_prompt_provider_specific", cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await harness.send("interrupted")
+
+    item = (await agent.tool_surface()).find("github__op_0")
+    assert item and item.changed
+    reply = await agent.send("retry")
+    assert reply.count("async def github__op_0(") == 1 and "Retry edition" in reply
+    assert "tool-changes" not in await agent.send("continue")
+
+
+@pytest.mark.asyncio
+async def test_resume_reconciles_same_named_tools_per_server(
+    harness: _Agent, tmp_path: Path
+) -> None:
+    left = Tool(name="left__lookup", description="Original", input_schema={"type": "object"})
+    right = left.model_copy(update={"name": "right__lookup"})
+    hidden = left.model_copy(update={"name": "hidden__lookup"})
+    harness.tools = [*harness.tools, left, right, hidden]
+    code = "print(await search_tools(query='lookup', server='left'))"
+    reply = await harness.agent.send("***CALL_TOOL exec_sandbox " + json.dumps({"code": code}))
+    assert "async def left__lookup(" in reply and "right__lookup" not in reply
+    message = Prompt.user("Use ^tool:right__lookup")
+    expand_tool_mentions(await harness.agent.tool_surface(), message)
+    await harness.send(message)
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path, respect_env_override=False)
+    session = manager.create_session()
+    await session.save_history(harness.agent)
+
+    async with _running() as resumed:
+        agent = resumed.agent
+        revised = left.model_copy(update={"description": "Revised while offline"})
+        unseen = hidden.model_copy(update={"description": "Also revised"})
+        resumed.tools = [*resumed.tools, right, revised, unseen]
+        await SessionHydrator().hydrate_session(
+            session=session, agents={agent.name: agent}, fallback_agent_name=agent.name
+        )
+        surface = await agent.tool_surface()
+        changed = surface.find(left.name)
+        clean = surface.find(right.name)
+        unknown = surface.find(hidden.name)
+        assert changed and changed.changed and not changed.seen
+        assert clean and clean.seen and not clean.changed
+        assert unknown and not unknown.seen and not unknown.changed
+        reply = await agent.send("resume")
+        assert reply.count("async def left__lookup(") == 1 and "Revised while offline" in reply
+        assert "right__lookup" not in reply and "hidden__lookup" not in reply
+        assert "tool-changes" not in await agent.send("continue")
 
 
 @pytest.mark.asyncio

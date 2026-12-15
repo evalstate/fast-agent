@@ -14,7 +14,9 @@ from fast_agent.mcp.provider_management import (
     validate_provider_managed_server_settings,
 )
 from fast_agent.mcp.server_declaration import (
+    DEFAULT_ZERO_TTL_POLICY,
     MCPServerDeclaration,
+    ZeroTtlPolicy,
     effective_server_view,
 )
 from fast_agent.utils.text import strip_casefold, strip_str_to_none
@@ -138,6 +140,7 @@ class MCPDefaultsSettings(BaseModel):
     reconnect_on_disconnect: bool = True
     include_instructions: bool = True
     definition_cache: bool = True
+    zero_ttl_policy: ZeroTtlPolicy = DEFAULT_ZERO_TTL_POLICY
 
     model_config = ConfigDict(extra="forbid")
 
@@ -282,7 +285,13 @@ class MCPServerSettings(BaseModel):
     """The URL for the server (e.g. for SSE/SHTTP transport)."""
 
     disallow_private_networks: bool = False
-    """When True, enforce public HTTPS and block private/loopback DNS answers (unless allowed_local_origins)."""
+    """Enforce public HTTPS with exact local and private origin exceptions."""
+
+    allowed_private_origins: list[str] | None = None
+    """Exact HTTPS origins permitted to resolve to private addresses."""
+
+    preserve_url_path: bool = False
+    """Use the endpoint exactly as advertised, without the /mcp shorthand."""
 
     allowed_local_origins: list[str] | None = None
     """Optional normalized loopback origins (e.g. 'http://127.0.0.1:8080') permitted when disallow_private_networks is True."""
@@ -321,7 +330,10 @@ class MCPServerSettings(BaseModel):
     """Whether to include this server's instructions in the system prompt (default: True)."""
 
     definition_cache: bool = True
-    """Whether to cache tagged MCP tool definitions in memory and on disk (default: True)."""
+    """Whether to reuse MCP tool listings in memory and persist eligible listings (default: True)."""
+
+    zero_ttl_policy: ZeroTtlPolicy = DEFAULT_ZERO_TTL_POLICY
+    """Check zero-TTL tool catalogs once per model step, user turn or connection."""
 
     reconnect_on_disconnect: bool = True
     """Whether to automatically reconnect when the server session is terminated (e.g., 404).
@@ -449,6 +461,7 @@ class MCPServerSettings(BaseModel):
                 url=self.url,
                 headers=self.headers,
                 access_token=self.access_token,
+                preserve_url_path=self.preserve_url_path,
                 forward_huggingface=(self.auth is not None and self.auth.forward == "huggingface"),
             )
             self.url = normalized_server.url
@@ -552,6 +565,7 @@ class MCPSettings(BaseModel):
                 "reconnect_on_disconnect",
                 "include_instructions",
                 "definition_cache",
+                "zero_ttl_policy",
             ):
                 if field not in raw_entry:
                     payload.pop(field, None)

@@ -55,6 +55,7 @@ class ToolPickerItem:
     tokens: int
     deferred: bool
     seen: bool
+    changed: bool = False
 
     @property
     def row_name(self) -> str:
@@ -94,6 +95,7 @@ def tool_picker_items(surface: ToolSurface) -> tuple[ToolPickerItem, ...]:
             tokens=function.stub_tokens,
             deferred=function.deferred,
             seen=function.seen,
+            changed=function.changed,
         )
         for function in surface.programmatic_functions()
     ]
@@ -336,9 +338,16 @@ class _ToolPicker:
             highlighted = index == self.state.cursor
             chosen = item.name in self.state.selected
             tokens = format_token_estimate(item.tokens).removesuffix(" tokens")
-            check = "x" if chosen else "-" if item.seen or not item.deferred else " "
+            check = (
+                "x"
+                if chosen
+                else "-"
+                if not item.changed and (item.seen or not item.deferred)
+                else " "
+            )
             source = f"{item.source.ljust(source_width)} " if source_width else ""
-            meta = f"  {source}{tokens.rjust(6)}"
+            status = "changed  " if item.changed else ""
+            meta = f"  {status}{source}{tokens.rjust(6)}"
             marker = f"{'❯' if highlighted else ' '} [{check}] "
             name_width = max(width - len(marker) - len(meta), 2)
             label = _truncate(item.row_name, name_width)
@@ -357,7 +366,10 @@ class _ToolPicker:
         item = self.state.current
         if item is None:
             return [("class:muted", "Nothing to preview.")]
-        if item.seen:
+        if item.changed:
+            suffix = " on demand" if item.deferred else ""
+            cost = f"{format_token_estimate(item.tokens)}{suffix} · changed in this conversation"
+        elif item.seen:
             cost = f"{format_token_estimate(item.tokens)} on demand · seen in this conversation"
         elif item.deferred:
             cost = f"{format_token_estimate(item.tokens)} on demand (found by search_tools)"

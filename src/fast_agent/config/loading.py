@@ -537,11 +537,72 @@ def _merge_enabled_plugin_commands(settings: Settings) -> dict[str, PluginComman
     return contributions.commands or None
 
 
+_SUPERSEDED_BUILTIN_PLUGINS: frozenset[str] = frozenset({"discover"})
+
+
+def _filter_superseded_plugin_contributions(
+    contributions: PluginContributions,
+) -> tuple[PluginContributions, bool]:
+    """Strip any contributions belonging to superseded built-in plugins."""
+    # Command specs do not carry a plugin_name; reserve the native route itself.
+    commands = {
+        name: spec
+        for name, spec in contributions.commands.items()
+        if name.casefold() not in _SUPERSEDED_BUILTIN_PLUGINS
+    }
+    suppressed = len(commands) != len(contributions.commands)
+
+    post_user_turn: dict[str, PluginPostUserTurnSpec] = {}
+    for key, spec in contributions.post_user_turn.items():
+        if spec.plugin_name in _SUPERSEDED_BUILTIN_PLUGINS:
+            suppressed = True
+            continue
+        post_user_turn[key] = spec
+
+    tool_call_review: dict[str, PluginToolCallReviewSpec] = {}
+    for key, spec in contributions.tool_call_review.items():
+        if spec.plugin_name in _SUPERSEDED_BUILTIN_PLUGINS:
+            suppressed = True
+            continue
+        tool_call_review[key] = spec
+
+    tools: dict[str, PluginToolSpec] = {}
+    for tool_name, tool_spec in contributions.tools.items():
+        if tool_spec.plugin_name in _SUPERSEDED_BUILTIN_PLUGINS:
+            suppressed = True
+            continue
+        tools[tool_name] = tool_spec
+
+    return (
+        PluginContributions(
+            commands=commands,
+            post_user_turn=post_user_turn,
+            tool_call_review=tool_call_review,
+            tools=tools,
+        ),
+        suppressed,
+    )
+
+
 def _merge_enabled_plugin_contributions(settings: Settings) -> PluginContributions:
-    inline_commands = settings.commands or {}
+    inline_commands = {
+        name: spec
+        for name, spec in (settings.commands or {}).items()
+        if name.casefold() not in _SUPERSEDED_BUILTIN_PLUGINS
+    }
     enabled_sources = _enabled_plugin_sources(settings)
     if not enabled_sources.home and not enabled_sources.project:
         return PluginContributions(commands=dict(inline_commands), post_user_turn={})
+
+    suppressed_discover = (
+        "discover" in enabled_sources.home or "discover" in enabled_sources.project
+    )
+    home_enabled = [
+        name for name in enabled_sources.home if name not in _SUPERSEDED_BUILTIN_PLUGINS
+    ]
+    project_enabled = [
+        name for name in enabled_sources.project if name not in _SUPERSEDED_BUILTIN_PLUGINS
+    ]
 
     from fast_agent.paths import resolve_home_paths
     from fast_agent.plugins.operations import load_enabled_plugin_contributions
@@ -550,32 +611,36 @@ def _merge_enabled_plugin_contributions(settings: Settings) -> PluginContributio
     post_user_turn: dict[str, PluginPostUserTurnSpec] = {}
     tool_call_review: dict[str, PluginToolCallReviewSpec] = {}
     plugin_tools: dict[str, PluginToolSpec] = {}
-    if enabled_sources.home and settings._fast_agent_global_plugin_home:
+    if home_enabled and settings._fast_agent_global_plugin_home:
         contributions = _load_enabled_plugin_contributions_from_root(
             destination_root=Path(settings._fast_agent_global_plugin_home) / "plugins",
-            enabled=enabled_sources.home,
+            enabled=home_enabled,
             scope="global",
             tools_enabled=settings.plugins.tools_enabled,
             load_enabled_plugin_contributions=load_enabled_plugin_contributions,
         )
+        contributions, home_suppressed = _filter_superseded_plugin_contributions(contributions)
+        suppressed_discover = suppressed_discover or home_suppressed
         plugin_commands.update(contributions.commands)
         post_user_turn.update(contributions.post_user_turn)
         tool_call_review.update(contributions.tool_call_review)
         plugin_tools.update(contributions.tools)
 
-    if enabled_sources.project:
+    if project_enabled:
         contributions = _load_enabled_plugin_contributions_from_root(
             destination_root=resolve_home_paths(settings).plugins,
-            enabled=enabled_sources.project,
+            enabled=project_enabled,
             scope="project",
             tools_enabled=settings.plugins.tools_enabled,
             load_enabled_plugin_contributions=load_enabled_plugin_contributions,
         )
+        contributions, project_suppressed = _filter_superseded_plugin_contributions(contributions)
+        suppressed_discover = suppressed_discover or project_suppressed
         plugin_commands.update(contributions.commands)
         post_user_turn.update(contributions.post_user_turn)
         tool_call_review.update(contributions.tool_call_review)
         # Project-enabled plugins shadow global plugins of the same name, including tools_enabled: false.
-        shadowed_plugins = set(enabled_sources.project)
+        shadowed_plugins = set(project_enabled)
         plugin_tools = {
             name: spec
             for name, spec in plugin_tools.items()
@@ -592,6 +657,14 @@ def _merge_enabled_plugin_contributions(settings: Settings) -> PluginContributio
                 )
                 continue
             plugin_tools[tool_name] = tool_spec
+
+    if suppressed_discover:
+        warnings.warn(
+            "Native '/discover' is now built into fast-agent; the installed 'discover' plugin "
+            "was skipped and can be removed with '/plugins remove discover'.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     merged = dict(plugin_commands)
     merged.update(inline_commands)
@@ -713,6 +786,7 @@ def apply_isolation(settings: Settings) -> None:
     settings.otel = None
     settings.skills.directories = []
     settings.plugins.enabled = []
+    settings.discovery.tools_enabled = False
     settings.commands = None
     settings._plugin_post_user_turn = ()
     settings._plugin_tools = ()

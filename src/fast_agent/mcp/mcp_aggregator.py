@@ -1,11 +1,12 @@
 import asyncio
+import hashlib
 import sys
 import time
 from asyncio import Lock
-from collections.abc import Awaitable, Callable, Iterable, Mapping
-from contextlib import nullcontext, suppress
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -18,7 +19,8 @@ from typing import (
 
 from mcp import GetPromptResult, ReadResourceResult
 from mcp.client import CacheMode
-from mcp.client.subscriptions import ServerEvent
+from mcp.client.caching import MAX_TTL_MS
+from mcp.client.subscriptions import ServerEvent, ToolsListChanged
 from mcp.shared.dispatcher import ProgressFnT
 from mcp.shared.exceptions import MCPError
 from mcp_types import (
@@ -81,7 +83,6 @@ from fast_agent.mcp.common import (
     is_namespaced_name,
 )
 from fast_agent.mcp.definition_cache_store import (
-    CACHE_FORMAT_VERSION,
     DefinitionCacheStore,
     PersistedDefinitionEntry,
     PersistedListEntry,
@@ -89,15 +90,14 @@ from fast_agent.mcp.definition_cache_store import (
     definition_cache_label,
 )
 from fast_agent.mcp.definition_tags import (
-    STALE_DEFINITIONS_ERROR_CODE,
+    DEFINITION_TAG_MISMATCH,
     PreparedToolTagContext,
     ServerToolCacheMode,
     ServerToolCacheState,
     ToolCacheRefreshResult,
     extract_primitive_tag,
-    extract_result_tag,
-    extract_stale_tags,
     get_active_prepared_tool_tags,
+    is_stale_result,
     merge_call_meta,
 )
 from fast_agent.mcp.events_extension import (
@@ -127,6 +127,8 @@ from fast_agent.mcp.mcp_connection_manager import (
 )
 from fast_agent.mcp.oauth_client import suppress_interactive_oauth
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.mcp.server_declaration import DEFAULT_ZERO_TTL_POLICY
+from fast_agent.mcp.server_selectors import ServerSelectors
 from fast_agent.mcp.skills_extension import (
     GetSkillResult,
     ListSkillsResult,
@@ -176,11 +178,6 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)  # This will be replaced per-instance when agent_name is available
-
-_prepared_tool_tags_var: ContextVar[PreparedToolTagContext | None] = ContextVar(
-    "mcp_prepared_tool_tags",
-    default=None,
-)
 
 type MCPOperationClient = MCPClientConnection
 
@@ -508,12 +505,13 @@ class MCPDetachResult:
 @dataclass(frozen=True, slots=True)
 class _FetchedServerTools:
     tools: list[Tool]
-    list_tag: str | None = None
-    discover_tag: str | None = None
     ttl_ms: int | None = None
     cache_scope: str | None = None
     is_partial: bool = False
     hydrated: bool = False
+    connection_token: object | None = None
+    observed_invalidation: object | None = None
+    received_at: float = field(default_factory=time.monotonic)
 
 
 @dataclass(frozen=True, slots=True)
@@ -524,6 +522,17 @@ class _AttachmentDiscovery:
     app_integration_config: AppServerConfig
     capabilities: ServerCapabilities | None
     fetched_tools: _FetchedServerTools | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestTools:
+    """Forwarded credentials must not publish descriptors into shared attachment maps."""
+
+    principal: bytes = field(repr=False)
+    attachment_id: int
+    tools: list[NamespacedTool]
+    apps: AppServerConfig
+    state: ServerToolCacheState
 
 
 class MCPAggregator(ContextDependent):
@@ -655,6 +664,10 @@ class MCPAggregator(ContextDependent):
         self._server_to_tool_map: dict[str, list[NamespacedTool]] = {}
         # Per-server tool list cache metadata & versioning counters
         self._server_cache_states: dict[str, ServerToolCacheState] = {}
+        self._catalog_turn: ContextVar[object | None] = ContextVar("mcp_catalog_turn", default=None)
+        self._request_tools: ContextVar[Mapping[str, _RequestTools]] = ContextVar(
+            "mcp_request_tools", default=MappingProxyType({})
+        )
         self._definition_cache_store: DefinitionCacheStore | None = None
         self._server_attachment_ids: dict[str, int] = {}
         self._next_attachment_id: int = 0
@@ -687,6 +700,8 @@ class MCPAggregator(ContextDependent):
         self._capabilities_cache: dict[str, ServerCapabilities] = {}
         self._capabilities_cache_lock = Lock()
         self._attachment_configs: dict[str, MCPServerSettings] = {}
+        # Serialize each server's cache operations from decision through disk commit.
+        # Take at most one attachment lock, before _refresh_lock and _tool_map_lock.
         self._attachment_locks: dict[str, Lock] = {}
         self._staged_discovery_tools: dict[str, list[NamespacedTool]] = {}
         self._attachment_owner = f"aggregator:{id(self)}"
@@ -1136,7 +1151,7 @@ class MCPAggregator(ContextDependent):
             return self.context.server_registry.get_server_config(server_name)
         return None
 
-    def _get_persistent_client(self, server_name: str) -> Any | None:
+    def _get_persistent_client(self, server_name: str) -> MCPClientConnection | None:
         manager = self._persistent_connection_manager
         if manager is None:
             return None
@@ -1144,9 +1159,9 @@ class MCPAggregator(ContextDependent):
         if not isinstance(running, Mapping):
             return None
         server_conn = running.get(server_name)
-        if server_conn is None:
+        if server_conn is None or not server_conn.is_healthy():
             return None
-        return getattr(server_conn, "client", None)
+        return server_conn.client
 
     def _live_server_cache_metadata(
         self,
@@ -1180,9 +1195,10 @@ class MCPAggregator(ContextDependent):
             return None
         return bool(config.auth is not None and config.auth.oauth)
 
-    def _try_hydrate_server_tools(self, server_name: str) -> _FetchedServerTools | None:
-        if not self.connection_persistence:
-            return None
+    def _persisted_tools_location(
+        self, server_name: str
+    ) -> tuple[DefinitionCacheStore, str] | None:
+        """Resolve the active cache partition without creating a directory or salt."""
         config = self._get_server_config_for_cache(server_name)
         if config is None or not config.definition_cache:
             return None
@@ -1190,21 +1206,42 @@ class MCPAggregator(ContextDependent):
         store = self._get_definition_cache_store()
         if store is None:
             return None
-        client = self._get_persistent_client(server_name)
-        if client is None:
-            return None
         key = store.lookup_key(
             config,
             settings=settings,
             oauth_active=self._live_oauth_active(server_name),
         )
-        if key is None:
+        return (store, key) if key is not None else None
+
+    def _has_persisted_tools(self, server_name: str) -> bool | None:
+        try:
+            location = self._persisted_tools_location(server_name)
+            if location is None:
+                return False
+            store, key = location
+            return store.has_entry(key)
+        except (OSError, ValueError):
             return None
+
+    def _try_hydrate_server_tools(self, server_name: str) -> _FetchedServerTools | None:
+        if not self.connection_persistence:
+            return None
+        client = self._get_persistent_client(server_name)
+        if client is None:
+            return None
+        location = self._persisted_tools_location(server_name)
+        if location is None:
+            return None
+        store, key = location
         entry = store.load(key)
         if entry is None:
             return None
         list_entry = entry.lists.get("tools/list")
-        if list_entry is None or not list_entry.tag or list_entry.ttl_ms == 0:
+        if list_entry is None or not list_entry.ttl_ms:
+            return None
+        now = time.monotonic()
+        age = time.time() - entry.saved_at
+        if not 0 <= age < min(list_entry.ttl_ms, MAX_TTL_MS) / 1000:
             return None
 
         live_protocol_version, live_server_info = self._live_server_cache_metadata(server_name)
@@ -1219,7 +1256,7 @@ class MCPAggregator(ContextDependent):
             return None
 
         tools = entry.parse_tools()
-        if tools is None:
+        if not tools or not all(extract_primitive_tag(tool.meta) for tool in tools):
             return None
 
         seed = getattr(client, "seed_tool_listing", None)
@@ -1228,13 +1265,20 @@ class MCPAggregator(ContextDependent):
 
         return _FetchedServerTools(
             tools=tools,
-            list_tag=list_entry.tag,
-            discover_tag=self._discover_tag_for_server(server_name),
             ttl_ms=list_entry.ttl_ms,
             cache_scope=list_entry.cache_scope,
             is_partial=False,
             hydrated=True,
+            connection_token=client.connection_token,
+            received_at=now - age,
         )
+
+    def _delete_persisted_tools(self, server_name: str) -> bool:
+        location = self._persisted_tools_location(server_name)
+        if location is None:
+            return False
+        store, key = location
+        return store.delete(key)
 
     def _persist_server_tools_snapshot(
         self,
@@ -1243,60 +1287,132 @@ class MCPAggregator(ContextDependent):
     ) -> None:
         if not self.connection_persistence:
             return
-        config = self._get_server_config_for_cache(server_name)
-        if config is None or not config.definition_cache:
+        state = self._server_cache_states.get(server_name)
+        client = self._get_persistent_client(server_name)
+        if (
+            (state and state.invalidated)
+            or client is None
+            or client.connection_token is not fetched.connection_token
+        ):
             return
-        settings = self.context.config if self.context is not None else None
-        store = self._get_definition_cache_store()
-        if store is None:
+        # A primitive tag never grants a lifetime to its containing list.
+        if (
+            fetched.is_partial
+            or (fetched.ttl_ms or 0) <= 0
+            or not fetched.tools
+            or not all(extract_primitive_tag(tool.meta) for tool in fetched.tools)
+        ):
+            with suppress(OSError):
+                self._delete_persisted_tools(server_name)
             return
-        oauth_active = self._live_oauth_active(server_name)
 
-        if fetched.list_tag and not fetched.is_partial and fetched.ttl_ms != 0:
-            key = store.key_for(config, settings=settings, oauth_active=oauth_active)
-            if key is None:
-                return
-            live_protocol_version, live_server_info = self._live_server_cache_metadata(server_name)
-            entry = PersistedDefinitionEntry(
-                version=CACHE_FORMAT_VERSION,
+        config = self._get_server_config_for_cache(server_name)
+        store = self._get_definition_cache_store()
+        if config is None or store is None:
+            return
+        key = store.key_for(
+            config,
+            settings=self.context.config if self.context is not None else None,
+            oauth_active=self._live_oauth_active(server_name),
+        )
+        if key is None:
+            return
+        protocol_version, server_info = self._live_server_cache_metadata(server_name)
+        listing = PersistedListEntry(
+            ttl_ms=fetched.ttl_ms,
+            cache_scope=fetched.cache_scope,
+            items=[
+                tool.model_dump(mode="json", by_alias=True, exclude_none=True)
+                for tool in fetched.tools
+            ],
+        )
+        store.save(
+            PersistedDefinitionEntry(
                 key=key,
                 label=definition_cache_label(config),
-                protocol_version=live_protocol_version,
-                server_info=live_server_info,
-                saved_at=time.time(),
-                lists={
-                    "tools/list": PersistedListEntry(
-                        tag=fetched.list_tag,
-                        ttl_ms=fetched.ttl_ms,
-                        cache_scope=fetched.cache_scope,
-                        items=[
-                            tool.model_dump(mode="json", by_alias=True, exclude_none=True)
-                            for tool in fetched.tools
-                        ],
-                    )
-                },
+                protocol_version=protocol_version,
+                server_info=server_info,
+                saved_at=time.time() - (time.monotonic() - fetched.received_at),
+                lists={"tools/list": listing},
             )
-            store.save(entry)
-        else:
-            key = store.lookup_key(config, settings=settings, oauth_active=oauth_active)
-            if key is not None:
-                with suppress(OSError):
-                    store.delete(key)
+        )
 
-    def _discover_tag_for_server(self, server_name: str) -> str | None:
-        client = self._get_persistent_client(server_name)
-        discover_result = getattr(client, "discover_result", None) if client is not None else None
-        if discover_result is None:
-            return None
-        return extract_result_tag(getattr(discover_result, "meta", None))
+    def _scoped_tools(self) -> dict[str, _RequestTools]:
+        # Contexts can be inherited by child tasks, or reused for another bearer.
+        scoped = self._request_tools.get()
+        bearer = request_bearer_token.get()
+        if not scoped or not bearer:
+            return {}
+        principal = hashlib.sha256(bearer.encode()).digest()
+        return {
+            name: view
+            for name, view in scoped.items()
+            if view.attachment_id == self._server_attachment_ids.get(name)
+            and view.principal == principal
+        }
 
-    def _update_server_cache_state_locked(
+    def _catalog_maps(self) -> tuple[dict[str, NamespacedTool], dict[str, list[NamespacedTool]]]:
+        scoped = self._scoped_tools()
+        if not scoped:
+            return self._namespaced_tool_map, self._server_to_tool_map
+        by_server = self._server_to_tool_map.copy()
+        by_server.update({name: view.tools for name, view in scoped.items()})
+        return (
+            {t.namespaced_tool_name: t for tools in by_server.values() for t in tools},
+            by_server,
+        )
+
+    def _commit_server_tools_locked(
+        self,
+        server_name: str,
+        tools: list[NamespacedTool],
+        apps: AppServerConfig,
+        fetched: _FetchedServerTools | None,
+        *,
+        event: str,
+        is_refresh: bool,
+    ) -> None:
+        if fetched is not None:
+            state = self._build_server_cache_state(
+                server_name, fetched, is_refresh=is_refresh, event=event
+            )
+            bearer = request_bearer_token.get()
+            if state.request_scoped and bearer:
+                # Copy on write: simultaneous requests may share a parent context.
+                view = _RequestTools(
+                    hashlib.sha256(bearer.encode()).digest(),
+                    self._server_attachment_ids[server_name],
+                    tools,
+                    apps,
+                    state,
+                )
+                self._request_tools.set({**self._scoped_tools(), server_name: view})
+                if is_refresh:
+                    return
+                # A server may first be attached within a forwarded request.
+                # Keep only its policy in shared state, never this caller's tools.
+                tools = []
+                apps = AppServerConfig(server_name=server_name)
+                state = ServerToolCacheState(
+                    server_name=server_name,
+                    mode=state.mode if state.mode_explicit else "ttl",
+                    mode_explicit=state.mode_explicit,
+                    request_scoped=True,
+                )
+            self._server_cache_states[server_name] = state
+        for old in self._server_to_tool_map.get(server_name, []):
+            self._namespaced_tool_map.pop(old.namespaced_tool_name, None)
+        self._server_to_tool_map[server_name] = tools
+        for tool in tools:
+            self._namespaced_tool_map[tool.namespaced_tool_name] = tool
+        self._app_integration_configs[server_name] = apps
+
+    def _build_server_cache_state(
         self,
         server_name: str,
         fetched: _FetchedServerTools,
         *,
         is_refresh: bool = False,
-        preserve_fetched_at_if_unchanged: bool = False,
         event: str | None = None,
     ) -> ServerToolCacheState:
         existing = self._server_cache_states.get(server_name)
@@ -1307,61 +1423,35 @@ class MCPAggregator(ContextDependent):
                 tool_tags[tool.name] = tag
 
         config = self._get_server_config_for_cache(server_name)
-        if existing is None and config is not None and not config.definition_cache:
-            mode_explicit = True
-            mode: ServerToolCacheMode = "bypass"
-        else:
-            mode_explicit = existing.mode_explicit if existing is not None else False
-            if mode_explicit and existing is not None:
-                mode = existing.mode
-            else:
-                mode = (
-                    "optimistic"
-                    if (fetched.list_tag is not None and not fetched.is_partial)
-                    else "ttl"
-                )
-
-        unchanged = (
-            existing is not None
-            and existing.list_tag == fetched.list_tag
-            and existing.tool_tags == tool_tags
-            and existing.tool_count == len(fetched.tools)
-            and existing.ttl_ms == fetched.ttl_ms
-            and existing.cache_scope == fetched.cache_scope
-            and existing.is_partial == fetched.is_partial
-        )
-        if preserve_fetched_at_if_unchanged and unchanged and existing is not None:
-            fetched_at = existing.fetched_at
-            refresh_increment = 0
-        else:
-            fetched_at = time.monotonic()
-            refresh_increment = 1 if is_refresh else 0
-
-        discover_tag = (
-            fetched.discover_tag
-            if fetched.discover_tag is not None
-            else (existing.discover_tag if existing is not None else None)
-        )
-        state = ServerToolCacheState(
+        bypass = config is not None and not config.definition_cache
+        mode: ServerToolCacheMode = existing.mode if existing else ("bypass" if bypass else "ttl")
+        return ServerToolCacheState(
             server_name=server_name,
             mode=mode,
-            mode_explicit=mode_explicit,
-            list_tag=fetched.list_tag,
-            discover_tag=discover_tag,
+            mode_explicit=existing.mode_explicit if existing else bypass,
             tool_tags=tool_tags,
             ttl_ms=fetched.ttl_ms,
+            zero_ttl_policy=config.zero_ttl_policy if config else DEFAULT_ZERO_TTL_POLICY,
             cache_scope=fetched.cache_scope,
             is_partial=fetched.is_partial,
-            fetched_at=fetched_at,
+            fetched_at=fetched.received_at,
+            connection_token=fetched.connection_token,
+            invalidation_token=(
+                existing.invalidation_token
+                if existing and existing.invalidation_token is not fetched.observed_invalidation
+                else None
+            ),
             tool_count=len(fetched.tools),
             tagged_calls=existing.tagged_calls if existing is not None else 0,
             stale_rejections=existing.stale_rejections if existing is not None else 0,
             stale_signals=existing.stale_signals if existing is not None else 0,
-            refreshes=(existing.refreshes if existing is not None else 0) + refresh_increment,
+            refreshes=(existing.refreshes if existing is not None else 0) + int(is_refresh),
+            model_reuses=existing.model_reuses if existing is not None else 0,
+            model_turn=existing.model_turn if existing is not None else None,
+            last_decision=existing.last_decision if existing is not None else None,
+            request_scoped=bool(config and config.auth and config.auth.forward),
             last_event=event or (existing.last_event if existing is not None else "attached"),
         )
-        self._server_cache_states[server_name] = state
-        return state
 
     async def _fetch_server_tools_snapshot(
         self,
@@ -1375,13 +1465,28 @@ class MCPAggregator(ContextDependent):
                 f"Server '{server_name}' did not advertise tools; attempting optimistic list_tools call"
             )
 
+        connection_token: object | None = None
+        observed_invalidation: object | None = None
+
+        async def fetch(client: MCPOperationClient) -> ListToolsResult:
+            # Capture each attempt, including a retry on a replacement client. Looking
+            # up the client after the await can attribute an old response to a new one.
+            nonlocal connection_token, observed_invalidation
+            connection_token = client.connection_token
+            state = self._server_cache_states.get(server_name)
+            observed_invalidation = state.invalidation_token if state else None
+            # Only a wire fetch can start a new TTL here or on disk.
+            return await client.list_tools(
+                cache_mode="refresh" if cache_mode == "use" else cache_mode
+            )
+
         try:
-            result: ListToolsResult = await self._execute_on_server(
-                server_name=server_name,
+            result = await self.run_on_server(
+                server_name,
+                fetch,
                 operation_type="tools/list",
-                operation_name="",
-                method_name="list_tools",
-                method_args={"cache_mode": cache_mode} if cache_mode != "use" else {},
+                detail_label="list_tools",
+                replay_safe=True,
             )
             fields_set = getattr(result, "model_fields_set", None)
             raw_ttl = getattr(result, "ttl_ms", None)
@@ -1391,12 +1496,11 @@ class MCPAggregator(ContextDependent):
                 ttl_ms = raw_ttl if isinstance(raw_ttl, int) else None
             raw_scope = getattr(result, "cache_scope", None)
             cache_scope = raw_scope if isinstance(raw_scope, str) else None
-            raw_meta = getattr(result, "meta", None)
             is_partial = getattr(result, "next_cursor", None) is not None
             return _FetchedServerTools(
                 tools=list(result.tools or []),
-                list_tag=extract_result_tag(raw_meta),
-                discover_tag=self._discover_tag_for_server(server_name),
+                connection_token=connection_token,
+                observed_invalidation=observed_invalidation,
                 ttl_ms=ttl_ms,
                 cache_scope=cache_scope,
                 is_partial=is_partial,
@@ -1409,7 +1513,8 @@ class MCPAggregator(ContextDependent):
             logger.debug(f"Server '{server_name}' does not provide tools (list_tools failed): {e}")
             return _FetchedServerTools(
                 tools=[],
-                discover_tag=self._discover_tag_for_server(server_name),
+                connection_token=connection_token,
+                observed_invalidation=observed_invalidation,
             )
 
     async def _fetch_server_tools(
@@ -1729,6 +1834,7 @@ class MCPAggregator(ContextDependent):
         discovery: _AttachmentDiscovery,
         *,
         runtime_config: MCPServerSettings | None = None,
+        is_refresh: bool = False,
     ) -> None:
         async with self._tool_map_lock:
             async with self._prompt_cache_lock:
@@ -1750,22 +1856,26 @@ class MCPAggregator(ContextDependent):
                     )
                 if "cli-startup" in registry.get_runtime_owners(server_name):
                     registry.remove_runtime(server_name, owner="cli-startup")
-                for namespaced in self._server_to_tool_map.get(server_name, []):
-                    self._namespaced_tool_map.pop(namespaced.namespaced_tool_name, None)
-
-                self._server_to_tool_map[server_name] = discovery.tools
-                for tool in discovery.tools:
-                    self._namespaced_tool_map[tool.namespaced_tool_name] = tool
                 fetched_tools = getattr(discovery, "fetched_tools", None)
-                if fetched_tools is not None:
+                # A subscription refresh changes definitions, not the connection a
+                # prepared call is bound to. Only an actual reattach rotates its ID.
+                if fetched_tools is not None and not is_refresh:
                     self._next_attachment_id += 1
                     self._server_attachment_ids[server_name] = self._next_attachment_id
-                    self._update_server_cache_state_locked(
-                        server_name,
-                        fetched_tools,
-                        is_refresh=False,
-                        event="hydrated" if fetched_tools.hydrated else "attached",
-                    )
+                self._commit_server_tools_locked(
+                    server_name,
+                    discovery.tools,
+                    discovery.app_integration_config,
+                    fetched_tools,
+                    is_refresh=is_refresh,
+                    event=(
+                        "subscription refresh"
+                        if is_refresh
+                        else "hydrated"
+                        if fetched_tools and fetched_tools.hydrated
+                        else "attached"
+                    ),
+                )
                 self._prompt_cache[server_name] = discovery.prompts
 
                 if discovery.skill_registry is None:
@@ -1775,7 +1885,6 @@ class MCPAggregator(ContextDependent):
                     self._mcp_skill_registries[server_name] = discovery.skill_registry
                     self._mcp_skills.on_registry_refreshed(server_name)
 
-                self._app_integration_configs[server_name] = discovery.app_integration_config
                 if discovery.capabilities is not None:
                     registry.set_server_capabilities(
                         server_name,
@@ -1796,9 +1905,13 @@ class MCPAggregator(ContextDependent):
         *,
         cache_mode: CacheMode = "use",
     ) -> AppServerConfig:
-        discovery = await self._discover_server_attachment(server_name, cache_mode=cache_mode)
-        await self._commit_server_attachment(server_name, discovery)
-        return discovery.app_integration_config
+        # Serialize with TTL/manual refreshes so an older snapshot cannot win the race.
+        async with self._refresh_lock:
+            discovery = await self._discover_server_attachment(server_name, cache_mode=cache_mode)
+            await self._commit_server_attachment(
+                server_name, discovery, is_refresh=server_name in self._server_attachment_ids
+            )
+            return discovery.app_integration_config
 
     def selected_materialized_resource_uris(self, server_name: str) -> tuple[str, ...]:
         """Return canonical materialized UI resource URIs for modern updates."""
@@ -1816,6 +1929,8 @@ class MCPAggregator(ContextDependent):
             async with self._attachment_locks.setdefault(server_name, Lock()):
                 if server_name not in self._attached_server_names:
                     return ()
+                if state := self._server_cache_states.get(server_name):
+                    state.invalidate("subscription refresh")
                 await self._refresh_attached_server_cache(
                     server_name,
                     cache_mode="refresh",
@@ -1833,6 +1948,10 @@ class MCPAggregator(ContextDependent):
             data={"server_name": server_name, "event": type(event).__name__},
         )
         await self.refresh_subscription_state(server_name)
+        if isinstance(event, ToolsListChanged):
+            await self.display.show_tool_update(
+                updated_server=server_name, agent_name="Tool List Change Notification"
+            )
 
     async def _stop_server_background_work(self, server_name: str) -> None:
         if self._events is not None:
@@ -1979,13 +2098,14 @@ class MCPAggregator(ContextDependent):
             prompts_removed=prompts_removed,
         )
 
+    @property
+    def attached_server_keys(self) -> tuple[str, ...]:
+        """Client-managed attachment identities, without display-name deduplication."""
+        return tuple(self._attached_server_names)
+
     def list_attached_servers(self) -> list[str]:
-        return unique_preserve_order(
-            [
-                *(self.server_display_name(name) for name in self._attached_server_names),
-                *self._supplemental_attached_server_names,
-            ]
-        )
+        keys = [*self._attached_server_names, *self._supplemental_attached_server_names]
+        return unique_preserve_order(self.server_display_name(key) for key in keys)
 
     def attached_server_configs(self) -> dict[str, MCPServerSettings]:
         registry = self.context.server_registry if self.context else None
@@ -2004,6 +2124,14 @@ class MCPAggregator(ContextDependent):
         registry = self.context.server_registry if self.context else None
         config = registry.get_server_config(server_name) if registry is not None else None
         return config.name if config is not None and config.name else server_name
+
+    @property
+    def tool_cache_selectors(self) -> ServerSelectors:
+        # Cold and provider-managed servers can shadow a local cache's name.
+        # Include them in disambiguation, but never route an action to them.
+        local = [*self._attached_server_names, *self._server_cache_states]
+        keys = [*self.server_names, *local, *self._supplemental_attached_server_names]
+        return ServerSelectors({key: self.server_display_name(key) for key in keys}, eligible=local)
 
     def resolve_server_key(self, server_name: str) -> str:
         """Resolve a server display name or alias to its canonical internal key."""
@@ -2032,16 +2160,8 @@ class MCPAggregator(ContextDependent):
         server_registry = self.context.server_registry if self.context else None
         if server_registry is not None:
             configured.update(server_registry.registry.keys())
-        attached = set(self._attached_server_names)
-        supplemental = set(self._supplemental_attached_server_names)
-        return sorted(
-            {
-                display_name
-                for name in configured
-                if name not in attached
-                and (display_name := self.server_display_name(name)) not in supplemental
-            }
-        )
+        attached = set(self._attached_server_names) | set(self._supplemental_attached_server_names)
+        return sorted({self.server_display_name(name) for name in configured - attached})
 
     async def _evaluate_app_integrations_for_server(
         self,
@@ -2238,21 +2358,84 @@ class MCPAggregator(ContextDependent):
 
         return [self.server_display_name(name) for name in self.server_names]
 
-    @staticmethod
-    def _list_tools_refresh_mode(state: ServerToolCacheState) -> CacheMode | None:
+    @contextmanager
+    def model_catalog_turn(self) -> Generator[None]:
+        """Scope request-local catalogs, model counters and empty app scans to a generation."""
+        token = self._catalog_turn.set(object())
+        scoped = self._request_tools.set({})
+        try:
+            yield
+        finally:
+            self._request_tools.reset(scoped)
+            self._catalog_turn.reset(token)
+
+    def _catalog_decision(
+        self, state: ServerToolCacheState, turn: object | None
+    ) -> tuple[CacheMode | None, str]:
         if state.mode == "bypass":
-            return "bypass"
-        if state.mode == "optimistic":
-            if state.ttl_ms == 0 or state.is_partial:
-                return "use"
-            return None
-        # state.mode == "ttl": delegate expiry directly to SDK ClientResponseCache (`use`)
-        return "use"
+            return "bypass", "cache bypassed"
+        if state.request_scoped:
+            return "bypass", "request-scoped authorization"
+        if state.invalidated:
+            return "refresh", "invalidated catalog"
+        policy = state.policy_label
+        if self.connection_persistence:
+            client = self._get_persistent_client(state.server_name)
+            if client is None or client.connection_token is not state.connection_token:
+                return "refresh", "connection changed"
+        elif policy == "per connection":
+            return "refresh", "temporary connection"
+        if policy == "per turn":
+            # Group model steps, not independent host requests. Keep the wire TTL
+            # at zero so this catalog never becomes eligible for persistence.
+            if turn is not None and state.model_turn is turn:
+                return None, "same turn (zero TTL)"
+            return "refresh", "zero TTL (per turn)"
+        if policy == "every step":
+            if state.is_partial:
+                return "use", "partial listing"
+            if state.ttl_ms == 0:
+                return "use", "server TTL is zero"
+            return "use", "manual TTL mode without a TTL"
+        if policy == "TTL":
+            expires = state.expires_at
+            if expires is not None and time.monotonic() < expires:
+                return None, "within server TTL"
+            # A real full fetch establishes the next lifetime, even for identical tags.
+            return "refresh", "server TTL expired"
+        if policy == "optimistic":
+            return None, "optimistic reuse"
+        if state.ttl_ms == 0:
+            return None, "connection catalog (zero TTL)"
+        return None, "connection catalog (no TTL)"
+
+    async def _prepare_server_catalog(self, server_name: str, state: ServerToolCacheState) -> None:
+        turn = self._catalog_turn.get()
+        mode, reason = self._catalog_decision(state, turn)
+        if mode is not None:
+            result = await self._refresh_server_tools(
+                server_name, cache_mode=mode, event=f"list_tools({mode})"
+            )
+            if not result.ok:
+                state.last_decision = f"refresh failed: {reason}"
+                if mode in ("bypass", "refresh") or state.ttl_ms == 0:
+                    raise RuntimeError(
+                        f"Failed to refresh tools for server '{server_name}' in {mode} mode: "
+                        f"{result.error or 'unknown error'}"
+                    )
+                return
+            scoped = self._scoped_tools().get(server_name)
+            state = scoped.state if scoped else self._server_cache_states[server_name]
+        elif turn is not None:
+            state.model_reuses += 1
+        if turn is not None:
+            state.model_turn = turn
+            state.last_decision = f"{'checked' if mode else 'reused'}: {reason}"
 
     def snapshot_prepared_tool_tags(self) -> dict[str, PreparedToolTagContext]:
         """Snapshot prepared definition tag contexts keyed by namespaced tool name."""
         snapshots: dict[str, PreparedToolTagContext] = {}
-        for namespaced_name, ns_tool in self._namespaced_tool_map.items():
+        for namespaced_name, ns_tool in self._catalog_maps()[0].items():
             ctx = self.prepared_tool_tag_for(ns_tool.server_name, ns_tool.tool.name)
             if ctx is not None:
                 snapshots[namespaced_name] = ctx
@@ -2264,16 +2447,16 @@ class MCPAggregator(ContextDependent):
         local_tool_name: str,
     ) -> PreparedToolTagContext | None:
         """Capture the current prepared tag context for one server tool."""
-        state = self._server_cache_states.get(server_name)
+        scoped = self._scoped_tools().get(server_name)
+        state = scoped.state if scoped else self._server_cache_states.get(server_name)
         if state is None:
             return None
         primitive_tag = state.tool_tags.get(local_tool_name)
-        if state.list_tag is None and primitive_tag is None:
+        if primitive_tag is None:
             return None
         return PreparedToolTagContext(
             server_name=server_name,
             tool_name=local_tool_name,
-            list_tag=state.list_tag,
             primitive_tag=primitive_tag,
             attachment_id=self._server_attachment_ids.get(server_name),
         )
@@ -2283,9 +2466,28 @@ class MCPAggregator(ContextDependent):
         ordered = unique_preserve_order(
             [*self._attached_server_names, *self._server_cache_states.keys()]
         )
+        scoped = self._scoped_tools()
         return [
-            self._server_cache_states[name] for name in ordered if name in self._server_cache_states
+            scoped[name].state if name in scoped else self._server_cache_states[name]
+            for name in ordered
+            if name in self._server_cache_states
         ]
+
+    def _tool_cache_targets(
+        self, server_name: str | None, *, require_state: bool = False
+    ) -> list[str]:
+        if server_name is not None:
+            key = self._resolve_server_key(server_name)
+            if key in self._server_cache_states or (
+                not require_state and key in self._attached_server_names
+            ):
+                return [key]
+            raise ValueError(f"MCP server '{server_name}' is not attached.")
+        return [
+            key
+            for key in self._attached_server_names
+            if not require_state or key in self._server_cache_states
+        ] or list(self._server_cache_states)
 
     async def set_tool_cache_mode(
         self,
@@ -2296,107 +2498,75 @@ class MCPAggregator(ContextDependent):
         if mode not in ("optimistic", "ttl", "bypass"):
             raise ValueError(f"Unsupported tool cache mode: {mode}")
 
-        if server_name is not None:
-            key = self._resolve_server_key(server_name)
-            if key not in self._server_cache_states:
-                raise ValueError(f"MCP server '{server_name}' is not attached.")
-            targets = [key]
-        else:
-            targets = [
-                name for name in self._attached_server_names if name in self._server_cache_states
-            ]
-            if not targets:
-                targets = list(self._server_cache_states.keys())
-
+        targets = self._tool_cache_targets(server_name, require_state=True)
+        updated: list[ServerToolCacheState] = []
+        failures: list[str] = []
         for key in targets:
-            state = self._server_cache_states[key]
-            was_bypass = state.mode == "bypass"
-            if was_bypass and mode != "bypass":
-                refresh = await self._refresh_server_tools(
-                    key,
-                    cache_mode="refresh",
-                    notify_display=False,
-                    event=f"mode={mode}",
-                )
-                if not refresh.ok:
-                    raise RuntimeError(
-                        f"Failed to refresh server '{key}' when leaving bypass mode: "
-                        f"{refresh.error or 'unknown error'}"
-                    )
-                state = self._server_cache_states[key]
-            state.mode = mode
-            state.mode_explicit = True
-            state.last_event = f"mode={mode}"
+            async with self._attachment_locks.setdefault(key, Lock()):
+                state = self._server_cache_states.get(key)
+                if state is None:
+                    failures.append(f"'{key}': server detached")
+                    continue
+                if state.mode == "bypass" and mode != "bypass":
+                    refresh = await self._refresh_server_tools(key, event=f"mode={mode}")
+                    if not refresh.ok:
+                        failures.append(
+                            f"'{key}': refresh failed when leaving bypass mode: "
+                            f"{refresh.error or 'unknown error'}"
+                        )
+                        continue
+                    state = self._server_cache_states[key]
+                state.mode = mode
+                state.mode_explicit = True
+                state.last_event = f"mode={mode}"
+                updated.append(state)
 
-        return [
-            self._server_cache_states[key] for key in targets if key in self._server_cache_states
-        ]
+        if failures:
+            names = ", ".join(state.server_name for state in updated)
+            raise RuntimeError(
+                f"Failed to set tool cache mode to {mode} for {'; '.join(failures)}. "
+                f"Updated: {names or 'none'}."
+            )
+        return updated
 
     async def refresh_tool_cache(
         self,
         server_name: str | None = None,
     ) -> list[ToolCacheRefreshResult]:
         """Force a wire refresh of tool definitions for one or all attached servers."""
-        if server_name is not None:
-            key = self._resolve_server_key(server_name)
-            if key not in self._attached_server_names and key not in self._server_cache_states:
-                raise ValueError(f"MCP server '{server_name}' is not attached.")
-            targets = [key]
-        else:
-            targets = list(self._attached_server_names)
-            if not targets:
-                targets = list(self._server_cache_states.keys())
+        targets = self._tool_cache_targets(server_name)
 
         results: list[ToolCacheRefreshResult] = []
         for key in targets:
-            results.append(
-                await self._refresh_server_tools(
-                    key,
-                    cache_mode="refresh",
-                    notify_display=False,
-                    event="manual_refresh",
-                )
-            )
+            async with self._attachment_locks.setdefault(key, Lock()):
+                results.append(await self._refresh_server_tools(key, event="manual_refresh"))
         return results
 
     async def clear_tool_cache(
         self,
         server_name: str | None = None,
     ) -> list[str]:
-        """Delete persisted disk tool cache entries for one or all attached servers."""
-        if server_name is not None:
-            key = self._resolve_server_key(server_name)
-            if key not in self._attached_server_names and key not in self._server_cache_states:
-                raise ValueError(f"MCP server '{server_name}' is not attached.")
-            targets = [key]
-        else:
-            targets = list(self._attached_server_names)
-            if not targets:
-                targets = list(self._server_cache_states.keys())
+        """Remove disk entries only; return the servers whose entries were deleted."""
+        targets = self._tool_cache_targets(server_name)
 
-        settings = self.context.config if self.context is not None else None
-        store = self._get_definition_cache_store()
         cleared: list[str] = []
-        for target in targets:
-            config = self._get_server_config_for_cache(target)
-            if store is not None and config is not None:
-                cache_key = store.lookup_key(
-                    config,
-                    settings=settings,
-                    oauth_active=self._live_oauth_active(target),
-                )
-                if cache_key is not None:
-                    try:
-                        store.delete(cache_key)
-                    except OSError as exc:
-                        raise RuntimeError(
-                            f"Failed to clear persisted tool cache for '{target}': {exc}"
-                        ) from exc
-            async with self._tool_map_lock:
-                state = self._server_cache_states.get(target)
-                if state is not None:
-                    state.last_event = "cleared"
-            cleared.append(target)
+        failures: list[str] = []
+        for key in targets:
+            async with self._attachment_locks.setdefault(key, Lock()):
+                if key not in self._attached_server_names and key not in self._server_cache_states:
+                    failures.append(f"'{key}': server detached")
+                    continue
+                try:
+                    if self._delete_persisted_tools(key):
+                        cleared.append(key)
+                except (OSError, ValueError) as exc:
+                    failures.append(f"'{key}': {exc}")
+
+        if failures:
+            raise RuntimeError(
+                f"Failed to clear persisted tool cache for {'; '.join(failures)}. "
+                f"Cleared: {', '.join(cleared) or 'none'}."
+            )
         return cleared
 
     async def list_tools_with_prepared_tags(
@@ -2411,30 +2581,23 @@ class MCPAggregator(ContextDependent):
                 await self.load_servers()
 
             for server_name in list(self._attached_server_names):
-                state = self._server_cache_states.get(server_name)
-                if state is None:
-                    continue
-                refresh_mode = self._list_tools_refresh_mode(state)
-                if refresh_mode is not None:
-                    refresh_result = await self._refresh_server_tools(
-                        server_name,
-                        cache_mode=refresh_mode,
-                        notify_display=False,
-                        event=f"list_tools({refresh_mode})",
-                    )
-                    if refresh_mode == "bypass" and not refresh_result.ok:
-                        raise RuntimeError(
-                            f"Failed to refresh tools for server '{server_name}' in bypass mode: "
-                            f"{refresh_result.error or 'unknown error'}"
-                        )
+                # Join any in-flight refresh and decide against its replacement state.
+                async with self._attachment_locks.setdefault(server_name, Lock()):
+                    state = self._server_cache_states.get(server_name)
+                    if state is not None:
+                        await self._prepare_server_catalog(server_name, state)
 
         tools: list[Tool] = []
         prepared_tags: dict[str, PreparedToolTagContext] = {}
 
         async with self._tool_map_lock:
-            for namespaced_tool_name, namespaced_tool in self._namespaced_tool_map.items():
-                app_integration_config = self._app_integration_configs.get(
-                    namespaced_tool.server_name
+            scoped = self._scoped_tools()
+            for namespaced_tool_name, namespaced_tool in self._catalog_maps()[0].items():
+                view = scoped.get(namespaced_tool.server_name)
+                app_integration_config = (
+                    view.apps
+                    if view
+                    else self._app_integration_configs.get(namespaced_tool.server_name)
                 )
                 discovered_tool = None
                 matching_tool = None
@@ -2494,6 +2657,9 @@ class MCPAggregator(ContextDependent):
         server_name: str,
         server_conn: ServerConnection,
     ) -> None:
+        # Reconnects can change the authorization context or server implementation.
+        if state := self._server_cache_states.get(server_name):
+            state.invalidate("reconnected")
         if server_conn.negotiation in {"discover", "initialize"}:
             await self._record_server_call(server_name, server_conn.negotiation, True)
 
@@ -2515,9 +2681,15 @@ class MCPAggregator(ContextDependent):
         """Get instructions from currently-connected servers along with their tool names."""
         return await aggregator_status.get_server_instructions(self, log=logger)
 
-    async def collect_server_status(self) -> dict[str, ServerStatus]:
-        """Return aggregated status information for each configured server."""
-        return await aggregator_status.collect_server_status(self, log=logger)
+    def cached_server_status(self) -> dict[str, ServerStatus]:
+        """Return local attachment health and counters by display name, without I/O."""
+        return aggregator_status.cached_server_status(self)
+
+    async def collect_server_status(self, *, initialize: bool = True) -> dict[str, ServerStatus]:
+        """Collect full diagnostics, optionally loading servers on first use."""
+        return await aggregator_status.collect_server_status(
+            self, initialize=initialize, log=logger
+        )
 
     async def _capabilities_for_status(self, server_name: str) -> ServerCapabilities | None:
         return await aggregator_status.capabilities_for_status(self, server_name)
@@ -2526,13 +2698,17 @@ class MCPAggregator(ContextDependent):
         """Expose discovered app integration configurations keyed by server."""
         if not self.initialized:
             await self.load_servers()
-        return dict(self._app_integration_configs)
+        return {
+            **self._app_integration_configs,
+            **{name: view.apps for name, view in self._scoped_tools().items()},
+        }
 
     async def get_app_integration_config(self, server_name: str) -> AppServerConfig | None:
         """Return app integration configuration for a server, loading if necessary."""
         if not self.initialized:
             await self.load_servers()
-        return self._app_integration_configs.get(server_name)
+        view = self._scoped_tools().get(server_name)
+        return view.apps if view else self._app_integration_configs.get(server_name)
 
     async def run_on_server(
         self,
@@ -2593,7 +2769,7 @@ class MCPAggregator(ContextDependent):
                 if (
                     isinstance(exc, MCPError)
                     and label == "call_tool"
-                    and exc.code == STALE_DEFINITIONS_ERROR_CODE
+                    and exc.code == DEFINITION_TAG_MISMATCH
                 ):
                     success_flag = False
                     raise
@@ -2631,6 +2807,7 @@ class MCPAggregator(ContextDependent):
         method_args: dict[str, Any] | None = None,
         error_factory: Callable[[str], R] | None = None,
         progress_callback: ProgressFnT | None = None,
+        prepared_tags: PreparedToolTagContext | None = None,
     ) -> R:
         """
         Generic method to execute operations on a specific server.
@@ -2643,6 +2820,7 @@ class MCPAggregator(ContextDependent):
                 method_name=method_name,
                 method_args=method_args,
                 progress_callback=progress_callback,
+                prepared_tags=prepared_tags,
             )
 
         return await self.run_on_server(
@@ -2663,11 +2841,11 @@ class MCPAggregator(ContextDependent):
         method_name: str,
         method_args: dict[str, Any] | None,
         progress_callback: ProgressFnT | None,
+        prepared_tags: PreparedToolTagContext | None,
     ) -> R:
         if method_name in {"call_tool", "read_resource", "get_prompt"}:
-            kwargs = self._server_method_kwargs(method_name, method_args)
+            kwargs = self._server_method_kwargs(method_name, method_args, prepared_tags)
             if method_name == "call_tool":
-                prepared_tags = _prepared_tool_tags_var.get()
                 if prepared_tags is not None:
                     mismatch = self._validate_prepared_tags(
                         prepared_tags,
@@ -2699,6 +2877,7 @@ class MCPAggregator(ContextDependent):
     def _server_method_kwargs(
         method_name: str,
         method_args: dict[str, Any] | None,
+        prepared_tags: PreparedToolTagContext | None = None,
     ) -> dict[str, Any]:
         kwargs = dict(method_args or {})
         if method_name not in {"call_tool", "read_resource", "get_prompt"}:
@@ -2707,19 +2886,11 @@ class MCPAggregator(ContextDependent):
         from fast_agent.llm.fastagent_llm import _mcp_metadata_var
 
         metadata = _mcp_metadata_var.get()
-        existing_meta = kwargs.get("meta")
-        base_meta: Mapping[str, Any] | None = None
-        if isinstance(existing_meta, Mapping) and isinstance(metadata, Mapping):
-            base_meta = {**existing_meta, **metadata}
-        elif isinstance(metadata, Mapping):
-            base_meta = metadata
-        elif isinstance(existing_meta, Mapping):
-            base_meta = existing_meta
-
-        prepared_tags = _prepared_tool_tags_var.get() if method_name == "call_tool" else None
-        merged_meta = merge_call_meta(base_meta, prepared_tags)
-        if merged_meta is not None:
-            kwargs["meta"] = merged_meta
+        base_meta = dict(kwargs.pop("meta", None) or {})
+        if metadata:
+            base_meta.update(metadata)
+        if merged := merge_call_meta(base_meta, prepared_tags):
+            kwargs["meta"] = merged
         return kwargs
 
     def _handle_session_method_error(
@@ -2893,7 +3064,7 @@ class MCPAggregator(ContextDependent):
             )
             return _ServerOperationRecovery(result=result, success=True)
         except MCPError as retry_exc:
-            if retry_exc.code == STALE_DEFINITIONS_ERROR_CODE:
+            if retry_exc.code == DEFINITION_TAG_MISMATCH:
                 raise
             self._log_server_progress(
                 ProgressAction.FATAL_ERROR,
@@ -3083,7 +3254,7 @@ class MCPAggregator(ContextDependent):
             raise RuntimeError(error_msg) from None
 
         except MCPError as e:
-            if e.code == STALE_DEFINITIONS_ERROR_CODE:
+            if e.code == DEFINITION_TAG_MISMATCH:
                 raise
             self._log_server_progress(
                 ProgressAction.FATAL_ERROR,
@@ -3108,9 +3279,10 @@ class MCPAggregator(ContextDependent):
             raise RuntimeError(error_msg) from e
 
     def tool_catalog(self) -> MCPToolCatalog:
+        by_name, by_server = self._catalog_maps()
         return MCPToolCatalog.snapshot(
-            by_namespaced_name=self._namespaced_tool_map,
-            by_server=self._server_to_tool_map,
+            by_namespaced_name=by_name,
+            by_server=by_server,
             server_names=self.server_names,
         )
 
@@ -3187,17 +3359,22 @@ class MCPAggregator(ContextDependent):
         namespaced_tool_name = create_namespaced_name(display_server_name, local_tool_name)
         active_tool_handler = request_tool_handler or self._tool_handler
 
-        if prepared_tags is not None:
-            effective_prepared_tags: PreparedToolTagContext | None = prepared_tags
-        else:
-            turn_tags = get_active_prepared_tool_tags()
-            if turn_tags is not None:
-                effective_prepared_tags = turn_tags.get(namespaced_tool_name) or turn_tags.get(name)
-            else:
-                effective_prepared_tags = self.prepared_tool_tag_for(server_name, local_tool_name)
+        # Never infer a pin from the live cache. Host calls still need the
+        # attachment guard while waiting for approval, even without a pin.
+        turn_tags = get_active_prepared_tool_tags() or {}
+        prepared = (
+            prepared_tags
+            or turn_tags.get(namespaced_tool_name)
+            or turn_tags.get(name)
+            or PreparedToolTagContext(
+                server_name,
+                local_tool_name,
+                attachment_id=self._server_attachment_ids.get(server_name),
+            )
+        )
 
         mismatch_error = self._validate_prepared_tags(
-            effective_prepared_tags,
+            prepared,
             server_name=server_name,
             local_tool_name=local_tool_name,
         )
@@ -3219,7 +3396,7 @@ class MCPAggregator(ContextDependent):
             return permission_error
 
         mismatch_after_permission = self._validate_prepared_tags(
-            effective_prepared_tags,
+            prepared,
             server_name=server_name,
             local_tool_name=local_tool_name,
         )
@@ -3272,80 +3449,41 @@ class MCPAggregator(ContextDependent):
                 tool_event="mcp_task",
             )
 
-            if effective_prepared_tags is not None and effective_prepared_tags.has_tags:
-                cache_state = self._server_cache_states.get(server_name)
-                if cache_state is not None:
-                    cache_state.tagged_calls += 1
+            if prepared.primitive_tag is not None:
+                if state := self._server_cache_states.get(server_name):
+                    state.tagged_calls += 1
 
             try:
-                tag_token = _prepared_tool_tags_var.set(effective_prepared_tags)
                 try:
                     with use_mcp_task_progress_callback(task_progress_callback):
-                        try:
-                            result = await self._execute_on_server(
-                                server_name=server_name,
-                                operation_type="tools/call",
-                                operation_name=local_tool_name,
-                                method_name="call_tool",
-                                method_args={
-                                    "name": local_tool_name,
-                                    "arguments": arguments,
-                                },
-                                error_factory=lambda msg: CallToolResult(
-                                    is_error=True, content=[TextContent(type="text", text=msg)]
-                                ),
-                                progress_callback=progress_callback,
-                            )
-                        finally:
-                            _prepared_tool_tags_var.reset(tag_token)
+                        result = await self._execute_on_server(
+                            server_name=server_name,
+                            operation_type="tools/call",
+                            operation_name=local_tool_name,
+                            method_name="call_tool",
+                            method_args={"name": local_tool_name, "arguments": arguments},
+                            error_factory=lambda msg: CallToolResult(
+                                is_error=True, content=[TextContent(type="text", text=msg)]
+                            ),
+                            progress_callback=progress_callback,
+                            prepared_tags=prepared,
+                        )
                 except MCPError as exc:
-                    if exc.code != STALE_DEFINITIONS_ERROR_CODE:
+                    if exc.code != DEFINITION_TAG_MISMATCH:
                         raise
-                    cache_state = self._server_cache_states.get(server_name)
-                    if cache_state is not None:
-                        cache_state.stale_rejections += 1
-                    stale_tags = extract_stale_tags(exc.data, from_error_data=True)
-                    logger.info(
-                        f"Server '{server_name}' rejected call to '{local_tool_name}' due to stale definitions",
-                        data={"stale_tags": stale_tags, "server_name": server_name},
-                    )
-                    refresh = await self._refresh_server_tools(
-                        server_name,
-                        cache_mode="refresh",
-                        notify_display=False,
-                        event="stale_rejection",
-                    )
-                    if refresh.ok:
-                        message = (
-                            f"Tool definitions on server '{display_server_name}' changed and have "
-                            f"been refreshed. Inspect the updated schema and retry "
-                            f"'{namespaced_tool_name}' with updated arguments."
-                        )
+                    refresh = await self._refresh_stale_tool(prepared, rejected=True)
+                    message = f"Definition tag mismatch: '{namespaced_tool_name}' did not run. "
+                    if refresh is not None and not refresh.ok:
+                        message += f"Refreshing tool definitions failed: {refresh.error}."
                     else:
-                        message = (
-                            f"Tool definitions on server '{display_server_name}' are stale, and "
-                            f"refreshing them failed: {refresh.error or 'unknown error'}."
-                        )
+                        message += "Inspect the refreshed definitions before preparing a new call."
                     result = CallToolResult(
-                        is_error=True,
-                        content=[TextContent(type="text", text=message)],
+                        is_error=True, content=[TextContent(type="text", text=message)]
                     )
                 else:
-                    if extract_stale_tags(result.meta) is not None:
-                        cache_state = self._server_cache_states.get(server_name)
-                        if cache_state is not None:
-                            cache_state.stale_signals += 1
-                        refresh = await self._refresh_server_tools(
-                            server_name,
-                            cache_mode="refresh",
-                            notify_display=False,
-                            event="stale_signal",
-                        )
-                        if not refresh.ok:
-                            logger.warning(
-                                f"Background tool refresh after staleTags signal failed for "
-                                f"'{server_name}': {refresh.error}"
-                            )
+                    if is_stale_result(result.meta):
+                        # The call ran. Keep its result even if the refresh fails.
+                        await self._refresh_stale_tool(prepared, rejected=False)
 
                 await self._complete_tool_execution(
                     active_tool_handler,
@@ -3367,6 +3505,35 @@ class MCPAggregator(ContextDependent):
                     tool_use_id=tool_use_id,
                 )
                 raise
+
+    async def _refresh_stale_tool(
+        self, prepared: PreparedToolTagContext, *, rejected: bool
+    ) -> ToolCacheRefreshResult | None:
+        """Refresh the original tool list, never replay the invocation."""
+        server = prepared.server_name
+        async with self._attachment_locks.setdefault(server, Lock()):
+            if (
+                prepared.attachment_id is not None
+                and prepared.attachment_id != self._server_attachment_ids.get(server)
+            ):
+                return None
+            scoped = self._scoped_tools().get(server)
+            state = scoped.state if scoped else self._server_cache_states.get(server)
+            if state is not None:
+                if rejected:
+                    state.stale_rejections += 1
+                else:
+                    state.stale_signals += 1
+                # Another call or notification may already have replaced P1 with
+                # P2 (or removed this tool) while this response was in flight.
+                if (
+                    prepared.primitive_tag is not None
+                    and state.tool_tags.get(prepared.tool_name) != prepared.primitive_tag
+                ):
+                    return None
+            return await self._refresh_server_tools(
+                server, event="stale_rejection" if rejected else "stale_signal"
+            )
 
     async def _tool_permission_error_result(
         self,
@@ -3638,7 +3805,16 @@ class MCPAggregator(ContextDependent):
             event: Optional diagnostic label for the refresh trigger
         """
         existing_state = self._server_cache_states.get(server_name)
-        old_list_tag = existing_state.list_tag if existing_state is not None else None
+        if existing_state is not None and event in {
+            "tools/list_changed",
+            "stale_signal",
+            "stale_rejection",
+        }:
+            # A failed refresh must not turn a known-stale snapshot back into a hit.
+            existing_state.invalidate(event)
+            # Do not hydrate a known-stale snapshot on reconnect if this fetch fails.
+            with suppress(OSError):
+                self._delete_persisted_tools(server_name)
         old_count = len(self._server_to_tool_map.get(server_name, []))
 
         if not await self.validate_server(server_name):
@@ -3647,8 +3823,6 @@ class MCPAggregator(ContextDependent):
             return ToolCacheRefreshResult(
                 server_name=server_name,
                 ok=False,
-                old_list_tag=old_list_tag,
-                new_list_tag=old_list_tag,
                 tool_count=old_count,
                 error=error_msg,
             )
@@ -3661,8 +3835,6 @@ class MCPAggregator(ContextDependent):
         async with self._refresh_lock:
             was_attached = server_name in self._attached_server_names
             expected_attachment_id = self._server_attachment_ids.get(server_name)
-            existing_state = self._server_cache_states.get(server_name)
-            old_list_tag = existing_state.list_tag if existing_state is not None else None
             old_count = len(self._server_to_tool_map.get(server_name, []))
             try:
                 fetched = await self._fetch_server_tools_snapshot(
@@ -3704,28 +3876,16 @@ class MCPAggregator(ContextDependent):
                         return ToolCacheRefreshResult(
                             server_name=server_name,
                             ok=False,
-                            old_list_tag=old_list_tag,
-                            new_list_tag=old_list_tag,
                             tool_count=0,
                             error=error_msg,
                         )
 
-                    old_tools = self._server_to_tool_map.get(server_name, [])
-                    for old_tool in old_tools:
-                        if old_tool.namespaced_tool_name in self._namespaced_tool_map:
-                            del self._namespaced_tool_map[old_tool.namespaced_tool_name]
-
-                    self._server_to_tool_map[server_name] = new_namespaced_tools
-                    for namespaced_tool in new_namespaced_tools:
-                        self._namespaced_tool_map[namespaced_tool.namespaced_tool_name] = (
-                            namespaced_tool
-                        )
-                    self._app_integration_configs[server_name] = app_integration_config
-                    self._update_server_cache_state_locked(
+                    self._commit_server_tools_locked(
                         server_name,
+                        new_namespaced_tools,
+                        app_integration_config,
                         fetched,
                         is_refresh=True,
-                        preserve_fetched_at_if_unchanged=(cache_mode == "use"),
                         event=event or f"refresh({cache_mode})",
                     )
 
@@ -3743,8 +3903,6 @@ class MCPAggregator(ContextDependent):
                 return ToolCacheRefreshResult(
                     server_name=server_name,
                     ok=True,
-                    old_list_tag=old_list_tag,
-                    new_list_tag=fetched.list_tag,
                     tool_count=len(new_tools),
                 )
             except Exception as e:
@@ -3752,8 +3910,6 @@ class MCPAggregator(ContextDependent):
                 return ToolCacheRefreshResult(
                     server_name=server_name,
                     ok=False,
-                    old_list_tag=old_list_tag,
-                    new_list_tag=old_list_tag,
                     tool_count=old_count,
                     error=str(e),
                 )

@@ -16,9 +16,13 @@ from fast_agent.mcp.connect_targets import ParsedMcpConnectRequest, infer_server
 from fast_agent.ui.console import console, ensure_blocking_console, rich_print
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Coroutine
+
     from fast_agent.commands.context import CommandContext
     from fast_agent.commands.results import CommandOutcome
+    from fast_agent.config import MCPServerSettings
     from fast_agent.core.agent_app import AgentApp
+    from fast_agent.mcp.mcp_aggregator import MCPAttachOptions
 
 
 @dataclass(slots=True)
@@ -44,10 +48,9 @@ async def _handle_mcp_connect_cancel(
     *,
     prompt_provider: "AgentApp",
     agent: str,
-    request: ParsedMcpConnectRequest,
+    cancel_server_name: str,
     attached_before_connect: set[str],
 ) -> None:
-    cancel_server_name = _connect_label(request)
     should_detach_on_cancel = bool(cancel_server_name) and (
         cancel_server_name not in attached_before_connect
     )
@@ -125,7 +128,53 @@ async def handle_mcp_connect(
     request: ParsedMcpConnectRequest,
     resolve_configured_name: bool = False,
 ) -> "CommandOutcome | None":
-    label = _connect_label(request)
+    return await _run_interactive_connect(
+        prompt_provider=prompt_provider,
+        agent=agent,
+        label=_connect_label(request),
+        connect=lambda emit: mcp_runtime_handlers.handle_mcp_connect(
+            context,
+            manager=prompt_provider,
+            agent_name=agent,
+            request=request,
+            resolve_configured_name=resolve_configured_name,
+            on_progress=emit,
+        ),
+    )
+
+
+async def handle_mcp_connect_settings(
+    *,
+    context: CommandContext,
+    prompt_provider: AgentApp,
+    agent: str,
+    server_name: str,
+    server_config: MCPServerSettings,
+    attach_options: MCPAttachOptions | None = None,
+) -> CommandOutcome | None:
+    return await _run_interactive_connect(
+        prompt_provider=prompt_provider,
+        agent=agent,
+        label=server_name,
+        connect=lambda emit: mcp_runtime_handlers.handle_mcp_connect_settings(
+            context,
+            manager=prompt_provider,
+            agent_name=agent,
+            server_name=server_name,
+            server_config=server_config,
+            attach_options=attach_options,
+            on_progress=emit,
+        ),
+    )
+
+
+async def _run_interactive_connect(
+    *,
+    prompt_provider: AgentApp,
+    agent: str,
+    label: str,
+    connect: Callable[[Callable[[str], Awaitable[None]]], Coroutine[Any, Any, CommandOutcome]],
+) -> CommandOutcome | None:
     attached_before_connect = await _attached_servers_before_connect(prompt_provider, agent)
 
     with console.status(
@@ -138,16 +187,7 @@ async def handle_mcp_connect(
             progress_state=progress_state,
         )
 
-        connect_task = asyncio.create_task(
-            mcp_runtime_handlers.handle_mcp_connect(
-                context,
-                manager=prompt_provider,
-                agent_name=agent,
-                request=request,
-                resolve_configured_name=resolve_configured_name,
-                on_progress=emit_progress,
-            )
-        )
+        connect_task = asyncio.create_task(connect(emit_progress))
 
         previous_sigint_handler = _install_sigint_cancel_handler(connect_task)
         try:
@@ -157,7 +197,7 @@ async def handle_mcp_connect(
             await _handle_mcp_connect_cancel(
                 prompt_provider=prompt_provider,
                 agent=agent,
-                request=request,
+                cancel_server_name=label,
                 attached_before_connect=attached_before_connect,
             )
             return None

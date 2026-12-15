@@ -1781,7 +1781,9 @@ class ActivityReducer:
         available_agents: Sequence[str] | None = None,
         notify: bool = True,
     ) -> None:
-        self.store.world.agent_name = agent_name
+        if self.store.world.agent_name != agent_name:
+            self.store.world.agent_name = agent_name
+            self.sync_mcp_and_ptc(None, notify=False)
         if available_agents is not None:
             self.store.world.available_agents = list(available_agents)
         if notify:
@@ -3954,6 +3956,46 @@ class ActivityReducer:
             except Exception:
                 logger.debug("Failed to read cache warmer status", exc_info=True)
 
+    def sync_mcp_and_ptc(self, agent: object | None, *, notify: bool = True) -> bool:
+        """Replace the agent's inspector projection using only in-memory snapshots."""
+        world = self.store.world
+        enabled = getattr(agent, "ptc_enabled", False) is True
+        store = getattr(agent, "ptc_store", None) if enabled else None
+        keys = list(store.keys()) if store is not None else []
+        aggregator = getattr(agent, "aggregator", None)
+        read_status = getattr(aggregator, "cached_server_status", None)
+        servers = {
+            name: MCPServerHealth(
+                server_name=name,
+                state=(
+                    "on-demand"
+                    if status.is_connected is None
+                    else "connected"
+                    if status.is_connected
+                    else "disconnected"
+                ),
+                transport=status.transport,
+                tool_count=status.tools_count,
+                tool_call_count=status.tool_call_count,
+                operation_count=status.operation_count,
+                error_message=status.error_message,
+            )
+            for name, status in (read_status().items() if callable(read_status) else ())
+        }
+        if (enabled, keys, servers) == (
+            world.ptc_enabled,
+            world.sandbox_stored_keys,
+            world.mcp_servers,
+        ):
+            return False
+
+        world.ptc_enabled = enabled
+        world.sandbox_stored_keys = keys
+        world.mcp_servers = servers
+        if notify:
+            self.store.notify()
+        return True
+
     def sync_world_from_provider(
         self,
         prompt_provider: Any,
@@ -4024,6 +4066,7 @@ class ActivityReducer:
             except PackageNotFoundError:
                 pass
 
+        self.sync_mcp_and_ptc(agent, notify=False)
         if agent is None:
             self.store.notify()
             return ()
@@ -4238,35 +4281,6 @@ class ActivityReducer:
             world.compaction_trigger_tokens = int(snap_ctx_state.compaction_trigger_tokens)
 
         self._project_cache_warmer(getattr(agent, "cache_warmer", None))
-
-        # PTC coordinator & SandboxStore keys
-        ptc = getattr(agent, "_ptc_coordinator", None) or getattr(agent, "ptc_coordinator", None)
-        if ptc is not None:
-            try:
-                world.ptc_enabled = bool(getattr(ptc, "enabled", True))
-                runtime = getattr(ptc, "runtime", None) or getattr(ptc, "_runtime", None)
-                sbx_store = getattr(runtime, "store", None) or getattr(runtime, "_store", None)
-                if sbx_store is not None:
-                    keys_fn = getattr(sbx_store, "keys", None)
-                    if callable(keys_fn):
-                        world.sandbox_stored_keys = [str(k) for k in keys_fn()]
-            except Exception:
-                logger.debug("Failed to read PTC sandbox store keys", exc_info=True)
-
-        # MCP aggregator server health
-        aggregator = getattr(agent, "aggregator", None) or getattr(agent, "_aggregator", None)
-        if aggregator is not None:
-            try:
-                server_names = getattr(aggregator, "server_names", None) or []
-                for sname in server_names:
-                    existing = world.mcp_servers.get(sname)
-                    if existing is None:
-                        world.mcp_servers[sname] = MCPServerHealth(
-                            server_name=str(sname),
-                            state="connected",
-                        )
-            except Exception:
-                logger.debug("Failed to read MCP aggregator server names", exc_info=True)
 
         self.store.notify()
         return children

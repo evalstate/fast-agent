@@ -19,7 +19,12 @@ from fast_agent.skills.provenance import (
     compute_skill_content_fingerprint,
     read_installed_skill_source,
 )
-from fast_agent.skills.sources import SkillCatalogEntry, SkillInstallResult, SkillSourceRef
+from fast_agent.skills.sources import (
+    NonCatalogSkillSource,
+    SkillCatalogEntry,
+    SkillInstallResult,
+    SkillSourceRef,
+)
 from fast_agent.utils.text import strip_to_none
 
 if TYPE_CHECKING:
@@ -217,10 +222,10 @@ class McpSkillSource:
         return None
 
 
-class UnavailableMcpSkillSource:
+class UnavailableMcpSkillSource(NonCatalogSkillSource):
     def __init__(self, *, server_name: str, detail: str) -> None:
         self._server_name = server_name
-        self._detail = detail
+        super().__init__(detail=detail)
 
     @property
     def ref(self) -> SkillSourceRef:
@@ -230,41 +235,12 @@ class UnavailableMcpSkillSource:
             server_name=self._server_name,
         )
 
-    async def list_skills(self, *, query: str | None = None) -> list[SkillCatalogEntry]:
-        del query
-        return []
-
-    async def select_skill(self, selector: str) -> SkillCatalogEntry | None:
-        del selector
-        return None
-
-    async def install_skill(self, selector: str, *, destination_root: Path) -> SkillInstallResult:
-        del selector, destination_root
-        raise RuntimeError(self._detail)
-
-    async def check_updates(self, updates: Sequence[SkillUpdateInfo]) -> list[SkillUpdateInfo]:
-        return [_unreachable_update(update, detail=self._detail) for update in updates]
-
-    async def apply_updates(
-        self, updates: Sequence[SkillUpdateInfo], *, force: bool
-    ) -> list[SkillUpdateInfo]:
-        del force
-        return [_unreachable_update(update, detail=self._detail) for update in updates]
+    def _unsupported_update(self, update: SkillUpdateInfo) -> SkillUpdateInfo:
+        return _unreachable_update(update, detail=self._detail)
 
     def list_heading(self, *, query: str | None = None) -> str:
         del query
         return f"MCP skills from mcp-server {self._server_name}:"
-
-    def empty_message(self) -> str:
-        return self._detail
-
-    def selection_options(self, entries: Sequence[SkillCatalogEntry]) -> list[str]:
-        del entries
-        return []
-
-    def repository_hint(self, entries: Sequence[SkillCatalogEntry]) -> str | None:
-        del entries
-        return None
 
 
 def _is_uri(value: str) -> bool:

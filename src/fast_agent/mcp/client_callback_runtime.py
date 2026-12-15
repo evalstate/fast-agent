@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from importlib.metadata import version
 from typing import TYPE_CHECKING, cast
 
+from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
 from mcp_types import (
     CreateMessageRequestParams,
     CreateMessageResult,
@@ -323,7 +324,11 @@ class MCPClientCallbackRuntime:
             isinstance(message, ToolListChangedNotification)
             and self.tool_list_changed_callback is not None
         ):
-            asyncio.create_task(self._notify_tool_list_changed())
+            # Subscription events also reach this generic handler. The listener
+            # already owns the authoritative refresh for those notifications.
+            meta = message.params.meta if message.params else None
+            if not meta or SUBSCRIPTION_ID_META_KEY not in meta:
+                asyncio.create_task(self._notify_tool_list_changed())
         if isinstance(message, ResourceListChangedNotification) and self.aggregator is not None:
             self.aggregator.mcp_skills.mark_stale(self.display_server_name)
         if self.aggregator is not None and not isinstance(

@@ -45,7 +45,12 @@ from fast_agent.ptc.catalog import (
 from fast_agent.ptc.context_blocks import (
     notice_target_index,
     recent_ptc_messages,
-    seen_tool_signatures,
+    shown_definitions,
+)
+from fast_agent.ptc.definitions import (
+    DEFINITION_VERSIONS_META,
+    definition_version,
+    reconcile_definitions,
 )
 from fast_agent.ptc.mentions import render_tool_definitions
 from fast_agent.ptc.search import SEARCH_FUNCTION_NAME, ToolSearchResult
@@ -706,13 +711,10 @@ class McpPtcCoordinator:
         runtime = self.runtime()
         if runtime is None:
             return ToolSurface.direct(model_tools)
-        catalog = runtime.catalog
-        seen = (
-            seen_tool_signatures(history)
-            if (catalog.search_active or bool(catalog.late))
-            else frozenset()
+        changes = reconcile_definitions(
+            runtime.catalog, {**runtime.description_versions(), **shown_definitions(history)}
         )
-        return runtime.surface(model_tools, seen_signatures=seen)
+        return runtime.surface(model_tools, changes=changes)
 
     def with_tool_sources_notice(
         self,
@@ -723,7 +725,7 @@ class McpPtcCoordinator:
         history: Sequence[PromptMessageExtended],
         allow_tool_results: bool = False,
     ) -> list[PromptMessageExtended]:
-        """Append the searchable source roster and any newly available late function stubs."""
+        """Append roster, changes to exposed definitions, and new late function stubs."""
         target_index = notice_target_index(messages, allow_tool_results=allow_tool_results)
         if target_index is None:
             return messages
@@ -736,15 +738,23 @@ class McpPtcCoordinator:
         notices: list[TextContent] = []
         catalog = runtime.catalog
 
+        upfront = runtime.description_versions(use_history=use_history)
+        shown = shown_definitions(context)
         announced = _last_tool_sources_fingerprint(context)
         if catalog.search_active:
             fingerprint, text = catalog.roster.fingerprint, catalog.roster.render()
             if announced != fingerprint:
-                notices.append(
-                    TextContent(
-                        type="text", text=text, meta={TOOL_SOURCES_FINGERPRINT_META: fingerprint}
-                    )
-                )
+                meta: dict[str, object] = {TOOL_SOURCES_FINGERPRINT_META: fingerprint}
+                # When the description switches to search, carry forward only stubs
+                # previously sent upfront. The roster itself exposes no definitions.
+                carried = {
+                    name: version
+                    for name, version in upfront.items()
+                    if name in catalog.deferred and name not in shown
+                }
+                if carried:
+                    meta[DEFINITION_VERSIONS_META] = carried
+                notices.append(TextContent(type="text", text=text, meta=meta))
         elif announced not in {None, _INACTIVE_TOOL_SOURCES}:
             notices.append(
                 TextContent(
@@ -754,15 +764,27 @@ class McpPtcCoordinator:
                 )
             )
 
-        if catalog.late:
-            seen = seen_tool_signatures(context)
-            unseen = [
-                function for function in catalog.late_functions if function.signature() not in seen
-            ]
-            if unseen:
-                notices.append(
-                    render_tool_definitions(unseen, tool_name=runtime.tool_name, late=True)
+        changes = reconcile_definitions(catalog, {**upfront, **shown})
+        if notice := changes.notice(catalog, runtime.tool_name):
+            notices.append(notice)
+        unseen = [
+            function
+            for function in catalog.late_functions
+            if function.python_name not in changes.current
+            and function.python_name not in changes.updated
+        ]
+        if unseen:
+            notices.append(
+                render_tool_definitions(
+                    unseen,
+                    tool_name=runtime.tool_name,
+                    late=True,
+                    versions={
+                        function.python_name: definition_version(catalog.tools[function.tool_name])
+                        for function in unseen
+                    },
                 )
+            )
 
         if not notices:
             return messages

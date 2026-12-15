@@ -273,9 +273,9 @@ class AgentCompleter(Completer):
         # Map commands to their descriptions for better completion hints
         self.commands = {
             "mcp": (
-                "Manage MCP runtime servers (/mcp connect|attach|disconnect|reconnect)"
+                "Manage MCP runtime servers (/mcp cache|connect|attach|disconnect|reconnect)"
                 if self.live_mode
-                else "Manage MCP runtime servers (/mcp list|connect|disconnect|reconnect)"
+                else "Manage MCP runtime servers (/mcp list|cache|connect|disconnect|reconnect)"
             ),
             "connect": "Alias for /mcp connect with target auto-detection",
             "history": (
@@ -288,6 +288,7 @@ class AgentCompleter(Completer):
             "model": _catalog_command_description("model"),
             "check": _catalog_command_description("check"),
             "commands": "Show command map and detailed command help",
+            "discover": _catalog_command_description("discover"),
             "skills": _catalog_command_description("skills"),
             "packs": _catalog_command_description("packs"),
             "plugins": _catalog_command_description("plugins"),
@@ -2522,6 +2523,222 @@ class AgentCompleter(Completer):
             )
         return completions
 
+    def _discover_command_completions(self, text: str, text_lower: str) -> list[Completion] | None:
+        if text_lower.startswith("/discover "):
+            remainder = text[len("/discover ") :]
+            allow_subcommands = True
+        elif text_lower.startswith("/mcp discover "):
+            remainder = text[len("/mcp discover ") :]
+            allow_subcommands = False
+        elif text_lower.startswith("/skills discover "):
+            remainder = text[len("/skills discover ") :]
+            allow_subcommands = False
+        else:
+            return None
+
+        from fast_agent.config.discovery import (
+            default_discovery_sites,
+            resolve_effective_discovery_settings,
+        )
+
+        completed, partial, raw_partial, _ = self._split_events_commandline(remainder)
+        sites: dict[str, Any]
+        allow_private_origins: tuple[str, ...]
+        registry_urls: tuple[str, ...]
+        try:
+            eff = resolve_effective_discovery_settings(get_settings())
+            sites = eff.sites
+            allow_private_origins = tuple(sorted(eff.allow_private_origins))
+            registry_urls = eff.registry_urls
+        except Exception:
+            sites = default_discovery_sites()
+            allow_private_origins = ()
+            registry_urls = ()
+
+        kind_choices: dict[str, str] = {
+            "mcp": "MCP server cards",
+            "skill": "Agent Skills",
+            "doc": "llms.txt and documentation",
+            "a2a": "A2A agent cards",
+            "plugin": "Agent plugins",
+            "catalog": "AI catalogs and ARD manifests",
+            "registry": "ARD registries",
+        }
+        federation_choices: dict[str, str] = {
+            "auto": "Automatic federation (default)",
+            "referrals": "Return referrals without auto-federating",
+            "none": "Disable federation",
+        }
+        discover_flags: dict[str, str] = {
+            "--kind": "Filter by resource kind",
+            "--registry": "Query a specific ARD registry URL",
+            "--federation": "Control ARD federation (auto|referrals|none)",
+            "--follow-referrals": "Follow one level of ARD referrals",
+            "--url": "Inspect an explicit URL or domain",
+            "--query": "Explicit ARD search query",
+            "--publisher": "Filter by publisher domain",
+            "--tag": "Filter by resource tag",
+            "--capability": "Filter by capability",
+            "--json": "Output structured JSON",
+        }
+
+        if allow_subcommands and completed:
+            head = casefold_text(completed[0])
+            if head == "tools":
+                if len(completed) == 1:
+                    tools_subcommands = {
+                        "status": "Show discover_* model tools status",
+                        "on": "Enable native discover_* model tools",
+                        "off": "Disable native discover_* model tools",
+                    }
+                    return [
+                        Completion(
+                            name,
+                            start_position=-len(raw_partial),
+                            display=name,
+                            display_meta=meta,
+                        )
+                        for name, meta in tools_subcommands.items()
+                        if starts_with_casefold(name, partial)
+                    ]
+                return []
+            if head == "allow":
+                if len(completed) == 1:
+                    allow_subcommands_map = {
+                        "list": "List allowlisted private HTTPS origins",
+                        "add": "Allowlist an exact private HTTPS origin",
+                        "remove": "Remove an allowlisted private HTTPS origin",
+                    }
+                    return [
+                        Completion(
+                            name,
+                            start_position=-len(raw_partial),
+                            display=name,
+                            display_meta=meta,
+                        )
+                        for name, meta in allow_subcommands_map.items()
+                        if starts_with_casefold(name, partial)
+                    ]
+                if len(completed) == 2 and casefold_text(completed[1]) in {
+                    "remove",
+                    "rm",
+                    "del",
+                    "delete",
+                }:
+                    return [
+                        Completion(
+                            origin,
+                            start_position=-len(raw_partial),
+                            display=origin,
+                            display_meta="allowlisted private origin",
+                        )
+                        for origin in allow_private_origins
+                        if starts_with_casefold(origin, partial)
+                    ]
+                return []
+
+        partial_lower = casefold_text(partial)
+        if partial_lower.startswith("--kind="):
+            value_partial = partial[len("--kind=") :]
+            return [
+                Completion(
+                    f"--kind={choice}",
+                    start_position=-len(raw_partial),
+                    display=choice,
+                    display_meta=meta,
+                )
+                for choice, meta in kind_choices.items()
+                if starts_with_casefold(choice, value_partial)
+            ]
+        if partial_lower.startswith("--federation="):
+            value_partial = partial[len("--federation=") :]
+            return [
+                Completion(
+                    f"--federation={choice}",
+                    start_position=-len(raw_partial),
+                    display=choice,
+                    display_meta=meta,
+                )
+                for choice, meta in federation_choices.items()
+                if starts_with_casefold(choice, value_partial)
+            ]
+
+        prev = casefold_text(completed[-1]) if completed else ""
+        if prev == "--kind":
+            return [
+                Completion(
+                    choice,
+                    start_position=-len(raw_partial),
+                    display=choice,
+                    display_meta=meta,
+                )
+                for choice, meta in kind_choices.items()
+                if starts_with_casefold(choice, partial)
+            ]
+        if prev == "--federation":
+            return [
+                Completion(
+                    choice,
+                    start_position=-len(raw_partial),
+                    display=choice,
+                    display_meta=meta,
+                )
+                for choice, meta in federation_choices.items()
+                if starts_with_casefold(choice, partial)
+            ]
+        if prev in {"--registry", "-r"}:
+            return [
+                Completion(
+                    url,
+                    start_position=-len(raw_partial),
+                    display=url,
+                    display_meta="configured ARD registry",
+                )
+                for url in registry_urls
+                if starts_with_casefold(url, partial)
+            ]
+
+        completions: list[Completion] = []
+        if not completed:
+            for host in sorted(sites):
+                if starts_with_casefold(host, partial):
+                    completions.append(
+                        Completion(
+                            host,
+                            start_position=-len(raw_partial),
+                            display=host,
+                            display_meta="inspect site storefront",
+                        )
+                    )
+            if allow_subcommands:
+                for subcmd, meta in (
+                    ("tools", "manage discover model tools"),
+                    ("allow", "manage private-origin allowlist"),
+                ):
+                    if starts_with_casefold(subcmd, partial):
+                        completions.append(
+                            Completion(
+                                subcmd,
+                                start_position=-len(raw_partial),
+                                display=subcmd,
+                                display_meta=meta,
+                            )
+                        )
+
+        if not completed or not partial or partial.startswith("-"):
+            for flag, meta in discover_flags.items():
+                if starts_with_casefold(flag, partial):
+                    completions.append(
+                        Completion(
+                            flag,
+                            start_position=-len(raw_partial),
+                            display=flag,
+                            display_meta=meta,
+                        )
+                    )
+
+        return completions
+
     def _tasks_command_completions(self, text: str, text_lower: str) -> list[Completion] | None:
         if not text_lower.startswith("/tasks "):
             return None
@@ -2771,6 +2988,11 @@ class AgentCompleter(Completer):
         tasks_completions = self._tasks_command_completions(text, text_lower)
         if tasks_completions is not None:
             yield from tasks_completions
+            return
+
+        discover_completions = self._discover_command_completions(text, text_lower)
+        if discover_completions is not None:
+            yield from discover_completions
             return
 
         from fast_agent.ui.prompt.completion_sources import command_completions

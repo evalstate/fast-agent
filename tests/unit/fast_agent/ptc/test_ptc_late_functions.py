@@ -576,3 +576,131 @@ async def test_direct_tools_mode_remains_unchanged(monkeypatch: pytest.MonkeyPat
         await agent.generate("turn 2", RequestParams(max_iterations=1))
         assert {t.name for t in recorded[1].tools} == {"github__op_0", "generate_image"}
         assert recorded[1].definition_blocks() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exposure", ["upfront", "late", "mention", "unseen"])
+async def test_definition_transitions(monkeypatch: pytest.MonkeyPatch, exposure: str) -> None:
+    """Replay the same catalog trace for each way a function can enter the context."""
+    search = exposure in {"mention", "unseen"}
+    async with _running(search=search) as agent:
+        recorded = _record_llm(agent, monkeypatch)
+        other = _mcp_tools("other", 4 if search else 1)
+        first = Tool(
+            name="demo__lookup", description="First edition", input_schema={"type": "object"}
+        )
+        second = first.model_copy(update={"description": "Second edition"})
+        third = second.model_copy(
+            update={
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"id": {"type": "integer"}},
+                    "required": ["id"],
+                }
+            }
+        )
+
+        def install(tool: Tool | None) -> None:
+            _install_mcp_tools(agent._aggregator, other + ([tool] if tool else []))
+
+        if exposure == "late":
+            install(None)
+            await agent.generate("before addition", RequestParams(max_iterations=1))
+        install(first)
+        prompt = Prompt.user("Use ^tool:demo__lookup" if exposure == "mention" else "hello")
+        if exposure == "mention":
+            expand_tool_mentions(await agent.tool_surface(), prompt)
+        await agent.generate([prompt], RequestParams(max_iterations=1))
+        description = recorded[0].sandbox_description
+        assert ("demo__lookup" in description) == (exposure == "upfront")
+        assert bool(recorded[-1].definition_blocks()) == (exposure in {"mention", "late"})
+
+        # The catalog can change repeatedly before the next model step. Reverting
+        # before the first row should be silent; inspection isn't delivery.
+        install(second)
+        pending = (await agent.tool_surface()).find("demo__lookup")
+        assert pending and pending.changed is (exposure != "unseen")
+
+        # One row per model step; intermediate catalog reads must not consume a notice.
+        for tool, expected in [
+            (first, None),
+            (second, "Second edition"),
+            (second, None),
+            (first, "First edition"),  # A -> B -> A is not a duplicate.
+            (third, "id: int"),
+            (None, "Removed"),
+            (None, None),
+            (third, "id: int"),  # restored with the very same version
+            (third, None),
+        ]:
+            install(tool)
+            surface = await agent.tool_surface()
+            item = surface.find("demo__lookup")
+            if exposure == "unseen":
+                expected = None
+            if item is not None:
+                assert item.changed is (expected is not None)
+                assert item.seen is (expected is None and exposure in {"late", "mention"})
+            await agent.generate("continue", RequestParams(max_iterations=1))
+            call = recorded[-1]
+            assert call.sandbox_description == description
+            assert not call.definition_blocks()
+            assert extract_user_attachments(call.last_message) == []
+            text = call.last_message.all_text() or ""
+            assert text.count("<fastagent:tool-changes>") == int(expected is not None)
+            if expected is None:
+                assert "demo__lookup" not in text
+            else:
+                assert expected in text and "demo__lookup" in text
+                assert ("async def demo__lookup(" in text) is (tool is not None)
+                assert "other__" not in text
+                assert len(user_authored_content(call.last_message.content)) == 1
+
+
+@pytest.mark.asyncio
+async def test_mention_supersedes_pending_update_and_checkpoint_forgets_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _running(search=True) as agent:
+        recorded = _record_llm(agent, monkeypatch)
+        tools = _mcp_tools("demo", 5)
+        for version in ("v1", "v2"):
+            tools[0] = tools[0].model_copy(update={"description": version})
+            _install_mcp_tools(agent._aggregator, tools)
+            message = Prompt.user("Use ^tool:demo__op_0")
+            expand_tool_mentions(await agent.tool_surface(), message)
+            await agent.generate([message], RequestParams(max_iterations=1))
+            text = recorded[-1].last_message.all_text() or ""
+            assert text.count("async def demo__op_0(") == 1
+            assert version in text and "tool-changes" not in text
+
+        _install_mcp_tools(agent._aggregator, tools[1:])
+        await agent.generate("independent", RequestParams(max_iterations=1, use_history=False))
+        assert "tool-changes" not in (recorded[-1].last_message.all_text() or "")
+        checkpoint = PromptMessageExtended(
+            role="user",
+            channels={FAST_AGENT_COMPACTION_CHANNEL: [TextContent(type="text", text="{}")]},
+        )
+        agent.load_message_history([*agent.message_history, checkpoint, Prompt.assistant("ack")])
+        await agent.generate("continue", RequestParams(max_iterations=1))
+        assert "tool-changes" not in (recorded[-1].last_message.all_text() or "")
+
+
+@pytest.mark.asyncio
+async def test_upfront_to_search_remembers_only_previous_exposures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _running(search=True) as agent:
+        recorded = _record_llm(agent, monkeypatch)
+        tools = _mcp_tools("demo", 6)
+        _install_mcp_tools(agent._aggregator, tools[:1])
+        await agent.generate("hello", RequestParams(max_iterations=1))
+        assert "async def demo__op_0(" in recorded[-1].sandbox_description
+        _install_mcp_tools(agent._aggregator, tools)
+        await agent.generate("activate search", RequestParams(max_iterations=1))
+        assert "async def search_tools(" in recorded[-1].sandbox_description
+        assert "tool-changes" not in (recorded[-1].last_message.all_text() or "")
+        _install_mcp_tools(agent._aggregator, tools[2:])
+        await agent.generate("after removal", RequestParams(max_iterations=1))
+        text = recorded[-1].last_message.all_text() or ""
+        assert "Removed" in text and "demo__op_0" in text and "demo__op_1" not in text
