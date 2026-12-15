@@ -1,0 +1,172 @@
+"""NAV describes the actions on the focused card, even when focus stays put."""
+
+import pytest
+
+from fast_agent.ui.live.model import (
+    FileEditPreview,
+    SandboxCellItem,
+    SandboxChildCall,
+    SessionActivityStore,
+    ToolRowItem,
+    TurnRecord,
+)
+from fast_agent.ui.live.widgets import (
+    ChromeStatic,
+    MinimalRollupWidget,
+    SandboxCellWidget,
+    SandboxChildWidget,
+    SandboxStdoutWidget,
+    ToolRowWidget,
+)
+from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+
+def _app(*items: SandboxCellItem | ToolRowItem) -> WorkbenchApp:
+    store = SessionActivityStore()
+    store.turns = [TurnRecord(turn_id="t", turn_number=1, items=list(items))]
+    app = WorkbenchApp(store=store)
+    app.disclosure = "detail"
+    return app
+
+
+def _bar(app: WorkbenchApp) -> str:
+    # Read the mounted keybar, not a newly rendered copy that could mask stale hints.
+    text = str(app.query_one("#keybar", ChromeStatic).render())
+    assert text.startswith("NAV") and len(text) <= app.size.width
+    return text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("term", ["xterm-256color", "dumb"])
+async def test_sandbox_local_commands_survive_resize(
+    monkeypatch: pytest.MonkeyPatch, term: str
+) -> None:
+    monkeypatch.setenv("TERM", term)
+    enter = "enter" if term == "dumb" else "⏎"
+    app = _app(
+        SandboxCellItem(
+            item_id="cell",
+            turn_id="t",
+            cell_number=1,
+            state="completed",
+            code="print(x)",
+            stdout_text="printed\n" * 50,
+            return_text="returned\n" * 50,
+        )
+    )
+    async with app.run_test(size=(104, 32)) as pilot:
+        cell = app.query_one(SandboxCellWidget)
+        cell.focus()
+        await pilot.pause()
+        assert not app._sticky_bottom
+        assert "copy:" in _bar(app) and "esc back" in _bar(app)
+        for cols in (104, 80, 53):
+            await pilot.resize_terminal(cols, 32)
+            await pilot.pause()
+            bar = _bar(app)
+            assert f"{enter} expand" in bar and "s expand" in bar
+            assert "c code" in bar and "o stdout" in bar and "r result" in bar
+            assert bar.isascii() == (term == "dumb")
+
+        await pilot.press("enter")
+        assert f"{enter} fold" in _bar(app) and "s expand" in _bar(app)
+        await pilot.press("space")
+        assert f"{enter} open" in _bar(app) and "s toggle" in _bar(app)
+        await pilot.press("s")
+        assert app.focused is cell
+        assert f"{enter} expand" in _bar(app) and "s toggle" in _bar(app)
+
+
+@pytest.mark.asyncio
+async def test_stdout_label_and_child_hints(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TERM", "dumb")
+    app = _app(
+        SandboxCellItem(
+            item_id="cell",
+            turn_id="t",
+            cell_number=1,
+            state="completed",
+            stdout_text="printed\n" * 45,
+            calls=[
+                SandboxChildCall(
+                    call_id="call", tool_name="fetch", state="completed", full_result="child"
+                )
+            ],
+        )
+    )
+    async with app.run_test(size=(80, 64)) as pilot:
+        cell = app.query_one(SandboxCellWidget)
+        cell.focus()
+        await pilot.pause()
+        bar = _bar(app)
+        assert "enter fold" in bar and "s expand" in bar and "o stdout" in bar
+        assert "c code" not in bar and "r result" not in bar
+        await pilot.click("#sbx-stdout-lbl")
+        assert isinstance(app.focused, SandboxStdoutWidget)
+        assert "enter fold" in _bar(app) and "c stdout" in _bar(app)
+
+        await pilot.press("up")
+        assert isinstance(app.focused, SandboxChildWidget)
+        bar = _bar(app)
+        assert "enter open" in bar and "c result" in bar
+        assert "stdout" not in bar and "s toggle" not in bar
+        await pilot.press("enter")
+        assert "enter fold" in _bar(app)
+
+
+@pytest.mark.asyncio
+async def test_tool_promotion_and_patch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TERM", "dumb")
+    app = _app(
+        ToolRowItem(item_id="tool", turn_id="t", state="completed", result_text="line\n" * 50),
+        ToolRowItem(
+            item_id="edit",
+            turn_id="t",
+            state="completed",
+            result_text="saved",
+            file_edit=FileEditPreview(
+                kind="edit",
+                paths=("app.py",),
+                added_lines=1,
+                removed_lines=1,
+                hunk_count=1,
+                diff_lines=("-old", "+new"),
+                summary="+1 -1",
+            ),
+        ),
+    )
+    async with app.run_test(size=(80, 64)) as pilot:
+        tool, edit = app.query(ToolRowWidget)
+        tool.focus()
+        await pilot.pause()
+        assert not app._sticky_bottom
+        assert "enter expand" in _bar(app) and "c result" in _bar(app)
+        await pilot.click(tool.query_one("#tool-header"))
+        assert "enter fold" in _bar(app)
+        await pilot.press("enter")
+        assert "enter open" in _bar(app)
+        await pilot.press("down")
+        assert app.focused is edit
+        assert "c patch" in _bar(app) and "c result" not in _bar(app)
+
+
+@pytest.mark.asyncio
+async def test_rollup_offers_no_copy_and_short_result_folds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TERM", "dumb")
+    app = _app(
+        SandboxCellItem(
+            item_id="cell", turn_id="t", cell_number=1, state="completed", return_text="short"
+        )
+    )
+    app.disclosure = "minimal"
+    async with app.run_test(size=(80, 24)) as pilot:
+        app.query_one(MinimalRollupWidget).focus()
+        await pilot.pause()
+        assert "enter open" in _bar(app) and "copy" not in _bar(app)
+        await pilot.press("right", "down", "enter")
+        assert isinstance(app.focused, SandboxCellWidget)
+        bar = _bar(app)
+        assert "enter fold" in bar and "r result" in bar
+        assert "stdout" not in bar and "s toggle" not in bar and "c code" not in bar

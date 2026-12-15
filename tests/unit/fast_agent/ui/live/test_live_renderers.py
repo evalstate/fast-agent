@@ -967,7 +967,7 @@ def test_payload_capping_cache_and_expanded_ceiling() -> None:
     )
     widget = ToolRowWidget(item)
     rendered = widget._render_body().plain
-    assert "1,000 lines omitted — c copies full" in rendered
+    assert "1,000 lines omitted · c copy full result" in rendered
     assert "line-0000" in rendered
     assert "line-2999" in rendered
     assert item.result_text == big_lines

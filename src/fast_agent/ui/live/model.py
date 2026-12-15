@@ -10,6 +10,7 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.human_input.elicitation_validation import (
     ElicitationFieldSpec as ElicitationFieldSpec,  # noqa: TC001
 )
+from fast_agent.ptc.transcript import ToolSearchSummary as ToolSearchSummary  # noqa: TC001
 from fast_agent.ui.live.hc_parser import (
     HcCommandKind as HcCommandKind,
 )
@@ -114,6 +115,20 @@ class SandboxChildCall:
     progress_current: float | None = None
     progress_total: float | None = None
     progress_message: str | None = None
+    search: ToolSearchSummary | None = None
+    cell_item_id: str = ""
+
+    @property
+    def result_artifact(self) -> CopyArtifact | None:
+        if self.state in ("queued", "running") or not self.full_result.strip():
+            return None
+        name = f"{self.server_name}.{self.tool_name}" if self.server_name else self.tool_name
+        return CopyArtifact(
+            item_id=f"sandbox-child:{self.cell_item_id}:{self.call_id}:result",
+            kind="error" if self.state == "failed" else "output",
+            label=f"{name} result",
+            content=self.full_result,
+        )
 
 
 @dataclass(slots=True)
@@ -165,6 +180,7 @@ class SandboxCellItem:
     stdout_text: str = ""
     stdout_line_count: int = 0
     stdout_truncated: bool = False
+    return_text: str = ""
     return_preview: str | None = None
     error_headline: str | None = None
     error_traceback: str | None = None
@@ -173,6 +189,17 @@ class SandboxCellItem:
     attached_media: list[str] = field(default_factory=list)
     expanded: bool = False
     auto_expanded_reason: Literal["failure", "user", None] = None
+
+    @property
+    def result_artifact(self) -> CopyArtifact | None:
+        if not self.return_text:
+            return None
+        return CopyArtifact(
+            item_id=f"{self.item_id}:result",
+            kind="output",
+            label=f"sandbox {self.cell_number} result",
+            content=self.return_text,
+        )
 
     @property
     def call_count(self) -> int:
@@ -214,6 +241,7 @@ class ToolRowItem:
     progress_message: str | None = None
     expanded: bool = False
     provider_hosted: bool = False
+    search: ToolSearchSummary | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -817,6 +845,7 @@ class SessionActivityStore:
 
     def clear_transcript_data(self) -> None:
         self.turns.clear()
+        self.discovered_tools.clear()
         self.inference_turn_id = None
         self.inference_rows.clear()
         self.pre_turn_notices.clear()
@@ -860,6 +889,10 @@ class SessionActivityStore:
                             language="python",
                         )
                     )
+                for index, call in enumerate(item.calls, start=1):
+                    if child := call.result_artifact:
+                        child.label = f"sandbox {item.cell_number} #{index} {child.label}"
+                        artifacts.append(child)
                 if item.stdout_text.strip():
                     artifacts.append(
                         CopyArtifact(
@@ -869,6 +902,8 @@ class SessionActivityStore:
                             content=item.stdout_text,
                         )
                     )
+                if result := item.result_artifact:
+                    artifacts.append(result)
                 if item.error_traceback:
                     artifacts.append(
                         CopyArtifact(

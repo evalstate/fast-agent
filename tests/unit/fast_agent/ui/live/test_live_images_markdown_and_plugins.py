@@ -743,7 +743,7 @@ async def test_sandbox_child_call_tree_uses_rounded_closing_branch_in_workbench_
     """Sandbox child calls must close with `╰─` unless a `╰─ stdout` branch follows below."""
     from fast_agent.ui.live.widgets import ChromeStatic, SandboxCellWidget
 
-    # Case 1: Single call + return value (exact screenshot case: no stdout branch below -> `╰─`)
+    # Case 1: Calm fullscreen folds stdout when a result follows; scrollback shows both.
     store1 = SessionActivityStore()
     red1 = ActivityReducer(store1)
     red1.begin_turn("draw", agent_name="agent")
@@ -776,8 +776,9 @@ async def test_sandbox_child_call_tree_uses_rounded_closing_branch_in_workbench_
 
     buf1 = io.StringIO()
     PrimaryStreamRenderer(buf1, cols=100, rows=30, no_color=True, disclosure="calm").render(store1)
-    assert "╰─ hf_co.hf_space_invoke" in buf1.getvalue()
-    assert "├─ hf_co.hf_space_invoke" not in buf1.getvalue()
+    assert "├─ #1 hf_co.hf_space_invoke" in buf1.getvalue()
+    assert '╰─ stdout  {"ok": true}' in buf1.getvalue()
+    assert "result  {'url': 'https://example.com/cat.png'}" in buf1.getvalue()
 
     # Case 2: Call followed by a visible `╰─ stdout` row -> call uses `├─`, stdout closes with `╰─`
     store2 = SessionActivityStore()

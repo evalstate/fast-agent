@@ -21,9 +21,11 @@ from fast_agent.ui.live.model import (
     SubagentGroupItem,
     ToolResultSummary,
     ToolRowItem,
+    ToolSearchSummary,
     TranscriptItem,
     parse_hc_shell_commands,
 )
+from fast_agent.ui.live.search_display import search_heading, search_sources
 from fast_agent.ui.live.status_bar import (
     _fit_line,
     _fmt_duration,
@@ -274,6 +276,7 @@ class _MinimalRollupState:
     fail_s: Style
     no_color: bool = False
     cmd_max: int = 28
+    child_rows_visible: bool = False
     rows: list[Text] = field(default_factory=list)
     exp_files: list[str] = field(default_factory=list)
     exp_searches: int = 0
@@ -912,6 +915,17 @@ def _emit_rollup_failure(
     st.rows.append(_fit_line(row, st.cols))
 
 
+def _emit_tool_search(st: _MinimalRollupState, search: ToolSearchSummary) -> None:
+    """Keep tool discovery separate from file, web and session searches."""
+    _flush_rollup_explore(st)
+    _flush_rollup_edits(st)
+    _flush_rollup_hc(st)
+    row = Text(" ")
+    row.append(f"{st.glyphs.done} ", style=st.ok_s)
+    row.append_text(search_heading(search, cols=st.cols - row.cell_len, no_color=st.no_color))
+    st.rows.append(row)
+
+
 def _process_rollup_non_shell_call(
     st: _MinimalRollupState,
     call: SandboxChildCall,
@@ -928,6 +942,9 @@ def _process_rollup_non_shell_call(
         if call.state == "running"
         else None
     )
+    if call.search is not None and not st.child_rows_visible:
+        _emit_tool_search(st, call.search)
+        return True
     if call.verb == "skill":
         lbl = _format_skill_rollup_label(call.subject, call.tool_name)
         _emit_rollup_skill(
@@ -1219,6 +1236,10 @@ def _process_rollup_tool_row(st: _MinimalRollupState, item: ToolRowItem) -> None
         row_c = Text(" ")
         row_c.append(f"{st.glyphs.cancelled} cancelled", style=st.muted)
         st.rows.append(_fit_line(row_c, st.cols))
+        return
+    if item.search is not None:
+        _flush_rollup_tool_shells(st)
+        _emit_tool_search(st, item.search)
         return
     if item.verb == "start":
         _flush_rollup_tool_shells(st)
@@ -1525,6 +1546,7 @@ def render_step_rows(
     depth: int = 0,
     detail: DisclosureLevel = "calm",
     open_: bool = False,
+    child_rows_visible: bool | None = None,
     interactive: bool = True,
     active: bool = False,
     focused: bool = False,
@@ -1558,7 +1580,12 @@ def render_step_rows(
             no_color=is_no_color,
             cmd_max=48,
             detail=detail,
+            child_rows_visible=open_ if child_rows_visible is None else child_rows_visible,
         )
+        if isinstance(item, ToolRowItem) and item.search is not None and open_:
+            # A standalone search has no sandbox child to carry the source breakdown.
+            for source in search_sources(item.search, cols=inner_cols - 4, no_color=is_no_color):
+                rows.append(Text.assemble("    ", source))
         if not rows:
             fallback = Text(" ")
             fallback.append(f"{g.done} ", style=step_done_style(detail, no_color=is_no_color))
@@ -1594,6 +1621,7 @@ def render_minimal_machinery_rollup(
     active: bool = False,
     focused: bool = False,
     cmd_max: int = 28,
+    child_rows_visible: bool = False,
     detail: DisclosureLevel = "minimal",
 ) -> list[Text]:
     """Coalesce consecutive thought/read/compute hops into 1 exploration line while keeping
@@ -1626,6 +1654,7 @@ def render_minimal_machinery_rollup(
         fail_s=resolve_style("state.fail", no_color=is_no_color),
         no_color=is_no_color,
         cmd_max=cmd_max,
+        child_rows_visible=child_rows_visible,
     )
 
     thought_streaming_summary: str | None = None

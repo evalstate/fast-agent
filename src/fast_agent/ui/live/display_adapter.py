@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -15,6 +16,8 @@ from fast_agent.core.logging.listeners import EventListener, convert_log_event
 from fast_agent.event_progress import ProgressAction
 from fast_agent.mcp.tool_result_metadata import get_tool_result_media_preview
 from fast_agent.ptc.prompt import PTC_TOOL_NAME
+from fast_agent.ptc.search import ToolSearchResult
+from fast_agent.ptc.transcript import SandboxResult
 from fast_agent.tools.invocation_context import outer_tool_call_id
 from fast_agent.ui.console_display import ConsoleDisplay
 from fast_agent.ui.display_suppression import (
@@ -23,8 +26,12 @@ from fast_agent.ui.display_suppression import (
     display_tools_enabled,
 )
 from fast_agent.ui.live.hc_parser import parse_hc_shell_commands
-from fast_agent.ui.live.model import CompactionDelta, ImageBlockItem
-from fast_agent.ui.live.reducer import extract_sandbox_code_arg, project_tool_result_for_live
+from fast_agent.ui.live.model import CompactionDelta, ImageBlockItem, ToolSearchSummary
+from fast_agent.ui.live.reducer import (
+    ProjectedToolResult,
+    extract_sandbox_code_arg,
+    project_tool_result_for_live,
+)
 from fast_agent.ui.live.styles import (
     make_link_style,
     render_trusted_markup_ansi16,
@@ -52,7 +59,12 @@ if TYPE_CHECKING:
     from fast_agent.core.logging.events import Event
     from fast_agent.llm.stream_types import StreamChunk
     from fast_agent.types import PromptMessageExtended
-    from fast_agent.ui.live.model import LivePhase, SessionActivityStore, ToolRowItem
+    from fast_agent.ui.live.model import (
+        LivePhase,
+        SandboxChildCall,
+        SessionActivityStore,
+        ToolRowItem,
+    )
     from fast_agent.ui.live.reducer import ActivityReducer
     from fast_agent.ui.streaming import StreamContextBaseline, StreamingHandle
     from fast_agent.ui.tool_display import ToolCallDisplayRequest, ToolResultDisplayRequest
@@ -170,6 +182,25 @@ def _extract_result_process_id(result: Any) -> str | None:
         if isinstance(pid, str) and pid.strip():
             return pid.strip()
     return None
+
+
+def _tool_search_summary(arguments: dict[str, Any], result: ToolSearchResult) -> ToolSearchSummary:
+    def label(value: object) -> str:
+        if not isinstance(value, str):
+            return ""
+        return " ".join(sanitize_display_text(value).splitlines()).strip()
+
+    return ToolSearchSummary(
+        query=label(arguments.get("query")),
+        server=label(arguments.get("server")),
+        status=label(result.status),
+        top_match=label(result.top_match) or None,
+        already_shown=result.already_shown,
+        sources=tuple(
+            replace(source, source=label(source.source), top_match=label(source.top_match))
+            for source in result.sources
+        ),
+    )
 
 
 def _extract_call_tool_result_text(result: Any) -> str:
@@ -416,7 +447,7 @@ class LivePtcToolTranscript:
     ) -> None:
         self._reducer = reducer
         self._parent_tool_use_id = parent_tool_use_id
-        self._active_call_ids: set[str] = set()
+        self._active_calls: dict[str, SandboxChildCall] = {}
 
     def _resolve_parent(self, call_id: str) -> str | None:
         if self._parent_tool_use_id:
@@ -441,8 +472,7 @@ class LivePtcToolTranscript:
             if dest is not None
             else (getattr(route, "name", None) or getattr(tool, "name", "tool"))
         )
-        self._active_call_ids.add(call_id)
-        self._reducer.start_sandbox_child_call(
+        self._active_calls[call_id] = self._reducer.start_sandbox_child_call(
             call_id,
             str(tool_name or "tool"),
             dict(arguments),
@@ -458,23 +488,40 @@ class LivePtcToolTranscript:
         cancelled: bool = False,
         timing_ms: float = 0.0,
     ) -> bool:
-        self._active_call_ids.discard(call_id)
-        is_error = result is None or bool(getattr(result, "is_error", False))
-        result_text = _extract_call_tool_result_text(result)
-        self._reducer.finish_sandbox_child_call(
-            call_id,
-            is_error=is_error,
-            cancelled=cancelled,
-            duration_ms=timing_ms,
-            result_text=result_text,
-        )
-        if result is not None and not is_error and not cancelled:
-            _record_result_images(self._reducer, result)
+        self._finish(call_id, result, cancelled, timing_ms, record_images=True)
         return False
 
+    def _finish(
+        self,
+        call_id: str,
+        result: CallToolResult | None,
+        cancelled: bool,
+        timing_ms: float,
+        *,
+        record_images: bool,
+    ) -> None:
+        call = self._active_calls.pop(call_id, None)
+        if call is None:
+            return
+        proj = (
+            project_tool_result_for_live(result, sandbox_child=True)
+            if result is not None
+            else ProjectedToolResult(text="", is_error=True)
+        )
+        finished = self._reducer.finish_sandbox_child_call(
+            call_id,
+            expected=call,
+            is_error=proj.is_error,
+            cancelled=cancelled,
+            duration_ms=timing_ms,
+            result_text=proj.text,
+            process_id=proj.process_id,
+        )
+        if finished and record_images and not (proj.is_error or proj.hide_output or cancelled):
+            _record_result_images(self._reducer, result)
+
     def start_shell(self, call_id: str, arguments: Mapping[str, object] | None = None) -> bool:
-        self._active_call_ids.add(call_id)
-        self._reducer.start_sandbox_child_call(
+        self._active_calls[call_id] = self._reducer.start_sandbox_child_call(
             call_id,
             "shell",
             dict(arguments) if arguments else {},
@@ -493,21 +540,12 @@ class LivePtcToolTranscript:
         show_result: Callable[..., Any] | None = None,
     ) -> None:
         _ = show_result
-        self._active_call_ids.discard(call_id)
-        is_error = result is None or bool(getattr(result, "is_error", False))
-        result_text = _extract_call_tool_result_text(result)
-        self._reducer.finish_sandbox_child_call(
-            call_id,
-            is_error=is_error,
-            cancelled=cancelled,
-            duration_ms=timing_ms,
-            result_text=result_text,
-        )
+        self._finish(call_id, result, cancelled, timing_ms, record_images=False)
 
     def close(self) -> None:
-        for call_id in tuple(self._active_call_ids):
-            self._reducer.finish_sandbox_child_call(call_id, cancelled=True)
-        self._active_call_ids.clear()
+        for call_id, call in tuple(self._active_calls.items()):
+            self._reducer.finish_sandbox_child_call(call_id, expected=call, cancelled=True)
+        self._active_calls.clear()
 
 
 class LiveDisplay(ConsoleDisplay):
@@ -645,37 +683,31 @@ class LiveDisplay(ConsoleDisplay):
         )
         if not display_tools_enabled():
             return
-        text = _extract_call_tool_result_text(result)
-        is_error = bool(getattr(result, "is_error", False))
-
         if tool_name == PTC_TOOL_NAME:
+            proj = project_tool_result_for_live(result)
             meta = getattr(result, "meta", None)
             ptc_calls = meta.get(FAST_AGENT_PTC_CALLS) if isinstance(meta, dict) else None
-            self.reducer.finish_sandbox_cell(
+            cell = self.reducer.finish_sandbox_cell(
                 tool_call_id,
-                result_text=text,
-                is_error=is_error,
+                result_text=proj.text,
+                is_error=proj.is_error,
                 duration_ms=timing_ms,
                 ptc_calls=ptc_calls if isinstance(ptc_calls, list) else None,
+                hide_output=proj.hide_output,
+                sections=result.output_sections() if isinstance(result, SandboxResult) else None,
             )
-            return
-
-        if source_label == "PTC":
-            if tool_call_id:
-                self.reducer.finish_sandbox_child_call(
-                    tool_call_id,
-                    is_error=is_error,
-                    duration_ms=timing_ms,
-                    result_text=text,
-                )
-            # Built-in tools called from exec_sandbox (e.g. generate_image) report here.
-            if not is_error:
-                _record_result_images(
-                    self.reducer, result, agent_name=name or self.store.world.agent_name
+            # Only keep text that survived the child's display projection. Raw MCP
+            # responses can contain hidden output, binary media or private metadata.
+            if cell is not None and isinstance(result, SandboxResult):
+                result.remember(
+                    (child.call_id, child.full_result, child.search) for child in cell.calls
                 )
             return
 
-        proj = project_tool_result_for_live(result)
+        is_child = source_label == "PTC"
+        if is_child and not tool_call_id:
+            tool_call_id = f"ptc-{tool_name}"
+        proj = project_tool_result_for_live(result, sandbox_child=is_child)
         row = self.reducer.finish_tool_call(
             tool_call_id,
             tool_name=tool_name,
@@ -732,8 +764,17 @@ class LiveDisplay(ConsoleDisplay):
             if outer != tool_call_id:
                 parent_id = outer
         active_cell = self.reducer._active_sandbox_cell(parent_id)
-        result_text = _extract_call_tool_result_text(result) or str(result or "")
-        if result_text:
+        search = None
+        if isinstance(result, ToolSearchResult):
+            search = _tool_search_summary(arguments, result)
+            result_text = result.text
+            self.reducer.record_typed_tool_search_hits(search, result_text)
+        else:
+            # Legacy strings and content blocks can also contain untyped or sync definitions.
+            if getattr(result, "meta", None):
+                result_text = project_tool_result_for_live(result, sandbox_child=True).text
+            else:
+                result_text = _extract_call_tool_result_text(result) or str(result or "")
             hits = re.findall(
                 r"^\s*(?:async\s+)?def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(",
                 result_text,
@@ -742,20 +783,21 @@ class LiveDisplay(ConsoleDisplay):
             if hits:
                 self.reducer.record_tool_search_hits(hits)
         if active_cell is not None and active_cell.state == "executing":
-            cid = tool_call_id or "search_tools"
-            self.reducer.start_sandbox_child_call(
-                cid,
+            call = self.reducer.start_sandbox_child_call(
+                tool_call_id,
                 "search_tools",
                 arguments,
                 parent_tool_use_id=parent_id or active_cell.tool_use_id,
+                search=search,
             )
-            self.reducer.finish_sandbox_child_call(cid, result_text=result_text)
+            self.reducer.finish_sandbox_child_call(call.call_id, result_text=result_text)
         else:
             self.reducer.start_tool_call(
                 "search_tools",
                 arguments,
                 tool_use_id=tool_call_id,
                 agent_name=agent,
+                search=search,
             )
             self.reducer.finish_tool_call(
                 tool_call_id,

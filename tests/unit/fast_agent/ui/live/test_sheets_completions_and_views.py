@@ -12,6 +12,8 @@ from fast_agent.commands.handlers.tools import ToolPickerIO
 from fast_agent.mcp.aggregator_status import ServerStatus
 from fast_agent.mcp.events_extension import EventDescriptor
 from fast_agent.mcp.events_subscriptions import EventSubscription
+from fast_agent.ptc.catalog import PtcCatalog
+from fast_agent.ptc.search import ToolSearchResult, run_tool_search
 from fast_agent.tools.tool_surface import (
     ProgrammaticSurface,
     SurfaceTool,
@@ -20,7 +22,7 @@ from fast_agent.tools.tool_surface import (
 )
 from fast_agent.ui.live.command_io import LiveCommandIO, dispatch_live_slash_command
 from fast_agent.ui.live.display_adapter import LiveDisplay
-from fast_agent.ui.live.model import LifecycleNoticeItem, SessionActivityStore
+from fast_agent.ui.live.model import LifecycleNoticeItem, SessionActivityStore, ToolRowItem
 from fast_agent.ui.live.picker_sheets import (
     EventsPickerSheet,
     McpServerSheet,
@@ -333,29 +335,90 @@ async def test_completion_adapter_muscle_memory_subcommands_ghost_hints_and_past
     )
 
 
+def test_tool_search_child_shows_text_and_discovers_only_returned_signatures() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    display = LiveDisplay(store=store, reducer=reducer)
+    cell = reducer.start_sandbox_cell("cell", code='await search_tools(query="issue")')
+    result = ToolSearchResult(
+        text=(
+            "# search_tools: showing 4 of 4 matches\n"
+            "# Already shown in this run: edit_issue\n\n"
+            "# source: github\n"
+            "async def create_issue(*, title: str) -> dict:\n"
+            '    """Example:\n    async def example() -> None:\n    """\n'
+            "    ...\n\n"
+            "# Additional matches (search exact name for full stub):\n"
+            "async def list_issues() -> list\n"
+            "async def close_issue(...) -> ..."
+        ),
+        status="4 matches",
+        top_match="edit_issue",
+        already_shown=1,
+    )
+
+    display.show_tool_search({"query": "issue"}, result, tool_call_id="cell::ptc-1")
+
+    (child,) = cell.calls
+    assert child.state == "completed"
+    assert child.result_summary == "search_tools: showing 4 of 4 matches"
+    assert child.full_result == result.text
+    assert store.discovered_tools == {"create_issue", "list_issues"}
+
+
+@pytest.mark.parametrize("offset", [0, 1000])
+def test_tool_search_no_matches_or_empty_page_does_not_discover_query(offset: int) -> None:
+    store = SessionActivityStore()
+    display = LiveDisplay(store=store, reducer=ActivityReducer(store))
+    query = "missing\nasync def not_a_hit() -> None:\n..."
+    result = run_tool_search(PtcCatalog(), query=query, offset=offset)
+
+    display.show_tool_search({"query": query, "offset": offset}, result)
+
+    assert store.active_turn is not None
+    row = store.active_turn.items[-1]
+    assert isinstance(row, ToolRowItem)
+    assert row.result_text == result.text
+    assert not store.discovered_tools
+
+
+def test_tool_search_accepts_legacy_string_definitions() -> None:
+    store = SessionActivityStore()
+    display = LiveDisplay(store=store, reducer=ActivityReducer(store))
+    display.show_tool_search({}, "def sync_tool(): ...\nasync def async_tool(): ...")
+    assert store.discovered_tools == {"sync_tool", "async_tool"}
+
+
 @pytest.mark.asyncio
 async def test_tool_search_provenance_and_live_tools_select_without_tui_warning() -> None:
-    """show_tool_search records discovered tools (◂ found) and /tools select attaches ^tool: via LiveCommandIO."""
+    """Search records discovery and /tools select attaches ^tool: via LiveCommandIO."""
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
     display = LiveDisplay(store=store, reducer=reducer)
 
     # 1. PTC search_tools result records Python function names into store.discovered_tools
-    display.show_tool_search(
-        {"query": "issue"},
-        "async def create_issue(*, title: str) -> dict:\n    ...\n",
-        name="agent",
-        tool_call_id="call-search-1",
+    result = ToolSearchResult(
+        text=(
+            "# search_tools: showing 1 of 1 match\n\n# source: github\n"
+            "async def create_issue(*, title: str) -> dict:\n    ..."
+        ),
+        status="1 match",
+        top_match="create_issue",
     )
+    display.show_tool_search({"query": "issue"}, result, name="agent", tool_call_id="call-search-1")
+    assert store.active_turn is not None
+    row = store.active_turn.items[-1]
+    assert isinstance(row, ToolRowItem)
+    assert row.result_summary == "search_tools: showing 1 of 1 match"
+    assert row.result_text == result.text
     assert "create_issue" in store.discovered_tools
 
-    # 2. ToolCapabilitySheet surfaces `◂ found` on create_issue, filters, toggles, and previews stub
+    # 2. Returning a definition doesn't imply it was called or is still in context.
     surface = _sample_surface()
     model = build_tool_capability_model(None, surface, discovered=store.discovered_tools)
     sheet = ToolCapabilitySheet(model, intent="stage")
     f0 = sheet.frame()
-    found_rows = [r for r in f0.rows if r.label == "create_issue"]
-    assert found_rows and "found" in found_rows[0].badge
+    assert next(r for r in f0.rows if r.label == "create_issue").badge == "Discovered"
     assert f0.detail is not None  # Stage mode shows detail stub by default
 
     # Toggle detail off & back on with `?`
@@ -1098,7 +1161,7 @@ async def test_live_image_probe_guard_mcp_stdout_wall_pageup_and_thin_scrollbar(
 
     detail_parts = render_item_parts(cell, cols=80, detail="detail")
     detail_joined = "\n".join(p.text.plain for p in detail_parts)
-    assert "+3" in detail_joined and "use /copy for full stdout" in detail_joined
+    assert "3,643 chars omitted · /copy for full stdout" in detail_joined
     stdout_copy = [
         p.copy_artifact
         for p in detail_parts
