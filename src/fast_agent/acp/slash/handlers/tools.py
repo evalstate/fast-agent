@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
-from fast_agent.commands.handlers.tools import ToolsQuery, handle_list_tools, parse_tools_query
+from fast_agent.commands.handlers.tools import ToolsQuery, handle_tools_query, parse_tools_query
 from fast_agent.commands.renderers.tools_markdown import (
     render_tool_query_markdown,
     render_tools_markdown,
@@ -41,7 +41,17 @@ async def handle_tools(handler: "SlashCommandHandler", arguments: str | None = N
         return "\n".join([f"# {heading}", "", str(exc)])
 
     if not isinstance(query, ToolsQuery):
-        return await _handle_tools_mentions(handler, arguments)
+        ctx = handler._build_command_context()
+        outcome = await handle_tools_query(ctx, agent_name=handler.current_agent_name, query=query)
+        # ACP cannot edit the input, so show the draft produced by add/select.
+        if outcome.buffer_prefill:
+            outcome.add_message(
+                f"Command produced draft text:\n\n```text\n{outcome.buffer_prefill}\n```",
+                render_markdown=True,
+            )
+        return handler._format_outcome_as_markdown(
+            outcome, heading, io=cast("ACPCommandIO", ctx.io)
+        )
 
     try:
         surface: "ToolSurface" = await resolve_tool_surface(agent)
@@ -86,17 +96,3 @@ async def handle_tools(handler: "SlashCommandHandler", arguments: str | None = N
         )
 
     return render_tools_markdown(listing, heading=heading, show_all=query.show_all)
-
-
-async def _handle_tools_mentions(handler: "SlashCommandHandler", arguments: str | None) -> str:
-    """``/tools add`` / ``/tools select``: ACP cannot edit the input, so show the draft text."""
-    ctx = handler._build_command_context()
-    outcome = await handle_list_tools(
-        ctx, agent_name=handler.current_agent_name, argument=arguments
-    )
-    if outcome.buffer_prefill:
-        outcome.add_message(
-            f"Command produced draft text:\n\n```text\n{outcome.buffer_prefill}\n```",
-            render_markdown=True,
-        )
-    return handler._format_outcome_as_markdown(outcome, "tools", io=cast("ACPCommandIO", ctx.io))

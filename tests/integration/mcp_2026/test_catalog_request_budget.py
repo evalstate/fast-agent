@@ -11,6 +11,7 @@ import os
 import re
 from collections import Counter
 from functools import partial
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx2
@@ -25,8 +26,10 @@ from fast_agent.config.shell import ProgrammaticToolCallingSettings
 from fast_agent.context import Context
 from fast_agent.llm.internal.passthrough import PassthroughLLM
 from fast_agent.llm.internal.playback import PlaybackLLM
+from fast_agent.mcp.mcp_connection_manager import MCPConnectionManager
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp_server_registry import ServerRegistry
+from fast_agent.tools.tool_surface import ToolContextCounts
 from fast_agent.types import RequestParams
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
@@ -35,6 +38,7 @@ if TYPE_CHECKING:
 
     from fast_agent.mcp.server_declaration import ZeroTtlPolicy
     from fast_agent.types import PromptMessageExtended
+    from fast_agent.ui.live.picker_sheets import McpServerSheet
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -50,6 +54,7 @@ class CatalogPeer:
         self.ttl_ms: int | None = 60_000
         self.tag: str | None = None
         self.tool_name = "ping"
+        self.capabilities: dict[str, Any] = {"tools": {}, "resources": {}}
         self.tools: list[dict[str, Any]] | None = None
         self.stale_behavior: Literal["accepted", "rejected", "ignore"] = "accepted"
         self.fail_next_list = False
@@ -79,7 +84,7 @@ class CatalogPeer:
             return httpx2.Response(202)
 
         envelope = {"jsonrpc": "2.0", "id": payload["id"]}
-        capabilities = {"tools": {}, "resources": {}}
+        capabilities = self.capabilities
         result: dict[str, Any] = {}
         if self.ttl_ms is not None:
             result["resultType"] = "complete"
@@ -97,6 +102,8 @@ class CatalogPeer:
                 result.update(
                     supportedVersions=[LATEST_PROTOCOL_VERSION], capabilities=capabilities
                 )
+            case "prompts/list":
+                result["prompts"] = []
             case "resources/list":
                 result["resources"] = []
             case "tools/list":
@@ -159,6 +166,7 @@ class CatalogPeer:
         bypass: bool = False,
         ptc: bool = False,
         ptc_search_forced: bool = False,
+        direct_tools: list[str] | None = None,
         zero_ttl_policy: ZeroTtlPolicy | None = None,
     ) -> McpAgent:
         server = MCPServerSettings(
@@ -172,7 +180,7 @@ class CatalogPeer:
         settings = Settings(
             home=str(self.home),
             mcp=MCPSettings(servers={"demo": server}),
-            ptc=ProgrammaticToolCallingSettings(enabled=ptc),
+            ptc=ProgrammaticToolCallingSettings(enabled=ptc, direct_tools=direct_tools or []),
         )
         context = Context(config=settings, server_registry=ServerRegistry(config=settings))
         context.ptc_search_forced = ptc_search_forced
@@ -851,3 +859,225 @@ async def test_zero_ttl_default_lists_once_until_refresh_or_reconnect(
     async with peer.agent() as fresh:
         assert await fresh.send(PING) == "pong"
         assert peer.methods.count("tools/list") == 1
+
+
+async def test_local_status_preserves_runtime_attachment_before_startup(peer: CatalogPeer) -> None:
+    peer.capabilities["prompts"] = {}
+    peer.tag = "p1"
+    servers = {
+        "cold": MCPServerSettings(url="https://cold.invalid/mcp"),
+        "managed": MCPServerSettings(url="https://managed.invalid/mcp", management="provider"),
+    }
+    settings = Settings(home=str(peer.home), mcp=MCPSettings(servers=servers))
+    registry = ServerRegistry(config=settings)
+    context = Context(config=settings, server_registry=registry)
+    agent = McpAgent(AgentConfig("probe", servers=list(servers)), context=context)
+    # Start the connection manager without entering the aggregator (which loads all servers).
+    async with MCPConnectionManager(registry, context=context) as manager:
+        agent.aggregator._persistent_connection_manager = manager
+        await agent.attach_mcp_server(
+            server_name="runtime",
+            server_config=MCPServerSettings(
+                name="runtime", url="https://catalog.invalid/mcp", protocol_mode="modern"
+            ),
+        )
+        assert not agent.aggregator.initialized
+        peer.methods.clear()
+        statuses = await agent.get_local_server_status()
+        assert peer.methods == []
+        assert not agent.aggregator.initialized
+        assert set(statuses) == {"cold", "managed", "runtime"}
+        assert statuses["cold"].is_connected is False
+        assert statuses["managed"].is_connected is True
+        runtime = statuses["runtime"]
+        assert runtime.is_connected
+        assert runtime.endpoint == "https://catalog.invalid/mcp"
+        assert runtime.protocol_version == LATEST_PROTOCOL_VERSION
+        assert runtime.server_capabilities is not None
+        assert runtime.server_capabilities.prompts is not None
+        assert runtime.server_capabilities.resources is not None
+        assert runtime.tool_cache and runtime.tool_cache.persisted is True
+
+
+async def test_registry_only_alias_matches_direct_tool_context(peer: CatalogPeer) -> None:
+    settings = Settings(home=str(peer.home), ptc=ProgrammaticToolCallingSettings(enabled=False))
+    registry = ServerRegistry(config=settings)
+    registry.register_card(
+        "internal",
+        MCPServerSettings(
+            name="visible", url="https://catalog.invalid/mcp", protocol_mode="modern"
+        ),
+    )
+    context = Context(config=settings, server_registry=registry)
+    async with McpAgent(AgentConfig("probe", servers=["internal"]), context=context) as agent:
+        peer.methods.clear()
+        for statuses in (await agent.get_local_server_status(), await agent.get_server_status()):
+            assert list(statuses) == ["visible"]
+            assert statuses["visible"].server_name == "visible"
+            assert statuses["visible"].server_key == "internal"
+        assert await agent.cached_mcp_tool_context() == {"internal": ToolContextCounts(upfront=1)}
+        assert peer.methods == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="PTC requires POSIX")
+@pytest.mark.parametrize("search", [False, True])
+async def test_cached_ptc_context_counts_shared_tools_once(peer: CatalogPeer, search: bool) -> None:
+    shared = _tool_def("shared")
+    shared["_meta"] = {"fast_agent": {"ptc": {"expose": "both"}}}
+    peer.tools = [shared, _tool_def("direct"), _tool_def("nested")]
+    async with peer.agent(
+        ptc=True, ptc_search_forced=search, direct_tools=["demo__direct"]
+    ) as agent:
+        peer.methods.clear()
+        surface = await agent.cached_tool_surface()
+        assert sum(item.tool.name == "demo__shared" for item in surface.tools) == 2
+        # Both directly callable tools stay upfront; only the nested-only stub can be deferred.
+        expected = (
+            ToolContextCounts(unseen=1, upfront=2) if search else ToolContextCounts(upfront=3)
+        )
+        assert await agent.cached_mcp_tool_context() == {"demo": expected}
+        assert peer.methods == []
+
+
+async def _open_live_cache(agent: McpAgent) -> McpServerSheet:
+    from fast_agent.ui.live.command_io import LiveCommandIO, dispatch_live_slash_command
+    from fast_agent.ui.live.model import SessionActivityStore
+    from fast_agent.ui.live.picker_sheets import McpServerSheet
+
+    opened: list[McpServerSheet] = []
+
+    async def capture(sheet: Any) -> None:
+        opened.append(sheet)
+
+    store = SessionActivityStore()
+    io = LiveCommandIO(store=store, agent_name=agent.name, run_sheet_callback=capture)
+    await dispatch_live_slash_command(
+        "/mcp cache",
+        prompt_provider=SimpleNamespace(_agent=lambda name: agent),
+        current_agent=agent.name,
+        available_agents=[agent.name],
+        io=io,
+        store=store,
+    )
+    (sheet,) = opened
+    assert isinstance(sheet, McpServerSheet)
+    return sheet
+
+
+async def test_provider_name_cannot_silently_select_a_local_cache(peer: CatalogPeer) -> None:
+    peer.tag = "v1"
+    provider = MCPServerSettings(url="https://provider.invalid", management="provider")
+    settings = Settings(home=str(peer.home), mcp=MCPSettings(servers={"docs": provider}))
+    registry = ServerRegistry(config=settings)
+    card = MCPServerSettings(name="docs", url="https://catalog.invalid/mcp", protocol_mode="modern")
+    registry.register_card("internal", card)
+    assert settings.mcp is not None
+    settings.mcp.servers["internal"] = card
+    context = Context(config=settings, server_registry=registry)
+    config = AgentConfig("probe", servers=["internal", "docs"])
+    async with McpAgent(config, context=context) as agent:
+        assert "Ambiguous" in await execute_harness_command(agent, "/mcp cache clear docs")
+        result = await execute_harness_command(agent, '/tools cache clear "docs [docs]"')
+        assert "not attached" in result
+        local = (await agent.get_local_server_status())["docs [internal]"]
+        assert local.tool_cache and local.tool_cache.persisted
+
+
+@pytest.mark.parametrize("other_key, other_name", [("docs", "wiki"), ("second", "docs")])
+async def test_cache_controls_preserve_registry_identity(
+    peer: CatalogPeer, other_key: str, other_name: str
+) -> None:
+    from fast_agent.ui.live.sheet_host import KeyEvent, TextEvent
+
+    settings = Settings(home=str(peer.home), ptc=ProgrammaticToolCallingSettings(enabled=False))
+    registry = ServerRegistry(config=settings)
+    peer.tag = "v1"
+    servers = {"internal": "docs", other_key: other_name}
+    for key, name in servers.items():
+        registry.register_card(
+            key,
+            MCPServerSettings(
+                name=name, url=f"https://catalog.invalid/{key}", protocol_mode="modern"
+            ),
+        )
+    context = Context(config=settings, server_registry=registry)
+    async with McpAgent(AgentConfig("probe", servers=list(servers)), context=context) as agent:
+        peer.methods.clear()
+        sheet = await _open_live_cache(agent)
+        assert sheet.frame().title == "mcp · docs [internal]"
+        assert set(await agent.cached_mcp_tool_context()) == set(servers)
+        sheet.handle(TextEvent("m"))
+        step = sheet.handle(TextEvent("b"))
+        assert step and step.effect
+        await step.effect()
+        assert "docs [internal]" in sheet.frame().status
+        sheet.handle(TextEvent("]"))
+        assert sheet.frame().title == f"mcp · {other_name} [{other_key}]"
+
+        def modes() -> dict[str, str]:
+            return {s.server_name: s.mode for s in agent.aggregator.get_tool_cache_states()}
+
+        expected = {"internal": "bypass", other_key: "ttl"}
+        assert modes() == expected
+        warning = await execute_harness_command(agent, "/mcp cache mode optimistic docs")
+        assert "Ambiguous" in warning and "internal" in warning
+        assert modes() == expected
+        await execute_harness_command(
+            agent, f'/tools cache mode optimistic "{other_name} [{other_key}]"'
+        )
+        assert modes() == {"internal": "bypass", other_key: "optimistic"}
+        assert peer.methods == []
+
+        # An already queued action must not fall back to the remaining server's alias.
+        clear = sheet.handle(KeyEvent("ctrl_d"))
+        assert clear and clear.effect
+        await agent.detach_mcp_server(other_key)
+        with pytest.raises(ValueError, match="not attached"):
+            await clear.effect()
+        remaining = (await agent.get_local_server_status())["docs"]
+        assert remaining.tool_cache and remaining.tool_cache.persisted
+
+
+@pytest.mark.skipif(os.name != "posix", reason="PTC requires POSIX")
+async def test_live_cache_inspector_separates_disk_catalog_and_disclosure(
+    peer: CatalogPeer,
+) -> None:
+    from fast_agent.ui.live.sheet_host import KeyEvent, TextEvent
+
+    peer.tools = [_tool_def("ping", tag="p1"), _tool_def("hidden", tag="h1")]
+    async with peer.agent(ptc=True, ptc_search_forced=True) as agent:
+        await agent.send(_sandbox_cmd("print(await search_tools(query='ping', limit=1))"))
+        peer.methods.clear()
+        sheet = await _open_live_cache(agent)
+        frame = sheet.frame()
+        assert frame.tabs[frame.active_tab].key == "cache"
+
+        def details() -> str:
+            detail = sheet.frame().detail
+            assert detail is not None
+            return " ".join(" ".join(line.plain for line in detail.lines).split())
+
+        async def run(event: KeyEvent | TextEvent) -> None:
+            step = sheet.handle(event)
+            assert step and step.effect
+            await step.effect()
+
+        assert "current 1 changed 0 unseen 1" in details()
+        assert "stored on disk" in details()
+        assert peer.methods == []
+        peer.tools[0] = _tool_def("ping", "Revised", tag="p2")
+        await run(KeyEvent("ctrl_r"))
+        assert peer.methods == ["tools/list", "resources/list"]
+        peer.methods.clear()
+        assert "current 0 changed 1 unseen 1" in details()
+        await run(KeyEvent("ctrl_d"))
+        assert "not on disk" in details()
+        assert "current 0 changed 1 unseen 1" in details()
+        await run(KeyEvent("ctrl_d"))
+        assert "no disk entry" in sheet.frame().status
+        sheet.handle(TextEvent("m"))
+        await run(TextEvent("o"))
+        assert "mode optimistic" in details()
+        assert peer.methods == []
+        assert "Revised" in (_changes_block(agent, await agent.send("continue")) or "")
+        assert peer.methods == []

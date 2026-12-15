@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 
 import pytest
 from mcp.types import (
@@ -24,6 +25,7 @@ from fast_agent.mcp.transport_tracking import (
     DiscoverySnapshot,
     TransportSnapshot,
 )
+from fast_agent.tools.tool_surface import ToolContextCounts
 from fast_agent.ui.live.mcp_inspector import (
     INSPECT_WIDTH,
     build_mcp_inspection,
@@ -32,8 +34,11 @@ from fast_agent.ui.live.mcp_inspector import (
 )
 from fast_agent.ui.live.picker_sheets import McpServerSheet
 from fast_agent.ui.live.renderers import export_ansi16_lines
-from fast_agent.ui.live.sheet_host import KeyEvent, TextEvent, layout_frame
+from fast_agent.ui.live.sheet_host import KeyEvent, SheetHost, TextEvent, layout_frame
 from fast_agent.ui.live.styles import ASCII_GLYPHS, UNICODE_GLYPHS
+
+if TYPE_CHECKING:
+    from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
 
 
 def _make_full_nuance_statuses() -> dict[str, ServerStatus]:
@@ -653,7 +658,7 @@ def test_mcp_server_sheet_shared_chrome_hints_and_empty_state() -> None:
     f_det = sheet.frame(cols=100)
     assert len(f_det.hints) <= 6
     det_plain = format_hints_plain(f_det.hints)
-    assert "ctrl+r refresh" in det_plain
+    assert "ctrl+r refresh status" in det_plain
     assert "ctrl+y copy" in det_plain
     assert "[ ] server" in det_plain
     assert "esc back" in det_plain
@@ -956,6 +961,21 @@ def test_mcp_sheet_shows_catalog_policy_and_tag_activity(
     for label in ("1/4 tools", "6 tagged calls", "1 rejection", "2 stale signals"):
         assert label in activity
     assert "opaque" not in activity
+    sheet.handle(KeyEvent("tab"))
+    cache = details()
+    for label in (
+        "Tool catalog",
+        "TTL · private",
+        "expired",
+        "Model context",
+        "Tag activity",
+        "1/4 tools",
+        "6 calls",
+        "2 stale signals",
+        "rejected 1",
+    ):
+        assert label in cache
+    assert "opaque" not in cache
     report = render_mcp_report_text({"hf": status}, template_expected=False)
     assert "300000ms" in report and "1/4 tools" in report
 
@@ -976,3 +996,139 @@ def test_mcp_sheet_distinguishes_absent_from_zero_ttl(
     assert any("cache" in line.plain and policy in line.plain for line in lines)
     assert any("ttlMs" in line.plain and label in line.plain for line in lines)
     assert not any("expired" in line.plain for line in lines)
+
+
+def _cached_server(name: str) -> ServerStatus:
+    return ServerStatus(
+        server_name=name,
+        tool_cache=ToolCacheSnapshot.from_state(ServerToolCacheState(server_name=name)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_cache_tab_switch_validates_server_before_next_keystroke() -> None:
+    async def unexpected(query: ToolsCacheQuery) -> str:
+        pytest.fail(f"Cache action for a server with no cache: {query}")
+
+    sheet = McpServerSheet(
+        {"one": _cached_server("one"), "other": ServerStatus(server_name="other")},
+        cache_action=unexpected,
+    )
+    await sheet.open_cache()
+    host = SheetHost(sheet)
+    # A single input batch can switch servers and request the mode picker before a redraw.
+    host.handle_event(TextEvent("]m"))
+    frame = sheet.frame()
+    assert frame.title == "mcp · other"
+    assert frame.tabs[frame.active_tab].key == "connection"
+    assert "Choose cache mode" not in frame.status
+    step = sheet.handle(TextEvent("t"))
+    assert step and step.done and step.result == "/tools"
+    host.finish(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed", [False, True])
+async def test_refresh_cancels_mode_picker_if_cache_disappears(removed: bool) -> None:
+    async def act(query: ToolsCacheQuery) -> str:
+        return "refreshed"
+
+    async def refresh() -> dict[str, ServerStatus]:
+        return {} if removed else {"one": ServerStatus(server_name="one")}
+
+    sheet = McpServerSheet({"one": _cached_server("one")}, cache_action=act, refresh_status=refresh)
+    await sheet.open_cache()
+    step = sheet.handle(KeyEvent("ctrl_r"))
+    assert step and step.effect
+    sheet.handle(TextEvent("m"))
+    await step.effect()
+    # Even without a redraw, `t` is now the tools shortcut, not a mode change.
+    tools = sheet.handle(TextEvent("t"))
+    assert tools and tools.done and tools.result == "/tools"
+
+
+@pytest.mark.asyncio
+async def test_reconnect_keeps_cache_selection_and_reloads_model_context() -> None:
+    statuses = {"one": _cached_server("one"), "two": _cached_server("two")}
+    reconnected = False
+
+    async def reconnect(server: str) -> None:
+        nonlocal reconnected
+        assert server == "one"
+        reconnected = True
+
+    async def refresh() -> dict[str, ServerStatus]:
+        return dict(reversed(statuses.items()))
+
+    async def read_context() -> dict[str, ToolContextCounts]:
+        return {
+            "one": ToolContextCounts(changed=1) if reconnected else ToolContextCounts(current=1)
+        }
+
+    sheet = McpServerSheet(
+        statuses, reconnect_server=reconnect, refresh_status=refresh, read_context=read_context
+    )
+    await sheet.open_cache()
+    # Missing Ctrl on Ctrl+D must not disconnect the selected server.
+    plain_d = sheet.handle(TextEvent("d"))
+    assert plain_d and not plain_d.done and plain_d.effect is None
+    step = sheet.handle(TextEvent("r"))
+    assert step and step.effect
+    await step.effect()
+    frame = sheet.frame()
+    assert frame.title == "mcp · one"
+    assert frame.detail and any(
+        line.plain.split() == ["changed", "1"] for line in frame.detail.lines
+    )
+
+
+@pytest.mark.asyncio
+async def test_completed_cache_action_resets_intervening_feedback_severity() -> None:
+    async def act(query: ToolsCacheQuery) -> str:
+        sheet.handle(KeyEvent("ctrl_y"))
+        assert sheet.frame().status_kind == "error"
+        return "refreshed"
+
+    sheet = McpServerSheet(
+        {"one": _cached_server("one")},
+        cache_action=act,
+        copy_fn=lambda text, label: (False, "clipboard unavailable"),
+    )
+    await sheet.open_cache()
+    step = sheet.handle(KeyEvent("ctrl_r"))
+    assert step and step.effect
+    await step.effect()
+    frame = sheet.frame()
+    assert frame.status == "refreshed" and frame.status_kind == "info"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation_failed", [False, True])
+async def test_cache_reload_error_does_not_replace_mutation_result(mutation_failed: bool) -> None:
+    async def act(query: ToolsCacheQuery) -> str:
+        if mutation_failed:
+            raise RuntimeError("permission denied")
+        return "disk entry cleared"
+
+    async def refresh() -> dict[str, ServerStatus]:
+        raise RuntimeError("status offline")
+
+    sheet = McpServerSheet({"one": _cached_server("one")}, cache_action=act, refresh_status=refresh)
+    await sheet.open_cache()
+    step = sheet.handle(KeyEvent("ctrl_d"))
+    assert step and step.effect
+    if mutation_failed:
+        with pytest.raises(RuntimeError, match="permission denied") as exc:
+            await step.effect()
+        sheet.on_effect_error(exc.value)
+        frame = sheet.frame()
+        assert frame.status_kind == "error" and "permission denied" in frame.status
+    else:
+        await step.effect()
+        frame = sheet.frame()
+        assert frame.status_kind == "warning"
+        assert "disk entry cleared" in frame.status and "diagnostics refresh failed" in frame.status
+    sheet.handle(KeyEvent("down"))  # Clear the transient status.
+    detail = sheet.frame().detail
+    assert detail and any("status offline" in line.plain for line in detail.lines)
+    assert not any("disk entry" in line.plain for line in detail.lines)

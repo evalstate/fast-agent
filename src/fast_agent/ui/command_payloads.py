@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from typing import Literal, TypeGuard
 
+from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
 from fast_agent.mcp.connect_targets import (
     McpConnectMode,
     ParsedMcpConnectRequest,
@@ -102,6 +103,7 @@ class McpListCommand(CommandBase):
 
 @dataclass(frozen=True, slots=True)
 class McpCacheCommand(CommandBase):
+    argument: ToolsCacheQuery = ToolsCacheQuery()
     kind: Literal["mcp_cache"] = "mcp_cache"
 
 

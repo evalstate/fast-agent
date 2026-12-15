@@ -131,6 +131,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
     from fast_agent.commands.handlers import events as events_handlers
+    from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
     from fast_agent.llm.usage_tracking import UsageAccumulator
     from fast_agent.skills.models import SkillUpdateInfo
     from fast_agent.types import PromptMessageExtended
@@ -1125,6 +1126,7 @@ async def _handle_live_mcp_status(
     *,
     prompt_provider: Any,
     agent_name: str,
+    open_cache: bool = False,
     is_turn_active: Callable[[], bool] | bool = False,
     extra_meta: dict[str, Any] | None = None,
 ) -> CommandOutcome:
@@ -1138,14 +1140,19 @@ async def _handle_live_mcp_status(
     with suppress(Exception):
         agent_obj = context.agent_provider._agent(agent_name)
 
+    # Cache inspection must never initialize a cold server. Agents without a
+    # local diagnostics reader can still show the metadata-only report.
+    status_method = "get_local_server_status" if open_cache else "get_server_status"
+    read_status = getattr(agent_obj, status_method, None)
     if (
-        agent_obj is not None
-        and isinstance(context.io, LiveCommandIO)
+        isinstance(context.io, LiveCommandIO)
         and context.io.has_sheet_host
-        and callable(getattr(agent_obj, "get_server_status", None))
+        and callable(read_status)
     ):
+        agg = getattr(agent_obj, "aggregator", None)
+
         with suppress(Exception):
-            statuses = await agent_obj.get_server_status()
+            statuses = await read_status()
             if isinstance(statuses, dict):
                 from fast_agent.ui.live.mcp_inspector import (
                     render_mcp_report_text,
@@ -1161,9 +1168,12 @@ async def _handle_live_mcp_status(
                         manager=prompt_provider,
                         agent_name=agent_name,
                         server_name=srv,
+                        attached_keys=getattr(agg, "attached_server_keys", None),
                     )
                     for m in rec_out.messages:
                         txt = m.plain_text().strip()
+                        if m.channel in ("warning", "error"):
+                            raise RuntimeError(txt)
                         if txt:
                             return txt
                     return f"reconnected {srv}"
@@ -1185,7 +1195,14 @@ async def _handle_live_mcp_status(
 
                     list_prompts_fn = _list_prompts
 
-                agg = getattr(agent_obj, "aggregator", None)
+                async def _cache_action(query: ToolsCacheQuery) -> str:
+                    from fast_agent.commands.handlers.tools import apply_tool_cache_change
+
+                    assert agg is not None
+                    return str(
+                        await apply_tool_cache_change(agg, query, compact=True, selected=True)
+                    )
+
                 has_agg_resources = agg is not None and callable(
                     getattr(agg, "server_supports_feature", None)
                 )
@@ -1227,22 +1244,25 @@ async def _handle_live_mcp_status(
 
                     list_resources_fn = _list_resources
 
-                followup = await context.io.run_sheet(
-                    McpServerSheet(
-                        statuses,
-                        refresh_status=agent_obj.get_server_status,
-                        reconnect_server=_reconnect,
-                        list_prompts=list_prompts_fn,
-                        list_resources=list_resources_fn,
-                        template_expected=tmpl_expected,
-                        is_turn_active=turn_active_fn,
-                    )
+                sheet = McpServerSheet(
+                    statuses,
+                    refresh_status=read_status,
+                    reconnect_server=_reconnect,
+                    cache_action=_cache_action if agg is not None else None,
+                    read_context=getattr(agent_obj, "cached_mcp_tool_context", None),
+                    list_prompts=list_prompts_fn,
+                    list_resources=list_resources_fn,
+                    template_expected=tmpl_expected,
+                    is_turn_active=turn_active_fn,
                 )
+                if open_cache:
+                    await sheet.open_cache()
+                followup = await context.io.run_sheet(sheet)
                 if isinstance(followup, str) and followup.startswith("@print:"):
                     if turn_active_fn():
                         return _defer_active_turn_outcome()
                     target_srv = followup[len("@print:") :].strip()
-                    latest_statuses = await agent_obj.get_server_status()
+                    latest_statuses = await read_status()
                     report = render_mcp_report_text(
                         latest_statuses if isinstance(latest_statuses, dict) else statuses,
                         template_expected=tmpl_expected,
@@ -1260,6 +1280,9 @@ async def _handle_live_mcp_status(
                 if isinstance(followup, str) and followup.strip() and extra_meta is not None:
                     extra_meta["followup_command"] = followup.strip()
                 return outcome
+
+    if open_cache:
+        return await _local_cache_report(context, agent_name, turn_active_fn())
 
     if turn_active_fn():
         return _defer_active_turn_outcome()
@@ -2203,10 +2226,19 @@ async def _live_shell_command(payload: ShellCommand, args: _LiveDispatchArgs) ->
 
 
 async def _live_show_mcp_status(
-    _payload: ShowMcpStatusCommand | McpListCommand, args: _LiveDispatchArgs
+    payload: ShowMcpStatusCommand | McpListCommand | McpCacheCommand, args: _LiveDispatchArgs
 ) -> CommandOutcome:
+    if isinstance(payload, McpCacheCommand) and payload.argument.subaction != "status":
+        from fast_agent.commands.handlers.tools import handle_mcp_cache
+
+        if args.is_turn_active_fn():
+            return _defer_active_turn_outcome()
+        return await handle_mcp_cache(
+            args.context, agent_name=args.current_agent, argument=payload.argument
+        )
     return await _handle_live_mcp_status(
         args.context,
+        open_cache=isinstance(payload, McpCacheCommand),
         prompt_provider=args.prompt_provider,
         agent_name=args.current_agent,
         is_turn_active=args.is_turn_active_fn,
@@ -2214,16 +2246,18 @@ async def _live_show_mcp_status(
     )
 
 
-async def _live_mcp_cache(_payload: McpCacheCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+async def _local_cache_report(
+    context: CommandContext, agent_name: str, turn_active: bool
+) -> CommandOutcome:
     from fast_agent.commands.handlers.tools import handle_mcp_cache
 
-    io = args.context.io
+    io = context.io
     has_sheet = isinstance(io, LiveCommandIO) and io.has_sheet_host
-    if not has_sheet and args.is_turn_active_fn():
+    if not has_sheet and turn_active:
         return _defer_active_turn_outcome()
 
-    outcome = await handle_mcp_cache(args.context, agent_name=args.current_agent)
-    if isinstance(io, LiveCommandIO) and io.has_sheet_host:
+    outcome = await handle_mcp_cache(context, agent_name=agent_name)
+    if has_sheet:
         from fast_agent.ui.live.mcp_cache_sheet import McpCacheSheet
 
         await io.run_sheet(McpCacheSheet(outcome.messages[0].text))
@@ -2543,31 +2577,18 @@ async def build_live_tool_capability_sheet(
         return await _build_model(force_refresh=False)
 
     async def _on_refresh_mcp_cache(server_name: str) -> tuple[bool, Any, str]:
-        aggregator = getattr(agent_obj, "aggregator", None) if agent_obj is not None else None
-        refresh_fn = (
-            getattr(aggregator, "refresh_tool_cache", None) if aggregator is not None else None
-        )
-        if not callable(refresh_fn):
+        from fast_agent.commands.handlers.tools import apply_tool_cache_change
+        from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
+
+        aggregator = getattr(agent_obj, "aggregator", None)
+        if aggregator is None or not callable(getattr(aggregator, "refresh_tool_cache", None)):
             return (False, None, f"MCP cache refresh unavailable for '{server_name}'.")
         try:
-            results = await refresh_fn(server_name)
+            await apply_tool_cache_change(
+                aggregator, ToolsCacheQuery("refresh", server_name=server_name), compact=True
+            )
         except Exception as exc:
             return (False, None, f"MCP cache refresh failed for '{server_name}': {exc}")
-
-        items: list[Any]
-        if isinstance(results, (list, tuple)):
-            items = list(results)
-        elif results is not None:
-            items = [results]
-        else:
-            items = []
-
-        for item in items:
-            if getattr(item, "ok", True) is False:
-                err = (
-                    getattr(item, "error", None) or f"MCP cache refresh failed for '{server_name}'."
-                )
-                return (False, None, str(err))
 
         refreshed_model = await _build_model(force_refresh=False)
         return (True, refreshed_model, f"{server_name} tools refreshed")
@@ -3730,7 +3751,7 @@ _LIVE_PAYLOAD_OVERRIDES: dict[type[CommandPayload], _LivePayloadHandler] = {
     ShellCommand: _live_shell_command,
     ShowMcpStatusCommand: _live_show_mcp_status,
     McpListCommand: _live_show_mcp_status,
-    McpCacheCommand: _live_mcp_cache,
+    McpCacheCommand: _live_show_mcp_status,
     McpConnectCommand: _live_mcp_connect,
     EventsCommand: _live_events,
     ListSkillsCommand: _live_list_skills,

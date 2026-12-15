@@ -165,7 +165,7 @@ OUTCOME_ROUTES: tuple[CommandOutcomeRoute, ...] = (
     CommandOutcomeRoute(TasksCommand, "display", "argument", tasks_handlers.handle_tasks),
     CommandOutcomeRoute(CheckCommand, "display", "argument", display_handlers.handle_check),
     CommandOutcomeRoute(CommandsCommand, "display", "argument", display_handlers.handle_commands),
-    CommandOutcomeRoute(McpCacheCommand, "mcp", "agent_name", tools_handlers.handle_mcp_cache),
+    CommandOutcomeRoute(McpCacheCommand, "mcp", "argument", tools_handlers.handle_mcp_cache),
     CommandOutcomeRoute(McpListCommand, "mcp", "mcp_list", mcp_runtime_handlers.handle_mcp_list),
     CommandOutcomeRoute(
         McpAttachCommand, "mcp", "mcp_server", mcp_runtime_handlers.handle_mcp_attach

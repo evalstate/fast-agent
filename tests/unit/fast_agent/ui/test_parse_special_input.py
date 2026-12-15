@@ -2,6 +2,7 @@ import shlex
 
 import pytest
 
+from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
 from fast_agent.ui.command_payloads import (
     A2ACommand,
     CommandError,
@@ -286,6 +287,13 @@ def test_parse_warm_rejects_unusable_arguments(text: str) -> None:
     assert result.error is not None
 
 
+@pytest.mark.parametrize("arguments", ["unknown", "mode invalid", "clear a b", 'clear ""'])
+def test_mcp_cache_rejects_invalid_controls(arguments: str) -> None:
+    result = parse_special_input(f"/mcp cache {arguments}")
+    assert isinstance(result, CommandError)
+    assert result.message.startswith("Usage: /mcp cache")
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
@@ -294,7 +302,17 @@ def test_parse_warm_rejects_unusable_arguments(text: str) -> None:
         pytest.param("/mcp list", McpListCommand(), id="list"),
         pytest.param("/mcp CACHE", McpCacheCommand(), id="cache"),
         pytest.param(
-            "/mcp cache refresh", CommandError(message="Usage: /mcp cache"), id="cache-read-only"
+            "/mcp cache refresh", McpCacheCommand(ToolsCacheQuery("refresh")), id="cache-refresh"
+        ),
+        pytest.param(
+            '/mcp cache clear "Docs"',
+            McpCacheCommand(ToolsCacheQuery("clear", server_name="Docs")),
+            id="cache-clear",
+        ),
+        pytest.param(
+            "/mcp cache mode ttl docs",
+            McpCacheCommand(ToolsCacheQuery("mode", mode="ttl", server_name="docs")),
+            id="cache-mode",
         ),
         pytest.param("/MCP LIST", McpListCommand(), id="list-case-insensitive"),
         pytest.param("/mcp status", ShowMcpStatusCommand(), id="status"),

@@ -1588,6 +1588,17 @@ def test_get_completions_for_mcp_subcommands() -> None:
     assert "connect" in uppercase_names
 
 
+def test_mcp_cache_completes_controls_modes_and_attached_servers() -> None:
+    completer = AgentCompleter(
+        agents=["agent1"],
+        current_agent="agent1",
+        agent_provider=cast("AgentApp", _ProviderStub(_McpAgentStub(["docs"]))),
+    )
+    assert {c.text for c in _complete("/mcp cache ", completer)} == {"refresh", "clear", "mode"}
+    assert [c.text for c in _complete("/mcp cache mode t", completer)] == ["ttl"]
+    assert [c.text for c in _complete("/mcp cache clear d", completer)] == ["docs"]
+
+
 def test_get_completions_for_mcp_disconnect_servers() -> None:
     provider = _ProviderStub(_McpAgentStub(["local", "docs"]))
     completer = AgentCompleter(
@@ -2932,7 +2943,7 @@ async def test_tools_completion_uses_cached_surface_without_network_or_status_ca
 
     from fast_agent.mcp.mcp_aggregator import ServerStatus
 
-    async def fail_status() -> dict[str, ServerStatus]:
+    async def fail_status(*, initialize: bool = True) -> dict[str, ServerStatus]:
         forbidden_calls.append("collect_server_status")
         raise AssertionError("collect_server_status must not be called during /tools completion")
 

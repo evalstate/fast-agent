@@ -18,6 +18,7 @@ from fast_agent.mcp.definition_tags import ServerToolCacheState
 from fast_agent.mcp.events_extension import server_supports_mcp_events
 from fast_agent.mcp.events_subscriptions import EventServerSnapshot
 from fast_agent.mcp.mcp_connection_manager import ServerConnection
+from fast_agent.mcp.server_selectors import ServerSelectors
 from fast_agent.mcp.tasks_extension import server_supports_tasks
 from fast_agent.mcp.tasks_manager import TaskServerSnapshot
 from fast_agent.mcp.transport_tracking import TransportSnapshot
@@ -67,9 +68,12 @@ class ToolCacheSnapshot:
     tagged_calls: int
     stale_rejections: int
     stale_signals: int
+    persisted: bool | None = None
 
     @classmethod
-    def from_state(cls, state: ServerToolCacheState) -> "ToolCacheSnapshot":
+    def from_state(
+        cls, state: ServerToolCacheState, *, persisted: bool | None = None
+    ) -> "ToolCacheSnapshot":
         return cls(
             policy=state.policy_label,
             ttl_ms=state.ttl_ms,
@@ -86,11 +90,14 @@ class ToolCacheSnapshot:
             tagged_calls=state.tagged_calls,
             stale_rejections=state.stale_rejections,
             stale_signals=state.stale_signals,
+            persisted=persisted,
         )
 
 
 class ServerStatus(BaseModel):
     server_name: str
+    # Retain the registry identity when presenting a display-keyed status map.
+    server_key: str | None = Field(default=None, exclude=True)
     protocol_mode: Literal["auto", "modern", "legacy"] = "auto"
     implementation_name: str | None = None
     implementation_version: str | None = None
@@ -251,13 +258,23 @@ async def get_server_instructions(
     return instructions
 
 
+def visible_server_status(statuses: Mapping[str, ServerStatus]) -> dict[str, ServerStatus]:
+    """Present local snapshots by label, keeping their keys for inspector actions."""
+    selectors = ServerSelectors({key: status.server_name for key, status in statuses.items()})
+    visible: dict[str, ServerStatus] = {}
+    for key, status in statuses.items():
+        label = selectors.label(key)
+        visible[label] = status.model_copy(update={"server_name": label, "server_key": key})
+    return visible
+
+
 def cached_server_status(aggregator: "MCPAggregator") -> dict[str, ServerStatus]:
     """Snapshot local attachments on the owner loop without loading servers or timelines."""
     now = datetime.now(timezone.utc)
     manager = aggregator._persistent_connection_manager
     statuses: dict[str, ServerStatus] = {}
     for key in aggregator._attached_server_names:
-        status = server_status_from_stats(aggregator, key, now)
+        status = server_status_from_stats(aggregator, key, now, include_disk=False)
         conn = manager.running_servers.get(key) if manager is not None else None
         if conn is not None:
             apply_connection_health(status, conn)
@@ -269,25 +286,26 @@ def cached_server_status(aggregator: "MCPAggregator") -> dict[str, ServerStatus]
         if config is not None:
             status.transport = config.transport
             status.server_name = config.name or key
-        statuses[status.server_name] = status
-    return statuses
+        statuses[key] = status
+    return visible_server_status(statuses)
 
 
 async def collect_server_status(
     aggregator: "MCPAggregator",
     *,
+    initialize: bool = True,
     log: Any = None,
 ) -> dict[str, ServerStatus]:
     """Return aggregated status information for each configured server."""
     active_logger = log if log is not None else logger
-    if not aggregator.initialized:
+    if initialize and not aggregator.initialized:
         await aggregator.load_servers()
 
     now = datetime.now(timezone.utc)
     status_map: dict[str, ServerStatus] = {}
 
     for server_name in aggregator.server_names:
-        status = server_status_from_stats(aggregator, server_name, now)
+        status = server_status_from_stats(aggregator, server_name, now, include_disk=True)
         server_cfg, server_conn = await collect_persistent_server_status(
             aggregator,
             server_name,
@@ -332,6 +350,8 @@ def server_status_from_stats(
     aggregator: "MCPAggregator",
     server_name: str,
     now: datetime,
+    *,
+    include_disk: bool,
 ) -> ServerStatus:
     stats = aggregator._server_stats.get(server_name)
     last_call = stats.last_call_at if stats else None
@@ -370,7 +390,14 @@ def server_status_from_stats(
         app_integration_config=aggregator._app_integration_configs.get(server_name),
         tools_count=tools_count,
         tool_cache_mode=cache_state.mode if cache_state is not None else None,
-        tool_cache=ToolCacheSnapshot.from_state(cache_state) if cache_state is not None else None,
+        tool_cache=(
+            ToolCacheSnapshot.from_state(
+                cache_state,
+                persisted=aggregator._has_persisted_tools(server_name) if include_disk else None,
+            )
+            if cache_state is not None
+            else None
+        ),
         prompts_count=prompts_count,
         skills_count=skills_count,
     )

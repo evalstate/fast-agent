@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 
     from fast_agent.mcp.aggregator_status import ServerStatus
     from fast_agent.mcp.transport_tracking import ChannelSnapshot, TransportSnapshot
+    from fast_agent.tools.tool_surface import ToolContextCounts
     from fast_agent.ui.mcp_display import _ChannelSummaryEntry
 
 
@@ -446,7 +447,9 @@ def _render_attention_section(
     return lines
 
 
-def _cache_lines(status: ServerStatus, *, no_color: bool, col_width: int) -> list[Text]:
+def _cache_lines(
+    status: ServerStatus, *, no_color: bool, col_width: int, detailed: bool = False
+) -> list[Text]:
     cache = status.tool_cache
     if cache is None:
         if not status.tool_cache_mode:
@@ -455,7 +458,7 @@ def _cache_lines(status: ServerStatus, *, no_color: bool, col_width: int) -> lis
 
     now = monotonic()
     policy = [cache.policy]
-    if status.tool_cache_mode == "bypass":
+    if not detailed and status.tool_cache_mode == "bypass":
         policy.append("bypass")
     if cache.scope:
         policy.append(cache.scope)
@@ -477,7 +480,7 @@ def _cache_lines(status: ServerStatus, *, no_color: bool, col_width: int) -> lis
     ]
     lines: list[Text] = []
     for key, values in (
-        ("cache", policy),
+        ("policy" if detailed else "cache", policy),
         ("ttlMs", lifetime),
         ("catalog", catalog),
         ("reuse", reuse),
@@ -518,6 +521,53 @@ def _tag_lines(status: ServerStatus, *, no_color: bool, col_width: int) -> list[
         no_color=no_color,
         col_width=col_width,
     )
+
+
+def _render_cache_view(
+    status: ServerStatus,
+    context: ToolContextCounts | None,
+    *,
+    sym: _ChannelSymbols,
+    no_color: bool,
+    col_width: int,
+) -> tuple[Text, ...]:
+    cache = status.tool_cache
+    if cache is None:
+        return (Text("No local tool catalog"),)
+
+    lines: list[Text] = []
+
+    def section(title: str) -> None:
+        if lines:
+            lines.append(Text(""))
+        lines.append(_section_rule(title, sym=sym, no_color=no_color, col_width=col_width))
+
+    def row(label: str, value: str | int) -> None:
+        lines.extend(_kv_wrapped(label, str(value), no_color=no_color, col_width=col_width))
+
+    section("Tool catalog")
+    if status.tool_cache_mode:
+        row("mode", status.tool_cache_mode)
+    lines.extend(_cache_lines(status, no_color=no_color, col_width=col_width, detailed=True))
+    persistence = {True: "stored on disk", False: "not on disk", None: "unknown"}
+    row("disk entry", persistence[cache.persisted])
+
+    section("Model context")
+    if context is None:
+        row("tools", "unavailable")
+    else:
+        row("current", context.current)
+        row("changed", context.changed)
+        row("unseen", context.unseen)
+        if context.upfront:
+            row("upfront", context.upfront)
+
+    section("Tag activity")
+    row("tagged", f"{cache.tagged_tools}/{cache.tool_count} tools")
+    row("pinned", format_count(cache.tagged_calls, "call"))
+    row("accepted", format_count(cache.stale_signals, "stale signal"))
+    row("rejected", cache.stale_rejections)
+    return tuple(lines)
 
 
 def _render_connection_section(
@@ -2375,17 +2425,21 @@ def build_mcp_view_lines(
     server_name: str,
     status: ServerStatus,
     *,
-    tab: Literal["connection", "activity"],
+    tab: Literal["connection", "activity", "cache"],
+    context: ToolContextCounts | None = None,
     cols: int = 120,
     template_expected: bool = False,
     glyphs: GlyphSet | None = None,
     no_color: bool | None = None,
 ) -> tuple[Text, ...]:
-    """Render responsive detail lines for ``McpServerSheet``'s split ``connection`` / ``activity`` tabs."""
+    """Render responsive detail lines for the server inspector."""
     is_no_color = no_color_enabled() if no_color is None else no_color
     g = glyphs or resolve_glyph_set()
     sym = _channel_symbols(g)
     avail_w = max(32, cols - 3)
+
+    if tab == "cache":
+        return _render_cache_view(status, context, sym=sym, no_color=is_no_color, col_width=avail_w)
 
     health_word, health_slot = _health_word_and_slot(status)
     attention_items = _collect_attention_items(
@@ -2555,11 +2609,11 @@ def render_mcp_report_text(
     """Render plain chrome-free technical diagnostics for ``Ctrl+Y`` copy, ``p`` print, or fallback."""
     g = glyphs or resolve_glyph_set()
     sym = _channel_symbols(g)
-    items = (
-        [(only, statuses[only])]
-        if only is not None and only in statuses
-        else sorted(statuses.items())
-    )
+    items = [
+        (st.server_key or name, st)
+        for name, st in sorted(statuses.items())
+        if only is None or (st.server_key or name) == only
+    ]
     if not items:
         return "No MCP status available"
 
@@ -2572,7 +2626,7 @@ def render_mcp_report_text(
             glyphs=g,
             no_color=True,
         )
-        hdr = f"{sym.rule * 2} {insp.title} {sym.rule * 2} {insp.meta}"
+        hdr = f"{sym.rule * 2} {st.server_name} {sym.rule * 2} {insp.meta}"
         body = "\n".join(ln.plain.rstrip() for ln in insp.lines)
         blocks.append(f"{hdr}\n{body}")
     return "\n\n".join(blocks)

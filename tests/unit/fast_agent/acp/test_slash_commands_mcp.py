@@ -1,6 +1,7 @@
 import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from acp.schema import ToolCallProgress, ToolCallStart
@@ -12,7 +13,7 @@ from fast_agent.commands.mcp_command_intents import MCP_TOP_LEVEL_ACTIONS
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.config import MCPServerSettings, MCPSettings, Settings
 from fast_agent.mcp.connect_targets import parse_connect_command_text
-from fast_agent.mcp.definition_tags import ServerToolCacheState
+from fast_agent.mcp.definition_tags import ServerToolCacheState, ToolCacheRefreshResult
 from fast_agent.mcp.mcp_aggregator import MCPAttachResult, MCPDetachResult
 from fast_agent.mcp.oauth_client import OAuthEvent
 from tests.support.acp_slash import make_provider_slash_handler, make_slash_handler
@@ -276,7 +277,12 @@ async def test_slash_command_mcp_cache_reads_only_local_state() -> None:
     state = ServerToolCacheState(
         server_name="docs", tool_count=2, last_decision="Reused this turn", model_reuses=3
     )
-    agent = SimpleNamespace(aggregator=SimpleNamespace(get_tool_cache_states=lambda: [state]))
+    refresh = AsyncMock(return_value=[ToolCacheRefreshResult("docs", ok=True, tool_count=2)])
+    agent = SimpleNamespace(
+        aggregator=SimpleNamespace(
+            get_tool_cache_states=lambda: [state], refresh_tool_cache=refresh
+        )
+    )
     handler = make_provider_slash_handler({"main": agent}, "main")
 
     report = await handler.execute_command("mcp", "cache")
@@ -284,8 +290,13 @@ async def test_slash_command_mcp_cache_reads_only_local_state() -> None:
     assert "last model decision: Reused this turn" in report
     assert "/tools cache refresh|clear|mode" in report
 
-    invalid = await handler.execute_command("mcp", "cache refresh docs")
+    invalid = await handler.execute_command("mcp", "cache refresh docs extra")
     assert "Usage: /mcp cache" in invalid
+    refresh.assert_not_awaited()
+
+    refreshed = await handler.execute_command("mcp", "cache refresh docs")
+    assert "docs: refreshed (2 tools)" in refreshed
+    refresh.assert_awaited_once_with("docs")
 
 
 @pytest.mark.asyncio

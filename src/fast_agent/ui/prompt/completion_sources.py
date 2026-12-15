@@ -1182,6 +1182,28 @@ def _model_command_completions(
     )
 
 
+def _mcp_cache_completions(completer: "AgentCompleter", remainder: str) -> list[Completion]:
+    action, space, partial = remainder.partition(" ")
+    if not space:
+        return _subcommand_completions(
+            action,
+            {
+                "refresh": "Reload tool catalogs from MCP servers",
+                "clear": "Clear persisted tool caches",
+                "mode": "Change tool cache mode",
+            },
+        )
+    if action.casefold() == "mode":
+        mode, space, partial = partial.partition(" ")
+        if not space:
+            return _value_completions(
+                mode, ("optimistic", "ttl", "bypass"), display_meta="cache mode"
+            )
+    elif action.casefold() not in ("refresh", "clear"):
+        return []
+    return _complete_attached_mcp_servers(completer, partial)
+
+
 def _mcp_prefix_completion(
     completer: "AgentCompleter",
     text: str,
@@ -1189,6 +1211,7 @@ def _mcp_prefix_completion(
 ) -> list[Completion] | None:
     for prefix, completion_fn in (
         ("/mcp attach ", lambda owner, partial: owner._complete_configured_mcp_servers(partial)),
+        ("/mcp cache ", _mcp_cache_completions),
         ("/mcp disconnect ", _complete_attached_mcp_servers),
         ("/mcp reconnect ", _complete_attached_mcp_servers),
         ("/mcp connect ", _mcp_connect_completions),

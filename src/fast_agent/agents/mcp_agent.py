@@ -72,6 +72,7 @@ from fast_agent.core.exceptions import AgentConfigError, PromptExitError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.interfaces import FastAgentLLMProtocol
 from fast_agent.llm.provider_types import Provider
+from fast_agent.mcp.aggregator_status import visible_server_status
 from fast_agent.mcp.common import (
     create_namespaced_name,
     get_resource_name,
@@ -138,7 +139,7 @@ from fast_agent.tools.image_gen import (
 from fast_agent.tools.mcp_skills_tool import McpSkillsToolRuntime
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
 from fast_agent.tools.tasks_tool import TasksToolRuntime
-from fast_agent.tools.tool_surface import ToolSurface  # noqa: TC001 - runtime type hints
+from fast_agent.tools.tool_surface import ToolContextCounts, ToolSurface
 from fast_agent.types import (
     PromptMessageExtended,
     RequestParams,
@@ -249,7 +250,7 @@ class McpAgent(ABC, ToolAgent):
             self._aggregator.server_display_name(name)
             for name in self._provider_managed_server_keys
         )
-        self._aggregator.set_supplemental_attached_servers(self._provider_managed_server_names)
+        self._aggregator.set_supplemental_attached_servers(self._provider_managed_server_keys)
 
         # Store the original template - resolved instruction set after build()
         self._instruction_template = self.config.instruction
@@ -491,20 +492,20 @@ class McpAgent(ABC, ToolAgent):
 
     async def get_server_status(self) -> dict[str, ServerStatus]:
         """Expose server status details for UI and diagnostics consumers."""
+        return await self._get_server_status(initialize=True)
+
+    async def get_local_server_status(self) -> dict[str, ServerStatus]:
+        """Inspect full local diagnostics without connecting to or reloading servers."""
+        return await self._get_server_status(initialize=False)
+
+    async def _get_server_status(self, *, initialize: bool) -> dict[str, ServerStatus]:
         if not self._aggregator:
             return {}
-        status_map = await self._aggregator.collect_server_status()
+        status_map = await self._aggregator.collect_server_status(initialize=initialize)
 
-        server_settings_by_name = None
-        if self._context and self._context.config and self._context.config.mcp:
-            server_settings_by_name = self._context.config.mcp.servers
-
-        if not server_settings_by_name:
-            return status_map
-
-        auto_sampling = True
-        if self._context and self._context.config and self._context.config.mcp:
-            auto_sampling = self._context.config.mcp.client.auto_sampling
+        mcp = self._context.config.mcp if self._context and self._context.config else None
+        server_settings_by_name = mcp.servers if mcp else {}
+        auto_sampling = mcp.client.auto_sampling if mcp else True
 
         for server_name in self._provider_managed_server_keys:
             if server_name in status_map:
@@ -531,11 +532,9 @@ class McpAgent(ABC, ToolAgent):
                 ),
             )
 
-        visible_status: dict[str, ServerStatus] = {}
-        for server_name, status in status_map.items():
-            visible_name = self._aggregator.server_display_name(server_name)
-            visible_status[visible_name] = status.model_copy(update={"server_name": visible_name})
-        return visible_status
+        for key, status in status_map.items():
+            status.server_name = self._aggregator.server_display_name(key)
+        return visible_server_status(status_map)
 
     async def attach_mcp_server(
         self,
@@ -2605,6 +2604,36 @@ class McpAgent(ABC, ToolAgent):
         """Describe reachable tools from the in-memory catalog without triggering MCP refreshes."""
         model_tools = (await self._list_cached_tools()).tools
         return self._ptc.tool_surface(model_tools, history=self.message_history)
+
+    async def cached_mcp_tool_context(self) -> dict[str, ToolContextCounts]:
+        """Summarize the local model surface by registry key without advancing disclosure."""
+        surface = await self.cached_tool_surface()
+        catalog = self._aggregator.tool_catalog()
+        runtime = self._ptc.runtime()
+        routes = runtime.catalog.routes if runtime is not None else {}
+        counts = {
+            state.server_name: ToolContextCounts()
+            for state in self._aggregator.get_tool_cache_states()
+        }
+        # Shared tools appear twice; prefer the function's disclosure information.
+        tools = {item.tool.name: item for item in surface.tools}
+        for name, item in tools.items():
+            route = routes.get(name) or self._ptc.alias_route(name)
+            if route is not None and route.origin != "mcp":
+                continue
+            entry = catalog.namespaced_tool(route.name if route else name)
+            if entry is None:
+                continue
+            context = counts.setdefault(entry.server_name, ToolContextCounts())
+            if item.changed:
+                context.changed += 1
+            elif item.seen:
+                context.current += 1
+            elif item.deferred or item.late:
+                context.unseen += 1
+            else:
+                context.upfront += 1
+        return counts
 
     def _displace_local_tool(self, original_name: str, displaced: FunctionTool) -> None:
         card_tool = original_name in self._card_tool_names

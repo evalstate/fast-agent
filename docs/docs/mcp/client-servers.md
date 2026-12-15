@@ -169,12 +169,20 @@ not accept this setting.
 
 - `/mcp list` lists attached servers and configured servers that remain detached.
 - `/mcp status` shows detailed protocol, transport, health, activity, and capability status.
-- `/mcp cache` shows the local tool catalog policy, age, TTL, reuse counts and last decision per server. Opening it does not contact the servers.
+- `/mcp cache` opens the Cache tab in the live UI or shows a local report in text clients. Opening it does not contact the servers.
+- `/mcp cache refresh [server]` fetches fresh tool definitions.
+- `/mcp cache clear [server]` deletes the disk entry only. It doesn't reset the active catalog or what the model has seen.
+- `/mcp cache mode <optimistic|ttl|bypass> [server]` changes the runtime mode. Leaving bypass refreshes the catalog.
 - `/mcp attach <name>` attaches the named configured registry entry.
 - `/mcp connect <target>` connects an ad-hoc target.
 - `/connect <name|target>` attaches a configured name or connects an ad-hoc target.
 - `/mcp disconnect <name>` detaches a server.
 - `/mcp reconnect <name>` reconnects the attached server using its existing target.
+
+For cache actions, omit `[server]` to target all attached servers. The same
+actions remain available under `/tools cache`. If a name matches multiple
+servers, the command lists unambiguous alternatives instead of choosing one.
+Quote the full label, for example `/mcp cache refresh "docs [internal]"`.
 
 In the terminal and ACP, bare `/mcp` is a shortcut for detailed status. Both
 surfaces expose `/mcp list` for inventory and top-level `/connect` for

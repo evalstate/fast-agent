@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from fast_agent.utils.text import strip_to_none
+
+if TYPE_CHECKING:
+    from fast_agent.mcp.definition_tags import ServerToolCacheMode
+
 
 McpTopLevelAction = Literal[
     "list", "status", "cache", "attach", "connect", "disconnect", "reconnect", "discover"
@@ -30,13 +34,52 @@ MCP_SERVER_NAME_ACTIONS: tuple[McpServerNameAction, ...] = (
 MCP_TOP_LEVEL_ACTION_DESCRIPTIONS: dict[str, str] = {
     "list": "List configured and attached MCP servers",
     "status": "Show detailed MCP server status",
-    "cache": "Inspect local MCP tool catalog caches (read-only)",
+    "cache": "Inspect or manage MCP tool catalog caches",
     "attach": "Attach a configured MCP server",
     "connect": "Connect an ad-hoc MCP target",
     "disconnect": "Disconnect an attached MCP server",
     "reconnect": "Reconnect an attached MCP server",
     "discover": "Discover remote MCP servers from websites and ARD registries",
 }
+
+
+_CACHE_CONTROLS = "refresh [<server>]|clear [<server>]|mode <optimistic|ttl|bypass> [<server>]"
+MCP_CACHE_USAGE = f"/mcp cache [{_CACHE_CONTROLS}]"
+TOOLS_CACHE_USAGE = f"/tools cache [status|{_CACHE_CONTROLS}]"
+
+
+@dataclass(frozen=True, slots=True)
+class ToolsCacheQuery:
+    """A tool catalog request shared by /mcp cache, /tools cache and the inspector."""
+
+    subaction: Literal["status", "refresh", "clear", "mode"] = "status"
+    mode: ServerToolCacheMode | None = None
+    server_name: str | None = None
+
+
+def parse_mcp_cache_tokens(
+    tokens: list[str], *, command: Literal["mcp", "tools"] = "mcp"
+) -> ToolsCacheQuery:
+    """Parse tokens starting with 'cache', preserving a quoted server as one target."""
+    args = tokens[1:]
+    if not args or (command == "tools" and len(args) == 1 and args[0].casefold() == "status"):
+        return ToolsCacheQuery()
+
+    usage = MCP_CACHE_USAGE if command == "mcp" else TOOLS_CACHE_USAGE
+    action = args[0].casefold()
+    mode = None
+    targets = args[1:]
+    if action == "mode" and targets:
+        mode = targets.pop(0).casefold()
+        if mode not in ("optimistic", "ttl", "bypass"):
+            raise ValueError(f"Usage: {usage}")
+    elif action not in ("refresh", "clear"):
+        raise ValueError(f"Usage: {usage}")
+
+    # An empty quoted target must not become an all-server mutation.
+    if len(targets) > 1 or (targets and (not targets[0].strip() or targets[0].startswith("-"))):
+        raise ValueError(f"Usage: {usage}")
+    return ToolsCacheQuery(action, mode=mode, server_name=targets[0] if targets else None)
 
 
 @dataclass(frozen=True, slots=True)

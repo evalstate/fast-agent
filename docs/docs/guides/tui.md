@@ -307,10 +307,26 @@ agent’s retained history, including calls inside `exec_sandbox`. For example,
 searching for `hf_job_run` and then running `hf jobs run` via `shell()` counts
 as a search and a shell call, not an MCP tool call. `catalog 15m` shows the age
 of the local catalog snapshot, not a guarantee that the next listing is cached.
-In `/mcp`, select a server and press **i** for the [effective cache policy](../mcp/client-servers.md#tool-catalog-reuse),
-TTL, remaining lifetime, catalog age, reuses, refreshes and last decision.
-Press **a** for tool tag coverage, tagged calls, stale signals and rejections.
-`/mcp cache` shows a read-only overview across servers, even mid-turn.
+The `stale` badge means the catalog has expired or been invalidated, not that
+a previous call reported a stale definition.
+
+Open **`/mcp cache`** or select a server in `/mcp` and tab to **Cache**.
+Use **[** and **]** to switch servers. Opening the tab reads local state only.
+It shows the [effective policy](../mcp/client-servers.md#tool-catalog-reuse),
+catalog age and lifetime, disk entry, reuse counts and tag activity.
+
+**Model context** counts reachable tools. **Current** means the model has the
+current definition, **changed** means it has an older one, and **unseen** means
+the definition hasn't been disclosed in the retained conversation. **Upfront**
+tools are included automatically rather than loaded on demand.
+
+| Key in Cache | Action for the selected server |
+|---|---|
+| **Ctrl+R** | Fetch a fresh catalog. In Connection and Activity this only refreshes status. |
+| **Ctrl+D** | Clear the disk entry without changing the active catalog or model context. |
+| **m** | Choose **t** (TTL), **o** (optimistic), or **b** (bypass). **Esc** cancels. |
+
+During a turn, you can inspect the cache but not change it.
 
 The recording connects to the Hugging Face MCP server as `hf` and inspects its
 `hf_whoami` declaration.

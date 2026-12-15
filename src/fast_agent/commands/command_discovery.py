@@ -12,7 +12,10 @@ from fast_agent.commands.command_catalog import (
     CommandActionSpec,
     get_command_spec,
 )
-from fast_agent.commands.mcp_command_intents import MCP_TOP_LEVEL_ACTION_DESCRIPTIONS
+from fast_agent.commands.mcp_command_intents import (
+    MCP_CACHE_USAGE,
+    MCP_TOP_LEVEL_ACTION_DESCRIPTIONS,
+)
 from fast_agent.commands.metadata_labels import (
     metadata_argument_label,
     metadata_option_label,
@@ -315,11 +318,16 @@ def _mcp_action_payloads() -> list[CommandIndexAction]:
         {
             "name": "cache",
             "summary": MCP_TOP_LEVEL_ACTION_DESCRIPTIONS["cache"],
-            "usage": "/mcp cache",
-            "examples": ["/mcp cache"],
+            "usage": MCP_CACHE_USAGE,
+            "examples": [
+                "/mcp cache",
+                "/mcp cache refresh docs",
+                "/mcp cache clear docs",
+                "/mcp cache mode ttl docs",
+            ],
             "notes": [
-                "Read-only; does not contact servers.",
-                "Use /tools cache to refresh, clear, or change cache mode.",
+                "Without arguments, the local view does not contact servers.",
+                "These controls alias /tools cache. Omit the server to target all attached servers.",
             ],
         },
         {

@@ -106,11 +106,14 @@ def test_render_mcp_action_detail_contains_executable_contract() -> None:
     assert "Run /mcp list" in rendered
 
 
-def test_render_mcp_cache_detail_explains_read_only_view() -> None:
+def test_render_mcp_cache_detail_explains_local_view_and_controls() -> None:
     rendered = render_command_detail_markdown("mcp", "cache", model_facing=True)
 
     assert rendered is not None
-    assert "Usage: `/mcp cache`" in rendered
+    assert "Usage: `/mcp cache [" in rendered
+    assert "/mcp cache refresh docs" in rendered
+    assert "/mcp cache clear docs" in rendered
+    assert "/mcp cache mode ttl docs" in rendered
     assert "does not contact servers" in rendered
     assert "/tools cache" in rendered
 

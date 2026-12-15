@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import stat
 import time
 from types import SimpleNamespace
@@ -111,11 +112,18 @@ class _FakeConnectionManager:
     def __init__(
         self,
         clients: dict[str, _FakePersistentClient],
+        server_configs: dict[str, MCPServerSettings],
         *,
         oauth_active: dict[str, bool] | None = None,
     ) -> None:
         self.running_servers = {
-            name: SimpleNamespace(client=client, is_healthy=lambda: True)
+            name: SimpleNamespace(
+                client=client,
+                is_healthy=lambda: True,
+                server_config=server_configs[name],
+                _initialized_event=SimpleNamespace(is_set=lambda: True),
+                _error_message=None,
+            )
             for name, client in clients.items()
         }
         self._server_oauth_active: dict[str, bool] = dict(oauth_active or {})
@@ -154,7 +162,7 @@ async def _attach_aggregator_with_home(
     )
     agg._persistent_connection_manager = cast(
         "MCPConnectionManager",
-        _FakeConnectionManager(clients, oauth_active=oauth_active),
+        _FakeConnectionManager(clients, server_configs, oauth_active=oauth_active),
     )
     agg.initialized = True
     for name, cfg in server_configs.items():
@@ -739,6 +747,13 @@ async def test_aggregator_oauth_escalation_does_not_hydrate_anonymous_cache(
     assert agg_oauth.get_tool_cache_states()[0].last_event == "attached"
     assert agg_oauth.get_tool_cache_states()[0].tool_tags == {"private_tool": "sha256:p_priv"}
 
+    # Status and clear must use the live OAuth partition, not the configured default.
+    assert await agg_oauth.clear_tool_cache("demo") == ["demo"]
+    oauth_cache = (await agg_oauth.collect_server_status(initialize=False))["demo"].tool_cache
+    anon_cache = (await agg_anon.collect_server_status(initialize=False))["demo"].tool_cache
+    assert oauth_cache and oauth_cache.persisted is False
+    assert anon_cache and anon_cache.persisted is True
+
 
 @pytest.mark.asyncio
 async def test_agent_card_parser_round_trip_and_cli_startup_default_propagation() -> None:
@@ -842,6 +857,166 @@ async def test_non_utf8_cache_file_returns_miss_and_falls_back_to_live(tmp_path:
     )
     assert len(live_client.list_calls) == 1
     assert agg.get_tool_cache_states()[0].last_event == "attached"
+
+
+@pytest.mark.asyncio
+async def test_disk_status_and_clear_do_not_create_missing_cache(tmp_path: Path) -> None:
+    client = _FakePersistentClient(list_responses=[ListToolsResult(tools=[_make_tool("live")])])
+    agg = await _attach_aggregator_with_home(
+        home_dir=tmp_path,
+        server_configs={"demo": MCPServerSettings(name="demo", url="https://example.com/mcp")},
+        clients={"demo": client},
+    )
+
+    cache = (await agg.collect_server_status(initialize=False))["demo"].tool_cache
+    assert cache and cache.persisted is False
+    assert await agg.clear_tool_cache("demo") == []
+    assert not (tmp_path / "cache" / "mcp-tools").exists()
+    assert len(client.list_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_clear_only_removes_disk_entries_and_keeps_active_catalog(tmp_path: Path) -> None:
+    listing = ListToolsResult(tools=[_make_tool("live", primitive_tag="v1")], ttl_ms=60_000)
+    clients = {
+        "saved": _FakePersistentClient(list_responses=[listing]),
+        "memory": _FakePersistentClient(list_responses=[ListToolsResult(tools=[])]),
+    }
+    agg = await _attach_aggregator_with_home(
+        home_dir=tmp_path,
+        server_configs={
+            name: MCPServerSettings(name=name, url=f"https://example.com/{name}")
+            for name in clients
+        },
+        clients=clients,
+    )
+    health = agg.cached_server_status()["saved"].tool_cache
+    assert health and health.persisted is None
+    before = (await agg.collect_server_status(initialize=False))["saved"].tool_cache
+    assert before and before.persisted is True
+    catalog = await agg.list_tools_with_prepared_tags(refresh=False)
+    assert catalog[1]
+
+    assert await agg.clear_tool_cache() == ["saved"]
+    assert await agg.clear_tool_cache("saved") == []
+    after = (await agg.collect_server_status(initialize=False))["saved"].tool_cache
+    assert after and after.persisted is False
+    assert not list((tmp_path / "cache" / "mcp-tools").glob("*.json"))
+    assert await agg.list_tools_with_prepared_tags(refresh=False) == catalog
+    assert all(len(client.list_calls) == 1 for client in clients.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["manual", "automatic", "mode", "subscription"])
+async def test_clear_waits_for_inflight_cache_write(tmp_path: Path, trigger: str) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowRefresh(_FakePersistentClient):
+        async def list_tools(self, **kwargs: Any) -> ListToolsResult:
+            if self.list_calls:
+                started.set()
+                await release.wait()
+            return await super().list_tools(**kwargs)
+
+    client = SlowRefresh(
+        list_responses=[
+            ListToolsResult(tools=[]),
+            ListToolsResult(tools=[_make_tool("new", primitive_tag="v2")], ttl_ms=60_000),
+        ]
+    )
+    agg = await _attach_aggregator_with_home(
+        home_dir=tmp_path,
+        server_configs={"demo": MCPServerSettings(name="demo", url="https://example.com/mcp")},
+        clients={"demo": client},
+    )
+
+    async def refresh() -> None:
+        if trigger == "manual":
+            assert (await agg.refresh_tool_cache("demo"))[0].ok
+        elif trigger == "automatic":
+            client.connection_token = object()
+            await agg.list_tools()
+        elif trigger == "mode":
+            await agg.set_tool_cache_mode("bypass", "demo")
+            await agg.set_tool_cache_mode("ttl", "demo")
+        else:
+            await agg.refresh_subscription_state("demo")
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        tasks.create_task(refresh())
+        await started.wait()
+        # No entry exists until the blocked fetch commits. Clear must wait for it.
+        asyncio.get_running_loop().call_soon(release.set)
+        cleared = await agg.clear_tool_cache("demo")
+
+    assert cleared == ["demo"]
+    assert not list((tmp_path / "cache" / "mcp-tools").glob("*.json"))
+    assert agg.get_tool_cache_states()[0].tool_tags == {"new": "v2"}
+
+
+@pytest.mark.asyncio
+async def test_clear_reports_removed_and_failed_entries_and_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configs = {
+        key: MCPServerSettings(name=key, url=f"https://example.com/{key}")
+        for key in ("first", "blocked", "last")
+    }
+    listing = ListToolsResult(tools=[_make_tool("live", primitive_tag="v1")], ttl_ms=60_000)
+    agg = await _attach_aggregator_with_home(
+        home_dir=tmp_path,
+        server_configs=configs,
+        clients={key: _FakePersistentClient(list_responses=[listing]) for key in configs},
+    )
+    store = DefinitionCacheStore(tmp_path / "cache" / "mcp-tools")
+    blocked = store.lookup_key(configs["blocked"])
+    assert blocked and store.has_entry(blocked)
+    delete = DefinitionCacheStore.delete
+
+    def selective_delete(self: DefinitionCacheStore, key: str) -> bool:
+        if key == blocked:
+            raise PermissionError("read-only cache entry")
+        return delete(self, key)
+
+    monkeypatch.setattr(DefinitionCacheStore, "delete", selective_delete)
+    with pytest.raises(RuntimeError) as exc:
+        await agg.clear_tool_cache()
+    assert "Failed to clear persisted tool cache for 'blocked': read-only cache entry" in str(
+        exc.value
+    )
+    assert "Cleared: first, last" in str(exc.value)
+    assert store.has_entry(blocked)
+    assert len(list(store.cache_dir.glob("*.json"))) == 1
+
+
+@pytest.mark.asyncio
+async def test_mode_reports_partial_success_and_keeps_failed_server_in_bypass(
+    tmp_path: Path,
+) -> None:
+    listing = ListToolsResult(tools=[_make_tool("live")])
+    clients = {
+        "first": _FakePersistentClient(list_responses=[listing]),
+        "offline": _FakePersistentClient(list_responses=[listing, RuntimeError("wire down")]),
+        "last": _FakePersistentClient(list_responses=[listing]),
+    }
+    agg = await _attach_aggregator_with_home(
+        home_dir=tmp_path,
+        server_configs={
+            key: MCPServerSettings(name=key, url=f"https://example.com/{key}") for key in clients
+        },
+        clients=clients,
+    )
+    await agg.set_tool_cache_mode("bypass")
+    with pytest.raises(RuntimeError) as exc:
+        await agg.set_tool_cache_mode("optimistic")
+    assert "offline" in str(exc.value) and "wire down" in str(exc.value)
+    assert "Updated: first, last" in str(exc.value)
+    assert {state.server_name: state.mode for state in agg.get_tool_cache_states()} == {
+        "first": "optimistic",
+        "offline": "bypass",
+        "last": "optimistic",
+    }
 
 
 @pytest.mark.asyncio

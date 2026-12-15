@@ -8,6 +8,7 @@ from pathlib import Path
 from fast_agent.commands.mcp_command_intents import (
     MCP_TOP_LEVEL_ACTIONS,
     is_mcp_server_name_action,
+    parse_mcp_cache_tokens,
     parse_mcp_no_args_tokens,
     parse_mcp_server_name_tokens,
 )
@@ -163,10 +164,11 @@ def _parse_mcp_status_command(tokens: list[str], _remainder: str) -> CommandPayl
 
 
 def _parse_mcp_cache_command(tokens: list[str], _remainder: str) -> CommandPayload:
-    intent = parse_mcp_no_args_tokens(tokens, usage="Usage: /mcp cache")
-    if intent.error:
-        return CommandError(intent.error)
-    return McpCacheCommand()
+    try:
+        argument = parse_mcp_cache_tokens(tokens)
+    except ValueError as exc:
+        return CommandError(str(exc))
+    return McpCacheCommand(argument=argument)
 
 
 _MCP_TOKEN_PARSERS: dict[str, _McpTokenParser] = {

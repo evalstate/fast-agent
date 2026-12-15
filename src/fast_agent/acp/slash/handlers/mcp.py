@@ -13,9 +13,11 @@ from fast_agent.acp.slash.tool_updates import (
 )
 from fast_agent.commands.handlers import mcp_runtime as mcp_runtime_handlers
 from fast_agent.commands.mcp_command_intents import (
+    MCP_CACHE_USAGE,
     MCP_TOP_LEVEL_ACTIONS,
     McpServerNameIntent,
     is_mcp_top_level_action,
+    parse_mcp_cache_tokens,
     parse_mcp_no_args_tokens,
     parse_mcp_server_name_tokens,
 )
@@ -124,7 +126,7 @@ def _mcp_usage_text(heading: str) -> str:
         "Usage:\n"
         "- /mcp list\n"
         "- /mcp status\n"
-        "- /mcp cache\n"
+        f"- {MCP_CACHE_USAGE}\n"
         "- /mcp attach <server_name>\n"
         "- /mcp connect <target> [--name <server>] [--auth <token>] [--timeout <seconds>] "
         "[--protocol auto|modern|legacy] "
@@ -373,10 +375,11 @@ async def _handle_mcp_cache_command(
 ) -> str:
     from fast_agent.commands.handlers.tools import handle_mcp_cache
 
-    intent = parse_mcp_no_args_tokens(tokens, usage="Usage: /mcp cache")
-    if intent.error:
-        return f"{heading}\n\n{intent.error}"
-    outcome = await handle_mcp_cache(ctx, agent_name=handler.current_agent_name)
+    try:
+        argument = parse_mcp_cache_tokens(tokens)
+    except ValueError as exc:
+        return f"{heading}\n\n{exc}"
+    outcome = await handle_mcp_cache(ctx, agent_name=handler.current_agent_name, argument=argument)
     return handler._format_outcome_as_markdown(outcome, "mcp cache", io=io)
 
 

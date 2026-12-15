@@ -929,3 +929,21 @@ def test_changed_ptc_tool_shows_changed_badge_and_signature_in_live_sheet() -> N
         assert "Definition changed since it was shown to the model" in detail_lines
         assert "Signature: not seen in context" not in detail_lines
         assert "Signature: seen in context" not in detail_lines
+
+
+def test_mcp_badge_tracks_current_validity_not_historical_stale_counts() -> None:
+    model = _make_sample_model(hf_stale=True)
+    cache = next(group.cache for group in model.groups if group.key == "hf")
+    assert cache is not None
+    cache.stale_signals = 2
+    sheet = ToolCapabilitySheet(model, intent="explore")
+
+    def badge() -> str:
+        return next(row.meta for row in sheet.frame().rows if row.key == "group:mcp:hf")
+
+    cache.fetched_at = time.monotonic() - 301
+    assert "stale" in badge()
+    cache.fetched_at = time.monotonic()
+    assert "catalog" in badge() and "stale" not in badge()
+    cache.invalidate("tools changed")
+    assert "stale" in badge()

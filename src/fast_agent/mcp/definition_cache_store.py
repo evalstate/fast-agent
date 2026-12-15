@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import stat
 import tempfile
 import time
 from contextlib import suppress
@@ -451,8 +452,21 @@ class DefinitionCacheStore:
                     os.unlink(tmp_path)
             return False
 
-    def delete(self, key: str) -> None:
-        """Delete a cached entry if present; treat missing files as success, raise real I/O errors."""
+    def has_entry(self, key: str) -> bool:
+        """Check file presence without loading the listing or testing its freshness."""
         if not _is_valid_cache_key(key):
-            return
-        self._entry_path(key).unlink(missing_ok=True)
+            return False
+        try:
+            return stat.S_ISREG(self._entry_path(key).stat().st_mode)
+        except FileNotFoundError:
+            return False
+
+    def delete(self, key: str) -> bool:
+        """Return whether an entry was removed; propagate real I/O errors."""
+        if not _is_valid_cache_key(key):
+            return False
+        try:
+            self._entry_path(key).unlink()
+        except FileNotFoundError:
+            return False
+        return True

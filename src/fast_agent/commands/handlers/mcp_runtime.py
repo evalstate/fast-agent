@@ -875,11 +875,17 @@ async def handle_mcp_reconnect(
     manager: McpRuntimeManager,
     agent_name: str,
     server_name: str,
+    attached_keys: tuple[str, ...] | None = None,
 ) -> CommandOutcome:
     outcome = CommandOutcome()
 
     try:
-        attached_servers = await manager.list_attached_mcp_servers(agent_name)
+        # Inspector selections carry registry keys, not the manager's display names.
+        attached_servers = (
+            attached_keys
+            if attached_keys is not None
+            else await manager.list_attached_mcp_servers(agent_name)
+        )
     except Exception as exc:
         outcome.add_message(f"Failed to list attached MCP servers: {exc}", channel="error")
         return outcome

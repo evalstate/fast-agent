@@ -19,12 +19,14 @@ from fast_agent.commands.handlers.tools import (
     render_tool_cache_status,
 )
 from fast_agent.commands.harness import execute_harness_command
+from fast_agent.commands.payload_routes import dispatch_standard_command_payload
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.mcp.definition_tags import (
     ServerToolCacheMode,
     ServerToolCacheState,
     ToolCacheRefreshResult,
 )
+from fast_agent.ui.prompt.parser import parse_special_input
 
 if TYPE_CHECKING:
     from fast_agent.interfaces import AgentProtocol
@@ -130,6 +132,7 @@ def test_render_tool_cache_status_distinguishes_zero_ttl_from_an_expired_timer()
 class _StubAggregator:
     def __init__(self, states: list[ServerToolCacheState]) -> None:
         self._states = {s.server_name: s for s in states}
+        self._persisted = set(self._states)
 
     def get_tool_cache_states(self) -> list[ServerToolCacheState]:
         return list(self._states.values())
@@ -176,8 +179,9 @@ class _StubAggregator:
         for name in targets:
             if name not in self._states:
                 raise ValueError(f"MCP server '{name}' is not attached.")
-            self._states[name].last_event = "cleared"
-            cleared.append(name)
+            if name in self._persisted:
+                self._persisted.remove(name)
+                cleared.append(name)
         return cleared
 
 
@@ -284,13 +288,19 @@ async def test_execute_harness_command_tools_cache_status() -> None:
     assert mcp_rendered.split("\n\n", 1)[1] == rendered.split("\n\n", 1)[1]
     assert "/tools cache refresh|clear|mode" in mcp_rendered
     with pytest.raises(AgentConfigError, match="Invalid /mcp cache arguments"):
-        await execute_harness_command(cast("Any", agent), "/mcp cache clear github")
+        await execute_harness_command(cast("Any", agent), "/mcp cache clear github extra")
 
-    cleared_rendered = await execute_harness_command(
-        cast("Any", agent), "/tools cache clear github"
-    )
+    await execute_harness_command(cast("Any", agent), "/mcp cache mode bypass github")
+    assert state.mode == "bypass"
+    refreshed = await execute_harness_command(cast("Any", agent), "/mcp cache refresh github")
+    assert "github: refreshed (2 tools)" in refreshed
+
+    cleared_rendered = await execute_harness_command(cast("Any", agent), "/mcp cache clear github")
     assert "Cleared persisted tool cache for: github." in cleared_rendered
-    assert state.last_event == "cleared"
+    assert "Active catalog unchanged." in cleared_rendered
+    repeated = await execute_harness_command(cast("Any", agent), "/mcp cache clear github")
+    assert "No persisted tool cache entries to clear." in repeated
+    assert "Cleared" not in repeated
 
 
 def test_parse_tools_cache_clear() -> None:
@@ -308,3 +318,34 @@ def test_render_tool_cache_status_shows_hydrated_last_event() -> None:
     )
     rendered = render_tool_cache_status([state]).plain
     assert "last: hydrated" in rendered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["mcp", "tools"])
+async def test_cache_aliases_preserve_quoted_target_and_reject_empty_target(command: str) -> None:
+    target = ServerToolCacheState(server_name="Docs Team")
+    other = ServerToolCacheState(server_name="other")
+    agent = cast("Any", _StubAgent(_StubAggregator([target, other])))
+    with pytest.raises(AgentConfigError):
+        await execute_harness_command(agent, f'/{command} cache clear ""')
+    result = await execute_harness_command(agent, f'/{command} cache clear "Docs Team"')
+    assert "Cleared persisted tool cache for: Docs Team." in result
+    remaining = await execute_harness_command(agent, f"/{command} cache clear")
+    assert "Cleared persisted tool cache for: other." in remaining
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["mcp", "tools"])
+async def test_standard_cache_dispatch_changes_only_requested_server(command: str) -> None:
+    target = ServerToolCacheState(server_name="Docs Team")
+    other = ServerToolCacheState(server_name="other")
+    agent = _StubAgent(_StubAggregator([target, other]))
+    provider = StaticAgentProvider({"main": cast("AgentProtocol", agent)})
+    ctx = CommandContext(agent_provider=provider, current_agent_name="main", io=_DummyIO())
+    payload = parse_special_input(f'/{command} cache mode bypass "Docs Team"')
+    assert not isinstance(payload, str)
+    outcome = await dispatch_standard_command_payload(
+        payload, context=ctx, prompt_provider=provider, current_agent="main"
+    )
+    assert outcome and outcome.handled
+    assert target.mode == "bypass" and other.mode == "ttl"
