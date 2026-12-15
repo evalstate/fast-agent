@@ -20,7 +20,11 @@ if TYPE_CHECKING:
 ACPConfiguredMCPServer = HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio
 
 
-def convert_acp_mcp_server(server: ACPConfiguredMCPServer) -> MCPServerSettings:
+def convert_acp_mcp_server(
+    server: ACPConfiguredMCPServer,
+    *,
+    cwd: str | None = None,
+) -> MCPServerSettings:
     if isinstance(server, AcpMcpServer):
         raise RequestError.invalid_params({"reason": "ACP-proxied MCP servers are not supported"})
 
@@ -31,6 +35,7 @@ def convert_acp_mcp_server(server: ACPConfiguredMCPServer) -> MCPServerSettings:
             command=server.command,
             args=list(server.args or []),
             env=_env_map(server.env),
+            cwd=cwd,
         )
 
     if isinstance(server, HttpMcpServer):
