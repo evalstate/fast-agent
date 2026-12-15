@@ -900,6 +900,8 @@ async def test_local_status_preserves_runtime_attachment_before_startup(peer: Ca
 
 
 async def test_registry_only_alias_matches_direct_tool_context(peer: CatalogPeer) -> None:
+    from fast_agent.ui.live.sheet_host import KeyEvent
+
     settings = Settings(home=str(peer.home), ptc=ProgrammaticToolCallingSettings(enabled=False))
     registry = ServerRegistry(config=settings)
     registry.register_card(
@@ -916,6 +918,13 @@ async def test_registry_only_alias_matches_direct_tool_context(peer: CatalogPeer
             assert statuses["visible"].server_name == "visible"
             assert statuses["visible"].server_key == "internal"
         assert await agent.cached_mcp_tool_context() == {"internal": ToolContextCounts(upfront=1)}
+        sheet = await _open_live_cache(agent)
+        step = sheet.handle(KeyEvent("tab"))
+        assert step and step.effect
+        await step.effect()
+        frame = sheet.frame()
+        assert frame.title == "mcp · visible"
+        assert len(frame.rows) == 1 and frame.rows[0].label.endswith("ping")
         assert peer.methods == []
 
 
@@ -1080,4 +1089,67 @@ async def test_live_cache_inspector_separates_disk_catalog_and_disclosure(
         assert "mode optimistic" in details()
         assert peer.methods == []
         assert "Revised" in (_changes_block(agent, await agent.send("continue")) or "")
+        assert peer.methods == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="PTC requires POSIX")
+async def test_live_server_tools_are_local_and_handoff_focus_to_staging(peer: CatalogPeer) -> None:
+    from fast_agent.ui.live.command_io import LiveCommandIO, dispatch_live_slash_command
+    from fast_agent.ui.live.model import SessionActivityStore
+    from fast_agent.ui.live.picker_sheets import McpServerSheet, ToolCapabilitySheet
+    from fast_agent.ui.live.sheet_host import KeyEvent, TextEvent
+
+    shared = _tool_def("shared")
+    shared["_meta"] = {"fast_agent": {"ptc": {"expose": "both"}}}
+    peer.tools = [shared, _tool_def("direct"), _tool_def("nested")]
+    async with peer.agent(ptc=True, ptc_search_forced=True, direct_tools=["demo__direct"]) as agent:
+        peer.methods.clear()
+        inspected: list[str] = []
+        focused: list[str] = []
+        shared_badges: list[str] = []
+
+        async def browse(sheet: Any) -> Any:
+            if isinstance(sheet, McpServerSheet):
+                sheet.handle(KeyEvent("enter"))
+                for _ in sheet.frame().tabs:
+                    frame = sheet.frame()
+                    if frame.tabs[frame.active_tab].key == "tools":
+                        break
+                    step = sheet.handle(KeyEvent("tab"))
+                    if step and step.effect:
+                        await step.effect()
+                step = sheet.handle(KeyEvent("ctrl_r"))
+                assert step and step.effect
+                await step.effect()
+                frame = sheet.frame()
+                inspected.extend(row.label for row in frame.rows)
+                shared_badges.extend(row.badge for row in frame.rows if "shared" in row.label)
+                for row in frame.rows:
+                    if "nested" in row.label:
+                        break
+                    sheet.handle(KeyEvent("down"))
+                step = sheet.handle(TextEvent("t"))
+            else:
+                assert isinstance(sheet, ToolCapabilitySheet)
+                frame = sheet.frame()
+                focused.append(frame.rows[frame.cursor].label)
+                step = sheet.handle(KeyEvent("enter"))
+            assert step and step.done
+            return step.result
+
+        store = SessionActivityStore()
+        io = LiveCommandIO(store=store, agent_name=agent.name, run_sheet_callback=browse)
+        result = await dispatch_live_slash_command(
+            "/mcp",
+            prompt_provider=SimpleNamespace(_agent=lambda name: agent),
+            current_agent=agent.name,
+            available_agents=[agent.name],
+            io=io,
+            store=store,
+        )
+        assert len(inspected) == 3
+        assert sorted(label.split("_")[-1] for label in inspected) == ["direct", "nested", "shared"]
+        assert len(shared_badges) == 1 and "sent" in shared_badges[0] and "code" in shared_badges[0]
+        assert len(focused) == 1 and "nested" in focused[0]
+        assert result.tool_staging and result.tool_staging.added == tuple(focused)
         assert peer.methods == []

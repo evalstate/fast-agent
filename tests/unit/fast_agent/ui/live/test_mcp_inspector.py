@@ -1132,3 +1132,157 @@ async def test_cache_reload_error_does_not_replace_mutation_result(mutation_fail
     detail = sheet.frame().detail
     assert detail and any("status offline" in line.plain for line in detail.lines)
     assert not any("disk entry" in line.plain for line in detail.lines)
+
+
+@pytest.mark.asyncio
+async def test_server_tools_are_read_only_and_ignore_late_results() -> None:
+    from fast_agent.ui.tool_capabilities import ToolEntry
+
+    reads: list[str] = []
+    copied: list[str] = []
+
+    async def read_tools(key: str) -> tuple[ToolEntry, ...]:
+        reads.append(key)
+        if key == "empty":
+            return ()
+        if key == "broken":
+            raise RuntimeError("catalog missing")
+        return tuple(
+            ToolEntry(
+                tier="searchable",
+                name=f"{key}__{name}",
+                python_name=name,
+                source=key,
+                description=f"Read {name} from {key}",
+                stub=f"def {name}() -> str: ...",
+                stub_tokens=23,
+                context_tokens=0,
+                seen=False,
+                deferred=True,
+                discovered=True,
+                in_draft=False,
+                call_count=3,
+            )
+            for name in ("first", "second")
+        )
+
+    sheet = McpServerSheet(
+        {
+            "one": ServerStatus(server_name="one", tools_count=2),
+            "two": ServerStatus(server_name="two", server_key="internal", tools_count=2),
+            "empty": ServerStatus(server_name="empty", tools_count=5),
+            "broken": ServerStatus(server_name="broken", tools_count=1),
+            "other": ServerStatus(server_name="other"),
+        },
+        read_tools=read_tools,
+        copy_fn=lambda text, label: (copied.append(text), (True, label))[1],
+        is_turn_active=lambda: True,
+    )
+    sheet.handle(KeyEvent("enter"))
+    assert sheet.frame().tabs[-1].badge == "2"
+    sheet.handle(KeyEvent("tab"))
+    assert not reads
+    first = sheet.handle(KeyEvent("tab"))
+    assert first and first.effect
+    assert sheet.frame().empty_message == "loading…"
+    second = sheet.handle(TextEvent("]"))
+    assert second and second.effect
+    await second.effect()
+    await first.effect()
+    assert reads == ["internal", "one"]
+    frame = sheet.frame()
+    assert frame.tabs[frame.active_tab].key == "tools"
+    assert [r.label for r in frame.rows] == ["first", "second"]
+    assert all(r.marked is None and r.depth == 0 for r in frame.rows)
+    assert frame.rows[0].badge_slot == "state.ok"
+    assert "3" in frame.rows[0].badge
+    assert frame.rows[0].trail == "+23"
+    sheet.handle(KeyEvent("down"))
+    detail = sheet.frame().detail
+    assert detail
+    text = "\n".join(line.plain for line in detail.lines)
+    assert "def second()" in text and "Read second from internal" in text
+    assert "in context" in text and "retained history" in text
+    sheet.handle(KeyEvent("ctrl_y"))
+    assert copied == ["def second() -> str: ..."]
+    step = sheet.handle(KeyEvent("enter"))
+    assert step and not step.done and sheet.frame().detail is None
+    sheet.handle(TextEvent(" "))
+    assert sheet.frame().detail is not None
+    step = sheet.handle(TextEvent("t"))
+    assert step and step.result == "/tools"
+
+    for expected in ("no tools", "catalog missing"):
+        step = sheet.handle(TextEvent("]"))
+        assert step and step.effect
+        await step.effect()
+        frame = sheet.frame()
+        assert not frame.rows and expected in frame.empty_message
+        assert frame.detail is None
+        if expected == "no tools":
+            assert frame.tabs[frame.active_tab].badge == "0"
+    sheet.handle(TextEvent("]"))
+    frame = sheet.frame()
+    assert frame.tabs[frame.active_tab].key == "connection"
+    assert "tools" not in {tab.key for tab in frame.tabs}
+
+
+@pytest.mark.asyncio
+async def test_server_tools_keep_selection_during_refresh_and_reconnect() -> None:
+    from fast_agent.ui.tool_capabilities import ToolEntry
+
+    names = ["first", "second", "third"]
+    statuses = {"docs": ServerStatus(server_name="docs", tools_count=len(names))}
+
+    async def read_tools(key: str) -> tuple[ToolEntry, ...]:
+        return tuple(
+            ToolEntry(
+                tier="sent",
+                name=name,
+                python_name=None,
+                source=key,
+                description="",
+                stub=name,
+                stub_tokens=0,
+                context_tokens=10,
+                seen=False,
+                deferred=False,
+                discovered=False,
+                in_draft=False,
+            )
+            for name in names
+        )
+
+    async def reconnect(key: str) -> None:
+        names.reverse()
+
+    async def refresh_status() -> dict[str, ServerStatus]:
+        return statuses
+
+    sheet = McpServerSheet(
+        statuses, read_tools=read_tools, reconnect_server=reconnect, refresh_status=refresh_status
+    )
+    sheet.handle(KeyEvent("enter"))
+    sheet.handle(KeyEvent("tab"))
+    step = sheet.handle(KeyEvent("tab"))
+    assert step and step.effect
+    await step.effect()
+    sheet.handle(KeyEvent("end"))
+
+    def selected() -> str:
+        frame = sheet.frame()
+        assert frame.cursor >= 0
+        return frame.rows[frame.cursor].label
+
+    assert selected() == "third"
+    step = sheet.handle(KeyEvent("ctrl_r"))
+    assert step and step.effect
+    # The host redraws before the effect runs. Keep the previous snapshot visible.
+    assert selected() == "third"
+    await step.effect()
+    assert selected() == "third"
+
+    step = sheet.handle(TextEvent("r"))
+    assert step and step.effect
+    await step.effect()
+    assert selected() == "third" and sheet.frame().cursor == 0

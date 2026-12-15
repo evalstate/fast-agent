@@ -139,7 +139,7 @@ from fast_agent.tools.image_gen import (
 from fast_agent.tools.mcp_skills_tool import McpSkillsToolRuntime
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
 from fast_agent.tools.tasks_tool import TasksToolRuntime
-from fast_agent.tools.tool_surface import ToolContextCounts, ToolSurface
+from fast_agent.tools.tool_surface import SurfaceTool, ToolContextCounts, ToolSurface
 from fast_agent.types import (
     PromptMessageExtended,
     RequestParams,
@@ -2605,34 +2605,47 @@ class McpAgent(ABC, ToolAgent):
         model_tools = (await self._list_cached_tools()).tools
         return self._ptc.tool_surface(model_tools, history=self.message_history)
 
-    async def cached_mcp_tool_context(self) -> dict[str, ToolContextCounts]:
-        """Summarize the local model surface by registry key without advancing disclosure."""
+    async def cached_mcp_tool_surfaces(self) -> dict[str, ToolSurface]:
+        """Group reachable MCP tools by registry key, resolving aliases without discovery."""
         surface = await self.cached_tool_surface()
         catalog = self._aggregator.tool_catalog()
         runtime = self._ptc.runtime()
         routes = runtime.catalog.routes if runtime is not None else {}
-        counts = {
-            state.server_name: ToolContextCounts()
-            for state in self._aggregator.get_tool_cache_states()
-        }
-        # Shared tools appear twice; prefer the function's disclosure information.
-        tools = {item.tool.name: item for item in surface.tools}
-        for name, item in tools.items():
+        grouped: dict[str, list[SurfaceTool]] = {}
+        for item in surface.tools:
+            name = item.tool.name
             route = routes.get(name) or self._ptc.alias_route(name)
             if route is not None and route.origin != "mcp":
                 continue
             entry = catalog.namespaced_tool(route.name if route else name)
             if entry is None:
                 continue
-            context = counts.setdefault(entry.server_name, ToolContextCounts())
-            if item.changed:
-                context.changed += 1
-            elif item.seen:
-                context.current += 1
-            elif item.deferred or item.late:
-                context.unseen += 1
-            else:
-                context.upfront += 1
+            grouped.setdefault(entry.server_name, []).append(item)
+        return {
+            key: ToolSurface(tools=tuple(items), programmatic=surface.programmatic)
+            for key, items in grouped.items()
+        }
+
+    async def cached_mcp_tool_context(self) -> dict[str, ToolContextCounts]:
+        """Summarize the local model surface by registry key without advancing disclosure."""
+        surfaces = await self.cached_mcp_tool_surfaces()
+        counts = {
+            state.server_name: ToolContextCounts()
+            for state in self._aggregator.get_tool_cache_states()
+        }
+        for key, surface in surfaces.items():
+            context = counts.setdefault(key, ToolContextCounts())
+            # Count shared tools once, preferring the function's disclosure information.
+            tools = {item.tool.name: item for item in surface.tools}
+            for item in tools.values():
+                if item.changed:
+                    context.changed += 1
+                elif item.seen:
+                    context.current += 1
+                elif item.deferred or item.late:
+                    context.unseen += 1
+                else:
+                    context.upfront += 1
         return counts
 
     def _displace_local_tool(self, original_name: str, displaced: FunctionTool) -> None:

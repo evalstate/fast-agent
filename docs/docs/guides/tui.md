@@ -310,6 +310,13 @@ of the local catalog snapshot, not a guarantee that the next listing is cached.
 The `stale` badge means the catalog has expired or been invalidated, not that
 a previous call reported a stale definition.
 
+To inspect one server, open `/mcp`, select the server and tab to **Tools**.
+This read-only list shows tools available to the agent from the local catalog.
+A **sent + code** badge means the model can call the tool both directly and
+from code. Use **[** and **]** to switch servers, **Enter** to toggle details,
+or **t** to open `/tools` at the selected tool. **Ctrl+R** rereads local state
+and keeps your selection; use **Cache** to refresh the catalog from the server.
+
 Open **`/mcp cache`** or select a server in `/mcp` and tab to **Cache**.
 Use **[** and **]** to switch servers. Opening the tab reads local state only.
 It shows the [effective policy](../mcp/client-servers.md#tool-catalog-reuse),

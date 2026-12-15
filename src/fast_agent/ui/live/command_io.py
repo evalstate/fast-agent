@@ -13,7 +13,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import redirect_stderr, suppress
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -138,7 +138,7 @@ if TYPE_CHECKING:
     from fast_agent.ui.live.composer_sheets import QueueSheet
     from fast_agent.ui.live.picker_sheets import ToolCapabilitySheet
     from fast_agent.ui.live.skill_sheet import SkillCapabilitySheet
-    from fast_agent.ui.tool_capabilities import ToolStagingResult
+    from fast_agent.ui.tool_capabilities import ToolEntry, ToolStagingResult
 
 
 def parse_elicitation_schema(
@@ -1178,6 +1178,33 @@ async def _handle_live_mcp_status(
                             return txt
                     return f"reconnected {srv}"
 
+                has_surfaces = callable(getattr(agent_obj, "cached_mcp_tool_surfaces", None))
+                store = context.io.store
+
+                async def _read_tools(srv: str) -> tuple[ToolEntry, ...]:
+                    from fast_agent.commands.tool_summaries import build_tools_listing
+                    from fast_agent.ui.tool_capabilities import build_tool_capability_model
+
+                    surface = (await agent_obj.cached_mcp_tool_surfaces()).get(srv)
+                    if surface is None:
+                        return ()
+                    listing = build_tools_listing(agent_obj, surface)
+                    model = build_tool_capability_model(
+                        listing,
+                        surface,
+                        discovered=store.discovered_tools if store is not None else (),
+                    )
+                    # Keep the function signature and staging target for shared tools,
+                    # but also show why the model receives the direct tool.
+                    direct = {e.name: e for e in model.entries if e.tier == "sent"}
+                    functions = [e for e in model.entries if e.tier in ("callable", "searchable")]
+                    for index, entry in enumerate(functions):
+                        if sent := direct.pop(entry.name, None):
+                            functions[index] = replace(
+                                entry, direct_reason=sent.direct_reason or "sent to model"
+                            )
+                    return (*direct.values(), *functions)
+
                 list_prompts_fn: Callable[[str], Awaitable[Sequence[Any]]] | None = None
                 if callable(getattr(agent_obj, "list_prompts", None)):
 
@@ -1250,6 +1277,7 @@ async def _handle_live_mcp_status(
                     reconnect_server=_reconnect,
                     cache_action=_cache_action if agg is not None else None,
                     read_context=getattr(agent_obj, "cached_mcp_tool_context", None),
+                    read_tools=_read_tools if has_surfaces else None,
                     list_prompts=list_prompts_fn,
                     list_resources=list_resources_fn,
                     template_expected=tmpl_expected,
@@ -1258,6 +1286,17 @@ async def _handle_live_mcp_status(
                 if open_cache:
                     await sheet.open_cache()
                 followup = await context.io.run_sheet(sheet)
+                if (
+                    followup == "/tools"
+                    and extra_meta is not None
+                    and (tool := sheet.current_tool())
+                ):
+                    tools = await build_live_tool_capability_sheet(
+                        prompt_provider, agent_name, store=store, is_turn_active=turn_active_fn
+                    )
+                    if tools is not None:
+                        tools.focus_tool(tool)
+                        return await _run_live_tool_sheet(context.io, tools, extra_meta)
                 if isinstance(followup, str) and followup.startswith("@print:"):
                     if turn_active_fn():
                         return _defer_active_turn_outcome()
@@ -2611,6 +2650,21 @@ async def build_live_tool_capability_sheet(
     return ToolCapabilitySheet(model, **sheet_kwargs)
 
 
+async def _run_live_tool_sheet(
+    io: LiveCommandIO, sheet: ToolCapabilitySheet, meta: dict[str, Any]
+) -> CommandOutcome:
+    from fast_agent.ui.tool_capabilities import ToolStagingResult
+
+    res = await io.run_sheet(sheet)
+    outcome = CommandOutcome()
+    if isinstance(res, ToolStagingResult) and (res.added or res.removed):
+        meta["tool_staging"] = res
+        toast = format_tool_staging_toast(res)
+        if toast:
+            outcome.add_message(toast, channel="info", right_info="tools")
+    return outcome
+
+
 async def _live_list_tools(payload: ListToolsCommand, args: _LiveDispatchArgs) -> CommandOutcome:
     from fast_agent.commands.handlers import tools as tools_handlers
 
@@ -2620,8 +2674,6 @@ async def _live_list_tools(payload: ListToolsCommand, args: _LiveDispatchArgs) -
         and isinstance(args.context.io, LiveCommandIO)
         and args.context.io.has_sheet_host
     ):
-        from fast_agent.ui.tool_capabilities import ToolStagingResult
-
         intent: Literal["explore", "stage"] = "stage" if arg == "select" else "explore"
         sheet = await build_live_tool_capability_sheet(
             args.prompt_provider,
@@ -2631,14 +2683,7 @@ async def _live_list_tools(payload: ListToolsCommand, args: _LiveDispatchArgs) -
             is_turn_active=args.is_turn_active_fn,
         )
         if sheet is not None:
-            res = await args.context.io.run_sheet(sheet)
-            outcome = CommandOutcome()
-            if isinstance(res, ToolStagingResult) and (res.added or res.removed):
-                args.meta["tool_staging"] = res
-                toast = format_tool_staging_toast(res)
-                if toast:
-                    outcome.add_message(toast, channel="info", right_info="tools")
-            return outcome
+            return await _run_live_tool_sheet(args.context.io, sheet, args.meta)
     if args.is_turn_active_fn():
         return _defer_active_turn_outcome()
     out = await tools_handlers.handle_list_tools(
