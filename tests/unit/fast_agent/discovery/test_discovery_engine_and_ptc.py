@@ -917,9 +917,7 @@ async def test_multi_remote_server_card_and_expanded_index_suppression(origin):
     snap = await inspect_site(base, policy=_POLICY)
     # Expanded index.json container must not appear as a fake skill or doc row.
     assert [r.name for r in snap.resources if r.kind == "skill"] == ["weather"]
-    assert all(
-        "index.json" not in (r.artifact.url or "") for r in snap.resources
-    )
+    assert all("index.json" not in (r.artifact.url or "") for r in snap.resources)
 
     mcps = [r for r in snap.resources if r.kind == "mcp"]
     assert [r.name for r in mcps] == [

@@ -731,6 +731,7 @@ async def test_list_prompts_does_not_cache_transient_list_failure() -> None:
             method_args=None,
             error_factory=None,
             progress_callback=None,
+            prepared_tags=None,
         ):
             del operation_type, operation_name, method_args, progress_callback
             assert server_name == "alpha"

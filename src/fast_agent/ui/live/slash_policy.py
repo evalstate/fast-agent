@@ -49,9 +49,7 @@ _IMMEDIATE_SUBCOMMANDS: dict[str, frozenset[str]] = {
 
 _SKILLS_BARE_ONLY_SUBS: frozenset[str] = frozenset({"", "list", "registry", "source"})
 _SKILLS_HELP_TOKENS: frozenset[str] = frozenset({"help", "--help", "-h", "?"})
-_DISCOVER_DEFERRED_SUBS: frozenset[str] = frozenset(
-    {"tools", "allow", "help", "--help", "-h", "?"}
-)
+_DISCOVER_DEFERRED_SUBS: frozenset[str] = frozenset({"tools", "allow", "help", "--help", "-h", "?"})
 
 
 def normalize_live_command_input(raw_text: str) -> str:

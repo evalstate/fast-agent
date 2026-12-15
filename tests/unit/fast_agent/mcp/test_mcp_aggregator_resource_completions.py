@@ -52,6 +52,7 @@ async def test_list_resource_templates_uses_server_execution() -> None:
             method_args=None,
             error_factory=None,
             progress_callback=None,
+            prepared_tags=None,
         ):
             del operation_type, operation_name, method_args, error_factory, progress_callback
             assert method_name == "list_resource_templates"
@@ -110,6 +111,7 @@ async def test_complete_resource_argument_passes_through_completion_values() -> 
             method_args=None,
             error_factory=None,
             progress_callback=None,
+            prepared_tags=None,
         ):
             del (
                 server_name,
@@ -155,6 +157,7 @@ async def test_failed_resource_read_emits_error_completion(monkeypatch, result) 
             method_args=None,
             error_factory=None,
             progress_callback=None,
+            prepared_tags=None,
         ):
             del (
                 server_name,
@@ -216,6 +219,7 @@ async def test_skills_extension_routes_requests_to_the_named_server() -> None:
             method_args=None,
             error_factory=None,
             progress_callback=None,
+            prepared_tags=None,
         ):
             del error_factory, progress_callback
             calls.append((server_name, operation_type, method_name, method_args))
@@ -349,6 +353,7 @@ async def test_directory_requires_explicit_true_and_preserves_cursor(settings) -
             method_args=None,
             error_factory=None,
             progress_callback=None,
+            prepared_tags=None,
         ):
             assert settings.get("directoryRead") is True
             assert server_name == "demo"

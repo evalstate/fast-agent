@@ -21,7 +21,7 @@ from fast_agent.net.policy import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from fast_agent.config.settings import Settings
+    from fast_agent.config import Settings
 
 DEFAULT_DISCOVERY_START_URL = "https://huggingface.co"
 DEFAULT_HF_DISCOVER_BASE_URL = "https://huggingface-hf-discover.hf.space"

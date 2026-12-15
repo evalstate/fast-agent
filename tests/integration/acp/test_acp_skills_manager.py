@@ -207,7 +207,10 @@ async def test_skills_help_shows_usage(tmp_path: Path) -> None:
     with settings_from(_write_config(tmp_path)):
         response = await _handler().execute_command("skills", "--help")
 
-    assert "Usage: /skills [list|available|search|add|remove|update|registry|help]" in response
+    assert (
+        "Usage: /skills [list|available|search|discover|add|remove|update|registry|help]"
+        in response
+    )
 
 
 @pytest.mark.integration

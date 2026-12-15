@@ -118,7 +118,9 @@ def test_skills_override_section_preserves_first_source_order(tmp_path: Path) ->
 async def test_handle_skills_accepts_help_alias() -> None:
     message = await handle_skills(cast("SlashCommandHandler", None), "--help")
 
-    assert "Usage: /skills [list|available|search|discover|add|remove|update|registry|help]" in message
+    assert (
+        "Usage: /skills [list|available|search|discover|add|remove|update|registry|help]" in message
+    )
     assert "- /skills registry" in message
 
 
@@ -349,12 +351,16 @@ async def test_skills_remove_and_update_preserve_acp_slash_options(tmp_path: Pat
     parse_error = await handle_skills(handler, "update --skills-dir")
     assert parse_error == "# skills update\n\nMissing value for --skills-dir"
 
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("command", "argument", "kind"), [
-    ("discover", "example.test weather", None),
-    ("skills", "discover example.test weather", "skill"),
-    ("mcp", "discover example.test weather", "mcp"),
-])
+@pytest.mark.parametrize(
+    ("command", "argument", "kind"),
+    [
+        ("discover", "example.test weather", None),
+        ("skills", "discover example.test weather", "skill"),
+        ("mcp", "discover example.test weather", "mcp"),
+    ],
+)
 async def test_acp_discovery_routes_use_configured_authority(
     monkeypatch: pytest.MonkeyPatch, command: str, argument: str, kind: str | None
 ) -> None:

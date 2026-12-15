@@ -7,8 +7,6 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from mcp.client.caching import MAX_TTL_MS
-
 from fast_agent.mcp.server_declaration import DEFAULT_ZERO_TTL_POLICY
 
 if TYPE_CHECKING:
@@ -77,6 +75,9 @@ class ServerToolCacheState:
     def expires_at(self) -> float | None:
         if self.fetched_at is None or not self.ttl_ms:
             return None
+        # The startup composer imports tag helpers before the MCP client is needed.
+        from mcp.client.caching import MAX_TTL_MS
+
         return self.fetched_at + min(self.ttl_ms, MAX_TTL_MS) / 1000
 
     @property

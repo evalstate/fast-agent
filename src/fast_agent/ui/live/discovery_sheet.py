@@ -1087,9 +1087,7 @@ class DiscoverySheet(FilterListNavMixin):
                     and len(top_items) > _ALL_TAB_SECTION_CAP_THRESHOLD
                     and key not in page.expanded_sections
                 )
-                visible_top = (
-                    top_items[:_ALL_TAB_SECTION_PREVIEW] if cap_overview else top_items
-                )
+                visible_top = top_items[:_ALL_TAB_SECTION_PREVIEW] if cap_overview else top_items
                 for r in visible_top:
                     children = children_by_parent.get(r.resource_id, [])
                     card_fold_key = f"card:{r.resource_id}" if children else ""
@@ -1194,11 +1192,7 @@ class DiscoverySheet(FilterListNavMixin):
     ) -> list[_Node]:
         target = search.target
         has_ext_trail = not target.first_party and bool(target.host)
-        title = (
-            "ARD Search"
-            if has_ext_trail
-            else f"ARD Search · {target.host or target.display}"
-        )
+        title = "ARD Search" if has_ext_trail else f"ARD Search · {target.host or target.display}"
         nodes = [
             _Node(
                 key=f"search:{target.url}",
@@ -1488,16 +1482,10 @@ class DiscoverySheet(FilterListNavMixin):
                 ext_badge = ""
             else:
                 ext_badge = (
-                    "↗"
-                    if host and host == row_label.lower()
-                    else (f"↗ {host}" if host else "↗")
+                    "↗" if host and host == row_label.lower() else (f"↗ {host}" if host else "↗")
                 )
             badge, badge_slot = (ext_badge, "muted")
-        state_glyph = (
-            glyphs.idle
-            if is_connecting
-            else (glyphs.done_dot if state else "")
-        )
+        state_glyph = glyphs.idle if is_connecting else (glyphs.done_dot if state else "")
         state_slot = (
             ("role.system" if pending and pending.auth_url else "muted")
             if is_connecting
@@ -1593,9 +1581,7 @@ class DiscoverySheet(FilterListNavMixin):
                     row_t.append(f" — {preset.description}", style=muted)
                     lines.append(row_t)
                 lines.append(Text(""))
-                lines.append(
-                    Text("⏎ / space fold · g enter any custom URL", style=muted)
-                )
+                lines.append(Text("⏎ / space fold · g enter any custom URL", style=muted))
             elif node.role == "search":
                 detail_meta = "ARD /search"
                 search = self._active_search()
@@ -1741,9 +1727,7 @@ class DiscoverySheet(FilterListNavMixin):
             lines.append(_kv("state", state, slot="state.ok_tick"))
         if node.children:
             lines.append(Text(""))
-            lines.append(
-                Text(f"additional endpoints ({len(node.children)}):", style=muted)
-            )
+            lines.append(Text(f"additional endpoints ({len(node.children)}):", style=muted))
             lines.extend(self._preview_bullet_lines(node.children, limit=8))
         for diag in res.diagnostics:
             lines.append(_kv(diag.level, diag.message, slot="state.warn_dim"))
@@ -1799,9 +1783,7 @@ class DiscoverySheet(FilterListNavMixin):
         page = self._top_page()
         return page.kind == "registry" or (page is self._root and self._scope != "site")
 
-    def _should_enter_trigger_search(
-        self, nodes: Sequence[_Node], node: _Node | None
-    ) -> bool:
+    def _should_enter_trigger_search(self, nodes: Sequence[_Node], node: _Node | None) -> bool:
         search = self._active_search()
         query = self._query.strip()
         if (
@@ -2515,9 +2497,7 @@ class DiscoverySheet(FilterListNavMixin):
         if opened:
             self._set_status(f"opened {label} in browser")
         else:
-            self._set_status(
-                "could not open browser — press ctrl+y to copy link", "warning"
-            )
+            self._set_status("could not open browser — press ctrl+y to copy link", "warning")
         return SheetStep()
 
     def _try_deliver_oauth_paste(
@@ -3080,9 +3060,7 @@ class DiscoverySheet(FilterListNavMixin):
                     elif node is not None and node.role == "more_sec":
                         self._expand_more_section(node)
                     elif node is not None and node.fold_key:
-                        self._top_page().unfolded_cards.symmetric_difference_update(
-                            {node.fold_key}
-                        )
+                        self._top_page().unfolded_cards.symmetric_difference_update({node.fold_key})
                     else:
                         self._show_detail = not self._show_detail
                     continue
@@ -3129,9 +3107,7 @@ class DiscoverySheet(FilterListNavMixin):
             return self._on_query_changed() if mutated else SheetStep()
         if name == "ctrl_o":
             if self._pending_connect is not None and self._pending_connect.auth_url:
-                return self._open_url(
-                    self._pending_connect.auth_url, "OAuth authorization link"
-                )
+                return self._open_url(self._pending_connect.auth_url, "OAuth authorization link")
             cur = self._current_node(nodes)
             if cur is not None and cur.resource is not None:
                 res = cur.resource
@@ -3144,9 +3120,7 @@ class DiscoverySheet(FilterListNavMixin):
             return SheetStep()
         if name == "ctrl_y":
             if self._pending_connect is not None and self._pending_connect.auth_url:
-                return self._copy(
-                    self._pending_connect.auth_url, "OAuth authorization URL"
-                )
+                return self._copy(self._pending_connect.auth_url, "OAuth authorization URL")
             cur = self._current_node(nodes)
             if cur is not None and cur.resource is not None:
                 res = cur.resource

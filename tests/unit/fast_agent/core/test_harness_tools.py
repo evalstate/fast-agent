@@ -250,7 +250,10 @@ async def test_harness_tools_install_execute_and_disable() -> None:
     skills_help_text = get_text(skills_help.content[0])
     assert not skills_help.is_error
     assert skills_help_text is not None
-    assert "/skills \\[list|available|search|discover|add|remove|update|registry|help\\]" in skills_help_text
+    assert (
+        "/skills \\[list|available|search|discover|add|remove|update|registry|help\\]"
+        in skills_help_text
+    )
 
     assert not set_harness_tools(agent, False)
     assert not harness_tools_enabled(agent)

@@ -168,7 +168,8 @@ def _outcome_ok(outcome: CommandOutcome) -> tuple[bool, str, int | None]:
     texts = [
         m.plain_text().strip()
         for m in outcome.messages
-        if m.plain_text().strip() and not m.plain_text().strip().startswith("OAuth authorization link:")
+        if m.plain_text().strip()
+        and not m.plain_text().strip().startswith("OAuth authorization link:")
     ]
     errors = [
         m.plain_text().strip() for m in outcome.messages if m.channel == "error" and m.plain_text()

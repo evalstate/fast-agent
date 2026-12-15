@@ -257,7 +257,7 @@ def test_plugin_offer_skips_superseded_discover_plugin(tmp_path: Path) -> None:
         plugin_roots=[tmp_path / "plugins"],
         marketplace_url="https://example.com/marketplace.json",
         fetch_payload=lambda _url: marketplace_payload,
-        confirm=lambda prompt: (prompts.append(prompt) or False),
+        confirm=lambda prompt: prompts.append(prompt) or False,
         echo=echoes.append,
         now=1000.0,
     )
@@ -286,7 +286,7 @@ def test_plugin_offer_skips_prompt_when_only_discover_is_in_bundle(tmp_path: Pat
         plugin_roots=[tmp_path / "plugins"],
         marketplace_url="https://example.com/marketplace.json",
         fetch_payload=lambda _url: marketplace_payload,
-        confirm=lambda prompt: (prompts.append(prompt) or True),
+        confirm=lambda prompt: prompts.append(prompt) or True,
         echo=lambda _msg: None,
         now=1000.0,
     )
@@ -398,7 +398,9 @@ def test_cli_discover_json_mode_and_options_forwarding(monkeypatch: pytest.Monke
 def test_cli_discover_markdown_mode_and_empty_results_exit_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    empty_snapshot = DiscoverySnapshot(mode="search", target="https://registry.example/search", query="nothing")
+    empty_snapshot = DiscoverySnapshot(
+        mode="search", target="https://registry.example/search", query="nothing"
+    )
 
     async def _fake_execute(
         options: DiscoverCommandOptions,

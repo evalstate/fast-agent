@@ -140,9 +140,7 @@ def _auth_hint(card: Mapping[str, Any]) -> AuthHint:
                     continue
                 name_low = _text(h.get("name")).lower()
                 desc_low = _text(h.get("description")).lower()
-                explicit_optional = (
-                    h.get("isRequired") is False or h.get("is_required") is False
-                )
+                explicit_optional = h.get("isRequired") is False or h.get("is_required") is False
                 required = h.get("isRequired") is True or h.get("is_required") is True
                 secret = bool(h.get("isSecret") or h.get("is_secret"))
                 if secret or "key" in name_low or name_low == "authorization":
@@ -668,7 +666,9 @@ def _expand_mcp_card_items(
     origin_types: dict[str, list[str]] = {}
     for url, r in resolved_pairs:
         origin = normalize_http_origin(url)
-        origin_types.setdefault(origin, []).append(_text(r.get("type")).lower() or "streamable-http")
+        origin_types.setdefault(origin, []).append(
+            _text(r.get("type")).lower() or "streamable-http"
+        )
     dual_origins = {
         origin
         for origin, types in origin_types.items()
@@ -774,9 +774,9 @@ def _merge(left: DiscoveredResource, right: DiscoveredResource) -> DiscoveredRes
             expected_name=a.expected_name or b.expected_name,
         )
         merged_meta = {**(left.metadata or {}), **(right.metadata or {})} or None
-        right_has_card_detail = any(s.kind in {"mcp_card", "a2a_card"} for s in right.sources) and not any(
-            s.kind in {"mcp_card", "a2a_card"} for s in left.sources
-        )
+        right_has_card_detail = any(
+            s.kind in {"mcp_card", "a2a_card"} for s in right.sources
+        ) and not any(s.kind in {"mcp_card", "a2a_card"} for s in left.sources)
         desc = (
             (right.description or left.description)
             if right_has_card_detail
@@ -793,7 +793,11 @@ def _merge(left: DiscoveredResource, right: DiscoveredResource) -> DiscoveredRes
             auth_hint=left.auth_hint if left.auth_hint != "none" else right.auth_hint,
             metadata=merged_meta,
         )
-    merged_winner_meta = {**(left.metadata or {}), **(right.metadata or {}), **(winner.metadata or {})} or None
+    merged_winner_meta = {
+        **(left.metadata or {}),
+        **(right.metadata or {}),
+        **(winner.metadata or {}),
+    } or None
     return replace(
         winner,
         metadata=merged_winner_meta,
