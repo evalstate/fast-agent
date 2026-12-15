@@ -1,6 +1,6 @@
 """Count JSON-RPC requests after both fast-agent and SDK caching.
 
-The HTTP peer has one tool, no app resources and no subscriptions. A passthrough
+The HTTP peer has no app resources or subscriptions. A passthrough
 tool turn makes two model requests (call, then answer) and executes one tool.
 """
 
@@ -49,11 +49,11 @@ class CatalogPeer:
         self.home = home
         self.ttl_ms: int | None = 60_000
         self.tag: str | None = None
-        self.list_tag: str | None = None
         self.tool_name = "ping"
         self.tools: list[dict[str, Any]] | None = None
         self.stale_behavior: Literal["accepted", "rejected", "ignore"] = "accepted"
         self.fail_next_list = False
+        self.stale_input_round = False
         self.output_schema: dict[str, Any] | None = None
         self.structured_content: dict[str, Any] | None = None
         self.methods: list[str] = []
@@ -64,16 +64,17 @@ class CatalogPeer:
     def call_tags(self) -> list[str | None]:
         return [p.get("_meta", {}).get(PRIMITIVE_TAG) for p in self.calls]
 
-    @property
-    def known_tags(self) -> list[dict[str, str] | None]:
-        return [p.get("_meta", {}).get("io.modelcontextprotocol/knownTags") for p in self.calls]
-
     async def __call__(self, request: httpx2.Request) -> httpx2.Response:
         if request.method != "POST":
             return httpx2.Response(405)
         payload = json.loads(request.content)
         method = payload["method"]
         self.methods.append(method)
+        meta = payload.get("params", {}).get("_meta", {})
+        assert "io.modelcontextprotocol/knownTags" not in meta
+        if method != "tools/call":
+            assert PRIMITIVE_TAG not in meta
+            assert "Mcp-Primitive-Tag" not in request.headers
         if method == "notifications/initialized":
             return httpx2.Response(202)
 
@@ -103,11 +104,8 @@ class CatalogPeer:
                     self.fail_next_list = False
                     error = {"code": -32603, "message": "Catalog temporarily unavailable"}
                     return httpx2.Response(200, json={**envelope, "error": error})
-                list_tag = self.list_tag or (f"list-{self.tag}" if self.tag else None)
                 if self.tools is not None:
                     result["tools"] = [dict(t) for t in self.tools]
-                    if list_tag:
-                        result["_meta"] = {"io.modelcontextprotocol/tag": list_tag}
                 else:
                     tool: dict[str, Any] = {
                         "name": self.tool_name,
@@ -119,8 +117,7 @@ class CatalogPeer:
                     if self.output_schema:
                         tool["outputSchema"] = self.output_schema
                     if self.tag:
-                        # Current experimental list and primitive tags, not the proposed wire format.
-                        result["_meta"] = {"io.modelcontextprotocol/tag": list_tag}
+                        # Prototype substitute for the proposed top-level Tool.tag.
                         tool["_meta"] = {PRIMITIVE_TAG: self.tag}
                     result["tools"] = [tool]
             case "tools/call":
@@ -134,18 +131,20 @@ class CatalogPeer:
                     expected_tag = self.tag
                 self.calls.append(params)
                 self.call_headers.append(request.headers)
-                tag = params.get("_meta", {}).get(PRIMITIVE_TAG)
-                list_tag = self.list_tag or (f"list-{self.tag}" if self.tag else None)
+                tag = meta.get(PRIMITIVE_TAG)
+                assert request.headers.get_list("Mcp-Primitive-Tag") == ([tag] if tag else [])
+                if self.stale_input_round and "requestState" not in params:
+                    result = {
+                        "resultType": "input_required",
+                        "requestState": "resume",
+                        "_meta": {"io.modelcontextprotocol/stale": True},
+                    }
+                    return httpx2.Response(200, json={**envelope, "result": result})
                 if tag != expected_tag and self.stale_behavior != "ignore":
-                    stale = {"tools/list": list_tag}
                     if self.stale_behavior == "rejected":
-                        error = {
-                            "code": -32987,
-                            "message": "Stale definitions",
-                            "data": {"staleTags": stale},
-                        }
-                        return httpx2.Response(200, json={**envelope, "error": error})
-                    result["_meta"] = {"io.modelcontextprotocol/staleTags": stale}
+                        error = {"code": -32030, "message": "Definition tag mismatch"}
+                        return httpx2.Response(409, json={**envelope, "error": error})
+                    result["_meta"] = {"io.modelcontextprotocol/stale": True}
                 result["content"] = [{"type": "text", "text": "pong"}]
                 if self.structured_content is not None:
                     result["structuredContent"] = self.structured_content
@@ -258,9 +257,12 @@ async def test_nested_ptc_calls_do_not_relist(
     ],
     ids=["direct", "ptc"],
 )
-async def test_refresh_during_generation_keeps_advertised_tag(peer: CatalogPeer, ptc: bool) -> None:
-    peer.tag = "v1"
-    peer.stale_behavior = "ignore"  # This server still honors v1 calls.
+@pytest.mark.parametrize("pin", [None, "v1"], ids=["untagged", "tagged"])
+async def test_refresh_during_generation_keeps_advertised_tag(
+    peer: CatalogPeer, ptc: bool, pin: str | None
+) -> None:
+    peer.tag = pin
+    peer.stale_behavior = "ignore"  # The server still honors the original call.
 
     class RefreshingModel(PassthroughLLM):
         async def generate(self, *args: Any, **kwargs: Any) -> PromptMessageExtended:
@@ -282,9 +284,9 @@ async def test_refresh_during_generation_keeps_advertised_tag(peer: CatalogPeer,
         assert "pong" in await agent.send(command)
         assert peer.methods == ["tools/list", "resources/list", "tools/call"]
         assert peer.calls[0]["arguments"] == {"q": "original"}
-        assert peer.call_tags == ["v1"]
-        assert peer.known_tags == [{"tools/list": "list-v1"}]
-        assert agent.aggregator.get_tool_cache_states()[0].list_tag == "list-v2"
+        assert peer.call_tags == [pin]
+        assert peer.call_headers[0].get("Mcp-Primitive-Tag") == pin
+        assert agent.aggregator.get_tool_cache_states()[0].tool_tags == {"ping": "v2"}
         # The next model step gets the new definition, without rewriting the
         # original call or waiting for another user turn. Direct tools are relisted.
         result_message = next(m for m in agent.message_history if m.tool_results)
@@ -382,7 +384,7 @@ async def test_persisted_catalog_on_fresh_connection(peer: CatalogPeer, stale: s
             expected.extend(["tools/list", "resources/list"])
         assert peer.methods == expected
         assert peer.call_tags == ["v1", "v1"]
-        assert peer.known_tags == [{"tools/list": "list-v1"}] * 2
+        assert peer.call_headers[-1]["Mcp-Primitive-Tag"] == "v1"
 
         # Only an explicit new user request should perform another invocation.
         peer.methods.clear()
@@ -397,7 +399,20 @@ async def test_persisted_catalog_on_fresh_connection(peer: CatalogPeer, stale: s
             assert await next_agent.send(PING) == "pong"
             assert peer.methods == ["server/discover", "resources/list", "tools/call"]
             assert peer.call_tags[-1] == "v2"
-            assert peer.known_tags[-1] == {"tools/list": "list-v2"}
+
+
+async def test_stale_input_round_finishes_with_original_pin_before_refresh(
+    peer: CatalogPeer,
+) -> None:
+    peer.tag = "opaque:v1"
+    peer.stale_input_round = True
+    async with peer.agent() as agent:
+        peer.methods.clear()
+        assert await agent.send(PING) == "pong"
+        assert peer.methods == ["tools/call", "tools/call", "tools/list", "resources/list"]
+        assert [call.get("requestState") for call in peer.calls] == [None, "resume"]
+        assert peer.call_tags == ["opaque:v1", "opaque:v1"]
+        assert agent.aggregator.get_tool_cache_states()[0].stale_signals == 1
 
 
 async def test_dropped_tags_remove_persisted_listing(peer: CatalogPeer) -> None:
@@ -426,9 +441,12 @@ async def test_hydrated_schema_mirrors_headers_and_validates_output_without_reli
         pass
     peer.methods.clear()
     async with peer.agent() as warm:
+        # A host call made by name alone must not acquire the cached tag.
+        peer.stale_behavior = "ignore"
         peer.structured_content = {"count": 3}
         assert not (await warm.call_tool("demo__ping", {"q": "demo"})).is_error
         assert peer.call_headers[0]["Mcp-Param-Query"] == "demo"
+        assert peer.call_tags == [None]
         peer.structured_content = {}
         bad = await warm.call_tool("demo__ping", {})
         assert bad.is_error
@@ -446,13 +464,17 @@ async def test_failed_stale_refresh_retries_listing_not_invocation(
         peer.tag = "v2"
         peer.stale_behavior = "rejected" if rejected else "accepted"
         peer.fail_next_list = True
-        result = await agent.call_tool("demo__ping", {})
+        _, pins = await agent.list_tools_with_prepared_tags()
+        result = await agent.aggregator.call_tool(
+            "demo__ping", {}, prepared_tags=pins["demo__ping"]
+        )
         assert result.is_error == rejected
         if rejected:
             assert "failed" in str(result.content)
             assert "have been refreshed" not in str(result.content)
-        assert agent.aggregator.get_tool_cache_states()[0].list_tag == "list-v1"
+        assert agent.aggregator.get_tool_cache_states()[0].tool_tags == {"ping": "v1"}
         assert peer.methods == ["tools/call", "tools/list"]
+        assert not list((peer.home / "cache" / "mcp-tools").glob("*.json"))
         peer.methods.clear()
         assert await agent.send(PING) == "pong"
         assert peer.methods == ["tools/list", "resources/list", "tools/call"]
@@ -504,6 +526,31 @@ async def _surface_state(agent: McpAgent) -> dict[str, tuple[bool, bool, str | N
 
 
 @pytest.mark.skipif(os.name != "posix", reason="PTC requires POSIX")
+@pytest.mark.parametrize("rejected", [False, True], ids=["accepted-stale", "mismatch"])
+async def test_stale_call_discloses_only_the_revised_seen_tool(
+    peer: CatalogPeer, rejected: bool
+) -> None:
+    peer.tools = [_tool_def("ping", tag="p1"), _tool_def("hidden", tag="h1")]
+    async with peer.agent(ptc=True, ptc_search_forced=True) as agent:
+        await agent.send(_sandbox_cmd("print(await search_tools(query='ping', limit=1))"))
+        peer.methods.clear()
+        peer.tools = [_tool_def("ping", "Revised", tag="p2"), _tool_def("hidden", tag="h2")]
+        peer.stale_behavior = "rejected" if rejected else "accepted"
+
+        reply = await agent.send(_sandbox_cmd("print(await demo__ping())"))
+        assert ("did not run" if rejected else "pong") in reply
+        assert peer.methods == ["tools/call", "tools/list", "resources/list"]
+        assert peer.call_tags == ["p1"]
+        result = next(m for m in reversed(agent.message_history) if m.tool_results)
+        text = result.all_text() or ""
+        assert text.count("<fastagent:tool-changes>") == 1
+        assert text.count("async def demo__ping(") == 1 and "Revised" in text
+        assert "demo__hidden" not in text
+        assert "tool-changes" not in await agent.send("continue")
+        assert peer.call_tags == ["p1"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="PTC requires POSIX")
 @pytest.mark.parametrize(
     ("ttl_ms", "updated_ping", "expect_notice", "call_code"),
     [
@@ -526,7 +573,11 @@ async def _surface_state(agent: McpAgent) -> dict[str, tuple[bool, bool, str | N
             id="untagged-sig",
         ),
         pytest.param(
-            60_000, _tool_def("ping", tag="p1"), False, "demo__ping(q='a')", id="list-tag-churn"
+            60_000,
+            _tool_def("ping", tag="p1"),
+            False,
+            "demo__ping(q='a')",
+            id="only-unseen-changed",
         ),
     ],
 )
@@ -539,7 +590,6 @@ async def test_ptc_seen_tool_change_notice(
 ) -> None:
     peer.ttl_ms = ttl_ms
     tagged = ttl_ms is not None
-    peer.list_tag = "list-v1" if tagged else None
     peer.tools = [
         _tool_def("ping", tag="p1" if tagged else None),
         _tool_def("hidden", "Never searched", tag="h1" if tagged else None),
@@ -557,7 +607,6 @@ async def test_ptc_seen_tool_change_notice(
             "demo__hidden": (False, False),
         }
 
-        peer.list_tag = "list-v2" if tagged else None
         peer.tools = [
             updated_ping,
             _tool_def("hidden", "Changed unseen", tag="h2" if tagged else None),
@@ -576,7 +625,7 @@ async def test_ptc_seen_tool_change_notice(
             stub = before["demo__ping"][2]
             assert block is not None and stub and stub in block
             assert "Updated" in block and "Removed" not in block and "demo__hidden" not in block
-            assert "p2" not in block and "list-v2" not in block
+            assert "p2" not in block
             assert (await _surface_state(agent))["demo__ping"][:2] == (True, False)
             assert _changes_block(agent, await agent.send("again")) is None
             assert peer.methods == []
@@ -590,7 +639,6 @@ async def test_ptc_seen_tool_change_notice(
 
 @pytest.mark.skipif(os.name != "posix", reason="PTC requires POSIX")
 async def test_ptc_seen_removal_and_combined_update_dedup(peer: CatalogPeer) -> None:
-    peer.list_tag = "list-v1"
     peer.tools = [
         _tool_def("ping", tag="p1"),
         _tool_def("drop", "Removable tool", tag="d1"),
@@ -609,7 +657,6 @@ async def test_ptc_seen_removal_and_combined_update_dedup(peer: CatalogPeer) -> 
             "demo__hidden": (False, False),
         }
 
-        peer.list_tag = "list-v2"
         peer.tools = [
             _tool_def("ping", "Updated ping", param="n", ptype="integer", req=True, tag="p2")
         ]
@@ -641,7 +688,6 @@ async def test_progressive_disclosure_across_catalog_revisions(peer: CatalogPeer
 
     alpha, beta, gamma, hidden = [tool(name, 1) for name in ("alpha", "beta", "gamma", "hidden")]
     peer.tools = [alpha, beta, gamma, hidden]
-    peer.list_tag = "catalog-1"
     async with peer.agent(ptc=True, ptc_search_forced=True) as agent:
         peer.methods.clear()
 
@@ -699,7 +745,6 @@ async def test_progressive_disclosure_across_catalog_revisions(peer: CatalogPeer
         await search("gamma", 2)
 
         # Rotate every tag without changing any description or signature.
-        peer.list_tag = "catalog-2"
         alpha, beta, gamma, hidden = [
             {**item, "_meta": {PRIMITIVE_TAG: f"rotated-{item['name']}"}}
             for item in (alpha, beta, gamma, hidden)

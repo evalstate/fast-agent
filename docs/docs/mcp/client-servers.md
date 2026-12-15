@@ -198,9 +198,8 @@ model on each step so local changes, new attachments, and disconnects are visibl
 - **Every step:** partial listings, request-scoped authorization and cache
   bypass always require fresh checks. A manually selected `ttl` mode with
   no TTL also checks each step.
-- **Optimistic:** a complete legacy list-tagged snapshot without a TTL, or an
-  explicitly selected optimistic policy, can be reused across turns until
-  invalidated.
+- **Optimistic:** explicitly selecting this mode permits reuse of a complete
+  listing without a TTL until invalidation. A tag never selects this mode.
 
 Notifications, reconnection, stale-definition recovery and
 `/tools cache refresh [server]` can replace a catalog mid-turn. This affects
@@ -266,11 +265,38 @@ can supply a definition; a discarded search, a call count or an entry in
 `/tools` cannot. After compaction, only retained evidence and the current
 sandbox description count.
 
-The prototype checks the tool's local definition (including input and output
-schemas) and optional `Tool._meta["io.modelcontextprotocol/primitiveTag"]`.
-Changing that per-tool tag alone counts as a revision; changing a list tag
-doesn't. Tags don't extend a TTL. This extension is experimental, not a
-requirement for MCP servers.
+### Experimental tool definition tags
+
+This tool prototype follows [transports-wg PR 81](https://github.com/modelcontextprotocol/transports-wg/pull/81)
+with one wire-format difference: until the SDK supports `Tool.tag`, put the
+opaque tag on **each tool** in `tools/list`, not on the list or discovery result:
+
+```json
+{
+  "name": "lookup",
+  "inputSchema": {"type": "object"},
+  "_meta": {"io.modelcontextprotocol/primitiveTag": "rev:7"}
+}
+```
+
+The tag is optional. Changing only this tag counts as a revision. Fast-agent
+also checks the local definition, including the input and output schemas,
+so changes still register if a server omits or reuses a tag. Only complete,
+nonempty listings with a positive TTL and valid tags on every tool are
+eligible for disk reuse. Tags never extend the TTL.
+
+A model call prepared from a tagged tool sends that tag in
+`params._meta["io.modelcontextprotocol/primitiveTag"]` and, on Streamable HTTP,
+in `Mcp-Primitive-Tag`. The pin survives approval, background refreshes and
+input rounds. Calls made by name alone without a prepared descriptor do not
+borrow a tag from the current cache.
+
+- **Accepted:** `result._meta["io.modelcontextprotocol/stale"]: true` means
+  keep the result and refresh the definitions for future calls. Do not replay
+  the call. Omit this marker for an ordinary result.
+- **Rejected:** JSON-RPC error `-32030` (HTTP 409) means the call did not run.
+  Fast-agent refreshes the tool list and reports the mismatch. It does not
+  change the tag and resend the old arguments. No error data is required.
 
 ## AgentCard runtime MCP connections (`mcp_connect`)
 

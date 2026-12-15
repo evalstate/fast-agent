@@ -44,10 +44,7 @@ from fast_agent.mcp.definition_cache_store import (
     definition_cache_key,
     definition_cache_label,
 )
-from fast_agent.mcp.definition_tags import (
-    META_PRIMITIVE_TAG_KEY,
-    META_TAG_KEY,
-)
+from fast_agent.mcp.definition_tags import META_PRIMITIVE_TAG_KEY
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
 from fast_agent.mcp.server_declaration import MCPServerDeclaration
 from fast_agent.mcp_server_registry import ServerRegistry
@@ -86,7 +83,6 @@ class _FakePersistentClient:
         self.seeded_calls: list[tuple[list[Tool], bool]] = []
         self.protocol_version = protocol_version
         self.server_info = server_info or Implementation(name="demo-server", version="1.0.0")
-        self.discover_result = None
 
     def seed_tool_listing(self, tools: list[Tool], *, complete: bool = True) -> None:
         self.seeded_calls.append((list(tools), complete))
@@ -375,7 +371,6 @@ def test_store_zero_secret_leakage_and_file_permissions(tmp_path: Path) -> None:
         saved_at=time.time(),
         lists={
             "tools/list": PersistedListEntry(
-                tag="sha256:abc123",
                 ttl_ms=300_000,
                 cache_scope="private",
                 items=[
@@ -423,7 +418,7 @@ def test_store_rejects_corrupt_wrong_version_and_expired_entries(tmp_path: Path)
     # Wrong version
     now = time.time()
     bad_ver = PersistedDefinitionEntry(
-        version=99,
+        version=1,  # Pre-primitive-only disk format
         key=key,
         label="https://example.com/mcp",
         saved_at=now,
@@ -478,12 +473,51 @@ def test_guards_disable_persistence_for_no_home_auth_forward_and_provider() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tags", "ttl_ms", "cursor"),
+    [
+        pytest.param([], 60_000, None, id="empty"),
+        pytest.param(["v2", None], 60_000, None, id="partly-tagged"),
+        pytest.param(["bad tag"], 60_000, None, id="malformed-tag"),
+        pytest.param(["v2"], 60_000, "page-2", id="partial-page"),
+        pytest.param(["v2"], 0, None, id="zero-ttl"),
+        pytest.param(["v2"], None, None, id="missing-ttl"),
+    ],
+)
+async def test_ineligible_refresh_removes_previous_disk_snapshot(
+    tmp_path: Path, tags: list[str | None], ttl_ms: int | None, cursor: str | None
+) -> None:
+    config = MCPServerSettings(name="demo", url="https://example.com/mcp")
+    initial = ListToolsResult(tools=[_make_tool("tool0", primitive_tag="v1")], ttl_ms=60_000)
+    replacement = ListToolsResult(
+        tools=[_make_tool(f"tool{i}", primitive_tag=tag) for i, tag in enumerate(tags)],
+        next_cursor=cursor,
+    )
+    if ttl_ms is not None:
+        replacement.ttl_ms = ttl_ms
+    client = _FakePersistentClient(list_responses=[initial, replacement])
+    agg = await _attach_aggregator_with_home(
+        home_dir=tmp_path, server_configs={"demo": config}, clients={"demo": client}
+    )
+    store = DefinitionCacheStore(tmp_path / "cache" / "mcp-tools")
+    key = store.lookup_key(config)
+    assert key is not None and store.load(key) is not None
+
+    refreshed = await agg.refresh_tool_cache("demo")
+
+    assert refreshed[0].ok
+    assert store.load(key) is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("age", [100, 301])
 async def test_hydrated_tag_does_not_reset_or_extend_ttl(tmp_path: Path, age: int) -> None:
     config = MCPServerSettings(name="demo", url="https://example.com/mcp")
     listing = ListToolsResult(
-        tools=[_make_tool("alpha")],
-        meta={META_TAG_KEY: "opaque"},
+        tools=[
+            _make_tool("alpha", primitive_tag="opaque"),
+            _make_tool("beta", primitive_tag="v1:beta"),
+        ],
         ttl_ms=300_000,
         cache_scope="private",
     )
@@ -507,6 +541,10 @@ async def test_hydrated_tag_does_not_reset_or_extend_ttl(tmp_path: Path, age: in
     assert state.expires_at is not None
     if age < 300:
         assert not session.list_calls
+        assert session.seeded_calls == [(listing.tools, True)]
+        prepared = agg.snapshot_prepared_tool_tags()
+        assert prepared["demo__alpha"].primitive_tag == "opaque"
+        assert prepared["demo__beta"].primitive_tag == "v1:beta"
         assert 190 < state.expires_at - time.monotonic() <= 200
     else:
         assert not session.seeded_calls
@@ -528,7 +566,7 @@ async def test_mismatched_protocol_version_or_server_info_falls_back_to_live(
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("alpha", primitive_tag="sha256:p_v1")],
-                meta={META_TAG_KEY: "sha256:list_v1"},
+                ttl_ms=60_000,
             )
         ],
         protocol_version=LATEST_MODERN_VERSION,
@@ -545,7 +583,7 @@ async def test_mismatched_protocol_version_or_server_info_falls_back_to_live(
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("alpha", primitive_tag="sha256:p_v1")],
-                meta={META_TAG_KEY: "sha256:list_v1"},
+                ttl_ms=60_000,
             )
         ],
         protocol_version="2025-11-25",
@@ -564,7 +602,7 @@ async def test_mismatched_protocol_version_or_server_info_falls_back_to_live(
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("alpha", primitive_tag="sha256:p_v2")],
-                meta={META_TAG_KEY: "sha256:list_v2"},
+                ttl_ms=60_000,
             )
         ],
         protocol_version="2025-11-25",
@@ -595,7 +633,7 @@ async def test_definition_cache_false_allows_runtime_mode_override(tmp_path: Pat
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("alpha", primitive_tag="sha256:p1")],
-                meta={META_TAG_KEY: "sha256:list_1"},
+                ttl_ms=60_000,
             )
         ]
     )
@@ -669,7 +707,7 @@ async def test_aggregator_oauth_escalation_does_not_hydrate_anonymous_cache(
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("public_tool", primitive_tag="sha256:p_pub")],
-                meta={META_TAG_KEY: "sha256:list_pub"},
+                ttl_ms=60_000,
             )
         ]
     )
@@ -679,14 +717,14 @@ async def test_aggregator_oauth_escalation_does_not_hydrate_anonymous_cache(
         clients={"demo": anon_client},
     )
     assert len(anon_client.list_calls) == 1
-    assert agg_anon.get_tool_cache_states()[0].list_tag == "sha256:list_pub"
+    assert agg_anon.get_tool_cache_states()[0].tool_tags == {"public_tool": "sha256:p_pub"}
 
     # OAuth-active connection (e.g. --oauth or 401 escalation) must NOT hydrate anonymous entry
     oauth_client = _FakePersistentClient(
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("private_tool", primitive_tag="sha256:p_priv")],
-                meta={META_TAG_KEY: "sha256:list_priv"},
+                ttl_ms=60_000,
             )
         ]
     )
@@ -699,7 +737,7 @@ async def test_aggregator_oauth_escalation_does_not_hydrate_anonymous_cache(
 
     assert len(oauth_client.list_calls) == 1
     assert agg_oauth.get_tool_cache_states()[0].last_event == "attached"
-    assert agg_oauth.get_tool_cache_states()[0].list_tag == "sha256:list_priv"
+    assert agg_oauth.get_tool_cache_states()[0].tool_tags == {"private_tool": "sha256:p_priv"}
 
 
 @pytest.mark.asyncio
@@ -793,7 +831,7 @@ async def test_non_utf8_cache_file_returns_miss_and_falls_back_to_live(tmp_path:
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("alpha", primitive_tag="sha256:p1")],
-                meta={META_TAG_KEY: "sha256:list_1"},
+                ttl_ms=60_000,
             )
         ]
     )
@@ -816,7 +854,7 @@ async def test_clear_surfaces_unlink_failure_honestly(
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("alpha", primitive_tag="sha256:p1")],
-                meta={META_TAG_KEY: "sha256:list_1"},
+                ttl_ms=60_000,
             )
         ]
     )
@@ -869,7 +907,7 @@ async def test_nonpersistent_connection_skips_disk_writes(tmp_path: Path) -> Non
         "demo",
         _FetchedServerTools(
             tools=[_make_tool("alpha", primitive_tag="sha256:p1")],
-            list_tag="sha256:list_1",
+            ttl_ms=60_000,
         ),
     )
     assert not cache_dir.exists()

@@ -621,20 +621,6 @@ async def _select_tool_mentions(
         _add_tool_mentions(outcome, surface, names, agent_name=agent_name)
 
 
-def format_short_tag(tag: str | None) -> str:
-    """Shorten a definition tag for compact terminal display."""
-    if not tag:
-        return "none"
-    if ":" in tag:
-        prefix, value = tag.split(":", 1)
-        if len(value) > 8:
-            return f"{prefix}:{value[:8]}…"
-        return tag
-    if len(tag) > 12:
-        return f"{tag[:12]}…"
-    return tag
-
-
 def _format_cache_duration(elapsed: float) -> str:
     if elapsed < 1.0:
         return f"{int(elapsed * 1000)}ms"
@@ -697,14 +683,7 @@ def render_tool_cache_status(
         content.append(f"\n  model reuses: {state.model_reuses}", style="default")
         decision = state.last_decision or "No model check recorded"
         content.append(f"\n  last model decision: {decision}", style="default")
-
-        content.append("\n  list tag: ", style="dim")
-        content.append(format_short_tag(state.list_tag), style="default")
-        content.append(f"  tool tags: {len(state.tool_tags)}/{state.tool_count}", style="default")
-        if state.discover_tag is not None:
-            content.append("\n  discover (diagnostic): ", style="dim")
-            content.append(format_short_tag(state.discover_tag), style="dim")
-
+        content.append(f"\n  tool tags: {len(state.tool_tags)}/{state.tool_count}", style="default")
         if state.last_event:
             content.append(f"\n  last: {state.last_event}", style="dim")
         content.append(
@@ -731,17 +710,9 @@ def render_tool_cache_refresh(results: Sequence[ToolCacheRefreshResult]) -> Text
         content.append(": ", style="dim")
         if not res.ok:
             content.append(f"error ({res.error or 'refresh failed'})", style="red")
-        elif res.old_list_tag == res.new_list_tag:
-            content.append(
-                f"unchanged ({format_short_tag(res.new_list_tag)}, "
-                f"{format_count(res.tool_count, 'tool')})",
-                style="dim",
-            )
         else:
             content.append(
-                f"{format_short_tag(res.old_list_tag)} -> {format_short_tag(res.new_list_tag)} "
-                f"({format_count(res.tool_count, 'tool')})",
-                style="bright_green",
+                f"refreshed ({format_count(res.tool_count, 'tool')})", style="bright_green"
             )
     return content
 

@@ -230,6 +230,18 @@ When upgrading any dependency listed below:
 
 ## `mcp`
 
+- **Intermediate stale markers (`src/fast_agent/mcp/client_connection.py`)**
+  - The SDK's `Client.call_tool()` returns only the final result. The fast-agent
+    subclass wraps `Client._drive_input_required` to retain a boolean stale
+    marker from any input round until the tool finishes. The SDK still owns
+    input dispatch, retries, limits and request state.
+  - Check on upgrade: prefer native primitive tags and stale handling or a
+    public per-round observer. Verify the driver and retry signatures, and
+    remove `_PrimitiveTagWriter` in `client_gateway.py` once the SDK mirrors
+    `Mcp-Primitive-Tag` itself.
+  - Tests: `tests/integration/mcp_2026/test_catalog_request_budget.py` and
+    `tests/unit/fast_agent/mcp/test_client_gateway.py`.
+
 - **Streamable HTTP JSON-RPC reply diagnostics (`src/fast_agent/mcp/client_gateway.py`)**
   - The HTTPX response hook runs before the streamed body is read. Wrap the
     response's public `aread()` for JSON POST replies so diagnostics see the

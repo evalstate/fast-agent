@@ -28,15 +28,12 @@ from fast_agent.llm.fastagent_llm import _mcp_metadata_var
 from fast_agent.llm.internal.passthrough import PassthroughLLM
 from fast_agent.mcp.auth.context import request_bearer_token
 from fast_agent.mcp.definition_tags import (
-    META_KNOWN_TAGS_KEY,
+    DEFINITION_TAG_MISMATCH,
     META_PRIMITIVE_TAG_KEY,
-    META_STALE_TAGS_KEY,
-    META_TAG_KEY,
-    STALE_DEFINITIONS_ERROR_CODE,
+    META_STALE_KEY,
     PreparedToolTagContext,
     extract_primitive_tag,
-    extract_result_tag,
-    extract_stale_tags,
+    is_stale_result,
     merge_call_meta,
 )
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
@@ -54,69 +51,34 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 
-def test_prepared_tool_tag_context_known_tags_excludes_discover() -> None:
-    ctx = PreparedToolTagContext(
-        server_name="demo",
-        tool_name="search",
-        list_tag="sha256:listv1",
-        primitive_tag="sha256:toolv1",
-    )
-    known = ctx.to_known_tags()
-    assert known == {"tools/list": "sha256:listv1"}
-    assert "server/discover" not in known
-
-    untagged = PreparedToolTagContext(server_name="demo", tool_name="search")
-    assert untagged.to_known_tags() == {}
-    assert not untagged.has_tags
+@pytest.mark.parametrize("tag", ["x", "A0._~:+/=-", "a" * 256])
+def test_primitive_tag_is_opaque(tag: str) -> None:
+    assert extract_primitive_tag({"io.modelcontextprotocol/primitiveTag": tag}) == tag
 
 
-def test_extract_helpers() -> None:
-    assert extract_result_tag({META_TAG_KEY: "sha256:abc"}) == "sha256:abc"
-    assert extract_result_tag({META_TAG_KEY: ""}) is None
-    assert extract_result_tag(None) is None
-
-    assert extract_primitive_tag({META_PRIMITIVE_TAG_KEY: "sha256:p1"}) == "sha256:p1"
-    # Noncontract fallback to io.modelcontextprotocol/tag is intentionally dropped
-    assert extract_primitive_tag({META_TAG_KEY: "sha256:t1"}) is None
-    assert extract_primitive_tag({}) is None
-
-    assert extract_stale_tags({META_STALE_TAGS_KEY: {"tools/list": "v2"}}) == {"tools/list": "v2"}
-    # Bare staleTags is only valid on MCPError.data, not success _meta
-    assert extract_stale_tags({"staleTags": {"tools/list": "v2"}}) is None
-    assert extract_stale_tags({"staleTags": {"tools/list": "v2"}}, from_error_data=True) == {
-        "tools/list": "v2"
-    }
-    assert (
-        extract_stale_tags({"staleTags": {}, "stalePrimitiveTag": "p2"}, from_error_data=True)
-        is None
-    )
-    assert extract_stale_tags(None) is None
+@pytest.mark.parametrize("tag", [None, 42, "", "a" * 257, "a b", "naïve", "tag\n"])
+def test_malformed_primitive_tag_is_ignored(tag: object) -> None:
+    assert extract_primitive_tag({META_PRIMITIVE_TAG_KEY: tag}) is None
 
 
-def test_merge_call_meta_preserves_and_does_not_mutate_base() -> None:
-    base = {
-        "io.modelcontextprotocol/session": {"sessionId": "s1"},
-        META_KNOWN_TAGS_KEY: {"custom": "keep"},
-    }
-    base_snapshot = {
-        "io.modelcontextprotocol/session": {"sessionId": "s1"},
-        META_KNOWN_TAGS_KEY: {"custom": "keep"},
-    }
-    ctx = PreparedToolTagContext(
-        server_name="demo",
-        tool_name="echo",
-        list_tag="sha256:list1",
-        primitive_tag="sha256:prim1",
-    )
+def test_only_boolean_true_marks_a_stale_result() -> None:
+    assert is_stale_result({"io.modelcontextprotocol/stale": True})
+    assert not is_stale_result(None)
+    assert not is_stale_result({})
+    for value in (False, 1, "true"):
+        assert not is_stale_result({META_STALE_KEY: value})
 
-    merged = merge_call_meta(base, ctx)
-    assert merged is not None
-    assert merged["io.modelcontextprotocol/session"] == {"sessionId": "s1"}
-    assert merged[META_KNOWN_TAGS_KEY] == {"custom": "keep", "tools/list": "sha256:list1"}
-    assert merged[META_PRIMITIVE_TAG_KEY] == "sha256:prim1"
-    # Base dict and nested knownTags dict were not mutated
-    assert base == base_snapshot
 
+def test_only_prepared_tag_is_sent_without_mutating_base_meta() -> None:
+    session = {"io.modelcontextprotocol/session": {"sessionId": "s1"}}
+    base = {**session, META_PRIMITIVE_TAG_KEY: "unrelated"}
+    tagged = PreparedToolTagContext(server_name="demo", tool_name="echo", primitive_tag="P1")
+    untagged = PreparedToolTagContext(server_name="demo", tool_name="echo")
+
+    assert merge_call_meta(base, tagged) == {**session, META_PRIMITIVE_TAG_KEY: "P1"}
+    assert merge_call_meta(base, untagged) == session
+    assert merge_call_meta(base, None) == session
+    assert base == {**session, META_PRIMITIVE_TAG_KEY: "unrelated"}
     assert merge_call_meta(None, None) is None
 
 
@@ -141,16 +103,12 @@ class _FakeSession:
         *,
         list_responses: list[ListToolsResult | Exception],
         call_responses: list[CallToolResult | Exception] | None = None,
-        discover_tag: str | None = None,
     ) -> None:
         self.connection_token = object()
         self._list_responses = list(list_responses)
         self._call_responses = list(call_responses or [])
         self.list_calls: list[dict[str, Any]] = []
         self.call_calls: list[dict[str, Any]] = []
-        self.discover_result = (
-            SimpleNamespace(meta={META_TAG_KEY: discover_tag}) if discover_tag is not None else None
-        )
 
     async def list_tools(self, **kwargs: Any) -> ListToolsResult:
         self.list_calls.append(dict(kwargs))
@@ -236,18 +194,14 @@ async def test_aggregator_captures_tags_metadata_and_default_modes() -> None:
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("alpha", primitive_tag="sha256:p_alpha")],
-                meta={META_TAG_KEY: "sha256:list_tagged"},
                 ttl_ms=60_000,
                 cache_scope="private",
             ),
-            # Second response drops list_tag to verify auto-fallback to ttl
             ListToolsResult(
                 tools=[_make_tool("alpha")],
-                meta=None,
                 ttl_ms=5_000,
             ),
         ],
-        discover_tag="sha256:disc_1",
     )
     untagged_session = _FakeSession(
         list_responses=[
@@ -261,26 +215,21 @@ async def test_aggregator_captures_tags_metadata_and_default_modes() -> None:
     agg = await _attach_fake_aggregator({"tagged": tagged_session, "untagged": untagged_session})
     states = {s.server_name: s for s in agg.get_tool_cache_states()}
 
-    assert states["tagged"].mode == "optimistic"
+    assert states["tagged"].mode == "ttl"
     assert states["tagged"].mode_explicit is False
-    assert states["tagged"].list_tag == "sha256:list_tagged"
-    assert states["tagged"].discover_tag == "sha256:disc_1"
     assert states["tagged"].tool_tags == {"alpha": "sha256:p_alpha"}
     assert states["tagged"].ttl_ms == 60_000
     assert states["tagged"].cache_scope == "private"
     assert states["tagged"].tool_count == 1
 
     assert states["untagged"].mode == "ttl"
-    assert states["untagged"].list_tag is None
     assert states["untagged"].tool_tags == {}
 
-    # Refreshing tagged server when list_tag disappears automatically falls back to ttl
+    # A formerly tagged tool can become untagged on refresh.
     res = await agg.refresh_tool_cache("tagged")
     assert len(res) == 1 and res[0].ok is True
-    assert res[0].old_list_tag == "sha256:list_tagged"
-    assert res[0].new_list_tag is None
     updated = {s.server_name: s for s in agg.get_tool_cache_states()}["tagged"]
-    assert updated.mode == "ttl"
+    assert updated.tool_tags == {}
     assert updated.refreshes == 1
 
 
@@ -290,12 +239,10 @@ async def test_prepared_tag_bound_at_advertisement_survives_background_refresh()
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("search", primitive_tag="sha256:P1")],
-                meta={META_TAG_KEY: "sha256:L1"},
                 ttl_ms=60_000,
             ),
             ListToolsResult(
                 tools=[_make_tool("search", primitive_tag="sha256:P2")],
-                meta={META_TAG_KEY: "sha256:L2"},
                 ttl_ms=60_000,
             ),
         ],
@@ -303,19 +250,18 @@ async def test_prepared_tag_bound_at_advertisement_survives_background_refresh()
     )
     agg = await _attach_fake_aggregator({"demo": session})
 
-    # Advertisement snapshot captures P1/L1
+    # Advertisement snapshot captures P1
     await agg.list_tools()
     prepared_snapshot = agg.snapshot_prepared_tool_tags()
     prepared_p1 = prepared_snapshot["demo__search"]
-    assert prepared_p1.list_tag == "sha256:L1"
     assert prepared_p1.primitive_tag == "sha256:P1"
 
-    # Background refresh installs P2/L2 in the aggregator
+    # Background refresh installs P2 in the aggregator
     refresh = await agg.refresh_tool_cache("demo")
-    assert refresh[0].ok and refresh[0].new_list_tag == "sha256:L2"
+    assert refresh[0].ok
     assert agg.get_tool_cache_states()[0].tool_tags["search"] == "sha256:P2"
 
-    # Calling with prepared_tags=P1 still sends P1/L1 on the wire AND preserves _mcp_metadata_var
+    # The original call still sends P1, preserving the request metadata.
     extra_meta = {"io.modelcontextprotocol/session": {"sessionId": "abc"}}
     token = _mcp_metadata_var.set(extra_meta)
     try:
@@ -326,42 +272,53 @@ async def test_prepared_tag_bound_at_advertisement_survives_background_refresh()
     assert not result.is_error
     assert len(session.call_calls) == 1
     sent_meta = session.call_calls[0]["meta"]
-    assert sent_meta["io.modelcontextprotocol/session"] == {"sessionId": "abc"}
-    assert sent_meta[META_KNOWN_TAGS_KEY] == {"tools/list": "sha256:L1"}
-    assert sent_meta[META_PRIMITIVE_TAG_KEY] == "sha256:P1"
+    assert sent_meta == {
+        "io.modelcontextprotocol/session": {"sessionId": "abc"},
+        "io.modelcontextprotocol/primitiveTag": "sha256:P1",
+    }
     # No mutation of _mcp_metadata_var dict
     assert extra_meta == {"io.modelcontextprotocol/session": {"sessionId": "abc"}}
     assert agg.get_tool_cache_states()[0].tagged_calls == 1
 
 
 @pytest.mark.asyncio
-async def test_stale_primitive_tag_rejection_refreshes_and_does_not_replay() -> None:
+async def test_direct_host_call_does_not_infer_tag_from_cache() -> None:
+    session = _FakeSession(
+        list_responses=[ListToolsResult(tools=[_make_tool("run", primitive_tag="P1")])]
+    )
+    agg = await _attach_fake_aggregator({"demo": session})
+
+    result = await agg.call_tool("demo__run", {})
+
+    assert not result.is_error
+    assert len(session.call_calls) == 1
+    assert META_PRIMITIVE_TAG_KEY not in (session.call_calls[0].get("meta") or {})
+    assert agg.get_tool_cache_states()[0].tagged_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_definition_tag_mismatch_refreshes_without_error_data_or_replay() -> None:
     session = _FakeSession(
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("run", primitive_tag="sha256:P1")],
-                meta={META_TAG_KEY: "sha256:L1"},
                 ttl_ms=60_000,
             ),
             ListToolsResult(
                 tools=[_make_tool("run", primitive_tag="sha256:P2", desc="updated")],
-                meta={META_TAG_KEY: "sha256:L2"},
                 ttl_ms=60_000,
             ),
         ],
-        call_responses=[
-            MCPError(
-                STALE_DEFINITIONS_ERROR_CODE,
-                "Stale tool definitions",
-                data={"staleTags": {}, "stalePrimitiveTag": "sha256:P2"},
-            ),
-        ],
+        call_responses=[MCPError(-32030, "Definition tag mismatch")],
     )
     agg = await _attach_fake_aggregator({"demo": session})
 
-    result = await agg.call_tool("demo__run", {"x": 1})
+    prepared = agg.snapshot_prepared_tool_tags()["demo__run"]
+    result = await agg.call_tool("demo__run", {"x": 1}, prepared_tags=prepared)
 
     assert len(session.call_calls) == 1
+    assert session.call_calls[0]["meta"] == {META_PRIMITIVE_TAG_KEY: "sha256:P1"}
+    assert len(session.list_calls) == 2
     assert session.list_calls[-1].get("cache_mode") == "refresh"
     assert result.is_error is True
     assert isinstance(result.content[0], TextContent)
@@ -369,22 +326,20 @@ async def test_stale_primitive_tag_rejection_refreshes_and_does_not_replay() -> 
     state = agg.get_tool_cache_states()[0]
     assert state.stale_rejections == 1
     assert state.refreshes == 1
-    assert state.list_tag == "sha256:L2"
     assert state.tool_tags["run"] == "sha256:P2"
 
 
 @pytest.mark.asyncio
-async def test_accepted_call_with_stale_tags_preserves_original_result_when_refresh_fails() -> None:
+async def test_accepted_stale_call_preserves_original_result_when_refresh_fails() -> None:
     original_result = CallToolResult(
         is_error=False,
         content=[TextContent(type="text", text="exact-payload")],
-        meta={META_STALE_TAGS_KEY: {"tools/list": "sha256:L2"}, "custom": "keep"},
+        meta={META_STALE_KEY: True, "custom": "keep"},
     )
     session = _FakeSession(
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("ping", primitive_tag="sha256:P1")],
-                meta={META_TAG_KEY: "sha256:L1"},
                 ttl_ms=60_000,
             ),
             RuntimeError("refresh boom"),
@@ -393,15 +348,56 @@ async def test_accepted_call_with_stale_tags_preserves_original_result_when_refr
     )
     agg = await _attach_fake_aggregator({"demo": session})
 
-    returned = await agg.call_tool("demo__ping", {})
+    prepared = agg.snapshot_prepared_tool_tags()["demo__ping"]
+    returned = await agg.call_tool("demo__ping", {}, prepared_tags=prepared)
 
     assert len(session.call_calls) == 1
     assert returned is original_result
-    assert returned.meta == {META_STALE_TAGS_KEY: {"tools/list": "sha256:L2"}, "custom": "keep"}
+    assert returned.meta == {META_STALE_KEY: True, "custom": "keep"}
+    assert len(session.list_calls) == 2
     assert session.list_calls[-1].get("cache_mode") == "refresh"
     state = agg.get_tool_cache_states()[0]
     assert state.stale_signals == 1
-    assert state.list_tag == "sha256:L1"
+    assert state.invalidated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejected", [False, True], ids=["accepted-stale", "mismatch"])
+async def test_late_response_for_old_tag_does_not_refresh_newer_catalog(rejected: bool) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowCall(_FakeSession):
+        async def call_tool(self, **kwargs: Any) -> CallToolResult:
+            started.set()
+            await release.wait()
+            return await super().call_tool(**kwargs)
+
+    session = SlowCall(
+        list_responses=[
+            ListToolsResult(tools=[_make_tool("run", primitive_tag=tag)], ttl_ms=60_000)
+            for tag in ("P1", "P2")
+        ],
+        call_responses=[
+            MCPError(DEFINITION_TAG_MISMATCH, "Definition tag mismatch")
+            if rejected
+            else CallToolResult(content=[], meta={META_STALE_KEY: True})
+        ],
+    )
+    agg = await _attach_fake_aggregator({"demo": session})
+    prepared = agg.snapshot_prepared_tool_tags()["demo__run"]
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        call = tasks.create_task(agg.call_tool("demo__run", {}, prepared_tags=prepared))
+        await started.wait()
+        assert (await agg.refresh_tool_cache("demo"))[0].ok
+        release.set()
+
+    assert call.result().is_error is rejected
+    assert [request["meta"] for request in session.call_calls] == [{META_PRIMITIVE_TAG_KEY: "P1"}]
+    _, current = await agg.list_tools_with_prepared_tags()
+    assert current["demo__run"].primitive_tag == "P2"
+    assert len(session.list_calls) == 2
 
 
 @pytest.mark.asyncio
@@ -410,17 +406,14 @@ async def test_cache_modes_optimistic_ttl_and_bypass() -> None:
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("op", primitive_tag="sha256:P1")],
-                meta={META_TAG_KEY: "sha256:L1"},
                 ttl_ms=5_000,
             ),
             ListToolsResult(
                 tools=[_make_tool("op", primitive_tag="sha256:P2")],
-                meta={META_TAG_KEY: "sha256:L2"},
                 ttl_ms=5_000,
             ),
             ListToolsResult(
                 tools=[_make_tool("op", primitive_tag="sha256:P3")],
-                meta={META_TAG_KEY: "sha256:L3"},
                 ttl_ms=5_000,
             ),
         ],
@@ -428,6 +421,7 @@ async def test_cache_modes_optimistic_ttl_and_bypass() -> None:
     )
     agg = await _attach_fake_aggregator({"demo": session})
     assert len(session.list_calls) == 1
+    await agg.set_tool_cache_mode("optimistic", "demo")
     state = agg.get_tool_cache_states()[0]
     assert state.mode == "optimistic"
 
@@ -436,7 +430,7 @@ async def test_cache_modes_optimistic_ttl_and_bypass() -> None:
     await agg.list_tools()
     assert len(session.list_calls) == 2
     assert session.list_calls[-1]["cache_mode"] == "refresh"
-    assert agg.get_tool_cache_states()[0].list_tag == "sha256:L2"
+    assert agg.get_tool_cache_states()[0].tool_tags == {"op": "sha256:P2"}
 
     await agg.set_tool_cache_mode("ttl", "demo")
     await agg.list_tools()
@@ -444,14 +438,11 @@ async def test_cache_modes_optimistic_ttl_and_bypass() -> None:
 
     # Switch to bypass mode: every list_tools uses cache_mode="bypass", and calls STILL send tags
     await agg.set_tool_cache_mode("bypass", "demo")
-    await agg.list_tools()
+    _, prepared = await agg.list_tools_with_prepared_tags()
     assert len(session.list_calls) == 3
     assert session.list_calls[-1].get("cache_mode") == "bypass"
-    assert agg.get_tool_cache_states()[0].list_tag == "sha256:L3"
-
-    await agg.call_tool("demo__op", {})
-    assert session.call_calls[-1]["meta"][META_KNOWN_TAGS_KEY] == {"tools/list": "sha256:L3"}
-    assert session.call_calls[-1]["meta"][META_PRIMITIVE_TAG_KEY] == "sha256:P3"
+    await agg.call_tool("demo__op", {}, prepared_tags=prepared["demo__op"])
+    assert session.call_calls[-1]["meta"] == {META_PRIMITIVE_TAG_KEY: "sha256:P3"}
 
     # Switching OUT of bypass triggers cache_mode="refresh"
     await agg.set_tool_cache_mode("optimistic", "demo")
@@ -473,7 +464,6 @@ async def test_detach_reattach_during_blocked_refresh_does_not_overwrite_replace
                 await gate.wait()
                 return ListToolsResult(
                     tools=[_make_tool("old_tool", primitive_tag="sha256:P_OLD")],
-                    meta={META_TAG_KEY: "sha256:L_STALE"},
                 )
             return await super().list_tools(**kwargs)
 
@@ -481,7 +471,6 @@ async def test_detach_reattach_during_blocked_refresh_does_not_overwrite_replace
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("old_tool", primitive_tag="sha256:P1")],
-                meta={META_TAG_KEY: "sha256:L1"},
             )
         ]
     )
@@ -497,7 +486,6 @@ async def test_detach_reattach_during_blocked_refresh_does_not_overwrite_replace
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("new_tool", primitive_tag="sha256:P_NEW")],
-                meta={META_TAG_KEY: "sha256:L_NEW"},
             )
         ]
     )
@@ -514,7 +502,7 @@ async def test_detach_reattach_during_blocked_refresh_does_not_overwrite_replace
 
     # Replacement attachment catalog is intact
     state = agg.get_tool_cache_states()[0]
-    assert state.list_tag == "sha256:L_NEW"
+    assert state.tool_tags == {"new_tool": "sha256:P_NEW"}
     assert "demo__new_tool" in agg._namespaced_tool_map
     assert "demo__old_tool" not in agg._namespaced_tool_map
 
@@ -526,11 +514,9 @@ async def test_detach_reattach_during_permission_approval_rejects_call() -> None
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("op", primitive_tag="sha256:P1")],
-                meta={META_TAG_KEY: "sha256:L1"},
             ),
             ListToolsResult(
                 tools=[_make_tool("op", primitive_tag="sha256:P2")],
-                meta={META_TAG_KEY: "sha256:L2"},
             ),
         ]
     )
@@ -551,7 +537,8 @@ async def test_detach_reattach_during_permission_approval_rejects_call() -> None
             return ToolPermissionResult.allow()
 
     agg.set_permission_handler(cast("Any", _ReattachingPermissionHandler()))
-    result = await agg.call_tool("demo__op", {})
+    prepared = agg.snapshot_prepared_tool_tags()["demo__op"]
+    result = await agg.call_tool("demo__op", {}, prepared_tags=prepared)
 
     assert result.is_error is True
     assert len(session.call_calls) == 0
@@ -559,12 +546,10 @@ async def test_detach_reattach_during_permission_approval_rejects_call() -> None
 
 @pytest.mark.asyncio
 async def test_partial_listing_cannot_be_reused() -> None:
-    # Partial listing with next_cursor disables optimistic default
     partial_session = _FakeSession(
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("p1", primitive_tag="sha256:P1")],
-                meta={META_TAG_KEY: "sha256:L1"},
                 next_cursor="cursor-2",
             )
         ]
@@ -587,7 +572,6 @@ async def test_bypass_fails_closed_until_successful_refresh() -> None:
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("b1", primitive_tag="sha256:P1")],
-                meta={META_TAG_KEY: "sha256:L1"},
             ),
             RuntimeError("wire down"),
         ]
@@ -603,26 +587,19 @@ async def test_bypass_fails_closed_until_successful_refresh() -> None:
 
 
 @pytest.mark.asyncio
-async def test_session_terminated_retry_preserves_stale_definitions_error() -> None:
-    """Recovery: -32987 raised after session reconnect reaches stale handler instead of error_factory."""
+async def test_session_terminated_retry_preserves_definition_tag_mismatch() -> None:
     session = _FakeSession(
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("op", primitive_tag="sha256:P1")],
-                meta={META_TAG_KEY: "sha256:L1"},
             ),
             ListToolsResult(
                 tools=[_make_tool("op", primitive_tag="sha256:P2")],
-                meta={META_TAG_KEY: "sha256:L2"},
             ),
         ],
         call_responses=[
             ServerSessionTerminatedError("session expired"),
-            MCPError(
-                STALE_DEFINITIONS_ERROR_CODE,
-                "Stale after reconnect",
-                data={"staleTags": {"tools/list": "sha256:L2"}},
-            ),
+            MCPError(DEFINITION_TAG_MISMATCH, "Definition tag mismatch after reconnect"),
         ],
     )
     agg = await _attach_fake_aggregator({"demo": session})
@@ -641,12 +618,17 @@ async def test_session_terminated_retry_preserves_stale_definitions_error() -> N
 
     cast("Any", agg._persistent_connection_manager).reconnect_server = _reconnect_server
 
-    result = await agg.call_tool("demo__op", {})
+    prepared = agg.snapshot_prepared_tool_tags()["demo__op"]
+    result = await agg.call_tool("demo__op", {}, prepared_tags=prepared)
+    assert [call["meta"][META_PRIMITIVE_TAG_KEY] for call in session.call_calls] == [
+        "sha256:P1",
+        "sha256:P1",
+    ]
     assert result.is_error is True
     assert isinstance(result.content[0], TextContent)
     assert "refreshed" in result.content[0].text.lower()
     assert agg.get_tool_cache_states()[0].stale_rejections == 1
-    assert agg.get_tool_cache_states()[0].list_tag == "sha256:L2"
+    assert agg.get_tool_cache_states()[0].tool_tags == {"op": "sha256:P2"}
 
 
 @pytest.mark.asyncio
@@ -914,8 +896,7 @@ async def test_expired_ttl_refreshes_even_mid_turn_with_the_same_tag() -> None:
     session = _FakeSession(
         list_responses=[
             ListToolsResult(
-                tools=[_make_tool("ping")],
-                meta={META_TAG_KEY: "opaque"},
+                tools=[_make_tool("ping", primitive_tag="opaque")],
                 ttl_ms=60_000,
             )
         ]
@@ -947,7 +928,6 @@ async def test_agents_as_tools_agent_exposes_child_tools_on_initial_and_followup
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("ping", primitive_tag="sha256:P1")],
-                meta={META_TAG_KEY: "sha256:L1"},
                 ttl_ms=60_000,
             )
         ],
@@ -999,6 +979,7 @@ async def test_agents_as_tools_agent_exposes_child_tools_on_initial_and_followup
     assert len(seen_tool_names_per_turn) == 2
     assert "agent__kid" in seen_tool_names_per_turn[0]
     assert "agent__kid" in seen_tool_names_per_turn[1]
+    assert session.call_calls[0]["meta"] == {META_PRIMITIVE_TAG_KEY: "sha256:P1"}
 
 
 @pytest.mark.asyncio
@@ -1008,7 +989,6 @@ async def test_attachment_swap_inside_on_tool_start_aborts_before_send() -> None
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("op", primitive_tag="sha256:P1")],
-                meta={META_TAG_KEY: "sha256:L1"},
             )
         ]
     )
@@ -1016,7 +996,6 @@ async def test_attachment_swap_inside_on_tool_start_aborts_before_send() -> None
         list_responses=[
             ListToolsResult(
                 tools=[_make_tool("op", primitive_tag="sha256:P2")],
-                meta={META_TAG_KEY: "sha256:L2"},
             )
         ]
     )
@@ -1071,7 +1050,8 @@ async def test_attachment_swap_inside_on_tool_start_aborts_before_send() -> None
             return None
 
     agg.set_tool_execution_handler(cast("Any", _SwappingToolHandler()))
-    result = await agg.call_tool("demo__op", {})
+    prepared = agg.snapshot_prepared_tool_tags()["demo__op"]
+    result = await agg.call_tool("demo__op", {}, prepared_tags=prepared)
 
     assert result.is_error is True
     assert len(old_session.call_calls) == 0

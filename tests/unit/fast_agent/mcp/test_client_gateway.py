@@ -2,14 +2,16 @@ import gzip
 import json
 import sys
 from collections.abc import AsyncIterator
+from functools import partial
 from pathlib import Path
 
 import anyio
 import httpx2
 import pytest
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
 from mcp.shared.message import SessionMessage
-from mcp_types import JSONRPCError, JSONRPCRequest, JSONRPCResponse
+from mcp_types import LATEST_PROTOCOL_VERSION, JSONRPCError, JSONRPCRequest, JSONRPCResponse
 
 from fast_agent.config import MCPServerSettings
 from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
@@ -41,6 +43,63 @@ def test_auth_challenge_classifier_walks_exception_groups_and_causes() -> None:
         RuntimeError("request failed"),
         response_challenged=True,
     )
+
+
+@pytest.mark.asyncio
+async def test_http_primitive_tag_survives_input_round_and_409_stops_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = "io.modelcontextprotocol/primitiveTag"
+    tag = "rev:1.A_~+/=-"
+    requests: list[httpx2.Request] = []
+
+    def server(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        payload = json.loads(request.content)
+        reply = {"jsonrpc": "2.0", "id": payload["id"]}
+        if payload["method"] == "server/discover":
+            reply["result"] = {
+                "supportedVersions": [LATEST_PROTOCOL_VERSION],
+                "capabilities": {"tools": {}},
+                "resultType": "complete",
+            }
+        elif "requestState" not in payload["params"]:
+            reply["result"] = {
+                "resultType": "input_required",
+                "requestState": "continue",
+                "_meta": {"io.modelcontextprotocol/stale": True},
+            }
+        else:
+            reply["error"] = {"code": -32030, "message": "Definition changed"}
+            return httpx2.Response(409, json=reply)
+        return httpx2.Response(200, json=reply)
+
+    monkeypatch.setattr(
+        "fast_agent.mcp.client_gateway.httpx2.AsyncClient",
+        partial(httpx2.AsyncClient, transport=httpx2.MockTransport(server)),
+    )
+    config = MCPServerSettings(
+        url="https://example.com/mcp",
+        headers={"mcp-primitive-tag": "must-not-be-a-default"},
+    )
+    with anyio.fail_after(5):
+        async with open_request_scoped_client(
+            server_name="docs",
+            config=config,
+            callback_runtime=MCPClientCallbackRuntime(server_name="docs", server_config=config),
+        ) as connection:
+            with pytest.raises(MCPError, match="Definition changed") as exc:
+                await connection.call_tool("pinned", meta={key: tag})
+            assert exc.value.code == -32030
+            with pytest.raises(MCPError) as exc:
+                await connection.call_tool("unpinned", arguments={"_meta": {key: "not-a-pin"}})
+            assert exc.value.code == -32030
+
+    headers = [r.headers.get_list("Mcp-Primitive-Tag") for r in requests]
+    assert headers == [[], [tag], [tag], [], []]
+    first, resumed = [json.loads(r.content)["params"] for r in requests[1:3]]
+    assert first["_meta"][key] == resumed["_meta"][key] == tag
+    assert resumed["requestState"] == "continue"
 
 
 @pytest.mark.asyncio

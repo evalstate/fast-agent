@@ -563,8 +563,6 @@ class ToolCapabilitySheet(FilterListNavMixin):
                 lines.append(Text(f"mode       {cache.mode}", style=text_s))
                 if cache.ttl_ms is not None:
                     lines.append(Text(f"ttl        {cache.ttl_ms} ms", style=text_s))
-                if cache.list_tag:
-                    lines.append(Text(f"list_tag   {cache.list_tag}", style=text_s))
                 if cache.fetched_at is not None:
                     age = _cache_age_seconds(cache.fetched_at)
                     lines.append(Text(f"catalog    {_format_age(age)} old", style=text_s))

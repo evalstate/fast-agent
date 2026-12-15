@@ -23,7 +23,7 @@ from fast_agent.paths import resolve_home_paths
 if TYPE_CHECKING:
     from fast_agent.config import MCPServerSettings, Settings
 
-CACHE_FORMAT_VERSION: Final[int] = 1
+CACHE_FORMAT_VERSION: Final[int] = 2
 MAX_PERSISTED_AGE_SECONDS: Final[float] = 7 * 24 * 3600
 _SALT_FILENAME: Final[str] = ".salt"
 _SALT_BYTES: Final[int] = 32
@@ -42,7 +42,6 @@ class PersistedServerInfo(BaseModel):
 class PersistedListEntry(BaseModel):
     """Cached primitive listing payload for a single MCP list method."""
 
-    tag: str
     ttl_ms: int | None = None
     cache_scope: str | None = None
     items: list[dict[str, Any]] = Field(default_factory=list)

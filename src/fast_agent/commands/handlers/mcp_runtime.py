@@ -338,11 +338,7 @@ def _agent_has_tool_cache_tags(
     if not callable(get_states):
         return False
     with suppress(Exception):
-        states = get_states()
-        return any(
-            getattr(state, "list_tag", None) is not None or bool(getattr(state, "tool_tags", None))
-            for state in states
-        )
+        return any(state.tool_tags for state in get_states())
     return False
 
 

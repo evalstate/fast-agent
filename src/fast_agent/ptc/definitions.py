@@ -24,7 +24,7 @@ TOOL_CHANGES_META: Final = "fast_agent_tool_changes"
 
 
 def definition_version(tool: Tool) -> str:
-    """Bind local contract changes and optional per-primitive revisions, never list tags.
+    """Bind local contract changes and the optional per-tool revision.
 
     Hash even opaque tags: no server-supplied version strings enter model text or history
     metadata. Keep checking the descriptor if a server forgets to advance its tag.

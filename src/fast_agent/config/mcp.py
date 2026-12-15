@@ -330,7 +330,7 @@ class MCPServerSettings(BaseModel):
     """Whether to include this server's instructions in the system prompt (default: True)."""
 
     definition_cache: bool = True
-    """Whether to cache tagged MCP tool definitions in memory and on disk (default: True)."""
+    """Whether to reuse MCP tool listings in memory and persist eligible listings (default: True)."""
 
     zero_ttl_policy: ZeroTtlPolicy = DEFAULT_ZERO_TTL_POLICY
     """Check zero-TTL tool catalogs once per model step, user turn or connection."""

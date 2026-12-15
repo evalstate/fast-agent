@@ -43,7 +43,10 @@ Assert on the JSON-RPC methods the peer receives, not calls to a Python listing
 helper: an SDK hit may not send a request. Count startup separately from turns.
 For persistence, create a fresh agent and SDK client sharing only the temporary
 cache directory. Check the tag on the first invocation as well as the absence
-of a list request. The peer models experimental list and per-tool tags.
+of a list request. The peer uses the PR 81 prototype: per-tool
+`_meta["io.modelcontextprotocol/primitiveTag"]` in place of `Tool.tag`, a
+matching request pin and HTTP header, boolean `stale` on accepted calls and
+HTTP 409 / JSON-RPC `-32030` on rejection. No collection tags are needed.
 
 Use the real Streamable HTTP server for subscription and listener rotation
 budgets, and the stdio test for legacy notification handling. Observe local
@@ -60,7 +63,7 @@ uv run pytest -q tests/unit/fast_agent/ptc/test_ptc_{late_functions,tool_sources
 `test_definition_transitions` replays one sequence of updates, reversions,
 removals and restoration from different starting exposures. Check the actual
 model input as well as the pre-step badge. The HTTP cases add visible search,
-tag revisions, list-only churn, call preparation and request counts.
+tag rotation, unseen siblings, call preparation and request counts.
 
 For a local interop demo with the sibling HF server, run in separate terminals:
 

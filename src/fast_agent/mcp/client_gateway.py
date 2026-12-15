@@ -8,11 +8,13 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx2
+from anyio.abc import ObjectSendStream
 from httpx2 import HTTPStatusError
 from mcp.client.sse import sse_client
 from mcp.client.stdio import StdioServerParameters, get_default_environment
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
+from mcp.shared.message import ClientMessageMetadata, SessionMessage
 from mcp_types import JSONRPCError, JSONRPCMessage, JSONRPCRequest, JSONRPCResponse
 from pydantic import TypeAdapter, ValidationError
 
@@ -20,6 +22,7 @@ from fast_agent.core.exceptions import walk_exception_chain
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.home import build_child_environment
 from fast_agent.mcp.client_connection import MCPClientConnection
+from fast_agent.mcp.definition_tags import extract_primitive_tag
 from fast_agent.mcp.hf_auth import add_forwarded_hf_auth_header
 from fast_agent.mcp.logger_textio import get_stderr_handler
 from fast_agent.mcp.oauth_client import OAuthEventHandler, build_oauth_provider
@@ -57,6 +60,7 @@ type EffectiveMCPAuthMode = Literal[
 ]
 HttpResponseHandler = Callable[[httpx2.Response], Awaitable[None]]
 _JSONRPC_MESSAGE_ADAPTER = TypeAdapter(JSONRPCMessage)
+_PRIMITIVE_TAG_HEADER = "Mcp-Primitive-Tag"
 
 
 @dataclass(frozen=True, slots=True)
@@ -389,6 +393,8 @@ def _create_transport(
             allowed_private_origins=config.allowed_private_origins,
         )
     http_client = httpx2.AsyncClient(**client_kwargs)
+    # Pins belong to individual calls, never the server's default headers.
+    http_client.headers.pop(_PRIMITIVE_TAG_HEADER, None)
     return _managed_http_transport_context(
         http_client,
         streamable_http_client(config.url, http_client=http_client),
@@ -651,13 +657,35 @@ def _http_timeout(config: MCPServerSettings) -> httpx2.Timeout | None:
     )
 
 
+@dataclass(slots=True)
+class _PrimitiveTagWriter(ObjectSendStream[SessionMessage]):
+    """Mirror the pin on each round trip before the SDK serializes the request."""
+
+    writer: ObjectSendStream[SessionMessage]
+
+    async def send(self, item: SessionMessage) -> None:
+        request = item.message
+        params = request.params if isinstance(request, JSONRPCRequest) else None
+        tag = extract_primitive_tag(params.get("_meta")) if params else None
+        if tag is not None:
+            metadata = item.metadata or ClientMessageMetadata()
+            if isinstance(metadata, ClientMessageMetadata):
+                headers = {**(metadata.headers or {}), _PRIMITIVE_TAG_HEADER: tag}
+                item = SessionMessage(request, replace(metadata, headers=headers))
+        await self.writer.send(item)
+
+    async def aclose(self) -> None:
+        await self.writer.aclose()
+
+
 @asynccontextmanager
 async def _managed_http_transport_context(
     http_client: httpx2.AsyncClient,
     transport_context: AbstractAsyncContextManager,
 ):
     async with http_client, transport_context as streams:
-        yield streams
+        reader, writer, *extra = streams
+        yield reader, _PrimitiveTagWriter(writer), *extra
 
 
 def _normalize_network_origin(scheme: str, host: str, port: int | None) -> str:

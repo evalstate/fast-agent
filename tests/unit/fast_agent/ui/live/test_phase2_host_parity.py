@@ -812,8 +812,6 @@ async def test_tool_sheet_prefers_cached_surface_and_reports_refresh_failure_and
                 ToolCacheRefreshResult(
                     server_name=server_name,
                     ok=False,
-                    old_list_tag="v1",
-                    new_list_tag=None,
                     tool_count=0,
                     error="upstream timeout",
                 )

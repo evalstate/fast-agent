@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import re
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -12,13 +12,16 @@ from mcp.client.caching import MAX_TTL_MS
 from fast_agent.mcp.server_declaration import DEFAULT_ZERO_TTL_POLICY
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from fast_agent.mcp.server_declaration import ZeroTtlPolicy
 
-STALE_DEFINITIONS_ERROR_CODE = -32987
-META_TAG_KEY = "io.modelcontextprotocol/tag"
-META_KNOWN_TAGS_KEY = "io.modelcontextprotocol/knownTags"
+DEFINITION_TAG_MISMATCH = -32030
+# transports-wg#81 prototype: use the request key on descriptors too until
+# the SDK supports Tool.tag. There is no collection or discovery tag.
 META_PRIMITIVE_TAG_KEY = "io.modelcontextprotocol/primitiveTag"
-META_STALE_TAGS_KEY = "io.modelcontextprotocol/staleTags"
+META_STALE_KEY = "io.modelcontextprotocol/stale"
+_TAG = re.compile(r"[A-Za-z0-9._~:+/=-]{1,256}")
 
 ServerToolCacheMode = Literal["optimistic", "ttl", "bypass"]
 
@@ -29,19 +32,8 @@ class PreparedToolTagContext:
 
     server_name: str
     tool_name: str
-    list_tag: str | None = None
     primitive_tag: str | None = None
     attachment_id: int | None = None
-
-    def to_known_tags(self) -> dict[str, str]:
-        """Return knownTags payload for Phase 1 (`tools/list` only)."""
-        if self.list_tag:
-            return {"tools/list": self.list_tag}
-        return {}
-
-    @property
-    def has_tags(self) -> bool:
-        return bool(self.list_tag or self.primitive_tag)
 
 
 @dataclass(slots=True)
@@ -51,8 +43,6 @@ class ServerToolCacheState:
     server_name: str
     mode: ServerToolCacheMode = "ttl"
     mode_explicit: bool = False
-    list_tag: str | None = None
-    discover_tag: str | None = None
     tool_tags: dict[str, str] = field(default_factory=dict)
     ttl_ms: int | None = None
     cache_scope: str | None = None
@@ -113,8 +103,6 @@ class ToolCacheRefreshResult:
 
     server_name: str
     ok: bool
-    old_list_tag: str | None
-    new_list_tag: str | None
     tool_count: int
     error: str | None = None
 
@@ -156,74 +144,24 @@ def reset_active_prepared_tool_tags(token: Token[_PreparedToolExecution | None])
     _active_prepared_tools.reset(token)
 
 
-def _non_empty_str(value: Any) -> str | None:
-    if isinstance(value, str) and value:
-        return value
-    return None
-
-
-def extract_result_tag(meta: Mapping[str, Any] | None) -> str | None:
-    """Extract `io.modelcontextprotocol/tag` from a result `_meta` mapping."""
-    if not isinstance(meta, Mapping):
-        return None
-    return _non_empty_str(meta.get(META_TAG_KEY))
-
-
 def extract_primitive_tag(meta: Mapping[str, Any] | None) -> str | None:
-    """Extract `io.modelcontextprotocol/primitiveTag` from a tool's `_meta` mapping."""
-    if not isinstance(meta, Mapping):
-        return None
-    return _non_empty_str(meta.get(META_PRIMITIVE_TAG_KEY))
+    """Only pin opaque tags that can be sent unchanged in the body and HTTP header."""
+    tag = meta.get(META_PRIMITIVE_TAG_KEY) if meta else None
+    return tag if isinstance(tag, str) and _TAG.fullmatch(tag) else None
 
 
-def _normalize_tag_map(candidate: Any) -> dict[str, str] | None:
-    if not isinstance(candidate, Mapping):
-        return None
-    normalized: dict[str, str] = {}
-    for key, value in candidate.items():
-        if isinstance(key, str) and key and isinstance(value, str) and value:
-            normalized[key] = value
-    return normalized or None
-
-
-def extract_stale_tags(
-    payload: Any,
-    *,
-    from_error_data: bool = False,
-) -> dict[str, str] | None:
-    """Extract stale definition tags from `CallToolResult.meta` or `MCPError.data`."""
-    if not isinstance(payload, Mapping):
-        return None
-    keys = ("staleTags", META_STALE_TAGS_KEY) if from_error_data else (META_STALE_TAGS_KEY,)
-    for key in keys:
-        stale = _normalize_tag_map(payload.get(key))
-        if stale is not None:
-            return stale
-    return None
+def is_stale_result(meta: Mapping[str, Any] | None) -> bool:
+    return meta is not None and meta.get(META_STALE_KEY) is True
 
 
 def merge_call_meta(
     base_meta: Mapping[str, Any] | None,
     tag_ctx: PreparedToolTagContext | None,
 ) -> dict[str, Any] | None:
-    """Non-mutating merge of base call metadata with prepared definition tags."""
-    known_tags = tag_ctx.to_known_tags() if tag_ctx is not None else {}
-    primitive_tag = tag_ctx.primitive_tag if tag_ctx is not None and tag_ctx.primitive_tag else None
-
-    if base_meta is None and not known_tags and primitive_tag is None:
-        return None
-
-    merged: dict[str, Any] = dict(base_meta) if base_meta is not None else {}
-
-    if known_tags:
-        existing_known = merged.get(META_KNOWN_TAGS_KEY)
-        combined_known: dict[str, Any] = (
-            dict(existing_known) if isinstance(existing_known, Mapping) else {}
-        )
-        combined_known.update(known_tags)
-        merged[META_KNOWN_TAGS_KEY] = combined_known
-
-    if primitive_tag is not None:
-        merged[META_PRIMITIVE_TAG_KEY] = primitive_tag
-
-    return merged if merged else None
+    """Only the descriptor used to prepare the call can supply the pin."""
+    merged = dict(base_meta or {})
+    if tag_ctx is not None and tag_ctx.primitive_tag is not None:
+        merged[META_PRIMITIVE_TAG_KEY] = tag_ctx.primitive_tag
+    else:
+        merged.pop(META_PRIMITIVE_TAG_KEY, None)
+    return merged or None

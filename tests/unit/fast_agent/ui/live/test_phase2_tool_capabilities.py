@@ -271,7 +271,6 @@ def _make_sample_model(
             server_name="hf",
             mode="ttl",
             ttl_ms=300_000,
-            list_tag="a41f",
             fetched_at=time.time() - 120,
             tool_count=3,
             refreshes=1,
@@ -280,7 +279,6 @@ def _make_sample_model(
         ServerToolCacheState(
             server_name="github",
             mode="ttl",
-            list_tag="9c02",
             fetched_at=time.time() - 600,
             tool_count=1,
             stale_rejections=1,
