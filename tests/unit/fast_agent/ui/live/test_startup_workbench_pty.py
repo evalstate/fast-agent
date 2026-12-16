@@ -187,8 +187,14 @@ class _PtyEnv:
     def wait_event(self, name: str, timeout: float = 15.0) -> None:
         end = time.monotonic() + timeout
         while time.monotonic() < end and not any(e.get("event") == name for e in self.events()):
-            time.sleep(0.02)
-        assert any(e.get("event") == name for e in self.events()), f"Missing {name!r}"
+            # Keep consuming frames like a real terminal. A full PTY can block
+            # startup before the fake server receives its initialize request.
+            self.drain(0.02)
+            if self.proc and self.proc.poll() is not None:
+                break
+        assert any(e.get("event") == name for e in self.events()), (
+            f"Missing {name!r}; tail={self.text()[-400:]!r}"
+        )
 
     def wait_for(self, marker: bytes | str, timeout: float = 15.0) -> None:
         end = time.monotonic() + timeout
