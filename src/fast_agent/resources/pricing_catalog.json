@@ -1,6 +1,6 @@
 {
   "schema": "fast-agent.pricing/v1",
-  "catalog_version": "2026-12-16.1",
+  "catalog_version": "2026-12-16.3",
   "currency": "USD",
   "unit": "usd_per_million_tokens",
   "rules": [
@@ -4291,7 +4291,7 @@
       "rates": {
         "input": "0.15",
         "output": "0.60",
-        "cache_read": "0.15"
+        "cache_read": "0.003"
       }
     },
     {
@@ -4314,6 +4314,28 @@
         "input": "0.075",
         "output": "0.30",
         "cache_read": "0.0015"
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214-hf-coreweave",
+      "match": {
+        "model": {
+          "values": [
+            "deepseek-ai/deepseek-v4.1-flash-1214"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "coreweave"
+        ]
+      },
+      "rates": {
+        "input": "0.15",
+        "output": "0.60",
+        "cache_read": "0.003"
       }
     },
     {

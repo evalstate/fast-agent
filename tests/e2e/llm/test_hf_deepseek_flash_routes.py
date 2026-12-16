@@ -21,6 +21,7 @@ _FLASH_0731_BACKENDS = ("baseten", "deepinfra", "together", "novita", "fireworks
     "model",
     [
         "deepseek-hf",
+        "deepseek-hf-coreweave",
         *(f"hf.deepseek-ai/DeepSeek-V4-Flash-0731:{backend}" for backend in _FLASH_0731_BACKENDS),
     ],
 )

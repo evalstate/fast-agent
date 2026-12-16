@@ -171,6 +171,18 @@ def test_deepseek_catalog_exposes_native_responses_models() -> None:
     assert aliases == ["DeepSeek V4.1 Flash", "DeepSeek V4 Pro"]
 
 
+def test_deepseek_flash_routes_lead_hf_picker() -> None:
+    entries = ModelSelectionCatalog.list_current_entries(Provider.HUGGINGFACE)
+    default, alternative = entries[:2]
+    assert default.alias == "deepseek-hf"
+    assert alternative.alias == "deepseek-hf-coreweave"
+    assert default.display_label != alternative.display_label
+    for entry, backend in ((default, "fireworks-ai"), (alternative, "coreweave")):
+        model = ModelFactory.resolve_model_spec(entry.alias)
+        assert model.provider == Provider.HUGGINGFACE
+        assert model.wire_model_name == f"deepseek-ai/DeepSeek-V4.1-Flash-1214:{backend}"
+
+
 def test_non_current_aliases_are_listed_but_not_current() -> None:
     for provider in Provider:
         current_aliases = ModelSelectionCatalog.list_current_aliases(provider)

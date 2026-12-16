@@ -985,7 +985,9 @@ def test_deepseek_v41_hf_model_profile_fallback(backend: str, query: str, effort
     (
         ("1017:novita", None),
         ("1017:fireworks-ai", 393_216),
-        ("1214:fireworks-ai", 393_216),
+        ("1214:fireworks-ai", None),
+        ("1214:coreweave", None),
+        ("1214", None),
     ),
 )
 def test_deepseek_dated_flash_request_contract(
@@ -1072,8 +1074,9 @@ def _structured_phase_request(
 @pytest.mark.parametrize(
     ("model", "deferred", "max_tokens"),
     (
-        ("deepseek-hf", True, 393_216),
-        ("deepseek-hf?structured_tools=always", False, 393_216),
+        ("deepseek-hf", True, None),
+        ("deepseek-hf-coreweave", True, None),
+        ("deepseek-hf?structured_tools=always", False, None),
         ("deepseek41-hf", True, None),
         ("deepseek-v41-hf", True, None),
         ("deepseek41-hf?structured_tools=always", False, None),
@@ -1315,6 +1318,8 @@ def test_deepseek_v41_configured_backend_uses_model_profile(backend: str) -> Non
     (
         "deepseek-ai/DeepSeek-V4-Flash-0731:together",
         "deepseek-ai/DeepSeek-V4.1-Flash:novita",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214:coreweave",
     ),
 )
 @pytest.mark.parametrize("limit", (None, 4096, 393216))
@@ -1356,6 +1361,8 @@ def test_scaleway_deepseek_uses_backend_context_for_compaction(explicit_backend:
         "deepseek-ai/DeepSeek-V4-Flash-0731:together",
         "deepseek-ai/DeepSeek-V4-Flash-0731:deepinfra",
         "deepseek-ai/DeepSeek-V4.1-Flash:novita",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214:coreweave",
     ),
 )
 def test_deepseek_route_defaults_preserve_per_call_output_override(model: str) -> None:

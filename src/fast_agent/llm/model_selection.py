@@ -216,6 +216,22 @@ class ModelSelectionCatalog:
         ),
         Provider.HUGGINGFACE: (
             _builtin_entry(
+                "deepseek-hf",
+                display_label="DeepSeek V4.1 Flash (fireworks-ai)",
+                description="1214 checkpoint",
+            ),
+            _builtin_entry(
+                "deepseek-hf-coreweave",
+                display_label="DeepSeek V4.1 Flash (coreweave)",
+                description="1214 checkpoint",
+            ),
+            # _builtin_entry(
+            #     "DeepSeek V4.1 Flash (novita)",
+            #     display_label="DeepSeek V4.1 Flash 0910 (novita)",
+            #     description="original 10 September checkpoint",
+            #     current=False,
+            # ),
+            _builtin_entry(
                 "ergo",
                 display_label="Amazon Ergo (amazon-bedrock)",
                 description="text-only HF route",
@@ -272,17 +288,6 @@ class ModelSelectionCatalog:
             ),
             # _builtin_entry("GLM 5.3 Flash (novita)", display_label="GLM 5.3 Flash (novita)", fast=True),
             # _builtin_entry("GLM 5.3 Flash (zai-org)", display_label="GLM 5.3 Flash (zai-org)", fast=True),
-            _builtin_entry(
-                "deepseek-hf",
-                display_label="DeepSeek V4.1 Flash (fireworks-ai)",
-                description="1214 checkpoint",
-            ),
-            # _builtin_entry(
-            #     "DeepSeek V4.1 Flash (novita)",
-            #     display_label="DeepSeek V4.1 Flash 0910 (novita)",
-            #     description="original 10 September checkpoint",
-            #     current=False,
-            # ),
             _builtin_entry(
                 "kimi26",
                 display_label="Kimi 2.6",

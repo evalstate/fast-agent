@@ -39,6 +39,7 @@ class ArithmeticResult(BaseModel):
         "copilot.claude-fable-5.1",
         "copilot.claude-fable-5.2",
         "deepseek-hf",
+        "deepseek-hf-coreweave",
         "beam",
     ],
 )

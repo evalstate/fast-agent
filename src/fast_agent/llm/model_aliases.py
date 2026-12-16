@@ -136,6 +136,7 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "zaiglm53": "zai.glm-5.3",
     "zaiglm53flash": "zai.glm-5.3-flash",
     "deepseek-hf": "hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai",
+    "deepseek-hf-coreweave": "hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:coreweave",
     "deepseek41-hf": "hf.deepseek-ai/DeepSeek-V4.1-Flash:novita",
     "deepseek-v41-hf": "hf.deepseek-ai/DeepSeek-V4.1-Flash:novita",
     "DeepSeek V4.1 Flash (novita)": "hf.deepseek-ai/DeepSeek-V4.1-Flash:novita",

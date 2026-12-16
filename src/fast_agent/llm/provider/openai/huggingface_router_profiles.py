@@ -285,8 +285,8 @@ _DEEPSEEK_V41_REASONING = TopLevelReasoningEffort(
     toggle_disable=False,
 )
 _DEEPSEEK_REASONING = TopLevelReasoningEffort(default_effort="max")
-# Both V4.1 Flash checkpoints on Novita: backend output default instead of max_tokens.
-_DEEPSEEK_NOVITA_PROFILE = HuggingFaceRouteProfile(
+# Let the backend choose the output limit on 1214 and the older Novita routes.
+_DEEPSEEK_PROVIDER_LIMIT_PROFILE = HuggingFaceRouteProfile(
     reasoning=_DEEPSEEK_REASONING,
     omit_default_max_tokens=True,
 )
@@ -423,14 +423,15 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
         RouterProfileRule(
             model=_DEEPSEEK_V41_FLASH_1017,
             backends=frozenset({"novita"}),
-            profile=_DEEPSEEK_NOVITA_PROFILE,
+            profile=_DEEPSEEK_PROVIDER_LIMIT_PROFILE,
         ),
-        *(
-            RouterProfileRule(
-                model=model,
-                profile=HuggingFaceRouteProfile(reasoning=_DEEPSEEK_REASONING),
-            )
-            for model in (_DEEPSEEK_V41_FLASH_1017, _DEEPSEEK_V41_FLASH_1214)
+        RouterProfileRule(
+            model=_DEEPSEEK_V41_FLASH_1017,
+            profile=HuggingFaceRouteProfile(reasoning=_DEEPSEEK_REASONING),
+        ),
+        RouterProfileRule(
+            model=_DEEPSEEK_V41_FLASH_1214,
+            profile=_DEEPSEEK_PROVIDER_LIMIT_PROFILE,
         ),
         RouterProfileRule(
             model=_DEEPSEEK_V4_FLASH,
@@ -468,7 +469,7 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
         RouterProfileRule(
             model=_DEEPSEEK_V41_FLASH,
             backends=frozenset({"novita"}),
-            profile=replace(_DEEPSEEK_NOVITA_PROFILE, reasoning=_DEEPSEEK_V41_REASONING),
+            profile=replace(_DEEPSEEK_PROVIDER_LIMIT_PROFILE, reasoning=_DEEPSEEK_V41_REASONING),
         ),
         RouterProfileRule(
             model=_DEEPSEEK_V4_FLASH,

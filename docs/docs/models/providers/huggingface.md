@@ -167,19 +167,22 @@ images through HF; native Z.ai PDF/MOV support is not available on HF routes.
 ## DeepSeek V4.1 Flash
 
 `deepseek-hf` selects [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
-via Fireworks. This pins the December 14 checkpoint, which the
+via Fireworks. Select `deepseek-hf-coreweave` to use the same checkpoint via
+CoreWeave. Both routes pin the December 14 checkpoint, which the
 [native DeepSeek route](deepseek.md) also serves as `deepseek-flash`.
 
 ```bash
 fast-agent --model deepseek-hf
+fast-agent --model deepseek-hf-coreweave
 fast-agent --model "deepseek-hf?reasoning=high"
 fast-agent --model "hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai?reasoning=off"
 ```
 
 The profile supports text and image input (JPEG, PNG, WebP and GIF), text
-output and a 1,048,576-token context window. Fast-agent sends a 393,216-token
-output limit by default. Use `deepseek-hf?max_tokens=...` to set a smaller
-budget. The [HF request size limit](#inline-images-and-the-request-size-limit)
+output and a 1,048,576-token context window. For the 1214 checkpoint, fast-agent
+omits `max_tokens` by default so the provider chooses the output budget. Set an
+explicit limit with `?max_tokens=...` on either alias.
+The [HF request size limit](#inline-images-and-the-request-size-limit)
 still applies to inline images.
 
 Reasoning defaults to `max`. Fast-agent sends `none`, `low`, `high` or `max`
@@ -190,10 +193,11 @@ Reasoning history is replayed as `reasoning_content`.
 Structured output uses `json_schema`. With tools available, the default
 `defer` policy runs a tools-only phase before requesting a schema-only final
 answer without tools. `?structured_tools=always` requests both together.
-Programmatic tool calling is off by default.
+Programmatic tool calling (PTC) is on by default for DeepSeek Flash models,
+including earlier checkpoints. Use `?ptc=off` or `--no-ptc` to disable it.
 
-Live Fireworks checks on December 16, 2026 verified streaming, all reasoning
-settings (including no reasoning-channel output for `off` and `none`), PNG
+Live checks on Fireworks and CoreWeave on December 16, 2026 verified streaming,
+all reasoning settings (including no reasoning-channel output for `off` and `none`), PNG
 input, two parallel tool calls and their follow-up, and schema output both
 directly and after a tool call.
 

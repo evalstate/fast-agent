@@ -940,7 +940,7 @@ class ModelDatabase:
         anthropic_web_search_version=ANTHROPIC_WEB_SEARCH_LEGACY,
         anthropic_web_fetch_version=ANTHROPIC_WEB_FETCH_LEGACY,
     )
-    DEEPSEEK_V4_FLASH = ModelParameters(
+    DEEPSEEK_V4_PRO = ModelParameters(
         context_window=1_048_576,
         max_output_tokens=393_216,
         tokenizes=TEXT_ONLY,
@@ -955,7 +955,7 @@ class ModelDatabase:
         shell_tool_name="Shell",
         shell_edit_tool="write_text_file",
     )
-    DEEPSEEK_V4_PRO = DEEPSEEK_V4_FLASH
+    DEEPSEEK_V4_FLASH = _model_variant(DEEPSEEK_V4_PRO, ptc_enabled=True)
     DEEPSEEK_V41_FLASH = _model_variant(DEEPSEEK_V4_FLASH, tokenizes=[*OPENAI_VISION, "image/gif"])
 
     # Shared by the HF V4.1 Flash checkpoints. Combined schema+tools

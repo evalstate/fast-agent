@@ -14,6 +14,9 @@ It uses a stateless Responses API over SSE and supports `deepseek-flash`
 (DeepSeek V4.1 Flash) and `deepseek-v4-pro`. Flash supports vision, a 1M-token
 context window, and up to 384K output tokens.
 
+Programmatic tool calling (PTC) is on by default for Flash and opt-in for Pro.
+Use `deepseek?ptc=off` or `--no-ptc` to disable it.
+
 The retired API IDs `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp`
 remain accepted: DeepSeek redirects them to V4.1 Flash. They are no longer
 listed in the model picker.

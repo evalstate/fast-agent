@@ -1082,7 +1082,28 @@ def test_deepseek_hf_alias_resolves_to_fireworks_1214() -> None:
     assert resolved.wire_model_name == "deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai"
     assert resolved.max_output_tokens == 393_216
     assert resolved.context_window == 1_048_576
-    assert resolved.resolve_ptc_enabled() is False
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "deepseek",
+        "deepseek-v4-flash",
+        "deepseek-hf",
+        "deepseek-hf-coreweave",
+        "deepseek41-hf",
+        "hf.deepseek-ai/DeepSeek-V4.1-Flash-1017:fireworks-ai",
+        "hf.deepseek-ai/DeepSeek-V4-Flash-0731:baseten",
+    ],
+)
+def test_deepseek_flash_defaults_to_ptc_unless_disabled(model: str) -> None:
+    assert ModelFactory.resolve_model_spec(model).resolve_ptc_enabled()
+    assert not ModelFactory.resolve_model_spec(f"{model}?ptc=off").resolve_ptc_enabled()
+
+
+def test_deepseek_pro_keeps_ptc_opt_in() -> None:
+    assert not ModelFactory.resolve_model_spec("deepseekpro").resolve_ptc_enabled()
+    assert ModelFactory.resolve_model_spec("deepseekpro?ptc=on").resolve_ptc_enabled()
 
 
 def test_hf_routed_gpt_oss_alias_resolves_model_metadata():
