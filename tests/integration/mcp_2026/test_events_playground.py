@@ -9,8 +9,10 @@ import socket
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -22,6 +24,7 @@ from rich.console import Console
 from typer._click.utils import strip_ansi
 
 from fast_agent.config import MCPServerSettings
+from fast_agent.mcp import transport_tracking
 from fast_agent.mcp.events_extension import (
     EVENTS_EXTENSION,
     EVENTS_UNSUPPORTED,
@@ -448,8 +451,13 @@ async def test_drop_push_streams_reconnects_from_cursor(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_mcp_status_display_tracks_open_push_and_poll_event_subscriptions(
-    fast_agent: Any, playground_url: str
+    fast_agent: Any, playground_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Keep recording and snapshotting in the same wall-clock bucket.
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = datetime.now(UTC)
+    monkeypatch.setattr(transport_tracking, "datetime", clock)
+
     room = "test-room-04"
     room_api = f"{playground_url}/r/{room}"
     mcp_url = f"{room_api}/mcp"
