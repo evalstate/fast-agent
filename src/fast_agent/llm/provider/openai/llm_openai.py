@@ -885,8 +885,9 @@ class OpenAILLM(
                 )
             )
 
-            # Fire "stop" event when tool calls complete
-            if choice.finish_reason == "tool_calls":
+            # Fire "stop" event when tool calls complete. Any normal finish completes them:
+            # some compatible endpoints (e.g. Gemini) report "stop" rather than "tool_calls".
+            if choice.finish_reason and choice.finish_reason not in OPENAI_FINISH_REASON_MAP:
                 self._finalize_tool_calls_on_stop(
                     tool_call_started=tool_call_started,
                     model=model,
