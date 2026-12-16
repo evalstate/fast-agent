@@ -53,6 +53,7 @@ from fast_agent.command_actions.accessors import (
     plugin_commands_for_agent,
     plugin_commands_for_provider,
 )
+from fast_agent.command_actions.session_metadata import with_native_session_hint
 from fast_agent.commands.command_catalog import command_action_names
 from fast_agent.commands.context import CommandContext, StaticAgentProvider
 from fast_agent.commands.handlers import discover as discover_handlers
@@ -64,6 +65,7 @@ from fast_agent.commands.protocols import ACPCommandAllowlistProvider
 from fast_agent.commands.renderers.command_markdown import render_command_outcome_markdown
 from fast_agent.commands.renderers.history_markdown import render_history_overview_markdown
 from fast_agent.commands.results import CommandOutcome
+from fast_agent.commands.shared_command_intents import parse_session_command_intent
 from fast_agent.config import get_settings
 from fast_agent.core.agent_app import AgentApp
 from fast_agent.core.exceptions import AgentConfigError
@@ -457,41 +459,42 @@ class SlashCommandHandler:
 
     def get_available_commands(self) -> list[AvailableCommand]:
         """Get combined session commands and current agent's commands."""
-        commands = [
-            command.available_command() for command in self._get_allowed_session_commands().values()
-        ]
-
-        # Add agent-specific commands if current agent is ACP-aware
+        allowed = self._get_allowed_session_commands()
         agent = self._get_current_agent()
-        if isinstance(agent, ACPAwareProtocol):
+        acp_commands = agent.acp_commands if isinstance(agent, ACPAwareProtocol) else {}
+        agent_commands = plugin_commands_for_agent(agent) or {}
+        global_commands = plugin_commands_for_provider(self.instance.app) or {}
+
+        # Use the metadata of the plugin that actually handles browsing.
+        session_plugin = None
+        if agent is not None and "session" not in acp_commands:
+            session_plugin = agent_commands.get("session") or global_commands.get("session")
+
+        commands: list[AvailableCommand] = []
+        for name, spec in allowed.items():
+            command = spec.available_command()
+            if name == "session" and session_plugin is not None:
+                command.description = with_native_session_hint(session_plugin.description)
+                if session_plugin.input_hint:
+                    native_hint = command.input.root.hint if command.input is not None else None
+                    command.input = _command_input(
+                        f"{session_plugin.input_hint} | {native_hint}"
+                        if native_hint
+                        else session_plugin.input_hint
+                    )
+            commands.append(command)
+
+        for command_specs in (acp_commands, agent_commands, global_commands):
             _append_unshadowed_commands(
                 commands,
                 (
                     (name, command.description, command.input_hint)
-                    for name, command in agent.acp_commands.items()
+                    for name, command in command_specs.items()
                 ),
             )
 
-        agent_commands = plugin_commands_for_agent(agent)
-        if agent_commands:
-            _append_unshadowed_commands(
-                commands,
-                (
-                    (name, command.description, command.input_hint)
-                    for name, command in agent_commands.items()
-                ),
-            )
-
-        global_commands = plugin_commands_for_provider(self.instance.app)
-        if global_commands:
-            _append_unshadowed_commands(
-                commands,
-                (
-                    (name, command.description, command.input_hint)
-                    for name, command in global_commands.items()
-                ),
-            )
-
+        if "session" not in allowed:
+            commands = [cmd for cmd in commands if strip_casefold(cmd.name) != "session"]
         return commands
 
     def _get_current_llm(self) -> FastAgentLLMProtocol | None:
@@ -815,6 +818,14 @@ class SlashCommandHandler:
             if builtin is not None:
                 return await builtin.handler(arguments)
             return f"Unknown command: /{command_name}"
+
+        if normalized_command_name == "session":
+            builtin = self._get_allowed_session_commands().get("session")
+            if builtin is None:
+                return f"Unknown command: /{command_name}"
+            if not parse_session_command_intent(arguments).allows_browser:
+                return await builtin.handler(arguments)
+            original_command_name = "session"
 
         # Exact-case agent/plugin commands win before case-folded built-ins.
         agent = self._get_current_agent()

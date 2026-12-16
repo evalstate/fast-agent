@@ -180,6 +180,51 @@ async def test_patch_snapshot_and_patch_unowned(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("protect_pinned", [True, False])
+async def test_delete_session_checks_pin_under_lease_when_opted_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protect_pinned: bool
+) -> None:
+    writer = _make_manager(tmp_path)
+    deleter = _make_manager(tmp_path)
+    try:
+        session = writer.create_session(metadata={"title": "Pin before deletion"})
+        sid, session_dir = session.session_id, session.directory
+        await session.close_cleanly()
+        stored = deleter.read_session(sid)
+        assert stored is not None and not is_session_pinned(stored)
+
+        acquire_owner = deleter._locks.acquire_owner
+
+        def pin_before_acquiring_owner(*args: Any, **kwargs: Any) -> Any:
+            snapshot = writer.patch_unowned(
+                sid, lambda snap: setattr(snap.metadata, "pinned", True)
+            )
+            assert snapshot is not None and is_session_pinned(snapshot)
+            return acquire_owner(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(deleter._locks, "acquire_owner", pin_before_acquiring_owner)
+            if protect_pinned:
+                result = deleter.delete_session_result(sid, protect_pinned=True)
+            else:
+                result = deleter.delete_session_result(sid)
+
+        if not protect_pinned:
+            assert result.deleted and not session_dir.exists()
+            return
+
+        assert result.status == "pinned" and not result.deleted
+        stored = writer.read_session(sid)
+        assert stored is not None and is_session_pinned(stored)
+        assert writer.patch_unowned(sid, lambda snap: setattr(snap.metadata, "pinned", False))
+        assert deleter.delete_session_result(sid, protect_pinned=True).deleted
+        assert not session_dir.exists()
+    finally:
+        writer.close()
+        deleter.close()
+
+
+@pytest.mark.asyncio
 async def test_list_sessions_window_summarize_and_prune_empty(tmp_path: Path) -> None:
     mgr = _make_manager(tmp_path, retain_multiple=True)
     try:

@@ -53,6 +53,9 @@ FIELD_DESCRIPTIONS = {
     "PluginCommandActionContext.session_cwd": "Working directory for the interactive session, when available.",
     "PluginCommandActionContext.runtime": "Optional live-runtime capabilities.",
     "PluginCommandActionContext.is_tui": "True when the command is running in the TUI surface.",
+    "PluginCommandActionContext.run_sheet": (
+        "Optional Live sheet host. Use `await ctx.run_sheet(sheet)` to receive the selection or `None` on cancellation."
+    ),
     "PluginCommandActionContext.terminal_interaction": (
         "Use `with ctx.terminal_interaction():` to run a picker; catch `TerminalInteractionUnavailable` to return text instead."
     ),

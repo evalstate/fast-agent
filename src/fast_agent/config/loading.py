@@ -6,6 +6,7 @@ import sys
 import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -617,7 +618,9 @@ def _merge_enabled_plugin_contributions(settings: Settings) -> PluginContributio
             enabled=home_enabled,
             scope="global",
             tools_enabled=settings.plugins.tools_enabled,
-            load_enabled_plugin_contributions=load_enabled_plugin_contributions,
+            load_enabled_plugin_contributions=partial(
+                load_enabled_plugin_contributions, shadowed_plugins=project_enabled
+            ),
         )
         contributions, home_suppressed = _filter_superseded_plugin_contributions(contributions)
         suppressed_discover = suppressed_discover or home_suppressed
@@ -639,13 +642,6 @@ def _merge_enabled_plugin_contributions(settings: Settings) -> PluginContributio
         plugin_commands.update(contributions.commands)
         post_user_turn.update(contributions.post_user_turn)
         tool_call_review.update(contributions.tool_call_review)
-        # Project-enabled plugins shadow global plugins of the same name, including tools_enabled: false.
-        shadowed_plugins = set(project_enabled)
-        plugin_tools = {
-            name: spec
-            for name, spec in plugin_tools.items()
-            if spec.plugin_name not in shadowed_plugins
-        }
         for tool_name, tool_spec in contributions.tools.items():
             existing = plugin_tools.get(tool_name)
             if existing is not None and existing.plugin_name != tool_spec.plugin_name:

@@ -952,6 +952,12 @@ def test_no_home_session_completion_does_not_create_session_storage(
     assert not (home / "sessions").exists()
 
 
+def test_live_resume_prefill_without_session_manager(settings_override: Any) -> None:
+    settings_override({"session_history": False}, reset_session_mgr=True)
+    completer = AgentCompleter(agents=["agent1"], live_mode=True)
+    assert _complete("/resume 261201-1313-aa13", completer) == []
+
+
 def test_session_completion_uses_shared_title_extraction(
     tmp_path: Path, settings_override: Any
 ) -> None:

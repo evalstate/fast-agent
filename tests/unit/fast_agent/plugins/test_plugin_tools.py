@@ -1260,7 +1260,9 @@ tools:
     ]
 
 
-def test_project_plugin_tools_enabled_false_shadows_global_copy(tmp_path: Path) -> None:
+def test_project_plugin_shadows_global_tools_and_renamed_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from fast_agent.config import get_settings
 
     global_home = tmp_path / "global-home"
@@ -1272,6 +1274,10 @@ def test_project_plugin_tools_enabled_false_shadows_global_copy(tmp_path: Path) 
 name: shared-plugin
 version: 0.1.0
 tools_enabled: true
+commands:
+  sessions:
+    description: Old command
+    handler: ./tools_mod.py:greet_tool
 tools:
   greet_tool:
     handler: ./tools_mod.py:greet_tool
@@ -1289,6 +1295,10 @@ tools:
 name: shared-plugin
 version: 0.2.0
 tools_enabled: false
+commands:
+  session:
+    description: New command
+    handler: ./tools_mod.py:greet_tool
 tools:
   greet_tool:
     handler: ./tools_mod.py:greet_tool
@@ -1301,5 +1311,7 @@ tools:
         encoding="utf-8",
     )
 
-    settings = get_settings(config_path=str(project_config), home=str(global_home))
+    monkeypatch.setenv("FAST_AGENT_HOME", str(global_home))
+    settings = get_settings(config_path=project_config)
     assert settings._plugin_tools == ()
+    assert set(settings.commands or {}) == {"session"}

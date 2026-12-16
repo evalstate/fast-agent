@@ -197,8 +197,10 @@ Inside the interactive prompt, agents are lightweight to move between:
 - `/card` loads or shows portable AgentCard definitions.
 - `/packs` manages installed card packs and their marketplace.
 - `/model` shows or changes the active agent's model and model settings.
-- `/reload`, `/history`, `/session`, `/connect`, and `/skills` are also
-  available while you work.
+- `/session list` prints recent sessions. With the `session-finder` plugin enabled,
+  `/session` opens the browser and `/session here sqlite` searches this workspace.
+  Use `/session -- list` to search for a word that is also a command.
+- `/reload`, `/history`, `/connect`, and `/skills` are also available while you work.
 
 <div class="fa-term" aria-label="fast-agent TUI example">
   <div class="fa-term__bar">

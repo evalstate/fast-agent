@@ -370,7 +370,7 @@ class SessionDeleteResult:
     """Detailed persisted session deletion outcome."""
 
     session_id: str
-    status: Literal["deleted", "not_found", "invalid", "busy", "error"]
+    status: Literal["deleted", "not_found", "invalid", "busy", "pinned", "error"]
     owner: SessionOwner | None = None
 
     @property
@@ -2120,9 +2120,13 @@ class SessionManager:
         """Delete an unowned session, preserving the compatibility boolean API."""
         return self.delete_session_result(name).deleted
 
-    def delete_session_result(self, name: str) -> SessionDeleteResult:
-        """Delete a session unless any manager or process owns it."""
-        result = self._delete_session_result_impl(name, only_if_empty=False)
+    def delete_session_result(
+        self, name: str, *, protect_pinned: bool = False
+    ) -> SessionDeleteResult:
+        """Delete an unowned session, optionally refusing pinned sessions under the deletion lock."""
+        result = self._delete_session_result_impl(
+            name, only_if_empty=False, protect_pinned=protect_pinned
+        )
         assert result is not None
         return result
 
@@ -2157,6 +2161,7 @@ class SessionManager:
         name: str,
         *,
         only_if_empty: bool,
+        protect_pinned: bool = False,
     ) -> SessionDeleteResult | None:
         session_id = _normalize_explicit_session_id(name)
         if session_id is None:
@@ -2196,6 +2201,12 @@ class SessionManager:
                     rechecked_dir, recheck_error = self._validate_deletable_session_dir(session_id)
                     if recheck_error is not None or rechecked_dir != session_dir:
                         return recheck_error or SessionDeleteResult(session_id, "invalid")
+                    if protect_pinned:
+                        stored = self.read_session(session_dir)
+                        if stored is None:
+                            return SessionDeleteResult(session_id, "invalid")
+                        if is_session_pinned(stored):
+                            return SessionDeleteResult(session_id, "pinned")
                     if only_if_empty and _is_directory_user_visible(session_dir):
                         return None
                     if self._has_owned_descendant(session_dir):

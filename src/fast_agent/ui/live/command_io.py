@@ -124,7 +124,7 @@ from fast_agent.ui.live.styles import (
     sanitize_display_text,
     sanitize_rich_text_ansi16,
 )
-from fast_agent.ui.prompt.parser import parse_special_input
+from fast_agent.ui.prompt.parser import parse_special_input, plugin_command_parts
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -1473,7 +1473,8 @@ def _optional_session_manager(context: CommandContext) -> Any:
 
 
 async def _try_execute_plugin_command(
-    payload: UnknownCommand,
+    command_name: str,
+    arguments: str,
     *,
     context: CommandContext,
     prompt_provider: Any,
@@ -1486,28 +1487,21 @@ async def _try_execute_plugin_command(
         PluginCommandActionRegistry,
         PluginRuntimeFacade,
     )
-    from fast_agent.command_actions.config import normalize_plugin_command_name
     from fast_agent.commands.handlers.plugins import (
         get_plugin_tools_state,
         set_plugin_tools_enabled,
     )
     from fast_agent.session.subagent_runs import with_hc_child_user_turn_usage
 
-    raw_cmd = payload.command.strip()
-    if not raw_cmd.startswith("/"):
-        return None
-    cmd_head, _, arguments = raw_cmd[1:].partition(" ")
-    command_name = normalize_plugin_command_name(cmd_head)
-    if not command_name:
-        return None
-
     get_agent = getattr(prompt_provider, "get_agent", None) or getattr(
         prompt_provider, "_agent", None
     )
     if not callable(get_agent):
         return None
-    with suppress(Exception):
+    try:
         agent_obj = get_agent(current_agent)
+    except Exception:
+        return None
     if agent_obj is None:
         return None
 
@@ -1543,6 +1537,7 @@ async def _try_execute_plugin_command(
             context, plugin_name=plugin_name, enabled=enabled
         ),
     )
+    live_io = cast("LiveCommandIO", context.io)
     plugin_ctx = PluginCommandActionContext(
         command_name=command_name,
         arguments=arguments.strip(),
@@ -1551,7 +1546,8 @@ async def _try_execute_plugin_command(
         session_cwd=Path.cwd(),
         runtime=runtime,
         is_tui=True,
-        terminal_interaction=cast("LiveCommandIO", context.io).terminal_interaction,
+        terminal_interaction=live_io.terminal_interaction,
+        run_sheet=live_io.run_sheet if live_io.has_sheet_host else None,
         user_turn_usage=with_hc_child_user_turn_usage(
             getattr(prompt_provider, "user_turn_usage", ()),
             _optional_session_manager(context),
@@ -3706,24 +3702,6 @@ async def _live_model_switch(
     return out
 
 
-async def _live_unknown_command(payload: UnknownCommand, args: _LiveDispatchArgs) -> CommandOutcome:
-    plugin_outcome = await _try_execute_plugin_command(
-        payload,
-        context=args.context,
-        prompt_provider=args.prompt_provider,
-        current_agent=args.current_agent,
-    )
-    if plugin_outcome is not None:
-        if plugin_outcome.requires_refresh:
-            _refresh_live_agents(
-                args.prompt_provider, args.current_agent, plugin_outcome, args.meta
-            )
-        return plugin_outcome
-    outcome = CommandOutcome()
-    outcome.add_message(f"Unknown command: {payload.command}", channel="warning")
-    return outcome
-
-
 async def _live_command_error(payload: CommandError, _args: _LiveDispatchArgs) -> CommandOutcome:
     outcome = CommandOutcome()
     outcome.add_message(payload.message, channel="error")
@@ -3807,7 +3785,6 @@ _LIVE_PAYLOAD_OVERRIDES: dict[type[CommandPayload], _LivePayloadHandler] = {
     A2ACommand: _live_a2a,
     ImageGenCommand: _live_image_gen,
     DiscoverCommand: _live_discover,
-    UnknownCommand: _live_unknown_command,
     CommandError: _live_command_error,
     InterruptCommand: _live_interrupt,
     ResumeSessionCommand: _live_resume_or_switch_session,
@@ -3835,6 +3812,23 @@ async def _execute_payload(
     from fast_agent.commands.payload_routes import dispatch_standard_command_payload
 
     meta = extra_meta if extra_meta is not None else {}
+    plugin_request = plugin_command_parts(payload)
+    if plugin_request is not None:
+        plugin_outcome = await _try_execute_plugin_command(
+            *plugin_request,
+            context=context,
+            prompt_provider=prompt_provider,
+            current_agent=current_agent,
+        )
+        if plugin_outcome is not None:
+            if plugin_outcome.requires_refresh:
+                _refresh_live_agents(prompt_provider, current_agent, plugin_outcome, meta)
+            return plugin_outcome
+    if isinstance(payload, UnknownCommand):
+        outcome = CommandOutcome()
+        outcome.add_message(f"Unknown command: {payload.command}", channel="warning")
+        return outcome
+
     live_active_fn = (
         is_turn_active_fn if is_turn_active_fn is not None else (lambda: is_turn_active)
     )

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
+from fast_agent.acp.acp_aware_mixin import ACPCommand
 from fast_agent.acp.command_io import ACPCommandIO
 from fast_agent.acp.slash.handlers import session as session_slash_handlers
+from fast_agent.command_actions import PluginCommandActionSpec
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.commands.session_summaries import FULL_SESSION_USAGE
 from fast_agent.commands.shared_command_intents import parse_session_command_intent
@@ -27,13 +30,16 @@ class _DefaultSessionManager:
 
 
 class _Agent:
-    acp_commands: ClassVar[dict[str, object]] = {}
-
     def __init__(self, session_manager: object | None = None) -> None:
+        self.acp_commands: dict[str, ACPCommand] = {}
+        self.config = SimpleNamespace(commands=None)
         self.context = SimpleNamespace(session_manager=session_manager or _DefaultSessionManager())
 
 
 class _App:
+    plugin_commands: dict[str, PluginCommandActionSpec] | None = None
+    plugin_command_base_path: Path | None = None
+
     def _agent(self, _name: str):
         return _Agent()
 
@@ -507,3 +513,83 @@ async def test_acp_rename_alias_sets_session_title_and_emits_update(tmp_path: Pa
         assert updates == ["acp-session-1"]
     finally:
         manager.close()
+
+
+@pytest.mark.parametrize("source", ["native", "global", "agent", "no_plugin_hint"])
+def test_acp_session_listing_displays_active_browser_metadata(source: str) -> None:
+    app = _App()
+    agent = _Agent()
+    global_spec = PluginCommandActionSpec(
+        "session",
+        "Search archived sessions",
+        "./browser.py:run",
+        input_hint="[query]" if source != "no_plugin_hint" else None,
+    )
+    agent_spec = PluginCommandActionSpec(
+        "session", "Find project sessions", "./project.py:run", input_hint="[project]"
+    )
+    app.plugin_commands = {"session": global_spec} if source != "native" else None
+    agent.config = SimpleNamespace(commands={"session": agent_spec} if source == "agent" else None)
+    handler = make_slash_handler(app, agent)
+
+    [command] = [item for item in handler.get_available_commands() if item.name == "session"]
+    assert command.input is not None
+    hint = command.input.root.hint
+    assert "resume" in hint and "export" in hint
+    if source == "native":
+        assert command.description == "List or manage sessions"
+        return
+
+    active = agent_spec if source == "agent" else global_spec
+    assert active.description in command.description
+    assert "/session list" in command.description
+    if active.input_hint:
+        assert active.input_hint in hint
+    if source == "agent":
+        assert global_spec.description not in command.description
+        assert "[query]" not in hint
+
+
+class _ACPAwareAgent(_Agent):
+    acp = None
+    is_acp_mode = True
+    acp_session_commands_allowlist: set[str] | None = None
+
+    def acp_mode_info(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_acp_session_listing_does_not_advertise_shadowed_plugin() -> None:
+    agent = _ACPAwareAgent()
+    browse = AsyncMock(return_value="Agent browser")
+    agent.acp_commands = {"session": ACPCommand("Agent browser", browse)}
+    agent.config = SimpleNamespace(
+        commands={"session": PluginCommandActionSpec("session", "Browse", "./browser.py:run")}
+    )
+    handler = make_slash_handler(_App(), agent)
+
+    [command] = [item for item in handler.get_available_commands() if item.name == "session"]
+    assert command.description == "List or manage sessions"
+    assert await handler.execute_command("session", "") == "Agent browser"
+    browse.assert_awaited_once_with("")
+
+
+@pytest.mark.asyncio
+async def test_session_browser_respects_native_commands_and_agent_policy(monkeypatch) -> None:
+    app = _App()
+    spec = PluginCommandActionSpec("session", "Browse", "./browser.py:run")
+    app.plugin_commands = {"session": spec}
+    agent = _ACPAwareAgent()
+    handler = make_slash_handler(app, agent)
+    browser = AsyncMock(return_value="Search results")
+    monkeypatch.setattr(handler, "_execute_plugin_command_action", browser)
+
+    assert [c.name for c in handler.get_available_commands()].count("session") == 1
+    assert "# sessions" in await handler.execute_command("session", "list")
+    browser.assert_not_called()
+    assert await handler.execute_command("session", "here sqlite") == "Search results"
+    agent.acp_session_commands_allowlist = {"status"}
+    assert "session" not in {c.name for c in handler.get_available_commands()}
+    assert await handler.execute_command("session", "") == "Unknown command: /session"
+    browser.assert_awaited_once()
