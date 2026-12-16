@@ -353,6 +353,20 @@ def test_rollup_statuses() -> None:
     assert rollup(gift, unknown).cost_usd is None
 
 
+def test_deepseek_flash_1214_fireworks_pricing_is_route_specific() -> None:
+    catalog = pricing.load_catalog(pricing.BUNDLED_CATALOG_PATH)
+    attempt = _attempt(
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        provider=Provider.HUGGINGFACE,
+        upstream_provider="fireworks-ai",
+        cache_read=400_000,
+    )
+    # 600k uncached, 400k cached, 100k output.
+    assert price_turn_usage(attempt, catalog=catalog).cost_usd == pytest.approx(0.0756)
+    unrouted = attempt.model_copy(update={"upstream_provider": None})
+    assert price_turn_usage(unrouted, catalog=catalog).cost_usd is None
+
+
 def test_bundled_catalog_prices_a_shipped_model(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

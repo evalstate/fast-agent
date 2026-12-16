@@ -187,9 +187,9 @@ Aliases such as `deepseek-hf`, `deepseek41-hf` and `deepseek-v41-hf` use
 They use `HF_TOKEN`, provider-specific routing, and their own capability
 metadata.
 
-Since October 17, 2026, DeepSeek serves the `DeepSeek-V4.1-Flash-1017`
+Since December 14, 2026, DeepSeek serves the `DeepSeek-V4.1-Flash-1214`
 checkpoint as `deepseek-flash`. `deepseek-hf` runs the same checkpoint
-(`hf.deepseek-ai/DeepSeek-V4.1-Flash-1017:novita`) via Novita on Hugging Face.
+(`hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai`) via Fireworks on Hugging Face.
 `deepseek41-hf` and `deepseek-v41-hf` remain on the original September 10
 V4.1 Flash checkpoint.
 

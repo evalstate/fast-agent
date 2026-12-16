@@ -12,13 +12,19 @@ from fast_agent.core import Core
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
+_FLASH_0731_BACKENDS = ("baseten", "deepinfra", "together", "novita", "fireworks-ai", "scaleway")
+
 
 @pytest.mark.e2e
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "backend", ("baseten", "deepinfra", "together", "novita", "fireworks-ai", "scaleway")
+    "model",
+    [
+        "deepseek-hf",
+        *(f"hf.deepseek-ai/DeepSeek-V4-Flash-0731:{backend}" for backend in _FLASH_0731_BACKENDS),
+    ],
 )
-async def test_deepseek_flash_route_accepts_default_request(backend: str) -> None:
+async def test_deepseek_flash_route_accepts_default_request(model: str) -> None:
     token = get_token()
     if not token:
         pytest.skip("Set HF_TOKEN or log in with hf auth login to run live route tests")
@@ -30,9 +36,7 @@ async def test_deepseek_flash_route_accepts_default_request(backend: str) -> Non
     await core.initialize()
     try:
         agent = LlmAgent(AgentConfig("hf-route-smoke"), core.context)
-        await agent.attach_llm(
-            ModelFactory.create_factory(f"hf.deepseek-ai/DeepSeek-V4-Flash-0731:{backend}")
-        )
+        await agent.attach_llm(ModelFactory.create_factory(model))
         # Keep the full default output budget to catch provider validation errors,
         # but ask for a tiny answer and bound the runtime of each paid request.
         async with asyncio.timeout(45):

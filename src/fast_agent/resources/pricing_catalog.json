@@ -1,6 +1,6 @@
 {
   "schema": "fast-agent.pricing/v1",
-  "catalog_version": "2026-12-12.1",
+  "catalog_version": "2026-12-16.1",
   "currency": "USD",
   "unit": "usd_per_million_tokens",
   "rules": [
@@ -4292,6 +4292,28 @@
         "input": "0.15",
         "output": "0.60",
         "cache_read": "0.15"
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214-hf-fireworks-ai",
+      "match": {
+        "model": {
+          "values": [
+            "deepseek-ai/deepseek-v4.1-flash-1214"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "fireworks-ai"
+        ]
+      },
+      "rates": {
+        "input": "0.075",
+        "output": "0.30",
+        "cache_read": "0.0015"
       }
     },
     {

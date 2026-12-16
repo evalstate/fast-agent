@@ -1075,11 +1075,11 @@ def test_legacy_native_deepseek_models_are_rejected(legacy_model: str):
         ModelFactory.parse_model_string(legacy_model)
 
 
-def test_deepseek_hf_alias_resolves_to_fireworks_1017() -> None:
+def test_deepseek_hf_alias_resolves_to_fireworks_1214() -> None:
     resolved = ModelFactory.resolve_model_spec("deepseek-hf")
 
     assert resolved.provider == Provider.HUGGINGFACE
-    assert resolved.wire_model_name == "deepseek-ai/DeepSeek-V4.1-Flash-1017:fireworks-ai"
+    assert resolved.wire_model_name == "deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai"
     assert resolved.max_output_tokens == 393_216
     assert resolved.context_window == 1_048_576
     assert resolved.resolve_ptc_enabled() is False

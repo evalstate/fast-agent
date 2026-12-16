@@ -980,13 +980,26 @@ def test_deepseek_v41_hf_model_profile_fallback(backend: str, query: str, effort
         ("?reasoning=off", "none"),
     ),
 )
-def test_deepseek_f1017_novita_request_contract(query: str, effort: str) -> None:
+@pytest.mark.parametrize(
+    "route, max_tokens",
+    (
+        ("1017:novita", None),
+        ("1017:fireworks-ai", 393_216),
+        ("1214:fireworks-ai", 393_216),
+    ),
+)
+def test_deepseek_dated_flash_request_contract(
+    query: str, effort: str, route: str, max_tokens: int | None
+) -> None:
     # Lowercase input must reach the case-sensitive provider with its canonical ID.
-    request = _factory_request(f"hf.deepseek-ai/deepseek-v4.1-flash-1017:novita{query}")
+    request = _factory_request(f"hf.deepseek-ai/deepseek-v4.1-flash-{route}{query}")
 
-    assert request["model"] == "deepseek-ai/DeepSeek-V4.1-Flash-1017:novita"
+    assert request["model"] == f"deepseek-ai/DeepSeek-V4.1-Flash-{route}"
     assert request["reasoning_effort"] == effort
-    assert "max_tokens" not in request
+    if max_tokens is None:
+        assert "max_tokens" not in request
+    else:
+        assert request["max_tokens"] == max_tokens
     assert "max_completion_tokens" not in request
     assert "extra_body" not in request
 
@@ -1204,7 +1217,8 @@ async def test_deepseek_flash_hf_image_input_reaches_wire_only_from_v41(
 @pytest.mark.asyncio
 async def test_deepseek_f1017_novita_image_stream_cumulative_usage() -> None:
     agent = LlmAgent(AgentConfig(name="router-profile-test"))
-    llm = ModelFactory.create_factory("deepseek-hf")(agent=agent)
+    model = "deepseek-ai/DeepSeek-V4.1-Flash-1017:novita"
+    llm = ModelFactory.create_factory(f"hf.{model}")(agent=agent)
     assert isinstance(llm, HuggingFaceLLM)
     # Synthetic values/text based only on the sanitised conformance report (D11),
     # not captured traces: role-only lead, reasoning then text, usage on every chunk,
@@ -1246,7 +1260,6 @@ async def test_deepseek_f1017_novita_image_stream_cumulative_usage() -> None:
         for index, delta in enumerate(deltas)
     ]
     # Use the selected SDK stream path, not the manual accumulator.
-    model = "deepseek-ai/DeepSeek-V4.1-Flash-1017:novita"
     completion, reasoning = await llm._process_stream(_stream_chunks(chunks), model)
 
     assert completion.choices[0].message.content == "A blue square."

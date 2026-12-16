@@ -958,7 +958,7 @@ class ModelDatabase:
     DEEPSEEK_V4_PRO = DEEPSEEK_V4_FLASH
     DEEPSEEK_V41_FLASH = _model_variant(DEEPSEEK_V4_FLASH, tokenizes=[*OPENAI_VISION, "image/gif"])
 
-    # Shared by the HF V4.1 Flash checkpoints (10 September and 1017). Combined schema+tools
+    # Shared by the HF V4.1 Flash checkpoints. Combined schema+tools
     # requests intermittently failed validation on Novita, so structured output defers.
     DEEPSEEK_V41_FLASH_HF = _model_variant(
         DEEPSEEK_V41_FLASH,
@@ -968,7 +968,7 @@ class ModelDatabase:
     )
     # The unlisted 0731 checkpoint shares the HF block; vision arrived with V4.1.
     DEEPSEEK_V4_FLASH_HF = _model_variant(DEEPSEEK_V41_FLASH_HF, tokenizes=TEXT_ONLY)
-    # The 10 September checkpoint cannot disable reasoning on HF. Keep 1017 and
+    # The 10 September checkpoint cannot disable reasoning on HF. Keep later checkpoints and
     # the unprobed 0731 checkpoint's specs separate. Efforts are accepted, but
     # showed no measurable effect in the 2026-11-15 probes.
     DEEPSEEK_V41_FLASH_SEPT_HF = _model_variant(
@@ -1613,6 +1613,7 @@ class ModelDatabase:
         "deepseek-ai/deepseek-v4-flash-0731": _with_fast(DEEPSEEK_V4_FLASH_HF),
         "deepseek-ai/deepseek-v4.1-flash": _with_fast(DEEPSEEK_V41_FLASH_SEPT_HF),
         "deepseek-ai/deepseek-v4.1-flash-1017": _with_fast(DEEPSEEK_V41_FLASH_HF),
+        "deepseek-ai/deepseek-v4.1-flash-1214": _with_fast(DEEPSEEK_V41_FLASH_HF),
         # Z.ai models
         "glm-5.2": GLM_5_2.model_copy(update={"default_provider": Provider.ZAI}),
         "glm-5.3": GLM_5_3,
@@ -1794,6 +1795,9 @@ class ModelDatabase:
         (Provider.HUGGINGFACE, "reflection/beam-1.0-501b-a23b"): "reflection/Beam-1.0-501B-A23B",
         (Provider.HUGGINGFACE, "deepseek-ai/deepseek-v4.1-flash-1017"): (
             "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+        ),
+        (Provider.HUGGINGFACE, "deepseek-ai/deepseek-v4.1-flash-1214"): (
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214"
         ),
         (Provider.HUGGINGFACE, "qwen/qwen3.8-27b"): "Qwen/Qwen3.8-27B",
         (Provider.HUGGINGFACE, "qwen/qwen3.8-2.4t-a95b"): "Qwen/Qwen3.8-2.4T-A95B",

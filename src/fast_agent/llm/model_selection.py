@@ -275,7 +275,7 @@ class ModelSelectionCatalog:
             _builtin_entry(
                 "deepseek-hf",
                 display_label="DeepSeek V4.1 Flash (fireworks-ai)",
-                description="1017 checkpoint",
+                description="1214 checkpoint",
             ),
             # _builtin_entry(
             #     "DeepSeek V4.1 Flash (novita)",

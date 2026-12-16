@@ -261,6 +261,7 @@ HUGGINGFACE_CUSTOM_ENDPOINT_BACKEND = "custom-endpoint"
 _DEEPSEEK_V4_FLASH = "deepseek-ai/deepseek-v4-flash-0731"
 _DEEPSEEK_V41_FLASH = "deepseek-ai/deepseek-v4.1-flash"
 _DEEPSEEK_V41_FLASH_1017 = "deepseek-ai/deepseek-v4.1-flash-1017"
+_DEEPSEEK_V41_FLASH_1214 = "deepseek-ai/deepseek-v4.1-flash-1214"
 _GLM_52 = "zai-org/glm-5.2"
 _KIMI_K3 = "moonshotai/kimi-k3"
 _GEMMA_4 = "google/gemma-4-31b-it"
@@ -424,9 +425,12 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
             backends=frozenset({"novita"}),
             profile=_DEEPSEEK_NOVITA_PROFILE,
         ),
-        RouterProfileRule(
-            model=_DEEPSEEK_V41_FLASH_1017,
-            profile=HuggingFaceRouteProfile(reasoning=_DEEPSEEK_REASONING),
+        *(
+            RouterProfileRule(
+                model=model,
+                profile=HuggingFaceRouteProfile(reasoning=_DEEPSEEK_REASONING),
+            )
+            for model in (_DEEPSEEK_V41_FLASH_1017, _DEEPSEEK_V41_FLASH_1214)
         ),
         RouterProfileRule(
             model=_DEEPSEEK_V4_FLASH,
