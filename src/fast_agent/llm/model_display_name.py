@@ -50,8 +50,9 @@ def resolve_resolved_model_display_name(
     if resolved_model is None:
         return None
 
-    if resolved_model.overlay_name is not None:
-        display = resolved_model.overlay_name
+    overlay = resolved_model.overlay
+    if overlay is not None:
+        display = overlay.display_name_override or overlay.name
     else:
         display = (
             format_model_display_name(resolved_model.wire_model_name)

@@ -428,6 +428,7 @@ class LoadedModelOverlay:
     override_api_key: str | None = field(default=None, repr=False)
     preserve_wire_model_name: bool = False
     isolate_origin_headers: bool = False
+    display_name_override: str | None = None
 
     @property
     def name(self) -> str:

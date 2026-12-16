@@ -626,11 +626,8 @@ def build_ephemeral_model_url_overlay(
         provider=catalog.auth.provider,
     )
     conn_auth, conn_api_key_env, override_api_key = catalog.auth.overlay_connection_auth()
-    label = (
-        discovered.model_alias
-        or discovered.listing.model_id.rsplit("/", 1)[-1]
-        or discovered.listing.model_id
-    )
+    model_leaf = discovered.listing.model_id.rsplit("/", 1)[-1] or discovered.listing.model_id
+    label = discovered.model_alias or model_leaf
     clamped_live_max_output = (
         min(discovered.max_output_tokens, runtime_params.context_window)
         if discovered.max_output_tokens is not None
@@ -675,6 +672,8 @@ def build_ephemeral_model_url_overlay(
         override_api_key=override_api_key,
         preserve_wire_model_name=True,
         isolate_origin_headers=True,
+        # Generated names are lookup keys, not user-facing aliases.
+        display_name_override=None if overlay_name else model_leaf,
     )
 
 

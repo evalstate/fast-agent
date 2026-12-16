@@ -21,6 +21,7 @@ from fast_agent.cli.constants import GO_SPECIFIC_OPTIONS
 from fast_agent.config import GenericSettings, HuggingFaceSettings, Settings
 from fast_agent.context import Context
 from fast_agent.llm.model_database import ModelDatabase
+from fast_agent.llm.model_display_name import resolve_llm_display_name
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.model_overlays import (
     LoadedModelOverlay,
@@ -284,6 +285,7 @@ async def test_discover_hf_vllm_endpoint_builds_custom_inkling_overlay(
     assert resolved.source == "overlay"
     assert resolved.provider is Provider.HUGGINGFACE
     assert resolved.context_window == 196_608
+    assert resolved.overlay_name == "vllm-inkling-2-mini"
     assert resolved.wire_model_name == "thinkingmachines/Inkling-2-Mini"
 
     llm = ModelFactory.create_factory_for_resolved_model(resolved)(
@@ -291,6 +293,7 @@ async def test_discover_hf_vllm_endpoint_builds_custom_inkling_overlay(
         context=Context(config=Settings()),
     )
     assert isinstance(llm, HuggingFaceLLM)
+    assert resolve_llm_display_name(llm) == "Inkling-2-Mini"
     assert llm._base_url() == "https://6b020222f37d8c631304ae17.endpoints.huggingface.cloud/v1"
     assert llm._api_key() == "hf_live_secret_token"
     assert llm._get_model_stream_mode("thinkingmachines/Inkling-2-Mini") == "openai"
@@ -832,6 +835,7 @@ async def test_ephemeral_hf_endpoint_retains_wire_id_and_inkling_profile(
     agent = LlmAgent(AgentConfig("inkling"), context=context)
     llm = ModelFactory.create_factory(overlay.name)(agent)
     assert isinstance(llm, HuggingFaceLLM)
+    assert resolve_llm_display_name(llm) == "hf-inkling"
     assert llm._hf_provider_suffix is None
     profile = llm._route_profile(llm.default_request_params.model)
     assert profile is not None
