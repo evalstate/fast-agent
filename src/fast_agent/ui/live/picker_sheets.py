@@ -10,7 +10,6 @@ from rich.text import Text
 
 from fast_agent.commands.handlers.events import EventsPickerResult
 from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
-from fast_agent.commands.tool_summaries import format_tool_calls, tool_activity_badges
 from fast_agent.mcp.common import SEP
 from fast_agent.tools.tool_surface import LARGE_STUB_TOKENS
 from fast_agent.ui.events_picker import (
@@ -169,12 +168,11 @@ def _tool_row(
         if removing:
             badge = "- remove"
             badge_slot = "state.attention"
-        elif entry.discovered:
-            badge = "◂ found"
-            badge_slot = "state.ok"
         elif entry.in_draft:
             badge = "in draft"
             badge_slot = "focus"
+        elif entry.discovered:
+            badge_slot = "state.ok"
         if entry.direct_reason:
             badge = "sent + code"
         net = entry.net_tokens
@@ -182,21 +180,27 @@ def _tool_row(
         if net >= LARGE_STUB_TOKENS:
             trail_slot = "state.attention"
 
-    activity = tool_activity_badges(
-        seen=entry.seen, call_count=entry.call_count, changed=entry.changed
-    )
-    if activity:
-        if badge and entry.tier == "sent":
-            # Direct-routing reasons can be long; keep the count visible before them.
-            badge = f"{activity} · {badge}"
+    activity = []
+    if entry.discovered:
+        activity.append("Discovered")
+    if entry.changed:
+        activity.append("changed")
+    elif entry.seen:
+        activity.append("In context")
+    if entry.call_count:
+        activity.append(f"Called ×{entry.call_count:,}")
+    if badge:
+        # Direct-routing reasons can be long; keep the count visible before them.
+        if entry.tier == "sent":
+            activity.append(badge)
         else:
-            badge = f"{badge} · {activity}" if badge else activity
+            activity.insert(0, badge)
 
     return SheetRow(
         key=f"entry:{group_key}:{entry.tier}:{label}",
         label=label,
         meta="",
-        badge=badge,
+        badge=" · ".join(activity),
         badge_slot=badge_slot,
         depth=depth,
         folded=None,
@@ -217,19 +221,21 @@ def _tool_detail(entry: ToolEntry, *, scroll: int) -> SheetDetail:
         meta_parts.append(f"{_compact_tokens(entry.context_tokens)} tok/turn")
     elif entry.tier == "provider" and entry.provider_status:
         meta_parts.append(entry.provider_status)
-    if entry.discovered:
-        meta_parts.append("◂ found by search_tools")
 
     lines: list[Text] = []
     if entry.tier != "provider" and entry.enabled:
-        lines.append(
-            Text(f"{format_tool_calls(entry.call_count)} in retained history", style=muted_s)
-        )
+        if entry.discovered:
+            lines.append(Text("Discovered: search_tools returned the definition", style=muted_s))
         if entry.changed:
             lines.append(Text("Definition changed since it was shown to the model", style=muted_s))
         elif entry.deferred or entry.late:
-            signature = "seen" if entry.seen else "not seen"
-            lines.append(Text(f"Signature: {signature} in context", style=muted_s))
+            signature = (
+                "In context: model has the signature"
+                if entry.seen
+                else "Not in context: model lacks the signature"
+            )
+            lines.append(Text(signature, style=muted_s))
+        lines.append(Text(f"Called ×{entry.call_count:,} in retained history", style=muted_s))
         lines.append(Text(""))
     if entry.python_name and entry.name != entry.python_name:
         lines.append(Text(f"tool  {entry.name}", style=muted_s))

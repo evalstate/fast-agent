@@ -621,6 +621,23 @@ async def test_plugin_completer_receives_cwd_and_runs_on_owner_loop(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+async def test_sheet_cancelled_during_mount_does_not_steal_focus() -> None:
+    from fast_agent.ui.live.sheet_host import TextSheet
+
+    app = WorkbenchApp()
+    async with app.run_test() as pilot:
+        task = asyncio.create_task(app.run_sheet(TextSheet("Name")))
+        await asyncio.sleep(0)  # Registered in the DOM, but still awaiting Mount.
+        assert not app.query_one(sheets.WorkbenchSheetWidget).is_mounted
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await pilot.pause()
+        assert not app.query(sheets.WorkbenchSheetWidget)
+        assert app.query_one("#live-composer").has_focus_within
+
+
+@pytest.mark.asyncio
 async def test_workbench_sheet_stacking_no_duplicate_ids_and_buried_cancel() -> None:
     """Workbench stacks user -> blocking -> blocking, buries late user picker, and restores cleanly."""
     from fast_agent.ui.live.sheet_host import TextSheet

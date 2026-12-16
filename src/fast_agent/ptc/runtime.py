@@ -74,6 +74,7 @@ from fast_agent.ptc.search import (
 from fast_agent.ptc.store import STORE_STUBS, SandboxStore
 from fast_agent.ptc.stubs import PtcFunction, build_functions, render_stubs, tool_ptc_options
 from fast_agent.ptc.syntax import describe_syntax_error
+from fast_agent.ptc.transcript import SandboxResult
 from fast_agent.ptc.values import MediaStore, render_value, tool_result_to_value
 from fast_agent.ptc.vocabulary import (
     LEGACY_FUNCTIONS,
@@ -1089,7 +1090,9 @@ class ProgrammaticToolRuntime:
         if media:
             sections.append(f"Attached {len(media)} media item(s) referenced by the result.")
         content: list[ContentBlock] = [TextContent(type="text", text="\n".join(sections))]
-        result = CallToolResult(content=[*content, *media])
+        result = SandboxResult(
+            content=[*content, *media], section_lengths=tuple(map(len, sections))
+        )
         _add_nested_metadata(result, stats)
         return result
 
@@ -1113,6 +1116,7 @@ class ProgrammaticToolRuntime:
         if stats.running:
             sections.append(_running_note(stats, catalog))
         result = _error_result("\n".join(sections))
+        result.section_lengths = tuple(map(len, sections))
         _add_nested_metadata(result, stats)
         return result
 
@@ -1438,5 +1442,5 @@ def _syntax_error_result(report: str) -> CallToolResult:
     return _error_result("Syntax error; the code was NOT executed.\n" + report)
 
 
-def _error_result(text: str) -> CallToolResult:
-    return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
+def _error_result(text: str) -> SandboxResult:
+    return SandboxResult(content=[TextContent(type="text", text=text)], is_error=True)

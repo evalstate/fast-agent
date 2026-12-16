@@ -349,13 +349,17 @@ async def test_live_tools_separate_signatures_and_calls_in_restored_history(tmp_
     )
 
     for name, badge, detail_lines in (
-        ("search_tools", "1 call · search", ("1 call in retained history",)),
+        ("search_tools", "Called ×1 · search", ("Called ×1 in retained history", "direct: search")),
         (
             "get_repo_file",
-            "2 calls",
-            ("2 calls in retained history", "Signature: not seen in context"),
+            "Called ×2",
+            ("Called ×2 in retained history", "Not in context: model lacks the signature"),
         ),
-        ("repo_files_diff", "seen", ("0 calls in retained history", "Signature: seen in context")),
+        (
+            "repo_files_diff",
+            "In context",
+            ("Called ×0 in retained history", "In context: model has the signature"),
+        ),
     ):
         sheet = await build_live_tool_capability_sheet(provider, "main", surface_override=surface)
         assert sheet is not None
@@ -366,7 +370,25 @@ async def test_live_tools_separate_signatures_and_calls_in_restored_history(tmp_
         assert frame.detail is not None
         assert set(detail_lines) <= {line.plain for line in frame.detail.lines}
         rows = layout_frame(frame, 96, max_rows=20, glyphs=resolve_glyph_set(), no_color=True)
-        assert any(name in line.plain and badge in line.plain for line, _ in rows)
+        # At split-pane width the routing reason may clip, but the activity must fit.
+        activity = badge.partition(" · ")[0]
+        assert any(name in line.plain and activity in line.plain for line, _ in rows)
+
+
+def test_tool_activity_remains_visible_in_detail_when_row_badges_clip() -> None:
+    listing, surface = _make_sample_surface_and_listing()
+    tool = next(s for s in listing.programmatic if s.python_name == "repo_files_diff")
+    tool.call_count = 2
+    model = build_tool_capability_model(listing, surface, discovered={"repo_files_diff"})
+    sheet = ToolCapabilitySheet(model, initial_query="repo_files_diff")
+    frame = sheet.frame()
+    assert frame.rows[frame.cursor].badge == "Discovered · In context · Called ×2"
+
+    rows = layout_frame(frame, 96, max_rows=20, glyphs=resolve_glyph_set(), no_color=True)
+    rendered = "\n".join(line.plain for line, _ in rows)
+    assert "Discovered: search_tools returned the definition" in rendered
+    assert "In context: model has the signature" in rendered
+    assert "Called ×2 in retained history" in rendered
 
 
 def test_tool_capabilities_module_is_toolkit_neutral() -> None:
@@ -915,7 +937,7 @@ def test_changed_ptc_tool_shows_changed_badge_and_signature_in_live_sheet() -> N
         assert by_py["list_repo_files"].changed is False
 
     for name, expected_badge in (
-        ("get_repo_file", "changed · 2 calls"),
+        ("get_repo_file", "changed · Called ×2"),
         ("repo_files_diff", "changed"),
         ("read_text", "changed"),
     ):
@@ -927,8 +949,7 @@ def test_changed_ptc_tool_shows_changed_badge_and_signature_in_live_sheet() -> N
         assert frame.detail is not None
         detail_lines = {line.plain for line in frame.detail.lines}
         assert "Definition changed since it was shown to the model" in detail_lines
-        assert "Signature: not seen in context" not in detail_lines
-        assert "Signature: seen in context" not in detail_lines
+        assert not any("in context" in line.lower() for line in detail_lines)
 
 
 def test_mcp_badge_tracks_current_validity_not_historical_stale_counts() -> None:

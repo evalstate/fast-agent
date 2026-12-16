@@ -90,6 +90,68 @@ In scrollback mode, editing the draft leaves the inspector visible but returns
 navigation keys to the composer. Close and reopen it with **F4** to use its
 shortcuts again.
 
+## Inspect sandbox calls in fullscreen
+
+Open a sandbox step with **Enter** or use **Detail**. Each tool call has a
+number in the order it started. Use **↓** to focus a call with a result, then
+**Enter** to open it. You can open several results at once in the same
+list. **←** folds the current result; press it again to return to the sandbox.
+
+For large batches, **Detail** initially shows the first 40 calls. Press
+**Enter** on the sandbox or click **more calls** to show the rest. The
+**/copy** picker includes all retained results even before you expand the list.
+
+Printed output has its own **stdout** row after the calls. Use **↓** to
+select it, **Enter** to open or fold it and **c** to copy just the printed
+text. Opening a numbered call does not toggle stdout.
+
+Expanded JSON objects and arrays are indented and syntax highlighted. Set
+`NO_COLOR=1` to keep the indentation without colour. Incomplete JSON and very
+large or deeply nested documents fall back to plain text. Copy shortcuts use
+the original retained text, not the formatting shown on screen.
+
+On a call, **c** copies that call’s full retained text, even when the display
+omits lines. On the sandbox, **c** copies the script, **o** copies printed
+output and **r** copies the return value. The copy picker lists these separately.
+When you resume a saved fullscreen session, you can reopen and copy nested
+results without running the tools again. Older sessions, hidden results and
+calls with no retained text show the call without an expansion arrow.
+
+Local session JSON can contain tool output you never printed or returned.
+Treat it as private. The session saves complete child text only, up to 262,144
+characters per sandbox and 2,097,152 across the history, favouring newer
+messages. A result that does not fit is skipped, not shortened. These copies
+are separate from model messages and are omitted from ordinary conversation
+and trace exports. Text explicitly printed or returned remains part of the
+conversation.
+
+In **Detail**, long results start with a preview. Press **Enter** or **→** to
+expand a clipped result, or click the sandbox result label or standalone tool
+header. **←** folds the step directly. For printed output, use **s** or click
+the `stdout` label to expand a preview or toggle the output independently.
+When the expanded view still omits text, use the copy shortcut shown on the
+focused row. On a standalone tool, **c** copies its result or patch.
+
+A **tool search** row reports what `search_tools()` found, not what ran.
+For example, `2 of 4 matches` means the search returned two matches out of
+four. Open the sandbox step to see up to four sources with their individual
+counts and top match. Open the numbered search to inspect or copy the actual
+response. `Already shown` counts definitions seen earlier in that same script.
+
+## Read sandbox calls in live scrollback
+
+In **Minimal**, related steps share a summary. In **Calm** and **Detail**,
+each sandbox call gets a number in start order, even when calls finish out of
+order. A tool search lists the sources it found. A call’s short response
+appears on its row. **stdout** is what the script printed; **result** is what
+it returned. Both appear if the script did both.
+
+**Detail** shows formatted JSON and previews up to 40 lines or 2,400
+characters of printed output, return values and successful standalone tool
+results. Use **`/copy`** to choose the original retained text, including
+individual numbered responses. Use **Ctrl+O** for fullscreen navigation.
+Changing disclosure with **F3** doesn’t rewrite lines already in scrollback.
+
 ## Compact tool activity
 
 In the compact transcript, sandbox `search_tools()` shows the query first,

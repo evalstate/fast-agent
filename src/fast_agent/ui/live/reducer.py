@@ -24,6 +24,8 @@ from fast_agent.mcp.background_wake import (
     is_mcp_wake_message,
 )
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.ptc.definitions import visible_signatures
+from fast_agent.ptc.search import SEARCH_FUNCTION_NAME
 from fast_agent.tools.apply_patch_tool import (
     APPLY_PATCH_INPUT_FIELD as FREEFORM_TOOL_INPUT_FIELD,
 )
@@ -54,6 +56,7 @@ from fast_agent.ui.live.model import (
     SubagentRow,
     ToolResultSummary,
     ToolRowItem,
+    ToolSearchSummary,
     ToolVerb,
     TranscriptItem,
     TurnKind,
@@ -72,6 +75,7 @@ if TYPE_CHECKING:
     from rich.text import Text
 
     from fast_agent.event_progress import ProgressEvent
+    from fast_agent.ptc.transcript import ChildSnapshot
     from fast_agent.session.subagent_runs import HcChildLedgerSnapshot
 
 
@@ -318,13 +322,28 @@ class ProjectedToolResult:
     subagent_meta: Mapping[str, Any] | None = None
 
 
-def project_tool_result_for_live(result: Any) -> ProjectedToolResult:
+def _sandbox_child_result_text(result: Any, structured: Any) -> str:
+    # Only result content belongs in an inspectable payload, never the result object's repr.
+    text = ""
+    if isinstance(result, str) or isinstance(getattr(result, "content", None), list):
+        text = ActivityReducer._extract_result_text(result)
+    if text.strip() or structured is None:
+        return text
+    try:
+        return json.dumps(structured, ensure_ascii=False, indent=2, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return ""
+
+
+def project_tool_result_for_live(
+    result: Any, *, sandbox_child: bool = False
+) -> ProjectedToolResult:
     """Project a ``CallToolResult`` for live display or history replay."""
     from fast_agent.constants import FAST_AGENT_SUBAGENT_RESULT_METADATA
     from fast_agent.mcp.tool_result_metadata import tool_result_display_metadata
 
     display_meta = tool_result_display_metadata(result) or {}
-    hide_output = bool(display_meta.get("hide_output", False))
+    hide_output = bool(display_meta.get("hide_output") or display_meta.get("suppress_display"))
     raw_exit = display_meta.get("exit_code")
     exit_code = raw_exit if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
 
@@ -370,11 +389,11 @@ def project_tool_result_for_live(result: Any) -> ProjectedToolResult:
     if exit_code is not None and exit_code != 0:
         is_error = True
 
-    if hide_output:
+    if hide_output or sandbox_child:
         return ProjectedToolResult(
-            text="",
+            text="" if hide_output else _sandbox_child_result_text(result, structured),
             is_error=is_error,
-            hide_output=True,
+            hide_output=hide_output,
             exit_code=exit_code,
             process_id=process_id,
             process_status=process_status,
@@ -418,8 +437,12 @@ _CODE_FENCE_RE = re.compile(
 _MONTY_HEADER_RE = re.compile(
     r"^Script\s+(completed|failed)\s+in\s+(\d+(?:\.\d+)?)s\s+\((\d+)\s+calls?(?:,\s*(\d+)\s+failed)?\)",
 )
-_TRACEBACK_LINE_RE = re.compile(r'File\s+"<[^"]+>",\s+line\s+(\d+)')
-_GENERIC_LINE_RE = re.compile(r"\bline\s+(\d+)\b")
+_MONTY_RESULT_TRAILER_RE = re.compile(
+    r"\n(?:Note: (?:a function call was not awaited|\d+ commands? returned while still running)"
+    r"|Attached \d+ media item\(s\) referenced by the result\.)"
+)
+_TRACEBACK_LINE_RE = re.compile(r'File\s+"<[^"]+>",\s+line\s+(\d{1,10})\b')
+_GENERIC_LINE_RE = re.compile(r"\bline\s+(\d{1,10})\b")
 _SKYBRIDGE_URI_RE = re.compile(r"""ui://[^\s\)\]"'>]+""")
 _CODE_KEY_RE = re.compile(r'"code"\s*:\s*"')
 _MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
@@ -915,10 +938,40 @@ def _extract_code_fences(markdown_text: str) -> list[CodeFenceBlock]:
     return fences
 
 
+def _summarize_sandbox_media(text: str) -> str:
+    """Replace PTC handles, not ordinary fields named media_id or neighboring data."""
+    if '"media_id"' not in text:
+        return text
+
+    labels: list[str] = []
+
+    def summarize_handle(obj: dict[str, Any]) -> dict[str, Any] | str:
+        media_id = obj.get("media_id")
+        if not isinstance(media_id, str) or not media_id.startswith("media-"):
+            return obj
+        if obj.get("type") not in ("image", "audio", "resource") or "mime_type" not in obj:
+            return obj
+        is_image = obj["type"] == "image" or str(obj["mime_type"]).startswith("image/")
+        label = "image attached" if is_image else "media attached"
+        labels.append(label)
+        return label
+
+    try:
+        value = json.loads(text, object_hook=summarize_handle)
+    except (ValueError, RecursionError):
+        return text
+    if not labels:
+        return text
+    if isinstance(value, str) or value == labels:
+        return "image attached" if "image attached" in labels else "media attached"
+    return sanitize_display_text(json.dumps(value, ensure_ascii=False))
+
+
 def _parse_monty_output(
     result_text: str,
     *,
     is_error: bool,
+    sections: list[str] | None = None,
 ) -> dict[str, Any]:
     """Parse Monty PTC output envelope (or raw text fallback) into structured fields."""
     parsed: dict[str, Any] = {
@@ -926,6 +979,7 @@ def _parse_monty_output(
         "header_duration_s": None,
         "stdout_text": "",
         "stdout_line_count": 0,
+        "return_text": "",
         "return_preview": None,
         "error_headline": None,
         "error_traceback": None,
@@ -934,8 +988,7 @@ def _parse_monty_output(
     if not result_text:
         return parsed
 
-    lines = result_text.splitlines()
-    first = lines[0].strip() if lines else ""
+    first = result_text.partition("\n")[0].strip()
     header_match = _MONTY_HEADER_RE.match(first)
 
     if header_match:
@@ -945,46 +998,61 @@ def _parse_monty_output(
         except ValueError:
             pass
 
-        section: str | None = None
+        success = not (is_error or parsed["header_failed"])
+        return_text = ""
         stdout_lines: list[str] = []
-        result_lines: list[str] = []
         error_lines: list[str] = []
+        if sections:
+            for block in sections[1:]:
+                label, _, raw = block.partition("\n")
+                value = sanitize_display_text(raw, preserve_newlines=True)
+                if label in ("Output:", "Output before the error:"):
+                    stdout_lines = value.split("\n")
+                elif label == "Result:" and success:
+                    return_text = value
+                elif label == "Error:" and not success:
+                    error_lines = value.split("\n")
+        else:
+            # Older sessions and plain CallToolResult objects lack section boundaries.
+            # Result is the last payload on success. Its lines can themselves be
+            # "Output:", "Error:", etc.; only runtime trailers end the value.
+            if success:
+                result_text, _, value = result_text.partition("\nResult:\n")
+                return_text = _MONTY_RESULT_TRAILER_RE.split(value, maxsplit=1)[0]
 
-        for line in lines[1:]:
-            if line in ("Output:", "Output before the error:"):
-                section = "stdout"
-                continue
-            if line == "Result:":
-                section = "result"
-                continue
-            if line == "Error:":
-                section = "error"
-                continue
-            if line.startswith(
-                (
-                    "Calls that completed",
-                    "Note:",
-                    "Attached ",
-                    "(no output;",
-                )
-            ):
-                section = None
-                continue
+            section: str | None = None
 
-            if section == "stdout":
-                stdout_lines.append(line)
-            elif section == "result":
-                result_lines.append(line)
-            elif section == "error":
-                error_lines.append(line)
-            elif line.startswith("→ ") and not result_lines:
-                result_lines.append(line[2:].strip())
+            for line in result_text.splitlines()[1:]:
+                if section is None and line in ("Output:", "Output before the error:"):
+                    section = "stdout"
+                    continue
+                if not success and section != "error" and line == "Error:":
+                    section = "error"
+                    continue
+                if _MONTY_RESULT_TRAILER_RE.match("\n" + line):
+                    break
+                if (
+                    not success
+                    and section != "error"
+                    and line.startswith("Calls that completed (avoid repeating side effects):")
+                ):
+                    section = None
+                    continue
+
+                if section == "stdout":
+                    stdout_lines.append(line)
+                elif section == "error":
+                    error_lines.append(line)
+                elif success and line.startswith("→ ") and not return_text:
+                    return_text = line[2:].strip()
 
         if stdout_lines:
             parsed["stdout_text"] = "\n".join(stdout_lines)
             parsed["stdout_line_count"] = len(stdout_lines)
-        if result_lines:
-            preview = " ".join(part.strip() for part in result_lines if part.strip())
+        if return_text:
+            return_text = _summarize_sandbox_media(return_text)
+            parsed["return_text"] = return_text
+            preview = " ".join(part.strip() for part in return_text.splitlines() if part.strip())
             parsed["return_preview"] = preview[:160] if preview else None
         if error_lines:
             tb = "\n".join(error_lines)
@@ -998,6 +1066,7 @@ def _parse_monty_output(
         return parsed
 
     # Non-Monty or syntax error envelope fallback
+    lines = result_text.splitlines()
     if is_error or first.startswith("Syntax error"):
         parsed["header_failed"] = True
         parsed["error_traceback"] = result_text
@@ -1127,7 +1196,11 @@ class ActivityReducer:
             turn = self.store.active_turn
             if turn is not None:
                 for item in reversed(turn.items):
-                    if isinstance(item, SandboxCellItem) and item.tool_use_id == tool_use_id:
+                    if (
+                        isinstance(item, SandboxCellItem)
+                        and item.tool_use_id == tool_use_id
+                        and item.state in ("streaming_code", "executing", "waiting_human")
+                    ):
                         self._sandbox_by_tool_use_id[tool_use_id] = item
                         return item
                 # Only fall back to an anonymous (tool_use_id is None) active cell
@@ -2105,6 +2178,9 @@ class ActivityReducer:
         self.finalize_prose()
 
         now = time.monotonic()
+        # Late completions must not mutate a sealed or cancelled turn.
+        self._sandbox_by_tool_use_id.clear()
+        self._child_calls_by_id.clear()
         terminal_state: Literal["cancelled", "failed"] = "cancelled" if cancelled else "failed"
         for item in turn.items:
             if isinstance(item, SandboxCellItem):
@@ -2491,14 +2567,16 @@ class ActivityReducer:
 
     def start_sandbox_child_call(
         self,
-        call_id: str,
+        call_id: str | None,
         tool_name: str,
         args: dict[str, Any] | None = None,
         *,
         server_name: str | None = None,
         parent_tool_use_id: str | None = None,
+        search: ToolSearchSummary | None = None,
     ) -> SandboxChildCall:
         """Record an inner tool call dispatched inside the owning ``SandboxCellItem``."""
+        call_id = call_id or self._next_id("ptc-call")
         clean_tool = sanitize_display_text(tool_name, preserve_newlines=False)
         clean_server = (
             sanitize_display_text(server_name, preserve_newlines=False) if server_name else None
@@ -2508,6 +2586,8 @@ class ActivityReducer:
         self._maybe_record_touched_file(clean_tool, enriched_args)
         if call_id in self._child_calls_by_id:
             cell_existing, existing = self._child_calls_by_id[call_id]
+            if search is not None:
+                existing.search = search
             if clean_server and not existing.server_name:
                 existing.server_name = clean_server
             if enriched_args and not existing.args:
@@ -2545,10 +2625,12 @@ class ActivityReducer:
         clean_subject = sanitize_display_text(subject, preserve_newlines=False)
         call = SandboxChildCall(
             call_id=call_id,
+            cell_item_id=cell.item_id,
             tool_name=clean_tool,
             server_name=clean_server,
             verb=verb,
             subject=clean_subject,
+            search=search,
             args=dict(enriched_args or {}),
             state="running",
         )
@@ -2717,9 +2799,12 @@ class ActivityReducer:
         duration_ms: float | None = None,
         result_text: str = "",
         error_text: str | None = None,
+        process_id: str | None = None,
+        expected: SandboxChildCall | None = None,
     ) -> SandboxChildCall | None:
         entry = self._child_calls_by_id.get(call_id)
-        if entry is None:
+        # A cancelled transcript can finish or close after a retry reused its IDs.
+        if entry is None or (expected is not None and entry[1] is not expected):
             return None
         cell, call = entry
         clean_result = sanitize_display_text(result_text, preserve_newlines=True)
@@ -2732,6 +2817,7 @@ class ActivityReducer:
         call.progress_current = None
         call.progress_total = None
         call.progress_message = None
+        self._record_process_command_from_pid(call.tool_name, call.args, process_id)
         self._record_process_command_from_text(call.tool_name, call.args, clean_result)
         call.full_result = clean_result
         call.result_summary = _first_meaningful_line(clean_result, max_len=72)
@@ -2798,6 +2884,8 @@ class ActivityReducer:
         self,
         cell: SandboxCellItem,
         ptc_calls: Sequence[Any],
+        *,
+        transcript: Mapping[str, ChildSnapshot] | None = None,
     ) -> None:
         """Reconcile authoritative ``FAST_AGENT_PTC_CALLS`` ledger entries onto ``cell``."""
         for rec in ptc_calls:
@@ -2815,16 +2903,17 @@ class ActivityReducer:
                     tname = maybe_tool
             raw_args = rec.get("arguments")
             args_dict = raw_args if isinstance(raw_args, dict) else {}
-            rec_err = bool(rec.get("is_error"))
             rec_status = str(rec.get("status") or "")
+            rec_err = rec_status == "raised" or bool(rec.get("is_error"))
             rec_cancelled = rec_status == "cancelled"
             raw_dur = rec.get("duration_ms")
             if raw_dur is None:
                 raw_dur = rec.get("timing_ms")
             dur_ms = float(raw_dur) if isinstance(raw_dur, (int, float)) else None
 
-            if cid and cid in self._child_calls_by_id:
-                _, call = self._child_calls_by_id[cid]
+            entry = self._child_calls_by_id.get(cid)
+            if entry is not None and entry[0] is cell:
+                _, call = entry
                 if srv_name and not call.server_name:
                     call.server_name = sanitize_display_text(srv_name, preserve_newlines=False)
                 if args_dict and not call.args:
@@ -2841,20 +2930,38 @@ class ActivityReducer:
                         "cancelled" if rec_cancelled else ("failed" if rec_err else "completed")
                     )
             else:
-                synthetic_id = cid or self._next_id("ptc-call")
+                # Only use this parent’s snapshot when rebuilding from its ledger.
+                snapshot = (
+                    transcript.get(cid)
+                    if transcript and cid and rec_status not in {"raised", "cancelled"}
+                    else None
+                )
+                search = (
+                    snapshot.search
+                    if snapshot and raw_tname == SEARCH_FUNCTION_NAME and not srv_name
+                    else None
+                )
+                synthetic_id = cid
+                while not synthetic_id or synthetic_id in self._child_calls_by_id:
+                    synthetic_id = self._next_id("ptc-call")
                 self.start_sandbox_child_call(
                     synthetic_id,
                     tname,
                     args_dict,
                     server_name=srv_name,
                     parent_tool_use_id=cell.tool_use_id,
+                    search=search,
                 )
+                result_text = snapshot.text if snapshot else ""
                 self.finish_sandbox_child_call(
                     synthetic_id,
                     is_error=rec_err,
                     cancelled=rec_cancelled,
                     duration_ms=dur_ms,
+                    result_text=result_text,
                 )
+                if search is not None and not rec_err and not rec_cancelled:
+                    self.record_typed_tool_search_hits(search, result_text)
 
         for batch in cell.batches:
             _recompute_batch_summary(batch)
@@ -2868,17 +2975,28 @@ class ActivityReducer:
         cancelled: bool = False,
         duration_ms: float | None = None,
         ptc_calls: Sequence[Any] | None = None,
+        transcript: Mapping[str, ChildSnapshot] | None = None,
+        sections: list[str] | None = None,
+        hide_output: bool = False,
     ) -> SandboxCellItem | None:
         cell = self._active_sandbox_cell(tool_use_id)
         if cell is None:
             return None
 
+        if hide_output:
+            result_text = ""
+            sections = transcript = None
+            # Children can finish before the parent's display policy arrives.
+            for child in cell.calls:
+                child.full_result = child.result_summary = ""
+                child.error_text = child.progress_message = None
+                child.search = None
         clean_result = sanitize_display_text(result_text, preserve_newlines=True)
         now = time.monotonic()
         cell.ended_at = now
 
         if ptc_calls:
-            self._reconcile_ptc_calls(cell, ptc_calls)
+            self._reconcile_ptc_calls(cell, ptc_calls, transcript=transcript)
 
         shell_children = [
             c
@@ -2894,15 +3012,20 @@ class ActivityReducer:
             existing_cmd = self._process_commands.get(pid_m, "")
             if not existing_cmd or existing_cmd.endswith("…"):
                 self.register_process_command(pid_m, summary_cmd)
-        parsed = _parse_monty_output(clean_result, is_error=is_error)
+        parsed = _parse_monty_output(clean_result, is_error=is_error, sections=sections)
         failed = is_error or parsed["header_failed"]
         cell.state = "cancelled" if cancelled else ("failed" if failed else "completed")
 
+        # Provider IDs identify in-flight work, not permanent transcript rows.
+        # Subsequent requests can reuse both the outer ID and its nested IDs.
+        if cell.tool_use_id:
+            self._sandbox_by_tool_use_id.pop(cell.tool_use_id, None)
         # Seal any child calls still stuck in running/queued state
         child_terminal: Literal["cancelled", "failed", "completed"] = (
             "cancelled" if cancelled else ("failed" if failed else "completed")
         )
         for child in cell.calls:
+            self._child_calls_by_id.pop(child.call_id, None)
             if child.state in ("queued", "running"):
                 child.state = child_terminal
                 child.ended_at = now
@@ -2918,10 +3041,8 @@ class ActivityReducer:
 
         cell.stdout_text = parsed["stdout_text"]
         cell.stdout_line_count = parsed["stdout_line_count"]
-        ret_prev = parsed["return_preview"] or ""
-        if '"media_id"' in ret_prev and '"image/' in ret_prev:
-            ret_prev = "image attached"
-        cell.return_preview = ret_prev or None
+        cell.return_text = parsed["return_text"]
+        cell.return_preview = parsed["return_preview"]
         cell.error_headline = parsed["error_headline"]
         cell.error_traceback = parsed["error_traceback"]
         cell.error_line_no = parsed["error_line_no"]
@@ -3029,11 +3150,13 @@ class ActivityReducer:
         skybridge_title: str | None = None,
         from_history: bool = False,
         provider_hosted: bool = False,
+        search: ToolSearchSummary | None = None,
     ) -> ToolRowItem | None:
         """Record a standalone tool call; PTC inner calls route to the active ``SandboxCellItem``."""
         if source_label == "PTC":
-            call_id = tool_use_id or self._next_id("ptc-call")
-            self.start_sandbox_child_call(call_id, tool_name, args, server_name=server_name)
+            self.start_sandbox_child_call(
+                tool_use_id, tool_name, args, server_name=server_name, search=search
+            )
             return None
 
         self.seal_reasoning()
@@ -3104,6 +3227,8 @@ class ActivityReducer:
             if (
                 not provider_hosted
                 and not prev.provider_hosted
+                and search is None
+                and prev.search is None
                 and prev.tool_name == tool_name
                 and prev.server_name == server_name
                 and prev.verb == verb
@@ -3127,6 +3252,7 @@ class ActivityReducer:
             server_name=server_name,
             verb=verb,
             provider_hosted=provider_hosted,
+            search=search,
             subject=subject,
             args=dict(enriched_args or {}),
             state="running",
@@ -3168,6 +3294,7 @@ class ActivityReducer:
                     cancelled=cancelled,
                     duration_ms=duration_ms,
                     result_text="" if hide_output else result_text,
+                    process_id=process_id,
                 )
             return None
 
@@ -4318,6 +4445,7 @@ class ActivityReducer:
         from fast_agent.mcp.prompts.prompt_load import usage_reports_from_message
         from fast_agent.mcp.tool_result_metadata import get_tool_result_media_preview
         from fast_agent.ptc.context_blocks import user_authored_text
+        from fast_agent.ptc.transcript import SandboxResult
         from fast_agent.ui.terminal_images import extract_image_render_items
 
         def _extract_clean_text(message: Any) -> tuple[str, list[str]]:
@@ -4501,6 +4629,13 @@ class ActivityReducer:
                                 is_error=proj.is_error,
                                 duration_ms=dur_ms,
                                 ptc_calls=ptc_calls if isinstance(ptc_calls, list) else None,
+                                hide_output=proj.hide_output,
+                                sections=res.output_sections()
+                                if isinstance(res, SandboxResult)
+                                else None,
+                                transcript=(
+                                    res.transcript if isinstance(res, SandboxResult) else None
+                                ),
                             )
                         else:
                             self.finish_tool_call(
@@ -4658,6 +4793,9 @@ class ActivityReducer:
                         if raw_tname:
                             triggered_tools.append(raw_tname)
                         if raw_tname == "exec_sandbox":
+                            # A new historical request is never a streaming update to an
+                            # earlier cell, even if the provider reused its call ID.
+                            self._sandbox_by_tool_use_id.pop(str(tid), None)
                             self.start_sandbox_cell(
                                 str(tid),
                                 extract_sandbox_code_arg(
@@ -4704,6 +4842,18 @@ class ActivityReducer:
                 for it in self.store.active_turn.items
             )
             self.end_turn(cancelled=has_unanswered_tool)
+
+    def record_typed_tool_search_hits(self, search: ToolSearchSummary, result_text: str) -> None:
+        # Diagnostics echo the query or server, which may itself contain signature lines.
+        if search.status not in {
+            "no matches",
+            "no remaining matches",
+            "unknown server",
+            "tool unavailable",
+            "no searchable functions",
+            "no more results",
+        }:
+            self.record_tool_search_hits([name for name, _ in visible_signatures(result_text)])
 
     def record_tool_search_hits(self, tool_names: Sequence[str]) -> None:
         """Record PTC function names discovered via ``search_tools``."""

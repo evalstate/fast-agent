@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -122,6 +122,7 @@ from fast_agent.ui.live.model import (
     UserPromptItem,
     WorldStateSnapshot,
 )
+from fast_agent.ui.live.output_display import render_output_preview
 from fast_agent.ui.live.rollup import (
     _CODE_READ_RE as _CODE_READ_RE,
 )
@@ -260,6 +261,7 @@ from fast_agent.ui.live.rollup import (
 from fast_agent.ui.live.rollup import (
     tool_row_body_text as tool_row_body_text,
 )
+from fast_agent.ui.live.search_display import search_heading, search_sources
 from fast_agent.ui.live.status_bar import (
     _DEFAULT_AGENT_NAMES as _DEFAULT_AGENT_NAMES,
 )
@@ -533,6 +535,73 @@ def render_composer_rule(
 # ----------------------------------------------------------------------
 
 
+def _render_sandbox_call_line(
+    call: SandboxChildCall,
+    *,
+    cols: int,
+    glyphs: GlyphSet,
+    number: int | None = None,
+    no_color: bool,
+    is_last: bool = False,
+    cell_completed: bool = False,
+) -> Text:
+    muted = resolve_style("muted", no_color=no_color)
+    text_s = resolve_style("text", no_color=no_color)
+    arg_val_s = resolve_style("syntax.number", no_color=no_color)
+    branch_s = resolve_style("tree.branch", no_color=no_color)
+    fail_s = muted if cell_completed else resolve_style("state.fail", no_color=no_color)
+
+    branch = glyphs.tree_last if is_last else glyphs.tree_mid
+    line = Text()
+    line.append(f" {branch} ", style=branch_s)
+
+    if number is not None:
+        line.append(f"#{number} ", style=muted)
+    if call.state == "failed":
+        line.append(f"{glyphs.fail} ", style=fail_s)
+    if call.search is not None:
+        line.append_text(
+            search_heading(call.search, cols=max(1, cols - line.cell_len), no_color=no_color)
+        )
+        return _fit_line(line, cols)
+
+    label = f"{call.server_name}.{call.tool_name}" if call.server_name else call.tool_name
+    is_running = call.state in ("queued", "running")
+    line.append(label, style=muted if is_running else text_s)
+    if call.subject and call.subject != label:
+        subject = call.subject.removeprefix(f"{label} ")
+        if "=" in subject:
+            k, v = subject.split("=", 1)
+            line.append(f" {k}=", style=muted)
+            line.append(v, style=muted if is_running else arg_val_s)
+        else:
+            line.append(f" {subject}", style=muted if is_running else text_s)
+    if call.state == "failed":
+        if call.error_text:
+            line.append(f" · {call.error_text}", style=fail_s)
+    elif call.state == "cancelled":
+        line.append(" · cancelled", style=muted)
+    elif call.result_summary:
+        line.append(f" {glyphs.arrow_right} {call.result_summary}", style=muted)
+    elif number is not None and call.state == "completed" and not call.full_result.strip():
+        line.append(" · no retained text", style=muted)
+    if call.duration_s is not None:
+        dur = _fmt_duration(call.duration_s)
+        if dur:
+            line.append(f" · {dur}", style=muted)
+    elif is_running:
+        prog_text = format_tool_progress(
+            call.progress_current,
+            call.progress_total,
+            call.progress_message,
+        )
+        if prog_text:
+            line.append(f" · {prog_text}", style=muted)
+        else:
+            line.append("…", style=muted)
+    return _fit_line(line, cols)
+
+
 def _render_sandbox_batch_line(
     batch: SandboxChildBatch,
     *,
@@ -544,6 +613,16 @@ def _render_sandbox_batch_line(
     cell_completed: bool = False,
 ) -> Text:
     _ = tick
+    if len(batch.calls) == 1:
+        return _render_sandbox_call_line(
+            batch.calls[0],
+            cols=cols,
+            glyphs=glyphs,
+            no_color=no_color,
+            is_last=is_last,
+            cell_completed=cell_completed,
+        )
+
     muted = resolve_style("muted", no_color=no_color)
     text_s = resolve_style("text", no_color=no_color)
     arg_val_s = resolve_style("syntax.number", no_color=no_color)
@@ -554,37 +633,12 @@ def _render_sandbox_batch_line(
     line = Text()
     line.append(f" {branch} ", style=branch_s)
 
-    if len(batch.calls) == 1:
-        call = batch.calls[0]
-        label = f"{call.server_name}.{call.tool_name}" if call.server_name else call.tool_name
-        is_running = call.state in ("queued", "running")
-        line.append(label, style=muted if is_running else text_s)
-        if call.subject and call.subject != label:
-            if "=" in call.subject:
-                k, v = call.subject.split("=", 1)
-                line.append(f" {k}=", style=muted)
-                line.append(v, style=muted if is_running else arg_val_s)
-            else:
-                line.append(f" {call.subject}", style=muted if is_running else text_s)
-        if call.state == "failed":
-            err_note = f" {call.error_text}" if call.error_text else " failed"
-            line.append(f" · {glyphs.fail}{err_note}", style=fail_s)
-        elif call.result_summary:
-            line.append(f" → {call.result_summary}", style=muted)
-        if call.duration_s is not None:
-            dur = _fmt_duration(call.duration_s)
-            if dur:
-                line.append(f" · {dur}", style=muted)
-        elif is_running:
-            prog_text = format_tool_progress(
-                call.progress_current,
-                call.progress_total,
-                call.progress_message,
-            )
-            if prog_text:
-                line.append(f" · {prog_text}", style=muted)
-            else:
-                line.append("…", style=muted)
+    latest = batch.calls[-1]
+    if latest.search is not None and all(c.search is not None for c in batch.calls):
+        line.append("last: ", style=muted)
+        line.append_text(
+            search_heading(latest.search, cols=max(1, cols - line.cell_len), no_color=no_color)
+        )
         return _fit_line(line, cols)
 
     # Folded multi-call batch
@@ -638,57 +692,27 @@ def _render_sandbox_seal(
     cell: SandboxCellItem,
     *,
     cols: int,
-    glyphs: GlyphSet,
     no_color: bool,
 ) -> Text | None:
     if cell.state not in ("completed", "failed", "cancelled"):
         return None
-    muted = resolve_style("muted", no_color=no_color)
-    text_s = resolve_style("text", no_color=no_color)
-    fail_s = resolve_style("state.fail", no_color=no_color)
-
-    seal = Text(" ")
-    dur = _fmt_duration(cell.duration_s, omit_tiny=True)
+    stats: list[str] = []
+    if dur := _fmt_duration(cell.duration_s, omit_tiny=True):
+        stats.append(dur)
+    if cell.call_count:
+        stats.append(f"{cell.call_count} call{'s' if cell.call_count != 1 else ''}")
     if cell.state == "completed":
-        stats: list[str] = []
-        if dur:
-            stats.append(dur)
-        if cell.call_count:
-            stats.append(f"{cell.call_count} call{'s' if cell.call_count != 1 else ''}")
-        recovered_n = sum(1 for c in cell.calls if c.state == "failed")
-        if recovered_n:
-            stats.append(f"{recovered_n} recovered")
-        has_any = False
-        if stats:
-            seal.append(" · ".join(stats), style=muted)
-            has_any = True
-        if cell.return_preview:
-            ret_arrow = "->" if glyphs.turn_rule == "--" else "→"
-            seal.append(f" · {ret_arrow} " if has_any else f"{ret_arrow} ", style=muted)
-            seal.append(cell.return_preview, style=text_s)
-            has_any = True
-        stdout_lines = (
-            cell.stdout_text.rstrip("\n").splitlines() if cell.stdout_text.strip() else []
-        )
-        if stdout_lines:
-            word = "line" if len(stdout_lines) == 1 else "lines"
-            prefix_sep = " · " if has_any else ""
-            seal.append(f"{prefix_sep}printed {len(stdout_lines)} {word}", style=muted)
-            has_any = True
-        if not has_any:
-            return None
-    elif cell.state == "failed":
-        lead = f"failed {dur}" if dur else "failed"
-        seal.append(lead, style=fail_s)
-        if cell.error_headline:
-            seal.append(f" · {cell.error_headline}", style=fail_s)
-            if cell.error_line_no is not None:
-                seal.append(f" (line {cell.error_line_no})", style=muted)
-    else:
-        lead = f"cancelled {dur}" if dur else "cancelled"
-        seal.append(lead, style=muted)
-
-    return _fit_line(seal, cols)
+        if recovered := sum(c.state == "failed" for c in cell.calls):
+            stats.append(f"{recovered} recovered")
+    elif cell.error_line_no is not None:
+        stats.append(f"line {cell.error_line_no}")
+    if any(c.result_artifact for c in cell.calls):
+        stats.append("tool results: /copy")
+    if not stats:
+        return None
+    return _fit_line(
+        Text(" " + " · ".join(stats), style=resolve_style("muted", no_color=no_color)), cols
+    )
 
 
 def _render_sandbox_cell_parts(
@@ -711,8 +735,11 @@ def _render_sandbox_cell_parts(
     user_expanded = cell.expanded and cell.auto_expanded_reason == "user"
     is_minimal_collapsed = detail == "minimal" and not user_expanded
     is_exp = False if is_minimal_collapsed else (cell.expanded or detail == "detail")
+    # The result has its own row below. Don't echo it in the computed-step header.
     step_rows = render_step_rows(
-        cell,
+        replace(cell, return_preview=None)
+        if cell.return_preview and not is_minimal_collapsed
+        else cell,
         cols=cols,
         detail=detail,
         open_=is_exp or (not is_minimal_collapsed and detail == "calm" and _step_has_body(cell)),
@@ -723,6 +750,17 @@ def _render_sandbox_cell_parts(
         glyphs=glyphs,
         no_color=no_color,
     )
+    if (
+        not is_minimal_collapsed
+        and cell.state == "completed"
+        and len(step_rows) > 1
+        and cell.calls
+        and all(c.verb == "call" or c.search is not None for c in cell.calls)
+    ):
+        # Avoid listing all the tools twice, above and below the script.
+        header = Text.assemble((f" {glyphs.done} ", step_done_style(detail, no_color=no_color)))
+        header.append(f"sandbox {cell.cell_number}", style=muted)
+        step_rows = [header]
     for step_row in step_rows:
         parts.append(RenderedBlockPart(kind="chrome", text=step_row))
 
@@ -812,104 +850,75 @@ def _render_sandbox_cell_parts(
                 RenderedBlockPart(kind="payload", text=highlighted, copy_artifact=script_artifact)
             )
 
-    # 3. Classic PTC child tool tree (├─ / ╰─) with quiet recovered failures
-    cell_completed = cell.state == "completed"
-    child_fail_style = muted if cell_completed else fail_s
-    show_full_stdout = cell.expanded or detail == "detail" or cell.state == "failed"
-    has_compact_stdout_branch = (
-        bool(cell.stdout_text.strip()) and not show_full_stdout and not cell.return_preview
-    )
-    has_stdout_branch = bool(cell.stdout_text) and (show_full_stdout or has_compact_stdout_branch)
-
-    n_batches = len(cell.batches)
-    for b_idx, batch in enumerate(cell.batches):
-        is_last_branch = (b_idx == n_batches - 1) and not has_stdout_branch
-        parts.append(
-            RenderedBlockPart(
-                kind="chrome",
-                text=_render_sandbox_batch_line(
-                    batch,
-                    cols=cols,
-                    glyphs=glyphs,
-                    tick=tick,
-                    no_color=no_color,
-                    is_last=is_last_branch,
-                    cell_completed=cell_completed,
-                ),
-            )
+    has_stdout = bool(cell.stdout_text.strip())
+    # Use the same start-order numbers as fullscreen and the /copy picker.
+    # Keep raw child bodies out of permanent scrollback unless the script
+    # explicitly printed or returned them.
+    for number, call in enumerate(cell.calls, 1):
+        line = _render_sandbox_call_line(
+            call,
+            cols=cols,
+            glyphs=glyphs,
+            no_color=no_color,
+            number=number,
+            is_last=number == cell.call_count and not has_stdout,
+            cell_completed=cell.state == "completed",
         )
+        parts.append(RenderedBlockPart(kind="chrome", text=line))
+        if call.search is not None:
+            for source in search_sources(call.search, cols=cols - 5, no_color=no_color):
+                parts.append(RenderedBlockPart(kind="chrome", text=Text.assemble("     ", source)))
 
-    # Only emit unfolded child error sub-rows when folded multi-call batches hid individual failures
-    if any(len(b.calls) > 1 for b in cell.batches):
-        failed_calls = [c for c in cell.calls if c.state == "failed"]
-        max_fail_rows = len(failed_calls) if (detail == "detail" or cell.expanded) else 2
-        shown_fails = failed_calls[:max_fail_rows]
-        branch_s = resolve_style("tree.branch", no_color=no_color)
-        for f_idx, fc in enumerate(shown_fails):
-            f_branch = glyphs.tree_last if f_idx == len(shown_fails) - 1 else glyphs.tree_mid
-            f_row = Text()
-            f_row.append(f"   {f_branch} ", style=branch_s)
-            f_label = f"{fc.server_name}.{fc.tool_name}" if fc.server_name else fc.tool_name
-            f_row.append(f"{glyphs.fail} {f_label}", style=child_fail_style)
-            if fc.subject and fc.subject != f_label:
-                f_row.append(f" {fc.subject}", style=muted)
-            if fc.error_text:
-                f_row.append(f" · {fc.error_text}", style=child_fail_style)
-            parts.append(RenderedBlockPart(kind="chrome", text=_fit_line(f_row, cols)))
-
-    # 4. Stdout branch / payload
-    if cell.stdout_text:
+    if has_stdout:
         stdout_art = CopyArtifact(
             item_id=f"{cell.item_id}:stdout",
             kind="output",
             label=f"sandbox {cell.cell_number} stdout",
             content=cell.stdout_text,
         )
-        if show_full_stdout:
-            branch_s = resolve_style("tree.branch", no_color=no_color)
-            lbl = Text()
-            lbl.append(f" {glyphs.tree_last} ", style=branch_s)
-            lbl.append(
-                f"stdout · {cell.stdout_line_count} line{'s' if cell.stdout_line_count != 1 else ''}",
+        label = Text()
+        label.append(f" {glyphs.tree_last} ", style=resolve_style("tree.branch", no_color=no_color))
+        label.append("stdout", style=resolve_style("strong", no_color=no_color))
+        if is_exp or cell.state == "failed":
+            _, body, clipped = render_output_preview(
+                cell.stdout_text.rstrip("\n"),
+                copy_hint="/copy for full stdout",
+                glyphs=glyphs,
+                no_color=no_color,
+            )
+            label.append(
+                f" · {cell.stdout_line_count} line{'s' if cell.stdout_line_count != 1 else ''}",
                 style=muted,
             )
-            parts.append(RenderedBlockPart(kind="chrome", text=_fit_line(lbl, cols)))
-            stdout_clean = cell.stdout_text.rstrip("\n")
-            if cell.auto_expanded_reason == "user":
-                payload_t = Text(stdout_clean, no_wrap=False)
-            else:
-                lines_out = stdout_clean.splitlines()
-                clipped_out = "\n".join(lines_out[:40]) if len(lines_out) > 40 else stdout_clean
-                if len(clipped_out) > 2400:
-                    clipped_out = clipped_out[:2400]
-                omitted_chars = max(0, len(stdout_clean) - len(clipped_out))
-                payload_t = Text(clipped_out, no_wrap=False)
-                if omitted_chars > 0:
-                    payload_t.append(
-                        f"\n {glyphs.elision} +{omitted_chars} chars (use /copy for full stdout)",
-                        style=muted,
-                    )
+            if clipped:
+                label.append(" · /copy for full stdout", style=muted)
+            parts.append(RenderedBlockPart(kind="chrome", text=_fit_line(label, cols)))
+            parts.append(RenderedBlockPart(kind="payload", text=body, copy_artifact=stdout_art))
+        else:
+            first = next((s.strip() for s in cell.stdout_text[:2400].splitlines() if s.strip()), "")
+            if cell.stdout_line_count > 1:
+                label.append(f" · {cell.stdout_line_count} lines", style=muted)
+            label.append(f"  {first}", style=resolve_style("text", no_color=no_color))
             parts.append(
                 RenderedBlockPart(
-                    kind="payload",
-                    text=payload_t,
-                    copy_artifact=stdout_art,
+                    kind="chrome", text=_fit_line(label, cols), copy_artifact=stdout_art
                 )
             )
-        elif has_compact_stdout_branch:
-            first_out = next((ln.strip() for ln in cell.stdout_text.splitlines() if ln.strip()), "")
-            branch_s = resolve_style("tree.branch", no_color=no_color)
-            row_out = Text()
-            row_out.append(f" {glyphs.tree_last} ", style=branch_s)
-            row_out.append("stdout  ", style=muted)
-            row_out.append(first_out, style=resolve_style("text", no_color=no_color))
-            parts.append(
-                RenderedBlockPart(
-                    kind="chrome",
-                    text=_fit_line(row_out, cols),
-                    copy_artifact=stdout_art,
-                )
-            )
+
+    if is_exp and (result := cell.result_artifact):
+        label, body, _ = render_output_preview(
+            result.content,
+            copy_hint="/copy for full result",
+            glyphs=glyphs,
+            no_color=no_color,
+        )
+        label.stylize(resolve_style("strong", no_color=no_color), 0, len(" result"))
+        parts.append(RenderedBlockPart(kind="chrome", text=_fit_line(label, cols)))
+        parts.append(RenderedBlockPart(kind="payload", text=body, copy_artifact=result))
+    elif cell.return_preview:
+        label = Text.assemble((" result  ", resolve_style("strong", no_color=no_color)))
+        label.append(cell.return_preview, style=resolve_style("text", no_color=no_color))
+        parts.append(RenderedBlockPart(kind="chrome", text=_fit_line(label, cols)))
 
     # 5. Separate error traceback (dim traceback lines, capped in calm mode)
     err_tb = cell.error_traceback or ""
@@ -932,6 +941,7 @@ def _render_sandbox_cell_parts(
             label=f"sandbox {cell.cell_number} error",
             content=cell.error_traceback,
         )
+        parts.append(RenderedBlockPart(kind="chrome", text=Text(" error", style=fail_s)))
         tb_lines = cell.error_traceback.splitlines()
         tb_shown = (
             "\n".join(tb_lines[-4:])
@@ -950,7 +960,7 @@ def _render_sandbox_cell_parts(
             )
         )
     # 6. Crisp seal jewel at bottom
-    seal = _render_sandbox_seal(cell, cols=cols, glyphs=glyphs, no_color=no_color)
+    seal = _render_sandbox_seal(cell, cols=cols, no_color=no_color)
     if seal is not None:
         parts.append(RenderedBlockPart(kind="chrome", text=seal))
 
@@ -1500,14 +1510,20 @@ def render_item_parts(
                     item_id=item.item_id,
                     kind="error" if item.state == "failed" else "output",
                     label=f"{item.verb} {item.subject}".strip(),
-                    content=body,
+                    content=item.result_text or body,
                 )
-                style = (
-                    resolve_style("state.fail", no_color=is_no_color)
-                    if item.state == "failed"
-                    else resolve_style("text", no_color=is_no_color)
-                )
-                body_t = _wrap_and_indent_text(body, cols=cols, indent=3, style=style)
+                if item.state == "completed" and not show_chevron:
+                    # Keep logical lines intact for native terminal reflow and selection.
+                    label, body_t, clipped = render_output_preview(
+                        body, copy_hint="/copy for full result", glyphs=g, no_color=is_no_color
+                    )
+                    if clipped:
+                        parts.append(RenderedBlockPart(kind="chrome", text=_fit_line(label, cols)))
+                else:
+                    style = resolve_style(
+                        "state.fail" if item.state == "failed" else "text", no_color=is_no_color
+                    )
+                    body_t = _wrap_and_indent_text(body, cols=cols, indent=3, style=style)
                 parts.append(
                     RenderedBlockPart(
                         kind="payload",

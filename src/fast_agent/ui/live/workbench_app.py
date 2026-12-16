@@ -118,6 +118,7 @@ from fast_agent.ui.live.turn_supervisor import TurnOwner
 from fast_agent.ui.live.widgets import (
     ChromeStatic,
     CopyArtifactRequested,
+    ExpandableCard,
     InspectorPanel,
     LifecycleWhisperWidget,
     LiveComposer,
@@ -126,6 +127,8 @@ from fast_agent.ui.live.widgets import (
     QueuedInputBar,
     ReasoningWidget,
     SandboxCellWidget,
+    SandboxChildWidget,
+    SandboxStdoutWidget,
     SourcesWidget,
     SubagentGroupWidget,
     ToolRowWidget,
@@ -263,10 +266,12 @@ class _LiveBadge(ChromeStatic):
             app.action_scroll_to_live()
 
 
+_SANDBOX_BRANCH_TYPES = (SandboxChildWidget, SandboxStdoutWidget)
 _EXPANDABLE_WIDGET_TYPES = (
     EarlierTurnsBanner,
     MinimalRollupWidget,
     SandboxCellWidget,
+    *_SANDBOX_BRANCH_TYPES,
     SourcesWidget,
     ToolRowWidget,
     ReasoningWidget,
@@ -274,6 +279,53 @@ _EXPANDABLE_WIDGET_TYPES = (
     PeerCardWidget,
     SubagentGroupWidget,
 )
+
+
+def _nav_actions(focused: Widget) -> tuple[str, str, list[str]]:
+    """Enter action, optional stdout toggle, and copy targets for the focused card."""
+    if not isinstance(focused, ExpandableCard):
+        return "load earlier", "", []
+    if focused.has_result_preview():
+        action = "expand"
+    else:
+        action = "fold" if focused._is_card_open() else "open"
+
+    stdout = ""
+    copies = []
+    if isinstance(focused, SandboxCellWidget):
+        item = focused.item
+        if item.code and not item.code.isspace():
+            copies.append("c code")
+        if item.stdout_text and not item.stdout_text.isspace():
+            if item.state != "executing" or action == "open":
+                stdout = "s expand" if focused.has_stdout_preview() else "s toggle"
+            copies.append("o stdout")
+        if item.result_artifact:
+            copies.append("r result")
+    elif isinstance(focused, SandboxChildWidget):
+        copies.append("c result")  # Only rows with a result artifact are focusable.
+    elif isinstance(focused, SandboxStdoutWidget):
+        copies.append("c stdout")
+    elif isinstance(focused, ToolRowWidget):
+        edit = focused.item.file_edit
+        result = focused.item.result_text or focused.item.error_text
+        if edit and (edit.full_patch or edit.diff_lines):
+            copies.append("c patch")
+        elif result and not result.isspace():
+            copies.append("c result")
+    elif isinstance(focused, ReasoningWidget):
+        copies.append("c reasoning")
+    elif isinstance(focused, SourcesWidget):
+        copies.append("c sources")
+    elif isinstance(focused, PeerCardWidget):
+        copies.append("c message")
+    elif isinstance(focused, LifecycleWhisperWidget) and focused._summary_text():
+        copies.append("c summary")
+    elif isinstance(focused, SubagentGroupWidget) and any(
+        row.child_session_id for row in focused.item.rows.values()
+    ):
+        copies.append("c resume")
+    return action, stdout, copies
 
 
 class _TranscriptScroll(VerticalScroll):
@@ -686,6 +738,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._migration_toasts_shown: set[str] = set()
         self._was_sticky_before_nav: bool = False
         self._nav_dimmed: set[Widget] = set()
+        self._nav_bar_cache: tuple[Widget, int, Text] | None = None
         self._live_badge_baseline_count: int = 0
         self._last_live_badge_label: str = "↓ live · End"
         self._sync_scheduler = FrameScheduler(self._flush_store_sync, interval_s=0.033)
@@ -1103,7 +1156,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
         # Scrolling, resizing and expanding cards can expose rows without changing focus.
         self.screen.screen_layout_refresh_signal.subscribe(
-            self, lambda _: self._sync_nav_lowlight(), immediate=True
+            self, lambda _: self._on_nav_layout(), immediate=True
         )
         self._unsubscribe_store = self.store.subscribe(self._on_store_changed)
         self.set_interval(0.10, self._on_tick)
@@ -1186,6 +1239,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._app_context = None
         self._ui_mounted = False
         self._nav_dimmed.clear()
+        self._nav_bar_cache = None
         self._w_keybar = None
         self._w_phase_ribbon = None
         self._w_composer = None
@@ -1857,6 +1911,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
         focused = self.focused
         if not isinstance(focused, _EXPANDABLE_WIDGET_TYPES):
             return None
+        # Reuse the card list position and disclosure hints across animation ticks.
+        cached = self._nav_bar_cache
+        if cached is not None and cached[0] is focused and cached[1] == cols:
+            return cached[2]
         expandables = self._list_expandable_widgets()
         if not expandables or focused not in expandables:
             return None
@@ -1866,22 +1924,36 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
         ascii_mode = resolve_glyph_set() is ASCII_GLYPHS
         sep = " . " if ascii_mode else " · "
-        if ascii_mode:
-            base = (
-                f"NAV {idx}/{total}{sep}up/dn/tab move{sep}enter open"
-                f"{sep}lt/rt fold{sep}c copy{sep}esc back"
-            )
-        else:
-            base = (
-                f"NAV {idx}/{total}{sep}↑↓/tab move{sep}⏎ open{sep}←→ fold{sep}c copy{sep}esc back"
-            )
-        if isinstance(focused, SandboxCellWidget):
-            extra = f"{sep}s stdout{sep}o out{sep}r res"
-            if len(base) + len(extra) <= cols:
-                base += extra
+        enter = "enter" if ascii_mode else "⏎"
+        position = f"NAV {idx}/{total}"
+        action, stdout, copies = _nav_actions(focused)
+        toggle = f"{enter} {action}"
+        hints = [position, toggle]
+        if stdout:
+            hints.append(f"{stdout} stdout")
+        if copies:
+            hints.append("copy: " + "  ".join(copies))
+        base = sep.join(hints)
         if len(base) > cols:
-            base = base[: max(1, cols - 1)] + ("." if ascii_mode else "…")
-        return Text(base, style=resolve_style("structure"))
+            # Compact the copy group first; drop the counter before dropping commands.
+            sep = "  "
+            local = sep.join(filter(None, (toggle, stdout, " ".join(copies))))
+            if len(position) + len(sep) + len(local) > cols:
+                position = "NAV"
+            base = position + sep + local
+            if len(base) > cols:
+                base = position
+                for hint in (toggle, stdout, *copies):
+                    if hint and len(base) + len(sep) + len(hint) <= cols:
+                        base += sep + hint
+        move = "up/dn/tab move" if ascii_mode else "↑↓/tab move"
+        for suffix in (f"{move}{sep}esc back", "esc back", "esc"):
+            if len(base) + len(sep) + len(suffix) <= cols:
+                base += sep + suffix
+                break
+        bar = Text(base, style=resolve_style("structure"))
+        self._nav_bar_cache = (focused, cols, bar)
+        return bar
 
     def _render_keybar(self, *, cols: int | None = None) -> Text:
         if cols is None:
@@ -2527,9 +2599,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
             w = widget_ref[0]
             if w is not None:
                 self._unregister_sheet(w)
-                if w.is_mounted:
-                    with suppress(Exception):
-                        w.remove()
+                # mount() attaches synchronously. Cancellation can close the
+                # host before the Mount event has run; still prune the sheet.
+                if w.is_attached:
+                    w.remove()
             if not self._stopping:
                 _restore_top_or_composer(w)
 
@@ -2550,9 +2623,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 for existing in list(self._active_sheets):
                     if self._sheet_kinds.get(existing, "user") == "user":
                         existing.host.finish(None)
-                        self._unregister_sheet(existing)
-                        if existing.is_mounted:
-                            with suppress(Exception):
+                        # Directly mounted sheets may not have our finish callback.
+                        if existing in self._active_sheets:
+                            self._unregister_sheet(existing)
+                            if existing.is_attached:
                                 existing.remove()
                 first_blocking_idx = next(
                     (
@@ -2593,9 +2667,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         finally:
             host.finish(None)
             self._unregister_sheet(widget)
-            if widget.is_mounted:
-                with suppress(Exception):
-                    widget.remove()
             if not self._stopping:
                 _restore_top_or_composer(widget)
                 self._sync_scheduler.flush_if_dirty()
@@ -2629,6 +2700,13 @@ class WorkbenchApp(FullscreenApp[str | None]):
     def _transcript_nav_active(self) -> bool:
         return self._open_sheet() is None and isinstance(self.focused, _EXPANDABLE_WIDGET_TYPES)
 
+    def _on_nav_layout(self) -> None:
+        # Card toggles consume their own key/click events without changing focus.
+        self._nav_bar_cache = None
+        self._sync_nav_lowlight()
+        if self._ui_mounted and self._w_keybar is not None and self._transcript_nav_active():
+            self._refresh_keybar(self._w_keybar)
+
     def _sync_nav_lowlight(self) -> None:
         dimmed: set[Widget] = set()
         if self._ui_mounted and self._transcript_nav_active():
@@ -2636,6 +2714,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
             dimmed = scroll.nav_items_in_view()
             if self.focused is not None:
                 dimmed.discard(self.focused)
+                if isinstance(self.focused, _SANDBOX_BRANCH_TYPES) and isinstance(
+                    self.focused.parent, SandboxCellWidget
+                ):
+                    dimmed.discard(self.focused.parent)
 
         for widget in self._nav_dimmed - dimmed:
             widget.remove_class("nav-dimmed")
@@ -2653,8 +2735,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._refresh_header_and_phase()
 
     def on_descendant_focus(self, _event: events.DescendantFocus) -> None:
-        # Clicking a long source list should reveal its first link, not its last.
-        if isinstance(self.focused, SourcesWidget) and self._sticky_bottom:
+        # Opening a long source list or result should reveal its start, not its end.
+        if self._sticky_bottom and isinstance(
+            self.focused, (SourcesWidget, SandboxCellWidget, *_SANDBOX_BRANCH_TYPES, ToolRowWidget)
+        ):
             self._was_sticky_before_nav = True
             self._release_sticky_bottom()
         sheet = self._open_sheet()
@@ -3189,6 +3273,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
             if not widget.display:
                 continue
             if isinstance(widget, expandable_types):
+                if isinstance(widget, _SANDBOX_BRANCH_TYPES) and not all(
+                    ancestor.display for ancestor in widget.ancestors
+                ):
+                    continue
                 has_body_fn = getattr(widget, "has_expandable_body", None)
                 if callable(has_body_fn) and not has_body_fn():
                     continue

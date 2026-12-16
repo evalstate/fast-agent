@@ -867,7 +867,6 @@ class Session:
 
         # --- Stage 1 (CAPTURED): pure in-memory, 0 disk I/O, 0 git subprocesses ---
         messages = [message.model_copy(deep=True) for message in agent.message_history]
-        export_agent = HistoryAgent(agent=agent, message_history=messages)
         first_preview = _first_user_preview(messages)
         last_user_prompt = _last_user_prompt(messages)
 
@@ -876,6 +875,13 @@ class Session:
             f"{HISTORY_PREFIX}{_sanitize_component(agent.name)}{HISTORY_SUFFIX}"
             if filename is None
             else filename
+        )
+
+        export_agent = HistoryAgent(
+            agent=agent,
+            message_history=messages,
+            # An explicit destination can point outside the session directory.
+            include_session_transcript=pathlib.Path(target_filename).name == target_filename,
         )
 
         ptc_agent_name = agent.name
