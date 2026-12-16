@@ -88,6 +88,7 @@ from .providers import (
     NATIVE_COMPACTION_DEFAULT,
     TENCENT_EVAL_DEFAULT_MODEL,
     AnthropicSettings,
+    AtlasCloudSettings,
     AnthropicUserLocationSettings,
     AnthropicVertexSettings,
     AnthropicWebFetchSettings,
@@ -143,6 +144,7 @@ _settings: Settings | None = None
 __all__ = [
     "ACPSettings",
     "AnthropicSettings",
+    "AtlasCloudSettings",
     "AnthropicUserLocationSettings",
     "AnthropicVertexSettings",
     "AnthropicWebFetchSettings",
