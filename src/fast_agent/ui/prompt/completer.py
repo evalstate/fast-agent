@@ -35,6 +35,7 @@ from fast_agent.command_actions.models import (
     PluginCommandCompletion,
     PluginCommandCompletionContext,
 )
+from fast_agent.command_actions.session_metadata import with_native_session_hint
 from fast_agent.commands.command_catalog import get_command_spec
 from fast_agent.commands.handlers import history as history_handlers
 from fast_agent.commands.history_summaries import collect_user_turns
@@ -361,14 +362,16 @@ class AgentCompleter(Completer):
             commands.update(agent_commands)
 
         for name, spec in commands.items():
-            if name in self.commands:
+            if name != "session" and name in self.commands:
                 continue
             description = spec.description
             if spec.input_hint:
                 description = f"{description} {spec.input_hint}"
             if spec.key:
                 description = f"{description} (key: {spec.key})"
-            self.commands[name] = description
+            self.commands[name] = (
+                with_native_session_hint(description) if name == "session" else description
+            )
 
     def _current_plugin_command_spec(
         self,
@@ -725,7 +728,11 @@ class AgentCompleter(Completer):
         )
         from fast_agent.session.formatting import extract_session_title
 
-        manager = self.session_manager or get_session_manager()
+        try:
+            manager = self.session_manager or get_session_manager()
+        except RuntimeError:
+            # A plugin may prefill /resume even when history is disabled.
+            return
         current_session = manager.current_session
         current_session_id = current_session.session_id if current_session is not None else None
         sessions = apply_session_window(manager.list_sessions(include_empty=False))
@@ -2975,10 +2982,11 @@ class AgentCompleter(Completer):
             yield from mention_completions
             return
 
-        plugin_completions = self._plugin_command_argument_completions(text)
-        if plugin_completions is not None:
-            yield from plugin_completions
-            return
+        if not text_lower.startswith("/session "):
+            plugin_completions = self._plugin_command_argument_completions(text)
+            if plugin_completions is not None:
+                yield from plugin_completions
+                return
 
         events_completions = self._events_command_completions(text, text_lower)
         if events_completions is not None:

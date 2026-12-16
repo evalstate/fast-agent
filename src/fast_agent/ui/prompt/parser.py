@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
+from fast_agent.command_actions.config import normalize_plugin_command_name
 from fast_agent.commands.mcp_command_intents import (
     MCP_TOP_LEVEL_ACTIONS,
     is_mcp_server_name_action,
@@ -470,8 +471,8 @@ def _parse_session_command(remainder: str) -> CommandPayload:
         return CommandError(
             message=f"Invalid /session arguments: {intent.argument or 'parse error'}"
         )
-    if intent.action in {"help", "unknown"}:
-        return ListSessionsCommand(show_help=True)
+    if intent.allows_browser:
+        return ListSessionsCommand(show_help=True, browser_arguments=remainder)
 
     simple_payload = _simple_session_payload_from_intent(intent)
     if simple_payload is not None:
@@ -907,6 +908,19 @@ def _parse_shell_input(cmd_line: str) -> ShellCommand:
         )
     command = cmd_line[1:].strip()
     return ShellCommand(command=command or default_shell_command(), interactive=not command)
+
+
+def plugin_command_parts(payload: CommandPayload) -> tuple[str, str] | None:
+    if isinstance(payload, ListSessionsCommand) and payload.browser_arguments is not None:
+        return "session", payload.browser_arguments
+    if not isinstance(payload, UnknownCommand):
+        return None
+    parsed = parse_slash_command_line(payload.command)
+    if parsed is None:
+        return None
+    name, arguments = parsed
+    name = normalize_plugin_command_name(name)
+    return (name, arguments) if name else None
 
 
 def parse_special_input(text: str) -> str | CommandPayload:

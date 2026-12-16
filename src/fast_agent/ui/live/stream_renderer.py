@@ -1702,7 +1702,12 @@ class PrimaryStreamRenderer:
 
         pinned_bottom: list[TailLine] = []
         has_above_content = bool(effective_body_tail or self._has_committed_anything)
-        if not composer_lines:
+        # Local slash commands start in "sending" too. A picker waiting for
+        # input is not a model request; retain the ribbon for actual turns.
+        local_sheet = (
+            elicitation_lines and store.active_turn is None and store.world.phase == "sending"
+        )
+        if not composer_lines and not local_sheet:
             ribbon = self._format_phase_ribbon(store)
             if ribbon is not None:
                 if has_above_content:

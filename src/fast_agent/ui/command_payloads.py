@@ -360,6 +360,8 @@ class SubagentsCommand(CommandBase):
 class ListSessionsCommand(CommandBase):
     show_help: bool = False
     kind: Literal["list_sessions"] = "list_sessions"
+    # None keeps the native list; "" opens an unfiltered browser if installed.
+    browser_arguments: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

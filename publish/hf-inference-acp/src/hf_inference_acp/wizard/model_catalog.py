@@ -36,7 +36,7 @@ CURATED_MODELS: list[CuratedModel] = [
     CuratedModel(
         id="deepseek-hf",
         display_name="DeepSeek V4.1 Flash",
-        description="DeepSeek-V4.1-Flash-1017 via Novita, with a 1M token context window and image input.",
+        description="DeepSeek-V4.1-Flash-1214 via Fireworks, with a 1M token context window and image input.",
     ),
     CuratedModel(
         id="gpt-oss",

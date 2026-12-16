@@ -9,7 +9,9 @@
 | `deepseek-ai/deepseek-v4-pro` | `deepseek-ai/deepseek-v4-pro` |
 | `deepseek-ai/deepseek-v4.1-flash` | `deepseek-ai/deepseek-v4.1-flash` |
 | `deepseek-ai/deepseek-v4.1-flash-1017` | `deepseek-ai/deepseek-v4.1-flash-1017` |
-| `deepseek-hf` | `hf.deepseek-ai/DeepSeek-V4.1-Flash-1017:fireworks-ai` |
+| `deepseek-ai/deepseek-v4.1-flash-1214` | `deepseek-ai/deepseek-v4.1-flash-1214` |
+| `deepseek-hf` | `hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai` |
+| `deepseek-hf-coreweave` | `hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:coreweave` |
 | `deepseek-v41-hf` | `hf.deepseek-ai/DeepSeek-V4.1-Flash:novita` |
 | `deepseek41-hf` | `hf.deepseek-ai/DeepSeek-V4.1-Flash:novita` |
 | `ergo` | `hf.Amazon-FMR/Ergo:amazon-bedrock` |

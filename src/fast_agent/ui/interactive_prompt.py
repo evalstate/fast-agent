@@ -1314,7 +1314,9 @@ class InteractivePrompt:
             )
 
             def on_turn_submit(text: str) -> bool:
-                parsed = parse_concurrent_command(text)
+                parsed = parse_concurrent_command(
+                    text, prompt_provider=prompt_provider, agent_name=agent_name
+                )
                 if parsed is None:
                     return False
                 try:

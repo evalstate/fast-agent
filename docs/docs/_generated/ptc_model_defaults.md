@@ -2,6 +2,13 @@
 
 PTC defaults to **on** for these catalog model IDs, including aliases that resolve to them:
 
+- `deepseek-ai/deepseek-v4-flash-0731`
+- `deepseek-ai/deepseek-v4.1-flash`
+- `deepseek-ai/deepseek-v4.1-flash-1017`
+- `deepseek-ai/deepseek-v4.1-flash-1214`
+- `deepseek-flash`
+- `deepseek-v4-flash`
+- `deepseek-v4-flash-vision-exp`
 - `gemini-4-argon`
 - `gemini-4-carbon`
 - `gemini-4-hydrogen`

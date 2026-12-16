@@ -737,7 +737,14 @@ def _session_command_completions(
         return None
 
     partial = text[len("/session ") :]
-    return _subcommand_completions(partial, SESSION_COMMAND_COMPLETION_DESCRIPTIONS)
+    native = _subcommand_completions(partial, SESSION_COMMAND_COMPLETION_DESCRIPTIONS)
+    action, separator, _ = partial.lstrip().partition(" ")
+    if separator and action.casefold() in SESSION_COMMAND_COMPLETION_DESCRIPTIONS:
+        return native
+
+    browser = completer._plugin_command_argument_completions("/session " + partial) or []
+    reserved = {item.text for item in native}
+    return [item for item in browser if item.text not in reserved] + native
 
 
 def _previous_argument_token(argument: str) -> str:

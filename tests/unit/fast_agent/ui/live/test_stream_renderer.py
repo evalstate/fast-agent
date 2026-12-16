@@ -55,6 +55,18 @@ FORBIDDEN_SEQUENCES: tuple[str, ...] = (
 )
 
 
+def test_idle_command_sheet_does_not_report_a_model_send() -> None:
+    store = SessionActivityStore()
+    store.world.phase = "sending"
+    out = io.StringIO()
+    renderer = PrimaryStreamRenderer(out, cols=100, rows=26, no_color=True)
+    renderer.render(store, elicitation_lines=[("Choose a session", True)])
+    assert "Choose a session" in out.getvalue()
+    assert "sending" not in out.getvalue()
+    renderer.render(store)
+    assert "sending" in out.getvalue()
+
+
 class VirtualVT:
     """Minimal primary-screen VT emulator for verifying differential cursor-up & scrollback."""
 
@@ -762,6 +774,20 @@ async def test_ctrl_c_cancels_active_turn_and_double_ctrl_c_exits() -> None:
     await input_q.put(b"\x03")
     await asyncio.wait_for(run_task, timeout=2.0)
     _assert_hygiene(stream.getvalue(), stream.frames)
+
+
+def test_scrollback_decodes_sheet_detail_scroll_gestures() -> None:
+    from fast_agent.ui.live.sheet_host import detail_scroll_delta
+
+    parser = TerminalInputParser()
+    assert not parser.feed(b"\x1b[1;")
+    events = parser.feed(b"2B\x1b[1;2A\x1b[6;2~\x1b[5;2~")
+    assert [detail_scroll_delta(event, line_step=1, page_step=8) for event in events] == [
+        1,
+        -1,
+        8,
+        -8,
+    ]
 
 
 def test_input_parser_handles_chunked_utf8_and_paste() -> None:

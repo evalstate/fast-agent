@@ -1272,7 +1272,7 @@ async def test_deepseek_uses_catalog_driven_shell_and_writer_editor_contract(
 async def test_explicit_edit_mode_overrides_deepseek_writer_editor_default() -> None:
     settings = Settings(shell_execution=ShellSettings(write_text_file_mode="edit_file"))
     config = _shell_agent_config("deepseek.deepseek-v4-flash")
-    agent = McpAgent(config=config, context=Context(config=settings))
+    agent = McpAgent(config=config, context=Context(config=settings, ptc_enabled=False))
 
     tool_names = {tool.name for tool in (await agent.list_tools()).tools}
     assert "write_text_file" not in tool_names
@@ -1399,7 +1399,7 @@ async def test_minimal_shell_extended_guidance_is_gpt56_specific(
     expects_extended_guidance: bool,
 ) -> None:
     config = _shell_agent_config(model)
-    agent = McpAgent(config=config, context=Context(config=Settings()))
+    agent = McpAgent(config=config, context=Context(config=Settings(), ptc_enabled=False))
 
     tools = {tool.name: tool for tool in (await agent.list_tools()).tools}
     shell_tool_name = "Shell" if model == "deepseek.deepseek-v4-flash" else "bash"

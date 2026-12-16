@@ -51,6 +51,7 @@ Return `None` for no visible output.
 | `is_acp` | `bool` | True when the command is running in the ACP surface. |
 | `user_turn_usage` | `tuple[UserTurnUsage, ...]` | Immutable live-session usage snapshots grouped by top-level user turn. |
 | `terminal_interaction` | `Callable[[], AbstractContextManager[None]]` | Use `with ctx.terminal_interaction():` to run a picker; catch `TerminalInteractionUnavailable` to return text instead. |
+| `run_sheet` | `Callable[[InteractiveSheet[Any]], Awaitable[Any]] | None` | Optional Live sheet host. Use `await ctx.run_sheet(sheet)` to receive the selection or `None` on cancellation. |
 
 ### Context Helpers
 

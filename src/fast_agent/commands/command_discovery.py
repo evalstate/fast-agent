@@ -240,7 +240,7 @@ def _session_action_payload(
 def _session_detail_entry() -> CommandIndexEntry:
     return {
         "name": "session",
-        "summary": "List, manage, or export sessions",
+        "summary": "Manage or export sessions; browse with /session [query] when session-finder is enabled",
         "usage": _usage_without_label(FULL_SESSION_USAGE),
         "actions": [
             _session_action_payload("list", usage="/session list"),
