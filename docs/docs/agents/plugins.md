@@ -426,7 +426,9 @@ run_sheet = getattr(ctx, "run_sheet", None)
 if run_sheet is not None:
     from fast_agent.ui.live.sheet_host import ListItem, ListSheet
 
-    choice = await run_sheet(ListSheet(title="Choose", items=[ListItem(key="one", label="One", value=1)]))
+    choice = await run_sheet(
+        ListSheet(title="Choose", items=[ListItem(key="one", label="One", value=1)])
+    )
 ```
 
 For a standalone terminal picker instead, use `with ctx.terminal_interaction():` around both the
