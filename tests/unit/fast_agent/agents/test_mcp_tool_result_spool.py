@@ -9,7 +9,9 @@ from mcp_types import (
     CallToolRequestParams,
     CallToolResult,
     ListToolsResult,
+    ReadResourceResult,
     TextContent,
+    TextResourceContents,
     Tool,
 )
 
@@ -17,6 +19,7 @@ from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.config import ProgrammaticToolCallingSettings, Settings
 from fast_agent.context import Context
+from fast_agent.core.harness_tools import GET_RESOURCE_TOOL_NAME, set_harness_tools
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp import tool_result_spool
 from fast_agent.mcp.mcp_aggregator import NamespacedTool
@@ -398,5 +401,63 @@ async def test_ptc_with_shell_prefers_spool_file_over_sandbox_store(tmp_path: Pa
         assert _STORE_KEY_PATTERN.search(text) is None
         assert agent.ptc_store is not None
         assert len(agent.ptc_store) == 0
+    finally:
+        await agent.shutdown()
+
+
+_LONG_RESOURCE = "chapter " * 1000 + "LAST_SECTION_TOKEN"
+
+
+def _serve_long_resource(agent: McpAgent) -> None:
+    async def fake_get_resource(
+        resource_uri: str, namespace: str | None = None, server_name: str | None = None
+    ) -> ReadResourceResult:
+        del namespace, server_name
+        return ReadResourceResult(
+            contents=[
+                TextResourceContents(uri=resource_uri, mime_type="text/plain", text=_LONG_RESOURCE)
+            ]
+        )
+
+    agent.get_resource = cast("Any", fake_get_resource)
+    assert set_harness_tools(agent, True)
+
+
+@pytest.mark.asyncio
+async def test_oversized_resource_is_retained_whole(tmp_path: Path) -> None:
+    agent = _agent(tmp_path, shell=True, result=_structured_result())
+    _serve_long_resource(agent)
+    try:
+        result = await _run_tool(agent, GET_RESOURCE_TOOL_NAME, {"uri": "res://book"})
+        assert isinstance(result.content[0], TextContent)
+        text = result.content[0].text
+        assert "[Tool result truncated:" in text
+        match = _PATH_PATTERN.search(text)
+        assert match is not None
+        assert _LONG_RESOURCE in Path(match.group(1)).read_text(encoding="utf-8")
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ptc_code_reads_the_whole_resource(tmp_path: Path) -> None:
+    pytest.importorskip("pydantic_monty")
+    agent = _ptc_agent(tmp_path, shell=False, output_byte_limit=256)
+    _serve_long_resource(agent)
+    try:
+        await agent.list_tools()
+        result = await _run_tool(
+            agent,
+            PTC_TOOL_NAME,
+            {
+                "code": (
+                    "text = await get_resource(uri='res://book')\n"
+                    "print('LAST_SECTION_TOKEN' in str(text))"
+                )
+            },
+        )
+        assert not result.is_error
+        assert isinstance(result.content[0], TextContent)
+        assert result.content[0].text.endswith("Output:\nTrue")
     finally:
         await agent.shutdown()

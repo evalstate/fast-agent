@@ -55,7 +55,7 @@ def harness_tools_enabled(agent: object) -> bool:
     )
 
 
-def _resource_text(result: ReadResourceResult, *, max_chars: int = 4000) -> str:
+def _resource_text(result: ReadResourceResult) -> str:
     lines: list[str] = []
     for index, content in enumerate(result.contents, start=1):
         if isinstance(content, TextResourceContents):
@@ -74,12 +74,12 @@ def _resource_text(result: ReadResourceResult, *, max_chars: int = 4000) -> str:
             )
         elif text := get_text(content):
             lines.extend((f"[{index}] content", text))
-    rendered = "\n".join(lines).strip()
-    return rendered if len(rendered) <= max_chars else rendered[: max_chars - 1] + "…\n[truncated]"
+    # Not cut here: the tool result limit retains oversized text for the model to page through.
+    return "\n".join(lines).strip()
 
 
 def _resource_content(result: ReadResourceResult) -> list[ContentBlock]:
-    """Return images as viewable media and everything else as a bounded text rendering."""
+    """Return images as viewable media and everything else as a text rendering."""
     images: list[ContentBlock] = []
     others: list[TextResourceContents | BlobResourceContents] = []
     for content in result.contents:
