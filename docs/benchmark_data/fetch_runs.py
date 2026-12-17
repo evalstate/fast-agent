@@ -1021,7 +1021,8 @@ def build_run(
         "model_string": model_str,
         "date": date,
         "timeout": run["timeout"],
-        "jobs": bucket_jobs
+        # The local mirror path is only needed by the scanner, not the public run file.
+        "jobs": [{k: j[k] for k in ("id", "name", "url")} for j in bucket_jobs]
         if "bucket" in run
         else [{"id": j, "name": shows[j].get("name"), "url": HUB + j} for j in job_ids],
         "excluded_trials": [

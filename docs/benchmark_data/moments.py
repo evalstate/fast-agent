@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
+BENCHMARK_DIRS = (HERE, HERE / "tb4", HERE / "tb41")
 Json = dict[str, Any]
 
 PRIORITY = {"critical": 0, "high": 1, "medium": 2}
@@ -314,7 +315,7 @@ def check_clean(doc: Json) -> None:
 
 
 def _run_file(name: str) -> Path:
-    return next(p / name for p in (HERE / "runs", HERE / "tb4" / "runs") if (p / name).exists())
+    return next(path for base in BENCHMARK_DIRS if (path := base / "runs" / name).exists())
 
 
 def relink(run_id: str, bucket_repo: str) -> int:
@@ -346,8 +347,8 @@ def main() -> None:
 
     repos = {
         r["id"]: (r.get("bucket") or {}).get("repo", "evalstate/published-benchmarks")
-        for manifest in (HERE / "manifest.json", HERE / "tb4" / "manifest.json")
-        for r in json.loads(manifest.read_text())["runs"]
+        for base in BENCHMARK_DIRS
+        for r in json.loads((base / "manifest.json").read_text())["runs"]
     }
     if args.relink:
         runs = [args.run] if args.run else sorted(p.stem for p in (HERE / "moments").glob("*.json"))

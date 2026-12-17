@@ -326,6 +326,11 @@
       "status": "PTC",
       "costFrom": "scored"
     },
+    "tb41-deepseek41-flash1214-max": {
+      "benchmark": "terminal-bench-4.1-subset",
+      "family": "deepseek",
+      "status": "PTC"
+    },
     "tb41-ergo-high-noptc": {
       "benchmark": "terminal-bench-4.1-subset",
       "family": "amazon",
@@ -494,7 +499,7 @@
         "name": "Terminal-Bench 4.1",
         "short": "full 66-task run"
       },
-      "blurb": "The same 19 tasks, with Terminal-Bench 4.1 verifiers. fast-agent rows replay the verifier on frozen agent outputs. Comparator rows use Harbor's 4.1 leaderboard.",
+      "blurb": "The same 19 tasks, with Terminal-Bench 4.1 verifiers. fast-agent rows include native 4.1 runs and verifier-only rescores of frozen 4.0 outputs. Comparator rows use Harbor's 4.1 leaderboard.",
       "slug": "tb4.1",
       "frozen": "2026-09-26",
       "taskLabel": "19 tasks \u00d7 5 attempts",
@@ -503,16 +508,16 @@
         "page": "methodology/terminal-bench-4-1-subset/"
       },
       "methodology": {
-        "title": "The same agent attempts, new verifiers.",
+        "title": "Native 4.1 runs and 4.0 rescores.",
         "page": "methodology/terminal-bench-4-1-subset/",
         "points": [
           {
             "title": "The subset",
-            "text": "The original 19 tasks and five slots per task remain fixed. The 4.1 dataset changes the verifier packages, not the agent outputs."
+            "text": "Native runs use the 4.1 task packages with the same 19 tasks, five attempts per task and native deadlines."
           },
           {
-            "title": "Verifier-only",
-            "text": "We replayed 4.1 verifiers on the outputs already collected from the frozen published trials. No agent was rerun. We used Modal for the remaining WAL replays and for new releases; evidence and original scores are linked on each run page."
+            "title": "Verifier-only rescores",
+            "text": "For the original 4.0 runs, we replayed 4.1 verifiers on frozen outputs without rerunning the agents. Rescored run pages link to both the original scores and the new verifier evidence."
           },
           {
             "title": "Cost",
