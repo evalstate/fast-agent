@@ -2,7 +2,7 @@
 Built-in history trimmer hook for tool loops.
 
 After a turn completes with multiple tool calls, this hook trims the history
-to keep only the essential messages: user message, last tool call, its result,
+to keep only the essential messages: user prompts, last tool call, its result,
 and the final response.
 """
 
@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from fast_agent.history.turns import user_turn_starts
+from fast_agent.history.turns import is_user_prompt, user_turn_starts
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
 if TYPE_CHECKING:
@@ -31,7 +31,7 @@ def _trim_turn_messages(
     Trim a turn's messages to keep only essential context.
 
     Input structure (typical tool loop):
-        - user message (the prompt)
+        - user messages (the prompts)
         - assistant message (tool_call 1)
         - user message (tool_result 1)
         - assistant message (tool_call 2)
@@ -40,7 +40,7 @@ def _trim_turn_messages(
         - assistant message (final response, no tool calls)
 
     Output structure:
-        - user message (the prompt)
+        - user messages (the prompts)
         - assistant message (last tool_call)
         - user message (its tool_result)
         - assistant message (final response)
@@ -66,12 +66,11 @@ def _trim_turn_messages(
         return turn_messages
 
     # We want to keep:
-    # 1. First user message (the original prompt)
+    # 1. All user prompts sent before the first tool call
     # 2. Last tool call assistant message
     # 3. Its corresponding tool result (next message)
     # 4. Final assistant response
 
-    first_user_idx = 0
     last_tool_call_idx = tool_call_indices[-1]
     tool_result_idx = last_tool_call_idx + 1
     final_response_idx = len(turn_messages) - 1
@@ -81,7 +80,7 @@ def _trim_turn_messages(
         return turn_messages  # Unexpected structure, don't trim
 
     trimmed = [
-        turn_messages[first_user_idx],
+        *(msg for msg in turn_messages[: tool_call_indices[0]] if is_user_prompt(msg)),
         turn_messages[last_tool_call_idx],
     ]
 
@@ -105,7 +104,7 @@ async def trim_tool_loop_history(ctx: HookContext) -> None:
 
     After a turn with multiple tool calls, this removes intermediate tool calls
     and results, keeping only:
-    - The original user prompt
+    - The original user prompts
     - The last tool call
     - Its result
     - The final assistant response
