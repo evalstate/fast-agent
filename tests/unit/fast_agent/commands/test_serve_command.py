@@ -3,6 +3,7 @@ import inspect
 import click
 import pytest
 import typer
+from typer.testing import CliRunner
 
 from fast_agent.cli.commands import go as go_command
 from fast_agent.cli.commands import serve as serve_command
@@ -342,3 +343,224 @@ def test_resolve_instance_scope_rejects_explicit_request_for_acp() -> None:
             transport=serve_command.ServeTransport.ACP,
             instance_scope=serve_command.InstanceScope.REQUEST,
         )
+
+
+# Tests for _check_remote_shell_safety
+
+
+def test_check_remote_shell_safety_refuses_remote_shell_without_auth() -> None:
+    with pytest.raises(typer.BadParameter, match="--shell"):
+        serve_command._check_remote_shell_safety(
+            transport=serve_command.ServeTransport.HTTP,
+            host="0.0.0.0",
+            shell=True,
+            allow_remote_shell=False,
+        )
+
+
+def test_check_remote_shell_safety_error_mentions_serve_oauth_and_allow_flag() -> None:
+    with pytest.raises(typer.BadParameter) as exc_info:
+        serve_command._check_remote_shell_safety(
+            transport=serve_command.ServeTransport.HTTP,
+            host="0.0.0.0",
+            shell=True,
+            allow_remote_shell=False,
+        )
+    message = str(exc_info.value)
+    assert "FAST_AGENT_SERVE_OAUTH" in message
+    assert "--allow-remote-shell" in message
+
+
+def test_check_remote_shell_safety_allow_flag_permits_remote_shell() -> None:
+    serve_command._check_remote_shell_safety(
+        transport=serve_command.ServeTransport.HTTP,
+        host="0.0.0.0",
+        shell=True,
+        allow_remote_shell=True,
+    )
+
+
+def test_check_remote_shell_safety_loopback_host_permits_shell_without_flag() -> None:
+    serve_command._check_remote_shell_safety(
+        transport=serve_command.ServeTransport.HTTP,
+        host="127.0.0.1",
+        shell=True,
+        allow_remote_shell=False,
+    )
+
+
+def test_check_remote_shell_safety_no_shell_remote_host_is_fine() -> None:
+    serve_command._check_remote_shell_safety(
+        transport=serve_command.ServeTransport.HTTP,
+        host="0.0.0.0",
+        shell=False,
+        allow_remote_shell=False,
+    )
+
+
+def test_check_remote_shell_safety_stdio_transport_remote_shell_is_fine() -> None:
+    serve_command._check_remote_shell_safety(
+        transport=serve_command.ServeTransport.STDIO,
+        host="0.0.0.0",
+        shell=True,
+        allow_remote_shell=False,
+    )
+
+
+def test_check_remote_shell_safety_a2a_remote_shell_refused_without_auth() -> None:
+    with pytest.raises(typer.BadParameter, match="--shell"):
+        serve_command._check_remote_shell_safety(
+            transport=serve_command.ServeTransport.A2A,
+            host="0.0.0.0",
+            shell=True,
+            allow_remote_shell=False,
+        )
+
+
+def test_check_remote_shell_safety_serve_oauth_env_permits_remote_shell(monkeypatch) -> None:
+    monkeypatch.setenv("FAST_AGENT_SERVE_OAUTH", "huggingface")
+    serve_command._check_remote_shell_safety(
+        transport=serve_command.ServeTransport.HTTP,
+        host="0.0.0.0",
+        shell=True,
+        allow_remote_shell=False,
+    )
+
+
+def test_build_run_request_refuses_remote_shell_without_auth() -> None:
+    ctx = typer.Context(click.Command("serve"))
+
+    with pytest.raises(typer.BadParameter, match="--shell"):
+        serve_command._build_run_request(
+            ctx=ctx,
+            name="fast-agent",
+            instruction=None,
+            config_path=None,
+            servers=None,
+            agent_cards=None,
+            card_tools=None,
+            urls=None,
+            auth=None,
+            client_metadata_url=None,
+            model=None,
+            skills_dir=None,
+            home=None,
+            no_home=False,
+            npx=None,
+            uvx=None,
+            stdio=None,
+            transport=serve_command.ServeTransport.HTTP,
+            host="0.0.0.0",
+            port=7010,
+            shell=True,
+            instance_scope=serve_command.InstanceScope.SHARED,
+            no_permissions=False,
+            reload=False,
+            watch=False,
+        )
+
+
+def test_serve_http_remote_shell_refused_via_cli(monkeypatch) -> None:
+    captured: list[object] = []
+
+    def fake_run_request(request: object) -> None:
+        captured.append(request)
+
+    monkeypatch.setattr(serve_command, "run_request", fake_run_request)
+
+    result = CliRunner().invoke(
+        serve_command.app,
+        [
+            "--transport",
+            "http",
+            "--host",
+            "0.0.0.0",
+            "--shell",
+            "--model",
+            "passthrough",
+            "--no-home",
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert len(captured) == 0
+    assert "FAST_AGENT_SERVE_OAUTH" in (result.output + (result.stderr or ""))
+
+
+def test_serve_http_remote_shell_allowed_via_allow_flag(monkeypatch) -> None:
+    captured: list[object] = []
+
+    def fake_run_request(request: object) -> None:
+        captured.append(request)
+
+    monkeypatch.setattr(serve_command, "run_request", fake_run_request)
+
+    result = CliRunner().invoke(
+        serve_command.app,
+        [
+            "--transport",
+            "http",
+            "--host",
+            "0.0.0.0",
+            "--shell",
+            "--allow-remote-shell",
+            "--model",
+            "passthrough",
+            "--no-home",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert len(captured) == 1
+
+
+def test_serve_http_remote_shell_allowed_via_serve_oauth_env(monkeypatch) -> None:
+    captured: list[object] = []
+
+    def fake_run_request(request: object) -> None:
+        captured.append(request)
+
+    monkeypatch.setattr(serve_command, "run_request", fake_run_request)
+    monkeypatch.setenv("FAST_AGENT_SERVE_OAUTH", "huggingface")
+
+    result = CliRunner().invoke(
+        serve_command.app,
+        [
+            "--transport",
+            "http",
+            "--host",
+            "0.0.0.0",
+            "--shell",
+            "--model",
+            "passthrough",
+            "--no-home",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert len(captured) == 1
+
+
+def test_serve_a2a_remote_shell_refused_via_cli(monkeypatch) -> None:
+    captured: list[object] = []
+
+    def fake_run_request(request: object) -> None:
+        captured.append(request)
+
+    monkeypatch.setattr(serve_command, "run_request", fake_run_request)
+
+    result = CliRunner().invoke(
+        serve_command.app,
+        [
+            "a2a",
+            "--host",
+            "0.0.0.0",
+            "--shell",
+            "--model",
+            "passthrough",
+            "--no-home",
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert len(captured) == 0

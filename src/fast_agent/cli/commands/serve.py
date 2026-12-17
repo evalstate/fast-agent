@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from enum import Enum
 from ipaddress import ip_address
 from pathlib import Path  # noqa: TC003 - typer resolves Path annotations at runtime
@@ -13,6 +14,7 @@ from fast_agent.cli.home_helpers import resolve_workspace_and_home_options
 from fast_agent.cli.runtime.request_builders import build_command_run_request
 from fast_agent.cli.runtime.runner import run_request
 from fast_agent.cli.shared_options import CommonAgentOptions, McpProtocolOption
+from fast_agent.mcp.server.common import normalize_serve_oauth_provider
 from fast_agent.ui.console import SurrogateSafeConsole
 
 if TYPE_CHECKING:
@@ -114,6 +116,38 @@ def _emit_serve_security_warnings(
         _WARNING_CONSOLE.print(message)
 
 
+def _has_serve_oauth_configured() -> bool:
+    return normalize_serve_oauth_provider(os.environ.get("FAST_AGENT_SERVE_OAUTH")) is not None
+
+
+def _check_remote_shell_safety(
+    *,
+    transport: ServeTransport,
+    host: str,
+    shell: bool,
+    allow_remote_shell: bool,
+) -> None:
+    """Refuse to start when --shell is reachable by remote clients without authentication.
+
+    Operators can bypass this check by either:
+    - Setting FAST_AGENT_SERVE_OAUTH to configure bearer token authentication, or
+    - Passing --allow-remote-shell to explicitly opt in to unauthenticated remote shell.
+    """
+    if not shell:
+        return
+    if not _serves_remote_clients(transport, host):
+        return
+    if allow_remote_shell or _has_serve_oauth_configured():
+        return
+    raise typer.BadParameter(
+        "--shell with a non-loopback --host exposes shell execution to unauthenticated remote"
+        " callers. Set FAST_AGENT_SERVE_OAUTH=huggingface to require bearer token"
+        " authentication, bind a loopback --host (127.0.0.1), or pass --allow-remote-shell"
+        " to explicitly opt in.",
+        param_hint="--shell",
+    )
+
+
 def _build_run_request(
     *,
     ctx: typer.Context,
@@ -148,12 +182,19 @@ def _build_run_request(
     workspace: Path | None = None,
     subagents: bool | None = None,
     subagent_model: str | None = None,
+    allow_remote_shell: bool = False,
 ) -> AgentRunRequest:
     if watch and transport in (ServeTransport.HTTP, ServeTransport.STDIO):
         raise typer.BadParameter(
             "--watch is not supported for MCP serving; restart the server after card changes.",
             param_hint="--watch",
         )
+    _check_remote_shell_safety(
+        transport=transport,
+        host=host,
+        shell=shell,
+        allow_remote_shell=allow_remote_shell,
+    )
     resolved_workspace, resolved_home = resolve_workspace_and_home_options(
         ctx,
         workspace=workspace,
@@ -274,6 +315,15 @@ def serve(
         "--missing-shell-cwd",
         help="Override shell_execution.missing_cwd_policy (ask, create, warn, error)",
     ),
+    allow_remote_shell: bool = typer.Option(
+        False,
+        "--allow-remote-shell",
+        help=(
+            "Allow --shell with a non-loopback --host without authentication. "
+            "By default the server refuses to start in this combination unless "
+            "FAST_AGENT_SERVE_OAUTH is configured."
+        ),
+    ),
     reload: bool = CommonAgentOptions.reload(),
     watch: bool = CommonAgentOptions.watch(),
 ) -> None:
@@ -317,6 +367,7 @@ def serve(
         reload=reload,
         watch=watch,
         missing_shell_cwd=missing_shell_cwd,
+        allow_remote_shell=allow_remote_shell,
     )
     _emit_serve_security_warnings(transport=transport, host=host, shell=shell)
     run_request(request)
@@ -361,6 +412,15 @@ def serve_a2a(
         "--instance-scope",
         help="Control how A2A clients receive isolated agent instances.",
     ),
+    allow_remote_shell: bool = typer.Option(
+        False,
+        "--allow-remote-shell",
+        help=(
+            "Allow --shell with a non-loopback --host without authentication. "
+            "By default the server refuses to start in this combination unless "
+            "FAST_AGENT_SERVE_OAUTH is configured."
+        ),
+    ),
     reload: bool = CommonAgentOptions.reload(),
     watch: bool = CommonAgentOptions.watch(),
 ) -> None:
@@ -396,6 +456,7 @@ def serve_a2a(
         no_permissions=False,
         reload=reload,
         watch=watch,
+        allow_remote_shell=allow_remote_shell,
     )
     _emit_serve_security_warnings(transport=ServeTransport.A2A, host=host, shell=shell)
     run_request(request)
