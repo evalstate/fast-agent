@@ -193,6 +193,68 @@ async def test_acp_prompt_holds_herdr_working_scope_until_agent_completes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_generation", [True, False], ids=["generating", "flushing"])
+@pytest.mark.parametrize("shutdown", [False, True], ids=["cancel", "shutdown"])
+async def test_pending_stream_updates_on_prompt_cancellation(
+    during_generation: bool, shutdown: bool
+) -> None:
+    send_started = asyncio.Event()
+    release_send = asyncio.Event()
+    send_stopped = asyncio.Event()
+    events: list[str] = []
+
+    class SlowConnection:
+        async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
+            send_started.set()
+            try:
+                await release_send.wait()
+                events.append(update.content.text)
+            finally:
+                send_stopped.set()
+
+    agent = Mock(spec=StreamingAgentProtocol)
+    agent.name = "main"
+    agent.usage_accumulator = None
+
+    async def generate(message: Any, **kwargs: Any) -> PromptMessageExtended:
+        listener = agent.add_stream_listener.call_args.args[0]
+        listener(StreamChunk(text="thinking", is_reasoning=True))
+        listener(StreamChunk(text="answer"))
+        if during_generation:
+            await asyncio.Event().wait()
+        return PromptMessageExtended(role="assistant", content=[])
+
+    agent.generate.side_effect = generate
+    host = FakePromptFlowHost(agent)
+    host._connection = SlowConnection()
+    flow = ACPPromptFlow(host)
+
+    async def run_prompt() -> None:
+        response = await flow.prompt(prompt=[TextContentBlock(text="go")], session_id="session-1")
+        events.append(response.stop_reason)
+
+    task = asyncio.create_task(run_prompt())
+    try:
+        await asyncio.wait_for(send_started.wait(), timeout=1.0)
+        if shutdown:
+            await asyncio.wait_for(asyncio.shield(flow.shutdown_prompts()), timeout=1.0)
+            assert send_stopped.is_set()
+            assert events == ["cancelled"]
+        else:
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)  # Deliver cancellation with the first write still blocked.
+                assert not task.done()
+                assert not send_stopped.is_set()
+    finally:
+        release_send.set()
+        await asyncio.wait_for(task, timeout=1.0)
+
+    if not shutdown:
+        assert events == ["thinking", "answer", "cancelled"]
+
+
+@pytest.mark.asyncio
 async def test_stream_retry_delivers_failed_and_recovered_attempts_live() -> None:
     host = FakePromptFlowHost(EmptyStructuredAgent())
     host._connection = CapturingConnection()

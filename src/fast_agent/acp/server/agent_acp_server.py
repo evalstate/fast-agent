@@ -982,16 +982,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         """Clean up all sessions and dispose of agent instances."""
         logger.info(f"Cleaning up {len(self.sessions)} sessions")
 
-        current_task = asyncio.current_task()
-        prompt_tasks = [
-            task
-            for task in self._session_tasks.values()
-            if task is not current_task and not task.done()
-        ]
-        for task in prompt_tasks:
-            task.cancel()
-        if prompt_tasks:
-            await asyncio.gather(*prompt_tasks, return_exceptions=True)
+        await self._prompt_flow.shutdown_prompts()
 
         async with self._session_lock:
             session_managers = {
