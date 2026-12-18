@@ -12,10 +12,12 @@ from typer.testing import CliRunner
 from fast_agent import trace
 from fast_agent.cli.commands import go
 from fast_agent.cli.main import app
-from fast_agent.cli.runtime.agent_setup import _run_cli_flow
+from fast_agent.cli.runtime import agent_setup
 from fast_agent.cli.runtime.program_resume import build_cli_resume_command
 from fast_agent.core.exceptions import PromptExitError
 from fast_agent.trace.writer import Journal
+from fast_agent.ui.live.stream_renderer import strip_ansi
+from fast_agent.ui.progress_display import progress_display
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -25,6 +27,8 @@ if TYPE_CHECKING:
 
 @pytest.fixture(autouse=True)
 def _workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Stop any live display before CliRunner replaces stdout and stderr.
+    progress_display.stop()
     monkeypatch.chdir(tmp_path)
 
 
@@ -57,7 +61,7 @@ def test_preflight_rejects_conflicts_before_execution(
     monkeypatch.setattr(go, "run_request", lambda _: pytest.fail("unexpected execution"))
     result = CliRunner().invoke(app, ["go", "--no-home", *options])
     assert result.exit_code == 2, result.output
-    assert "--atif2-output" in result.output
+    assert "--atif2-output" in strip_ansi(result.output)
     assert not list(tmp_path.glob("*.jsonl"))
 
 
@@ -117,7 +121,7 @@ async def test_live_has_one_journal_across_turns_and_normal_exit(
         raise PromptExitError("done")
 
     with pytest.raises(PromptExitError):
-        await _run_cli_flow(
+        await agent_setup._run_cli_flow(
             SimpleNamespace(interactive=interactive),
             request,
             harness_session=cast("Any", SimpleNamespace(id="real-session", session_manager=None)),
@@ -212,7 +216,7 @@ def test_failed_turn_exports_both_traces(tmp_path: Path, monkeypatch: pytest.Mon
         with trace.invocation("agent", ["failed turn"]):
             raise RuntimeError("test agent failure")
 
-    monkeypatch.setattr("fast_agent.cli.runtime.agent_setup._run_one_shot_payload", fail_turn)
+    monkeypatch.setattr(agent_setup, "_run_one_shot_payload", fail_turn)
     result = CliRunner().invoke(
         app,
         [
