@@ -46,6 +46,7 @@ from mcp_types import (
 from opentelemetry import trace
 from pydantic import BaseModel
 
+import fast_agent.trace as run_trace
 from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.constants import (
     CONTROL_MESSAGE_SAVE_HISTORY,
@@ -76,6 +77,7 @@ from fast_agent.mcp.helpers.content_helpers import normalize_to_extended_list, t
 from fast_agent.mcp.mime_utils import is_text_mime_type
 from fast_agent.mcp.prompt_metadata import prompt_display_name
 from fast_agent.types import PromptMessageExtended, RequestParams
+from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.utils.count_display import plural_label
 
 # Define a TypeVar for models
@@ -86,6 +88,22 @@ _ReactiveResultT = TypeVar("_ReactiveResultT")
 
 
 logger = get_logger(__name__)
+
+
+def _trace_outcome(response: PromptMessageExtended) -> None:
+    """A turn can stop unsuccessfully without raising, including after a tool call."""
+    if not run_trace.enabled():
+        return
+    if response.stop_reason == LlmStopReason.CANCELLED:
+        run_trace.outcome("cancelled")
+    elif response.stop_reason == LlmStopReason.MAX_ITERATIONS:
+        run_trace.outcome("max_steps")
+    elif response.stop_reason in (
+        LlmStopReason.ERROR,
+        LlmStopReason.TIMEOUT,
+        LlmStopReason.SAFETY,
+    ):
+        run_trace.outcome("error")
 
 
 class StreamingAgentMixin(StreamingAgentProtocol):
@@ -814,8 +832,13 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """
         multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
-        with self._tracer.start_as_current_span(f"Agent: '{self._name}' generate"):
-            return await self.generate_impl(multipart_messages, final_request_params, tools)
+        with (
+            self._tracer.start_as_current_span(f"Agent: '{self._name}' generate"),
+            run_trace.invocation(self.name, multipart_messages),
+        ):
+            result = await self.generate_impl(multipart_messages, final_request_params, tools)
+            _trace_outcome(result)
+            return result
 
     async def generate_impl(
         self,
@@ -895,8 +918,10 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
                 return await self.apply_prompt_template(prompt, namespaced_name)
 
             messages = PromptMessageExtended.from_get_prompt_result(prompt)
-            response = await self.generate_impl(messages, None)
-            return response.first_text()
+            with run_trace.invocation(self.name, messages):
+                response = await self.generate_impl(messages, None)
+                _trace_outcome(response)
+                return response.first_text()
 
         # Otherwise treat the string as plain content (ignore arguments here)
         return await self.send(prompt)
@@ -945,8 +970,13 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """
         multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
-        with self._tracer.start_as_current_span(f"Agent: '{self._name}' structured"):
-            return await self.structured_impl(multipart_messages, model, final_request_params)
+        with (
+            self._tracer.start_as_current_span(f"Agent: '{self._name}' structured"),
+            run_trace.invocation(self.name, multipart_messages),
+        ):
+            result = await self.structured_impl(multipart_messages, model, final_request_params)
+            _trace_outcome(result[1])
+            return result
 
     async def structured_schema(
         self,
@@ -962,12 +992,17 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """
         multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
-        with self._tracer.start_as_current_span(f"Agent: '{self._name}' structured_schema"):
-            return await self.structured_schema_impl(
+        with (
+            self._tracer.start_as_current_span(f"Agent: '{self._name}' structured_schema"),
+            run_trace.invocation(self.name, multipart_messages),
+        ):
+            result = await self.structured_schema_impl(
                 multipart_messages,
                 schema,
                 final_request_params,
             )
+            _trace_outcome(result[1])
+            return result
 
     async def structured_impl(
         self,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -77,6 +77,10 @@ class AgentRunRequest:
     environment: str | None = None
     workspace: Path | None = None
     trajectory_output: Path | None = None
+    atif2_output: Path | None = None
+    atif2_tool_errors: bool = False
+    # Execution-only correlation for dual output, including isolated runs.
+    atif_session_id: str | None = field(default=None, init=False, repr=False, compare=False)
     trajectory_format: Literal["atif"] = "atif"
     subagents: bool | None = None
     subagent_model: str | None = None
@@ -98,6 +102,8 @@ class AgentRunRequest:
         self._resolve_execution_mode()
         self._validate_force_model_picker()
         self._validate_live_options()
+        if self.atif2_output is not None and self.mode != "interactive":
+            raise ValueError("--atif2-output is only supported by go")
         self._validate_structured_options()
 
     def _validate_environment_options(self) -> None:
@@ -232,6 +238,8 @@ class AgentRunRequest:
             "structured_tool_policy": self.structured_tool_policy,
             "result_file": self.result_file,
             "trajectory_output": self.trajectory_output,
+            "atif2_output": self.atif2_output,
+            "atif2_tool_errors": self.atif2_tool_errors,
             "trajectory_format": self.trajectory_format,
             "resume": self.resume,
             "startup_mcp_servers": self.startup_mcp_servers,

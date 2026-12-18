@@ -1713,6 +1713,7 @@ class ResponsesLLM(
         if self._keep_warm_request or not self._is_empty_responses_completion(message):
             return message
 
+        self._record_retried_completion(Prompt.assistant("", stop_reason=LlmStopReason.END_TURN))
         diagnostics = empty_completion_diagnostics(message)
         self.logger.warning(
             "OpenAI Responses returned no assistant content or tool calls; retrying once",

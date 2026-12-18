@@ -2531,6 +2531,7 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
                     self._structured_from_multipart(result, model)
                 ), result
             except Exception:
+                self._record_retried_completion(result)
                 # One retry with stricter JSON-only guidance and simplified schema
                 try:
                     simplified_schema_text = self._generate_simplified_schema(model)
@@ -2575,6 +2576,7 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
             _bedrock_structured_json_prompt(self._structured_raw_schema_text(schema)),
         )
 
+        result = None
         try:
             result = await self._apply_prompt_provider_specific(
                 structured_messages,
@@ -2587,6 +2589,8 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
                 self._structured_schema_from_multipart(result, schema)
             ), result
         except Exception:
+            if result is not None:
+                self._record_retried_completion(result)
             retry_messages = self._structured_messages_with_prompt(
                 multipart_messages,
                 _bedrock_structured_retry_prompt("JSON Schema:", json.dumps(schema, indent=2)),

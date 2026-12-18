@@ -55,6 +55,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+atif = ["atif[pydantic]==2.0.0"]
 # For Azure OpenAI with DefaultAzureCredential support, install with: uv pip install fast-agent-mcp[azure]
 azure = [
     "azure-identity>=1.27.0"
@@ -147,6 +148,7 @@ testpaths = ["tests"]
 
 [dependency-groups]
 dev = [
+    "atif[pydantic]==2.0.0",
     "boto3>=1.44.4",
     "pre-commit>=4.0.1",
     "pydantic>=2.10.4",

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -27,6 +29,8 @@ if TYPE_CHECKING:
     from google.genai.types import GenerateContentResponseUsageMetadata, UsageMetadata
     from openai.types.completion_usage import CompletionUsage
     from openai.types.responses.response_usage import ResponseUsage
+
+    from fast_agent.llm.retry_telemetry import ProviderRetry
 
 
 TokenCount = Annotated[int, Field(ge=0)]
@@ -655,9 +659,25 @@ class UsageAccumulator(BaseModel):
         self.last_cache_activity_time = None
         self._context_estimate = None
 
+    @contextmanager
+    def capture_request(self, model: str | None) -> Generator[RequestUsage]:
+        """Collect the same turn objects, without including concurrent or nested requests."""
+        request = RequestUsage(self, model, UsageAccumulator())
+        token = _request_usage.set(request)
+        try:
+            yield request
+        finally:
+            _request_usage.reset(token)
+
+    def current_request(self) -> RequestUsage | None:
+        request = _request_usage.get()
+        return request if request is not None and request.source is self else None
+
     def add_turn(self, turn: TurnUsage) -> None:
         self._context_estimate = None
         self.turns.append(turn)
+        if request := self.current_request():
+            request.usage.turns.append(turn)
         if self.model is None:
             self.model = turn.model
         if (turn.prompt.cache_read or 0) > 0 or (turn.prompt.cache_write or 0) > 0:
@@ -712,6 +732,27 @@ class UsageAccumulator(BaseModel):
             "context_window_size": self.context_window_size,
             "context_usage_percentage": self.context_usage_percentage,
         }
+
+
+@dataclass(slots=True)
+class RequestUsage:
+    """A request can include several billed completions as well as transport retries."""
+
+    source: UsageAccumulator
+    model: str | None
+    usage: UsageAccumulator
+    attempt_start: int = 0
+    transport_retries: list[ProviderRetry] = field(default_factory=list)
+    exhausted: bool = False
+
+    @property
+    def current_turn(self) -> TurnUsage | None:
+        if len(self.usage.turns) > self.attempt_start:
+            return self.usage.turns[-1]
+        return None
+
+
+_request_usage: ContextVar[RequestUsage | None] = ContextVar("request_usage", default=None)
 
 
 def create_character_usage(

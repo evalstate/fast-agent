@@ -12,6 +12,7 @@ from typing import Any, Final, TypeAlias
 from fastmcp.tools import FunctionTool
 from mcp_types import CallToolResult, TextContent, Tool
 
+from fast_agent import trace
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.subagent_labels import requested_subagent_display_label
 from fast_agent.agents.tool_loop_progress import notify_tool_start
@@ -880,7 +881,7 @@ class McpPtcCoordinator:
                         result: CallToolResult | None = None
                         cancelled = False
                         try:
-                            result = await self._call_tool_route(
+                            result = await self._dispatch_nested_tool(
                                 nested_name,
                                 route,
                                 nested_arguments,
@@ -971,6 +972,25 @@ class McpPtcCoordinator:
                 )
         return result
 
+    async def _dispatch_nested_tool(
+        self,
+        name: str,
+        route: ToolRoute | None,
+        arguments: dict[str, Any],
+        call_id: str,
+        request_params: RequestParams | None,
+    ) -> CallToolResult:
+        # Both display paths must commit the receipt before rendering or cleanup.
+        with trace.action(call_id, name, arguments=arguments) as receipt:
+            if route is None:
+                result = await self._call_unrouted_tool(name, arguments, call_id, request_params)
+            else:
+                result = await self._call_tool_route(
+                    name, route, arguments, call_id, request_params
+                )
+            receipt(result)
+            return result
+
     async def call_nested_tool(
         self,
         name: str,
@@ -1012,12 +1032,9 @@ class McpPtcCoordinator:
         result: CallToolResult | None = None
         cancelled = False
         try:
-            if route is None:
-                result = await self._call_unrouted_tool(name, arguments, call_id, request_params)
-            else:
-                result = await self._call_tool_route(
-                    name, route, arguments, call_id, request_params
-                )
+            result = await self._dispatch_nested_tool(
+                name, route, arguments, call_id, request_params
+            )
         except asyncio.CancelledError:
             cancelled = True
             raise

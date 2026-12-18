@@ -1,0 +1,599 @@
+"""Opt-in live execution capture, independent of CLI, sessions and history.
+
+Hooks never raise a recording error into provider retry or tool error handling.
+The first failure stops recording and is reported by the owner at exit. A row
+is serialized and flushed before its producer resumes; there is no event queue.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
+    from pathlib import Path
+
+    from mcp_types import CallToolResult
+
+    from fast_agent.history.compaction import CompactionPlan
+    from fast_agent.trace.writer import Journal
+    from fast_agent.types import PromptMessageExtended
+
+
+class TraceError(RuntimeError):
+    """An explicitly requested recording could not be written or published."""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _failure(exc: BaseException) -> str:
+    return "cancelled" if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)) else "failed"
+
+
+@dataclass
+class _Trajectory:
+    name: str
+    uid: str = field(default_factory=lambda: uuid4().hex)
+    started: bool = False
+    busy: bool = False
+    input_event_id: str | None = None
+    status: str | None = None
+    # Correlation IDs can repeat on the next inference. Each dispatch takes
+    # its own native ID before yielding; receipts never look up a reused ID.
+    declarations: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class _Scope:
+    run: Capture
+    trajectory: _Trajectory
+    invoking: bool = False
+    inherit_input: bool = False
+    action_id: str | None = None
+    native_action_id: str | None = None
+    closed: bool = False
+    parent: _Scope | None = None
+
+    def active(self) -> bool:
+        scope: _Scope | None = self
+        while scope is not None:
+            if scope.closed:
+                return False
+            scope = scope.parent
+        return not self.run.sealed and self.run.error is None
+
+
+_current: ContextVar[_Scope | None] = ContextVar("fast_agent_capture", default=None)
+
+
+def _active() -> _Scope | None:
+    scope = _current.get()
+    return scope if scope is not None and scope.active() else None
+
+
+def enabled() -> bool:
+    return _active() is not None
+
+
+class Capture:
+    """A single file owner shared by a tree of context-local producers."""
+
+    def __init__(
+        self, journal: Journal, session_id: str | None, *, include_tool_errors: bool = False
+    ) -> None:
+        from fast_agent.session.trace_export_common import resolve_package_version
+
+        self.agent_version = resolve_package_version()
+        self.journal = journal
+        self.include_tool_errors = include_tool_errors
+        self.session_id = session_id or uuid4().hex
+        self.lock = threading.RLock()
+        self.sealed = False
+        self.error: Exception | None = None
+        self.last_event_id: str | None = None
+        self.changed: dict[tuple[str, str], dict[str, object]] = {}
+        self.roots: list[_Trajectory] = []
+        self.event(None, session={"tags": ["fast-agent"]})
+
+    def event(self, trajectory: _Trajectory | None, /, **fields: object) -> None:
+        if self.error is not None or self.sealed:
+            return
+        event_id = uuid4().hex
+        record: dict[str, Any] = {
+            "type": "event",
+            "session_id": self.session_id,
+            "event": {"event_id": event_id, "timestamp": _now(), **fields},
+        }
+        if trajectory is not None:
+            record["trajectory_id"] = trajectory.uid
+        self.journal.write(record)
+        self.last_event_id = event_id
+
+    def start(self, trajectory: _Trajectory, **edges: str) -> None:
+        if not trajectory.started:
+            self.event(
+                trajectory,
+                trajectory={
+                    "agent": {"name": trajectory.name, "version": self.agent_version},
+                    "status": "running",
+                    **edges,
+                },
+            )
+            trajectory.started = True
+
+    def extension(self, scope: _Scope, kind: str, data: Mapping[str, object]) -> None:
+        if self.sealed or self.error is not None:
+            return
+        fields = {
+            **data,
+            "kind": kind,
+            "version": 1,
+            "timestamp": _now(),
+            "session_id": self.session_id,
+            "trajectory_id": scope.trajectory.uid,
+        }
+        if scope.action_id:
+            fields["action_id"] = scope.action_id
+        self.journal.write(
+            {"type": "extension", "extension": {"namespace": "ai.fast-agent", "data": fields}}
+        )
+
+    def seal(self, default: _Trajectory, failure: BaseException | None) -> None:
+        with self.lock:
+            try:
+                if not self.roots:
+                    self.roots.append(default)
+                for root in self.roots:
+                    self.start(root)
+                    status = root.status or (_failure(failure) if failure else "completed")
+                    self.event(root, trajectory={"status": status})
+            except Exception as exc:
+                self.error = self.error or exc
+            finally:
+                self.sealed = True
+
+    def finish(self) -> None:
+        try:
+            if self.error is not None:
+                try:
+                    self.journal.close()
+                except Exception as exc:
+                    self.error.add_note(f"Journal close failed: {type(exc).__name__}")
+                raise self.error
+            self.journal.finish()
+        except Exception as exc:
+            raise TraceError(
+                f"ATIF v2 capture failed ({type(exc).__name__}); "
+                f"last confirmed event: {self.last_event_id or 'none'}"
+            ) from exc
+
+
+@contextmanager
+def _record(scope: _Scope) -> Generator[None, None, None]:
+    """Serialize only trace construction and I/O, never the agent's work."""
+    run = scope.run
+    with run.lock:
+        try:
+            if scope.parent is None and scope.trajectory not in run.roots:
+                run.roots.append(scope.trajectory)
+            run.start(scope.trajectory)
+        except Exception as exc:
+            # An error opening a trajectory must not prevent the context
+            # manager from yielding (and thereby escape into tool handling).
+            run.error = exc
+        try:
+            yield
+        except Exception as exc:
+            run.error = run.error or exc
+
+
+@asynccontextmanager
+async def capture_run(
+    output: Path | None,
+    *,
+    agent_name: str = "fast-agent",
+    session_id: str | None = None,
+    include_tool_errors: bool = False,
+) -> AsyncGenerator[Capture | None, None]:
+    """Capture one run. None is a no-op and preserves an enclosing SDK capture.
+
+    include_tool_errors retains failed tools' returned output, which can contain
+    sensitive diagnostics. It never converts raised exceptions into receipts.
+    """
+    if output is None:
+        yield None
+        return
+    from fast_agent.trace.writer import Journal
+
+    try:
+        journal = Journal(output)
+        try:
+            run = Capture(journal, session_id, include_tool_errors=include_tool_errors)
+        except BaseException:
+            journal.close()
+            raise
+    except Exception as exc:
+        raise TraceError(f"Cannot open ATIF v2 capture: {exc}") from exc
+    root = _Trajectory(agent_name)
+    token = _current.set(_Scope(run, root))
+    failure = None
+    try:
+        yield run
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        _current.reset(token)
+        run.seal(root, failure)
+        try:
+            await _finalize(run)
+        except (Exception, asyncio.CancelledError) as exc:
+            if failure is None:
+                raise
+            failure.add_note(f"Secondary ATIF v2 failure: {exc}")
+
+
+async def _finalize(run: Capture) -> None:
+    # Cancellation cannot stop a thread that already owns the file. Allow a
+    # bounded drain without dropping a late failure or masking cancellation.
+    task = asyncio.create_task(asyncio.to_thread(run.finish))
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError as cancelled:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5
+        while not task.done() and loop.time() < deadline:
+            try:
+                await asyncio.wait({task}, timeout=deadline - loop.time())
+            except asyncio.CancelledError:
+                continue
+        if not task.done():
+            cancelled.add_note("ATIF v2 finalizer still running after cancellation")
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        elif not task.cancelled() and (exc := task.exception()):
+            cancelled.add_note(f"Secondary ATIF v2 failure: {exc}")
+        raise
+
+
+@contextmanager
+def _bind(scope: _Scope) -> Generator[None, None, None]:
+    token = _current.set(scope)
+    try:
+        yield
+    finally:
+        scope.closed = True
+        _current.reset(token)
+
+
+@contextmanager
+def background() -> Generator[None, None, None]:
+    """Spawn a run-owned observer without inheriting a temporary action binding."""
+    scope = _active()
+    if scope is None:
+        yield
+        return
+    while scope.parent is not None and scope.trajectory not in scope.run.roots:
+        scope = scope.parent
+    token = _current.set(_Scope(scope.run, scope.trajectory))
+    try:
+        yield
+    finally:
+        _current.reset(token)
+
+
+@contextmanager
+def invocation(
+    agent_name: str, messages: Sequence[PromptMessageExtended | str]
+) -> Generator[None, None, None]:
+    """Record fresh user occurrences once, not the prompt on every inference."""
+    parent = _active()
+    if parent is None or (parent.invoking and parent.trajectory.name == agent_name):
+        yield
+        return
+
+    if parent.invoking:
+        # Router/chain control prompts and forwarded inputs are not new intents.
+        # Explicit child scopes (e.g. a delegated user task) set their own policy.
+        with child(agent_name, reason="other", inherit_input=True):
+            with invocation(agent_name, ()):
+                yield
+        return
+
+    run = parent.run
+    trajectory = parent.trajectory
+    if parent.parent is None:
+        # Independent parallel routes (including overlapping calls to the same
+        # agent) cannot share a declaration index. Reuse sequentially only.
+        with run.lock:
+            available = (t for t in run.roots if t.name == agent_name and not t.busy)
+            root = next(available, None)
+            if root is None:
+                if not run.roots and not trajectory.started:
+                    root = trajectory
+                    root.name = agent_name
+                else:
+                    root = _Trajectory(agent_name)
+                run.roots.append(root)
+            trajectory = root
+            trajectory.busy = True
+    scope = _Scope(run, trajectory, invoking=True, parent=parent)
+    with _bind(scope):
+        # A reused interactive route reports its latest turn, while retaining
+        # the previous abnormal outcome as evidence.
+        if trajectory.status not in (None, "completed"):
+            note("turn.resumed", previous_status=trajectory.status)
+        trajectory.status = None
+        trajectory.input_event_id = None
+        try:
+            if not parent.inherit_input:
+                for message in messages:
+                    input_message(message)
+            yield
+        except BaseException as exc:
+            trajectory.status = _failure(exc)
+            raise
+        finally:
+            trajectory.status = trajectory.status or "completed"
+            trajectory.busy = False
+
+
+def input_message(message: PromptMessageExtended | str) -> None:
+    scope = _active()
+    if scope is None:
+        return
+    from fast_agent.constants import (
+        FAST_AGENT_TOOL_MEDIA_MESSAGE,
+        MCP_EVENTS_BLOCK_META,
+        MCP_TASKS_BLOCK_META,
+    )
+    from fast_agent.integrations.hc_children import is_hc_message
+    from fast_agent.mcp.background_wake import is_mcp_wake_message
+
+    if not isinstance(message, str) and (
+        message.role != "user"
+        or message.is_template
+        or message.tool_results
+        or FAST_AGENT_TOOL_MEDIA_MESSAGE in (message.channels or {})
+    ):
+        return
+    with _record(scope):
+        from fast_agent.trace.mapping import user_step
+
+        # Wakeups are external lifecycle events, not additional human instructions.
+        if not isinstance(message, str) and is_mcp_wake_message(message):
+            blocks = [
+                block
+                for block in message.content
+                if MCP_EVENTS_BLOCK_META not in (block.meta or {})
+                and MCP_TASKS_BLOCK_META not in (block.meta or {})
+            ]
+            if not blocks:
+                return
+            message = message.model_copy(update={"content": blocks})
+        if is_hc_message(message if isinstance(message, str) else message.first_text() or ""):
+            scope.run.extension(scope, "hc.message", {})
+            return
+        scope.run.event(scope.trajectory, step=user_step(message))
+        scope.trajectory.input_event_id = scope.run.last_event_id
+
+
+def model_returned(message: PromptMessageExtended, *, model: str | None = None) -> None:
+    scope = _active()
+    if scope is None:
+        return
+    with _record(scope):
+        from fast_agent.constants import FAST_AGENT_SYNTHETIC_FINAL_CHANNEL
+        from fast_agent.trace.mapping import agent_step
+
+        if FAST_AGENT_SYNTHETIC_FINAL_CHANNEL in (message.channels or {}):
+            return
+        inference_id = uuid4().hex
+        declarations = {
+            call_id: f"{inference_id}:{i}" for i, call_id in enumerate(message.tool_calls or {})
+        }
+        scope.trajectory.declarations = declarations
+        scope.run.event(scope.trajectory, step=agent_step(message, declarations, model))
+
+
+def outcome(status: str) -> None:
+    scope = _active()
+    if scope is not None:
+        scope.trajectory.status = "failed" if status == "error" else status
+
+
+def note(kind: str, **data: object) -> None:
+    """Record allowlisted metadata, never arbitrary provider objects or exceptions."""
+    scope = _active()
+    if scope is not None:
+        with _record(scope):
+            scope.run.extension(scope, kind, data)
+
+
+def note_changed(kind: str, *, key: str, **data: object) -> None:
+    """Suppress unchanged snapshots from a polled lifecycle source."""
+    scope = _active()
+    if scope is not None:
+        with _record(scope):
+            if scope.run.changed.get((kind, key)) != data:
+                scope.run.extension(scope, kind, data)
+                scope.run.changed[kind, key] = data
+
+
+def observation_snapshot(message: PromptMessageExtended) -> dict[str, object] | None:
+    """The observable subset a hook can change, detached from the live result."""
+    scope = _active()
+    if scope is None:
+        return
+    with _record(scope):
+        from fast_agent.trace.mapping import action_result, content_parts, is_error_response
+
+        data: dict[str, object] = {}
+        if not is_error_response(message):
+            data["content"] = content_parts(message.content)
+        if message.tool_results:
+            data["results"] = {k: action_result(v) for k, v in message.tool_results.items()}
+        return data
+    return None
+
+
+def observation(kind: str, message: PromptMessageExtended) -> None:
+    """A model-facing observation is not another inference or execution receipt."""
+    data = observation_snapshot(message)
+    if data is not None:
+        note(kind, **data)
+
+
+@contextmanager
+def child(
+    agent_name: str,
+    *,
+    reason: str = "subagent",
+    call_id: str | None = None,
+    inherit_input: bool = False,
+) -> Generator[str | None, None, None]:
+    parent = _active()
+    if parent is None:
+        yield None
+        return
+    trajectory = _Trajectory(agent_name)
+    run = parent.run
+    with _record(parent):
+        edges = {"parent_trajectory_id": parent.trajectory.uid, "parent_reason": reason}
+        # Extension-only dispatches cannot be resolved by a native ATIF reader.
+        # Link to the nearest declared action and keep the exact inner edge too.
+        action_id = parent.native_action_id
+        if parent.action_id is None:
+            action_id = parent.trajectory.declarations.get(call_id or "")
+        elif parent.action_id != action_id:
+            run.extension(parent, "action.child", {"child_trajectory_id": trajectory.uid})
+        if action_id:
+            edges["parent_action_id"] = action_id
+        if inherit_input and parent.trajectory.input_event_id:
+            edges["parent_event_id"] = parent.trajectory.input_event_id
+        run.start(trajectory, **edges)
+    with _bind(_Scope(run, trajectory, inherit_input=inherit_input, parent=parent)):
+        try:
+            yield trajectory.uid
+        except BaseException as exc:
+            trajectory.status = _failure(exc)
+            raise
+        finally:
+            with _record(parent):
+                run.event(trajectory, trajectory={"status": trajectory.status or "completed"})
+
+
+def _ignore_result(result: CallToolResult) -> None:
+    pass
+
+
+@contextmanager
+def action(
+    call_id: str, name: str, *, arguments: dict[str, Any] | None = None
+) -> Generator[Callable[[CallToolResult], None], None, None]:
+    """Bind a dispatch to its declaration before yielding to the execution task."""
+    parent = _active()
+    if parent is None:
+        yield _ignore_result
+        return
+    run, trajectory = parent.run, parent.trajectory
+    native = None if parent.action_id else trajectory.declarations.pop(call_id, None)
+    uid = native or uuid4().hex
+    scope = _Scope(
+        run,
+        trajectory,
+        invoking=True,
+        action_id=uid,
+        native_action_id=native or parent.native_action_id,
+        parent=parent,
+    )
+    with _record(parent):
+        if native:
+            run.event(trajectory, action={"action_id": uid, "start_time": _now()})
+        else:
+            # ATIF #42: a new standalone action after an outer update opens
+            # a spurious agent step even when parent_action_id is supplied.
+            data: dict[str, object] = {"name": name, "provider_call_id": call_id}
+            if arguments is not None:
+                from fast_agent.trace.mapping import tool_json
+
+                data["arguments"] = tool_json(arguments)
+            if parent.action_id:
+                data["parent_action_id"] = parent.action_id
+            run.extension(scope, "action.dispatched", data)
+
+    received = False
+
+    def receipt(result: CallToolResult) -> None:
+        nonlocal received
+        if received or not scope.active():
+            return
+        with _record(scope):
+            from fast_agent.trace.mapping import action_result
+
+            received = True
+            fields = action_result(result, include_tool_errors=run.include_tool_errors)
+            if native:
+                run.event(trajectory, action={"action_id": uid, "end_time": _now(), **fields})
+            else:
+                run.extension(scope, "action.received", fields)
+
+    with _bind(scope):
+        try:
+            yield receipt
+        except BaseException as exc:
+            if not received:
+                note("action.interrupted", status=_failure(exc))
+            raise
+
+
+def compacted(
+    summary_id: str,
+    *,
+    plan: CompactionPlan,
+    trigger: str | None,
+    strategy: str,
+    summary: str | None,
+    tokens_before: int | None,
+    tokens_after_estimate: int,
+) -> None:
+    """A committed model-context replacement; the child owns all summary usage."""
+    scope = _active()
+    if scope is None:
+        return
+    with _record(scope):
+        # These offsets index the pre-replacement *history*, not event/step IDs.
+        # A run can start with an already hydrated prefix.
+        details = {
+            "version": 1,
+            "strategy": strategy,
+            "template_messages": len(plan.templates),
+            "compacted_messages": len(plan.compact_region),
+            "retained_prompt_index": plan.retained_prompt_index,
+            "retained_prompt_messages": len(plan.retained_prompt),
+            "tail_messages": len(plan.retained_tail),
+            "tokens_after_estimate": tokens_after_estimate,
+        }
+        info = {
+            "trigger": trigger,
+            "boundary": "replace",
+            "compaction_trajectory_id": summary_id,
+            "summary": summary,
+            "tokens_before": tokens_before,
+            "extensions": {"ai.fast-agent": details},
+        }
+        scope.run.event(
+            scope.trajectory,
+            step={
+                "source": "system",
+                "compaction": {k: v for k, v in info.items() if v is not None},
+            },
+        )

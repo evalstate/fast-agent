@@ -1866,6 +1866,7 @@ class OpenAILLM(
         # As for OpenAI Responses: an end_turn with nothing in it (often a stream cut
         # off mid-reasoning) would end the agent loop, so ask once more.
         model_name = self._openai_completion_model_name(request_params)
+        self._record_retried_completion(Prompt.assistant("", stop_reason=LlmStopReason.END_TURN))
         diagnostics = empty_completion_diagnostics(response)
         self.logger.warning(
             "Chat completion returned unusable assistant output; retrying once"

@@ -13,6 +13,7 @@ from typing import (
 
 from mcp_types import CallToolResult, ContentBlock, ListToolsResult, TextContent
 
+import fast_agent.trace as trace
 from fast_agent.constants import (
     DEFAULT_MAX_ITERATIONS,
     FAST_AGENT_ERROR_CHANNEL,
@@ -612,6 +613,7 @@ class ToolRunner:
             interrupted_tool_message = ToolRunner._build_interrupted_tool_result(pending_request)
             updated_history = [*history, interrupted_tool_message]
             agent.load_message_history(updated_history)
+            trace.note("interrupted_tool_repair", call_ids=list(pending_request.tool_calls or {}))
             return HistoryRollbackState(
                 status="appended_interrupted_tool_result",
                 history_before=history_before,
@@ -737,6 +739,7 @@ class ToolRunner:
             tool_call_ids = list(tool_calls.keys())
             tool_names = [call.params.name for call in tool_calls.values()]
             agent_name = getattr(self._agent, "name", None)
+            trace.note("tool_loop_error", phase=hook_phase, call_ids=tool_call_ids)
             tool_message = self._build_tool_error_response(
                 self._pending_tool_request,
                 f"Tool hook or execution failed during {hook_phase}: {exc}",
@@ -754,6 +757,7 @@ class ToolRunner:
         self._pending_tool_response = tool_message
 
         if self._hooks.after_tool_call is not None:
+            before = trace.observation_snapshot(tool_message)
             try:
                 with self._defer_hook_status_messages(_HOOK_STATUS_BUCKET_AFTER_TOOL_RESULTS):
                     await self._hooks.after_tool_call(self, tool_message)
@@ -761,6 +765,10 @@ class ToolRunner:
                 _logger.error("Tool hook failed after tool call", exc_info=exc)
             finally:
                 self._flush_deferred_hook_status_messages(_HOOK_STATUS_BUCKET_AFTER_TOOL_RESULTS)
+            if before is not None:
+                after = trace.observation_snapshot(tool_message)
+                if after is not None and after != before:
+                    trace.note("tool_observation", **after)
         else:
             self._flush_deferred_hook_status_messages(_HOOK_STATUS_BUCKET_AFTER_TOOL_RESULTS)
         self._pending_tool_request = None
@@ -783,6 +791,7 @@ class ToolRunner:
                 message = PromptMessageExtended(
                     role="user", content=[TextContent(type="text", text=message)]
                 )
+            trace.input_message(message)
             self._delta_messages.append(_tool_loop_message(message))
 
     @property
@@ -813,6 +822,7 @@ class ToolRunner:
         channels = tool_message.channels
         if channels and FAST_AGENT_PENDING_MEDIA_ATTACHMENTS in channels:
             pending_media = channels[FAST_AGENT_PENDING_MEDIA_ATTACHMENTS]
+            trace.note("tool_media", count=len(pending_media))
             visible_channels = dict(channels)
             del visible_channels[FAST_AGENT_PENDING_MEDIA_ATTACHMENTS]
             staged_messages = [
@@ -853,6 +863,7 @@ class ToolRunner:
         assistant_message: PromptMessageExtended,
     ) -> None:
         self._deferred_structured_finalization_started = True
+        trace.note("structured_finalization")
         finalizer = _tool_loop_message(
             PromptMessageExtended(
                 role="user",
@@ -1055,6 +1066,12 @@ class ToolRunner:
                 finally:
                     self._flush_deferred_hook_status_messages(_HOOK_STATUS_BUCKET_AFTER_LLM_CALL)
 
+            # A passthrough is not another inference. Its flattened content loses
+            # error provenance, so don't export it if it includes a tool error.
+            if any(result.is_error for result in (tool_message.tool_results or {}).values()):
+                trace.note("synthetic_final", contains_error=True)
+            else:
+                trace.observation("synthetic_final", terminal_message)
             self._staged_terminal_response = terminal_message
             self._done = True
             return

@@ -17,6 +17,9 @@ an [ATIF v1.8](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-tr
 JSON trajectory. You can write the trace locally, upload it to a Hugging Face
 URL, or do both in one step.
 
+To record events as the agent runs, use [`fast-agent go --atif2`](../guides/atif.md#record-a-new-run).
+`export --format atif` reads saved sessions and writes v1.8.
+
 ## Usage
 
 ```bash
@@ -96,7 +99,12 @@ fast-agent export latest --privacy-filter --download-privacy-filter
 - ATIF exports inline image and audio content as `data:` URIs in the content
   part's `source.path`. Audio MIME aliases such as `audio/mp3` and `audio/x-wav`
   are normalized to the canonical ATIF types; media types ATIF cannot represent
-  are omitted.
+  are omitted. Supported text, image, and audio parts keep their recorded order.
+- A synthetic passthrough reply keeps its text but adds no model call, usage,
+  or cost. The original tool request carries the inference metrics.
+- When no unique pending tool call matches a result, ATIF preserves the result
+  in a separate `system` observation. Its `extra.unmatched_tool_call_id` and
+  `extra.reason` explain the missing `source_call_id`.
 - If a stream gets interrupted, fast-agent keeps the usage recorded for completed
   attempts. Harbor's updated adapter includes that usage in run totals, with a
   note that the interrupted attempt's usage is unknown.

@@ -32,6 +32,7 @@ from mcp_types import (
 )
 from mcp_types.version import LATEST_MODERN_VERSION, MODERN_PROTOCOL_VERSIONS
 
+import fast_agent.trace as trace
 from fast_agent.core.exceptions import ServerSessionTerminatedError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.definition_tags import META_STALE_KEY, is_stale_result
@@ -296,7 +297,10 @@ class MCPClientConnection:
         )
 
     async def __aenter__(self) -> MCPClientConnection:
-        await self.client.__aenter__()
+        # The SDK receive loop may outlive the action that opened this
+        # connection. Legacy sampling RPCs do not identify a parent action.
+        with trace.background():
+            await self.client.__aenter__()
         return self
 
     async def __aexit__(

@@ -201,6 +201,7 @@ from typing import TYPE_CHECKING, Any, Literal, assert_never
 from mcp import ListToolsResult, Tool
 from mcp_types import CallToolResult
 
+import fast_agent.trace as run_trace
 from fast_agent.acp.tool_call_context import acp_tool_call_context
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.agents.tool_call_planning import PlannedToolCall
@@ -850,8 +851,17 @@ class AgentsAsToolsAgent(McpAgent):
         tool_use_id: str | None = None,
         request_params: RequestParams | None = None,
         trace_sink: list[_ChildInvocationTrace] | None = None,
+        receipt: Callable[[CallToolResult], None] | None = None,
     ) -> CallToolResult:
         """Shared helper to execute a child agent with standard serialization and display rules."""
+
+        def record(result: CallToolResult) -> CallToolResult:
+            # Record inside the task before display, persistence or cleanup can be cancelled.
+            if result.is_error:
+                run_trace.outcome("error")
+            if receipt is not None:
+                receipt(result)
+            return result
 
         raw_args = arguments or {}
         response_mode_control = split_response_mode_control(
@@ -859,9 +869,8 @@ class AgentsAsToolsAgent(McpAgent):
             enabled=self._child_response_mode_control_enabled(child),
         )
         if response_mode_control.error is not None:
-            return CallToolResult(
-                content=[text_content(response_mode_control.error)],
-                is_error=True,
+            return record(
+                CallToolResult(content=[text_content(response_mode_control.error)], is_error=True)
             )
         child_request_params = self._build_child_request_params(
             request_params,
@@ -916,6 +925,7 @@ class AgentsAsToolsAgent(McpAgent):
                 emit_progress=emit_progress,
             )
             tool_result, error_blocks = self._child_tool_result_from_response(response)
+            record(tool_result)
             await self._complete_child_tool_call(
                 tool_handler=tool_handler,
                 tool_call_id=tool_call_id,
@@ -954,12 +964,13 @@ class AgentsAsToolsAgent(McpAgent):
                     "traceback": traceback.format_exc(),
                 },
             )
+            result = record(CallToolResult(content=[text_content(f"Error: {exc}")], is_error=True))
             await self._fail_child_tool_call(
                 tool_handler=tool_handler,
                 tool_call_id=tool_call_id,
                 error=str(exc),
             )
-            return CallToolResult(content=[text_content(f"Error: {exc}")], is_error=True)
+            return result
         finally:
             if hooks_set and isinstance(child, ToolRunnerHookCapable):
                 child.tool_runner_hooks = hook_install.previous_hooks
@@ -1023,6 +1034,9 @@ class AgentsAsToolsAgent(McpAgent):
                 id_list.append(correlation_id)
                 continue
 
+            run_trace.note(
+                "action.rejected", call_id=correlation_id, name=tool_name, reason="unavailable"
+            )
             error_message = f"Tool '{tool_name}' is not available"
             tool_results[correlation_id] = CallToolResult(
                 content=[text_content(error_message)], is_error=True
@@ -1054,6 +1068,31 @@ class AgentsAsToolsAgent(McpAgent):
             return CallToolResult(content=[text_content(error_msg)], is_error=True)
 
         instance_name = f"{child.name}[{instance}]"
+        with (
+            run_trace.action(correlation_id, tool_name) as receipt,
+            run_trace.child(instance_name, call_id=correlation_id),
+        ):
+            return await self._execute_child_clone(
+                child=child,
+                instance_name=instance_name,
+                tool_name=tool_name,
+                tool_args=tool_args,
+                correlation_id=correlation_id,
+                request_params=request_params,
+                receipt=receipt,
+            )
+
+    async def _execute_child_clone(
+        self,
+        *,
+        child: LlmAgent,
+        instance_name: str,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        correlation_id: str,
+        request_params: RequestParams | None,
+        receipt: Callable[[CallToolResult], None],
+    ) -> CallToolResult:
         try:
             clone = await child.spawn_detached_instance(name=instance_name)
         except Exception as exc:
@@ -1065,7 +1104,10 @@ class AgentsAsToolsAgent(McpAgent):
                     "error": str(exc),
                 },
             )
-            return CallToolResult(content=[text_content(f"Spawn failed: {exc}")], is_error=True)
+            result = CallToolResult(content=[text_content(f"Spawn failed: {exc}")], is_error=True)
+            run_trace.outcome("error")
+            receipt(result)
+            return result
 
         fork_index = self._load_history_into_clone(child, clone, instance_name)
         self._show_child_clone_progress(
@@ -1085,6 +1127,7 @@ class AgentsAsToolsAgent(McpAgent):
                 tool_use_id=correlation_id,
                 request_params=request_params,
                 trace_sink=trace_sink,
+                receipt=receipt,
             )
             timeout = self._options.child_timeout_sec
             if timeout:
@@ -1440,15 +1483,15 @@ class AgentsAsToolsAgent(McpAgent):
 
         child = await self._resolve_child_agent_for_call(name)
         if child is not None:
-            # Child agents don't currently use tool_use_id, they operate via
-            # a plain PromptMessageExtended tool call.
-            return await self._invoke_child_agent(
-                child,
-                arguments,
-                tool_name=name,
-                tool_use_id=tool_use_id,
-                request_params=request_params,
-            )
+            # Direct calls (including programmatic tools) bypass the clone path.
+            with run_trace.child(child.name, call_id=tool_use_id):
+                return await self._invoke_child_agent(
+                    child,
+                    arguments,
+                    tool_name=name,
+                    tool_use_id=tool_use_id,
+                    request_params=request_params,
+                )
 
         return await super().call_tool(name, arguments, tool_use_id, request_params=request_params)
 
@@ -1664,6 +1707,12 @@ class AgentsAsToolsAgent(McpAgent):
         should_parallel = should_parallelize_tool_calls(len(tool_calls))
         denied_results: dict[str, CallToolResult] = {}
         for correlation_id, message in denials.items():
+            run_trace.note(
+                "action.rejected",
+                call_id=correlation_id,
+                name=tool_calls[correlation_id].params.name,
+                reason="review",
+            )
             self._record_tool_error_result(
                 correlation_id=correlation_id,
                 error_message=message,
