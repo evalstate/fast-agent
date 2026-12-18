@@ -1,0 +1,10 @@
+# Remote MCP server example: battle.training public arena.
+# Read-only tools need no account. If you have your own battle.training
+# API key you may pass it as a bearer token, but this example's agent is
+# filtered to read-only tools either way (see battle_training_agent.py).
+mcp:
+  servers:
+    battle_training:
+      target: "https://api.battle.training/mcp"
+      # headers:
+      #   Authorization: "Bearer ${BATTLE_TRAINING_API_KEY}"
