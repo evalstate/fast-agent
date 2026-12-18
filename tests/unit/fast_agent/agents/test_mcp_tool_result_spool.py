@@ -405,7 +405,8 @@ async def test_ptc_with_shell_prefers_spool_file_over_sandbox_store(tmp_path: Pa
         await agent.shutdown()
 
 
-_LONG_RESOURCE = "chapter " * 1000 + "LAST_SECTION_TOKEN"
+_LONG_RESOURCE = "\n".join(f"line {index:04d} of the chapter" for index in range(1, 501))
+_LONG_RESOURCE += "\nLAST_SECTION_TOKEN"
 
 
 def _serve_long_resource(agent: McpAgent) -> None:
@@ -420,21 +421,47 @@ def _serve_long_resource(agent: McpAgent) -> None:
         )
 
     agent.get_resource = cast("Any", fake_get_resource)
+    agent._model_tool_output_byte_limit = cast("Any", lambda _llm=None: 100_000)
     assert set_harness_tools(agent, True)
 
 
+async def _resource_text(agent: McpAgent, arguments: dict[str, Any]) -> str:
+    result = await _run_tool(agent, GET_RESOURCE_TOOL_NAME, {"uri": "res://book", **arguments})
+    assert isinstance(result.content[0], TextContent)
+    return result.content[0].text
+
+
 @pytest.mark.asyncio
-async def test_oversized_resource_is_retained_whole(tmp_path: Path) -> None:
+async def test_long_resource_is_paged_and_retained_whole(tmp_path: Path) -> None:
     agent = _agent(tmp_path, shell=True, result=_structured_result())
     _serve_long_resource(agent)
     try:
-        result = await _run_tool(agent, GET_RESOURCE_TOOL_NAME, {"uri": "res://book"})
-        assert isinstance(result.content[0], TextContent)
-        text = result.content[0].text
-        assert "[Tool result truncated:" in text
+        text = await _resource_text(agent, {})
+        assert len(text) < 4500
+        assert "[Resource truncated: showing lines 1-" in text
+        assert "LAST_SECTION_TOKEN" not in text
         match = _PATH_PATTERN.search(text)
         assert match is not None
         assert _LONG_RESOURCE in Path(match.group(1)).read_text(encoding="utf-8")
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_long_resource_pages_continue_without_a_shell(tmp_path: Path) -> None:
+    agent = _agent(tmp_path, shell=False, result=_structured_result())
+    _serve_long_resource(agent)
+    try:
+        first = await _resource_text(agent, {})
+        assert _PATH_PATTERN.search(first) is None
+        continue_at = re.search(r"Continue with line=(\d+)", first)
+        assert continue_at is not None
+        second = await _resource_text(agent, {"line": int(continue_at.group(1))})
+        assert second.splitlines()[0] == f"line {int(continue_at.group(1)) - 1:04d} of the chapter"
+        last = await _resource_text(agent, {"line": 500, "limit": 10})
+        assert last.splitlines()[:2] == ["line 0499 of the chapter", "line 0500 of the chapter"]
+        assert "LAST_SECTION_TOKEN" in last
+        assert "end of resource" in last
     finally:
         await agent.shutdown()
 

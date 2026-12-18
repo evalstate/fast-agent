@@ -7,6 +7,7 @@ import base64
 from fastmcp.tools import ToolResult
 from mcp_types import (
     BlobResourceContents,
+    CallToolResult,
     ContentBlock,
     ImageContent,
     ReadResourceResult,
@@ -18,12 +19,18 @@ from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.internal_resources import read_internal_resource
 from fast_agent.mcp.helpers.content_helpers import get_text, text_content
 from fast_agent.mcp.mime_utils import is_image_mime_type
+from fast_agent.mcp.tool_result_spool import spool_tool_result
 from fast_agent.ptc.vocabulary import PtcBuiltinNameReserver
 from fast_agent.tools.function_tool_loader import build_default_function_tool
+from fast_agent.tools.invocation_context import (
+    get_local_tool_invocation_context,
+    is_programmatic_tool_call,
+)
 
 SLASH_COMMAND_TOOL_NAME = "slash_command"
 GET_RESOURCE_TOOL_NAME = "get_resource"
 HARNESS_TOOL_NAMES = frozenset({SLASH_COMMAND_TOOL_NAME, GET_RESOURCE_TOOL_NAME})
+RESOURCE_PAGE_CHARS = 4000
 HARNESS_TOOL_METADATA = {
     "fast_agent": {
         "builtin": "harness",
@@ -74,7 +81,6 @@ def _resource_text(result: ReadResourceResult) -> str:
             )
         elif text := get_text(content):
             lines.extend((f"[{index}] content", text))
-    # Not cut here: the tool result limit retains oversized text for the model to page through.
     return "\n".join(lines).strip()
 
 
@@ -115,6 +121,62 @@ async def _read_resource(
     return _resource_content(result)
 
 
+def _page_text(text: str, line: int | None, limit: int | None) -> tuple[str, bool]:
+    """Return whole lines from ``line``, and whether lines remain after them.
+
+    Without ``limit`` the page stops before RESOURCE_PAGE_CHARS, keeping at least one line.
+    """
+    lines = text.split("\n")
+    start = max(line or 1, 1)
+    if start > len(lines):
+        return f"[Resource has {len(lines)} lines; line={start} is past the end.]", False
+    window = lines[start - 1 :]
+    if limit is not None:
+        window = window[: max(limit, 1)]
+    kept: list[str] = []
+    used = 0
+    for item in window:
+        if limit is None and kept and used + len(item) + 1 > RESOURCE_PAGE_CHARS:
+            break
+        kept.append(item)
+        used += len(item) + 1
+    end = start + len(kept) - 1
+    if start == 1 and end == len(lines):
+        return text, False
+    more = end < len(lines)
+    notice = (
+        f"[Resource truncated: showing lines {start}-{end} of {len(lines)} "
+        f"({used} of {len(text)} characters). Continue with line={end + 1}, "
+        "or pass line and limit for a range.]"
+        if more
+        else f"[Showing lines {start}-{end} of {len(lines)}: end of resource.]"
+    )
+    return "\n".join(kept) + "\n" + notice, more
+
+
+async def _paged_resource(
+    agent: ToolAgent,
+    content: list[ContentBlock],
+    line: int | None,
+    limit: int | None,
+) -> list[ContentBlock]:
+    """Page the text block for the model; spool the whole text when the first page is cut."""
+    text = get_text(content[0]) if content else None
+    if text is None:
+        return content
+    page, more = _page_text(text, line, limit)
+    if more and line is None and (store := agent.transient_artifact_store()) is not None:
+        whole = CallToolResult(content=[text_content(text)])
+        if notice := await spool_tool_result(store, whole, tool_name=GET_RESOURCE_TOOL_NAME):
+            page = f"{page}\n{notice}"
+    return [text_content(page), *content[1:]]
+
+
+def _is_programmatic_call() -> bool:
+    invocation = get_local_tool_invocation_context()
+    return invocation is not None and is_programmatic_tool_call(invocation.tool_use_id)
+
+
 def set_harness_tools(agent: object, enabled: bool | None = None) -> bool:
     """Enable or disable built-in harness tools on a compatible agent."""
     if not isinstance(agent, ToolAgent):
@@ -149,8 +211,17 @@ def set_harness_tools(agent: object, enabled: bool | None = None) -> bool:
             skill_source_overrides=skill_source_overrides,
         )
 
-    async def get_resource(uri: str, server_name: str | None = None) -> ToolResult:
-        return ToolResult(content=await _read_resource(agent, uri, server_name))
+    async def get_resource(
+        uri: str,
+        server_name: str | None = None,
+        line: int | None = None,
+        limit: int | None = None,
+    ) -> ToolResult:
+        content = await _read_resource(agent, uri, server_name)
+        # Sandbox code filters text before printing, so it gets the whole resource by default.
+        if line is not None or limit is not None or not _is_programmatic_call():
+            content = await _paged_resource(agent, content, line, limit)
+        return ToolResult(content=content)
 
     if not _is_harness_tool(agent, SLASH_COMMAND_TOOL_NAME):
         agent.add_tool(
@@ -173,7 +244,8 @@ def set_harness_tools(agent: object, enabled: bool | None = None) -> bool:
                 name=GET_RESOURCE_TOOL_NAME,
                 description=(
                     "Read a bundled `internal://` resource or an attached MCP resource by URI. "
-                    "Image resources are returned as images."
+                    "Image resources are returned as images. Long text is returned a page "
+                    "at a time: pass `line` (1-based) and optionally `limit` to read on."
                 ),
                 metadata=HARNESS_TOOL_METADATA,
             )
