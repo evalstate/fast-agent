@@ -218,8 +218,11 @@ def set_harness_tools(agent: object, enabled: bool | None = None) -> bool:
         limit: int | None = None,
     ) -> ToolResult:
         content = await _read_resource(agent, uri, server_name)
-        # Sandbox code filters text before printing, so it gets the whole resource by default.
-        if line is not None or limit is not None or not _is_programmatic_call():
+        # Bundled docs stay whole. Sandbox code filters text before printing, so it gets
+        # the whole resource by default.
+        if not uri.startswith("internal://") and (
+            line is not None or limit is not None or not _is_programmatic_call()
+        ):
             content = await _paged_resource(agent, content, line, limit)
         return ToolResult(content=content)
 
@@ -244,8 +247,8 @@ def set_harness_tools(agent: object, enabled: bool | None = None) -> bool:
                 name=GET_RESOURCE_TOOL_NAME,
                 description=(
                     "Read a bundled `internal://` resource or an attached MCP resource by URI. "
-                    "Image resources are returned as images. Long text is returned a page "
-                    "at a time: pass `line` (1-based) and optionally `limit` to read on."
+                    "Image resources are returned as images. Long MCP resource text is returned "
+                    "a page at a time: pass `line` (1-based) and optionally `limit` to read on."
                 ),
                 metadata=HARNESS_TOOL_METADATA,
             )
