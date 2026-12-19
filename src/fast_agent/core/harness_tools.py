@@ -17,6 +17,7 @@ from mcp_types import (
 from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.internal_resources import read_internal_resource
+from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.helpers.content_helpers import get_text, text_content
 from fast_agent.mcp.mime_utils import is_image_mime_type
 from fast_agent.mcp.tool_result_spool import spool_tool_result
@@ -27,10 +28,17 @@ from fast_agent.tools.invocation_context import (
     is_programmatic_tool_call,
 )
 
+logger = get_logger(__name__)
+
 SLASH_COMMAND_TOOL_NAME = "slash_command"
 GET_RESOURCE_TOOL_NAME = "get_resource"
 HARNESS_TOOL_NAMES = frozenset({SLASH_COMMAND_TOOL_NAME, GET_RESOURCE_TOOL_NAME})
 RESOURCE_PAGE_CHARS = 4000
+# Lines over half a page are wrapped, so a long line cannot leave a page almost empty.
+_WRAP_OVER_CHARS = RESOURCE_PAGE_CHARS // 2
+_WRAP_CHARS = 1000
+# Room for the paging and saved-file notices under the tool output limit.
+_PAGE_NOTICE_BYTES = 1000
 HARNESS_TOOL_METADATA = {
     "fast_agent": {
         "builtin": "harness",
@@ -121,12 +129,28 @@ async def _read_resource(
     return _resource_content(result)
 
 
-def _page_text(text: str, line: int | None, limit: int | None) -> tuple[str, bool]:
-    """Return whole lines from ``line``, and whether lines remain after them.
+def _page_lines(text: str) -> tuple[list[str], bool]:
+    """Split text into lines, and say whether any long line was wrapped."""
+    lines: list[str] = []
+    wrapped = False
+    for line in text.split("\n"):
+        if len(line) <= _WRAP_OVER_CHARS:
+            lines.append(line)
+        else:
+            wrapped = True
+            lines.extend(line[i : i + _WRAP_CHARS] for i in range(0, len(line), _WRAP_CHARS))
+    return lines, wrapped
 
-    Without ``limit`` the page stops before RESOURCE_PAGE_CHARS, keeping at least one line.
+
+def _page_text(
+    text: str, line: int | None, limit: int | None, max_bytes: int | None = None
+) -> tuple[str, bool]:
+    """Return lines from ``line``, and whether lines remain after them.
+
+    Without ``limit`` the page stops before RESOURCE_PAGE_CHARS. ``max_bytes`` applies either
+    way. At least one line is kept.
     """
-    lines = text.split("\n")
+    lines, wrapped = _page_lines(text)
     start = max(line or 1, 1)
     if start > len(lines):
         return f"[Resource has {len(lines)} lines; line={start} is past the end.]", False
@@ -134,24 +158,39 @@ def _page_text(text: str, line: int | None, limit: int | None) -> tuple[str, boo
     if limit is not None:
         window = window[: max(limit, 1)]
     kept: list[str] = []
-    used = 0
+    used = used_bytes = 0
     for item in window:
-        if limit is None and kept and used + len(item) + 1 > RESOURCE_PAGE_CHARS:
+        used += len(item) + 1
+        used_bytes += len(item.encode("utf-8")) + 1
+        too_long = limit is None and used > RESOURCE_PAGE_CHARS
+        if kept and (too_long or (max_bytes is not None and used_bytes > max_bytes)):
+            used -= len(item) + 1
             break
         kept.append(item)
-        used += len(item) + 1
     end = start + len(kept) - 1
     if start == 1 and end == len(lines):
         return text, False
     more = end < len(lines)
+    total = sum(len(item) + 1 for item in lines) - 1
     notice = (
-        f"[Resource truncated: showing lines {start}-{end} of {len(lines)} "
-        f"({used} of {len(text)} characters). Continue with line={end + 1}, "
-        "or pass line and limit for a range.]"
+        f"Resource truncated: showing lines {start}-{end} of {len(lines)} "
+        f"({used} of {total} characters). Continue with line={end + 1}, "
+        "or pass line and limit for a range."
         if more
-        else f"[Showing lines {start}-{end} of {len(lines)}: end of resource.]"
+        else f"Showing lines {start}-{end} of {len(lines)}: end of resource."
     )
-    return "\n".join(kept) + "\n" + notice, more
+    if wrapped:
+        notice += f" Lines over {_WRAP_OVER_CHARS} characters are wrapped in this count."
+    return "\n".join(kept) + f"\n[{notice}]", more
+
+
+def _page_byte_limit(agent: ToolAgent) -> int | None:
+    """Return the bytes a page can use before the tool output limit would cut its middle."""
+    from fast_agent.agents.mcp_agent import McpAgent
+
+    if not isinstance(agent, McpAgent) or _is_programmatic_call():
+        return None
+    return agent._model_tool_output_byte_limit() - _PAGE_NOTICE_BYTES
 
 
 async def _paged_resource(
@@ -164,10 +203,15 @@ async def _paged_resource(
     text = get_text(content[0]) if content else None
     if text is None:
         return content
-    page, more = _page_text(text, line, limit)
+    page, more = _page_text(text, line, limit, _page_byte_limit(agent))
     if more and line is None and (store := agent.transient_artifact_store()) is not None:
         whole = CallToolResult(content=[text_content(text)])
-        if notice := await spool_tool_result(store, whole, tool_name=GET_RESOURCE_TOOL_NAME):
+        try:
+            notice = await spool_tool_result(store, whole, tool_name=GET_RESOURCE_TOOL_NAME)
+        except Exception as exc:
+            logger.warning("Failed to retain full resource", data={"error": str(exc)})
+            notice = None
+        if notice:
             page = f"{page}\n{notice}"
     return [text_content(page), *content[1:]]
 
