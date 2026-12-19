@@ -1176,6 +1176,14 @@ def _build_fast_agent(request: AgentRunRequest):
         no_home=request.no_home,
         isolated=request.isolated,
     )
+    if request.mode == "serve" or request.isolated:
+        fast._settings._herdr_override = False
+    else:
+        fast._settings._herdr_interactive = request.is_repl
+        # One-shot runs require an explicit --herdr even when a card or config opts in.
+        fast._settings._herdr_override = request.herdr if request.is_repl else bool(request.herdr)
+        fast._settings._herdr_worker_parent = request.herdr_worker_parent
+
     # --resume and explicit models skip the picker. Resolve the display before
     # Core.initialize starts Rich progress, using the instance's actual config.
     screen = startup_screen.get()
@@ -1795,6 +1803,19 @@ def _classify_cli_mcp_failure(
     )
 
 
+async def _apply_herdr_template_role(request: AgentRunRequest) -> None:
+    # Templates own their command line; hc records the worker role on the terminal.
+    if not os.environ.get("HC_TERMINAL_ID"):
+        return
+    from fast_agent.integrations.hc_children import read_hc_self_info
+
+    info = await asyncio.to_thread(read_hc_self_info)
+    if info and info.delegated_worker:
+        request.herdr_worker_parent = info.parent
+        request.subagents = False
+        request.subagent_model = None
+
+
 async def run_agent_request(request: AgentRunRequest) -> None:
     """Run the normalized CLI request."""
     from fast_agent.cli.runtime.hc_recovery import (
@@ -1818,6 +1839,9 @@ async def run_agent_request(request: AgentRunRequest) -> None:
                 err=True,
             )
             raise SystemExit(1)
+
+    if request.mode == "interactive" and request.is_repl and not request.herdr_worker_parent:
+        await _apply_herdr_template_role(request)
 
     if request.mode == "interactive" and request.is_repl and not request.no_home:
         configure_program_resume(lambda session_id: build_cli_resume_command(request, session_id))

@@ -362,6 +362,26 @@ def test_load_agent_card_parses_subagent_controls(
     assert config.harness_tools is True
 
 
+@pytest.mark.parametrize("enabled", [None, True, False])
+def test_herdr_card_override_roundtrip(tmp_path: Path, enabled: bool | None) -> None:
+    path = tmp_path / "card.yaml"
+    payload = {"name": "card"} if enabled is None else {"name": "card", "herdr": enabled}
+    path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    loaded = load_agent_cards(path)[0]
+    assert loaded.agent_data["config"].herdr is enabled
+    dumped = yaml.safe_load(dump_agent_to_string("card", loaded.agent_data, as_yaml=True))
+    assert ("herdr" in dumped) is (enabled is not None)
+    assert dumped.get("herdr") is enabled
+
+
+@pytest.mark.parametrize("value", ["null", "1", "auto"])
+def test_herdr_card_requires_boolean(tmp_path: Path, value: str) -> None:
+    path = tmp_path / "card.yaml"
+    path.write_text(f"name: card\nherdr: {value}\n", encoding="utf-8")
+    with pytest.raises(AgentConfigError, match="herdr.*boolean"):
+        load_agent_cards(path)
+
+
 def test_load_agent_card_rejects_harness_tools_on_tool_only_agent(tmp_path: Path) -> None:
     card_path = tmp_path / "agent.yaml"
     card_path.write_text(

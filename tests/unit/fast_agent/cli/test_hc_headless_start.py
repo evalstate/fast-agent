@@ -92,6 +92,35 @@ def test_is_hc_child_terminal_checks_parent(monkeypatch: pytest.MonkeyPatch) -> 
     assert is_hc_child_terminal() is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("template", "label", "expected_parent"),
+    [("reviewer", "t1", "t1"), ("reviewer", "t9", None), (None, "t1", None)],
+)
+async def test_only_delegated_templates_start_in_worker_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    template: str | None,
+    label: str,
+    expected_parent: str | None,
+) -> None:
+    from fast_agent.integrations import hc_children
+
+    monkeypatch.setenv("HC_TERMINAL_ID", "t2")
+    monkeypatch.setenv("HC_TERMINAL_SOCKET", "/run/hc.sock")
+    monkeypatch.setattr(hc_children.shutil, "which", lambda _: "hc")
+    detail = {
+        "parent": "t1",
+        "template": template,
+        "labels": {"fast-agent-worker-parent": label},
+    }
+    monkeypatch.setattr(hc_children, "_hc_json", lambda *args, **kwargs: detail)
+    request = _make_request(model="passthrough")
+    request.subagents = True
+    await agent_setup._apply_herdr_template_role(request)
+    assert request.herdr_worker_parent == expected_parent
+    assert request.subagents is (expected_parent is None)
+
+
 def test_go_skips_plugin_offer_and_update_check_for_hc_child(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

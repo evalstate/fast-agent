@@ -856,6 +856,12 @@ def go(
     no_shell: bool = CommonAgentOptions.no_shell(),
     subagents: bool | None = CommonAgentOptions.subagents(),
     subagent_model: str | None = CommonAgentOptions.subagent_model(),
+    herdr: bool | None = typer.Option(
+        None,
+        "--herdr/--no-herdr",
+        help="Enable or disable native Herdr coordination tools.",
+    ),
+    herdr_worker_parent: str | None = typer.Option(None, "--herdr-worker-parent", hidden=True),
     image_gen: bool | None = CommonAgentOptions.image_gen(),
     image_gen_model: str | None = CommonAgentOptions.image_gen_model(),
     ptc: bool | None = CommonAgentOptions.ptc(),
@@ -892,6 +898,11 @@ def go(
         )
         raise typer.Exit(1)
 
+    if herdr_worker_parent is not None:
+        herdr_worker_parent = herdr_worker_parent.strip()
+        if not herdr_worker_parent:
+            raise typer.BadParameter("Cannot be empty.", param_hint="--herdr-worker-parent")
+
     validate_isolated_conflicts(
         isolated=isolated,
         one_shot=message is not None or prompt_file is not None,
@@ -906,6 +917,8 @@ def go(
             "--skills-dir": skills_dir is not None,
             "--subagents": subagents is True,
             "--subagent-model": subagent_model is not None,
+            "--herdr": herdr is True,
+            "--herdr-worker-parent": herdr_worker_parent is not None,
             "--image-gen": image_gen is True,
             "--image-gen-model": image_gen_model is not None,
             "--resume": resume is not None,
@@ -1092,6 +1105,8 @@ def go(
         no_shell=no_shell,
         subagents=subagents,
         subagent_model=subagent_model,
+        herdr=herdr,
+        herdr_worker_parent=herdr_worker_parent,
         image_gen=image_gen,
         image_gen_model=image_gen_model,
         ptc=ptc,
