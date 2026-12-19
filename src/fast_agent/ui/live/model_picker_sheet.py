@@ -1836,6 +1836,7 @@ async def run_live_model_selection(
     """
     provider = initial_provider
     pending_query = initial_query
+    focus_spec: str | None = None
     confirmed_copilot_auth = False
     start_path = Path(env_dir) if env_dir is not None else None
     resolved_config_path = Path(config_path) if isinstance(config_path, str) else config_path
@@ -1863,7 +1864,7 @@ async def run_live_model_selection(
             snapshot,
             config_path=resolved_config_path,
             start_path=start_path,
-            initial_provider=provider,
+            initial_provider=initial_provider,
             initial_model_spec=default_model,
             default_model=default_model,
             recent_models=recent_models,
@@ -1882,9 +1883,9 @@ async def run_live_model_selection(
             controller.home()
         if pending_query:
             controller.set_query(pending_query)
-        if pending_status and default_model:
+        if focus_spec:
             for i, row in enumerate(controller.visible_rows()):
-                if controller.selection_spec(row) == default_model:
+                if controller.selection_spec(row) == focus_spec:
                     controller.set_cursor(i)
                     break
 
@@ -1957,7 +1958,7 @@ async def run_live_model_selection(
             if outcome.activation_action.provider == Provider.COPILOT:
                 confirmed_copilot_auth = True
             provider = outcome.provider or outcome.activation_action.provider.config_name
-            default_model = outcome.selected_model or default_model
+            focus_spec = outcome.selected_model
             pending_status = f"{outcome.activation_action.provider.display_name} activated."
             pending_status_kind = "info"
             continue

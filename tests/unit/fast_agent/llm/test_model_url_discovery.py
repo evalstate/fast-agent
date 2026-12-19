@@ -809,12 +809,18 @@ async def test_probe_stops_reading_oversized_chunked_response(path: str) -> None
             return httpx.Response(200, stream=stream)
         return httpx.Response(200, json={"data": [{"id": "test-model"}]})
 
-    with pytest.raises(ModelUrlDiscoveryError, match="exceeds"):
-        await discover_model_url_catalog(
-            "http://localhost:8000",
-            allow_implicit_auth=False,
-            transport=httpx.MockTransport(respond),
-        )
+    discover = discover_model_url_catalog(
+        "http://localhost:8000",
+        allow_implicit_auth=False,
+        transport=httpx.MockTransport(respond),
+    )
+    if path == "/v1/models":
+        with pytest.raises(ModelUrlDiscoveryError, match="exceeds"):
+            await discover
+    else:
+        # An oversized optional /props response must not discard a valid catalog.
+        catalog = await discover
+        assert catalog.models[0].model_id == "test-model"
     assert stream.closed
 
 

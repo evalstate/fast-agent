@@ -416,6 +416,21 @@ class ModelPickerController:
         self._widened_all_providers: bool = False
         self._initial_model_spec = strip_to_none(initial_model_spec)
         self._default_model = strip_to_none(default_model)
+        if unified and initial_provider and self._initial_model_spec:
+            # A chat may expose just its wire ID. Resolving that ID as a preset
+            # can silently select a different (potentially metered) provider.
+            current = self._initial_model_spec
+            base = current.partition("?")[0]
+            if (
+                initial_provider in {p.config_name for p in Provider}
+                and base not in self._overlay_names
+                and not has_explicit_provider_prefix(base)
+            ):
+                parsed = self._unified_spec(current)
+                if parsed is None or parsed[0][0] != initial_provider:
+                    self._initial_model_spec = f"{initial_provider}.{current}"
+                    if self._default_model == current:
+                        self._default_model = self._initial_model_spec
         self._identity_cache: dict[str, tuple[Provider, str] | None] = {}
         self._initial_model_identity: tuple[Provider, str] | None = (
             self._get_model_identity(self._initial_model_spec)

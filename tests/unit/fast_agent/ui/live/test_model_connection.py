@@ -215,7 +215,7 @@ async def test_bearer_is_masked_and_not_forwarded_to_redirects(
     )
     sheet = ModelConnection(initial_url="https://api.example.test")
     secret = "secret-raw-bearer-for-test"
-    _enter_bearer(sheet, f"Bearer {secret}")
+    _enter_bearer(sheet, f"Bearer {secret}\r\n")
     rendered = _render(sheet)
     assert "Bearer token" in rendered and "Session bearer" in rendered and "•••" in rendered
     assert secret not in rendered

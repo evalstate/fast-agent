@@ -406,7 +406,7 @@ async def _probe_json(client: httpx.AsyncClient, url: str) -> object:
 async def _optional_probe_json(client: httpx.AsyncClient, url: str) -> dict[str, object] | None:
     try:
         payload = await _probe_json(client, url)
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError, ModelUrlDiscoveryError):
         return None
     return payload if isinstance(payload, dict) else None
 

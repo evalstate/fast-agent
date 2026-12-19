@@ -96,7 +96,15 @@ async def test_workbench_insert_replaces_reference_and_does_not_switch(
         assert composer.text == f"Review using {MODEL} here"
         assert app._open_sheet() is None
 
-    assert picker_catalog == [(tmp_path / "fast-agent.yaml", tmp_path)] * 2
+        prose = "Summarize what the model returned"
+        composer.apply_external_edit(prose, cursor=len(prose))
+        await pilot.press("ctrl+x", "i")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert composer.text == f"{prose} {MODEL} "
+
+    assert picker_catalog == [(tmp_path / "fast-agent.yaml", tmp_path)] * 3
     assert app.store.world.model == "unchanged-chat-model"
     assert app.store.recent_models == []
     assert dispatched == []

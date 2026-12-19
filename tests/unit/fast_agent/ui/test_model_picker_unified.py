@@ -27,6 +27,24 @@ def _snapshot(*options: ProviderOption) -> ModelPickerSnapshot:
     return ModelPickerSnapshot(options, {})
 
 
+def test_bare_wire_id_does_not_move_current_chat_to_metered_provider() -> None:
+    wire_id = "gpt-6.2-sol"
+    controller = ModelPickerController(
+        _snapshot(
+            _provider(Provider.RESPONSES, True, ("sol", f"responses.{wire_id}")),
+            _provider(Provider.CODEX_RESPONSES, True, ("sol", f"codexresponses.{wire_id}")),
+        ),
+        initial_provider="codexresponses",
+        initial_model_spec=wire_id,
+        default_model=wire_id,
+        unified=True,
+    )
+    current = controller.selected_row()
+    assert current and current.is_current and current.provider_key == "codexresponses"
+    assert controller.selection_spec(current) == f"codexresponses.{wire_id}"
+    assert not any(row.is_default for row in controller.visible_rows() if row != current)
+
+
 def test_unified_ready_keeps_recent_order_exact_tuning_and_initial_cursor() -> None:
     tuned = "anthropic.claude-opus-5-5?reasoning=high"
     recent = "responses.gpt-5.6-sol?reasoning=medium"

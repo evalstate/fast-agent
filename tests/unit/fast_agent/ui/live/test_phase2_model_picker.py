@@ -545,7 +545,9 @@ def test_run_live_model_selection_activation_loop() -> None:
             step = sheet.handle(KeyEvent("enter"))
             assert step is not None and step.done
             return step.result
-        # Second pass: re-opened on copilot tab, now authenticated -> resolves concrete model!
+        # Signing in moves focus but is not itself a switch.
+        assert sheet.controller.current_model_spec is None
+        assert not sheet.controller.selected_row().is_current
         assert sheet.controller.active_tab.key == "copilot"
         assert sheet.controller.active_tab.glyph == "●"
         step = sheet.handle(KeyEvent("enter"))

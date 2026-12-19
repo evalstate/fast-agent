@@ -536,7 +536,7 @@ class LiveHostServices:
         from fast_agent.ui.prompt.model_completion import ModelReference, model_reference
 
         before = before_cursor()
-        ref = model_reference(before, requested=True) or ModelReference(len(before), "")
+        ref = model_reference(before, requested=False) or ModelReference(len(before), "")
         settings = self._settings or get_settings()
         index = self.completion_adapter.model_mentions
         world = self.store.world

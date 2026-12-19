@@ -369,8 +369,8 @@ class ModelConnection:
         draft = self._drafts[self._focus]
         if isinstance(event, (TextEvent, PasteEvent)):
             chunk = event.text
-            if isinstance(event, PasteEvent) and self._focus == "url":
-                chunk = _url_input(chunk)
+            if isinstance(event, PasteEvent):
+                chunk = _url_input(chunk) if self._focus == "url" else chunk.strip()
             if chunk and (
                 not chunk.isprintable() or len(draft.value) + len(chunk) > _LIMITS[self._focus]
             ):

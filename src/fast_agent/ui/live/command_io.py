@@ -657,15 +657,8 @@ class LiveCommandIO:
                 _add(spec)
         for spec in self._recent_models:
             _add(spec)
-        if self.store is not None:
-            _add(self.store.world.model)
-        sm = self._session_manager
-        if sm is not None:
-            cur = getattr(sm, "current_session", None)
-            info = getattr(cur, "info", None)
-            meta = getattr(info, "metadata", None)
-            if isinstance(meta, dict):
-                _add(meta.get("model"))
+        # Only recorded selections identify a route. The status bar and session
+        # metadata can contain bare wire IDs shared by several providers.
         return tuple(seen)
 
     async def activate_model_provider(self, activation: ProviderActivation) -> bool:
@@ -3646,9 +3639,17 @@ async def _live_model_switch(
                     initial_provider = getattr(prov, "config_name", None) or (
                         str(prov) if prov else None
                     )
-                    default_model = getattr(llm, "model_name", None)
+                    from fast_agent.commands.model_capabilities import resolve_resolved_model
+
+                    resolved = resolve_resolved_model(llm)
+                    default_model = (
+                        resolved.selected_model_name
+                        if resolved
+                        else getattr(llm, "model_name", None)
+                    )
         if default_model is None and args.store is not None:
             default_model = args.store.world.model
+            initial_provider = initial_provider or args.store.world.provider or None
 
         if live_io is not None:
             selected = await live_io.prompt_model_selection(
